@@ -500,14 +500,11 @@ function receiptRefresh(
 ): ReceiptRefresh | undefined {
   if (!policy?.verification) return undefined;
   const refresh = policyRefresh(policy, assetId);
-  if (!refresh) return undefined;
-  if (policy.issuance === 'UNAVAILABLE') {
-    return {
-      ...refresh,
-      unavailableIssuance: { comparison: comparisonMessage(policy.verification) },
-    };
-  }
-  return policy.verification.result === 'UNAVAILABLE' ? refresh : undefined;
+  if (!refresh || !policy.issuance) return refresh;
+  return {
+    ...refresh,
+    evidence: { issuance: policy.issuance, comparison: comparisonMessage(policy.verification) },
+  };
 }
 
 function PolicyList({

@@ -28,7 +28,9 @@ import {
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
-export type ReceiptRefresh = Refresh & { unavailableIssuance?: { comparison: string } };
+export type ReceiptRefresh = Refresh & {
+  evidence?: { issuance: PolicyIssuanceStatus; comparison: string };
+};
 export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
 type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
@@ -347,9 +349,11 @@ function IssuanceEvidence({
 export function IssuanceStatus({
   initial,
   refresh,
+  label = 'بررسی دوبارهٔ صدور و نمونه',
 }: {
   initial: PolicyIssuanceStatus;
   refresh: Refresh;
+  label?: string;
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
@@ -363,10 +367,24 @@ export function IssuanceStatus({
           disabled={state?.kind === 'PENDING'}
           onClick={() => void context.check([refresh])}
         >
-          بررسی دوبارهٔ صدور و نمونه
+          {label}
         </Button>
       )}
     </span>
+  );
+}
+
+const receiptIssuanceLabel = 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی';
+
+function ReceiptComparison({ children }: { children: ReactNode }): ReactNode {
+  return (
+    <>
+      <p className="font-medium">مقایسهٔ بیمه‌نامهٔ فعلی با نمونه</p>
+      {children}
+      <p className="text-content-muted">
+        این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
+      </p>
+    </>
   );
 }
 
@@ -388,11 +406,35 @@ export function RenewalPolicyVerification({
   ) {
     return null;
   }
+  const { evidence } = refresh;
+  // A known issuance can be revoked even when the fixture still matches.
+  if (evidence && evidence.issuance !== 'UNAVAILABLE') {
+    return (
+      <div
+        dir="rtl"
+        role="group"
+        aria-label="مدرک صدور بیمه‌نامهٔ فعلی"
+        className="flex flex-col gap-2"
+      >
+        <p className="font-medium">مدرک صدور بیمه‌نامهٔ فعلی</p>
+        <IssuanceStatus
+          initial={evidence.issuance}
+          refresh={refresh}
+          label={receiptIssuanceLabel}
+        />
+        <div className="flex flex-col gap-2 border-t border-border pt-2">
+          <ReceiptComparison>
+            <FixtureStatus refresh={refresh} initial={evidence.comparison} allowRetry={false} />
+          </ReceiptComparison>
+        </div>
+      </div>
+    );
+  }
   return (
     <FixtureStatus
       refresh={refresh}
-      initial={refresh.unavailableIssuance?.comparison ?? 'اطلاعات نمونه در دسترس نیست.'}
-      renewalReceipt={refresh.unavailableIssuance ? 'issuance' : 'fixture'}
+      initial={evidence?.comparison ?? 'اطلاعات نمونه در دسترس نیست.'}
+      renewalReceipt={evidence ? 'issuance' : 'fixture'}
     />
   );
 }
@@ -417,7 +459,7 @@ export function FixtureStatus({
     (!checksIssuance || issuanceResult('UNAVAILABLE', state) !== 'UNAVAILABLE');
   const label = resolved ? 'بررسی دوبارهٔ وضعیت نمونه' : 'بررسی دوبارهٔ نمونه';
   const renewalLabel = checksIssuance
-    ? 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی'
+    ? receiptIssuanceLabel
     : resolved
       ? 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی'
       : 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی';
@@ -441,11 +483,7 @@ export function FixtureStatus({
   return (
     <div dir="rtl" className="flex flex-col items-start gap-2">
       <div role="group" aria-label="بررسی بیمه‌نامهٔ فعلی" className="flex flex-col gap-2">
-        <p className="font-medium">مقایسهٔ بیمه‌نامهٔ فعلی با نمونه</p>
-        {comparison}
-        <p className="text-content-muted">
-          این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
-        </p>
+        <ReceiptComparison>{comparison}</ReceiptComparison>
         {(checksIssuance || state) && (
           <div className="flex flex-col gap-2 border-t border-border pt-2">
             <p className="font-medium">مدرک صدور بیمه‌نامهٔ فعلی</p>

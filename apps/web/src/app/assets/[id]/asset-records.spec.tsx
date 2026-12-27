@@ -4980,6 +4980,7 @@ describe('fixture comparison', () => {
         verification: { ...original.verification, result: 'MATCH' },
         issuance: 'UNAVAILABLE',
       } as const;
+      const known = { ...missingEvidence, issuance: 'ISSUED' } as const;
       const scoped = {
         ...review,
         recoveryKey: first.renewalRecoveryKey,
@@ -4999,12 +5000,115 @@ describe('fixture comparison', () => {
       const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
       const revoked = /صدور این بیمه‌نامه لغو شده است/;
       const group = { name: 'بررسی بیمه‌نامهٔ فعلی' };
+      const issuanceGroup = { name: 'مدرک صدور بیمه‌نامهٔ فعلی' };
       const match = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
       const mismatch = 'مغایرت با نمونه در تاریخ پایان اعتبار';
       const fresh = { name: 'بررسی دوبارهٔ وضعیت نمونه' };
       const receiptFresh = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
       afterEach(() => {
         verify.mockReset();
+      });
+
+      it('shows a revocation on a saved receipt even while the original policy still matches the fixture', async () => {
+        action.mockResolvedValueOnce(simulated);
+        verify.mockResolvedValueOnce({
+          kind: 'CHECKED',
+          result: 'MATCH',
+          message: match,
+          issuance: 'REVOKED',
+        });
+        const page = render(<AssetRecords {...home} policies={ok([known, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', issuanceGroup));
+        expect(status.getByText(issued)).toBeVisible();
+        expect(status.getByText(match)).toBeVisible();
+        expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+        expect(verify).not.toHaveBeenCalled();
+
+        const recheck = status.getByRole('button', checkIssuance);
+        expect(recheck).toHaveAttribute('type', 'button');
+        fireEvent.click(recheck);
+        expect(recheck).toBeDisabled();
+        expect(history.getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeDisabled();
+        expect(history.queryByText(issued)).toBeNull();
+        expect(await status.findByText(revoked)).toBeVisible();
+        expect(history.getAllByText(revoked)).toHaveLength(2);
+        expect(history.getAllByText(match)).toHaveLength(2);
+        expect(status.getByRole('button', checkIssuance)).toBeEnabled();
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(row(second).queryByText(revoked)).toBeNull();
+        expect(history.getByText('معتبر')).toBeVisible();
+        expect(history.getByText('تأیید نشده است')).toBeVisible();
+        expect(history.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+        expect(verify).toHaveBeenCalledTimes(1);
+        const [assetId, policyId, token, form] = verify.mock.calls[0]!;
+        expect([assetId, policyId, token]).toEqual([review.assetId, first.id, refresh.token]);
+        expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+        expect(page.container.innerHTML).not.toContain(refresh.token);
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, 'opaque-a'],
+        ]);
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      });
+
+      it('retries known issuance from a renewal receipt while the fixture stays unavailable', async () => {
+        const current = { ...original, issuance: 'REVOKED' } as const;
+        const noFixture = 'اطلاعات نمونه در دسترس نیست.';
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockRejectedValueOnce(new Error('private-error'))
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: noFixture,
+            issuance: 'ISSUED',
+          })
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        render(
+          <AssetRecords
+            {...renewalProps}
+            renewal={current}
+            policies={ok([second, current])}
+            quotes={{ ...ok(bothAvailable), review: scoped }}
+          />,
+        );
+        const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+        fireEvent.click(section.getByRole('button', { name: /نمایش آخرین رسید/ }));
+        const status = within(await section.findByRole('group', issuanceGroup));
+        expect(status.getByText(revoked)).toBeVisible();
+        expect(status.getByText(noFixture)).toBeVisible();
+        expect(status.queryByRole('button', check)).toBeNull();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(screen.queryByText(revoked)).toBeNull();
+        expect(screen.queryByText(/private-error/)).toBeNull();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(issued)).toBeVisible();
+        expect(status.getByText(noFixture)).toBeVisible();
+        expect(row(first).getByText(issued)).toBeInTheDocument();
+        expect(section.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(status.queryByRole('button')).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(3);
+        expect(action).toHaveBeenCalledTimes(1);
+      });
+
+      it('withholds the issuance check when the saved receipt no longer matches the terms', async () => {
+        action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-a' });
+        render(<AssetRecords {...home} policies={ok([known, second])} />);
+        open(first);
+        expect(await row(first).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+        expect(row(first).queryByRole('group', issuanceGroup)).toBeNull();
+        expect(screen.queryByRole('button', checkIssuance)).toBeNull();
+        expect(verify).not.toHaveBeenCalled();
+        expect(action).toHaveBeenCalledTimes(1);
       });
 
       it('recovers missing issuance from history without treating a fixture match or simulation as proof', async () => {
@@ -5298,7 +5402,7 @@ describe('fixture comparison', () => {
       });
 
       it.each([undefined, 'ISSUED', 'REVOKED'] as const)(
-        'does not offer a receipt recheck for a fixture match with issuance %s',
+        'does not reopen fixture recovery or auto-check a receipt match with issuance %s',
         async (issuance) => {
           action.mockResolvedValueOnce(simulated);
           const current = { ...missingEvidence, issuance };
@@ -5306,12 +5410,14 @@ describe('fixture comparison', () => {
           open(first);
           expect(await row(first).findByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
           expect(row(first).queryByRole('group', group)).toBeNull();
+          expect(row(first).queryByRole('button', check)).toBeNull();
+          if (!issuance) expect(row(first).queryByRole('button', checkIssuance)).toBeNull();
           expect(verify).not.toHaveBeenCalled();
         },
       );
 
-      describe.each([original, missingEvidence])(
-        'fixture verdict $verification.result',
+      describe.each([original, missingEvidence, known])(
+        'fixture verdict $verification.result and issuance $issuance',
         (policy) => {
           it.each([
             { policyId: second.id },
@@ -5325,6 +5431,7 @@ describe('fixture comparison', () => {
             open(first);
             expect(await row(first).findByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
             expect(row(first).queryByRole('group', group)).toBeNull();
+            expect(row(first).queryByRole('group', issuanceGroup)).toBeNull();
             expect(screen.queryByRole('button', check)).toBeNull();
             expect(screen.queryByRole('button', checkIssuance)).toBeNull();
             expect(verify).not.toHaveBeenCalled();
