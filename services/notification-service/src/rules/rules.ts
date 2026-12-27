@@ -883,6 +883,53 @@ export const SUPPLIER_REINSTATED_RULE: NotificationRule<SupplierSuspension> = {
   },
 };
 
+const offerPublishedPayload = z.object({
+  offerId: prefixedIdSchema(ID_PREFIXES.offer),
+  productId: prefixedIdSchema(ID_PREFIXES.product),
+  supplierOrganizationId: organizationIdSchema,
+  unitPriceMinor: z.string().regex(/^\d{1,30}$/),
+  currency: plainText().min(3).max(8),
+  availableQuantity: z.number().int().nonnegative(),
+  leadTimeDays: z.number().int().nonnegative(),
+  version: z.number().int().positive(),
+  publishedAt: z.iso.datetime(),
+});
+
+export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishedPayload>> = {
+  ruleKey: 'offer.published',
+  eventName: 'OFFER_PUBLISHED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.marketplace,
+  subjectProducer: 'marketplace-service',
+  payloadSchema: offerPublishedPayload,
+  organizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  subjectType: 'Offer',
+  subjectId: ({ offerId }) => offerId,
+  sourceIdentity: ({ offerId }) => ({
+    aggregateId: offerId,
+    streamKey: offerId,
+    requireSequence: true,
+  }),
+  // Marketplace republishes visible edits. Replays of the same version share a receipt.
+  dedupeBucket: ({ version }) => String(version),
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'SUPPLIERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+  excludedRoles: ['AUDITOR'],
+  template: {
+    key: 'offer.published.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'پیشنهاد فروش شما منتشر شد',
+    body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
+    actionPath: '/marketplace/offers',
+  },
+};
+
 const buyerOrderRule = {
   topic: SOURCE_TOPICS.marketplace,
   subjectProducer: 'marketplace-service',
@@ -2222,6 +2269,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [REWARD_LEVEL_CHANGED_RULE.eventName, REWARD_LEVEL_CHANGED_RULE as NotificationRule],
   [REWARD_RULE_CHANGED_RULE.eventName, REWARD_RULE_CHANGED_RULE as NotificationRule],
   [PARTICIPATION_RULE_CHANGED_RULE.eventName, PARTICIPATION_RULE_CHANGED_RULE as NotificationRule],
+  [OFFER_PUBLISHED_RULE.eventName, OFFER_PUBLISHED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
@@ -2264,8 +2312,8 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
     [...RULES_BY_EVENT].filter(
       ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
-        (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
-        (rule.category === 'SUPPLIERS' && services.has('supplier')) ||
+        (rule.topic === SOURCE_TOPICS.marketplace && profile.modules.includes('parts')) ||
+        (rule.topic === SOURCE_TOPICS.supplier && services.has('supplier')) ||
         (rule.category === 'FINANCE' &&
           (rewardEvents.has(event)
             ? profile.modules.includes('rewards')
