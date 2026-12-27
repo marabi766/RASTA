@@ -263,7 +263,7 @@ describe('the order section', () => {
       );
       expect(within(rows[0]!).getByRole('link', { name: 'بازرگانی البرز' })).toHaveAttribute(
         'href',
-        '/suppliers/SUP_ORG-1',
+        `/suppliers/SUP_ORG-1?fromProduct=PRD_1&sort=PRICE_ASC&quantity=1&ctx=${pageContext(buyer)}`,
       );
       expect(within(rows[1]!).queryByRole('link')).toBeNull();
       expect(rows[1]).toHaveTextContent('بازرگانی البرز');
