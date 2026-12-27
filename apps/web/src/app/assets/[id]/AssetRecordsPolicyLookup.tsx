@@ -883,8 +883,16 @@ export function AssetRecordsPolicyLookup({
       ? matchingReady
       : matchingReady.filter(({ validTo }) => until !== null && Date.parse(validTo) < until);
   const upcoming = renewals?.upcoming.filter(matches) ?? [];
-  const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
-  const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
+  const mismatches = rows.filter(({ mismatch }) => mismatch);
+  const unavailable = rows.filter(({ unavailable }) => unavailable);
+  // The fixture filters hide cards with CSS. Only visible policies may be rechecked.
+  const verificationRows: Record<View, readonly PolicyCard[]> = {
+    all: rows,
+    ready,
+    upcoming: [],
+    mismatch: mismatches,
+    unavailable,
+  };
   const lookup = (
     <div dir="rtl" hidden={!hydrated}>
       <div className="flex flex-wrap items-end gap-2">
@@ -929,11 +937,11 @@ export function AssetRecordsPolicyLookup({
     <ul
       ref={historyList}
       className={`flex flex-col gap-4 filter-ready:hidden filter-upcoming:hidden ${
-        mismatchCount === 0
+        mismatches.length === 0
           ? 'filter-mismatch:hidden'
           : 'filter-mismatch:[&>li[data-mismatch=false]]:hidden'
       } ${
-        unavailableCount === 0
+        unavailable.length === 0
           ? 'filter-unavailable:hidden'
           : 'filter-unavailable:[&>li[data-unavailable=false]]:hidden'
       }`}
@@ -969,13 +977,13 @@ export function AssetRecordsPolicyLookup({
               {...viewProps}
               value="mismatch"
               label="مغایرت با نمونه"
-              count={mismatchCount}
+              count={mismatches.length}
             />
             <PolicyView
               {...viewProps}
               value="unavailable"
               label="اطلاعات نمونه در دسترس نیست"
-              count={unavailableCount}
+              count={unavailable.length}
             />
           </>
         ) : null}
@@ -992,11 +1000,7 @@ export function AssetRecordsPolicyLookup({
       {hydrated && <HistoryByDate history={history} comparison={comparison} onReveal={reveal} />}
       {lookup}
       {filters}
-      {hydrated &&
-        hasVerification &&
-        renderVerification(
-          view === 'ready' ? ready : view === 'all' || view === 'unavailable' ? rows : [],
-        )}
+      {hydrated && hasVerification && renderVerification(verificationRows[view])}
       {hydrated && renewals && (renewals.ready.length > 0 || expiryDay !== '') && (
         <div dir="rtl" className="hidden filter-ready:block">
           <div className="flex flex-wrap items-end gap-2">
@@ -1068,12 +1072,12 @@ export function AssetRecordsPolicyLookup({
               )}
             </div>
           )}
-          {hasVerification && mismatchCount === 0 ? (
+          {hasVerification && mismatches.length === 0 ? (
             <div className="hidden filter-mismatch:block">
               <EmptyState title="مغایرتی با نمونه گزارش نشده است" description={resetHint} />
             </div>
           ) : null}
-          {hasVerification && unavailableCount === 0 ? (
+          {hasVerification && unavailable.length === 0 ? (
             <div className="hidden filter-unavailable:block">
               <EmptyState
                 title="موردی از نبود اطلاعات نمونه گزارش نشده است"

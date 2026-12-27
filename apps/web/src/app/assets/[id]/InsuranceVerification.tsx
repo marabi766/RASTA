@@ -25,17 +25,34 @@ import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
 type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
-type State = VerificationState | { kind: 'PENDING'; previous: FixtureResult | undefined };
+type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
-type Row = Lookup['history'][number] & { refresh: Refresh | undefined };
+type Row = Lookup['history'][number] & {
+  refresh: Refresh | undefined;
+  issuance: PolicyIssuanceStatus | undefined;
+};
 type Choice = { row: Row; refresh: Refresh; pending: boolean };
 const fa = (count: number): string => toPersianDigits(String(count));
 
-// Keep the current filter and action stable during a read, without showing the old verdict.
+// Keep filters and selections stable during a read, without displaying the old verdicts.
+function lastCheck(state: State | undefined): VerificationState | undefined {
+  return state?.kind === 'PENDING' ? state.previous : state;
+}
+
 function fixtureResult(state: State | undefined): FixtureResult | undefined {
-  if (!state) return undefined;
-  if (state.kind === 'PENDING') return state.previous;
-  return state.kind === 'CHECKED' ? state.result : 'UNAVAILABLE';
+  const check = lastCheck(state);
+  if (!check) return undefined;
+  return check.kind === 'CHECKED' ? check.result : 'UNAVAILABLE';
+}
+
+function issuanceResult(
+  initial: PolicyIssuanceStatus,
+  state: State | undefined,
+): PolicyIssuanceStatus {
+  const check = lastCheck(state);
+  if (!check) return initial;
+  // A later refusal, missing verdict or failed read invalidates an earlier confirmation.
+  return check.kind === 'CHECKED' && check.issuance ? check.issuance : 'UNAVAILABLE';
 }
 
 function fixtureMessage(state: State): string {
@@ -76,24 +93,34 @@ function VerificationBatch({
   if (choices.length < (manual ? 1 : 2)) return null;
 
   const available = choices.filter(({ pending }) => !pending);
-  const targets = selected.filter(({ pending }) => !pending).map(({ refresh }) => refresh);
+  const targets = selected.filter(({ pending }) => !pending);
+  const includesIssuance = choices.some(({ row }) => row.issuance);
+  const checksIssuance =
+    manual && targets.length ? targets.some(({ row }) => row.issuance) : includesIssuance;
   const submit = (
     <Button
       type="button"
       tone="secondary"
       disabled={!targets.length || (!manual && targets.length !== choices.length)}
-      onClick={() => void check(targets)}
+      onClick={() => void check(targets.map(({ refresh }) => refresh))}
     >
-      بررسی گروهی نمونه‌های خارج از دسترس ({fa(targets.length)})
+      {checksIssuance
+        ? 'بررسی گروهی مدرک صدور و نمونهٔ شبیه‌سازی‌شده'
+        : 'بررسی گروهی نمونه‌های خارج از دسترس'}{' '}
+      ({fa(targets.length)})
     </Button>
   );
   if (!manual) return <div dir="rtl">{submit}</div>;
   const first = available.slice(0, MAX_VERIFICATION_SELECTIONS);
   return (
     <fieldset dir="rtl" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
-      <legend className="font-medium">انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده</legend>
+      <legend className="font-medium">
+        {includesIssuance
+          ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور و مقایسهٔ شبیه‌سازی‌شده'
+          : 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده'}
+      </legend>
       <p className="text-sm text-content-muted">
-        در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} نمونه را بررسی کنید. با تغییر فیلتر، فقط
+        در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} بیمه‌نامه را بررسی کنید. با تغییر فیلتر، فقط
         انتخاب‌های قابل مشاهده باقی می‌مانند.
       </p>
       <div className="flex flex-wrap items-center gap-2">
@@ -140,7 +167,10 @@ function VerificationBatch({
                 {fa(index + 1)}. <Identifier>{row.number}</Identifier> —{' '}
                 <IsolatedText>{row.insurer}</IsolatedText> — {policyCoverageLabel(row.coverage)} تا{' '}
                 {formatJalaliDateLong(row.validTo)}
-                {pending && ' (در حال بررسی نمونه…)'}
+                {includesIssuance &&
+                  (row.issuance ? ' — مدرک صدور در دسترس نیست' : ' — نمونه در دسترس نیست')}
+                {pending &&
+                  (row.issuance ? ' (در حال بررسی صدور و نمونه…)' : ' (در حال بررسی نمونه…)')}
               </span>
             </label>
           );
@@ -177,7 +207,7 @@ export function VerificationProvider({ children }: { children: ReactNode }): Rea
           next.set(token, stateFor(policyId, previous.get(token)));
         return next;
       });
-    update((_, previous) => ({ kind: 'PENDING', previous: fixtureResult(previous) }));
+    update((_, previous) => ({ kind: 'PENDING', previous: lastCheck(previous) }));
     try {
       const form = new FormData();
       form.set(CSRF_FIELD, first.csrfToken);
@@ -239,9 +269,14 @@ export function VerificationList({
   });
   const eligible = new Map<string, Choice>();
   for (const row of rows) {
-    if (!row.unavailable || !row.refresh) continue;
+    if (!row.refresh) continue;
     const state = states.get(row.refresh.token);
-    if (state?.kind !== 'REFUSED')
+    // Fixture-only policies have no issuance verdict. For the others a fixture
+    // match cannot confirm issuance, nor can a fixture outage undo a revocation.
+    const unresolved = row.issuance
+      ? issuanceResult(row.issuance, state) === 'UNAVAILABLE'
+      : row.unavailable;
+    if (unresolved && state?.kind !== 'REFUSED')
       eligible.set(row.id, { row, refresh: row.refresh, pending: state?.kind === 'PENDING' });
   }
   const renderVerification: Lookup['renderVerification'] = (visible) => (
@@ -291,9 +326,7 @@ export function IssuanceStatus({
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
-  // A later refusal, missing row or failed read invalidates an earlier confirmation.
-  const checked = state?.kind === 'CHECKED' ? state.issuance : undefined;
-  const status = state ? (checked ?? 'UNAVAILABLE') : initial;
+  const status = issuanceResult(initial, state);
   const pending = state?.kind === 'PENDING';
   return (
     <span dir="rtl" className="flex flex-col items-start gap-2">

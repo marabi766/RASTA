@@ -632,6 +632,7 @@ function PolicyList({
       );
       return {
         refresh,
+        issuance: refresh ? policy.issuance : undefined,
         receipt: view === 'history' && recovery && policy.renewalRecoveryKey && (
           <HistoryReceipt
             key={policy.renewalRecoveryKey}
