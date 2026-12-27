@@ -1,11 +1,11 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
-import { contextHref } from '@/lib/page-context';
 import { Alert, AppShell, ButtonLink, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import {
   fetchHolds,
   fetchPaymentProvider,
+  fetchTopUpReference,
   fetchTransactions,
   fetchUnresolvedPaymentIntents,
   fetchWallet,
@@ -183,16 +183,14 @@ export default async function WalletPage({
       : undefined;
 
   const context = pageContext(session);
-  // A held request has no payment ID. Start at the first page of the scoped
-  // unresolved list, dropping every selection, filter and cursor from the return.
-  const unresolvedPaymentsHref = topUp
-    ? contextHref(context, '/wallet#payment-history', { unresolved: 'true', paymentRefresh })
-    : undefined;
-  const screen = (paymentTransactions?: readonly string[]): JSX.Element => (
+  const screen = (
+    paymentTransactions?: readonly string[],
+    paymentIntentId?: string,
+  ): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
       providerRetry={providerRetry}
-      unresolvedPaymentsHref={unresolvedPaymentsHref}
+      topUpRecheck={topUp ? { context, paymentRefresh } : undefined}
       showReconciliation={mayReadRefundQueue(session)}
       wallet={wallet}
       holds={holds}
@@ -207,7 +205,7 @@ export default async function WalletPage({
       query={{ ...query, context }}
       csrfToken={session.csrfToken}
       submissionId={topUp?.submissionId ?? ''}
-      topUpState={topUp}
+      topUpState={topUp?.kind === 'HELD' && paymentIntentId ? { ...topUp, paymentIntentId } : topUp}
       releaseOutcome={
         wallet.kind === 'OK' && topUp
           ? readReleaseFeedback(
@@ -293,6 +291,20 @@ export default async function WalletPage({
         ? (review?.fields ?? { paymentId: refreshPaymentId })
         : undefined;
   const history = reconcilePaymentHistory(payments, selection);
+  // Rebuild the link from the sealed hold after every reload, even when the
+  // initial response never arrived. A rejected read cannot supply a reference.
+  const heldPaymentId =
+    topUp?.kind === 'HELD' &&
+    paymentCursor.success &&
+    canReadPaymentDetail(history) &&
+    (!selection || selection.result.kind === 'OK')
+      ? await fetchTopUpReference(
+          session,
+          wallet.data.id,
+          topUp.submissionId,
+          topUp.values.amountMinor,
+        )
+      : undefined;
   const navigation = paymentHistoryNavigation(
     session,
     wallet.data,
@@ -320,7 +332,7 @@ export default async function WalletPage({
     );
   return shell(
     <>
-      {screen(paymentTransactionLinks(postings, selection, posting))}
+      {screen(paymentTransactionLinks(postings, selection, posting), heldPaymentId)}
       <PaymentHistory
         session={session}
         result={history}
@@ -328,6 +340,7 @@ export default async function WalletPage({
         selectedCaseHref={offPage && caseLinks?.get(offPage.id)}
         offerLookup={
           topUp?.kind === 'HELD' &&
+          !heldPaymentId &&
           !fromReview &&
           !fromPosting &&
           requestedId === undefined &&

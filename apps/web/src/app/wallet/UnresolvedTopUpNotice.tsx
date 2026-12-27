@@ -2,13 +2,32 @@ import type { JSX } from 'react';
 import { RELEASE_FIELD } from '@/lib/release-messages';
 import { Alert, Button, ButtonLink } from '@/ui';
 import { CSRF_FIELD } from '@/lib/form-fields';
+import { contextHref } from '@/lib/page-context';
 import { releaseUnresolvedTopUp } from './actions';
 import { CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE } from './form-state';
 
-export function UnresolvedPaymentsLink({ href }: { readonly href: string }): JSX.Element {
+export type TopUpRecheck = {
+  readonly context: string;
+  readonly paymentRefresh?: string;
+};
+
+export function UnresolvedPaymentsLink({
+  recheck,
+  paymentIntentId,
+}: {
+  readonly recheck: TopUpRecheck;
+  readonly paymentIntentId?: string;
+}): JSX.Element {
+  // Never carry a callback's selection, amount, submission key, or list cursor.
+  const href = contextHref(recheck.context, '/wallet#payment-history', {
+    ...(paymentIntentId ? { paymentId: paymentIntentId } : { unresolved: 'true' }),
+    paymentRefresh: recheck.paymentRefresh,
+  });
   return (
     <ButtonLink tone="secondary" href={href}>
-      بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده
+      {paymentIntentId
+        ? 'بررسی دوبارهٔ وضعیت همین پرداخت'
+        : 'بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده'}
     </ButtonLink>
   );
 }
@@ -18,13 +37,15 @@ type Props = {
   walletId: string;
   csrfToken: string;
   releaseToken: string;
-  unresolvedPaymentsHref?: string;
+  recheck?: TopUpRecheck;
+  paymentIntentId?: string;
 };
 export function UnresolvedTopUpNotice({
   walletId,
   csrfToken,
   releaseToken,
-  unresolvedPaymentsHref,
+  recheck,
+  paymentIntentId,
 }: Props): JSX.Element {
   const id = 'confirm-duplicate-top-up';
   return (
@@ -34,7 +55,7 @@ export function UnresolvedTopUpNotice({
         تراکنش‌ها و موجودی را بررسی کنید. فهرست خالی یا فیلترشده ثابت نمی‌کند که درخواست انجام نشده
         است. درخواست در حال اجرا رها نمی‌شود. پس از پایان آن دوباره بررسی کنید.
       </p>
-      {unresolvedPaymentsHref && <UnresolvedPaymentsLink href={unresolvedPaymentsHref} />}
+      {recheck && <UnresolvedPaymentsLink recheck={recheck} paymentIntentId={paymentIntentId} />}
       <form action={releaseUnresolvedTopUp.bind(null, walletId)} className="flex flex-col gap-2">
         <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
         <input type="hidden" name={RELEASE_FIELD} value={releaseToken} />

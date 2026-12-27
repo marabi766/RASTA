@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
-import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR, prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
@@ -1794,6 +1794,51 @@ export class PaymentService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Recover the identity of a web top-up even if its POST never returned.
+   * The reservation precedes authorization and survives the replay window.
+   * Never resume the payment here or infer its outcome from the reservation.
+   */
+  async topUpReference(
+    walletId: string,
+    idempotencyKey: string,
+  ): Promise<{ paymentIntentId: string; amountMinor: string; currency: string }> {
+    const { authType, issuer, subject, userId } = getContext();
+    if (authType !== 'USER' || !userId?.trim() || !issuer?.trim() || !subject?.trim()) {
+      throw RastaError.unauthenticated();
+    }
+    const organizationId = getOrganizationId();
+    const wallet = await this.ownWallet(walletId);
+    const intent = await this.prisma.client.paymentIntent.findFirst({
+      where: {
+        organizationId,
+        walletId,
+        idempotencyKey,
+        createdByIssuer: issuer,
+        createdBySubject: subject,
+      },
+    });
+    if (
+      !intent ||
+      !matchesPaymentWallet(intent, wallet) ||
+      intent.idempotencyKey !== idempotencyKey ||
+      intent.createdByIssuer !== issuer ||
+      intent.createdBySubject !== subject ||
+      !matchesSimulatedProvider(intent, this.provider) ||
+      !prefixedIdSchema(ID_PREFIXES.payment).safeParse(intent.id).success ||
+      intent.amountMinor <= 0n ||
+      intent.amountMinor > MAX_AMOUNT_MINOR ||
+      intent.requestHash !== topUpRequestHash(walletId, intent.amountMinor, wallet.currency)
+    ) {
+      throw RastaError.notFound('PaymentIntent', walletId);
+    }
+    return {
+      paymentIntentId: intent.id,
+      amountMinor: formatMinor(intent.amountMinor),
+      currency: intent.currency,
+    };
   }
 
   /**

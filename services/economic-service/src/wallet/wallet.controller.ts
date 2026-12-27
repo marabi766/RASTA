@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -10,8 +11,13 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { topUpReceiptMessage, topUpReceiptProof } from '@rasta/contracts';
+import { ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ID_PREFIXES,
+  seedIdSchema,
+  topUpReceiptMessage,
+  topUpReceiptProof,
+} from '@rasta/contracts';
 import {
   AllowService,
   RastaError,
@@ -34,6 +40,10 @@ import {
   type WalletQuery,
 } from './dto';
 import { topUpSchema, type TopUpDto } from '../payment/dto';
+
+const SUBMISSION_HEADER = 'x-top-up-submission';
+const REFERENCE_PURPOSE = 'rasta:wallet-top-up-reference:v1';
+const submissionKey = topUpSchema.shape.idempotencyKey.regex(/^[A-Za-z0-9_-]+$/);
 
 /**
  * The wallet API (docs/06 § 6.10).
@@ -162,6 +172,69 @@ export class WalletController {
     assertWalletVisible(wallet);
     const rows = await this.wallets.listHolds(id, query.status);
     return { items: rows.map(toHoldView) };
+  }
+
+  @Get(':id/top-up/reference')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Recover the original payment ID for a simulated wallet top-up',
+    description:
+      'Read-only. Requires the original creator in the acting organization and wallet. ' +
+      'Absent or mismatched reservations return 404. The bearer-bound proof identifies ' +
+      'the submission only. Read GET /v1/payment-intents/{id} for its current status.',
+  })
+  @ApiHeader({
+    name: SUBMISSION_HEADER,
+    required: true,
+    description: 'Original web submission key',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      required: ['paymentIntentId', 'referenceProof'],
+      properties: {
+        paymentIntentId: { type: 'string' },
+        referenceProof: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+      },
+    },
+  })
+  async topUpReference(
+    @Param('id', zodPipe(seedIdSchema(ID_PREFIXES.wallet))) id: string,
+    @Headers(SUBMISSION_HEADER) submission: string | undefined,
+    @Headers('authorization') authorization: string | undefined,
+  ): Promise<{ paymentIntentId: string; referenceProof: string }> {
+    assertNotAuditor();
+    const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated();
+    const key = submissionKey.safeParse(submission);
+    if (!key.success || key.data !== submission) {
+      throw RastaError.validation([
+        { path: 'headers.' + SUBMISSION_HEADER, message: 'Invalid submission key' },
+      ]);
+    }
+    const { paymentIntentId, amountMinor, currency } = await this.payments.topUpReference(
+      id,
+      key.data,
+    );
+    const { issuer, subject } = getContext();
+    // Domain-separated from a receipt. Do not expose the key, amount, or credential.
+    const referenceProof = createHmac(topUpReceiptProof.algorithm, token)
+      .update(
+        JSON.stringify([
+          REFERENCE_PURPOSE,
+          getOrganizationId(),
+          issuer,
+          subject,
+          id,
+          key.data,
+          paymentIntentId,
+          amountMinor,
+          currency,
+        ]),
+      )
+      .digest(topUpReceiptProof.encoding);
+    return { paymentIntentId, referenceProof };
   }
 
   // ---- Writes --------------------------------------------------------------
