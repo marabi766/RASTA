@@ -605,12 +605,15 @@ function verifiedPurchases(
   `;
 }
 
-const ownedReversalGrant = z.object({
+const ownedAppliedReversal = z.object({
   organizationId: z.string(),
   userId: z.string(),
-  reversalId: reversalIdSchema,
   fullyReversed: z.boolean(),
   hasPendingCase: z.boolean(),
+});
+
+const ownedReversalGrant = ownedAppliedReversal.extend({
+  reversalId: reversalIdSchema,
   grantCount: z.int().positive(),
   grantId: grantIdSchema,
   ruleId: frozenRuleIdSchema,
@@ -622,6 +625,81 @@ export interface OwnedReversedPurchase {
   grantId: string;
   reversal: Pick<PurchaseReversal, 'hasPendingCase'> & { status: 'APPLIED' | 'PARTIALLY_APPLIED' };
   grants: { grantId: string; points: number; compensationPoints: number | null }[];
+}
+
+// An order cannot disambiguate a second settlement, even if only one
+// settlement passes the amount and reversal checks in verifiedPurchases.
+function noOtherSettlement(organizationId: string): Prisma.Sql {
+  return Prisma.sql`NOT EXISTS (
+    SELECT 1 FROM "transaction" other
+    JOIN settlement s ON s.organization_id = ${organizationId} AND s.transaction_id = other.id
+    WHERE other.organization_id = ${organizationId} AND other.source_type = ${ORDER_SOURCE_TYPE}
+      AND other.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+      AND other.source_reference = t.source_reference AND other.business_line = 'PARTS'
+      AND (other.id <> t.id OR s.id <> t.settlement_id)
+  )`;
+}
+
+/** Before posting, only a complete frozen reservation can establish ownership.
+ * The reversal describes the settlement, never an award or a compensation. */
+export async function readOwnedReservationReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  orderId: string,
+  ruleIds: readonly string[],
+): Promise<OwnedReversedPurchase['reversal'] | null> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    caller.platformUserId !== true ||
+    !caller.organizationId?.trim() ||
+    !caller.userId?.trim() ||
+    !orderIdSchema.safeParse(orderId).success ||
+    !ruleIds.length ||
+    new Set(ruleIds).size !== ruleIds.length ||
+    !ruleIds.every((id) => frozenRuleIdSchema.safeParse(id).success)
+  )
+    return null;
+
+  const { organizationId, userId } = caller;
+  const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
+    ${verifiedPurchases(organizationId, { orderId, settlementId: undefined, caseView: 'applied' })}
+    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
+    FROM (SELECT * FROM verified WHERE ${appliedCoverage}) t
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+      AND e.subject_user_id = ${userId} AND e.rule_ids = ${ruleIds}::text[]
+      AND btrim(e.event_id) <> '' AND e.occurred_at IS NOT NULL
+    WHERE t.settlement_id ~ ${settlementPattern} AND ${noOtherSettlement(organizationId)}
+      AND NOT EXISTS (
+        SELECT 1 FROM reward g
+        WHERE g.organization_id = e.organization_id AND g.trigger_event = e.trigger_event
+          AND g.source_reference = e.source_reference
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM reward_purchase_reservation_compensation_detail c
+        WHERE c.organization_id = e.organization_id AND c.trigger_event = e.trigger_event
+          AND c.source_reference = e.source_reference
+      )
+      AND (SELECT count(*) = cardinality(e.rule_ids)
+                  AND count(DISTINCT d.rule_id) = cardinality(e.rule_ids)
+                  AND bool_and((rule.id IS NOT NULL AND btrim(d.period_key) <> ''
+                       AND d.points BETWEEN 1 AND ${createRewardRuleSchema.shape.points.maxValue}) IS TRUE)
+           FROM reward_purchase_reservation_detail d
+           LEFT JOIN reward_rule rule ON rule.id = d.rule_id AND ${frozenRule(organizationId)}
+           WHERE d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+             AND d.source_reference = e.source_reference)
+  `);
+  const result = ownedAppliedReversal.safeParse(rows.length === 1 ? rows[0] : null);
+  if (
+    !result.success ||
+    result.data.organizationId !== organizationId ||
+    result.data.userId !== userId
+  )
+    return null;
+  return {
+    status: result.data.fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
+    hasPendingCase: result.data.hasPendingCase,
+  };
 }
 
 /** The reference identifies one applied case. Offsets belong to the purchase
@@ -672,15 +750,7 @@ export async function readOwnedPurchaseByReversal(
            FROM reward_purchase_reservation_detail sibling
            WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
              AND sibling.source_reference = e.source_reference)
-      -- A grant identifies an order, so a second settlement makes its link ambiguous.
-      AND NOT EXISTS (
-        SELECT 1 FROM "transaction" other
-        JOIN settlement s ON s.organization_id = ${organizationId} AND s.transaction_id = other.id
-        WHERE other.organization_id = ${organizationId} AND other.source_type = ${ORDER_SOURCE_TYPE}
-          AND other.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
-          AND other.source_reference = t.source_reference AND other.business_line = 'PARTS'
-          AND (other.id <> t.id OR s.id <> t.settlement_id)
-      )
+      AND ${noOtherSettlement(organizationId)}
     ORDER BY g.granted_at DESC, g.id DESC
   `);
   const parsed = z.array(ownedReversalGrant).safeParse(rows);

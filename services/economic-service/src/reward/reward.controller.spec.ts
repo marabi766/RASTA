@@ -2989,6 +2989,79 @@ describe('reward module selection', () => {
       compensationPoints: -15,
     };
 
+    it('shows only verified reversal status before the first owned purchase grant', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const ruleIds = [reversedGrant.ruleId];
+      const evaluation = { ...frozenSource, sourceReference: orderId, ruleIds };
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue(evaluation);
+      const expected = {
+        ...owner,
+        grantId: null,
+        evaluation: 'EVALUATED',
+        outstandingRuleCount: 1,
+      };
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      const evidence = {
+        ...owner,
+        fullyReversed: true,
+        hasPendingCase: false,
+        grossMinor: credit,
+        reason: 'private',
+        reversalId,
+      };
+      tx.$queryRaw.mockResolvedValueOnce([evidence]);
+      const result = await lookup();
+      expect(result.headers['cache-control']).toBe('private, no-store');
+      expect(result.body).toStrictEqual({
+        ...expected,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+      });
+      expect(tx.$queryRaw.mock.calls[0]?.[0].values).toEqual(
+        expect.arrayContaining([owner.organizationId, owner.userId, orderId, ruleIds]),
+      );
+      tx.$queryRaw
+        .mockResolvedValueOnce([{ ...evidence, fullyReversed: false, hasPendingCase: true }])
+        .mockResolvedValueOnce([{ ...owner, ruleId: reversedGrant.ruleId, points: 15 }]);
+      await api('driver')
+        .post(lookupPath)
+        .query({ includeReservedPoints: 'true' })
+        .send({ orderId })
+        .expect(200, {
+          ...expected,
+          reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+          outstandingPoints: 15,
+        });
+      for (const rows of [
+        [],
+        [evidence, evidence],
+        [{ ...evidence, organizationId: tenantB }],
+        [{ ...evidence, userId: 'peer' }],
+        [{ ...evidence, hasPendingCase: null }],
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce(rows);
+        expect((await lookup()).body).toStrictEqual(expected);
+      }
+      tx.$queryRaw.mockClear();
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
+        ...evaluation,
+        ruleIds: [...ruleIds, ...ruleIds],
+      });
+      expect((await lookup()).body).toStrictEqual(expected);
+      // An issuer subject can equal a platform user ID without proving ownership.
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
+        ...evaluation,
+        subjectUserId: 'no-id',
+      });
+      await api('no-id')
+        .post(lookupPath)
+        .send({ orderId })
+        .expect(200, { ...expected, userId: 'no-id' });
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
     it('replays only the owned purchase link and posted points evidence in one read', async () => {
       harness = await start(profile('rewards'));
       const { api, db, enqueue, run } = harness;
