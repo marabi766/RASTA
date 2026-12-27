@@ -810,6 +810,46 @@ describe('inventory response binding', () => {
   });
 });
 
+describe.each([
+  { name: 'shipment list', read: () => fetchShipments(SESSION) },
+  { name: 'shipment detail', read: () => fetchShipment(SESSION, OUTGOING.id) },
+  { name: 'shipment tracking', read: () => fetchShipmentTracking(SESSION, OUTGOING.id, OUTGOING) },
+])('$name gateway failures', ({ read }) => {
+  it.each([
+    [200, { kind: 'MALFORMED' }],
+    [502, { kind: 'UNAVAILABLE', status: 502 }],
+    [401, { kind: 'UNAVAILABLE', status: 401 }],
+    [403, { kind: 'FORBIDDEN' }],
+    [404, { kind: 'NOT_FOUND' }],
+  ] as const)('handles unreadable JSON on HTTP %i', async (status, expected) => {
+    const correlationIds: (string | null)[] = [];
+    const result = await withFetch<unknown>(async (_url, init) => {
+      correlationIds.push(new Headers(init?.headers).get('x-correlation-id'));
+      return new Response('{"correlationId":"sample-untrusted-id","private":"sample', {
+        status,
+        headers: { 'content-type': 'application/json', 'x-correlation-id': 'sample-untrusted-id' },
+      });
+    }, read);
+    expect(correlationIds).toEqual([expect.stringMatching(/\S/)]);
+    expect(result).toStrictEqual(
+      expected.kind === 'FORBIDDEN' || expected.kind === 'NOT_FOUND'
+        ? expected
+        : { ...expected, correlationId: correlationIds[0] },
+    );
+  });
+
+  it('keeps transport failures retryable without exposing the cause', async () => {
+    const result = await withFetch<unknown>(async () => {
+      throw new TypeError('sample-private-transport-detail');
+    }, read);
+    expect(result).toStrictEqual({
+      kind: 'UNAVAILABLE',
+      status: 503,
+      correlationId: expect.any(String),
+    });
+  });
+});
+
 describe('what the service answers instead', () => {
   it.each([
     [403, 'FORBIDDEN'],

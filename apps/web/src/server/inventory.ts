@@ -7,7 +7,7 @@ import {
 } from '@/lib/inventory-commands';
 import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
-import { callGateway, GatewayRequestError } from './gateway';
+import { callGateway, GatewayOutcomeUnknownError, GatewayRequestError } from './gateway';
 import {
   NoActingOrganization,
   sessionAuthority,
@@ -309,6 +309,9 @@ async function read<S extends z.ZodTypeAny>(
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
+    if (error instanceof GatewayOutcomeUnknownError && error.reason === 'UNREADABLE_BODY') {
+      return { kind: 'MALFORMED', correlationId: error.correlationId };
+    }
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
       // inventory-service answers 404, never 403, for another organization's
