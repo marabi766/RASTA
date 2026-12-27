@@ -1,5 +1,10 @@
 import { Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
-import { DLQ_REASONS, type EventEnvelope, legacyParse } from '@rasta/contracts';
+import {
+  DLQ_REASONS,
+  type EventEnvelope,
+  insuranceIssuanceSignalSchema,
+  legacyParse,
+} from '@rasta/contracts';
 import {
   RastaError,
   WorkerBoundary,
@@ -17,6 +22,8 @@ import {
   type OutboxStopOptions,
 } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
+import type { RewardFixtureJournal } from '../reward/fixture-journal';
+import type { IssuanceFixture } from '../reward/issuance-dispatcher';
 import {
   RewardGrantError,
   RewardService,
@@ -175,6 +182,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
     private readonly prisma: PrismaService,
     private readonly rewards: RewardService,
     private readonly sources: SourceFacts,
+    private readonly issuance?: IssuanceFixture & { journal: RewardFixtureJournal },
   ) {
     // Never join the legacy group for module selection alone. Its retained
     // records also come from excluded domains.
@@ -200,10 +208,44 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
 
   handle(envelope: EventEnvelope): Promise<HandlerOutcome> {
     if (!this.consumer) return Promise.resolve('SKIPPED');
+    return this.run(() => this.process(envelope));
+  }
+
+  /** Explicit local transport only. Keep the authenticated caller's tenant.
+   * Never infer a SYSTEM principal from a signal or join the legacy group. */
+  handleIssuance(input: unknown, asOf: Date): Promise<HandlerOutcome> {
+    return this.run(async () => {
+      const signal = insuranceIssuanceSignalSchema.safeParse(input).data;
+      if (!signal || !(asOf instanceof Date) || !Number.isFinite(asOf.getTime())) {
+        throw new UnprocessableEventError(
+          DLQ_REASONS.VALIDATION_FAILED,
+          'Invalid insurance issuance delivery',
+        );
+      }
+      const fixture = this.issuance;
+      const result = await fixture?.journal.dispatchIssuance(signal, asOf, fixture);
+      if (!result) throw RastaError.internal('Issuance delivery was not committed');
+      if (result.status === 'REFUSED') {
+        if (result.reason === 'SOURCE_UNCONFIRMED') {
+          throw new UnprocessableEventError(
+            DLQ_REASONS.SOURCE_UNCONFIRMED,
+            'Unconfirmed insurance issuance',
+          );
+        }
+        if (result.reason === 'NO_ELIGIBLE_RULE') return 'SKIPPED';
+        if (result.reason === 'UPSTREAM_UNAVAILABLE')
+          throw RastaError.upstreamUnavailable('asset-service');
+        throw RastaError.internal('Issuance evaluation unavailable');
+      }
+      return result.status === 'REPLAY' ? 'SKIPPED' : undefined;
+    });
+  }
+
+  private run(deliver: () => Promise<HandlerOutcome>): Promise<HandlerOutcome> {
     return this.worker.run(() => {
       this.worker.assertActive();
       if (this.stopped) throw new WorkerAbandonedError();
-      return workerOperation(() => this.process(envelope));
+      return workerOperation(deliver);
     });
   }
 
