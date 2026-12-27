@@ -134,9 +134,9 @@ it('opens all own offers for an exact same-name choice and keeps that product wh
     ),
   );
   fireEvent.click(screen.getByText('بررسی پیشنهادهای سازمان پیش از ثبت پیشنهاد جدید'));
-  expect(offerLink(/PAD-A/)).toEqual(boundQuery(seller, { productId: first.id }));
+  expect(offerLink(/PAD-A/)).toEqual(boundQuery(seller, { productId: first.id, returnQ: 'لنت' }));
   const selected = offerLink(/PAD-B/);
-  expect(selected).toEqual(boundQuery(seller, { productId: second.id }));
+  expect(selected).toEqual(boundQuery(seller, { productId: second.id, returnQ: 'لنت' }));
   const older = { ...saved, id: 'OFR_0', status: 'DRAFT' };
   const reads = jest
     .mocked(callGateway)
