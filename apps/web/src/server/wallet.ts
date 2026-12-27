@@ -494,12 +494,12 @@ const topUpReferenceSchema = z.strictObject({
  * binds the reference to this reader and the original request on every read.
  * A reference can select a payment for inspection. It cannot settle the hold.
  */
-export async function fetchTopUpReference(
+export async function readTopUpReference(
   session: WebSession,
   walletId: string,
   submissionId: string,
   amountMinor: string,
-): Promise<string | undefined> {
+): Promise<ReadResult<string>> {
   const reader = financialReader(session);
   if (
     !reader ||
@@ -510,7 +510,7 @@ export async function fetchTopUpReference(
     !boundedPositiveMinor.safeParse(amountMinor).success ||
     !TOP_UP_SUBMISSION.test(submissionId)
   )
-    return undefined;
+    return { kind: 'FORBIDDEN' };
 
   try {
     const env = webServerEnv();
@@ -525,7 +525,8 @@ export async function fetchTopUpReference(
       },
     });
     const parsed = topUpReferenceSchema.safeParse(response.data);
-    if (!parsed.success) return undefined;
+    const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
+    if (!parsed.success) return malformed;
     const { paymentIntentId, referenceProof } = parsed.data;
     const expected = createHmac(topUpReceiptProof.algorithm, session.accessToken)
       .update(
@@ -543,12 +544,25 @@ export async function fetchTopUpReference(
       )
       .digest();
     return timingSafeEqual(Buffer.from(referenceProof, topUpReceiptProof.encoding), expected)
-      ? paymentIntentId
-      : undefined;
+      ? { kind: 'OK', data: paymentIntentId }
+      : malformed;
   } catch (error) {
-    if (error instanceof GatewayRequestError) return undefined;
-    throw error;
+    if (!(error instanceof GatewayRequestError)) throw error;
+    if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
+    if (error.status === 404) return { kind: 'NOT_FOUND' };
+    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
   }
+}
+
+/** The submit action can attach only a verified ID to its unconfirmed outcome. */
+export async function fetchTopUpReference(
+  session: WebSession,
+  walletId: string,
+  submissionId: string,
+  amountMinor: string,
+): Promise<string | undefined> {
+  const result = await readTopUpReference(session, walletId, submissionId, amountMinor);
+  return result.kind === 'OK' ? result.data : undefined;
 }
 
 const paymentId = seedIdSchema(ID_PREFIXES.payment);

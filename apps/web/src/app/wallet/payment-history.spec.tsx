@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { createHmac } from 'node:crypto';
+import { expectNotDisclosed } from '@rasta/testing';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -1296,9 +1297,12 @@ async function readHeldSnapshot(readAt: number): ReturnType<typeof restoreTopUp>
 }
 
 const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
+const retryReference = 'تلاش دوباره برای دریافت شناسهٔ پرداخت';
+const failedReference = 'دریافت شناسهٔ پرداخت درخواست پیشین ممکن نشد';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
 const exactRecheckLabel = 'بررسی دوبارهٔ وضعیت همین پرداخت';
 const referencePath = '/v1/wallets/WLT-A/top-up/reference';
+const lookupId = 'wallet-payment-lookup';
 
 it('does not send a reference lookup for an unauthorized reader or malformed hold', async () => {
   const key = mintSubmissionId(session());
@@ -1329,7 +1333,9 @@ it('does not send a reference lookup for an unauthorized reader or malformed hol
 function ownerReference(
   key: string | null,
   amount = payment.amountMinor,
-  owner: Partial<Pick<WebSession, 'subject' | 'accessToken' | 'organizationId'>> = {},
+  owner: Partial<Pick<WebSession, 'subject' | 'accessToken' | 'organizationId'>> & {
+    walletId?: string;
+  } = {},
 ): {
   paymentIntentId: string;
   referenceProof: string;
@@ -1344,7 +1350,7 @@ function ownerReference(
           actor.organizationId,
           'https://issuer.example',
           actor.subject,
-          wallet.id,
+          owner.walletId ?? wallet.id,
           key,
           exactId,
           amount,
@@ -1435,10 +1441,153 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
 
+it('retries a failed held reference by scoped GET until the owner returns a verified ID', async () => {
+  const before = await prepareHeldWallet();
+  const readAt = Date.now();
+  const held = await readHeldSnapshot(readAt);
+  if (held.kind !== 'HELD') throw new Error('expected a held top-up');
+  const ctx = pageContext(session());
+  referenceResponse = unavailable;
+  const down = await render({
+    ctx,
+    callback: 'success',
+    paymentIntentId: exactId,
+    paymentCursor: 'PAY-OLD',
+    providerReference: payment.providerReference,
+    amountMinor: '123',
+    release: 'stale',
+  });
+  const retry = historyTarget(down, retryReference, 'top-up');
+  expect(retry).toEqual({ ctx, paymentRefresh: 'true' });
+  referenceResponse = () => new Response('private-reference', { status: 200 });
+  const malformed = await render(retry);
+  const again = historyTarget(malformed, retryReference, 'top-up');
+  expect(again).toEqual({ ctx });
+  for (const html of [down, malformed]) {
+    expect(html).toContain(failedReference);
+    expect(html).not.toContain(exactId);
+    expect(html).not.toContain(lookupId);
+    expect(html).not.toMatch(/PRIVATE_CODE|private-reference/);
+  }
+
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  const recovered = await render(again);
+  expect(historyTarget(recovered, exactRecheckLabel)).toEqual({
+    ctx,
+    paymentId: exactId,
+    paymentRefresh: 'true',
+  });
+  expect(recovered).not.toContain(retryReference);
+  expect(recovered).not.toContain(failedReference);
+  expect(recovered).not.toContain(ownerReference(held.submissionId).referenceProof);
+  for (const html of [down, malformed, recovered]) {
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>افزایش موجودی نمایشی<\/button>/);
+    expect(html).not.toContain(creditPosted);
+  }
+  const reads = requests.slice(before);
+  const references = reads.filter(({ url }) => url.pathname === referencePath);
+  expect(references).toHaveLength(3);
+  for (const { init, url } of references) {
+    expect(url.search).toBe('');
+    expect(new Headers(init.headers).get('x-top-up-submission')).toBe(held.submissionId);
+  }
+  expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
+  expectReadOnlyRequests(reads);
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  expect(await readHeldSnapshot(readAt)).toEqual(held);
+});
+
+it('rejects a held reference retry after a role or organization switch', async () => {
+  const before = await prepareHeldWallet();
+  referenceResponse = unavailable;
+  const retry = historyTarget(await render(), retryReference, 'top-up');
+  expectReadOnlyRequests(requests.slice(before));
+  const after = requests.length;
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  jest.mocked(currentSession).mockResolvedValue(session('ORG-A', ['OPERATOR']));
+  const denied = await render(retry);
+  expect(requests).toHaveLength(after);
+  const switched = session('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  const stale = await render(retry);
+  for (const html of [denied, stale]) {
+    expect(html).not.toContain(retryReference);
+    expect(html).not.toContain(exactId);
+    expect(html).not.toContain(payment.amountMinor);
+    expect(html).not.toMatch(paymentActions);
+  }
+  expect(requests.slice(after).some(({ url }) => url.pathname.endsWith('/top-up/reference'))).toBe(
+    false,
+  );
+  expectReadOnlyRequests(requests.slice(after), switched);
+  expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+});
+
 it.each([
-  ['absent', () => new Response(null, { status: 404 })],
-  ['denied', (key: string | null) => Response.json(ownerReference(key), { status: 403 })],
+  { status: 200, walletId: 'WLT-B' },
+  { status: 403, walletId: wallet.id },
+])(
+  'stops a reference retry on rejected history ($status, $walletId)',
+  async ({ status, walletId }) => {
+    const before = await prepareHeldWallet();
+    referenceResponse = unavailable;
+    const retry = historyTarget(await render(), retryReference, 'top-up');
+    const row = { ...pending, walletId, amountMinor: '8765432109876543' };
+    historyResponse = () => Response.json({ items: [row] }, { status });
+    referenceResponse = (key) => Response.json(ownerReference(key));
+    const html = await render(retry);
+    expect(html).not.toContain(retryReference);
+    expect(html).not.toContain(lookupId);
+    expectNotDisclosed(html, [
+      exactId,
+      row.id,
+      'WLT-B',
+      row.providerReference,
+      row.amountMinor,
+      formatMoney(row.amountMinor),
+    ]);
+    const reads = requests.slice(before);
+    expect(reads.filter(({ url }) => url.pathname === referencePath)).toHaveLength(1);
+    expect(historySearches()).toHaveLength(2);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests(reads);
+    expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+  },
+);
+
+it.each([400, 401, 403, 404])(
+  'offers manual lookup only for an absent reference (%i)',
+  async (status) => {
+    const before = await prepareHeldWallet();
+    referenceResponse = (key) => Response.json(ownerReference(key), { status });
+    const html = await render({ ctx: pageContext(session()) });
+    expect(html.includes(lookupId)).toBe(status === 404);
+    expect(html).not.toContain(retryReference);
+    expect(html).not.toContain(failedReference);
+    expect(html).not.toContain(exactId);
+    expect(html).toContain(recheckLabel);
+    expect(requests.slice(before).filter(({ url }) => url.pathname === referencePath)).toHaveLength(
+      1,
+    );
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests(requests.slice(before));
+    expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+  },
+);
+
+it.each([
+  ['empty', () => new Response(null, { status: 204 })],
+  ['timed out', () => new Response(null, { status: 408 })],
+  ['rate limited', () => new Response(null, { status: 429 })],
   ['another submission', () => Response.json(ownerReference('another-key'))],
+  [
+    'another wallet',
+    (key: string | null) =>
+      Response.json(ownerReference(key, payment.amountMinor, { walletId: 'WLT-B' })),
+  ],
   [
     'another owner',
     (key: string | null) =>
@@ -1490,8 +1639,14 @@ it.each([
   expect(html).not.toContain(exactId);
   expect(html).not.toContain(creditPosted);
   expect(html).not.toContain(exactRecheckLabel);
+  expect(html).toContain(failedReference);
+  expect(html).toContain(retryReference);
+  expect(html).not.toContain(lookupId);
+  expect(html).not.toMatch(/WLT-B|ORG-B|USR-2|other-session|another-key/);
   expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
   expectReadOnlyRequests(requests.slice(before));
+  expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
 });
 
 it('drops the reference on denied history or detail without exposing or settling the payment', async () => {
@@ -1630,8 +1785,6 @@ it('rechecks the held notice without a selection and fails closed on loss of acc
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
   expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
 });
-
-const lookupId = 'wallet-payment-lookup';
 
 function paymentLookupForm(html: string): string {
   return html.match(/<form[^>]*id="wallet-payment-lookup"[^>]*>.*?<\/form>/s)?.[0] ?? '';
