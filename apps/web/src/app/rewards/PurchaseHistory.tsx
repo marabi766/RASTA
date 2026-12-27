@@ -1,7 +1,7 @@
 'use client';
 
 import { unstable_rethrow } from 'next/navigation';
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
@@ -23,12 +23,35 @@ function points(value: string): string {
 }
 
 type HistoryPage = Extract<PurchaseHistoryResult, { kind: 'page' }>;
-type HistoryItem = HistoryPage['items'][number];
+type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
+type HistoryItem = Pick<HistoryPage['items'][number], 'suffix' | 'refreshRef'> & {
+  statement: PurchaseStatementResult | 'loading';
+  previous: Totals | null;
+};
+type LoadedPage = Omit<HistoryPage, 'items'> & {
+  items: HistoryItem[];
+  trail: readonly string[];
+  checking?: 'row' | 'page';
+};
 type HistoryState =
-  | (HistoryPage & { trail: readonly string[] })
+  | LoadedPage
   | { kind: 'unavailable'; trail: readonly string[] }
   | { kind: 'loading' | 'stale' | 'forbidden' | SessionRefusal };
-type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
+
+function checkStatus({ checking, items }: LoadedPage): string {
+  if (checking === 'row') return 'در حال بررسی یک سفارش…';
+  if (checking === 'page') {
+    const remaining = items.filter(({ statement }) => statement === 'loading').length;
+    return `در حال بررسی صورت‌حساب‌ها… ${toPersianDigits(String(remaining))} صورت‌حساب باقی مانده است. با تغییر یا بارگیری دوبارهٔ صفحه، بررسی متوقف می‌شود.`;
+  }
+  const checked = items.filter(({ previous }) => previous !== null);
+  if (!checked.length)
+    return 'برای دیدن اصلاحات تازه، صورت‌حساب هر سفارش را با آخرین دریافت موفق آن مقایسه کنید.';
+  const compared = checked.filter(
+    ({ statement }) => statement !== 'loading' && statement.kind === 'found',
+  ).length;
+  return `از ${toPersianDigits(String(checked.length))} سفارش بررسی‌شده، ${toPersianDigits(String(compared))} صورت‌حساب با آخرین دریافت موفق مقایسه شد.`;
+}
 
 const fields = [
   ['originalPoints', 'امتیاز اولیه'],
@@ -44,6 +67,9 @@ function StatementPoints({
   previous: Totals | null;
 }): React.JSX.Element {
   const heading = useId();
+  const deduction = previous
+    ? BigInt(previous.compensationPoints) - BigInt(totals.compensationPoints)
+    : 0n;
   const changes =
     previous &&
     fields.map(([field, label]) => ({
@@ -67,6 +93,9 @@ function StatementPoints({
           <p id={heading} className="font-bold">
             تغییر امتیازها از آخرین دریافت موفق
           </p>
+          {deduction > 0n && (
+            <p>بابت اصلاح این سفارش، {points(deduction.toString())} امتیاز آزمایشی کسر شده است.</p>
+          )}
           {changes.every(({ change }) => change === 0n) && (
             <p>امتیازهای این سفارش تغییری نکرده‌اند.</p>
           )}
@@ -98,21 +127,9 @@ function HistoryRow({
   item: HistoryItem;
   position: number;
   busy: boolean;
-  refresh: (ref: string) => Promise<PurchaseStatementResult>;
+  refresh: () => void;
 }): React.JSX.Element {
-  const [statement, setStatement] = useState<PurchaseStatementResult | 'loading'>({
-    kind: 'found',
-    totals: item,
-  });
-  const [previous, setPrevious] = useState<Totals | null>(null);
-
-  async function update(): Promise<void> {
-    // The initial row is the first successful read. Retries keep the last successful totals.
-    if (statement !== 'loading' && statement.kind === 'found') setPrevious(statement.totals);
-    setStatement('loading');
-    setStatement(await refresh(item.refreshRef));
-  }
-
+  const { statement, previous } = item;
   const label =
     statement !== 'loading' && statement.kind === 'unavailable'
       ? 'تلاش دوباره'
@@ -120,7 +137,8 @@ function HistoryRow({
   return (
     <li className="space-y-2 border-t pt-2">
       <strong>
-        پایان شناسهٔ سفارش <bdi dir="ltr">{item.suffix}</bdi>
+        ردیف {toPersianDigits(String(position))} · پایان شناسهٔ سفارش{' '}
+        <bdi dir="ltr">{item.suffix}</bdi>
       </strong>
       <div role="status" aria-atomic="true">
         {statement === 'loading' ? (
@@ -139,7 +157,7 @@ function HistoryRow({
         className="min-h-11"
         disabled={busy}
         aria-label={label + ' برای سفارش ردیف ' + toPersianDigits(String(position))}
-        onClick={() => void update()}
+        onClick={refresh}
       >
         {label}
       </Button>
@@ -157,7 +175,15 @@ export function PurchaseHistory({
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
 }): React.JSX.Element {
   const [result, setResult] = useState<HistoryState | null>(null);
-  const [busy, setBusy] = useState(false);
+  const active = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      active.current = null;
+    },
+    [],
+  );
+
+  const page = result?.kind === 'page' ? result : null;
 
   function historyForm(): FormData {
     const form = new FormData();
@@ -166,29 +192,61 @@ export function PurchaseHistory({
     return form;
   }
 
-  async function refresh(ref: string): Promise<PurchaseStatementResult> {
-    setBusy(true);
+  async function refresh(
+    ref: string,
+  ): Promise<Awaited<ReturnType<typeof submitPurchaseStatementRefresh>>> {
     const form = historyForm();
     form.set('refreshRef', ref);
     try {
-      const statement = await submitPurchaseStatementRefresh(form);
-      if (statement.kind === 'REFUSED') {
-        setResult({ kind: statement.reason });
-        return { kind: 'forbidden' };
-      }
-      if (statement.kind === 'forbidden') setResult({ kind: 'forbidden' });
-      if (statement.kind === 'invalid') setResult({ kind: 'stale' });
-      return statement;
+      return await submitPurchaseStatementRefresh(form);
     } catch (error) {
       unstable_rethrow(error);
       return { kind: 'unavailable' };
-    } finally {
-      setBusy(false);
     }
+  }
+
+  async function recheck(targets: readonly HistoryItem[], checking: 'row' | 'page'): Promise<void> {
+    if (!page || active.current || !targets.length) return;
+    const operation = Symbol();
+    active.current = operation;
+    let items = page.items.map<HistoryItem>((item) => {
+      if (!targets.includes(item)) return item;
+      const { statement, previous } = item;
+      return {
+        ...item,
+        statement: 'loading',
+        previous:
+          statement !== 'loading' && statement.kind === 'found' ? statement.totals : previous,
+      };
+    });
+    // The server caps one page at five signed rows. Never follow a continuation here.
+    for (const target of targets) {
+      setResult({ ...page, items, checking });
+      const statement = await refresh(target.refreshRef);
+      if (active.current !== operation) return;
+      if (
+        statement.kind === 'REFUSED' ||
+        statement.kind === 'forbidden' ||
+        statement.kind === 'invalid'
+      ) {
+        active.current = null;
+        const reason = statement.kind === 'REFUSED' ? statement.reason : statement.kind;
+        setResult({ kind: reason === 'invalid' ? 'stale' : reason });
+        return;
+      }
+      items = items.map((item) =>
+        item.refreshRef === target.refreshRef ? { ...item, statement } : item,
+      );
+    }
+    active.current = null;
+    setResult({ ...page, items });
   }
 
   // Each step holds only the opaque continuation into that page. Page one has no steps.
   async function load(trail: readonly string[] = []): Promise<void> {
+    // Navigating or reloading supersedes any remaining reads for the old page.
+    const operation = Symbol();
+    active.current = operation;
     setResult({ kind: 'loading' });
     const continuation = trail.at(-1);
     const form = historyForm();
@@ -200,12 +258,28 @@ export function PurchaseHistory({
       unstable_rethrow(error);
       response = { kind: 'unavailable' };
     }
-    if (response.kind === 'page') setResult({ ...response, trail });
-    else if (response.kind === 'unavailable') setResult({ kind: 'unavailable', trail });
+    if (active.current !== operation) return;
+    active.current = null;
+    if (response.kind === 'page') {
+      setResult({
+        ...response,
+        trail,
+        items: response.items.map(({ suffix, refreshRef, ...totals }) => ({
+          suffix,
+          refreshRef,
+          statement: { kind: 'found', totals },
+          previous: null,
+        })),
+      });
+    } else if (response.kind === 'unavailable') setResult({ kind: 'unavailable', trail });
     else setResult({ kind: response.kind });
   }
 
-  const page = result?.kind === 'page' ? result : null;
+  const navigationLocked = page?.checking === 'row';
+  const failed =
+    page?.items.filter(
+      ({ statement }) => statement !== 'loading' && statement.kind === 'unavailable',
+    ) ?? [];
   const next = page?.next;
   const currentTrail = result?.kind === 'unavailable' ? result.trail : page?.trail;
   const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
@@ -230,14 +304,42 @@ export function PurchaseHistory({
               ? `${toPersianDigits(String(page.items.length))} سفارش در این صفحه`
               : 'سفارش آزمایشی ثبت نشده است.'}
           </p>
+          {page.items.length > 0 && (
+            <>
+              <p role="status">{checkStatus(page)}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  tone="secondary"
+                  className="min-h-11"
+                  disabled={!!page.checking}
+                  onClick={() => void recheck(page.items, 'page')}
+                >
+                  بررسی دوبارهٔ صورت‌حساب‌های این صفحه
+                </Button>
+                {failed.length > 0 && (
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    className="min-h-11"
+                    disabled={!!page.checking}
+                    onClick={() => void recheck(failed, 'page')}
+                  >
+                    تلاش دوباره فقط برای {toPersianDigits(String(failed.length))} صورت‌حساب
+                    دریافت‌نشده
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
           <ol className="space-y-3">
             {page.items.map((item, index) => (
               <HistoryRow
                 key={item.refreshRef}
                 item={item}
                 position={index + 1}
-                busy={busy}
-                refresh={refresh}
+                busy={!!page.checking}
+                refresh={() => void recheck([item], 'row')}
               />
             ))}
           </ol>
@@ -254,7 +356,7 @@ export function PurchaseHistory({
                 type="button"
                 tone="secondary"
                 className="min-h-11"
-                disabled={busy}
+                disabled={navigationLocked}
                 onClick={() => void load(page.trail.slice(0, -1))}
               >
                 صفحهٔ قبلی خریدها
@@ -264,7 +366,7 @@ export function PurchaseHistory({
               <Button
                 type="button"
                 className="min-h-11"
-                disabled={busy}
+                disabled={navigationLocked}
                 onClick={() => void load([...page.trail, next])}
               >
                 صفحهٔ بعدی خریدها
@@ -275,7 +377,7 @@ export function PurchaseHistory({
                 type="button"
                 tone={page ? 'secondary' : 'primary'}
                 className="min-h-11"
-                disabled={busy}
+                disabled={navigationLocked}
                 onClick={() => void load(currentTrail)}
               >
                 {page ? 'به‌روزرسانی خریدهای این صفحه' : 'تلاش دوباره'}
@@ -286,7 +388,7 @@ export function PurchaseHistory({
                 type="button"
                 tone="secondary"
                 className="min-h-11"
-                disabled={busy}
+                disabled={navigationLocked}
                 onClick={() => void load()}
               >
                 {result ? 'نمایش از ابتدا' : 'نمایش سابقهٔ آزمایشی خرید'}
