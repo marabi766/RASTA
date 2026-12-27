@@ -58,6 +58,8 @@ jest.mock('@/server/gateway', () => ({
   callGateway: (...args: unknown[]) => mockCallGateway(...args),
 }));
 
+const directoryRetryLabel = 'تلاش دوباره برای دریافت فهرست تأمین‌کنندگان';
+
 const SUPPLIER: SupplierSummary = {
   id: 'SUP_1',
   organizationId: 'ORG_OWNER',
@@ -307,19 +309,21 @@ describe('the supplier directory', () => {
   it('renders a refusal as no access', () => {
     render(<SuppliersScreen result={{ kind: 'FORBIDDEN' }} query={{ context: TEST_CONTEXT }} />);
     expect(screen.getByText('فهرست تأمین‌کنندگان در اختیار شما نیست.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: directoryRetryLabel })).toBeNull();
   });
 
   it.each([
     { kind: 'UNAVAILABLE', status: 503, correlationId: 'corr-1' },
     { kind: 'MALFORMED', correlationId: 'corr-1' },
-  ] as const)(
-    'renders a degraded read ($kind) with the correlation id and fixed text',
-    (result) => {
-      render(<SuppliersScreen result={result} query={{ context: TEST_CONTEXT }} />);
-      expect(screen.getByText(/فهرست تأمین‌کنندگان خوانده نشد/)).toBeInTheDocument();
-      expect(screen.getByText(/corr-1/)).toBeInTheDocument();
-    },
-  );
+  ] as const)('offers a clean directory retry and correlation id after $kind', (result) => {
+    render(<SuppliersScreen result={result} query={{ context: TEST_CONTEXT }} />);
+    expect(screen.getByText(/فهرست تأمین‌کنندگان خوانده نشد/)).toBeInTheDocument();
+    expect(screen.getByText(/corr-1/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: directoryRetryLabel })).toHaveAttribute(
+      'href',
+      '/suppliers',
+    );
+  });
 
   // One test per state: each axe run gets the whole default timeout to
   // itself, rather than sharing one 5 s budget across every state (main red
@@ -622,6 +626,8 @@ describe('supplier reads from the response to the page', () => {
     const filters = 'status=ACTIVE&capability=WORKSHOP_SERVICE';
     const selection = `${filters}&cursor=SUP_prev-1`;
     const directoryPath = '/v1/suppliers?limit=20';
+    const selectedDirectoryPath = `${directoryPath}&${selection}`;
+    const junk = '&returnTo=//invalid.test&flash=ignored&limit=1&organizationId=ORG_OTHER';
     const returnLabel = 'بازگشت به فهرست تأمین‌کنندگان';
     const detailPath = '/v1/suppliers/SUP_1';
     const performancePath = `${detailPath}/performance`;
@@ -631,13 +637,13 @@ describe('supplier reads from the response to the page', () => {
       mockReadUnresolved.mockReset().mockResolvedValue({ kind: 'NONE' });
     });
 
-    async function readDirectory(
-      href: string,
-      items: SupplierSummary[],
-    ): Promise<React.ReactElement> {
-      const url = new URL(href, window.location.origin);
-      mockCurrentSession.mockResolvedValueOnce(platform);
+    function queueDirectory(items: SupplierSummary[]): void {
       mockCallGateway.mockResolvedValueOnce({ data: { items, hasMore: false, nextCursor: null } });
+    }
+
+    async function readDirectory(href: string, viewer = owner): Promise<React.ReactElement> {
+      const url = new URL(href, window.location.origin);
+      mockCurrentSession.mockResolvedValueOnce(viewer);
       const page: React.ReactElement<{ children: React.ReactNode }> = await SuppliersPage({
         searchParams: Promise.resolve(parseQuery(url.search.slice(1))),
       });
@@ -689,8 +695,8 @@ describe('supplier reads from the response to the page', () => {
     it('round-trips an authorized filtered directory and resets only the empty page cursor', async () => {
       const other = { ...SUPPLIER, organizationId: switched.organizationId };
       const state = `${selection}&ctx=${pageContext(platform)}`;
-      const junk = '&returnTo=//invalid.test&flash=ignored&limit=1&organizationId=ORG_OTHER';
-      const directory = render(await readDirectory(`/suppliers?${state}${junk}`, [other]));
+      queueDirectory([other]);
+      const directory = render(await readDirectory(`/suppliers?${state}${junk}`, platform));
       const record = screen.getByRole<HTMLAnchorElement>('link', { name: other.displayName });
       expect(record).toHaveAttribute('href', `/suppliers/SUP_1?${state}`);
       directory.unmount();
@@ -702,15 +708,15 @@ describe('supplier reads from the response to the page', () => {
       expect(back).toHaveAttribute('href', `/suppliers?${state}`);
       detail.unmount();
 
-      render(await readDirectory(back.href, []));
+      queueDirectory([]);
+      render(await readDirectory(back.href, platform));
       expect(screen.getByText('در این صفحه تأمین‌کننده‌ای نیست')).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
         'href',
         `/suppliers?${filters}&ctx=${pageContext(platform)}`,
       );
       expect(screen.queryByRole('link', { name: 'صفحه‌ی بعد' })).toBeNull();
-      const request = `${directoryPath}&${selection}`;
-      expectOwnerReads(request, detailPath, request);
+      expectOwnerReads(selectedDirectoryPath, detailPath, selectedDirectoryPath);
     });
 
     it.each([
@@ -726,7 +732,8 @@ describe('supplier reads from the response to the page', () => {
     ])('sanitizes directory state on both routes for case %#', async (input, safe) => {
       const ctx = `ctx=${pageContext(platform)}`;
       const query = `?${input}&${ctx}&returnTo=https://invalid.test`;
-      const directory = render(await readDirectory('/suppliers' + query, [SUPPLIER]));
+      queueDirectory([SUPPLIER]);
+      const directory = render(await readDirectory('/suppliers' + query, platform));
       expect(screen.getByRole('link', { name: SUPPLIER.displayName })).toHaveAttribute(
         'href',
         `/suppliers/SUP_1?${safe ? safe + '&' : ''}${ctx}`,
@@ -769,38 +776,121 @@ describe('supplier reads from the response to the page', () => {
       return href;
     }
 
+    async function expectRecoveredDetail(
+      href: string,
+      status: 'MEASURED' | 'UNAVAILABLE',
+    ): Promise<void> {
+      const data =
+        status === 'MEASURED'
+          ? measured
+          : {
+              supplierId: SUPPLIER.id,
+              organizationId: owner.organizationId,
+              status,
+              reason: 'INSUFFICIENT_DATA',
+            };
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE }).mockResolvedValueOnce({ data });
+      render(await readPage(href));
+
+      expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+      if (status === 'MEASURED') {
+        expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
+        expect(panel().getByText('۱۷ سفارش واجد شرایط')).toBeInTheDocument();
+        expect(panel().getByText(/۱۲ نمونه/)).toBeInTheDocument();
+      } else {
+        expect(panel().getByText(/تعداد سفارش‌های واجد شرایط.*کافی نیست/)).toBeInTheDocument();
+        expect(panel().queryByRole('progressbar')).toBeNull();
+        expect(panel().queryByText(/[0-9۰-۹]|نمونه/)).toBeNull();
+      }
+    }
+
     it.each(['MEASURED', 'UNAVAILABLE'] as const)(
       'recovers the selected detail after a 503 with %s performance',
       async (status) => {
-        const href = await failedDetailRead();
-        const data =
-          status === 'MEASURED'
-            ? measured
-            : {
-                supplierId: SUPPLIER.id,
-                organizationId: owner.organizationId,
-                status,
-                reason: 'INSUFFICIENT_DATA',
-              };
-        mockCallGateway
-          .mockResolvedValueOnce({ data: DETAIL_WIRE })
-          .mockResolvedValueOnce({ data });
-        render(await readPage(href));
-
+        await expectRecoveredDetail(await failedDetailRead(), status);
         expectOwnerReads(detailPath, detailPath, performancePath);
-        expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
-        expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
-        if (status === 'MEASURED') {
-          expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
-          expect(panel().getByText('۱۷ سفارش واجد شرایط')).toBeInTheDocument();
-          expect(panel().getByText(/۱۲ نمونه/)).toBeInTheDocument();
-        } else {
-          expect(panel().getByText(/تعداد سفارش‌های واجد شرایط.*کافی نیست/)).toBeInTheDocument();
-          expect(panel().queryByRole('progressbar')).toBeNull();
-          expect(panel().queryByText(/۹۲٫۴۰|نمونه/)).toBeNull();
-        }
       },
     );
+
+    async function failedDirectoryRead(kind: 'UNAVAILABLE' | 'MALFORMED'): Promise<string> {
+      const correlationId = 'corr-directory';
+      if (kind === 'UNAVAILABLE') {
+        mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, correlationId));
+      } else {
+        // A missing hasMore invalidates the entire page, including its cursor and rows.
+        mockCallGateway.mockResolvedValueOnce({
+          data: { items: [SUPPLIER], nextCursor: 'untrusted-cursor' },
+          correlationId,
+        });
+      }
+      const path = `/suppliers?${selection}&ctx=${pageContext(owner)}`;
+      const view = render(await readDirectory(path + junk));
+      expect(screen.getByRole('alert')).toHaveTextContent(correlationId);
+      expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
+      expect(screen.queryByRole('link', { name: 'صفحه‌ی بعد' })).toBeNull();
+      const retry = screen.getByRole<HTMLAnchorElement>('link', { name: directoryRetryLabel });
+      expect(retry).toHaveAttribute('href', path);
+      expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+      view.unmount();
+      return retry.href;
+    }
+
+    it.each([
+      ['UNAVAILABLE', 'MEASURED'],
+      ['MALFORMED', 'UNAVAILABLE'],
+    ] as const)(
+      'retries the same %s directory page and opens the owner record with %s performance',
+      async (failure, status) => {
+        const href = await failedDirectoryRead(failure);
+        queueDirectory([SUPPLIER]);
+        const directory = render(await readDirectory(href));
+        expectOwnerReads(selectedDirectoryPath, selectedDirectoryPath);
+        expect(screen.queryByRole('link', { name: directoryRetryLabel })).toBeNull();
+        expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+        expect(screen.getByRole('link', { name: 'فعال', current: 'page' })).toBeInTheDocument();
+        expect(
+          screen.getByRole('link', { name: 'خدمات تعمیرگاهی', current: 'page' }),
+        ).toBeInTheDocument();
+        const record = screen.getByRole<HTMLAnchorElement>('link', { name: SUPPLIER.displayName });
+        expect(record).toHaveAttribute(
+          'href',
+          `/suppliers/SUP_1?${selection}&ctx=${pageContext(owner)}`,
+        );
+        directory.unmount();
+
+        await expectRecoveredDetail(record.href, status);
+        expectOwnerReads(selectedDirectoryPath, selectedDirectoryPath, detailPath, performancePath);
+        expect(screen.getByRole<HTMLAnchorElement>('link', { name: returnLabel }).href).toBe(href);
+      },
+    );
+
+    it.each([401, 403, 404])('stops a directory retry after %i', async (status) => {
+      const href = await failedDirectoryRead('UNAVAILABLE');
+      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-denied'));
+      render(await readDirectory(href));
+      expectOwnerReads(selectedDirectoryPath, selectedDirectoryPath);
+      expect(screen.queryByRole('link', { name: directoryRetryLabel })).toBeNull();
+      expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
+      expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+    });
+
+    it('drops the previous selection and owner link on a directory retry after switching organizations', async () => {
+      const href = await failedDirectoryRead('MALFORMED');
+      queueDirectory([SUPPLIER]);
+      render(await readDirectory(href, switched));
+      expect(mockCallGateway).toHaveBeenCalledTimes(2);
+      expect(mockCallGateway).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          path: directoryPath,
+          credential: expect.objectContaining({ organizationId: switched.organizationId }),
+        }),
+      );
+      expect(screen.getByText(SUPPLIER.displayName)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: SUPPLIER.displayName })).toBeNull();
+      expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+    });
 
     it.each([401, 403, 404])(
       'withholds the record and pending controls after %i',
