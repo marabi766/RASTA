@@ -161,6 +161,26 @@ function changeWithoutInventory(): { format: string; source: string; modules: Pr
   };
 }
 
+async function openProvincePlanner(page: Page): Promise<{
+  inventory: Locator;
+  returns: Locator;
+  insurance: Locator;
+  comparison: Locator;
+  link: Locator;
+}> {
+  await installLayoutSession(page.context(), 'platform');
+  trackBrowserErrors(page);
+  expect((await page.goto('/platform'))?.status()).toBe(200);
+  await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
+  return {
+    inventory: page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' }),
+    returns: page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' }),
+    insurance: page.getByRole('checkbox', { name: 'بیمه' }),
+    comparison: page.getByRole('region', { name: 'مقایسه با وضعیت فعلی' }),
+    link: page.getByRole('link', { name: 'دریافت فایل طرح' }),
+  };
+}
+
 // A fixture pin must match the configured province. A plan is a download,
 // never a server action or a modification to the currently enabled modules.
 if (fullProfile) {
@@ -228,30 +248,75 @@ if (fullProfile) {
         expect(requests).toEqual([]);
         expect(browserErrors.get(page)).toEqual([]);
       });
-      test('checks dependencies and exports the selected change', async ({ context, page }) => {
-        await installLayoutSession(context, 'platform');
-        trackBrowserErrors(page);
-        const response = await page.goto('/platform');
-        expect(response?.status()).toBe(200);
-        await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
-        const inventory = page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' });
-        const returns = page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' });
-        const link = page.getByRole('link', { name: 'دریافت فایل طرح' });
-        await inventory.uncheck();
-        await expect(link).toHaveCount(0);
-        await expect(page.getByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeVisible();
-        await returns.uncheck();
+      test('checks dependencies and exports the selected change', async ({ page }) => {
+        const { inventory, returns, insurance, comparison, link } = await openProvincePlanner(page);
+        const warning = comparison.getByRole('alert');
+        const reset = page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' });
+        const expectOriginal = async (): Promise<void> => {
+          await expect(warning).toHaveCount(0);
+          await expect(inventory).toBeChecked();
+          await expect(returns).toBeChecked();
+          await expect(insurance).toBeChecked();
+          await expect(link).toHaveCount(0);
+          await expect(reset).toBeDisabled();
+        };
+
+        // Start with an exportable draft so the warning must suppress an existing link.
+        await insurance.uncheck();
         await expect(link).toBeVisible();
-        const size = await pageOverflow(page);
-        expect(Math.max(size.body, size.html)).toBeLessThanOrEqual(size.innerWidth);
-        const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
-        expect(download.suggestedFilename()).toBe('rasta-province-change.json');
-        const raw = await readFile(await download.path(), 'utf8');
-        expect(JSON.parse(raw)).toEqual(changeWithoutInventory());
-        await page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }).click();
+        await inventory.click();
+        await expect(comparison).toBeFocused();
+        await expect(warning).toContainText('حذف «مدیریت موجودی انبار» از پیش‌نویس؟');
+        await expect(warning.getByRole('listitem')).toHaveText(['حمل مرجوعی قطعات']);
         await expect(inventory).toBeChecked();
         await expect(returns).toBeChecked();
         await expect(link).toHaveCount(0);
+        await expectRtlLayout(page, width);
+        await warning.getByRole('button', { name: 'انصراف' }).click();
+        await expect(inventory).toBeFocused();
+        await expect(warning).toHaveCount(0);
+        await expect(insurance).not.toBeChecked();
+        await expect(link).toBeVisible();
+
+        await insurance.check();
+        await expectOriginal();
+
+        await inventory.click();
+        await warning.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' }).click();
+        await expect(warning).toHaveCount(0);
+        await expect(inventory).not.toBeChecked();
+        await expect(returns).not.toBeChecked();
+        await expect(link).toBeVisible();
+        await expectRtlLayout(page, width);
+        const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+        expect(download.suggestedFilename()).toBe('rasta-province-change.json');
+        const raw = await readFile(await download.path(), 'utf8');
+        expect(raw).toBe(JSON.stringify(changeWithoutInventory()));
+        await reset.click();
+        await expectOriginal();
+        expect(browserErrors.get(page)).toEqual([]);
+      });
+
+      test('adds missing prerequisites without discarding other changes', async ({ page }) => {
+        const { inventory, returns, insurance, comparison, link } = await openProvincePlanner(page);
+        const add = comparison.getByRole('button', { name: 'افزودن پیش‌نیازها' });
+        await insurance.uncheck();
+        await returns.uncheck();
+        await inventory.uncheck();
+        await expect(link).toBeVisible();
+
+        await returns.check();
+        await expect(inventory).not.toBeChecked();
+        await expect(comparison.getByRole('status')).toContainText('مدیریت موجودی انبار');
+        await expect(link).toHaveCount(0);
+        await expect(add).toBeVisible();
+        await expectRtlLayout(page, width);
+        await add.click();
+        await expect(inventory).toBeChecked();
+        await expect(returns).toBeChecked();
+        await expect(insurance).not.toBeChecked();
+        await expect(add).toHaveCount(0);
+        await expect(link).toBeVisible();
         expect(browserErrors.get(page)).toEqual([]);
       });
     });
@@ -399,16 +464,10 @@ for (const width of [390, 1280]) {
         context,
         page,
       }) => {
-        await installLayoutSession(context, 'platform');
-        trackBrowserErrors(page);
-        expect((await page.goto('/platform'))?.status()).toBe(200);
-        await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
+        const { inventory, returns, comparison, link } = await openProvincePlanner(page);
         const review = page.getByRole('region', { name: 'بررسی فایل طرح' });
         const picker = review.getByLabel('انتخاب فایل طرح');
         const preview = review.getByRole('button', { name: 'پیش‌نمایش طرح فایل' });
-        const inventory = page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' });
-        const returns = page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' });
-        const link = page.getByRole('link', { name: 'دریافت فایل طرح' });
         await expect(review).toBeVisible();
 
         // After hydration even a GET could disclose the file. Block and count all traffic
@@ -456,7 +515,7 @@ for (const width of [390, 1280]) {
         await expectOriginal();
         await expectRtlLayout(page, width);
         await preview.click();
-        await expect(page.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toBeFocused();
+        await expect(comparison).toBeFocused();
         await expect(preview).toHaveCount(0);
         await expect(inventory).not.toBeChecked();
         await expect(returns).not.toBeChecked();
