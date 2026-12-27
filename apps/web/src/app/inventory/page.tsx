@@ -40,6 +40,7 @@ import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
+import { readStockFocus } from '@/app/marketplace/offers/stock-focus';
 import { readShipmentOrder, shipmentOrderTag } from '@/app/orders/[id]/OrderDetailScreen';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
 import {
@@ -86,12 +87,22 @@ export default async function InventoryPage({
 
   const { kind, params } = await pageParamsWithContext(session, searchParams);
   const preparing = params.shipmentOrder !== undefined;
+  const { stockFocus } = params;
+  const rejected =
+    kind === 'rejected' ||
+    (stockFocus !== undefined &&
+      (preparing ||
+        typeof stockFocus !== 'string' ||
+        typeof params.productId !== 'string' ||
+        readStockFocus(session, stockFocus)?.productId !== params.productId));
   let description: string;
   let content: React.JSX.Element;
-  if (kind === 'rejected') {
+  if (rejected) {
     // A rejected link must never fall through to the active organization's reads or forms.
     description =
-      'این پیوند برای سازمان فعلی معتبر نیست. فهرست انبارهای سازمان فعلی را دوباره باز کنید.';
+      kind === 'rejected'
+        ? 'این پیوند برای سازمان فعلی معتبر نیست. فهرست انبارهای سازمان فعلی را دوباره باز کنید.'
+        : 'پیوند بررسی موجودی معتبر نیست. از فهرست پیشنهادهای فروش دوباره شروع کنید.';
     content = (
       <InventoryScreen
         warehouses={{ kind: 'FORBIDDEN' }}
@@ -104,7 +115,7 @@ export default async function InventoryPage({
     content = await prepareShipment(session, params);
   } else {
     description = 'انبارهای این سازمان و موجودی هر کالا: موجود، رزروشده و قابل‌استفاده.';
-    content = await inventoryOverview(session, params);
+    content = await inventoryOverview(session, params, stockFocus);
   }
   return (
     <AppShell
@@ -118,10 +129,10 @@ export default async function InventoryPage({
       sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
     >
       <PageHeader
-        title={preparing ? 'آماده‌سازی محموله' : 'انبار'}
+        title={preparing && !rejected ? 'آماده‌سازی محموله' : 'انبار'}
         description={description}
         actions={
-          kind === 'rejected' && (
+          rejected && (
             <ButtonLink href="/inventory" tone="quiet">
               بازگشت به فهرست انبارها
             </ButtonLink>
@@ -348,6 +359,7 @@ async function shipmentStockPreview(
 async function inventoryOverview(
   session: WebSession,
   params: PageParams,
+  stockFocus?: string,
 ): Promise<React.JSX.Element> {
   const chosen = one(params.warehouse);
   const { side, sides } = shipmentFilter(session, params.side);
@@ -361,6 +373,7 @@ async function inventoryOverview(
     // A malformed or repeated product must never open unrelated stock.
     warehouse: !invalidProduct && isWarehouseId(chosen) ? chosen : undefined,
     productId: invalidProduct ? undefined : productId,
+    stockFocus,
     warehouseCursor: one(params.wcursor),
     cursor: productId === undefined ? one(params.cursor) : undefined,
     movementCursor: one(params.mcursor),
