@@ -271,6 +271,17 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     readIssuances(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.issuances);
     },
+    saveIssuance(organizationId, advance) {
+      return update(
+        organizationId,
+        (row) => {
+          if (row.pending !== null) return null;
+          const issuances = advance(row);
+          return issuances ? { ...row, issuances } : null;
+        },
+        'immediate',
+      );
+    },
     create(organizationId, pending, expectEmpty) {
       return update(organizationId, (row) => {
         if (row.pending !== null || !pending) return null;

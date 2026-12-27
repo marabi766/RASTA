@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { insuranceIssuanceSignalSchema } from '@rasta/contracts';
+import { assertWorkerActive } from '@rasta/nest-common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { settlementIdSchema } from '../settlement/dto';
@@ -20,7 +22,16 @@ import {
   tenantScope,
   withinSignalLimits,
 } from './fixture-recovery';
-import { IssuancePostingFixtureStore } from './issuance-posting-simulation';
+import {
+  type IssuanceDelivery,
+  type IssuanceFixture,
+  LocalIssuanceDispatcher,
+} from './issuance-dispatcher';
+import {
+  IssuancePostingFixtureStore,
+  IssuancePostingSimulation,
+} from './issuance-posting-simulation';
+import { issuanceDeliveryRefusal } from './issuance-reversal-simulation';
 import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import type { ReversalReader } from './purchase-reversal-simulation';
@@ -54,6 +65,11 @@ export interface PendingFixtureStore {
   /** null means no history. An unreadable store returns undefined. */
   readPurchases(organizationId: string): string | null | undefined;
   readIssuances(organizationId: string): string | null | undefined;
+  /** Apply a direct delivery against the current histories of an idle tenant. */
+  saveIssuance?(
+    organizationId: string,
+    advance: (snapshot: PostingSnapshot) => string | null,
+  ): boolean;
   /** Compare the pending revision and all enabled histories in one write.
    * Omit disabled streams. A null record can only confirm an empty history.
    * Keep the pending revision unless replacing it or acknowledging it with
@@ -143,6 +159,10 @@ type JournalRun = HeadRun & { completed?: CompletedHead[]; queued?: number };
 // This checksum does not authenticate a store.
 function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
+}
+
+function postingRecord(provinceId: string, checkpoint: unknown): string {
+  return encode(JSON.stringify({ version, provinceId, checkpoint }));
 }
 
 function pendingRecord(
@@ -245,6 +265,91 @@ export class RewardFixtureJournal {
     }
   }
 
+  /** A direct delivery owns its retry until this returns a committed result.
+   * Never run a tenant-wide recovery scan or publish an uncommitted simulation. */
+  async dispatchIssuance(
+    input: unknown,
+    asOf: Date,
+    { owner, resolveFixture }: IssuanceFixture,
+  ): Promise<IssuanceDelivery | null> {
+    try {
+      const signal = insuranceIssuanceSignalSchema.safeParse(input).data;
+      const cutoff = z.date().safeParse(asOf).data?.getTime();
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!signal || cutoff === undefined || !this.store.saveIssuance) return null;
+      const { organizationId } = signal;
+      const refusal = issuanceDeliveryRefusal(organizationId);
+      if (refusal) return refusal;
+      if (!this.#allowed(organizationId) || !moduleSelected(profile, 'insurance')) return null;
+      const { provinceId } = profile;
+      if (this.store.read(organizationId) !== null) return null;
+      const histories = this.#postingHistories(organizationId, provinceId);
+      if (!histories) return null;
+      const { issuances, issuanceBytes, parts, purchaseBytes } = histories;
+      const scope = { organizationId };
+      const instant = new Date(cutoff);
+      const store = issuances
+        ? IssuancePostingFixtureStore.restore(
+            owner,
+            scope,
+            issuances.checkpoint,
+            instant,
+            resolveFixture,
+          )
+        : new IssuancePostingFixtureStore(owner, resolveFixture);
+      if (!store?.matchesProvince(provinceId)) return null;
+      const simulation = new IssuancePostingSimulation(store);
+      const result = await new LocalIssuanceDispatcher(simulation, this.env).dispatch(
+        signal,
+        instant,
+      );
+      const current = this.env.RASTA_PROVINCE_PROFILE;
+      if (
+        !result ||
+        !this.#allowed(organizationId) ||
+        current.provinceId !== provinceId ||
+        !moduleSelected(current, 'insurance') ||
+        moduleSelected(current, 'parts') !== parts
+      )
+        return null;
+
+      // Even a stale ISSUED signal can discover an authenticated revocation.
+      // Keep that offset before reporting the refusal to the caller.
+      const checkpoint = simulation.checkpointTenant(scope, provinceId, issuances?.checkpoint);
+      if (!checkpoint) return null;
+      const previous = issuances?.checkpoint ?? { organizationId, awards: [], retained: [] };
+      if (isDeepStrictEqual(previous, checkpoint)) return result;
+      const serialize = (next: unknown): string | null => {
+        const record = postingRecord(provinceId, next);
+        return Buffer.byteLength(record) <= maxPendingFixtureBytes ? record : null;
+      };
+      assertWorkerActive();
+      let claimed = false;
+      const saved = this.store.saveIssuance(organizationId, (snapshot) => {
+        claimed =
+          snapshot.issuances === issuanceBytes && (!parts || snapshot.purchases === purchaseBytes);
+        if (claimed) return serialize(checkpoint);
+
+        // A competing grant may need the revocation we just verified. Preserve
+        // only that evidence and leave the stale delivery unacknowledged.
+        const winner = this.#postingHistories(organizationId, provinceId, snapshot);
+        if (!winner?.issuances) return null;
+        const merged = simulation.reconcileRevocations(
+          scope,
+          provinceId,
+          previous,
+          winner.issuances.checkpoint,
+          instant,
+        );
+        return merged ? serialize(merged.checkpoint) : null;
+      });
+      return saved && claimed ? result : null;
+    } catch {
+      // A store error may contain a private path or a posting. Leave it unacknowledged.
+      return null;
+    }
+  }
+
   #histories(saved: ScopedHead) {
     const { provinceId } = saved;
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
@@ -314,8 +419,7 @@ export class RewardFixtureJournal {
         saved.evidence.digest
     )
       return null;
-    const serialize = (checkpoint: unknown) =>
-      encode(JSON.stringify({ version, provinceId, checkpoint }));
+    const serialize = (checkpoint: unknown) => postingRecord(provinceId, checkpoint);
     const reconcile =
       (claim: string): ReconcileRevocations =>
       (snapshot, head) => {
