@@ -542,28 +542,33 @@ export class IssuancePostingFixtureStore {
     if (!terms) return exhausted;
     const scope = issuanceReversalScope.safeParse(input).data;
     if (!scope) return conflict;
-    const cutoff = asOf.getTime();
     const preview = await previewIssuancePoints(
       scope,
       {
         ...terms,
         profile: this.owner.profile,
-        readIssuance: async (tenant, issuance) => {
-          const evidence = parseIssuanceEvidence(
-            await this.owner.readIssuance(tenant, issuance),
-            scope,
-            cutoff,
+        readIssuance: async (organizationId, issuanceId) => {
+          // Existing awards use explicit reversal. A first posting attempt can
+          // race another grant while awaiting the owner, so resolve it on return.
+          const posted = this.awardsByOrganization.get(organizationId)?.has(issuanceId);
+          const result = await IssuanceReversalSimulation.resolveDelivery(
+            this.owner,
+            { organizationId, issuanceId },
+            asOf,
+            (record) => {
+              if (
+                posted ||
+                record.beneficiaryUserId !== scope.beneficiaryUserId ||
+                record.kind !== terms.rule.kind
+              )
+                return null;
+              return this.#resolveRevocation(record);
+            },
           );
-          // Preview refuses REVOKED. Remember it before returning, without seeding
-          // an award or an offset. Existing awards use the explicit reversal path.
-          if (
-            evidence?.status === 'REVOKED' &&
-            evidence.kind === terms.rule.kind &&
-            this.canAccess(tenant) &&
-            !this.awardsByOrganization.get(tenant)?.has(issuance)
-          )
-            this.retain(evidence);
-          return evidence;
+          // Preview distinguishes a failed lookup from unconfirmed evidence.
+          if (result.status === 'REFUSED' && result.reason === 'UPSTREAM_UNAVAILABLE')
+            throw new Error(result.reason);
+          return result.status === 'ISSUED' ? result : undefined;
         },
       },
       asOf,

@@ -101,6 +101,23 @@ describe('SYSTEM issuance store recovery', () => {
   const tenant = { organizationId };
   const key = { ...tenant, issuanceId };
   const duplicate = { status: 'REPLAY', addedPoints: 0 };
+  const dispatcher = (simulation: IssuancePostingSimulation): LocalIssuanceDispatcher =>
+    new LocalIssuanceDispatcher(simulation, {
+      NODE_ENV: 'test',
+      RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['insurance', 'rewards'] },
+    });
+
+  function delayOwnerRead(
+    readIssuance: ReturnType<typeof setup>['readIssuance'],
+  ): (evidence: unknown) => void {
+    let release!: (value: unknown) => void;
+    readIssuance.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    return release;
+  }
 
   it('isolates restored personal statements when tenants share an issuance ID', async () => {
     const { store, simulate, readIssuance } = setup();
@@ -287,21 +304,34 @@ describe('SYSTEM issuance store recovery', () => {
 
   it('retains a revocation that arrived before posting and rejects contradictory grants', () =>
     runWithContext(principal(), async () => {
-      const { store, readIssuance } = setup();
+      const { store, readIssuance, simulation } = setup();
       readIssuance.mockResolvedValueOnce(revoked);
-      await expect(store.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+      const signal = { ...key, status: 'REVOKED' };
+      await expect(dispatcher(simulation).dispatch(signal, asOf)).resolves.toStrictEqual({
         status: 'RETAINED',
         addedPoints: 0,
       });
       const saved = store.checkpoint(tenant);
+      expect(saved).toStrictEqual({ ...tenant, awards: [], retained: [revoked] });
       const restore = (value: unknown) =>
         IssuancePostingFixtureStore.restore(store.owner, tenant, value, asOf, () => fixture);
       const restored = restore(saved);
       if (!restored) throw new Error('restore failed');
-      readIssuance.mockResolvedValueOnce(revoked);
-      await expect(restored.deliverRevocation(key, asOf)).resolves.toStrictEqual(duplicate);
-      await expect(restored.deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
+      const restarted = dispatcher(new IssuancePostingSimulation(restored));
+      readIssuance.mockResolvedValueOnce({
+        ...revoked,
+        revokedAt: new Date(revoked.revokedAt).toISOString(),
+      });
+      await expect(restarted.dispatch(signal, asOf)).resolves.toStrictEqual(duplicate);
+      readIssuance.mockResolvedValueOnce({ ...revoked, beneficiaryUserId: otherUser });
+      await expect(restarted.dispatch(signal, asOf)).resolves.toStrictEqual(refused);
+      await expect(restarted.dispatch({ ...key, status: 'ISSUED' }, asOf)).resolves.toStrictEqual(
+        refused,
+      );
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
       expect(restored.history(historyScope)).toStrictEqual([]);
+      expect(restored.summary(historyScope)?.remainingPoints).toBe(0n);
+      expect(restored.reversal(request)).toBeNull();
       expect(
         restore({ ...saved, retained: [{ ...revoked, organizationId: otherTenant }] }),
       ).toBeNull();
@@ -309,6 +339,63 @@ describe('SYSTEM issuance store recovery', () => {
       await other.simulate();
       expect(restore({ ...other.store.checkpoint(tenant), retained: [revoked] })).toBeNull();
     }));
+
+  it('offsets a capped award posted while the first scoped revocation read is pending', () =>
+    runWithContext(principal(), async () => {
+      const capped = { rule, usage: { ...usage, usedPoints: 70 } };
+      const { simulation, simulate, readIssuance, store } = setup(undefined, () => capped);
+      const release = delayOwnerRead(readIssuance);
+      const pending = simulate(request, capped);
+      const signal = { ...key, status: 'ISSUED' };
+      await expect(dispatcher(simulation).dispatch(signal, asOf)).resolves.toStrictEqual(partial);
+      release(revoked);
+      await expect(pending).resolves.toStrictEqual(refused);
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+      expect(store.summary(historyScope)?.remainingPoints).toBe(0n);
+
+      const saved = store.checkpoint(tenant);
+      const fresh = setup();
+      const restored = IssuancePostingFixtureStore.restore(
+        fresh.store.owner,
+        tenant,
+        saved,
+        asOf,
+        () => capped,
+      );
+      if (!restored) throw new Error('restore failed');
+      const restarted = dispatcher(new IssuancePostingSimulation(restored));
+      fresh.readIssuance.mockResolvedValueOnce(revoked);
+      await expect(restarted.dispatch({ ...key, status: 'REVOKED' }, asOf)).resolves.toStrictEqual(
+        duplicate,
+      );
+      await expect(restarted.dispatch(signal, asOf)).resolves.toStrictEqual(refused);
+      expect(restored.history(historyScope)).toStrictEqual([
+        { issuanceId, originalPoints: 30, compensationPoints: -30, remainingPoints: 0 },
+      ]);
+      await expect(restored.simulate(nextIssuance, capped, asOf)).resolves.toStrictEqual(exhausted);
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+    }));
+
+  it.each([beneficiaryUserId, otherUser])(
+    'leaves an unrelated concurrent beneficiary award intact on scoped evidence for %s',
+    (evidenceUser) =>
+      runWithContext(principal(), async () => {
+        const { simulate, readIssuance, store } = setup();
+        const release = delayOwnerRead(readIssuance);
+        const pending = simulate();
+        const other = { ...request, beneficiaryUserId: otherUser };
+        readIssuance.mockResolvedValueOnce({ ...issued, ...other });
+        await expect(
+          simulate(other, { rule, usage: { ...usage, beneficiaryUserId: otherUser } }),
+        ).resolves.toStrictEqual(first);
+        const posted = store.checkpoint(tenant);
+        release({ ...revoked, beneficiaryUserId: evidenceUser });
+        await expect(pending).resolves.toStrictEqual(refused);
+        expect(store.checkpoint(tenant)).toStrictEqual(posted);
+        expect(store.history(historyScope)).toStrictEqual([]);
+        expect(store.reversal(other)?.balance(other)).toStrictEqual({ netPoints: 50, offsets: [] });
+      }),
+  );
 });
 
 describe('SYSTEM issuance delivery', () => {
