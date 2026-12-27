@@ -42,6 +42,7 @@ const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
 // In particular, never replay instructions or diagnostics read from a private report.
 const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
 const INSURANCE_CHECK = 'insurance evidence check';
+const TRANSACTION_CHECK = 'transaction check';
 const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
 const DATABASE_CHECKS = new Map([
@@ -66,7 +67,7 @@ const DATABASE_CHECKS = new Map([
     'Check both tenant markers for missing, extra or swapped rows and the correct database and revision. Never patch marker rows.',
   ],
   [
-    'transaction check',
+    TRANSACTION_CHECK,
     'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
   ],
   [
@@ -182,9 +183,39 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      FROM public.purchase_order_line t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+// Check both directions. Each reserved rule needs exactly one detail, and
+// every detail must come from that tenant's evaluation of the same order.
+// NO_RULE can coexist with evaluated orders but cannot supply detail evidence.
+const PURCHASE_REWARD_SQL = `,
+  (SELECT CASE WHEN bool_and((
+       t.event_id IS NOT NULL AND t.subject_user_id IS NOT NULL AND t.occurred_at IS NOT NULL
+       AND ((t.outcome = 'EVALUATED' AND cardinality(t.rule_ids) > 0)
+         OR (t.outcome = 'NO_RULE' AND cardinality(t.rule_ids) = 0))
+       AND (SELECT count(*) = cardinality(t.rule_ids)
+                   AND count(DISTINCT d.rule_id) = cardinality(t.rule_ids)
+            FROM public.reward_purchase_reservation_detail d
+            WHERE d.organization_id = t.organization_id AND d.trigger_event = t.trigger_event
+              AND d.source_reference = t.source_reference AND d.rule_id = ANY(t.rule_ids))
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.source_reference COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.reward_source_evaluation t WHERE t.organization_id = tenant
+       AND t.trigger_event = 'ORDER_COMPLETED' AND t.origin = 'EVENT'),
+  (SELECT CASE WHEN bool_and((
+       t.trigger_event = 'ORDER_COMPLETED' AND btrim(t.rule_id) <> ''
+       AND t.points > 0 AND btrim(t.period_key) <> ''
+       AND EXISTS (
+         SELECT 1 FROM public.reward_source_evaluation e
+         WHERE e.organization_id = t.organization_id AND e.trigger_event = t.trigger_event
+           AND e.source_reference = t.source_reference AND t.rule_id = ANY(e.rule_ids)
+           AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
+       )
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.source_reference COLLATE "C", t.rule_id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.reward_purchase_reservation_detail t WHERE t.organization_id = tenant)`;
+
 // Each ledger leg belongs to its own organization, even in a shared journal.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
-const ECONOMIC_SQL = `
+/** @param {boolean} purchaseRewards @returns {string} */
+function economicSql(purchaseRewards) {
+  return `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET bytea_output = 'hex';
@@ -196,9 +227,10 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
-     FROM public.ledger_entry t WHERE t.organization_id = tenant)
+     FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+}
 
 // A policy ID alone does not establish tenant or asset ownership. Invalidate
 // the whole claim digest on a broken link, even when other claims match.
@@ -220,21 +252,24 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
 // One non-null digest per table and tenant, in the order shown below.
-/** @type {ReadonlyMap<string, {columns: number, sql: string}>} */
+/** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean}>} */
 export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
   [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
-  [ECONOMIC, { columns: 4, sql: ECONOMIC_SQL }],
+  [ECONOMIC, { columns: 4, sql: economicSql(false) }],
   [ASSET, { columns: 2, sql: INSURANCE_SQL }],
 ]);
 
-// Asset is a shared service. Only a validated insurance profile requires its
-// policy and claim tables, regardless of what the backup claims to contain.
+// Derive the evidence required from shared services from the validated profile.
+// An archive cannot opt out by omitting tables or submitting fewer digests.
 /** @param {import('./province-bundle-plan.mjs').BundlePlan} plan @returns {typeof TRANSACTION_CHECKS} */
 export function transactionChecksFor({ modules, services }) {
   const owners = new Set(services.map((service) => 'rasta_' + service.replaceAll('-', '_')));
   if (!modules.includes('insurance')) owners.delete(ASSET);
-  return new Map([...TRANSACTION_CHECKS].filter(([database]) => owners.has(database)));
+  const checks = new Map([...TRANSACTION_CHECKS].filter(([database]) => owners.has(database)));
+  if (checks.has(ECONOMIC) && modules.includes('parts') && modules.includes('rewards'))
+    checks.set(ECONOMIC, { columns: 6, sql: economicSql(true), purchaseRewards: true });
+  return checks;
 }
 
 /**
@@ -545,17 +580,15 @@ export async function restoreProvinceFixtures(
       throw new Error();
     const checks = transactionChecksFor(selection.plan);
     const source = binding && snapshot(restoreManifest, dumpManifest, binding);
-    if (checks.has(ASSET) && !source) {
-      checking(INSURANCE_CHECK, ASSET);
-      throw new Error();
+    for (const [database, { columns, purchaseRewards }] of checks) {
+      if (!source && database !== ASSET && !purchaseRewards) continue;
+      if (!validFingerprints(source?.transactions?.[database], columns)) {
+        if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
+        else if (purchaseRewards) checking(TRANSACTION_CHECK, database);
+        throw new Error();
+      }
     }
     if (source) {
-      for (const [database, { columns }] of checks) {
-        if (!validFingerprints(source.transactions?.[database], columns)) {
-          if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
-          throw new Error();
-        }
-      }
       if (!checks.size || Object.keys(source.transactions).length !== checks.size)
         throw new Error();
       restoreManifest = source.restoreManifest;
@@ -665,7 +698,7 @@ export async function restoreProvinceFixtures(
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
       const check = checks.get(database);
       if (source && check) {
-        checking(database === ASSET ? INSURANCE_CHECK : 'transaction check', database);
+        checking(database === ASSET ? INSURANCE_CHECK : TRANSACTION_CHECK, database);
         const records = await query(check.sql, database);
         if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
           throw new Error();

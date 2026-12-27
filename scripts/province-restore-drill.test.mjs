@@ -18,12 +18,14 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
+import { provinceBundlePlan } from './province-bundle-plan.mjs';
 import { offlineRecovery } from './province-offline-recovery.mjs';
 import {
   provinceRestoreFailure,
   restoreProvinceDrill,
   restoreProvinceFixtures,
   TRANSACTION_CHECKS,
+  transactionChecksFor,
 } from './province-restore-drill.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
 import { profileDigest as digestProfile } from './province-start.mjs';
@@ -110,6 +112,7 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+const rewarded = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] });
 const insured = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'insurance'] });
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
   cwd: fileURLToPath(new URL('../', import.meta.url)),
@@ -534,6 +537,135 @@ function recoveryPlan(source) {
   };
 }
 
+/** @param {string} source */
+async function economicCheck(source) {
+  const plan = await provinceBundlePlan({ RASTA_PROVINCE_PROFILE: source });
+  assert.ok(!('error' in plan));
+  const check = transactionChecksFor(plan).get('rasta_economic');
+  assert.ok(check);
+  return check;
+}
+
+test('purchase reward SQL requires both modules and checks each tenant, order and rule in both directions', async () => {
+  const base = TRANSACTION_CHECKS.get('rasta_economic');
+  assert.deepEqual(await economicCheck(profile), base);
+  assert.deepEqual(
+    await economicCheck(JSON.stringify({ provinceId: 'آزمایش', modules: ['rewards'] })),
+    base,
+  );
+  const { columns, sql } = await economicCheck(rewarded);
+  assert.equal(columns, 6);
+  assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg\(to_jsonb\(t\)/g)?.length, columns);
+  assert.deepEqual(
+    [...sql.matchAll(/FROM public\.(\S+) t WHERE t\.organization_id = tenant/g)].map(
+      (match) => match[1],
+    ),
+    [
+      'payment_intent',
+      'payment_reconciliation_task',
+      'payment_reconciliation_resolution',
+      'ledger_entry',
+      'reward_source_evaluation',
+      'reward_purchase_reservation_detail',
+    ],
+  );
+  assert.match(sql, /t\.trigger_event = 'ORDER_COMPLETED' AND t\.origin = 'EVENT'/);
+  assert.match(sql, /t\.outcome = 'NO_RULE' AND cardinality\(t\.rule_ids\) = 0/);
+  assert.match(sql, /t\.outcome = 'EVALUATED' AND cardinality\(t\.rule_ids\) > 0/);
+  assert.match(sql, /t\.points > 0 AND btrim\(t\.period_key\) <> ''/);
+  assert.match(sql, /count\(DISTINCT d\.rule_id\) = cardinality\(t\.rule_ids\)/);
+  assert.match(
+    sql,
+    /d\.organization_id = t\.organization_id AND d\.trigger_event = t\.trigger_event/,
+  );
+  assert.match(
+    sql,
+    /d\.source_reference = t\.source_reference AND d\.rule_id = ANY\(t\.rule_ids\)/,
+  );
+  assert.match(
+    sql,
+    /e\.organization_id = t\.organization_id AND e\.trigger_event = t\.trigger_event/,
+  );
+  assert.match(
+    sql,
+    /e\.source_reference = t\.source_reference AND t\.rule_id = ANY\(e\.rule_ids\)/,
+  );
+  assert.match(sql, /ORDER BY t\.source_reference COLLATE "C", t\.rule_id COLLATE "C"/);
+});
+
+const economicFailure = {
+  message: 'Province restore drill failed during transaction check.',
+  provinceFailure: provinceRestoreFailure({
+    phase: 'transaction check',
+    database: 'rasta_economic',
+  }),
+};
+const rewardedEvidence = transactions.rasta_economic.map((row, i) => [
+  ...row,
+  String(i).repeat(64),
+  String(i + 2).repeat(64),
+]);
+
+test('purchase reward preflight refuses marker-only, payment-only or partial evidence before startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', rewarded, true);
+  const trusted = JSON.parse(bundle.restoreManifest);
+  const [a, b] = rewardedEvidence;
+  let started = false;
+  const target = {
+    ...drill,
+    async startFresh() {
+      started = true;
+    },
+  };
+  await assert.rejects(
+    restoreProvinceFixtures({ ...bundle, restoreManifest: trusted.restoreManifest }, target),
+    economicFailure,
+  );
+  for (const evidence of [
+    transactions.rasta_economic,
+    [a, b.slice(0, -1)],
+    [[...a.slice(0, -2), null, a[6]], b],
+    [a, [...b.slice(0, -1), 'private customer data']],
+    [a, a],
+  ]) {
+    const restoreManifest = JSON.stringify({
+      ...trusted,
+      transactions: { ...transactions, rasta_economic: evidence },
+    });
+    await assert.rejects(
+      restoreProvinceFixtures({ ...bundle, restoreManifest }, target, recoveryPlan(rewarded)),
+      economicFailure,
+    );
+  }
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
+
+test('purchase reward readback stops at the economic database when only one tenant lacks details', async (t) => {
+  const source = fixture(t, 'clean', rewarded, true);
+  source.bundle.restoreManifest = JSON.stringify({
+    ...JSON.parse(source.bundle.restoreManifest),
+    transactions: { ...transactions, rasta_economic: rewardedEvidence },
+  });
+  const { sql } = await economicCheck(rewarded);
+  const { run } = source.drill;
+  let queried = false;
+  source.drill.run = async (command, args, options) => {
+    if (options.database !== 'rasta_economic' || options.input !== sql)
+      return run(command, args, options);
+    assert.equal(options.privateOutput, true);
+    queried = true;
+    const [a, b] = rewardedEvidence;
+    return JSON.stringify([options.database, [a, [...b.slice(0, -1), null]]]);
+  };
+  await assert.rejects(disposable(source).restore(recoveryPlan(rewarded)), economicFailure);
+  assert.ok(queried);
+  assert.deepEqual(
+    source.state.restores,
+    databases.slice(0, databases.indexOf('rasta_economic') + 1),
+  );
+});
+
 const insuranceFailure = {
   message: 'Province restore drill failed during insurance evidence check.',
   provinceFailure: provinceRestoreFailure({
@@ -626,8 +758,70 @@ async function offlineRestore(t, source, targets = requiredRestores) {
     restored,
     file: join(root, 'restored', 'rasta_asset', 'rows.json'),
     procurementFile: join(root, 'restored', 'rasta_procurement', 'rows.json'),
+    economicFile: join(root, 'restored', 'rasta_economic', 'rows.json'),
   };
 }
+
+test('purchase reward damage blocks recheck despite intact payments and ledger, and a fresh restore is private', async (t) => {
+  const { restored, economicFile } = await offlineRestore(t, rewarded);
+  const original = readFileSync(economicFile, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(original);
+  for (const [i, tables] of [a, b].entries()) {
+    const [, , , , reservation, details] = tables;
+    assert.equal(reservation.organizationId, tenants[i]);
+    assert.equal(reservation.triggerEvent, 'ORDER_COMPLETED');
+    assert.equal(reservation.sourceReference, 'order-' + i);
+    assert.equal(details.length, 2);
+    for (const [index, detail] of details.entries()) {
+      assert.equal(detail.organizationId, tenants[i]);
+      assert.equal(detail.sourceReference, reservation.sourceReference);
+      assert.equal(detail.ruleId, reservation.ruleIds[index]);
+    }
+  }
+  const payments = a.slice(0, 4);
+  const [, , , , reservation, [one, two]] = a;
+  const privateData =
+    /ORG-DRILL-|synthetic-buyer-|order-[01]|event-[01]|rule-[12]|periodKey|subjectUserId|private customer/;
+  for (const changed of [
+    [],
+    [null, a[5]],
+    [reservation],
+    [reservation, []],
+    [reservation, [one]],
+    [reservation, [one, one]],
+    [reservation, b[5]],
+    [reservation, [one, { ...two, organizationId: tenants[1] }]],
+    [reservation, [one, { ...two, triggerEvent: 'OTHER_EVENT' }]],
+    [reservation, [one, { ...two, sourceReference: b[4].sourceReference }]],
+    [reservation, [one, { ...two, ruleId: 'private customer data' }]],
+    [reservation, [one, { ...two, points: 0 }]],
+    [reservation, [one, { ...two, points: two.points + 1 }]],
+    [reservation, [one, { ...two, periodKey: ' ' }]],
+    [reservation, [one, { ...two, periodKey: 'ALL' }]],
+    [{ ...reservation, outcome: 'NO_RULE' }, a[5]],
+    [{ ...reservation, eventId: null }, a[5]],
+    [{ ...reservation, subjectUserId: b[4].subjectUserId }, a[5]],
+    // Even a consistent rewrite of the reserved rules and split must fail.
+    [{ ...reservation, ruleIds: [one.ruleId] }, [one]],
+  ]) {
+    writeFileSync(economicFile, JSON.stringify({ rows, records: [[...payments, ...changed], b] }));
+    await assert.rejects(restored.recheck(), (error) => {
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, economicFailure.message);
+      assert.deepEqual(error.provinceFailure, economicFailure.provinceFailure);
+      assert.doesNotMatch(JSON.stringify(error), privateData);
+      return true;
+    });
+  }
+  const fresh = await offlineRestore(t, rewarded);
+  assert.ok(readFileSync(fresh.economicFile, 'utf8') === original);
+  assert.equal(fresh.restored.markerDigest, restored.markerDigest);
+  assert.doesNotMatch(JSON.stringify(fresh.restored), privateData);
+  assertNoPaymentDetails(JSON.stringify(fresh.restored));
+});
 
 test('intact offline rollback preserves each buyer’s issued order and exact original line terms', async (t) => {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
