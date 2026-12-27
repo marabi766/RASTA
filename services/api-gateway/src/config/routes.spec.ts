@@ -275,6 +275,8 @@ describe('resolveRoute', () => {
     ['/orders/ORD_1/confirm-receipt', 'marketplace'],
     ['/products', 'marketplace'],
     ['/offers/OFR_1', 'marketplace'],
+    ['/purchase-order-approvals', 'procurement'],
+    ['/purchase-order-approvals/POA_1', 'procurement'],
     ['/tenders/TND_1/bids', 'construction'],
     ['/projects/PRJ_1/approvals', 'construction'],
     ['/approvals/APR_1/decision', 'construction'],
