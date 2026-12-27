@@ -1,6 +1,7 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
+import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
 import {
   disputeResolutions,
@@ -1524,14 +1525,32 @@ describe('DispatcherConsumer.handle', () => {
       uncreditedEscalated,
     } = refundEvents('ORG_A', 'PAY_1');
 
-    describe('wallet hold resolution', () => {
+    describe.each([
+      {
+        ruleKey: 'funds.held',
+        makeEvent: (transactionId?: string) => fundsHeld('ORG-ONE', 'TRANSACTION', transactionId),
+        context: {},
+        invalid: [
+          { referenceType: 'PRIVATE_STATUS' },
+          { referenceType: 'PAYMENT_REFUND' },
+          { reference: 'TXN_' + ulid() },
+          { heldAt: 'invalid' },
+        ],
+      },
+      {
+        ruleKey: 'funds.released',
+        makeEvent: (transactionId?: string) => fundsReleased('ORG-ONE', 'REFUNDED', transactionId),
+        context: { resolution: 'REFUNDED' },
+        invalid: [{ resolution: 'PRIVATE_STATUS' }, { resolvedAt: 'invalid' }],
+      },
+    ])('$ruleKey', ({ ruleKey, makeEvent, context, invalid }) => {
       it('keeps one opaque subject per tenant and hold on a shared transaction stream', async () => {
         const { consumer, ingest, logger } = setup();
         const transactionId = 'TXN_' + ulid();
-        const event = fundsReleased('ORG-ONE', 'REFUNDED', transactionId);
+        const event = makeEvent(transactionId);
         await consumer.handle(event, economic);
         await consumer.handle({ ...event, eventId: ulid(), streamSeq: 3 }, retry);
-        await consumer.handle(fundsReleased('ORG-ONE', 'REFUNDED', transactionId), economic);
+        await consumer.handle(makeEvent(transactionId), economic);
         await consumer.handle(
           {
             ...event,
@@ -1544,14 +1563,15 @@ describe('DispatcherConsumer.handle', () => {
         const [first, replay, otherHold, otherTenant] = ingest.mock.calls.map(([intent]) => intent);
         expect(first).toMatchObject({
           organizationId: 'ORG-ONE',
-          ruleKey: 'funds.released',
+          ruleKey,
           sourceTopic: economic.topic,
           sourcePartitionKey: transactionId,
-          sourceStreamSeq: 2n,
+          sourceStreamSeq: BigInt(event.streamSeq!),
           subjectType: 'WalletHold',
           subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
         });
-        expect(first!.contextData).toEqual({ resolution: 'REFUNDED' });
+        expect(first!.contextData).toEqual(context);
+        expect(emailTemplateForRule(ruleKey)).toBeUndefined();
         expect(replay).toMatchObject({
           sourceTopic: economic.topic,
           subjectId: first!.subjectId,
@@ -1568,7 +1588,10 @@ describe('DispatcherConsumer.handle', () => {
 
       it('rejects mismatched sources, tenants and invalid facts before storage without logging values', async () => {
         const { consumer, ingest, logger } = setup();
-        const event = fundsReleased('ORG-ONE', 'REFUNDED');
+        const event = makeEvent();
+        await expect(
+          consumer.handle({ ...event, tenantId: undefined }, economic),
+        ).rejects.toMatchObject({ reason: 'MISSING_TENANT' });
         await expect(
           consumer.handle({ ...event, tenantId: 'ORG-TWO' }, economic),
         ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
@@ -1590,12 +1613,11 @@ describe('DispatcherConsumer.handle', () => {
             { walletId: 'WLT_invalid' },
             { transactionId: 'TXN_invalid' },
             { reference: '' },
-            { resolution: 'PRIVATE_STATUS' },
+            ...invalid,
             { amountMinor: 123 },
             { amountMinor: '0' },
             { amountMinor: '1.2' },
             { currency: undefined },
-            { resolvedAt: 'invalid' },
           ].map((fields) => ({ payload: { ...event.payload, ...fields } })),
         ]) {
           await expect(consumer.handle({ ...event, ...patch }, economic)).rejects.toMatchObject({
