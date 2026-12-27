@@ -19,6 +19,14 @@ import {
   type LockedWallet,
 } from '../wallet/wallet.repository';
 import { assertSufficient, type Balances } from '../wallet/balances';
+import {
+  bindCaptureNotification,
+  captureRequest,
+  confirmsInterruptedCapture,
+  markInterruptedCapture,
+  verifyInterruptedCapture,
+  type CaptureTarget,
+} from '../wallet/top-up-capture';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor, parseMinor } from '../shared/money';
 import { after, resolveCursor } from '../shared/cursor';
@@ -37,7 +45,7 @@ import {
   mockCaptureFailureCode,
   UNSUPPORTED,
 } from './mock.provider';
-import type { PaymentProvider, RefundRequest } from './provider';
+import type { CaptureResult, PaymentProvider, RefundRequest } from './provider';
 import { matchesRefundAttempt, refundTermsSchema, simulatedRefund } from './refund-evidence';
 import {
   assertPostedRefund,
@@ -63,7 +71,10 @@ import {
   type IdempotentAnswer,
   type TerminalRefusals,
 } from '../shared/idempotency';
-import { PaymentReconciliationRepository } from './payment-reconciliation.repository';
+import {
+  PAYMENT_RECONCILER,
+  PaymentReconciliationRepository,
+} from './payment-reconciliation.repository';
 import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
 import type { PaymentIntent, Prisma } from '../generated/prisma';
 
@@ -216,7 +227,7 @@ export class PaymentService {
       currency: wallet.currency,
       idempotencyKey: dto.idempotencyKey,
       requestHash,
-      recovering: !!existing,
+      source: existing ? 'retry' : 'initial',
     };
     if (existing) return this.resume(existing, target, actor, answer);
 
@@ -327,15 +338,15 @@ export class PaymentService {
     });
 
     this.assertTopUpProvider();
-    const captureReply = await this.provider.capture({
-      paymentIntentId: intentId,
-      // The reference the provider issued, as with any real provider — never
-      // the caller's raw instrument (global audit L7-20).
-      providerReference: authorization.providerReference,
-      amountMinor,
-      currency: wallet.currency,
-      idempotencyKey: dto.idempotencyKey,
-    });
+    let captureReply: CaptureResult;
+    try {
+      captureReply = await this.provider.capture(captureRequest(target));
+    } catch (error) {
+      if (markInterruptedCapture(this.provider, this.env, target, this.creatorIdentity())) {
+        throw topUpUnresolved(intentId, 'AUTHORIZED');
+      }
+      throw error;
+    }
 
     this.assertTopUpProvider();
     const captured = simulatedCapture.safeParse(captureReply);
@@ -354,6 +365,50 @@ export class PaymentService {
     const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
     if (recorded.captured) return recorded.captured;
     return this.returnUncreditedCapture(target, recorded.cause, answer);
+  }
+
+  /** Local fixture reconciliation only. The caller supplies no financial terms or owner identity. */
+  async reconcileFixtureTopUp(input: unknown): Promise<TopUpResult> {
+    const route = bindCaptureNotification(input, this.provider, this.env);
+    const intent = await this.ownIntent(route.paymentIntentId);
+    const wallet = await this.ownWallet(intent.walletId);
+    if (
+      !matchesPaymentWallet(intent, wallet) ||
+      !refundTermsSchema.safeParse(intent).success ||
+      !intent.requestHash ||
+      intent.providerReference !== route.providerReference
+    ) {
+      throw RastaError.forbidden();
+    }
+    const target: CaptureTarget = {
+      source: 'reconciliation',
+      intentId: intent.id,
+      organizationId: route.organizationId,
+      providerReference: route.providerReference,
+      walletId: wallet.id,
+      ledgerAccountId: wallet.ledgerAccountId,
+      requestHash: intent.requestHash,
+      idempotencyKey: intent.idempotencyKey,
+      amountMinor: intent.amountMinor,
+      currency: wallet.currency,
+    };
+    this.assertCaptureTarget(intent, target);
+    return this.recoverInterruptedCapture(intent, target, PAYMENT_RECONCILER);
+  }
+
+  private async recoverInterruptedCapture(
+    intent: PaymentIntent,
+    target: CaptureTarget,
+    actor: string,
+    answer?: IdempotentAnswer<TopUpResult>,
+  ): Promise<TopUpResult> {
+    if (!(await verifyInterruptedCapture(this.provider, this.env, target, intent))) {
+      throw topUpUnresolved(intent.id, intent.status);
+    }
+    const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
+    if (recorded.captured) return recorded.captured;
+    if (recorded.cause instanceof RastaError) throw recorded.cause;
+    throw topUpUnresolved(intent.id, intent.status);
   }
 
   /**
@@ -384,8 +439,14 @@ export class PaymentService {
     let captured: TopUpResult | null;
     let cause: unknown;
     try {
-      captured = await this.completeCapture(intent, actor, answer);
+      const completed = await this.completeCapture(intent, actor, answer);
+      if (!completed.posted) return { captured: completed.result };
+      captured = completed.result;
     } catch (error) {
+      // Reconciliation can win while an owner is saving their own answer.
+      // Its commit alone cannot prove that the owner's answer committed.
+      // Leave this retryable, without initiating compensation.
+      if (isInterrupted(intent)) return { captured: null, cause: error };
       cause = error;
       captured = await this.committedCapture(intent).catch((readError: unknown) => {
         this.logger.error(
@@ -430,21 +491,30 @@ export class PaymentService {
    * the reads after it see what it left.
    */
   private async committedCapture(target: CaptureTarget): Promise<TopUpResult | null> {
-    const { intentId, organizationId } = target;
+    const { intentId } = target;
     return this.prisma.transaction(async (tx) => {
       const row = await this.lockCaptureIntent(tx, target);
       if (row.status === 'CAPTURED') return this.capturedView(tx, row, target);
       if (row.status !== 'AUTHORIZED') throw RastaError.internal('Inconsistent payment recovery');
-      const transaction = await tx.transaction.findFirst({
-        where: {
-          organizationId,
-          sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
-          sourceReference: intentId,
-        },
-      });
-      if (!transaction && !row.transactionId) return null;
+      if (!row.transactionId && !(await this.hasTopUpTransaction(tx, target))) return null;
       throw RastaError.internal(`Payment intent ${intentId} disagrees with its top-up transaction`);
     });
+  }
+
+  /** Check both sides of the link while holding the intent lock. */
+  private async hasTopUpTransaction(
+    tx: ExtendedPrismaClient,
+    target: CaptureTarget,
+  ): Promise<boolean> {
+    const transaction = await tx.transaction.findFirst({
+      where: {
+        organizationId: target.organizationId,
+        sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
+        sourceReference: target.intentId,
+      },
+      select: { id: true },
+    });
+    return transaction !== null;
   }
 
   private assertTopUpProvider(): void {
@@ -454,7 +524,7 @@ export class PaymentService {
   }
 
   private assertCaptureTarget(intent: PaymentIntent, target: CaptureTarget): void {
-    if (target.recovering) assertTopUpCreator(intent);
+    if (target.source === 'retry' || target.source === 'owner-recheck') assertTopUpCreator(intent);
     if (intent.requestHash !== target.requestHash) throw RastaError.idempotencyKeyReused();
     if (
       intent.id !== target.intentId ||
@@ -626,7 +696,9 @@ export class PaymentService {
    * and the ledger did not credit (`CAPTURED_NOT_CREDITED`) is credited now,
    * when the wallet has the headroom — the provider declined the refund, so
    * it certainly still holds the money and is not asked again. A failed
-   * credit remains unresolved. Other in-flight outcomes require reconciliation
+   * credit remains unresolved. A lost fixture capture reply can also be
+   * verified independently, before any refund could have been attempted.
+   * Other in-flight outcomes require reconciliation
    * (ADR-064). That includes `CAPTURED_REFUND_UNKNOWN`: a refund that failed without
    * an answer may have returned the money, and crediting it here gave it
    * twice (U6).
@@ -663,8 +735,15 @@ export class PaymentService {
     if (intent.status === 'REFUNDED') {
       throw RastaError.invalidStateTransition('PaymentIntent', 'REFUNDED', 'CAPTURED');
     }
-    // Only a provider that answered "declined" makes a capture creditable
-    // here; `CAPTURED_REFUND_UNKNOWN` remains unresolved (U6).
+    if (intent.status === 'AUTHORIZED' && intent.failureReason === null) {
+      return this.recoverInterruptedCapture(
+        intent,
+        { ...target, source: 'owner-recheck' },
+        actor,
+        answer,
+      );
+    }
+    // Once compensation started only a confirmed decline permits credit.
     if (intent.status !== 'AUTHORIZED' || intent.failureReason !== CAPTURED_NOT_CREDITED) {
       throw topUpUnresolved(intent.id, intent.status);
     }
@@ -849,7 +928,7 @@ export class PaymentService {
     target: CaptureTarget,
     actor: string,
     answer: IdempotentAnswer<TopUpResult> | undefined,
-  ): Promise<TopUpResult> {
+  ): Promise<{ result: TopUpResult; posted: boolean }> {
     const { intentId, walletId, organizationId, amountMinor, currency } = target;
     const stop = financialTransactionDuration.startTimer({
       service: SERVICE_NAME,
@@ -861,10 +940,29 @@ export class PaymentService {
         // The intent's row lock first, held to COMMIT: a read-back after an
         // ambiguous failure waits on it (round 3, H1). And only an AUTHORIZED
         // intent is captured, so two resumes of one intent cannot both credit.
-        const row = await this.lockCaptureIntent(tx, target, 'AUTHORIZED');
+        const interrupted = isInterrupted(target);
+        const row = await this.lockCaptureIntent(
+          tx,
+          target,
+          interrupted ? undefined : 'AUTHORIZED',
+        );
+        if (interrupted) {
+          if (!confirmsInterruptedCapture(this.provider, this.env, target, row)) {
+            throw topUpUnresolved(intentId, row.status);
+          }
+          if (row.status === 'CAPTURED') {
+            const result = await this.capturedView(tx, row, target);
+            await answer?.respond(tx, result);
+            return { result, posted: false };
+          }
+          if (await this.hasTopUpTransaction(tx, target)) {
+            throw topUpUnresolved(intentId, row.status);
+          }
+        }
         if (
+          row.status !== 'AUTHORIZED' ||
           row.transactionId !== null ||
-          (target.recovering && row.failureReason !== CAPTURED_NOT_CREDITED)
+          (target.source === 'retry' && row.failureReason !== CAPTURED_NOT_CREDITED)
         ) {
           throw RastaError.internal('Inconsistent payment recovery');
         }
@@ -906,10 +1004,9 @@ export class PaymentService {
             postedBy: actor,
           })
           .catch((cause: unknown) => {
-            // On first capture the cause informs compensation. On recovery
-            // the provider already declined to refund and still holds funds.
-            if (target.recovering)
-              throw topUpUnresolved(intentId, 'AUTHORIZED', CAPTURED_NOT_CREDITED);
+            // Only the first delivery can initiate compensation.
+            if (target.source !== 'initial')
+              throw topUpUnresolved(intentId, 'AUTHORIZED', row.failureReason ?? undefined);
             throw cause;
           });
 
@@ -966,7 +1063,7 @@ export class PaymentService {
           simulated: this.provider.simulated,
         };
         await answer?.respond(tx, captured);
-        return captured;
+        return { result: captured, posted: true };
       });
     } finally {
       stop();
@@ -2118,17 +2215,8 @@ function topUpTransactionOf(intent: PaymentIntent): string {
   return intent.transactionId;
 }
 
-/** The intent a capture is written for. */
-interface CaptureTarget extends ReturnType<typeof mockAuthorizationTerms> {
-  recovering: boolean;
-  requestHash: string;
-  idempotencyKey: string;
-  ledgerAccountId: string;
-  intentId: string;
-  walletId: string;
-  organizationId: string;
-  amountMinor: bigint;
-  currency: string;
+function isInterrupted(target: CaptureTarget): boolean {
+  return target.source === 'owner-recheck' || target.source === 'reconciliation';
 }
 
 export interface TopUpResult {
