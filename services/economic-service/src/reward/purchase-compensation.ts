@@ -30,8 +30,8 @@ const grantSchema = z.object({
   points: createRewardRuleSchema.shape.points,
 });
 type Grant = z.output<typeof grantSchema>;
-type Request = z.output<typeof compensationRequest>;
-type Plan = Request & {
+export type PurchaseCompensationRequest = z.output<typeof compensationRequest>;
+type Plan = PurchaseCompensationRequest & {
   orderId: string;
   settlementId: string;
   userId: string;
@@ -39,20 +39,24 @@ type Plan = Request & {
   points: number;
 };
 type NoChange = 'SOURCE_UNCONFIRMED' | 'PARTIALLY_APPLIED' | 'NO_GRANTS' | 'ALREADY_COMPENSATED';
+export type PurchaseCompensationTransactionResult = NoChange | 'DISABLED' | 'COMPENSATED';
 export type PurchaseCompensationResult =
-  NoChange | 'DISABLED' | 'UPSTREAM_UNAVAILABLE' | 'COMPENSATED';
+  PurchaseCompensationTransactionResult | 'UPSTREAM_UNAVAILABLE';
 
-/** The audit writer must insert one record in this transaction and return the row count. */
+export type PurchaseCompensationEntry = Plan & {
+  actor: string;
+  correlationId: string;
+  occurredAt: string;
+  totalPoints: number;
+  previousLevelId: string | null;
+  levelId: string | null;
+};
+export type PurchaseCompensationEffect = NoChange | PurchaseCompensationEntry;
+
+/** Legacy recovery fixtures supply their own transactional audit writer. */
 export type PurchaseCompensationAudit = (
   tx: ExtendedPrismaClient,
-  entry: Plan & {
-    actor: string;
-    correlationId: string;
-    occurredAt: string;
-    totalPoints: number;
-    previousLevelId: string | null;
-    levelId: string | null;
-  },
+  entry: PurchaseCompensationEntry,
 ) => Promise<number>;
 
 type Link = {
@@ -67,7 +71,7 @@ type Link = {
  * READ COMMITTED. No order, member, points or refund amount comes from a claim. */
 export async function lockPurchaseCompensation(
   tx: ExtendedPrismaClient,
-  { organizationId, reversalId }: Request,
+  { organizationId, reversalId }: PurchaseCompensationRequest,
 ): Promise<Plan | NoChange> {
   if (!canAccessPurchaseReservation(organizationId) || typeof tx.$transaction === 'function')
     return 'SOURCE_UNCONFIRMED';
