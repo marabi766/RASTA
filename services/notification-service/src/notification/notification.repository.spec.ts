@@ -9,6 +9,7 @@ import { fundsReleased, holdNotices } from '../../test/funds-released';
 import { walletOpened, walletOpeningNotice } from '../../test/wallet-opened';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { offerPublished } from '../../test/offer-published';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { policyWorker } from '../../test/policy-worker';
 import {
@@ -157,6 +158,7 @@ const rewardRules = rulesForProfile(
   parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
 );
 const economicSource = { topic: 'rasta.economic.v1', partition: 0 };
+const marketplaceSource = { topic: 'rasta.marketplace.v1', partition: 0 };
 const financeRules = rulesForProfile(
   parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
 );
@@ -351,6 +353,46 @@ describe('notification dedupe window', () => {
       expect(await ingestFinance(repository, held)).toBe('DISCARDED_STALE');
       const other = fundsHeld('ORG-ONE', 'PAYMENT_REFUND', transactionId);
       expect(await ingestFinance(repository, other)).toBe('CREATED');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('recovers a failed publication write and stores one intent per offer version', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const failure = new Error('Temporary publication write failure');
+      const persist = jest
+        .fn((row: Prisma.NotificationIntentCreateInput) => row)
+        .mockImplementationOnce(() => {
+          throw failure;
+        });
+      const { repository } = dedupeRepository(db, () => start, persist);
+      const consumer = partsConsumer(repository);
+      const organizationId = 'ORG_' + ulid();
+      const event = offerPublished(organizationId);
+      const retry = { ...marketplaceSource, topic: marketplaceSource.topic + '.retry' };
+      const stored = db.prepare(`
+        SELECT source_topic, source_stream_seq FROM notification_intent
+        WHERE organization_id = ? AND subject_id = ? AND status = 'PENDING'
+        ORDER BY source_stream_seq
+      `);
+      await expect(consumer.handle(event, marketplaceSource)).rejects.toBe(failure);
+      expect(stored.all(organizationId, event.aggregateId)).toHaveLength(0);
+      await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
+      await expect(consumer.handle(event, marketplaceSource)).resolves.toBe('SKIPPED');
+      await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe('SKIPPED');
+      const edit = {
+        ...event,
+        eventId: ulid(),
+        streamSeq: 2,
+        payload: { ...event.payload, version: 2, availableQuantity: 1 },
+      };
+      await expect(consumer.handle(edit, marketplaceSource)).resolves.toBeUndefined();
+      expect(stored.all(organizationId, event.aggregateId)).toEqual([
+        { source_topic: marketplaceSource.topic, source_stream_seq: 1 },
+        { source_topic: marketplaceSource.topic, source_stream_seq: 2 },
+      ]);
     } finally {
       db.close();
     }
@@ -1508,6 +1550,67 @@ describe('notification dispatch transaction', () => {
     },
   );
 
+  it('writes a private in-app publication receipt only for the consenting seller', async () => {
+    const h = fixture();
+    const event = offerPublished('ORG_' + ulid());
+    const decision = decideIntake(event, marketplaceSource, financeRules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected an offer publication intent');
+    Object.assign(h.intent, decision.intent);
+    h.recipients[0]!.role = 'SUPPLIER';
+    h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
+    h.recipients[2]!.role = 'PROCUREMENT_USER';
+    const optIn = { scope: 'CATEGORY', scopeKey: 'SUPPLIERS', channel: 'IN_APP', enabled: true };
+    h.preferences.length = 0;
+    h.preferences.push(
+      ...h.recipients.map(({ userId }) => ({ ...optIn, userId })),
+      { ...optIn, userId: 'one', channel: 'EMAIL' },
+      { ...optIn, userId: 'two', scope: 'RULE', scopeKey: 'offer.published', enabled: false },
+    );
+    await h.run();
+    expect(h.findPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: event.tenantId, userId: { in: ['one', 'two'] } },
+      }),
+    );
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organizationId: event.tenantId,
+          userId: 'one',
+          ruleKey: 'offer.published',
+          subjectId: event.aggregateId,
+          title: 'پیشنهاد فروش شما منتشر شد',
+          body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
+          actionPath: '/marketplace/offers',
+        }),
+      ],
+    });
+    expect(h.writes).toEqual({
+      recipientResolution: 2,
+      notificationDelivery: 4,
+      deliveryAttempt: 1,
+      inAppNotification: 1,
+    });
+    expect(h.deliveries).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        ...['one', 'two'].map((userId) =>
+          expect.objectContaining({
+            userId,
+            channel: 'EMAIL',
+            status: 'SUPPRESSED',
+            attemptCount: 0,
+          }),
+        ),
+        expect.objectContaining({
+          userId: 'two',
+          channel: 'IN_APP',
+          status: 'SUPPRESSED',
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+        }),
+      ]),
+    });
+  });
+
   it.each(supplierDecisions)('applies scoped opt-in and rule opt-out to %s', async (name) => {
     const h = fixture();
     const event = supplierTransition(name);
@@ -2168,6 +2271,7 @@ describe('provincial notification claims', () => {
       keys: [
         'inspection.expiring',
         ...financeKeys,
+        'offer.published',
         'order.created',
         'order.funds-held',
         'order.confirmed',
@@ -2204,6 +2308,7 @@ describe('provincial notification claims', () => {
         'insurance.claim-settlement-recorded',
         'inspection.expiring',
         ...financeKeys,
+        'offer.published',
         'order.created',
         'order.funds-held',
         'order.confirmed',

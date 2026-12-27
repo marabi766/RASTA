@@ -3,6 +3,7 @@ import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
+import { offerPublished } from '../../test/offer-published';
 import { walletOpened } from '../../test/wallet-opened';
 import {
   disputeResolutions,
@@ -349,6 +350,33 @@ describe('DispatcherConsumer.handle', () => {
           name === 'SUPPLIER_QUALIFIED' ? [privateActor] : [privateReason, privateActor];
         expectNotDisclosed(logger.lines, canaries, { input: event.payload });
       },
+    );
+  });
+
+  it('keeps offer details out of dispatcher logs and rejected retry messages', async () => {
+    const { consumer, ingest, logger } = setup();
+    const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
+    const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+    const supplier = 'ORG_' + ulid();
+    const event = offerPublished(supplier);
+    const { productId, unitPriceMinor } = event.payload;
+    const invalid = {
+      ...event,
+      eventId: ulid(),
+      payload: { ...event.payload, unitPriceMinor: String(unitPriceMinor) + '.50' },
+    };
+
+    await expect(consumer.handle(event, marketplace)).resolves.toBeUndefined();
+    const refusal = await consumer.handle(invalid, retry).catch((error: unknown) => {
+      if (!(error instanceof PoisonEventError)) throw error;
+      return error.message;
+    });
+    expect(refusal).toContain('unitPriceMinor');
+    expect(ingest).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(
+      [logger.lines, refusal],
+      [supplier, event.aggregateId, String(productId), String(unitPriceMinor)],
+      { input: [event, invalid] },
     );
   });
 

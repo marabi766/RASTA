@@ -1,3 +1,4 @@
+import { offerPublished } from '../../test/offer-published';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
@@ -297,12 +298,18 @@ describe('supplier notice recipients', () => {
   };
 
   function setup(
-    name: (typeof supplierTransitions)[number],
+    name: (typeof supplierTransitions)[number] | 'OFFER_PUBLISHED',
     localRoles: string[],
     failFirst = false,
   ) {
-    const event = supplierTransition(name);
-    const decision = decideIntake(event, supplierDelivery, RULES_BY_EVENT);
+    const decision =
+      name === 'OFFER_PUBLISHED'
+        ? decideIntake(
+            offerPublished(affected),
+            { topic: 'rasta.marketplace.v1', partition: 0 },
+            RULES_BY_EVENT,
+          )
+        : decideIntake(supplierTransition(name), supplierDelivery, RULES_BY_EVENT);
     if (decision.kind !== 'INTENT') throw new Error('Expected supplier intent');
     const row = intent(decision.intent);
     const repo = fakeRepository([row]);
@@ -335,6 +342,31 @@ describe('supplier notice recipients', () => {
     return { worker, repo, row, scopes, resolve };
   }
 
+  it('retries publication only for active sellers in the signed organization', async () => {
+    const sellers = ['ORGANIZATION_ADMIN', 'SUPPLIER'];
+    const { worker, repo, row, scopes, resolve } = setup('OFFER_PUBLISHED', roles, true);
+    await worker.tick();
+    expect(repo.deferred).toMatchObject([{ id: row.id, errorClass: 'REFUSED' }]);
+    expect(repo.dispatched).toEqual([]);
+    repo.claimed.push(row);
+    await worker.tick();
+    expect(resolve).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        organizationId: affected,
+        roles: sellers,
+        excludedRoles: ['AUDITOR'],
+        fresh: true,
+      }),
+    );
+    expect(new Set(scopes)).toEqual(new Set([affected]));
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: sellers.map((role) => ({ userId: role, role, email: null })),
+        emailTemplate: null,
+        rendered: { actionPath: '/marketplace/offers' },
+      },
+    ]);
+  });
   it.each(supplierTransitions)(
     'uses fresh, signed membership after a failed lookup for %s',
     async (name) => {
