@@ -7,6 +7,7 @@ import { createSystemContext, getContext, runWithContext } from '@rasta/nest-com
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
 import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
@@ -53,7 +54,19 @@ const event = {
 };
 
 const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
-const ownerOrder = {
+const monthlyPointsRule = {
+  organizationId: buyer,
+  triggerEvent: event.eventName,
+  rewardType: 'POINTS',
+  points: 15,
+  periodCap: 20,
+  periodType: 'MONTH',
+  validFrom: at,
+  status: 'ACTIVE',
+  createdBy: ITEST_ACTOR,
+  updatedBy: ITEST_ACTOR,
+} as const;
+const ownerOrder: OrderPurchaseFact = {
   id: orderId,
   buyerOrganizationId: buyer,
   supplierOrganizationId: supplier,
@@ -194,6 +207,17 @@ async function seedCutover(tx: Pick<Prisma.TransactionClient, '$executeRaw'>): P
   await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
 }
 
+async function seedActiveHistory(
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  ruleId: string,
+): Promise<void> {
+  await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward_rule_status_history (id, rule_id, status, effective_at)
+    VALUES (1, ${ruleId}, 'ACTIVE', ${at})
+  `;
+}
+
 async function seedMonthlyRule(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
   { sharedEvaluations = false, publicGrants = false, points = 15, cap = 20 } = {},
@@ -202,15 +226,11 @@ async function seedMonthlyRule(
   if (!sharedEvaluations)
     await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
-  await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
+  await seedActiveHistory(tx, 'monthly');
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type, points,
       period_cap, period_type, valid_from, status)
     VALUES ('monthly', ${buyer}, 'ORDER_COMPLETED', 'POINTS', ${points}, ${cap}, 'MONTH', ${at}, 'ACTIVE')
-  `;
-  await tx.$executeRaw`
-    INSERT INTO pg_temp.reward_rule_status_history (id, rule_id, status, effective_at)
-    VALUES (1, 'monthly', 'ACTIVE', ${at})
   `;
   if (publicGrants) return;
   await tx.$executeRaw`CREATE TEMP TABLE reward ON COMMIT DROP AS TABLE public.reward WITH NO DATA`;
@@ -507,16 +527,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               await tx.rewardRule.create({
                 data: {
                   id: id('RRL'),
-                  organizationId: buyer,
-                  triggerEvent: event.eventName,
-                  rewardType: 'POINTS',
-                  points: 15,
-                  periodCap: 20,
-                  periodType: 'MONTH',
-                  validFrom: at,
-                  status: 'ACTIVE',
-                  createdBy: ITEST_ACTOR,
-                  updatedBy: ITEST_ACTOR,
+                  ...monthlyPointsRule,
                   statusHistory: { create: { status: 'ACTIVE', effectiveAt: at } },
                 },
               });
@@ -1026,6 +1037,236 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       FROM reward_balance WHERE organization_id = ${buyer}
     `;
   }
+
+  it('rolls back a posting, then posts each verified order once under contention at the cap', async () => {
+    const member = { organizationId: buyer, userId: ITEST_ACTOR };
+    const ruleId = id('RWR');
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const outbox = {
+      organizationId: buyer,
+      correlationId: event.correlationId,
+      eventName: 'REWARD_GRANTED',
+    };
+    const rivals = Array.from({ length: 2 }, () => ({
+      ...ownerOrder,
+      id: id('ORD'),
+      economicTransactionId: id('TXN'),
+      economicSettlementId: id('STL'),
+    }));
+    const claims = rivals.map((order) => ({
+      ...event,
+      eventId: id('EVT'),
+      aggregateId: order.id,
+      payload: { ...event.payload, orderId: order.id, settlementId: order.economicSettlementId },
+    }));
+    const orders = [ownerOrder, ...rivals];
+    const scoped = Object.create(service) as PrismaService;
+    // Keep Prisma's real read isolation while resolving raw detail reads in the shared fixture.
+    Object.defineProperty(scoped, 'client', {
+      value: {
+        $transaction: <T>(
+          read: (tx: ExtendedPrismaClient) => Promise<T>,
+          options: { isolationLevel: 'RepeatableRead' },
+        ) =>
+          service.client.$transaction(async (client) => {
+            const tx = client as ExtendedPrismaClient;
+            await useFixture(tx);
+            return read(tx);
+          }, options),
+      },
+    });
+    let abort = true;
+    let staged = 0;
+    scoped.transaction = <T>(run: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> =>
+      service.transaction(async (tx) => {
+        await useFixture(tx);
+        await seed(tx, {});
+        for (const order of rivals) {
+          await insertEvidence(tx, {
+            reference: order.id,
+            transaction: order.economicTransactionId,
+            settlement: order.economicSettlementId,
+          });
+        }
+        await seedCutover(tx);
+        await seedActiveHistory(tx, ruleId);
+        const result = await run(tx);
+        if (abort) {
+          const grant = await tx.reward.findFirst({
+            where: { ...member, ruleId, sourceReference: orderId },
+            select: { id: true },
+          });
+          if (grant) {
+            staged = await tx.outboxMessage.count({ where: { ...outbox, aggregateId: grant.id } });
+          }
+          throw new Error('rollback after enqueue');
+        }
+        return result;
+      });
+    const { rewards } = wire(scoped, {
+      ...testEnv(profile.modules),
+      MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
+      ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+    });
+    const post = (claim: typeof event): Promise<PurchasePointsDecision> =>
+      runWithContext(caller, () => rewards.processOrderRewards(claim));
+    const grants = () =>
+      asActor(member, () =>
+        service.client.reward.findMany({
+          where: { organizationId: buyer },
+          orderBy: { points: 'desc' },
+        }),
+      );
+    const messages = () =>
+      asActor(member, () =>
+        service.client.outboxMessage.findMany({
+          where: outbox,
+          select: { aggregateId: true },
+        }),
+      );
+    const orderFacts = async (tenant: string, key: string): Promise<OrderPurchaseFact | null> =>
+      tenant === buyer ? (orders.find((order) => order.id === key) ?? null) : null;
+    const owner = jest.spyOn(SourceFactsClient.prototype, 'order').mockImplementation(orderFacts);
+    // Both transactions must reach owner verification before either takes the purchase locks.
+    function race(first: typeof event, second: typeof event): Promise<PurchasePointsDecision[]> {
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      owner
+        .mockImplementationOnce(async (...args) => {
+          await ready;
+          return orderFacts(...args);
+        })
+        .mockImplementationOnce((...args) => {
+          release();
+          return orderFacts(...args);
+        });
+      return Promise.all([post(first).finally(release), post(second).finally(release)]);
+    }
+    try {
+      await asActor(member, () =>
+        service.client.rewardRule.create({ data: { id: ruleId, ...monthlyPointsRule } }),
+      );
+      await expect(post(event)).resolves.toEqual({
+        eligible: false,
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(staged).toBe(1);
+      expect(await reservations()).toEqual([]);
+      expect(await details(orderId)).toEqual([]);
+      expect(await balances()).toEqual([]);
+      expect(await grants()).toEqual([]);
+      expect(await messages()).toEqual([]);
+      abort = false;
+
+      const replay = { eligible: false, reason: 'ALREADY_EVALUATED' };
+      const full = { ruleId, points: 15, periodKey: '2026-03' };
+      const clipped = { ...full, points: 5 };
+      expect(await race(event, event)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ eligible: true, userId: ITEST_ACTOR, candidates: [full] }),
+          replay,
+        ]),
+      );
+      const results = await race(claims[0]!, claims[1]!);
+      const winner = results.findIndex((r) => r.eligible);
+      expect(results[winner]).toMatchObject({ eligible: true, candidates: [clipped] });
+      expect(results[1 - winner]).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
+      const winning = claims[winner]!;
+      const losing = claims[1 - winner]!;
+      for (const claim of [event, ...claims]) {
+        await expect(post({ ...claim, eventId: id('EVT') })).resolves.toEqual(replay);
+      }
+
+      const decisions = await reservations();
+      expect(decisions).toHaveLength(3);
+      for (const claim of [event, ...claims]) {
+        const skipped = claim === losing;
+        expect(decisions).toContainEqual({
+          source_reference: claim.aggregateId,
+          event_id: claim.eventId,
+          subject_user_id: ITEST_ACTOR,
+          occurred_at: at,
+          outcome: skipped ? 'NO_RULE' : 'EVALUATED',
+          rule_ids: skipped ? [] : [ruleId],
+        });
+      }
+      expect(await balances()).toEqual([{ points: 20n, credit: 0n }]);
+      const posted = await grants();
+      expect(posted).toHaveLength(2);
+      expect((await messages()).map((m) => m.aggregateId).sort()).toEqual(
+        posted.map((g) => g.id).sort(),
+      );
+      for (const [claim, detail, grant] of [
+        [event, full, posted[0]!],
+        [winning, clipped, posted[1]!],
+      ] as const) {
+        const key = claim.aggregateId;
+        expect(await details(key)).toEqual([detail]);
+        expect(grant).toMatchObject({
+          ...member,
+          ...detail,
+          sourceReference: key,
+          monetised: false,
+          creditAmountMinor: 0n,
+          journalId: null,
+        });
+        const lookup = () => rewards.lookupPurchase(key, true);
+        const read = () => rewards.myPurchase(grant.id, true);
+        expect(await asActor(member, lookup)).toEqual({ ...member, grantId: grant.id });
+        expect(await asActor(member, read)).toEqual({
+          ...member,
+          totalPoints: 20,
+          grossPoints: detail.points,
+          grants: [
+            {
+              ...member,
+              id: grant.id,
+              triggerEvent: event.eventName,
+              grantedAt: grant.grantedAt.toISOString(),
+              points: detail.points,
+              matchesEvaluation: true,
+              matchesReservationPoints: true,
+              reservedPoints: detail.points,
+            },
+          ],
+          outstandingRuleCount: 0,
+          outstandingPoints: 0,
+          reservationShortfallPoints: 0,
+          reservationExcessPoints: 0,
+        });
+        for (const other of [
+          { ...member, userId: event.actor.id },
+          { ...member, organizationId: foreign },
+        ]) {
+          expect(await asActor(other, lookup)).toEqual({ ...other, grantId: null });
+          await expect(asActor(other, read)).rejects.toThrow('Invalid purchase grant');
+        }
+      }
+      expect(await details(losing.aggregateId)).toEqual([]);
+      expect(await asActor(member, () => rewards.lookupPurchase(losing.aggregateId, true))).toEqual(
+        {
+          ...member,
+          grantId: null,
+          evaluation: 'NO_RULE',
+        },
+      );
+    } finally {
+      owner.mockRestore();
+      await asActor(member, () =>
+        service.transaction(async (tx) => {
+          await tx.outboxMessage.deleteMany({ where: outbox });
+          await tx.reward.deleteMany({ where: { ...member, ruleId } });
+          await tx.rewardRule.deleteMany({ where: { organizationId: buyer, id: ruleId } });
+        }),
+      );
+    }
+  });
 
   it('freezes the verified buyer and source across concurrent duplicates and a changed envelope', async () => {
     const duplicate = (): Promise<PurchasePointsDecision> =>
