@@ -17,7 +17,12 @@ import { fundsReleased, holdNotices } from './funds-released';
 import { claimNotices } from './insurance-claim-opened';
 import { insuranceRecorded } from './insurance-recorded';
 import { policyWorker } from './policy-worker';
-import { rewardGranted, rewardLevelChanged, rewardRuleChanged } from './reward-granted';
+import {
+  participationRuleChanged,
+  rewardGranted,
+  rewardLevelChanged,
+  rewardRuleChanged,
+} from './reward-granted';
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
@@ -557,13 +562,12 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
-  it(
-    'delivers one private in-app receipt per draft change across broker replays',
-    async () => {
+  it.each(['reward.rule-changed', 'reward.participation-rule-changed'])(
+    'delivers one private in-app receipt per %s change across broker replays',
+    async (ruleKey) => {
       const organizationId = organization();
       const userId = newUserId();
       const other = newUserId();
-      const ruleKey = 'reward.rule-changed';
       w.recipients.answers.set(organizationId, [
         { userId: other, role: 'SYSTEM_ADMIN' },
         { userId, role: 'SYSTEM_ADMIN' },
@@ -571,9 +575,10 @@ describeWithKafka('event flow over Kafka', () => {
       await optIntoRule(organizationId, userId, ruleKey);
       await optIntoRule(organizationId, other, ruleKey);
       const ruleId = 'RWR_' + ulid();
-      const changes = [1, 2, 3].map((seq) =>
-        rewardRuleChanged(organizationId, userId, ruleId, seq),
-      );
+      const participation = ruleKey === 'reward.participation-rule-changed';
+      const changes = participation
+        ? [1, 2].map((version) => participationRuleChanged(organizationId, userId, version))
+        : [1, 2, 3].map((seq) => rewardRuleChanged(organizationId, userId, ruleId, seq));
       for (const event of changes) {
         await publish(SOURCE_TOPICS.economic, event);
         await waitFor(
@@ -594,7 +599,9 @@ describeWithKafka('event flow over Kafka', () => {
       expect(rows.emailDeliveries).toHaveLength(changes.length);
       for (const event of changes) {
         const intent = rows.intents.find((row) => row.sourceEventId === event.eventId);
-        expect(intent?.contextData).toEqual({ notice: 'DRAFT_' + event.payload.change });
+        expect(intent?.contextData).toEqual(
+          participation ? {} : { notice: 'DRAFT_' + event.payload.change },
+        );
         const recipient = { userId, intentId: intent!.id };
         expect(rows.resolutions).toContainEqual(
           expect.objectContaining({ ...recipient, emailSnapshot: null }),
@@ -608,9 +615,21 @@ describeWithKafka('event flow over Kafka', () => {
         inbox.list({ limit: changes.length + 1 }),
       );
       expect(page.items).toHaveLength(changes.length);
-      expectNotDisclosed(page, [userId, ruleId, 'private-label', 'private-value', /\b98765\b/], {
-        input: changes,
-      });
+      expectNotDisclosed(
+        page,
+        [
+          userId,
+          ...new Set(changes.map(({ payload }) => payload.ruleId)),
+          'private-label',
+          'ORDER_COMPLETED',
+          /\b98765\b/,
+          /\b76543\b/,
+          ...(participation ? [] : ['private-value']),
+        ],
+        {
+          input: changes,
+        },
+      );
       await expectPrivateRewards(organizationId, userId, other, page.items);
     },
     6 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,

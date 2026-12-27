@@ -102,7 +102,10 @@ export function decideIntake(
     );
   }
 
-  const parsed = legacyParse(rule.payloadSchema, envelope.payload);
+  const parsed = legacyParse(
+    rule.payloadSchema,
+    rule.schemaInput === 'envelope' ? envelope : envelope.payload,
+  );
   if (!parsed.success) {
     // Paths only, never values: the payload is the thing being refused.
     const paths = parsed.refusal.issues.map((issue) => issue.path.join('.') || '(root)');

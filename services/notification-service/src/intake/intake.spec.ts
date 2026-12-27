@@ -1,7 +1,12 @@
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { rewardGranted, rewardLevelChanged, rewardRuleChanged } from '../../test/reward-granted';
+import {
+  participationRuleChanged,
+  rewardGranted,
+  rewardLevelChanged,
+  rewardRuleChanged,
+} from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
 import { renderInApp } from '../rules/render';
@@ -451,6 +456,91 @@ describe('reward rule receipts', () => {
     { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
   ])('rejects an invalid source or stream %#', (overrides) => {
     expect(() => decideIntake({ ...edit, ...overrides }, source, rules)).toThrow(PoisonEventError);
+  });
+});
+
+describe('participation rule receipts', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
+  );
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+  const event = participationRuleChanged('ORG-ONE', 'USR-ONE', 2);
+  const { payload } = event;
+  const { after } = payload;
+
+  it('keeps only the acting tenant, rule and actor for a static private receipt', () => {
+    const decision = decideIntake(event, source, rules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a participation receipt');
+    const { intent, rule } = decision;
+    expect(rule.payloadSchema.parse(event)).toEqual({
+      organizationId: 'ORG-ONE',
+      ruleId: payload.ruleId,
+      changedBy: 'USR-ONE',
+    });
+    expect(intent).toMatchObject({
+      organizationId: 'ORG-ONE',
+      ruleKey: 'reward.participation-rule-changed',
+      sourcePartitionKey: payload.ruleId,
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(intent.contextData).toEqual({});
+    expect(renderInApp(rule.template, intent.contextData)).toEqual({
+      title: 'رسید ثبت قاعدهٔ مشارکت',
+      body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
+      actionPath: '/rewards/rules',
+    });
+    const matches = rule.matchesRecipient!;
+    expect(matches(intent, 'USR-ONE', ['SYSTEM_ADMIN'])).toBe(true);
+    expect(matches(intent, 'USR-TWO', ['SYSTEM_ADMIN'])).toBe(false);
+    expect(matches({ ...intent, organizationId: 'ORG-TWO' }, 'USR-ONE', ['SYSTEM_ADMIN'])).toBe(
+      false,
+    );
+    expect(
+      matches({ ...intent, sourcePartitionKey: 'PRL_' + ulid() }, 'USR-ONE', ['SYSTEM_ADMIN']),
+    ).toBe(false);
+  });
+
+  it.each([
+    { tenantId: undefined },
+    { tenantId: 'private-tenant' },
+    { actor: undefined },
+    { actor: { type: 'SERVICE', id: 'USR-ONE' } },
+    { actor: { type: 'USER', id: 'USR-TWO' } },
+    { anonymous: true },
+    { producer: 'other-service' },
+    { eventVersion: 2 },
+    { aggregateType: 'RewardRule' },
+    { aggregateId: 'PRL_' + ulid() },
+    { streamKey: 'PRL_' + ulid() },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+  ] as const)('rejects missing or inconsistent provenance %#', (overrides) => {
+    const decide = (): unknown => decideIntake({ ...event, ...overrides }, source, rules);
+    expect(decide).toThrow(PoisonEventError);
+    expect(decide).not.toThrow(/private-|USR-ONE|USR-TWO/);
+  });
+
+  it('rejects a different source topic', () => {
+    expect(() => decideIntake(event, delivery, rules)).toThrow(POISON_REASONS.PAYLOAD_INVALID);
+  });
+
+  it.each([
+    { organizationId: 'ORG-TWO' },
+    { after: { ...after, organizationId: 'ORG-TWO' } },
+    { changedBy: 'USR-TWO' },
+    { changedAt: 'private-date' },
+    { ruleId: 'PRL_private-rule' },
+    { change: 'UPDATED' },
+    { before: null },
+    { before: after },
+    { after: { ...after, windowDays: 0 } },
+    { after: { ...after, contributions: [] } },
+    { after: { ...after, contributions: [{ ...after.contributions[0], weight: -98765 }] } },
+  ])('refuses substituted or malformed snapshots without disclosing terms %#', (fields) => {
+    const decide = (): unknown =>
+      decideIntake({ ...event, payload: { ...payload, ...fields } }, source, rules);
+    expect(decide).toThrow(POISON_REASONS.PAYLOAD_INVALID);
+    expect(decide).not.toThrow(/private-|98765|76543|ORDER_COMPLETED|USR-ONE|USR-TWO|ORG-TWO/);
   });
 });
 

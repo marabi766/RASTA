@@ -111,6 +111,8 @@ export interface NotificationRule<TPayload = unknown> {
     streamKey: string;
     requireSequence?: boolean;
   };
+  /** Opt into validating envelope provenance together with the payload. */
+  readonly schemaInput?: 'payload' | 'envelope';
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
   matches?(payload: TPayload): boolean;
@@ -1500,26 +1502,35 @@ const rewardRuleChangedPayload = z
   })
   .pipe(rewardRuleReceipt);
 
+type RuleChangeActor = Pick<
+  z.infer<typeof rewardRuleReceipt>,
+  'organizationId' | 'ruleId' | 'changedBy'
+>;
+
+const privateRuleReceipt = {
+  ...privateReward,
+  organizationId: ({ organizationId }) => organizationId,
+  sourceIdentity: ({ ruleId }) => ({
+    aggregateId: ruleId,
+    streamKey: ruleId,
+    requireSequence: true,
+  }),
+  subjectId: ({ organizationId, ruleId, changedBy }) =>
+    rewardSubject(organizationId, ruleId, changedBy),
+  recipientRoles: ['SYSTEM_ADMIN'],
+  excludedRoles: ['AUDITOR'],
+  matchesRecipient: (intent, userId, roles) =>
+    roles.includes('SYSTEM_ADMIN') && privateReward.matchesRecipient(intent, userId, roles),
+} as const satisfies Partial<NotificationRule<RuleChangeActor>>;
+
 export const REWARD_RULE_CHANGED_RULE: NotificationRule<z.infer<typeof rewardRuleChangedPayload>> =
   {
-    ...privateReward,
+    ...privateRuleReceipt,
     ruleKey: 'reward.rule-changed',
     eventName: 'REWARD_RULE_CHANGED',
     payloadSchema: rewardRuleChangedPayload,
-    organizationId: ({ organizationId }) => organizationId,
     subjectType: 'RewardRule',
-    sourceIdentity: ({ ruleId }) => ({
-      aggregateId: ruleId,
-      streamKey: ruleId,
-      requireSequence: true,
-    }),
-    subjectId: ({ organizationId, ruleId, changedBy }) =>
-      rewardSubject(organizationId, ruleId, changedBy),
     dedupeBucket: (_payload, streamSeq) => 'change:' + streamSeq,
-    recipientRoles: ['SYSTEM_ADMIN'],
-    excludedRoles: ['AUDITOR'],
-    matchesRecipient: (intent, userId, roles) =>
-      roles.includes('SYSTEM_ADMIN') && privateReward.matchesRecipient(intent, userId, roles),
     contextAllowlist: ['notice'],
     template: {
       version: TEMPLATE_CATALOGUE_VERSION,
@@ -1531,6 +1542,81 @@ export const REWARD_RULE_CHANGED_RULE: NotificationRule<z.infer<typeof rewardRul
       choice: { variable: 'notice', labels: rewardRuleNotices },
     },
   };
+
+const PARTICIPATION_RULE_PREFIX = 'PRL_';
+const participationRuleId = z
+  .string()
+  .startsWith(PARTICIPATION_RULE_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(PARTICIPATION_RULE_PREFIX.length)));
+const participationRuleTerms = z.strictObject({
+  version: z.number().int().positive(),
+  windowDays: z.number().int().positive(),
+  contributions: z
+    .array(
+      z.strictObject({
+        triggerEvent: z.string().min(1),
+        weight: z.number().int().positive(),
+        maxPerWindow: z.number().int().positive().nullable(),
+      }),
+    )
+    .min(1),
+  label: z.string().nullable(),
+});
+
+// Participation versions are platform-wide. The receipt belongs only to the
+// user who acted from this tenant, as recorded by the economic outbox.
+const participationRuleChangedEnvelope = z
+  .object({
+    tenantId: organizationIdSchema,
+    actor: z.object({ type: z.literal('USER'), id: userIdSchema }),
+    anonymous: z.never().optional(),
+    payload: z
+      .strictObject({
+        ruleId: participationRuleId,
+        change: z.literal('CREATED'),
+        changedBy: userIdSchema,
+        changedAt: z.iso.datetime(),
+        before: participationRuleTerms.nullable(),
+        after: participationRuleTerms,
+      })
+      .refine(({ before, after }) => after.version === (before?.version ?? 0) + 1, {
+        path: ['after', 'version'],
+      }),
+  })
+  .refine(({ actor, payload }) => actor.id === payload.changedBy, { path: ['actor'] })
+  .transform(({ tenantId, payload: { ruleId, changedBy } }) => ({
+    organizationId: tenantId,
+    ruleId,
+    changedBy,
+  }))
+  .pipe(
+    z.object({
+      organizationId: organizationIdSchema,
+      ruleId: participationRuleId,
+      changedBy: userIdSchema,
+    }),
+  );
+
+export const PARTICIPATION_RULE_CHANGED_RULE: NotificationRule<
+  z.infer<typeof participationRuleChangedEnvelope>
+> = {
+  ...privateRuleReceipt,
+  ruleKey: 'reward.participation-rule-changed',
+  eventName: 'PARTICIPATION_RULE_CHANGED',
+  schemaInput: 'envelope',
+  payloadSchema: participationRuleChangedEnvelope,
+  subjectType: 'ParticipationRule',
+  // Every version has its own immutable rule id (ADR-047).
+  dedupeBucket: () => 'created',
+  template: {
+    version: TEMPLATE_CATALOGUE_VERSION,
+    key: 'reward.participation-rule-changed.in-app',
+    requiredVariables: [],
+    actionPath: '/rewards/rules',
+    title: 'رسید ثبت قاعدهٔ مشارکت',
+    body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
+  },
+};
 
 const settlementParties = z
   .object({
@@ -2025,6 +2111,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [REWARD_GRANTED_RULE.eventName, REWARD_GRANTED_RULE as NotificationRule],
   [REWARD_LEVEL_CHANGED_RULE.eventName, REWARD_LEVEL_CHANGED_RULE as NotificationRule],
   [REWARD_RULE_CHANGED_RULE.eventName, REWARD_RULE_CHANGED_RULE as NotificationRule],
+  [PARTICIPATION_RULE_CHANGED_RULE.eventName, PARTICIPATION_RULE_CHANGED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
@@ -2055,6 +2142,7 @@ const rewardEvents = new Set([
   REWARD_GRANTED_RULE.eventName,
   REWARD_LEVEL_CHANGED_RULE.eventName,
   REWARD_RULE_CHANGED_RULE.eventName,
+  PARTICIPATION_RULE_CHANGED_RULE.eventName,
 ]);
 
 export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
