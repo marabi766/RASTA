@@ -1,13 +1,20 @@
-import { createServer } from 'node:http';
-import { InternalTokenService, type EventConsumer } from '@rasta/nest-common';
-import { PurchaseRewardConsumer } from '../src/consumers/purchase-reward.consumer';
+import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { eventEnvelopeSchema } from '@rasta/contracts';
-import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  type EventConsumer,
+  getContext,
+  InternalTokenService,
+  runWithContext,
+} from '@rasta/nest-common';
+import { PurchaseRewardConsumer } from '../src/consumers/purchase-reward.consumer';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
+import type { PurchaseCompensationAudit } from '../src/reward/purchase-compensation';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
 import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
@@ -20,6 +27,7 @@ import { readPurchaseReversalImpact } from '../src/reward/purchase-reversal-impa
 import { purchaseSettlementReader } from '../src/reward/purchase-settlement';
 import { purchaseSnapshotReader } from '../src/reward/purchase-snapshot';
 import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
+import { openRewardMemberApi } from './reward-member-api.fixture';
 import { FakeSourceFacts } from './source-facts.fake';
 
 const { a: buyer, b: supplier, c: foreign } = tenants();
@@ -607,6 +615,171 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
       }
     },
   );
+
+  it('keeps partial refunds, offsets a verified full refund once and isolates /me by tenant', async () => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const rollback = new Error('rollback purchase compensation');
+    await expect(
+      runWithContext(caller, () =>
+        service.transaction(async (tx) => {
+          await seed(tx, {});
+          await seedCutover(tx);
+          const ruleId = id('RWR');
+          await tx.rewardRule.create({
+            data: {
+              id: ruleId,
+              ...monthlyPointsRule,
+              statusHistory: { create: { status: 'ACTIVE', effectiveAt: at } },
+            },
+          });
+          // Keep the worker, member API and owner evidence in one rollback-only snapshot.
+          const scoped = Object.create(service) as PrismaService;
+          scoped.transaction = async <T>(fn: (c: ExtendedPrismaClient) => Promise<T>) => fn(tx);
+          Object.defineProperty(scoped, 'client', { value: { $transaction: scoped.transaction } });
+          const { rewards } = wire(scoped, {
+            ...testEnv(profile.modules),
+            MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
+            ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+          });
+          await expect(
+            reservePurchasePoints(
+              event,
+              { db: scoped, marketplace: { order: async () => ownerOrder }, profile },
+              at,
+            ),
+          ).resolves.toMatchObject({ eligible: true, eligiblePoints: 15 });
+
+          // One historical credit in the migrated tables, shared by every read and reversal.
+          const grantId = id('RWD');
+          const member = { organizationId: buyer, userId: ITEST_ACTOR };
+          await tx.reward.create({
+            data: {
+              ...member,
+              id: grantId,
+              ruleId,
+              triggerEvent: event.eventName,
+              sourceReference: orderId,
+              points: 15,
+              periodKey: '2026-03',
+              occurredAt: at,
+              grantedAt: at,
+            },
+          });
+          const low = id('RWL');
+          const high = id('RWL');
+          for (const level of [
+            { id: low, rank: 0, name: 'پایه', minPoints: 0 },
+            { id: high, rank: 1, name: 'فعال', minPoints: 15 },
+          ]) {
+            await tx.rewardLevel.create({
+              data: { ...level, organizationId: buyer, createdBy: ITEST_ACTOR },
+            });
+          }
+          await tx.rewardBalance.update({
+            where: { organizationId_userId: member },
+            data: { totalPoints: 15, levelId: high },
+          });
+
+          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+          await tx.$executeRaw`CREATE TEMP TABLE test_reward_audit (
+            organization_id TEXT, reversal_id TEXT, correlation_id TEXT, total_points INTEGER
+          ) ON COMMIT DROP`;
+          const audit: PurchaseCompensationAudit = (db, entry) => db.$executeRaw`
+            INSERT INTO pg_temp.test_reward_audit VALUES
+              (${entry.organizationId}, ${entry.reversalId}, ${entry.correlationId}, ${entry.totalPoints})
+          `;
+          const apply = (reversalId: string) =>
+            rewards.reconcilePurchaseReversal({ organizationId: buyer, reversalId }, audit);
+          async function appliedCase(
+            organizationId: string,
+            amount: bigint,
+            commission: bigint,
+          ): Promise<string> {
+            const journalId = id('JRN');
+            const reversalId = id('SRV');
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+              VALUES (${journalId}, ${organizationId}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+            `;
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.settlement_reversal
+                (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor, journal_id)
+              VALUES (${reversalId}, ${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED',
+                      ${amount}, ${commission}, ${amount - commission}, ${journalId})
+            `;
+            return reversalId;
+          }
+
+          const app = await openRewardMemberApi(rewards, { buyer, foreign, userId: ITEST_ACTOR });
+          try {
+            async function expectStanding(totalPoints: number, levelId: string): Promise<void> {
+              expect(await app.me('buyer')).toMatchObject({
+                balance: {
+                  ...member,
+                  totalPoints,
+                  level: { id: levelId },
+                  lifetimeCreditMinor: '0',
+                },
+                rewards: [{ id: grantId, points: 15, creditAmountMinor: '0', monetised: false }],
+              });
+              expect(await app.me('foreign')).toEqual({ balance: null, rewards: [] });
+            }
+            await expectStanding(15, high);
+            const other = await appliedCase(foreign, gross, 1n);
+            await expect(apply(other)).resolves.toBe('SOURCE_UNCONFIRMED');
+            await tx.$executeRaw`
+              UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
+                WHERE organization_id = ${buyer} AND id = ${transactionId}
+            `;
+            const partial = await appliedCase(buyer, 1n, 0n);
+            await expect(apply(partial)).resolves.toBe('PARTIALLY_APPLIED');
+            await expectStanding(15, high);
+
+            await tx.$executeRaw`
+              UPDATE pg_temp."transaction" SET status = 'REVERSED'
+                WHERE organization_id = ${buyer} AND id = ${transactionId}
+            `;
+            const full = await appliedCase(buyer, gross - 1n, 1n);
+            await expect(apply(full)).resolves.toBe('COMPENSATED');
+            await expect(apply(full)).resolves.toBe('ALREADY_COMPENSATED');
+            await expect(apply(partial)).resolves.toBe('ALREADY_COMPENSATED');
+            await expectStanding(0, low);
+            expect(
+              await tx.$queryRaw`
+              SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
+                WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName} AND source_reference = ${orderId}
+            `,
+            ).toEqual([{ rule_id: ruleId, reserved_points: 15, compensation_points: -15 }]);
+            expect(
+              await tx.$queryRaw`
+              SELECT reversal_id, correlation_id, total_points FROM pg_temp.test_reward_audit
+                WHERE organization_id = ${buyer}
+            `,
+            ).toEqual([
+              { reversal_id: full, correlation_id: event.correlationId, total_points: 0 },
+            ]);
+            expect(
+              await tx.outboxMessage.findMany({
+                where: {
+                  organizationId: buyer,
+                  correlationId: event.correlationId,
+                  eventName: { in: ['REWARD_LEVEL_CHANGED', 'REWARD_GRANTED'] },
+                },
+                select: { eventName: true },
+              }),
+            ).toEqual([{ eventName: 'REWARD_LEVEL_CHANGED' }]);
+          } finally {
+            await app.close();
+          }
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  });
 
   it('preserves a credited purchase and one partial reversal across duplicate deliveries', async () => {
     const caller = createSystemContext({

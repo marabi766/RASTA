@@ -1,5 +1,6 @@
 import { Test, type TestingModule } from '@nestjs/testing';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { openRewardMemberApi } from '../../test/reward-member-api.fixture';
 import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
@@ -51,8 +52,9 @@ describe('recovery of posted purchase points', () => {
   const tx = {
     $queryRaw: jest.fn(),
     $executeRaw: jest.fn(),
-    rewardLevel: { findMany: jest.fn() },
-    rewardBalance: { update: jest.fn() },
+    rewardLevel: { findMany: jest.fn(), findFirst: jest.fn() },
+    rewardBalance: { update: jest.fn(), findUnique: jest.fn() },
+    reward: { findMany: jest.fn() },
   };
   const transaction = jest.fn();
   const enqueue = jest.fn();
@@ -63,7 +65,10 @@ describe('recovery of posted purchase points', () => {
     module = await Test.createTestingModule({
       providers: [
         RewardService,
-        { provide: PrismaService, useValue: { transaction } },
+        {
+          provide: PrismaService,
+          useValue: { transaction, client: { $transaction: transaction } },
+        },
         { provide: LedgerService, useValue: { enqueue } },
         { provide: WalletService, useValue: {} },
         { provide: ENV, useValue: env },
@@ -136,6 +141,80 @@ describe('recovery of posted purchase points', () => {
       levelId: 'low',
       occurredAt: expect.any(String),
     });
+  });
+
+  it('shows only the member’s net balance and original grants through /me after a refund', async () => {
+    const owner = { organizationId, userId };
+    const at = new Date('2026-03-01T00:00:00.000Z');
+    const balance = {
+      ...owner,
+      totalPoints: 23,
+      levelId: 'high',
+      lifetimeCreditMinor: 0n,
+      updatedAt: at,
+    };
+    const history = grants.map((grant) => ({
+      ...grant,
+      organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: purchase.orderId,
+      creditAmountMinor: 0n,
+      currency: 'IRR',
+      monetised: false,
+      journalId: null,
+      grantedAt: at,
+    }));
+    function sameMember(row: typeof owner): boolean {
+      return row.organizationId === organizationId && row.userId === userId;
+    }
+    tx.rewardBalance.findUnique.mockImplementation(
+      ({ where }: { where: { organizationId_userId: typeof owner } }) =>
+        sameMember(where.organizationId_userId) ? balance : null,
+    );
+    tx.rewardLevel.findFirst.mockImplementation(({ where }: { where: { id: string } }) => ({
+      ...levels.find((level) => level.id === where.id),
+      organizationId,
+    }));
+    tx.reward.findMany.mockImplementation(({ where }: { where: typeof owner }) =>
+      sameMember(where) ? history : [],
+    );
+    tx.rewardBalance.update.mockImplementation(
+      ({ data }: { data: Pick<typeof balance, 'totalPoints' | 'levelId'> }) => {
+        balance.totalPoints = data.totalPoints;
+        balance.levelId = data.levelId;
+      },
+    );
+    const foreign = 'ORG-OTHER';
+    const api = await openRewardMemberApi(rewards, { buyer: organizationId, foreign, userId });
+    async function check(totalPoints: number, id: string): Promise<void> {
+      expect(await api.me('buyer')).toMatchObject({
+        balance: { ...owner, totalPoints, level: { id }, lifetimeCreditMinor: '0' },
+        rewards: grants,
+      });
+      expect(await api.me('foreign')).toEqual({ balance: null, rewards: [] });
+    }
+    try {
+      await expect(reconcile({ ...request, organizationId: foreign })).resolves.toBe(
+        'SOURCE_UNCONFIRMED',
+      );
+      evidence({ ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false });
+      await expect(reconcile()).resolves.toBe('PARTIALLY_APPLIED');
+      expectNoEffect();
+      await check(23, 'high');
+      tx.$queryRaw.mockReset();
+      evidence();
+      await expect(reconcile()).resolves.toBe('COMPENSATED');
+      await check(5, 'low');
+      evidence(
+        full,
+        links.map((link) => ({ ...link, compensationPoints: -link.reservedPoints })),
+      );
+      await expect(reconcile()).resolves.toBe('ALREADY_COMPENSATED');
+      await check(5, 'low');
+      expect(audit).toHaveBeenCalledTimes(1);
+    } finally {
+      await api.close();
+    }
   });
 
   it('clears the last level and ignores an unposted reservation', async () => {
