@@ -384,48 +384,9 @@ describe('aggregation shortfall', () => {
   });
 });
 
-it('links an aggregation to its RFQ with buyer context', () => {
-  render(
-    <DiscoveryScreen
-      views={['aggregations', 'buyer', 'supplier']}
-      view="aggregations"
-      context="tenant-tag"
-      result={{
-        kind: 'OK',
-        data: {
-          items: [
-            {
-              id: 'A',
-              organizationId: 'O',
-              productId: 'P',
-              status: 'RFQ_ISSUED',
-              totalQuantity: 3,
-              demandCount: 1,
-              extensionCount: 0,
-              setting: {
-                windowHours: 24,
-                minQuantity: 3,
-                shortfallPolicy: 'EXTEND',
-                settingVersion: null,
-              },
-              openedAt: '2026-12-19T08:00:00.000Z',
-              closesAt: '2026-12-20T08:00:00.000Z',
-              rfqId: 'R',
-            },
-          ],
-          nextCursor: null,
-        },
-      }}
-    />,
-  );
-  expect(screen.getByRole('link', { name: 'مشاهده استعلام R' }).getAttribute('href')).toContain(
-    '/procurement/discovery/R?side=BUYER&ctx=tenant-tag',
-  );
-});
-
 describe('RFQ pages', () => {
   const gateway = jest.mocked(callGateway);
-  const buyer: WebSession = {
+  const buyer = {
     subject: 'user',
     username: 'test',
     organizationId: 'ORG-A',
@@ -434,7 +395,7 @@ describe('RFQ pages', () => {
     refreshToken: 'refresh',
     csrfToken: 'csrf',
     issuedAt: 1900000000,
-  };
+  } satisfies WebSession;
   const criterion = { weightBp: 5000, scoringMethod: 'MANUAL_SCORE', maxScore: 10 };
   const rfq = {
     id: 'RFQ-1',
@@ -515,7 +476,7 @@ describe('RFQ pages', () => {
     for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'COR-1' });
   }
   function page(
-    query: Record<string, string> = {
+    query: Record<string, string | string[]> = {
       ctx: pageContext(buyer),
       side: 'BUYER',
       evaluation: 'finalists',
@@ -526,6 +487,131 @@ describe('RFQ pages', () => {
       searchParams: Promise.resolve(query),
     });
   }
+
+  describe('grouped results return', () => {
+    const cursor = 'AGG-2+&side=SUPPLIER';
+    const issued = {
+      id: rfq.aggregationId,
+      organizationId: rfq.organizationId,
+      productId: rfq.productId,
+      status: 'RFQ_ISSUED' as const,
+      totalQuantity: rfq.totalQuantity,
+      demandCount: 1,
+      extensionCount: 0,
+      setting: {
+        windowHours: 24,
+        minQuantity: 3,
+        shortfallPolicy: 'EXTEND' as const,
+        settingVersion: null,
+      },
+      openedAt: '2026-12-14T08:00:00.000Z',
+      closesAt: '2026-12-15T08:00:00.000Z',
+      closedAt: '2026-12-15T08:00:00.000Z',
+      cancelledAt: null,
+      cancelReason: null,
+      version: 3,
+      rfqId: rfq.id,
+    };
+
+    function link(name: string): URL {
+      return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
+    }
+
+    it.each([undefined, 'OPEN'] as const)(
+      'returns from the issued RFQ to the second grouped page with status %s',
+      async (status) => {
+        const ctx = pageContext(buyer);
+        const list = (query: Record<string, string | undefined>) =>
+          DiscoveryPage({ searchParams: Promise.resolve(query) });
+        respond({ items: [], nextCursor: cursor });
+        const { rerender } = render(await list({ view: 'aggregations', status, ctx }));
+        const next = link('صفحه بعد');
+        expect(Object.fromEntries(next.searchParams)).toEqual({
+          view: 'aggregations',
+          ...(status ? { status } : {}),
+          cursor,
+          ctx,
+        });
+        if (status) {
+          // Exercise the UI contract with an issued row and the filter carried by the page.
+          // An actual OPEN read never includes issued rows.
+          rerender(
+            <DiscoveryScreen
+              views={['aggregations', 'buyer']}
+              view="aggregations"
+              context={ctx}
+              status={status}
+              cursor={next.searchParams.get('cursor') ?? undefined}
+              result={{ kind: 'OK', data: { items: [issued], nextCursor: null } }}
+            />,
+          );
+        } else {
+          respond({ items: [issued], nextCursor: null });
+          rerender(await list(Object.fromEntries(next.searchParams)));
+        }
+
+        const detail = link(`مشاهده استعلام ${rfq.id}`);
+        expect(detail.pathname).toBe(`/procurement/discovery/${rfq.id}`);
+        expect(Object.fromEntries(detail.searchParams)).toEqual({
+          side: 'BUYER',
+          from: 'aggregations',
+          ...(status ? { status } : {}),
+          cursor,
+          ctx,
+        });
+        respond(rfq);
+        rerender(await page(Object.fromEntries(detail.searchParams)));
+        const back = link('بازگشت به خریدهای تجمیعی');
+        expect(back.href).toBe(next.href);
+
+        respond({ items: status ? [] : [issued], nextCursor: null });
+        rerender(await list(Object.fromEntries(back.searchParams)));
+        expect(screen.getByRole('heading', { name: 'خریدهای تجمیعی' })).toBeVisible();
+        expect(screen.getByRole('combobox')).toHaveValue(status ?? '');
+        const request = gateway.mock.lastCall?.[0];
+        const requestUrl = new URL(request?.path ?? '', request?.baseUrl);
+        expect(requestUrl.pathname).toBe('/v1/aggregations');
+        expect(requestUrl.searchParams.get('cursor')).toBe(cursor);
+        expect(requestUrl.searchParams.get('status')).toBe(status ?? null);
+      },
+    );
+
+    it.each([
+      { from: 'https://other.invalid' },
+      { from: ['aggregations', 'aggregations'] },
+      { status: 'PUBLISHED' },
+      { cursor: '   ' },
+      { ctx: 'wrong-tenant' },
+    ])('drops invalid grouped origin %j from the buyer return link', async (override) => {
+      const ctx = pageContext(buyer);
+      respond(rfq);
+      render(
+        await page({
+          side: 'BUYER',
+          from: 'aggregations',
+          status: 'OPEN',
+          cursor,
+          ctx,
+          ...override,
+        }),
+      );
+      const back = link('بازگشت به استعلام‌های سازمان');
+      expect(back.pathname).toBe('/procurement/discovery');
+      expect(Object.fromEntries(back.searchParams)).toEqual({ view: 'buyer', ctx });
+    });
+
+    it('rejects a saved grouped RFQ link after buyer access is lost in the same organization', async () => {
+      const ctx = pageContext(buyer);
+      jest.mocked(currentSession).mockResolvedValueOnce({
+        ...buyer,
+        accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
+      });
+      await expect(
+        page({ side: 'BUYER', from: 'aggregations', status: 'OPEN', cursor, ctx }),
+      ).rejects.toThrow('not found');
+      expect(gateway).not.toHaveBeenCalled();
+    });
+  });
 
   describe('supplier list and quotation retry', () => {
     const supplier = {

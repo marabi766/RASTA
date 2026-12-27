@@ -3,16 +3,19 @@ import { Identifier } from '@/ui';
 import { contextHref } from '@/lib/page-context';
 import type { RfqDiscovery, RfqSide } from '@/server/rfqs';
 
+type RfqListOrigin =
+  | { from?: undefined; status?: RfqDiscovery['status']; cursor?: string }
+  | { from: 'aggregations'; status?: 'OPEN'; cursor?: string };
+
 export function rfqHref(
   context: string,
   id: string,
   side: RfqSide,
-  { status, cursor }: { status?: RfqDiscovery['status']; cursor?: string } = {},
+  origin: RfqListOrigin = {},
 ): string {
   return contextHref(context, `/procurement/discovery/${encodeURIComponent(id)}`, {
     side,
-    status,
-    cursor,
+    ...origin,
   });
 }
 

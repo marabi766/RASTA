@@ -122,9 +122,16 @@ function approvalReturnScope(rfq: RfqDetail): string {
 }
 
 const listStateSchema = z.object({
+  from: z.undefined().optional(),
   status: z.enum(RFQ_STATES).optional(),
   cursor: discoveryCursorSchema.optional(),
 });
+const aggregationListStateSchema = z.object({
+  from: z.literal('aggregations'),
+  status: z.literal('OPEN').optional(),
+  cursor: discoveryCursorSchema.optional(),
+});
+const buyerListStateSchema = listStateSchema.or(aggregationListStateSchema);
 const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.literal('1') });
 type BuyerPanelHref = (
   panel:
@@ -176,10 +183,15 @@ export default async function RfqPage(props: {
       : (hint ?? 'BUYER');
   // Only restore a tagged list for the resolved side. Disclosure choices and
   // caller-provided destinations must never become part of the return link.
-  const origin = query.side === side ? listStateSchema.safeParse(query).data : undefined;
+  const originSchema =
+    buyer && side === 'BUYER' && views.includes('aggregations')
+      ? buyerListStateSchema
+      : listStateSchema;
+  const origin = query.side === side ? originSchema.safeParse(query).data : undefined;
+  const fromAggregations = origin?.from === 'aggregations';
   const backHref = discoveryHref(
     pageContext(session),
-    side === 'BUYER' ? 'buyer' : 'supplier',
+    fromAggregations ? 'aggregations' : side === 'BUYER' ? 'buyer' : 'supplier',
     origin?.cursor,
     origin?.status,
   );
@@ -265,7 +277,11 @@ export default async function RfqPage(props: {
       <PageHeader title="استعلام خرید" description="اطلاعات قابل دسترس استعلام" />
       <div className="mt-2">
         <ButtonLink tone="quiet" href={backHref}>
-          {side === 'BUYER' ? 'بازگشت به استعلام‌های سازمان' : 'بازگشت به دعوت‌های تأمین‌کننده'}
+          {fromAggregations
+            ? 'بازگشت به خریدهای تجمیعی'
+            : side === 'BUYER'
+              ? 'بازگشت به استعلام‌های سازمان'
+              : 'بازگشت به دعوت‌های تأمین‌کننده'}
         </ButtonLink>
       </div>
       <div className="mt-4">

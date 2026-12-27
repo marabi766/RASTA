@@ -256,7 +256,14 @@ export function DiscoveryScreen({
                         context={context}
                       />
                       {views.includes('buyer') && row.rfqId ? (
-                        <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
+                        <Link
+                          className="underline"
+                          href={rfqHref(context, row.rfqId, 'BUYER', {
+                            from: 'aggregations',
+                            status: status === 'OPEN' ? status : undefined,
+                            cursor,
+                          })}
+                        >
                           مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
                         </Link>
                       ) : null}
