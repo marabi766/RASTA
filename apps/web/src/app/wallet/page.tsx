@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
+import { contextHref } from '@/lib/page-context';
 import { Alert, AppShell, ButtonLink, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import {
@@ -150,7 +151,11 @@ export default async function WalletPage({
   ]);
   const { query, transactions } = transactionList;
   const requestedFilter = paymentHistoryFilter.safeParse(params);
+  // Only an absent cursor means the first page. Never trim a position or
+  // collapse repeated values before deciding whether a selection is safe.
+  const paymentCursor = paymentId.optional().safeParse(params.paymentCursor);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
+  const canShowHistory = wallet.kind === 'OK' && simulated;
   const fromPosting = params.paymentTransactionId !== undefined;
   const fromReview =
     page.rejectedRefundCase === true ||
@@ -163,12 +168,15 @@ export default async function WalletPage({
       ? { ...page, params: selectionParams }
       : page;
   const review =
-    fromReview && !fromPosting && wallet.kind === 'OK' && simulated && requestedFilter.success
+    fromReview && !fromPosting && canShowHistory && requestedFilter.success && paymentCursor.success
       ? await fetchRefundPaymentTarget(session, reviewPage)
       : null;
   // Only an owner-confirmed case can restore a position. Its original
   // trail is checked against the active wallet again below.
-  const historyParams = review?.history ?? params;
+  const { paymentCursor: cursor, paymentTrail } = review?.history ?? {
+    paymentCursor: paymentCursor.data,
+    paymentTrail: params.paymentTrail,
+  };
   const parsed = review?.history ? paymentHistoryFilter.safeParse(review.history) : requestedFilter;
   const requestedId = fromPosting ? undefined : fromReview ? review?.paymentId : params.paymentId;
   // A stale link must not offer a fresh submission in the new organization.
@@ -181,7 +189,6 @@ export default async function WalletPage({
       : undefined;
 
   const selected = paymentId.safeParse(requestedId).data;
-  const paymentCursor = paymentId.optional().safeParse(historyParams.paymentCursor);
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each recheck reads the wallet again.
   const paymentRefresh = params.paymentRefresh === 'true' ? undefined : 'true';
@@ -194,13 +201,8 @@ export default async function WalletPage({
     paymentCursor.success
       ? {
           paymentId: selected,
-          ...paymentHistoryNavigation(
-            session,
-            wallet.data,
-            parsed.data,
-            { cursor: paymentCursor.data },
-            historyParams.paymentTrail,
-          ).current,
+          ...paymentHistoryNavigation(session, wallet.data, parsed.data, { cursor }, paymentTrail)
+            .current,
           mode: parsed.data,
           paymentRefresh,
         }
@@ -281,20 +283,29 @@ export default async function WalletPage({
       }
     />
   );
-  if (fromReview && !review) {
+  const invalidCursor = canShowHistory && parsed.success && !paymentCursor.success;
+  if (invalidCursor || (fromReview && !review)) {
+    const restart = invalidCursor ? paymentHistoryParams(parsed.data) : {};
     return shell(
       <>
         {screen()}
         <section dir="rtl" id="payment-history">
-          <Alert>اطلاعات پرداخت این پرونده در دسترس نیست.</Alert>
-          <ButtonLink tone="secondary" href="/wallet#payment-history">
+          <Alert>
+            {fromReview
+              ? 'اطلاعات پرداخت این پرونده در دسترس نیست.'
+              : 'پیوند صفحهٔ سوابق پرداخت معتبر نیست.'}
+          </Alert>
+          <ButtonLink
+            tone="secondary"
+            href={contextHref(context, '/wallet#payment-history', restart)}
+          >
             نمایش سوابق از ابتدا
           </ButtonLink>
         </section>
       </>,
     );
   }
-  if (wallet.kind !== 'OK' || !simulated) {
+  if (!canShowHistory) {
     return shell(screen());
   }
 
@@ -312,7 +323,6 @@ export default async function WalletPage({
     );
   }
   const filter = parsed.data;
-  const cursor = one(historyParams.paymentCursor);
   const payments =
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
@@ -323,9 +333,7 @@ export default async function WalletPage({
       ? params.paymentTransactionId
       : undefined;
   const { postings, posting } =
-    scope === 'rejected' || !paymentCursor.success
-      ? {}
-      : await transactionList.paymentPostings(payments, filter, postingId);
+    scope === 'rejected' ? {} : await transactionList.paymentPostings(payments, filter, postingId);
   const selection = await fetchPaymentSelection(
     session,
     wallet.data,
@@ -358,7 +366,6 @@ export default async function WalletPage({
   // initial response never arrived. A rejected read cannot supply a reference.
   const heldReference =
     topUp?.kind === 'HELD' &&
-    paymentCursor.success &&
     canReadPaymentDetail(history) &&
     (!selection || selection.result.kind === 'OK')
       ? await readTopUpReference(
@@ -374,13 +381,10 @@ export default async function WalletPage({
     filter,
     history.kind === 'OK'
       ? history.data
-      : { cursor: history.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
-    paymentCursor.success ? historyParams.paymentTrail : undefined,
+      : { cursor: history.kind === 'UNAVAILABLE' ? cursor : undefined },
+    paymentTrail,
   );
-  const caseRows =
-    scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
-      ? history.data.items
-      : undefined;
+  const caseRows = scope !== 'rejected' && history.kind === 'OK' ? history.data.items : undefined;
   // A callback or lookup may select a payment outside this page. Only its
   // verified detail can supply a case target. Keep the list and counts intact.
   const detail = selectedDetail(selection);
@@ -422,7 +426,6 @@ export default async function WalletPage({
           !fromReview &&
           !fromPosting &&
           requestedId === undefined &&
-          paymentCursor.success &&
           canReadPaymentDetail(payments)
         }
         selection={selection}
