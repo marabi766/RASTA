@@ -571,7 +571,8 @@ describeWithKafka('event flow over Kafka', () => {
   it.each(['reward.rule-changed', 'reward.participation-rule-changed'])(
     'delivers one private in-app receipt per %s change across broker replays',
     async (ruleKey) => {
-      const organizationId = organization();
+      const organizationId = 'ORG_' + ulid();
+      organizations.push(organizationId);
       const userId = newUserId();
       const other = newUserId();
       w.recipients.answers.set(organizationId, [
