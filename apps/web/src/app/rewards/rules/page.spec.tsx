@@ -16,6 +16,8 @@ import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
 import { mintSubmissionId } from '@/server/submission';
 import {
+  submitOrderRuleEdit,
+  submitOrderRuleEditReview,
   submitParticipationReview,
   submitParticipationRule,
   submitRecognitionRule,
@@ -1158,6 +1160,377 @@ it('links only authorized members from their own rewards without preloading the 
   jest.mocked(currentSession).mockResolvedValue(member(['DRIVER']));
   expect(await page()).not.toContain('/rewards/rules');
   expect(gateway.mock.calls.every(([url]) => !String(url).includes('rules'))).toBe(true);
+});
+
+describe('inactive purchase draft edits', () => {
+  const admin = member(['DRIVER'], system);
+  const draft = {
+    ...own,
+    id: 'RWR_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    triggerEvent: 'ORDER_COMPLETED',
+    rewardType: 'POINTS',
+    creditPerPointMinor: null,
+    condition: null,
+    label: 'خرید اولیه',
+    validTo: '2098-04-04T10:00:01.123Z',
+    updatedAt: '2026-04-01T10:00:00.000Z',
+    updatedBy: 'USR-OTHER',
+  };
+  const flags = { grantsAvailable: false, orderRuleCreationAvailable: true };
+  const changes = { label: 'خرید قطعات', validTo: '2099-04-04T10:00:09.000Z' };
+  const stored = {
+    ...draft,
+    ...changes,
+    updatedAt: '2026-04-02T10:00:00.000Z',
+    updatedBy: 'USR-A',
+  };
+  const button = 'ویرایش پیش‌نویس خرید';
+  const list = (items: unknown[] = [draft]): Response => Response.json({ items, ...flags });
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    grants.mockImplementation(async () => list());
+  });
+
+  async function editForm(
+    row: Omit<typeof draft, 'label' | 'validTo'> & {
+      label: string | null;
+      validTo: string | null;
+    } = draft,
+  ): Promise<FormData> {
+    grants.mockResolvedValueOnce(list([row]));
+    const html = await render();
+    expect(html).toContain(button);
+    expect(html).not.toContain(row.id);
+    expect(html).not.toContain(row.updatedBy);
+    const markup = html
+      .match(/<form[^>]*>[^]*?<\/form>/g)
+      ?.find((part) => part.includes('name="revision"'));
+    expect(markup).not.toMatch(
+      /name="(id|organizationId|points|creditPerPointMinor|status|triggerEvent|rewardType)"/,
+    );
+    const form = new FormData();
+    for (const name of ['csrf', 'binding', 'revision', 'submission', 'replay']) {
+      const value = markup?.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
+      if (!value) throw new Error('Missing ' + name);
+      form.set(name, value);
+    }
+    form.set('label', '  ' + changes.label + ' ');
+    form.set('endMode', 'SET');
+    form.set('validTo', '2099-04-04T13:30:09');
+    gateway.mockClear();
+    return form;
+  }
+
+  async function reviewed(form: FormData) {
+    const review = await submitOrderRuleEditReview(form, null);
+    if (review.kind !== 'READY') throw new Error(review.kind);
+    const reference = new FormData();
+    reference.set('csrf', admin.csrfToken);
+    reference.set('binding', String(form.get('binding')));
+    return { reference, review };
+  }
+
+  it('reviews both values without writing, recovers a lost receipt and confirms only the same keyed PATCH', async () => {
+    const form = await editForm();
+    const { reference, review } = await reviewed(form);
+    expect(review).toEqual({
+      kind: 'READY',
+      token: expect.any(String),
+      before: { label: draft.label, validTo: draft.validTo },
+      after: changes,
+    });
+    expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual(['GET']);
+    let committed = false;
+    gateway.mockImplementation(async (_url, init) => {
+      if (init.method === 'GET') return list([committed ? stored : draft]);
+      if (committed) return Response.json(stored);
+      committed = true;
+      throw new Error('lost receipt');
+    });
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'UNCONFIRMED' });
+    expect(revalidatePath).not.toHaveBeenCalled();
+    expect(await submitOrderRuleEditReview(reference, review.token)).toEqual(review);
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'SAVED' });
+    expect(revalidatePath).toHaveBeenCalledTimes(1);
+    expect(revalidatePath).toHaveBeenCalledWith('/rewards/rules');
+    const writes = gateway.mock.calls.filter(([, init]) => init.method === 'PATCH');
+    expect(writes).toHaveLength(2);
+    const deadlines = new Set<string | null>();
+    for (const [url, init] of writes) {
+      expect(String(url)).toBe(rulesUrl + '/' + draft.id);
+      expect(JSON.parse(String(init.body))).toEqual(changes);
+      const headers = new Headers(init.headers);
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      const deadline = headers.get('idempotency-replay-deadline');
+      expect(Number(deadline)).toBeGreaterThan(Date.now());
+      deadlines.add(deadline);
+    }
+    expect(deadlines.size).toBe(1);
+  });
+
+  it.each([
+    ['KEEP', { label: changes.label }],
+    ['CLEAR', { validTo: null }],
+  ] as const)('sends only the changed value for %s', async (mode, body) => {
+    const form = await editForm();
+    form.set('endMode', mode);
+    form.delete('validTo');
+    if (mode === 'CLEAR') form.set('label', draft.label);
+    const { reference, review } = await reviewed(form);
+    gateway.mockImplementation(async (_url, init) =>
+      init.method === 'GET' ? list() : Response.json({ ...draft, ...body, updatedBy: 'USR-A' }),
+    );
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'SAVED' });
+    expect(JSON.parse(String(gateway.mock.calls.at(-1)?.[1].body))).toEqual(body);
+  });
+
+  it('never reopens an ended window but still permits a label correction', async () => {
+    const ended = { ...draft, validTo: '2026-04-10T10:00:00.001Z' };
+    const form = await editForm(ended);
+    grants.mockImplementation(async () => list([ended]));
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.delete('validTo');
+    form.set('endMode', 'CLEAR');
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.set('endMode', 'KEEP');
+    expect((await reviewed(form)).review.after).toEqual({
+      label: changes.label,
+      validTo: ended.validTo,
+    });
+  });
+
+  it('rejects no-ops, oversized labels, inconsistent modes and invalid Tehran dates', async () => {
+    const form = await editForm();
+    form.set('label', draft.label);
+    for (const invalid of ['2099-02-29T11:00', '2099-04-04T13:30Z', '2020-04-04T13:30']) {
+      form.set('validTo', invalid);
+      expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    }
+    form.set('validTo', '2099-04-04T13:30:09');
+    form.set('endMode', 'KEEP');
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.delete('validTo');
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.set('label', 'خ'.repeat(201));
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+  });
+
+  it('can add an end to a draft without a label and never synthesizes a label', async () => {
+    const unbounded = { ...draft, label: null, validTo: null };
+    const form = await editForm(unbounded);
+    form.set('label', '');
+    grants.mockImplementation(async () => list([unbounded]));
+    const { reference, review } = await reviewed(form);
+    expect(review.after).toEqual({ label: null, validTo: changes.validTo });
+    gateway
+      .mockResolvedValueOnce(list([unbounded]))
+      .mockResolvedValueOnce(Response.json({ ...stored, label: null }));
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'SAVED' });
+    expect(JSON.parse(String(gateway.mock.calls.at(-1)?.[1].body))).toEqual({
+      validTo: changes.validTo,
+    });
+  });
+
+  it('rechecks the current end before sending even if the review was timely', async () => {
+    const end = Date.now() + 60_000;
+    const expiring = { ...draft, validTo: new Date(end).toISOString() };
+    const form = await editForm(expiring);
+    grants.mockImplementation(async () => list([expiring]));
+    const { reference, review } = await reviewed(form);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(end);
+    try {
+      expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'INVALID' });
+      expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('withholds the editor for ambiguous capabilities, repeated identifiers or non-draft rules', async () => {
+    for (const payload of [
+      { items: [draft] },
+      { ...flags, items: [draft], grantsAvailable: true },
+      { ...flags, items: [draft], orderRuleCreationAvailable: false },
+      { ...flags, items: [draft, { ...draft, status: 'ACTIVE' }] },
+      ...[
+        { status: 'ACTIVE' },
+        { organizationId: null },
+        { organizationId: 'ORG-B' },
+        { triggerEvent: 'USAGE_RECORDED' },
+        { rewardType: 'CREDIT' },
+        { creditPerPointMinor: '100' },
+        { id: '../active' },
+        { updatedAt: undefined },
+      ].map((fields) => ({ ...flags, items: [{ ...draft, ...fields }] })),
+    ]) {
+      grants.mockResolvedValueOnce(Response.json(payload));
+      const html = await render();
+      expect(html).not.toContain(button);
+      expect(html).not.toContain(draft.label);
+    }
+  });
+
+  it('rechecks tenant, status, unchanged terms, revision and capabilities on review and save', async () => {
+    const form = await editForm();
+    const { reference, review } = await reviewed(form);
+    for (const fields of [
+      { status: 'ACTIVE' },
+      { organizationId: 'ORG-B' },
+      { organizationId: null },
+      { points: 95 },
+      { creditPerPointMinor: '10' },
+      { label: 'تغییر دیگر' },
+      { ...stored, updatedBy: 'USR-OTHER' },
+      { ...stored, periodCap: 900 },
+    ]) {
+      grants.mockImplementation(async () => list([{ ...draft, ...fields }]));
+      expect((await submitOrderRuleEditReview(form, null)).kind).not.toBe('READY');
+      expect(['REFUSED', 'UNAVAILABLE', 'STALE']).toContain(
+        (await submitOrderRuleEdit(reference, review.token)).kind,
+      );
+    }
+    grants.mockImplementation(async () =>
+      Response.json({ items: [draft], ...flags, grantsAvailable: true }),
+    );
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'REFUSED' });
+    expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it('refuses other actors, auditors, non-system administrators and lost sessions', async () => {
+    const form = await editForm();
+    const { reference, review } = await reviewed(form);
+    gateway.mockClear();
+    for (const session of [
+      member(),
+      member(['UNION_ADMIN']),
+      member(['SYSTEM_ADMIN']),
+      member(['AUDITOR'], system),
+      member(['DRIVER'], { ...system, rasta_uid: 'USR-B' }),
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+      null,
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect((await submitOrderRuleEditReview(form, null)).kind).toBe('REFUSED');
+      expect((await submitOrderRuleEdit(reference, review.token)).kind).toBe('REFUSED');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    jest.mocked(currentSession).mockResolvedValue(member());
+    const html = await render();
+    expect(html).not.toContain(button);
+    expect(html).not.toContain(draft.label);
+  });
+
+  it('rejects invalid CSRF, duplicate or unreviewed fields and altered keys or seals before any read or write', async () => {
+    const form = await editForm();
+    const { reference, review } = await reviewed(form);
+    gateway.mockClear();
+    for (const field of [
+      'status',
+      'points',
+      'rewardType',
+      'creditPerPointMinor',
+      'organizationId',
+      'condition',
+      'id',
+    ]) {
+      form.set(field, 'ACTIVE');
+      expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+      form.delete(field);
+    }
+    for (const field of ['csrf', 'replay', 'revision', 'submission', 'binding']) {
+      const original = String(form.get(field));
+      form.set(field, 'changed');
+      expect((await submitOrderRuleEditReview(form, null)).kind).not.toBe('READY');
+      form.set(field, original);
+    }
+    form.append('label', 'دوباره');
+    expect(await submitOrderRuleEditReview(form, null)).toEqual({ kind: 'INVALID' });
+    expect(await submitOrderRuleEdit(reference, 'bad' + review.token)).toEqual({ kind: 'REFUSED' });
+    reference.set('label', 'جایگزین');
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'INVALID' });
+    reference.delete('label');
+    reference.set('csrf', 'wrong');
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'REFUSED' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('blocks expired replays without issuing a new key', async () => {
+    const { reference, review } = await reviewed(await editForm());
+    gateway.mockClear();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    try {
+      expect(await submitOrderRuleEditReview(reference, review.token)).toEqual({ kind: 'EXPIRED' });
+      expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'EXPIRED' });
+      expect(gateway).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('separates a denied read from an unavailable service and never writes through either', async () => {
+    const { reference, review } = await reviewed(await editForm());
+    grants
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'REFUSED' });
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [403, 'FORBIDDEN', 'REFUSED'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'REJECTED'],
+    [409, 'CONFLICT', 'UNCONFIRMED'],
+    [503, 'UPSTREAM_UNAVAILABLE', 'UNCONFIRMED'],
+  ] as const)('handles PATCH %i without exposing service details', async (status, code, kind) => {
+    const { reference, review } = await reviewed(await editForm());
+    gateway
+      .mockResolvedValueOnce(list())
+      .mockResolvedValueOnce(
+        Response.json(
+          { code, message: 'private draft detail ORG-B' },
+          { status, headers: status === 409 ? { 'Retry-After': '1' } : {} },
+        ),
+      );
+    expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind });
+    expect(gateway.mock.calls.at(-1)?.[1].method).toBe('PATCH');
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it('does not confirm malformed, active, foreign or mismatched PATCH receipts', async () => {
+    const { reference, review } = await reviewed(await editForm());
+    for (const fields of [
+      { id: draft.id.slice(0, -1) + 'W' },
+      { organizationId: 'ORG-B' },
+      { updatedBy: 'USR-B' },
+      { status: 'ACTIVE' },
+      { creditPerPointMinor: '1' },
+      { points: 45 },
+      { condition: {} },
+      { label: draft.label },
+      { validTo: draft.validTo },
+      { updatedAt: undefined },
+    ]) {
+      gateway.mockImplementation(async (_url, init) =>
+        init.method === 'GET' ? list() : Response.json({ ...stored, ...fields }),
+      );
+      expect(await submitOrderRuleEdit(reference, review.token)).toEqual({ kind: 'UNCONFIRMED' });
+    }
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
 });
 
 describe('inactive order rule creation', () => {

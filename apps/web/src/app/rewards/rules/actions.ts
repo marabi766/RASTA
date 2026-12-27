@@ -8,6 +8,10 @@ import {
   createInactiveOrderRule,
   createParticipationRule,
   createRecognitionRule,
+  type OrderRuleEditOutcome,
+  type OrderRuleEditReview,
+  reviewOrderRuleEdit,
+  saveOrderRuleEdit,
   type ParticipationOutcome,
   type ParticipationReview,
   reviewParticipationRule,
@@ -19,6 +23,26 @@ import {
 import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
 type SessionDenied = { kind: 'REFUSED'; reason: SessionRefusal };
+
+export async function submitOrderRuleEditReview(
+  form: FormData,
+  token: string | null,
+): Promise<OrderRuleEditReview | SessionDenied> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return reviewOrderRuleEdit(session, form, token);
+}
+
+export async function submitOrderRuleEdit(
+  form: FormData,
+  token: string,
+): Promise<OrderRuleEditOutcome | SessionDenied> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  const result = await saveOrderRuleEdit(session, form, token);
+  if (result.kind === 'SAVED') revalidatePath('/rewards/rules');
+  return result;
+}
 
 export type RuleState =
   | { kind: 'IDLE' }

@@ -1,16 +1,9 @@
-import { TZDate } from '@date-fns/tz';
 import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import {
-  DISPLAY_TIME_ZONE,
-  formatGregorianUtc,
-  formatJalaliDateTime,
-  groupDigits,
-  toPersianDigits,
-} from '@/lib/format';
+import { groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
@@ -19,15 +12,18 @@ import {
   fetchRecognitionRules,
   fetchRewardRules,
   rewardRuleTime,
+  newOrderRuleEdit,
   newRewardRuleSubmission,
   newParticipationSubmission,
   newRecognitionSubmission,
 } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
+import { OrderRuleEditForm } from './OrderRuleEditForm';
 import { ParticipationRuleForm } from './ParticipationRuleForm';
 import { RecognitionRuleForm } from './RecognitionRuleForm';
 import { RewardRuleForm } from './RewardRuleForm';
+import { instant } from './ruleInstant';
 import {
   Alert,
   AppShell,
@@ -205,22 +201,6 @@ function OrderPreviewForm({
         )}
       </div>
     </form>
-  );
-}
-
-function instant(value: string, precise = false): React.JSX.Element {
-  let label = formatJalaliDateTime(value);
-  if (precise) {
-    // Two rule boundaries can fall in the same displayed minute.
-    const time = new TZDate(value, DISPLAY_TIME_ZONE);
-    const seconds = String(time.getSeconds()).padStart(2, '0');
-    const millis = time.getMilliseconds();
-    label += toPersianDigits(`:${seconds}${millis ? '.' + String(millis).padStart(3, '0') : ''}`);
-  }
-  return (
-    <time dir="ltr" dateTime={value} title={formatGregorianUtc(value)}>
-      {label}
-    </time>
   );
 }
 
@@ -532,7 +512,7 @@ export default async function RewardRulesPage({
           ) : (
             <ul className="divide-y divide-border">
               {visible.map(({ rule, validity, change }, index) => (
-                <li key={index} className="space-y-3 py-4">
+                <li key={rule.draft?.binding ?? index} className="space-y-3 py-4">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="font-bold">{triggers[rule.triggerEvent]}</h3>
                     <span>{rule.platform ? 'سراسری' : 'ویژهٔ این سازمان'}</span>
@@ -562,10 +542,19 @@ export default async function RewardRulesPage({
                     <div>
                       <dt className="text-sm text-content-muted">پایان اعتبار</dt>
                       <dd>
-                        {rule.validTo ? instant(rule.validTo, !!preview) : 'بدون تاریخ پایان'}
+                        {rule.validTo
+                          ? instant(rule.validTo, !!preview || !!rule.draft)
+                          : 'بدون تاریخ پایان'}
                       </dd>
                     </div>
                   </dl>
+                  {rule.draft && !preview && (
+                    <OrderRuleEditForm
+                      csrf={session.csrfToken}
+                      draft={newOrderRuleEdit(session, rule.draft)}
+                      ended={rule.validTo !== null && Date.parse(rule.validTo) <= timestamp}
+                    />
+                  )}
                 </li>
               ))}
             </ul>
