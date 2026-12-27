@@ -90,6 +90,7 @@ describe('in-app deployment scope', () => {
         'payment.capture-unreconciled',
         'payment.reconciliation-resolved',
         'payment.reconciliation-escalated',
+        'offer.published',
         'order.created',
         'order.funds-held',
         'order.confirmed',
@@ -118,7 +119,7 @@ describe('in-app deployment scope', () => {
     },
   };
 
-  it('shows only owned inspections, finance notices and orders behind newer hidden rows', async () => {
+  it('shows only owned notices including offer receipts behind newer hidden rows', async () => {
     const { unreadCount, query, listPage } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
@@ -142,6 +143,8 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.capture-unreconciled' },
       { ...actor, userId: 'USR_B', ruleKey: 'payment.capture-unreconciled' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'offer.published' },
+      { ...actor, userId: 'USR_B', ruleKey: 'offer.published' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.funds-held' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.funds-held' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.confirmed' },
@@ -157,6 +160,7 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_17', ruleKey: 'offer.published' },
       { ...actor, id: 'NTN_16', ruleKey: 'wallet.opened' },
       { ...actor, id: 'NTN_15', ruleKey: 'funds.held' },
       { ...actor, id: 'NTN_14', ruleKey: 'funds.released' },
@@ -183,8 +187,9 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 16 })).toEqual({
-      rows: rows.slice(-16),
+    const visibleCount = 17;
+    expect(await listPage({ actor, now, limit: visibleCount })).toEqual({
+      rows: rows.slice(-visibleCount),
       hasMore: false,
     });
     expect(
@@ -214,7 +219,11 @@ describe('in-app deployment scope', () => {
       rows: [{ ...actor, id: 'NTN_16', ruleKey: 'wallet.opened' }],
       hasMore: false,
     });
-    expect(await unreadCount(actor, 17)).toBe(16);
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'offer.published' })).toEqual({
+      rows: [{ ...actor, id: 'NTN_17', ruleKey: 'offer.published' }],
+      hasMore: false,
+    });
+    expect(await unreadCount(actor, visibleCount + 1)).toBe(visibleCount);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {
