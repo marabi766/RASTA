@@ -12,9 +12,9 @@ import {
   MARKERS_SQL,
   SNAPSHOT_FORMAT,
   TENANTS,
-  TRANSACTION_CHECKS,
   pinDump,
   restoreProvinceFixtures,
+  transactionChecksFor,
 } from './province-restore-drill.mjs';
 
 const MAX_ROWS_BYTES = 64 * 1024;
@@ -31,6 +31,7 @@ const READ_ROWS = {
 };
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+const ASSET = 'rasta_asset';
 
 /**
  * One bounded confirmation in the CLI's current disposable session. Only
@@ -104,18 +105,40 @@ function transactions(database) {
           { organizationId, id: 'resolution-' + i, taskId: 'task-' + i },
           { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
         ];
+      case ASSET: {
+        const assetId = 'asset-' + i;
+        const policyId = 'policy-' + i;
+        return [
+          { organizationId, id: policyId, assetId, premiumMinor: amountMinor },
+          { organizationId, id: 'claim-' + i, assetId, policyId, claimedAmountMinor: amountMinor },
+        ];
+      }
       default:
         throw new Error();
     }
   });
 }
 
-/** @param {{organizationId: string}[][]} records @returns {string[][]} */
-function fingerprints(records) {
-  return records.map((tables) => [
-    tables[0].organizationId,
-    ...tables.map((row) => digest(JSON.stringify(row))),
-  ]);
+/**
+ * @param {string} database
+ * @param {{organizationId: string, id: string, assetId?: string, policyId?: string}[][]} records
+ * @returns {string[][]}
+ */
+function fingerprints(database, records) {
+  return records.map((tables) => {
+    if (database === ASSET) {
+      const [policy, claim] = tables;
+      if (
+        !policy.id ||
+        !policy.assetId ||
+        claim.organizationId !== policy.organizationId ||
+        claim.policyId !== policy.id ||
+        claim.assetId !== policy.assetId
+      )
+        throw new Error();
+    }
+    return [tables[0].organizationId, ...tables.map((row) => digest(JSON.stringify(row)))];
+  });
 }
 
 /**
@@ -126,6 +149,7 @@ export async function offlineRecovery(root, profile, revision) {
   const selection = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });
   if ('error' in selection) throw new Error();
   const profileDigest = selection.digest;
+  const checks = transactionChecksFor(selection.plan);
   const targets = selection.plan.services.map((service) => 'rasta_' + service.replaceAll('-', '_'));
   const directory = join(root, 'archives');
   const destination = join(root, 'restored');
@@ -134,8 +158,8 @@ export async function offlineRecovery(root, profile, revision) {
   const expected = {};
   const dumps = targets.map((database) => {
     const rows = TENANTS.map((id) => [id, database + '/' + id + '/' + revision]);
-    const records = TRANSACTION_CHECKS.has(database) ? transactions(database) : undefined;
-    if (records) expected[database] = fingerprints(records);
+    const records = checks.has(database) ? transactions(database) : undefined;
+    if (records) expected[database] = fingerprints(database, records);
     const archive = gzipSync(JSON.stringify({ rows, records }));
     // Bind the source before writing. Never derive evidence from a dump under test.
     const dump = { database, bytes: archive.length, sha256: digest(archive) };
@@ -185,12 +209,12 @@ export async function offlineRecovery(root, profile, revision) {
     const { rows, records } = JSON.parse(raw);
     if (
       raw !== JSON.stringify({ rows, records }) ||
-      TRANSACTION_CHECKS.has(database) !== (records !== undefined)
+      (!checks.has(database) && records !== undefined)
     )
       throw new Error();
     if (input === MARKERS_SQL) return JSON.stringify([database, rows]);
-    if (input === TRANSACTION_CHECKS.get(database)?.sql)
-      return JSON.stringify([database, fingerprints(records)]);
+    if (input === checks.get(database)?.sql && records !== undefined)
+      return JSON.stringify([database, fingerprints(database, records)]);
     throw new Error();
   };
   const drill = {

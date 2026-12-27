@@ -15,6 +15,7 @@ import {
   summaryRegistry,
 } from './backup-restore-drill-lib.mjs';
 import { servicesFromLibrary } from './infra-preflight-lib.mjs';
+import { prepareBundle } from './province-bundle-plan.mjs';
 
 /**
  * @typedef {{profile: string, directory: string, restoreManifest: string, dumpManifest: string}} Bundle
@@ -40,6 +41,7 @@ const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
 // Only these descriptions and registry names can reach the public recovery checklist.
 // In particular, never replay instructions or diagnostics read from a private report.
 const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
+const INSURANCE_CHECK = 'insurance evidence check';
 const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
 const DATABASE_CHECKS = new Map([
@@ -66,6 +68,10 @@ const DATABASE_CHECKS = new Map([
   [
     'transaction check',
     'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
+  ],
+  [
+    INSURANCE_CHECK,
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Verify each claim links to a policy for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -129,6 +135,7 @@ export const SNAPSHOT_FORMAT = 'province-postgres-v1';
 const MARKETPLACE = 'rasta_marketplace';
 const PROCUREMENT = 'rasta_procurement';
 const ECONOMIC = 'rasta_economic';
+const ASSET = 'rasta_asset';
 const MARKETPLACE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -173,6 +180,23 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
+// A policy ID alone does not establish tenant or asset ownership. Invalidate
+// the whole claim digest on a broken link, even when other claims match.
+const INSURANCE_SQL = `
+SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
+SET bytea_output = 'hex';
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.insurance_policy t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.insurance_policy p
+       WHERE p.organization_id = t.organization_id AND p.id = t.policy_id AND p.asset_id = t.asset_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.insurance_claim t WHERE t.organization_id = tenant)
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
 // One non-null digest per table and tenant, in the order shown below.
@@ -181,7 +205,17 @@ export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
   [PROCUREMENT, { columns: 4, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: ECONOMIC_SQL }],
+  [ASSET, { columns: 2, sql: INSURANCE_SQL }],
 ]);
+
+// Asset is a shared service. Only a validated insurance profile requires its
+// policy and claim tables, regardless of what the backup claims to contain.
+/** @param {import('./province-bundle-plan.mjs').BundlePlan} plan @returns {typeof TRANSACTION_CHECKS} */
+export function transactionChecksFor({ modules, services }) {
+  const owners = new Set(services.map((service) => 'rasta_' + service.replaceAll('-', '_')));
+  if (!modules.includes('insurance')) owners.delete(ASSET);
+  return new Map([...TRANSACTION_CHECKS].filter(([database]) => owners.has(database)));
+}
 
 /**
  * Trusted restore-manifest.json for a snapshot is compact JSON containing the
@@ -204,26 +238,25 @@ function snapshot(raw, dumps, binding) {
       restoreManifest,
       transactions,
     }) ||
-    !/^[a-f0-9]{40}$/.test(binding.revision) ||
-    Object.keys(transactions).length !== TRANSACTION_CHECKS.size
+    !/^[a-f0-9]{40}$/.test(binding.revision)
   )
     throw new Error();
-  for (const [database, { columns }] of TRANSACTION_CHECKS) {
-    const rows = transactions[database];
-    if (
-      !Array.isArray(rows) ||
-      rows.length !== TENANTS.length ||
-      rows.some(
-        (row, i) =>
-          !Array.isArray(row) ||
-          row.length !== columns + 1 ||
-          row[0] !== TENANTS[i] ||
-          row.slice(1).some((value) => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)),
-      )
-    )
-      throw new Error();
-  }
   return { restoreManifest, transactions };
+}
+
+/** @param {unknown} rows @param {number} columns @returns {boolean} */
+function validFingerprints(rows, columns) {
+  return (
+    Array.isArray(rows) &&
+    rows.length === TENANTS.length &&
+    rows.every(
+      (row, i) =>
+        Array.isArray(row) &&
+        row.length === columns + 1 &&
+        row[0] === TENANTS[i] &&
+        row.slice(1).every((value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)),
+    )
+  );
 }
 
 /**
@@ -487,8 +520,26 @@ export async function restoreProvinceFixtures(
     )
       throw new Error();
     const binding = plan?.binding;
+    const selection = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });
+    if ('error' in selection || (binding && selection.digest !== binding.profileDigest))
+      throw new Error();
+    const checks = transactionChecksFor(selection.plan);
     const source = binding && snapshot(restoreManifest, dumpManifest, binding);
-    if (source) restoreManifest = source.restoreManifest;
+    if (checks.has(ASSET) && !source) {
+      checking(INSURANCE_CHECK, ASSET);
+      throw new Error();
+    }
+    if (source) {
+      for (const [database, { columns }] of checks) {
+        if (!validFingerprints(source.transactions?.[database], columns)) {
+          if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
+          throw new Error();
+        }
+      }
+      if (!checks.size || Object.keys(source.transactions).length !== checks.size)
+        throw new Error();
+      restoreManifest = source.restoreManifest;
+    }
     const targets = await verify(
       profile,
       ['--check-restore-manifest'],
@@ -507,9 +558,7 @@ export async function restoreProvinceFixtures(
       (!binding ||
         !isDeepStrictEqual(targets, plan.requiredRestores) ||
         typeof startFresh !== 'function' ||
-        ![...TRANSACTION_CHECKS.keys()].every((db) =>
-          targets.some((target) => target.database === db),
-        ) ||
+        ![...checks.keys()].every((db) => targets.some((target) => target.database === db)) ||
         !/^[a-f0-9]{64}$/.test(binding.pin) ||
         JSON.parse(restoreManifest).profileDigest !== binding.profileDigest ||
         JSON.parse(dumpManifest).profileDigest !== binding.profileDigest)
@@ -594,9 +643,9 @@ export async function restoreProvinceFixtures(
         database + '/' + id + (binding ? '/' + binding.revision : ''),
       ]);
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
-      const check = TRANSACTION_CHECKS.get(database);
+      const check = checks.get(database);
       if (source && check) {
-        checking('transaction check', database);
+        checking(database === ASSET ? INSURANCE_CHECK : 'transaction check', database);
         const records = await query(check.sql, database);
         if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
           throw new Error();
