@@ -422,10 +422,13 @@ async function checkBuyerCatalogue(
 
     await retry.click();
     await expect(table.locator('tbody tr')).toHaveCount(1);
-    await expect(table.getByRole('link')).toHaveAttribute(
-      'href',
-      `/marketplace/${PRODUCT}?sort=${search.sort}&quantity=15&ctx=${ctx}`,
-    );
+    const matched = new URL((await table.getByRole('link').getAttribute('href')) ?? '', LAYOUT_ORIGIN);
+    expect(matched.origin + matched.pathname).toBe(LAYOUT_ORIGIN + '/marketplace/' + PRODUCT);
+    expect(matched.username + matched.password + matched.hash).toBe('');
+    const filters = { ...search, quantity: '15', ctx };
+    expect(matched.searchParams.size).toBe(Object.keys(filters).length);
+    expect(Object.fromEntries(matched.searchParams)).toEqual(filters);
+    await expect(table.getByRole('link')).toHaveAttribute('referrerpolicy', 'no-referrer');
     await expect(table.getByText('ناموجود برای سفارش')).toBeVisible();
     await expect(error).toHaveCount(0);
     await expect(retry).toHaveCount(0);
