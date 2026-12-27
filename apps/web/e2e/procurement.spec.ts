@@ -5,10 +5,12 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
+import { expectNotDisclosed } from '@rasta/testing';
 
 import { procurementProfile, rfqProfile } from '../src/test/procurement/profiles';
 import { BUYER } from '../src/test/return-fixtures';
-import { expect, test, type Locator } from './expect';
+import { expect, test, type BrowserContext, type Locator, type Page } from './expect';
+import { ProcurementHandoffs, replayFinalization } from './fixtures/procurement-handoffs';
 import { buyer, currentMember, supplier } from './fixtures/procurement-session';
 import { isFixtureSession, signInMember } from './fixtures/settlement-session';
 import { installLiveSession } from './live-session';
@@ -291,6 +293,336 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
     }
     expect(writes).toEqual([]);
   } finally {
+    for (const child of children) if (child.connected) child.disconnect();
+    gateway.close();
+    gateway.closeAllConnections();
+  }
+});
+
+// ADR-070 keeps approval commands disconnected. Check the real form submissions
+// against refusals and the authorized reads against independent snapshots of the same case.
+test('grouped RFQ handoffs protect sealed and awarded terms across roles', async ({ browser }) => {
+  test.setTimeout(60_000);
+  const fixture = new ProcurementHandoffs();
+  const { snapshot, terms, approvalId, purchaseOrderId, alternative, repriced } = fixture;
+  const { rfqId, quotationId, supplierOrganizationId } = terms;
+  const rfq = '/v1/rfqs/' + rfqId;
+  const { quotation, openingRequest, finalize, writes, keys } = fixture;
+  const gateway = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      const { status, data } = fixture.reply(
+        request.method,
+        request.url,
+        request.headers,
+        Buffer.concat(chunks),
+      );
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(data));
+    });
+  });
+  const secret = randomBytes(32).toString('hex');
+  const children: ChildProcess[] = [];
+  const contexts: BrowserContext[] = [];
+  const detail = '/procurement/discovery/' + rfqId;
+  const unitPrice = '۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۱';
+  const amount = '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳';
+  const prices = [terms.unitPriceMinor, terms.amountMinor, unitPrice, amount];
+  const otherBid = [
+    alternative.quotationId,
+    alternative.supplierOrganizationId,
+    alternative.content.unitPriceMinor,
+    '۲٬۵۰۰٬۰۰۰',
+    alternative.content.answers[0].answer,
+  ];
+  const sealed = [
+    ...prices,
+    ...otherBid,
+    fixture.answer,
+    supplierOrganizationId,
+    quotationId,
+    fixture.receipt,
+  ];
+
+  async function assertAmounts(region: Locator): Promise<void> {
+    await expect(fact(region, 'مقدار')).toHaveText('۳');
+    await expect(fact(region, 'قیمت واحد')).toContainText(unitPrice);
+    await expect(fact(region, 'مبلغ کل')).toContainText(amount);
+  }
+
+  async function assertSelectedTerms(region: Locator): Promise<void> {
+    await expect(fact(region, 'نسخه استعلام')).toHaveText('۴');
+    await expect(fact(region, 'شناسه تأمین‌کننده')).toHaveText(supplierOrganizationId);
+    await expect(fact(region, 'شناسه پیشنهاد')).toHaveText(quotationId);
+    await expect(fact(region, 'نسخه پیشنهاد')).toHaveText('۱');
+    await assertAmounts(region);
+  }
+
+  try {
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    const address = gateway.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address');
+    const api = 'http://127.0.0.1:' + address.port;
+    const origin = await startPortal(rfqProfile, api, secret, children);
+    async function visit(actor: Parameters<typeof fixture.member>[0]): Promise<Page> {
+      const context = await browser.newContext({
+        baseURL: origin,
+        locale: 'fa-IR',
+        timezoneId: 'Asia/Tehran',
+        reducedMotion: 'reduce',
+      });
+      context.setDefaultTimeout(6500);
+      contexts.push(context);
+      await signInMember(context, origin, secret, fixture.member(actor));
+      return context.newPage();
+    }
+
+    const requester = await visit('requester');
+    const main = requester.getByRole('main');
+    const invited = await visit('invited');
+    const approver = await visit('approver');
+    await test.step('follow the two grouped demands into their issued RFQ', async () => {
+      await requester.goto('/procurement/discovery/aggregations/' + fixture.aggregationId);
+      await expect(requester.locator('html')).toHaveAttribute('dir', 'rtl');
+      await main.getByRole('link', { name: 'مشاهده نیازهای این تجمیع' }).click();
+      for (const id of ['DMD-1', 'DMD-2'])
+        await expect(main.getByText(id, { exact: true })).toBeVisible();
+      await main.getByRole('link', { name: /مشاهده استعلام/ }).click();
+      await expect(fact(main, 'شناسه استعلام')).toHaveText(rfqId);
+      expectNotDisclosed(await requester.content(), sealed);
+    });
+
+    await test.step('supplier reviews exact amounts and a refused submission produces no receipt', async () => {
+      await invited.goto(detail + '?side=SUPPLIER');
+      await invited.getByLabel(/قیمت واحد/).fill('۳۰۰۲۳۹۹۷۵۱۵۸۰۳۳۱');
+      await invited.getByLabel(/کیفیت/).fill(fixture.answer);
+      await invited.getByRole('button', { name: 'بازبینی پیشنهاد' }).click();
+      const review = invited.getByRole('region', { name: 'بازبینی نهایی پیشنهاد' });
+      await expect(review).toContainText(unitPrice);
+      await expect(review).toContainText(amount);
+      await expect(review).toContainText(fixture.answer);
+      await review.getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }).click();
+      await expect(invited.getByRole('main')).toContainText('درخواست پذیرفته نشد.');
+      expect(writes).toEqual([quotation]);
+      expectNotDisclosed(await invited.content(), [fixture.receipt, quotationId]);
+      expectNotDisclosed(decodeURIComponent(invited.url()), [...prices, fixture.answer]);
+    });
+
+    await test.step('the submitted snapshot shows the invited supplier its receipt only', async () => {
+      snapshot.submitted = true;
+      const page = invited.getByRole('main');
+      await invited.goto(detail + '?side=SUPPLIER');
+      await expect(fact(page, 'رسید')).toHaveText(fixture.receipt);
+      await expect(fact(page, 'شناسه پیشنهاد')).toHaveText(quotationId);
+      await expect(fact(page, 'نسخه')).toHaveText('۱');
+      expectNotDisclosed(await (await invited.reload())?.text(), [
+        ...prices,
+        fixture.answer,
+        ...otherBid,
+      ]);
+    });
+
+    // Preserve the buyer's page context, as a saved link from the closing form would.
+    const opening = new URL(requester.url());
+    opening.searchParams.set('side', 'BUYER');
+    opening.searchParams.set('opening', '1');
+    opening.searchParams.delete('from');
+    expect(opening.searchParams.has('ctx')).toBe(true);
+    await test.step('a premature opening deep link cannot expose any sealed terms', async () => {
+      const early = await requester.goto(opening.href);
+      await expect(main).toContainText('وضعیت استعلام تغییر کرده است. بازگشایی در دسترس نیست.');
+      await expect(main.getByRole('button', { name: 'درخواست بازگشایی' })).toHaveCount(0);
+      expectNotDisclosed(await early?.text(), sealed);
+      expect(fixture.reads).not.toContain('requester ' + rfq + '/quotations');
+      await requester.goto(detail + '?side=BUYER');
+      await main.getByRole('link', { name: 'مشاهده پیشنهادها' }).click();
+      await expect(main).toContainText('تعداد پیشنهادهای فعال: ۲');
+      expectNotDisclosed(await requester.content(), sealed);
+      expectNotDisclosed(await (await requester.reload())?.text(), sealed);
+      expect(writes).toEqual([quotation]);
+    });
+
+    await test.step('opening requires closure and the opened quotation matches the submission', async () => {
+      snapshot.status = 'CLOSED';
+      await requester.goto(opening.href);
+      await main
+        .getByRole('combobox', { name: /مرحله بازگشایی/ })
+        .selectOption({ label: 'درخواست بازگشایی و دریافت کد' });
+      await main.getByRole('button', { name: 'درخواست بازگشایی' }).click();
+      await expect(main).toContainText('بازگشایی تأیید نشد.');
+      expect(writes).toEqual([quotation, openingRequest]);
+      expectNotDisclosed(await requester.content(), sealed);
+      snapshot.status = 'EVALUATING';
+      await requester.goto(detail + '?side=BUYER');
+      await main.getByRole('link', { name: 'مشاهده پیشنهادها' }).click();
+      await expect(main).toContainText(quotationId);
+      await expect(main).toContainText(fixture.answer);
+      await expect(main).toContainText(unitPrice);
+      await expect(main).toContainText(alternative.quotationId);
+      await expect(main).toContainText(alternative.content.answers[0].answer);
+      await main.getByRole('link', { name: 'مشاهده ارزیابی' }).click();
+      await expect(main.getByRole('checkbox', { name: 'تأیید نهایی شدن ارزیابی' })).toBeVisible();
+    });
+
+    const submission =
+      await test.step('a refused finalization retries with its original key', async () => {
+        await main.getByRole('checkbox', { name: 'تأیید نهایی شدن ارزیابی' }).check();
+        const evaluation = new URL(requester.url());
+        const [sent] = await Promise.all([
+          requester.waitForRequest((request) => {
+            const target = new URL(request.url());
+            return (
+              request.method() === 'POST' &&
+              target.origin === origin &&
+              target.pathname === evaluation.pathname
+            );
+          }),
+          main.getByRole('button', { name: 'نهایی کردن ارزیابی' }).click(),
+        ]);
+        await expect(main).toContainText('نهایی شدن ارزیابی تأیید نشد.');
+        expect(writes).toEqual([quotation, openingRequest, finalize]);
+        const retry = await replayFinalization(sent, origin);
+        expect(retry.status).toBe(200);
+        expect(writes).toEqual([quotation, openingRequest, finalize, finalize]);
+        expect(new Set(keys).size).toBe(3);
+        expect(keys[2] === keys[3]).toBe(true);
+        expectNotDisclosed(await retry.text(), [purchaseOrderId, approvalId, ...prices]);
+        return sent;
+      });
+
+    await test.step('finalized evaluation links to the ranked quotation with the full price', async () => {
+      snapshot.status = 'EVALUATED';
+      await requester.reload();
+      await expect(main.getByRole('button', { name: 'نهایی کردن ارزیابی' })).toHaveCount(0);
+      await main.getByRole('link', { name: new RegExp('مشاهده .*' + quotationId) }).click();
+      await expect(fact(main, 'قیمت واحد')).toContainText(unitPrice);
+      await expect(fact(main, 'مبلغ کل برای مقدار درخواستی')).toContainText(amount);
+      const { reason } = fixture;
+      await main.getByRole('textbox', { name: 'پیش‌نویس دلیل انتخاب' }).fill(reason);
+      await main.getByRole('button', { name: 'پیش‌نمایش دلیل' }).click();
+      await expect(main).toContainText(reason);
+      await main.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }).click();
+      const preview = main.getByRole('region', { name: 'پیش‌نمایش تأیید خرید' });
+      await expect(preview).toContainText('تأیید مستقل خرید');
+      await expect(fact(preview, 'شناسه استعلام')).toHaveText(rfqId);
+      await assertSelectedTerms(preview);
+      await expect(main.getByRole('button', { name: 'ارسال درخواست تأیید خرید' })).toBeDisabled();
+      expectNotDisclosed(decodeURIComponent(requester.url()), [reason, ...prices, quotationId]);
+    });
+
+    await test.step('independent approver sees the request, buyer and supplier cannot approve', async () => {
+      snapshot.history = 'pending';
+      const inbox = '/procurement/discovery/approvals';
+      await approver.goto(inbox);
+      const review = approver.getByRole('main');
+      const link = review.getByRole('link', { name: 'مشاهدهٔ کارتابل' });
+      const href = await link.getAttribute('href');
+      if (!href || !new URL(href, origin).searchParams.has('ctx'))
+        throw new Error('Missing inbox context');
+      await link.click();
+      await expect(approver).toHaveURL(new URL(href, origin).href);
+      await expect(review).toContainText(approvalId);
+      await expect(fact(review, 'سازمان خریدار')).toHaveText('ORG-A');
+      await expect(fact(review, 'سازمان تأمین‌کننده')).toHaveText(supplierOrganizationId);
+      await expect(fact(review, 'استعلام')).toContainText(rfqId + ' · نسخه ۴');
+      await expect(fact(review, 'پیشنهاد قیمت')).toContainText(quotationId + ' · ویرایش ۱');
+      await expect(fact(review, 'دلیل انتخاب')).toHaveText(fixture.reason);
+      await assertAmounts(review);
+      await expect(review.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
+      expectNotDisclosed(await approver.content(), otherBid);
+      for (const [actor, denial] of [
+        [requester, 'پیوند صفحه معتبر نیست'],
+        [invited, 'کارتابل برای سازمان یا نقش فعلی در دسترس نیست.'],
+      ] as const) {
+        const denied = await actor.goto(href);
+        await expect(actor.getByRole('main')).toContainText(denial);
+        expectNotDisclosed(await denied?.text(), [
+          ...prices,
+          approvalId,
+          quotationId,
+          fixture.reason,
+        ]);
+        await expect(actor.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
+      }
+      expect(
+        fixture.reads.filter((entry) => entry.endsWith(' /v1/purchase-order-approvals')),
+      ).toEqual(['approver /v1/purchase-order-approvals']);
+
+      await requester.goto(detail + '?side=BUYER');
+      await main.getByRole('link', { name: 'مشاهده مراحل تأیید' }).click();
+      await expect(main).toContainText('در انتظار بررسی');
+      expectNotDisclosed(await requester.content(), [purchaseOrderId]);
+    });
+
+    await test.step('one immutable PO is bound to the selected revision, quantity and exact rial amounts', async () => {
+      snapshot.status = 'AWARDED';
+      snapshot.history = 'issued';
+      await requester.goto(detail + '?side=BUYER');
+      await main.getByRole('link', { name: 'مشاهده مراحل تأیید و بررسی رسید صدور' }).click();
+      const receipt = main.getByRole('link', { name: 'مشاهدهٔ شرایط ثبت‌شدهٔ این سفارش' });
+      await expect(receipt).toHaveCount(1);
+      await receipt.click();
+      async function assertReceipt(): Promise<void> {
+        await expect(fact(main, 'شناسه سفارش خرید')).toHaveText(purchaseOrderId);
+        await expect(fact(main, 'شناسه درخواست تأیید')).toHaveText(approvalId);
+        await assertSelectedTerms(main);
+        expectNotDisclosed(await requester.content(), otherBid);
+      }
+      await assertReceipt();
+      const retry = await replayFinalization(submission, origin);
+      expect(retry.status).toBe(200);
+      expectNotDisclosed(await retry.text(), [purchaseOrderId, approvalId, ...prices]);
+      expect(writes).toEqual([quotation, openingRequest, finalize, finalize, finalize]);
+      expect(keys[2] === keys[4]).toBe(true);
+      await requester.reload();
+      await assertReceipt();
+      expectNotDisclosed(decodeURIComponent(requester.url()), [
+        ...prices,
+        approvalId,
+        purchaseOrderId,
+        quotationId,
+        supplierOrganizationId,
+      ]);
+      const historyReads = (): string[] =>
+        fixture.reads.filter((entry) => entry.endsWith(' ' + rfq + '/purchase-order-approvals'));
+      const before = historyReads();
+      expect(before.length).toBeGreaterThan(0);
+      expect(before.every((read) => read.startsWith('requester '))).toBe(true);
+      const denied = await invited.goto(requester.url());
+      await expect(
+        invited.getByRole('link', { name: 'بازگشت به دعوت‌های تأمین‌کننده' }),
+      ).toBeVisible();
+      await expect(invited.getByText('شناسه سفارش خرید', { exact: true })).toHaveCount(0);
+      expectNotDisclosed(await denied?.text(), [
+        ...prices,
+        ...otherBid,
+        approvalId,
+        purchaseOrderId,
+      ]);
+      expect(historyReads()).toEqual(before);
+      for (const history of ['substituted', 'repriced', 'duplicate'] as const) {
+        snapshot.history = history;
+        const invalid = await requester.reload();
+        await expect(main).toContainText(
+          history === 'duplicate'
+            ? 'مراحل تأیید خوانده نشد.'
+            : 'شرایط ثبت‌شده برای این رسید در دسترس نیست.',
+        );
+        expectNotDisclosed(await invalid?.text(), [
+          ...prices,
+          repriced.unitPriceMinor,
+          repriced.amountMinor,
+          '۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۲',
+          '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۶',
+          purchaseOrderId,
+        ]);
+      }
+    });
+    expect(writes).toEqual([quotation, openingRequest, finalize, finalize, finalize]);
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()));
     for (const child of children) if (child.connected) child.disconnect();
     gateway.close();
     gateway.closeAllConnections();
