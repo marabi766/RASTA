@@ -1969,6 +1969,7 @@ describe('reading', () => {
             ]) {
               expect(await read(rows)).toEqual({ kind: 'UNAVAILABLE' });
             }
+            expect(await read([candidate], 403)).toEqual({ kind: 'UNAVAILABLE' });
             expect(await read([], 503)).toEqual({ kind: 'UNAVAILABLE' });
           });
 

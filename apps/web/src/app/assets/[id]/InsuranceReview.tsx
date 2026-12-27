@@ -1626,6 +1626,16 @@ const recordStatus = {
   CANCELLED: 'لغوشده',
 } as const;
 
+function receiptPolicyKey(review: ReceiptScope, receipt: SavedReceipt): string {
+  return JSON.stringify([
+    review.assetId,
+    review.renewalPolicyId,
+    review.csrfToken,
+    receipt.sample,
+    receipt.policyLookup,
+  ]);
+}
+
 function ReceiptPolicyLookup({
   review,
   token,
@@ -1633,15 +1643,24 @@ function ReceiptPolicyLookup({
   review: ReceiptScope;
   token: string;
 }): ReactElement {
-  const [result, check, pending] = useActionState(async (): Promise<ReceiptPoliciesState> => {
+  // React can batch overlapping transitions. A slow lookup must not hold up the
+  // other receipt or a new comparison after the receipt scope changes.
+  const isActive = useReceiptScopeActive();
+  const [result, setResult] = useState<ReceiptPoliciesState | { kind: 'PENDING' } | null>(null);
+  const pending = result?.kind === 'PENDING';
+  async function check(): Promise<void> {
+    if (pending || !isActive()) return;
+    setResult({ kind: 'PENDING' });
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
+    let records: ReceiptPoliciesState;
     try {
-      return await submitReceiptPolicies(review.assetId, review.renewalPolicyId, token, form);
+      records = await submitReceiptPolicies(review.assetId, review.renewalPolicyId, token, form);
     } catch {
-      return { kind: 'UNAVAILABLE' };
+      records = { kind: 'UNAVAILABLE' };
     }
-  }, null);
+    if (isActive()) setResult(records);
+  }
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       <Button
@@ -1649,7 +1668,7 @@ function ReceiptPolicyLookup({
         tone="secondary"
         disabled={pending}
         aria-busy={pending}
-        onClick={() => startTransition(() => check())}
+        onClick={() => void check()}
       >
         بررسی سوابق و مدرک صدور
       </Button>
@@ -1788,13 +1807,7 @@ function OfferTerms({
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
       {simulated && (
         <ReceiptPolicyLookup
-          key={JSON.stringify([
-            review.assetId,
-            review.renewalPolicyId,
-            review.csrfToken,
-            state.sample,
-            state.policyLookup,
-          ])}
+          key={receiptPolicyKey(review, state)}
           review={review}
           token={state.policyLookup}
         />
@@ -1869,12 +1882,12 @@ function SavedReceiptComparison({
   pair,
   references,
   samples,
-  renewal,
+  review,
 }: {
   pair: Extract<ReceiptLookup, { kind: 'PAIR' }>;
   references: string[];
   samples: Labels;
-  renewal: boolean;
+  review: ReceiptScope;
 }): ReactElement {
   const caption = 'مقایسهٔ دو رسید شبیه‌سازی';
   const [first, second] = pair.receipts;
@@ -1943,8 +1956,29 @@ function SavedReceiptComparison({
       )}
       <Alert tone="info">
         هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
-        {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
+        {review.renewalPolicyId !== null && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
       </Alert>
+      <div dir="rtl" className="grid min-w-0 gap-3 sm:grid-cols-2">
+        {pair.references.map((reference, index) => {
+          const receipt = pair.receipts[index];
+          if (!receipt) return null;
+          return (
+            <fieldset
+              key={reference}
+              className="min-w-0 break-words rounded-lg border border-border p-3"
+            >
+              <legend className="px-1 font-medium">
+                سوابق بیمه برای دورهٔ {receiptLabel(reference)}
+              </legend>
+              <ReceiptPolicyLookup
+                key={receiptPolicyKey(review, receipt)}
+                review={review}
+                token={receipt.policyLookup}
+              />
+            </fieldset>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -2082,7 +2116,7 @@ function ReceiptPairResult({
         pair={comparison}
         references={references}
         samples={samples}
-        renewal={review.renewalPolicyId !== null}
+        review={review}
       />
       {saleActions}
       <RenewalPolicyVerification review={review} refresh={refresh} />
