@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
+import { offlineRecovery } from './province-offline-recovery.mjs';
 import {
   provinceRestoreFailure,
   restoreProvinceDrill,
@@ -40,6 +41,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
         'ledger_entry',
       ],
     ],
+    ['rasta_asset', ['insurance_policy', 'insurance_claim']],
   ]);
   assert.deepEqual([...TRANSACTION_CHECKS.keys()], [...tables.keys()]);
   for (const [database, { sql, columns }] of TRANSACTION_CHECKS) {
@@ -56,12 +58,23 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       columns,
     );
   }
+  const insurance = TRANSACTION_CHECKS.get('rasta_asset');
+  assert.ok(insurance);
+  assert.match(
+    insurance.sql,
+    /CASE WHEN bool_and\(EXISTS \(\s*SELECT 1 FROM public\.insurance_policy p/,
+  );
+  assert.match(
+    insurance.sql,
+    /p\.organization_id = t\.organization_id AND p\.id = t\.policy_id AND p\.asset_id = t\.asset_id/,
+  );
 });
 
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+const insured = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'insurance'] });
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
   cwd: fileURLToPath(new URL('../', import.meta.url)),
   env: fixtureGitEnv(),
@@ -127,9 +140,11 @@ function fingerprints(rows) {
     ),
   ]);
 }
-const transactions = Object.fromEntries(
-  Object.entries(records).map(([db, rows]) => [db, fingerprints(rows)]),
-);
+/** @param {typeof records} tables @returns {Record<string, string[][]>} */
+function transactionEvidence(tables) {
+  return Object.fromEntries(Object.entries(tables).map(([db, rows]) => [db, fingerprints(rows)]));
+}
+const transactions = transactionEvidence(records);
 const databases = [
   'asset',
   'audit',
@@ -163,7 +178,7 @@ function manifest(source, ...args) {
 }
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'swap' | 'extra' | 'missing'} [markers] */
-function fixture(t, markers = 'clean', source = profile, versioned = false) {
+function fixture(t, markers = 'clean', source = profile, versioned = false, tables = records) {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, 'archives');
@@ -179,7 +194,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false) {
       if (markers === 'missing') rows.pop();
     }
     if (versioned) for (const row of rows) row[1] += '/' + revision;
-    const data = versioned ? { rows, records: records[db] } : rows;
+    const data = versioned ? { rows, records: tables[db] } : rows;
     writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(data)));
   }
   const bundle = {
@@ -194,7 +209,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false) {
       revision,
       dumpManifestSha256: createHash('sha256').update(bundle.dumpManifest).digest('hex'),
       restoreManifest: bundle.restoreManifest,
-      transactions,
+      transactions: transactionEvidence(tables),
     });
 
   // Only an offline gzip fixture transport runs. The real drill runner pipes
@@ -431,6 +446,160 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
   }
   assert.equal(started, false);
   assert.equal(state.calls, 0);
+});
+
+/** @param {string} source @returns {import('./province-restore-drill.mjs').RecoveryPlan} */
+function recoveryPlan(source) {
+  return {
+    binding: { revision, pin: 'a'.repeat(64), profileDigest: digestProfile(JSON.parse(source)) },
+    requiredRestores,
+  };
+}
+
+const insuranceFailure = {
+  message: 'Province restore drill failed during insurance evidence check.',
+  provinceFailure: provinceRestoreFailure({
+    phase: 'insurance evidence check',
+    database: 'rasta_asset',
+  }),
+};
+
+test('insurance preflight requires trusted policy and claim evidence for each tenant before startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', insured, true);
+  const trusted = JSON.parse(bundle.restoreManifest);
+  const [a, b] = tenants.map((tenant, i) => [
+    tenant,
+    String(i).repeat(64),
+    String(i + 2).repeat(64),
+  ]);
+  let started = false;
+  const target = {
+    ...drill,
+    async startFresh() {
+      started = true;
+    },
+  };
+  for (const evidence of [
+    undefined,
+    [a],
+    [b, a],
+    [a, a],
+    [a, [b[0], null, b[2]]],
+    [[a[0], a[1], null], b],
+    [a, [b[0], b[1], 'private claim data']],
+    [a, [...b, b[2]]],
+  ]) {
+    const restoreManifest = JSON.stringify({
+      ...trusted,
+      transactions: { ...transactions, rasta_asset: evidence },
+    });
+    await assert.rejects(
+      restoreProvinceFixtures({ ...bundle, restoreManifest }, target, recoveryPlan(insured)),
+      insuranceFailure,
+    );
+  }
+  await assert.rejects(
+    restoreProvinceFixtures({ ...bundle, restoreManifest: trusted.restoreManifest }, target),
+    insuranceFailure,
+  );
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
+
+test('intact insurance passes both readbacks and swapped claim fingerprints stop the first with private guidance', async (t) => {
+  const policies = tenants.map((organizationId, i) => [
+    { organizationId, id: 'policy-' + i, assetId: 'asset-' + i },
+    { organizationId, id: 'claim-' + i, assetId: 'asset-' + i, policyId: 'policy-' + i },
+  ]);
+  const tables = { ...records, rasta_asset: policies };
+  const intact = fixture(t, 'clean', insured, true, tables);
+  const restored = await disposable(intact).restore(recoveryPlan(insured));
+  await restored.recheck();
+  assert.deepEqual(intact.state.readbacks, [...databases, ...databases]);
+
+  const source = fixture(t, 'clean', insured, true, tables);
+  const trusted = JSON.parse(source.bundle.restoreManifest);
+  const [a, b] = trusted.transactions.rasta_asset;
+  [a[2], b[2]] = [b[2], a[2]];
+  source.bundle.restoreManifest = JSON.stringify(trusted);
+  await assert.rejects(disposable(source).restore(recoveryPlan(insured)), insuranceFailure);
+  assert.deepEqual(source.state.restores, ['rasta_asset']);
+  const { steps, database } = insuranceFailure.provinceFailure;
+  assert.equal(database, 'rasta_asset');
+  const guidance = steps.join(' ');
+  assert.match(guidance, /missing or swapped insurance policy and claim/);
+  assert.match(guidance, /same tenant and asset/);
+  assert.match(guidance, /fresh empty isolated target/);
+  assert.doesNotMatch(guidance, /ORG-DRILL-|policy-[01]|claim-[01]|[0-9a-f]{64}/);
+});
+
+/** @param {import('node:test').TestContext} t @param {string} source @param {typeof requiredRestores} [targets] */
+async function offlineRestore(t, source, targets = requiredRestores) {
+  const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = await offlineRecovery(root, source, revision);
+  const restored = await adapter.restore({ ...recoveryPlan(source), requiredRestores: targets });
+  assert.deepEqual(
+    restored.databases,
+    targets.map(({ database }) => database),
+  );
+  await restored.recheck();
+  return { restored, file: join(root, 'restored', 'rasta_asset', 'rows.json') };
+}
+
+test('offline insurance restores both linked tenants and rejects changed policies, claims or links on recheck', async (t) => {
+  const { restored, file } = await offlineRestore(t, insured);
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(readFileSync(file, 'utf8'));
+  for (const [i, [policy, claim]] of [a, b].entries()) {
+    assert.equal(policy.organizationId, tenants[i]);
+    assert.equal(claim.organizationId, tenants[i]);
+    assert.equal(claim.policyId, policy.id);
+    assert.equal(claim.assetId, policy.assetId);
+    assert.equal(typeof policy.premiumMinor, 'string');
+    assert.equal(typeof claim.claimedAmountMinor, 'string');
+  }
+  const changedMinor = (BigInt(a[0].premiumMinor) + 1n).toString();
+  for (const damaged of [
+    undefined,
+    [a],
+    [[null, a[1]], b],
+    [a, [b[0]]],
+    [
+      [b[0], a[1]],
+      [a[0], b[1]],
+    ],
+    [
+      [a[0], b[1]],
+      [b[0], a[1]],
+    ],
+    [a, [b[0], { ...b[1], policyId: a[0].id }]],
+    [[a[0], { ...a[1], assetId: b[0].assetId }], b],
+    [[{ ...a[0], premiumMinor: changedMinor }, a[1]], b],
+    [a, [b[0], { ...b[1], claimedAmountMinor: a[1].claimedAmountMinor }]],
+  ]) {
+    writeFileSync(file, JSON.stringify({ rows, records: damaged }));
+    await assert.rejects(restored.recheck(), insuranceFailure);
+  }
+});
+
+test('disabled insurance keeps two asset markers without policy or claim checks', async (t) => {
+  const { file } = await offlineRestore(t, profile);
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(data, { rows: tenants.map((id) => [id, 'rasta_asset/' + id + '/' + revision]) });
+});
+
+test('insurance alone checks policies and claims without unrelated transaction databases', async (t) => {
+  const source = JSON.stringify({ provinceId: 'آزمایش', modules: ['insurance'] });
+  const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
+  const { file } = await offlineRestore(
+    t,
+    source,
+    shared.map((service) => ({ service, database: 'rasta_' + service })),
+  );
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).records.length, tenants.length);
 });
 
 test('source mismatch in grouped demands fails before the first selection', async (t) => {
