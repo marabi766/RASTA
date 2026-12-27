@@ -20,43 +20,78 @@ function searchText(value: string): string {
 
 type SearchProps = { csrf: string; nextHref: string; buyer: string; rfq: string };
 
-function NextMatch({ csrf, nextHref, buyer, rfq }: SearchProps): React.JSX.Element {
-  const [result, setResult] = useState<MatchResult>();
-  const [pending, setPending] = useState(false);
-  const href = result ? ('nextHref' in result ? result.nextHref : null) : nextHref;
+// History holds only the opaque starts of successful searches. Replaying a start
+// checks authority and reads the current matches, which may have changed.
+type MatchPosition = { readonly href: string; readonly previous: MatchPosition | null };
+type MatchPage = {
+  result?: MatchResult | { kind: 'PENDING' };
+  previous: MatchPosition | null;
+  next: MatchPosition | null;
+};
 
-  async function find(): Promise<void> {
-    if (pending || !href) return;
+function matchPage(position: MatchPosition, result: MatchResult): MatchPage {
+  const { previous } = position;
+  if (result.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE') {
+    return { result: { kind: 'UNAVAILABLE', nextHref: position.href }, previous, next: position };
+  }
+  if (result.kind === 'END') return { result, previous, next: null };
+  if (!('nextHref' in result)) return { result, previous: null, next: null };
+
+  // Empty windows and retries must not add steps to the way back.
+  const lastMatch = result.kind === 'FOUND' ? position : previous;
+  const next = result.nextHref ? { href: result.nextHref, previous: lastMatch } : null;
+  return { result, previous, next };
+}
+
+function NextMatch({ csrf, nextHref, buyer, rfq }: SearchProps): React.JSX.Element {
+  const [{ result, previous, next }, setPage] = useState<MatchPage>({
+    previous: null,
+    next: { href: nextHref, previous: null },
+  });
+  const pending = result?.kind === 'PENDING';
+
+  async function find(position: MatchPosition): Promise<void> {
+    if (pending) return;
+    const { href } = position;
     const form = new FormData();
     form.set(CSRF_FIELD, csrf);
     form.set('href', href);
     form.set('buyer', buyer);
     form.set('rfq', rfq);
-    setPending(true);
+    setPage({ result: { kind: 'PENDING' }, previous, next });
+    let response: MatchResult;
     try {
-      const response = await submitNextMatch(form);
-      setResult(
-        response.kind === 'REFUSED' && response.reason === 'SESSION_UNAVAILABLE'
-          ? { kind: 'UNAVAILABLE', nextHref: href }
-          : response,
-      );
+      response = await submitNextMatch(form);
     } catch {
-      setResult({ kind: 'UNAVAILABLE', nextHref: href });
-    } finally {
-      setPending(false);
+      response = { kind: 'UNAVAILABLE', nextHref: href };
     }
+    setPage(matchPage(position, response));
   }
 
   return (
     <div className="flex flex-col items-start gap-3">
-      {href && (
-        <Button type="button" disabled={pending} onClick={() => void find()}>
-          {result?.kind === 'UNAVAILABLE' ? 'تلاش دوباره' : 'یافتن مورد بعدی'}
-        </Button>
+      {(previous || next) && (
+        <div className="flex flex-wrap gap-3">
+          {previous && (
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={pending}
+              onClick={() => void find(previous)}
+            >
+              صفحهٔ قبلی نتایج
+            </Button>
+          )}
+          {next && (
+            <Button type="button" disabled={pending} onClick={() => void find(next)}>
+              {result?.kind === 'UNAVAILABLE' ? 'تلاش دوباره' : 'یافتن مورد بعدی'}
+            </Button>
+          )}
+        </div>
       )}
       <p aria-live="polite" aria-atomic="true">
         {pending ? (
-          'در حال جست‌وجو در صفحه‌های بعد…'
+          'در حال جست‌وجو در کارتابل…'
         ) : (
           <>
             {!result && 'هر بار تا سه صفحهٔ بعدی کارتابل جست‌وجو می‌شود.'}
@@ -69,11 +104,11 @@ function NextMatch({ csrf, nextHref, buyer, rfq }: SearchProps): React.JSX.Eleme
             {result?.kind === 'EXPIRED' &&
               'دسترسی به این صفحه معتبر نیست. کارتابل را دوباره باز کنید.'}
             {result?.kind === 'FOUND' &&
-              `${formatCount(result.matches.length)} مورد در صفحهٔ بعدیِ دارای نتیجه پیدا شد.${href ? '' : ' به پایان کارتابل رسیدید.'}`}
+              `${formatCount(result.matches.length)} مورد در این صفحه پیدا شد.${next ? '' : ' به پایان کارتابل رسیدید.'}`}
           </>
         )}
       </p>
-      {!pending && result?.kind === 'FOUND' && (
+      {result?.kind === 'FOUND' && (
         <ul className="flex w-full flex-col gap-3">
           {result.matches.map(({ buyerId, rfqId, approvalId, refreshHref }, index) => (
             <li key={buyerId + ':' + approvalId} className="flex flex-wrap items-center gap-2">
