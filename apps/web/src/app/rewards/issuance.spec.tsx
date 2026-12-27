@@ -31,7 +31,7 @@ import {
   issuancePageUrl,
   issuanceResponse,
   stubReads,
-} from './issuance-history.fixture';
+} from './__tests__/issuance-history.fixture';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({
