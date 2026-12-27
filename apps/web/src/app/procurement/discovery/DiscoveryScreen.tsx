@@ -119,7 +119,7 @@ export function DiscoveryScreen({
 }): React.JSX.Element {
   if (
     !views.includes(view) ||
-    (view !== 'aggregations' && result.kind === 'UNAVAILABLE' && result.status === 401) ||
+    (result.kind === 'UNAVAILABLE' && result.status === 401) ||
     (result.kind === 'OK' &&
       result.data.items.some((row) => 'demandCount' in row !== (view === 'aggregations')))
   )
