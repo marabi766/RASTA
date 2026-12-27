@@ -126,6 +126,178 @@ test('explicit offline rollback replaces a healthy candidate without reporting a
   checkOfflineReport(ROLLBACK);
 });
 
+test('reward rollback requires test mode and the explicit planned rollback command', () => {
+  for (const [mode, args] of /** @type {const} */ ([
+    ['development', [ROLLBACK]],
+    ['test', []],
+    ['test', [OFFLINE]],
+    ['test', [GUIDED]],
+  ])) {
+    const setup = `process.env.NODE_ENV = '${mode}';
+      process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL = '1';`;
+    const { status, stdout, stderr } = runCLI(
+      [...args],
+      ['--import', 'data:text/javascript,' + encodeURIComponent(setup)],
+    );
+    assert.equal(status, 1);
+    assert.equal(stdout, '');
+    assert.equal(stderr, 'Invalid province rollback drill arguments.\n');
+  }
+});
+
+// Observe the actual SQLite restore before cleanup. Faults affect only the
+// child process, never the source journal or the CLI's public arguments.
+/** @param {string} [fault] */
+function rewardRollback(fault = '') {
+  const observer = `
+    import fs from 'node:fs';
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { basename, dirname } from 'node:path';
+    process.env.NODE_ENV = 'test';
+    process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL = '1';
+    const require = createRequire(process.argv[1]);
+    const api = require('../services/economic-service/dist/reward/fixture-store.js');
+    const { RewardFixtureJournal } = require('../services/economic-service/dist/reward/fixture-journal.js');
+    const fault = ${JSON.stringify(fault)};
+    const trace = (value) => fs.writeSync(3, value + '\\n');
+    const { writeFileSync, renameSync, rmSync, readFileSync } = fs;
+    let backup, pinned, working;
+    fs.writeFileSync = (file, data, options) => {
+      if (basename(file) === api.pendingFixtureFile && data.length) {
+        if (basename(dirname(file)) === 'retained') {
+          backup = file;
+          pinned = Buffer.from(fault === 'occupied' ? 'existing backup' : data);
+          if (fault === 'occupied') writeFileSync(file, pinned, { mode: 0o600, flag: 'wx' });
+        } else working = file;
+      }
+      const written = writeFileSync(file, data, options);
+      if (file === working && readFileSync(file).equals(pinned)) trace('copied');
+      return written;
+    };
+    fs.renameSync = (from, to) => {
+      renameSync(from, to);
+      if (basename(to) === 'active.json') trace(JSON.parse(readFileSync(to)).slot);
+    };
+    fs.rmSync = (path, options) => {
+      if (working && path === dirname(working))
+        trace(readFileSync(working).equals(pinned) ? 'unchanged' : 'advanced');
+      if (backup && path === dirname(dirname(backup)))
+        trace(readFileSync(backup).equals(pinned) ? 'retained' : 'overwritten');
+      return rmSync(path, options);
+    };
+    syncBuiltinESMExports();
+    const open = api.openPendingFixtureStore;
+    api.openPendingFixtureStore = (dir) => {
+      const store = open(dir);
+      if (working && fault === 'leak') store.readPurchases = () => 'private posting';
+      const { recoveryCandidate, savePostings } = store;
+      store.recoveryCandidate = (id, env, include) => {
+        const key = id.slice(-1);
+        if (fault === key) env = { ...env, RASTA_PROVINCE_PROFILE: {
+          ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other-province'
+        }};
+        const candidate = recoveryCandidate(id, env, include);
+        trace(key + ' ' + (candidate?.kind ?? 'rejected'));
+        return candidate;
+      };
+      store.savePostings = (...args) => {
+        if (working) {
+          trace('save ' + args[0].slice(-1));
+          if (fault === 'write') return false;
+        }
+        return savePostings(...args);
+      };
+      return store;
+    };
+    const { run } = RewardFixtureJournal.prototype;
+    RewardFixtureJournal.prototype.run = async function(scope, ...args) {
+      const result = await run.call(this, scope, ...args);
+      if (working) trace(scope.organizationId.slice(-1) + ' ' + (result?.scan?.stopReason ?? 'idle'));
+      return result;
+    };
+  `;
+  const run = runCLI(
+    [ROLLBACK],
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--import',
+      'data:text/javascript,' + encodeURIComponent(observer),
+    ],
+  );
+  assert.ok(run.output[3]);
+  return { run, steps: run.output[3].trim().split('\n') };
+}
+
+test('reward rollback resumes only the interrupted compensation and a second reopen is idle', () => {
+  const { run, steps } = rewardRollback();
+  assert.equal(run.stderr, '');
+  assert.equal(run.status, 0);
+  assert.deepEqual(steps, [
+    'previous',
+    'candidate',
+    'copied',
+    'A pending',
+    'B postings',
+    'save A',
+    'A EXHAUSTED',
+    'A postings',
+    'A idle',
+    'B postings',
+    'B idle',
+    'previous',
+    'advanced',
+    'retained',
+  ]);
+  const report = JSON.parse(run.stdout);
+  assert.equal(report.candidateStatus, 200);
+  assert.equal(report.restored, 'previous');
+  assert.equal(report.recheckedTenants, 2);
+  assert.equal(report.recovery.revision, checkoutRevision());
+  assert.equal(report.restartRecommendation.scope, 'isolated-rehearsal');
+  assert.equal(report.restartRecommendation.slot, 'previous');
+  assert.deepEqual(report.enabled, [...ENABLED, REWARDS, DISABLED[1]]);
+  assert.deepEqual(report.disabled, [DISABLED[0]]);
+  assert.deepEqual(report.rewardJournal, {
+    tenants: 2,
+    purchasePostings: 2,
+    issuancePostings: 2,
+    pendingCompensations: 1,
+    resumed: 1,
+  });
+  assert.doesNotMatch(run.stdout, /ORG-DRILL|USR-TEST|RWR_|ORD_|amountMinor|\.sqlite|\.province-/i);
+});
+
+for (const [fault, description, expected] of /** @type {const} */ ([
+  [
+    'A',
+    'incompatible pending scan',
+    ['previous', 'candidate', 'copied', 'A rejected', 'unchanged'],
+  ],
+  [
+    'B',
+    'incompatible retained postings',
+    ['previous', 'candidate', 'copied', 'A pending', 'B rejected', 'unchanged'],
+  ],
+  [
+    'write',
+    'failed compensation write',
+    ['previous', 'candidate', 'copied', 'A pending', 'B postings', 'save A', 'A idle', 'unchanged'],
+  ],
+  ['leak', 'cross-tenant read', ['previous', 'candidate', 'copied', 'unchanged']],
+  ['occupied', 'existing retained backup', []],
+])) {
+  test('reward rollback stops before switching on ' + description, () => {
+    const { run, steps } = rewardRollback(fault);
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(
+      run.stderr,
+      'Province rollback drill failed during reward journal recovery.\n' + STOPPED,
+    );
+    assert.deepEqual(steps, [...expected, 'retained']);
+  });
+}
+
 test('CLI forbids paths, unknown switches and extra arguments without echo or fallback', () => {
   for (const args of [
     ['--unknown'],

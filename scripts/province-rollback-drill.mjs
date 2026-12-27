@@ -3,18 +3,25 @@
 // --offline-recovery rejects a misrouted candidate. --offline-rollback
 // deliberately replaces a healthy candidate using the verified local backup.
 // --offline-health-recheck also exercises a transient restored-route outage.
-// Only generated builds, in a private directory. No deployment paths, inherited
-// environment, database, or live upstreams. See docs/province-profile.md.
+// With economic-service built, NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1
+// adds a disposable SQLite journal to --offline-rollback. Only generated builds
+// and synthetic records. No deployment paths or live upstreams. See docs/province-profile.md.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -30,6 +37,10 @@ const PROBE_TIMEOUT_MS = 3_000;
 const UNHEALTHY_EXIT = 75;
 const GATEWAY = 'api-gateway';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
+const REWARD_MODULES = [...PREVIOUS, 'rewards', 'insurance'];
+const REWARD_RECOVERY = 'reward journal recovery';
+const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
+const ONE_PAGE = 1;
 const MY_QUOTATIONS = '/v1/rfqs/R1/quotations/mine';
 const ENABLED = [
   '/v1/orders',
@@ -86,6 +97,9 @@ const WEB_ROUTES = [
   'procurement/discovery/approvals/page',
   'rewards/page',
   'rewards/rules/page',
+  'assets/page',
+  'assets/[id]/page',
+  'assets/[id]/timeline/page',
 ];
 
 /** @param {Buffer} bytes @returns {string} */
@@ -231,8 +245,10 @@ function stageFixture(stage, app, slot) {
  * @typedef {{selection: string, binding: Binding, verify: () => void, preflight: () => Restores}} Bundle
  * @typedef {Binding & {databases: string[], dumpManifestSha256: string} & ({rejected: Binding} | {replaced: Binding})} Recovery
  * @typedef {{scope: 'isolated-rehearsal', slot: 'previous', requiredRestores: Restores}} Recommendation
+ * @typedef {{tenants: number, purchasePostings: number, issuancePostings: number, pendingCompensations: number, resumed: number}} RewardReport
  * @typedef {object} RecoveryAdapter
  * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
+ * @property {boolean} [rewardJournal] Test-only planned rollback with retained reward histories.
  * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
  * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
  */
@@ -328,6 +344,354 @@ function routeChecks(enabled, disabled, data) {
   ];
 }
 
+/** @param {string} path @returns {Buffer} */
+function readJournal(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      (stat.mode & 0o077) !== 0 ||
+      stat.size < 1 ||
+      stat.size > MAX_JOURNAL_BYTES
+    )
+      throw new Error();
+    const bytes = Buffer.alloc(stat.size);
+    if (
+      readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length ||
+      fstatSync(fd).size !== bytes.length
+    )
+      throw new Error();
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Use the real local fixture journal and synthetic owner reads only. Both tenants
+ * deliberately share all business keys. The first scan saves a purchase offset
+ * but can't reach the issuance owner. The other has already cleared its head.
+ * @param {string} root
+ * @param {string} serializedProfile
+ */
+async function prepareRewardJournal(root, serializedProfile) {
+  const { TENANTS } = await import('./province-restore-drill.mjs');
+  const { loadProvinceProfile } = await import('../packages/config/dist/index.js');
+  const { createSystemContext, runWithContext } =
+    await import('../packages/nest-common/dist/index.js');
+  const { createPendingFixtureDirectory, openPendingFixtureStore, pendingFixtureFile } =
+    await import('../services/economic-service/dist/reward/fixture-store.js');
+  const { RewardFixtureJournal } =
+    await import('../services/economic-service/dist/reward/fixture-journal.js');
+  const { RewardFixtureRecovery } =
+    await import('../services/economic-service/dist/reward/fixture-recovery.js');
+  const { PurchasePostingFixtureStore, PurchasePostingSimulation } =
+    await import('../services/economic-service/dist/reward/purchase-posting-simulation.js');
+  const { IssuancePostingFixtureStore, IssuancePostingSimulation } =
+    await import('../services/economic-service/dist/reward/issuance-posting-simulation.js');
+  const profile = loadProvinceProfile({ RASTA_PROVINCE_PROFILE: serializedProfile });
+  const env = { NODE_ENV: /** @type {const} */ ('test'), RASTA_PROVINCE_PROFILE: profile };
+  const asOf = new Date('2026-04-02T00:00:00Z');
+  const issuedAt = '2026-03-31T23:59:59Z';
+  const userId = 'USR-TEST-BUYER';
+  const ruleId = 'RWR_00000000000000000000000001';
+  const points = 5;
+  const detail = { ruleId, points, periodKey: '2026-03' };
+  const suffix = '1'.repeat(26);
+  const orderId = 'ORD_' + suffix;
+  const settlementId = 'STL_' + suffix;
+  const reversalId = 'SRV_' + suffix;
+
+  /**
+   * @param {InstanceType<typeof PurchasePostingFixtureStore>} purchases
+   * @param {InstanceType<typeof IssuancePostingFixtureStore>} issuances
+   */
+  function recovery(purchases, issuances) {
+    return new RewardFixtureRecovery(
+      new PurchasePostingSimulation(
+        async () => null,
+        () => null,
+        purchases,
+      ),
+      new IssuancePostingSimulation(issuances),
+    );
+  }
+
+  /** @param {string} organizationId */
+  async function seed(organizationId) {
+    const context = createSystemContext({
+      organizationId,
+      callerService: 'economic-service',
+      correlationId: 'test-reward-rollback',
+    });
+    const scope = { organizationId };
+    const purchase = { organizationId, userId, orderId, settlementId };
+    const award = { organizationId, beneficiaryUserId: userId, issuanceId: 'test-1' };
+    const issued = { ...award, kind: 'NEW_SALE', issuedAt, verified: true, simulated: false };
+    const pending = organizationId === TENANTS[0];
+    return runWithContext(context, async () => {
+      // Snapshot the original grants for a scoped, read-only synthetic reversal source.
+      const reader = {
+        /** @param {TemplateStringsArray} sql @param {{values: unknown[]}} params */
+        async $queryRaw(sql, { values }) {
+          if (!values.includes(organizationId)) return [];
+          if (values.includes(reversalId))
+            return [{ reversalId, orderId, settlementId, status: 'APPLIED' }];
+          if (!values.includes(orderId) || !values.includes(settlementId)) return [];
+          if (!sql.join('').includes('jsonb_agg')) return [{ reversalId, grossMinor: 100n }];
+          return [
+            {
+              status: 'REVERSED',
+              cases: ['APPLIED'],
+              fullyReversed: true,
+              grants,
+              evaluation: { userId, rules: [{ ruleId, reservedPoints: points }] },
+            },
+          ];
+        },
+      };
+      const db =
+        /** @type {import('../services/economic-service/dist/reward/purchase-reversal-simulation.js').ReversalReader} */ (
+          /** @type {unknown} */ (reader)
+        );
+      const purchases = new PurchasePostingFixtureStore(db);
+      const source = /** @type {const} */ ({
+        organizationId,
+        triggerEvent: 'ORDER_COMPLETED',
+        sourceReference: orderId,
+      });
+      const added = await purchases.complete(
+        { organizationId, userId, orderId },
+        {
+          organizationId,
+          settlementId,
+          transactionId: 'TXN_' + suffix,
+          journalId: 'JRN_' + suffix,
+          settledAt: issuedAt,
+          payerOrganizationId: organizationId,
+          payeeOrganizationId: 'ORG-TEST-SUPPLIER',
+          grossAmountMinor: '100',
+          commissionAmountMinor: '1',
+          netAmountMinor: '99',
+          currency: 'IRR',
+        },
+        async () => ({
+          settlementId,
+          decision: { eligible: true, source, userId, candidates: [detail] },
+          evaluation: {
+            ...source,
+            origin: 'EVENT',
+            outcome: 'EVALUATED',
+            subjectUserId: userId,
+            ruleIds: [ruleId],
+          },
+          details: [detail],
+        }),
+        (key) => ({ ...key, status: 'SETTLED', cases: [], fullyReversed: false }),
+      );
+      const grants = purchases
+        .reversal(purchase)
+        ?.postedGrants(purchase)
+        ?.map((grant) => ({ ...grant, userId }));
+      if (added !== points || grants?.length !== 1) throw new Error();
+
+      let revoked = false;
+      let unavailable = false;
+      /** @type {InstanceType<typeof IssuancePostingFixtureStore>['owner']} */
+      const owner = {
+        profile,
+        async readIssuance(tenant, id) {
+          if (tenant !== organizationId || id !== award.issuanceId) return null;
+          if (unavailable) throw new Error();
+          return revoked
+            ? { ...issued, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' }
+            : { ...issued, status: 'ISSUED', revokedAt: null };
+        },
+      };
+      const rule = {
+        organizationId,
+        ruleId,
+        source: 'FIXTURE',
+        status: 'ACTIVE',
+        kind: issued.kind,
+        validFrom: issuedAt,
+        validTo: null,
+        points,
+        periodType: 'MONTH',
+        periodCap: points,
+      };
+      const usage = {
+        organizationId,
+        beneficiaryUserId: userId,
+        ruleId,
+        periodKey: detail.periodKey,
+        usedPoints: 0,
+      };
+      const issuances = new IssuancePostingFixtureStore(owner, () => ({ rule, usage }));
+      const journal = new RewardFixtureJournal(openPendingFixtureStore(directory), env);
+      // Commit both original histories before the owners report their reversals.
+      const signal = { organizationId, issuanceId: award.issuanceId, status: 'ISSUED' };
+      const before = new Date(issuedAt);
+      if (
+        !journal.stage({ organizationId, purchases: [], issuances: [signal] }, before) ||
+        !(await journal.resume(scope, recovery(purchases, issuances)))?.acknowledged
+      )
+        throw new Error();
+      revoked = true;
+      // Start the scan from the durable checkpoints, as on a fresh process.
+      const savedPurchases = journal.restorePurchases(scope, db);
+      const savedIssuances = journal.restoreIssuances(scope, owner, asOf);
+      if (!savedPurchases || !savedIssuances) throw new Error();
+      const runner = recovery(savedPurchases, savedIssuances);
+      const start = { organizationId, purchaseLimit: 1, issuanceLimit: 1 };
+      if (!journal.startScan(start, asOf, runner)) throw new Error();
+      unavailable = pending;
+      const first = await journal.run(scope, runner, ONE_PAGE);
+      unavailable = false;
+      const completed = first?.scan?.pages[0]?.purchases?.[0];
+      const offset = first?.scan?.pages[0]?.issuances?.[0];
+      if (
+        first?.scan?.stopReason !== (pending ? 'RETRY' : 'EXHAUSTED') ||
+        completed?.status !== 'COMPENSATED' ||
+        completed.compensatedGrants !== 1 ||
+        (pending
+          ? offset?.status !== 'REFUSED' || offset.reason !== 'UPSTREAM_UNAVAILABLE'
+          : offset?.status !== 'SIMULATED' || offset.addedPoints !== -points)
+      )
+        throw new Error();
+      return { context, scope, pending, purchase, award, db, owner };
+    });
+  }
+
+  /** @param {Awaited<ReturnType<typeof seed>>} tenant @param {boolean} pending */
+  function reopen(tenant, pending) {
+    const { scope, purchase, award, db, owner } = tenant;
+    const store = openPendingFixtureStore(directory);
+    for (const other of TENANTS) {
+      if (other === scope.organizationId) continue;
+      if (
+        store.read(other) !== null ||
+        store.readPurchases(other) !== undefined ||
+        store.readIssuances(other) !== undefined
+      )
+        throw new Error();
+    }
+    const candidate = store.recoveryCandidate(scope.organizationId, env, true);
+    if (candidate?.kind !== (pending ? 'pending' : 'postings')) throw new Error();
+    const { journal } = candidate;
+    const purchases = journal.restorePurchases(scope, db);
+    const issuances = journal.restoreIssuances(scope, owner, asOf);
+    if (!purchases || !issuances) throw new Error();
+    const order = purchases.reversal(purchase)?.balance(purchase);
+    const policy = issuances.reversal(award)?.balance(award);
+    const net = pending ? points : 0;
+    const offsets = pending ? 0 : 1;
+    if (
+      order?.netPoints !== 0n ||
+      order.compensations.length !== 1 ||
+      policy?.netPoints !== net ||
+      policy.offsets.length !== offsets
+    )
+      throw new Error();
+    const purchaseHistory = store.readPurchases(scope.organizationId);
+    const issuanceHistory = store.readIssuances(scope.organizationId);
+    if (!purchaseHistory || !issuanceHistory) throw new Error();
+    return { journal, runner: recovery(purchases, issuances), purchaseHistory, issuanceHistory };
+  }
+
+  const directory = createPendingFixtureDirectory();
+  const close = () => rmSync(directory, { recursive: true, force: true });
+  try {
+    /** @type {Awaited<ReturnType<typeof seed>>[]} */
+    const tenants = [];
+    for (const id of TENANTS) tenants.push(await seed(id));
+    const file = join(directory, pendingFixtureFile);
+    const backup = join(root, 'retained', pendingFixtureFile);
+    const pinned = readJournal(file);
+    mkdirSync(dirname(backup), { mode: 0o700 });
+    // Closed, disposable fixture only. Neither copy may replace an existing file.
+    const privateWrite = /** @type {const} */ ({ flag: 'wx', mode: 0o600, flush: true });
+    writeFileSync(backup, pinned, privateWrite);
+    if (!readJournal(backup).equals(pinned) || !readJournal(file).equals(pinned)) throw new Error();
+    unlinkSync(file);
+    /** @type {Buffer | undefined} */
+    let recovered;
+    function verify() {
+      if (
+        !readJournal(backup).equals(pinned) ||
+        (recovered && !readJournal(file).equals(recovered))
+      )
+        throw new Error();
+    }
+
+    return {
+      close,
+      verify,
+      /** @returns {Promise<RewardReport>} */
+      async resume() {
+        const bytes = readJournal(backup);
+        if (!bytes.equals(pinned)) throw new Error();
+        writeFileSync(file, bytes, privateWrite);
+        if (!readJournal(file).equals(pinned)) throw new Error();
+        // Validate both scopes before changing either. Only the working copy is opened.
+        const ready = tenants.map((tenant) => ({
+          tenant,
+          ...runWithContext(tenant.context, () => reopen(tenant, tenant.pending)),
+        }));
+        if (!readJournal(file).equals(pinned)) throw new Error();
+        verify();
+        let resumed = 0;
+        for (const { tenant, journal, runner } of ready) {
+          if (!tenant.pending) continue;
+          const result = await runWithContext(tenant.context, () =>
+            journal.run(tenant.scope, runner, ONE_PAGE),
+          );
+          const offset = result?.scan?.pages[0]?.issuances?.[0];
+          if (
+            result?.scan?.stopReason !== 'EXHAUSTED' ||
+            result.scan.pages.length !== ONE_PAGE ||
+            result.scan.pages[0]?.purchases?.length ||
+            offset?.status !== 'SIMULATED' ||
+            offset.issuanceId !== tenant.award.issuanceId ||
+            offset.addedPoints !== -points ||
+            result.delivery !== null ||
+            result.completed ||
+            result.queued
+          )
+            throw new Error();
+          resumed++;
+        }
+        recovered = readJournal(file);
+        for (const { tenant, purchaseHistory, issuanceHistory } of ready) {
+          await runWithContext(tenant.context, async () => {
+            const after = reopen(tenant, false);
+            // Only the pending issuance may change. A second restart must be idle.
+            if (
+              after.purchaseHistory !== purchaseHistory ||
+              (after.issuanceHistory !== issuanceHistory) !== tenant.pending ||
+              (await after.journal.run(tenant.scope, after.runner, ONE_PAGE)) !== null
+            )
+              throw new Error();
+          });
+        }
+        verify();
+        return {
+          tenants: tenants.length,
+          purchasePostings: ready.length,
+          issuancePostings: ready.length,
+          pendingCompensations: ready.filter(({ tenant }) => tenant.pending).length,
+          resumed,
+        };
+      },
+    };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
 /**
  * With recovery inputs the isolated runner owns destination setup and cleanup.
  * Only a verified rollback can return recovery evidence. The gateway gets a
@@ -335,17 +699,28 @@ function routeChecks(enabled, disabled, data) {
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario | typeof PLANNED_ROLLBACK} [action] Only planned-rollback can reverse a healthy upgrade.
  * @param {RecoveryAdapter} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, restartRecommendation?: Recommendation, healthRecheck?: {route: string, status: number}}>}
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, rewardJournal?: RewardReport, restartRecommendation?: Recommendation, healthRecheck?: {route: string, status: number}}>}
  */
 export async function rollbackProvinceDrill(onSelection, action = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
   let phase = 'assembly';
+  /** @type {Awaited<ReturnType<typeof prepareRewardJournal>> | undefined} */
+  let journal;
   try {
+    const withRewards = recovery?.rewardJournal === true;
+    if (withRewards && (process.env.NODE_ENV !== 'test' || action !== PLANNED_ROLLBACK))
+      throw new Error();
     const active = join(root, 'active.json');
     const data = join(root, FIXTURE);
     const revision = checkoutRevision();
-    const previous = await assemble(root, 'previous', PREVIOUS, revision);
-    const candidate = await assemble(root, 'candidate', [...PREVIOUS, 'rewards'], revision);
+    const modules = withRewards ? REWARD_MODULES : PREVIOUS;
+    const previous = await assemble(root, 'previous', modules, revision);
+    const candidate = await assemble(
+      root,
+      'candidate',
+      [...modules, withRewards ? 'inventory' : 'rewards'],
+      revision,
+    );
 
     phase = 'restore';
     const planned = action === PLANNED_ROLLBACK;
@@ -381,9 +756,14 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     };
     const seed = backup ? Buffer.from(backup.markerDigest, 'hex') : SEED;
     writeFileSync(data, seed, { flag: 'wx' });
+    if (withRewards) {
+      phase = REWARD_RECOVERY;
+      journal = await prepareRewardJournal(root, fixtureProfile(modules));
+    }
     verifyBackup();
 
     function verifyBackup() {
+      journal?.verify();
       if (
         !isDeepStrictEqual(request, plan) ||
         !isDeepStrictEqual(restored, backup) ||
@@ -436,7 +816,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       return { status: child.status, results: JSON.parse(child.stdout) };
     }
 
-    const previousRoutes = routeChecks(ENABLED, DISABLED, seed);
+    const previousRoutes = withRewards
+      ? [
+          ...routeChecks(CANDIDATE_ENABLED, [WAREHOUSES], seed),
+          ...routeChecks([INSURANCE], [], seed),
+        ]
+      : routeChecks(ENABLED, DISABLED, seed);
     const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes];
     /** @returns {string | undefined} */
     function checkPrevious(firstRestore = false) {
@@ -488,7 +873,9 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       observed = boot(candidate);
       const expected = [
         [HEALTH, 200, 'candidate'],
-        ...routeChecks(CANDIDATE_ENABLED, CANDIDATE_DISABLED, seed),
+        ...(withRewards
+          ? routeChecks([...ENABLED, ...DISABLED], [], seed)
+          : routeChecks(CANDIDATE_ENABLED, CANDIDATE_DISABLED, seed)),
       ];
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
@@ -513,6 +900,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     }
     const candidateStatus = scenario === '503' ? 503 : 200;
     let failedRoute;
+    let rewardJournal;
     if (planned) {
       if (!accepted || !backup) throw new Error();
       phase = 'rollback preflight';
@@ -520,6 +908,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       // is still selected. Revalidate the selection and receipt after the await.
       await backup.recheck();
       runtime(candidate);
+      if (journal) {
+        phase = REWARD_RECOVERY;
+        rewardJournal = await journal.resume();
+        await backup.recheck();
+        runtime(candidate);
+      }
       phase = 'rollback';
       stoppedRoute = restartPrevious();
     } else {
@@ -575,15 +969,22 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
           requiredRestores,
         },
       }),
-      enabled: [...ENABLED],
-      disabled: [...DISABLED],
+      ...(rewardJournal && { rewardJournal }),
+      enabled: withRewards ? [...CANDIDATE_ENABLED, INSURANCE] : [...ENABLED],
+      disabled: withRewards ? [WAREHOUSES] : [...DISABLED],
     };
   } catch {
     const message = `Province rollback drill failed during ${phase}.`;
-    if (phase === 'rollback' || phase === 'health recheck' || phase === 'recovery verification')
+    if (
+      phase === REWARD_RECOVERY ||
+      phase === 'rollback' ||
+      phase === 'health recheck' ||
+      phase === 'recovery verification'
+    )
       throw new StoppedError(message);
     throw new DrillError(message);
   } finally {
+    journal?.close();
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -595,7 +996,12 @@ async function rehearseRecovery(mode) {
   const { offlineRecovery, confirmHealthRecheck } = await import('./province-offline-recovery.mjs');
   const root = mkdtempSync(join(import.meta.dirname, '.province-offline-'));
   try {
-    const adapter = await offlineRecovery(root, fixtureProfile(PREVIOUS), checkoutRevision());
+    const rewardJournal = process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL === '1';
+    const adapter = await offlineRecovery(
+      root,
+      fixtureProfile(rewardJournal ? REWARD_MODULES : PREVIOUS),
+      checkoutRevision(),
+    );
     const planned = mode === OFFLINE_ROLLBACK;
     const guided = mode === OFFLINE_RECHECK;
     const report = await rollbackProvinceDrill(
@@ -603,6 +1009,7 @@ async function rehearseRecovery(mode) {
       planned ? PLANNED_ROLLBACK : RECOVERY_FAULT,
       {
         ...adapter,
+        rewardJournal,
         unhealthyRestoredRoute: guided,
         confirmHealthRecheck: (route) => confirmHealthRecheck(route, guided),
       },
@@ -629,6 +1036,11 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   let prefix = '';
   try {
+    if (
+      process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL === '1' &&
+      (process.env.NODE_ENV !== 'test' || args[0] !== OFFLINE_ROLLBACK)
+    )
+      throw new DrillError('Invalid province rollback drill arguments.');
     if (
       args.length === 1 &&
       (args[0] === OFFLINE_RECOVERY || args[0] === OFFLINE_ROLLBACK || args[0] === OFFLINE_RECHECK)
