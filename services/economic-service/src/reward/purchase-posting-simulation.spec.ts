@@ -848,6 +848,7 @@ describe('isolated purchase posting simulation', () => {
         { limit: 0 },
         { limit: 101 },
         { limit: 1.5 },
+        { sortDir: 'desc' },
         { cursor: other.orderId },
         { cursor: suppressed.orderId },
         { cursor: 'invalid' },
@@ -905,6 +906,7 @@ describe('isolated purchase posting simulation', () => {
         { organizationId: supplier },
         { userId },
         { settlementId: applied.settlementId },
+        { sortDir: 'desc' },
         { cursor: second.orderId },
         { cursor: 'invalid' },
         { limit: 0 },
@@ -1336,6 +1338,45 @@ describe('isolated purchase posting simulation', () => {
       expect(handler.postedPoints(first, ruleId)).toBe(5);
     }));
 
+  it('continues newest first from the last posting despite later purchases and replay', () =>
+    runWithContext(principal, async () => {
+      const query = jest.fn();
+      const handler = new PurchasePostingSimulation((scope) => reserve(scope, 15n), clear, {
+        $queryRaw: query,
+      });
+      const newest = (cursor?: string) =>
+        runWithContext(buyer, () => handler.myHistory({ sortDir: 'desc', limit: 2, cursor }));
+      const award = ({ orderId }: typeof first) => ({
+        orderId,
+        originalPoints: '5',
+        compensationPoints: '0',
+        netPoints: '5',
+      });
+      const fourth = { ...first, orderId: 'ORD_00000000000000000000000004' };
+      expect(newest()).toStrictEqual({ items: [] });
+      for (const order of [third, first, second]) expect(await handler.simulate(order)).toBe(5);
+      const page = newest();
+      expect(page).toStrictEqual({
+        items: [award(second), award(first)],
+        nextCursor: first.orderId,
+      });
+      expect(await handler.simulate(fourth)).toBe(5);
+      expect(await handler.simulate(first)).toBe(0);
+      expect(newest(page.nextCursor)).toStrictEqual({ items: [award(third)] });
+      expect(newest(third.orderId)).toStrictEqual({ items: [] });
+      const refreshed = newest();
+      expect(refreshed).toStrictEqual({
+        items: [award(fourth), award(second)],
+        nextCursor: second.orderId,
+      });
+      expect(newest(refreshed.nextCursor)).toStrictEqual({
+        items: [award(first), award(third)],
+      });
+      const oldest = runWithContext(buyer, () => handler.myHistory({ sortDir: 'asc' }));
+      expect(oldest).toStrictEqual({ items: [third, first, second, fourth].map(award) });
+      expect(query).not.toHaveBeenCalled();
+    }));
+
   it('pages only seeded orders in posting order through replay, compensation and handler replacement', () =>
     runWithContext(principal, async () => {
       const query = jest.fn();
@@ -1363,13 +1404,20 @@ describe('isolated purchase posting simulation', () => {
         expect(() => history({ limit })).toThrow('Request validation failed');
       }
       expect(history({ limit: 1 })).toStrictEqual(page);
-      for (const cursor of [peer.orderId, suppressed.orderId])
+      for (const cursor of [peer.orderId, suppressed.orderId]) {
         expect(() => history({ cursor })).toThrow();
+        expect(() => history({ cursor, sortDir: 'desc' })).toThrow('Request validation failed');
+      }
       const foreign = { ...buyer, organizationId: supplier };
       expect(runWithContext(foreign, () => handler().myHistory({}))).toStrictEqual({ items: [] });
       expect(() =>
         runWithContext(foreign, () => handler().myHistory({ cursor: page.nextCursor })),
       ).toThrow();
+      expect(() =>
+        runWithContext(foreign, () =>
+          handler().myHistory({ cursor: page.nextCursor, sortDir: 'desc' }),
+        ),
+      ).toThrow('Request validation failed');
       expect(() => history({ userId: peer.userId })).toThrow();
       expect(await handler().simulate(third)).toBe(0);
       expect(query).not.toHaveBeenCalled();
@@ -1399,6 +1447,7 @@ describe('isolated purchase posting simulation', () => {
       expect(history({ cursor: page.nextCursor, limit: 1 })).toStrictEqual({
         items: [reversedItem],
       });
+      expect(history({ sortDir: 'desc' })).toStrictEqual({ items: [reversedItem, ...page.items] });
       expect(history({})).toStrictEqual({ items: [...page.items, reversedItem] });
       expect(history({ cursor: first.orderId })).toStrictEqual({ items: [] });
       expect(query).not.toHaveBeenCalled();

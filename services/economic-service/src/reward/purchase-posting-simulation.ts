@@ -64,6 +64,10 @@ export const purchaseHistoryRequest = z.strictObject({
   cursor: scopeSchema.shape.orderId.optional(),
   limit: z.number().int().min(1).max(purchaseHistoryMaxLimit).prefault(purchaseHistoryDefaultLimit),
 });
+// Reconciliation and persisted recovery cursors always advance in posting order.
+export const personalPurchaseHistoryRequest = purchaseHistoryRequest.extend({
+  sortDir: z.enum(['asc', 'desc']).optional(),
+});
 export type PersonalPurchaseHistory = {
   items: ({ orderId: string } & PersonalPurchaseStatement)[];
   nextCursor?: string;
@@ -400,10 +404,11 @@ export class PurchasePostingFixtureStore {
 
   myHistory(input: unknown): PersonalPurchaseHistory {
     const buyer = personalBuyer();
-    const request = purchaseHistoryRequest.safeParse(input);
+    const request = personalPurchaseHistoryRequest.safeParse(input);
     if (!request.success)
       throw RastaError.validation([{ path: 'body', message: 'Invalid purchase history request' }]);
-    const page = this.postingPage({ ...buyer, ...request.data });
+    const { sortDir, ...paging } = request.data;
+    const page = this.postingPage({ ...buyer, ...paging }, sortDir === 'desc');
     if (!page) throw invalidCursor();
     const { batch, ...continuation } = page;
     const items = batch.map((orderId) => {
@@ -585,25 +590,32 @@ export class PurchasePostingFixtureStore {
   }
 
   /** Seed order is append-only. Replay and compensation never move an anchor. */
-  private postingPage(page: PostingPage): { batch: string[]; nextCursor?: string } | null {
+  private postingPage(
+    page: PostingPage,
+    newestFirst = false,
+  ): { batch: string[]; nextCursor?: string } | null {
     const { organizationId, cursor, limit } = page;
     const ids =
       ('userId' in page
         ? this.postedIdsByBuyer.get(buyerKey(organizationId, page.userId))
         : this.postedIdsByTenant.get(organizationId)) ?? [];
     let start = 0;
+    let end = ids.length;
     if (cursor !== undefined) {
       const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
       if (!previous?.position || ('userId' in page && previous.userId !== page.userId)) return null;
       const position = 'userId' in page ? previous.position.buyer : previous.position.tenant;
       if (ids[position] !== cursor) return null;
-      start = position + 1;
+      if (newestFirst) end = position;
+      else start = position + 1;
     }
 
-    // Freeze the page before any reads. Concurrent postings cannot extend it.
-    const batch = ids.slice(start, start + limit);
+    // Freeze the page before any reads. Only reverse the bounded copy before the anchor.
+    const batch = newestFirst
+      ? ids.slice(Math.max(0, end - limit), end).reverse()
+      : ids.slice(start, start + limit);
     const last = batch.at(-1);
-    return start + batch.length < ids.length && last ? { batch, nextCursor: last } : { batch };
+    return end - start > limit && last ? { batch, nextCursor: last } : { batch };
   }
 
   /** SYSTEM only. Retry unresolved items by replaying the buyer's bounded page.
