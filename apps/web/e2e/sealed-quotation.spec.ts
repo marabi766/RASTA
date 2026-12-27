@@ -9,7 +9,15 @@ import { SignJWT } from 'jose';
 import { expectNotDisclosed } from '@rasta/testing';
 import { SESSION_COOKIE, newCsrfToken, sealSession } from '../src/server/session';
 import { rfqProfile } from '../src/test/procurement/profiles';
-import { expect, test, type BrowserContext, type Locator, type Page } from './expect';
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Locator,
+  type Page,
+  type Request,
+  type Route,
+} from './expect';
 
 const rfqId = 'RFQ_01H00000000000000000000000';
 const detail = '/procurement/discovery/' + rfqId;
@@ -139,6 +147,7 @@ async function confirmOpening(page: Page, code: string): Promise<void> {
 
 test('permission loss blocks revision and only the latest authorized terms reach opening', async ({
   browser,
+  newApiContext,
   request,
 }) => {
   test.setTimeout(60_000);
@@ -348,13 +357,29 @@ test('permission loss blocks revision and only the latest authorized terms reach
       let body = '';
       let status = 0;
       let attempts = 0;
-      const inspectAction = async (route: import('@playwright/test').Route) => {
-        if (route.request().method() !== 'POST') return route.fallback();
+      const inspectAction = async (route: Route, action: Request): Promise<void> => {
+        if (action.method() !== 'POST') return route.fallback();
         attempts += 1;
-        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
-        status = response.status();
-        body = await response.text();
-        await route.fulfill({ response });
+        const destination = action.url();
+        if (!target(new URL(destination))) throw new Error('Unexpected quotation action target');
+        const data = action.postDataBuffer();
+        if (!data?.length) throw new Error('Missing quotation action body');
+        // Forward the original form and session once, without sharing cookies with API probes.
+        const upstream = await newApiContext();
+        try {
+          const response = await upstream.post(destination, {
+            headers: await action.allHeaders(),
+            data,
+            maxRedirects: 0,
+            maxRetries: 0,
+            ...transitionTimeout,
+          });
+          status = response.status();
+          body = await response.text();
+          await route.fulfill({ response });
+        } finally {
+          await upstream.dispose();
+        }
       };
       await supplier.route(target, inspectAction);
       try {
@@ -582,13 +607,15 @@ test('permission loss blocks revision and only the latest authorized terms reach
     expect(await inspect('deadline')).toBe('deadline');
     // Register before the submit. Next updates the router with a server-action
     // redirect and need not fire a second document load in the current tab.
-    const [close] = await Promise.all([
-      buyer.waitForResponse((result) => {
-        const target = new URL(result.url());
-        return result.request().method() === 'POST' && target.origin === url && target.pathname === detail;
+    const [closeAction] = await Promise.all([
+      buyer.waitForRequest((action) => {
+        const target = new URL(action.url());
+        return action.method() === 'POST' && target.origin === url && target.pathname === detail;
       }, transitionTimeout),
       buyer.getByRole('button', { name: 'بستن استعلام' }).click(),
     ]);
+    const close = await closeAction.response();
+    if (!close) throw new Error('Missing quotation close response');
     expect(close.status()).toBe(303);
     await expect(buyer).toHaveURL(
       ({ pathname, searchParams }) =>
