@@ -113,7 +113,10 @@ export function decideIntake(
   }
 
   const payload = parsed.data;
-  if (rule.organizationId(payload) !== envelope.tenantId) {
+  // An administrator's envelope tenant does not make a platform-wide rule tenant-owned.
+  const recipientTenant = rule.organizationId(payload);
+  if (recipientTenant === null) return { kind: 'IGNORED' };
+  if (recipientTenant !== envelope.tenantId) {
     throw new PoisonEventError(
       POISON_REASONS.TENANT_MISMATCH,
       `${envelope.eventName} ${envelope.eventId} names a different organization in its payload than its envelope`,

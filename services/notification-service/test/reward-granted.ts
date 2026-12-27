@@ -63,3 +63,55 @@ export function rewardLevelChanged(
     payload: { organizationId, userId, from, to, totalPoints, changedAt },
   };
 }
+
+export function rewardRuleChanged(
+  organizationId: string | null,
+  changedBy: string,
+  ruleId: string,
+  streamSeq: number,
+): EventEnvelope<{
+  ruleId: string;
+  change: 'CREATED' | 'UPDATED';
+  changedBy: string;
+  changedAt: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown>;
+}> {
+  const changedAt = '2026-09-17T06:00:00.000Z';
+  const terms = (revision: number): Record<string, unknown> => ({
+    organizationId,
+    triggerEvent: 'ORDER_COMPLETED',
+    rewardType: 'POINTS',
+    condition: { privateCondition: 'private-value' },
+    points: 98765,
+    creditPerPointMinor: null,
+    periodCap: 76543,
+    periodType: 'MONTH',
+    validFrom: '2026-10-01T00:00:00.000Z',
+    validTo: null,
+    status: 'INACTIVE',
+    label: 'private-label-' + revision,
+  });
+  return {
+    eventId: ulid(),
+    eventName: 'REWARD_RULE_CHANGED',
+    eventVersion: 1,
+    occurredAt: changedAt,
+    producer: 'economic-service',
+    producerVersion: '0.1.0',
+    tenantId: organizationId ?? 'ORG-ADMIN',
+    correlationId: 'COR_' + ulid(),
+    aggregateType: 'RewardRule',
+    aggregateId: ruleId,
+    streamKey: ruleId,
+    streamSeq,
+    payload: {
+      ruleId,
+      change: streamSeq === 1 ? 'CREATED' : 'UPDATED',
+      changedBy,
+      changedAt,
+      before: streamSeq === 1 ? null : terms(streamSeq - 1),
+      after: terms(streamSeq),
+    },
+  };
+}

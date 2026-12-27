@@ -24,7 +24,7 @@ import { returnInTransit } from '../../test/return-in-transit';
 import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
-import { rewardLevelChanged } from '../../test/reward-granted';
+import { rewardLevelChanged, rewardRuleChanged } from '../../test/reward-granted';
 import {
   expectPrivateSettlementNotice as expectPrivateFinanceNotice,
   settlementNotices,
@@ -342,6 +342,31 @@ describe('notification dedupe window', () => {
         )
         .all('ORG-ONE', transactionId, 'PENDING');
       expect(rows).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps a creation and successive edits on one rule distinct across both replay forms', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const ruleId = 'RWR_' + ulid();
+      const changes = [1, 2, 3].map((seq) => rewardRuleChanged('ORG-ONE', 'USR-ONE', ruleId, seq));
+      const ingest = async (event: EventEnvelope, delivery = economicSource): Promise<string> => {
+        const decision = decideIntake(event, delivery, rewardRules);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a rule receipt');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      const retry = { ...economicSource, topic: economicSource.topic + '.retry' };
+      for (const event of changes) {
+        expect(await ingest(event)).toBe('CREATED');
+        expect(await ingest(event, retry)).toBe('DUPLICATE_EVENT');
+        expect(await ingest({ ...event, eventId: ulid() }, retry)).toBe('DEDUPED');
+      }
+      expect(create.mock.calls.map(([{ data }]) => data.sourceEventId)).toEqual(
+        changes.map(({ eventId }) => eventId),
+      );
     } finally {
       db.close();
     }
@@ -1183,6 +1208,72 @@ describe('notification dispatch transaction', () => {
     }
   });
 
+  it.each([
+    { role: 'SYSTEM_ADMIN', auditor: false, consent: true, expected: 1 },
+    { role: 'SYSTEM_ADMIN', auditor: false, consent: false, expected: 0 },
+    { role: 'SYSTEM_ADMIN', auditor: false, consent: undefined, expected: 0 },
+    { role: 'ORGANIZATION_ADMIN', auditor: false, consent: true, expected: 0 },
+    { role: 'SYSTEM_ADMIN', auditor: true, consent: true, expected: 0 },
+  ])(
+    'limits rule receipts to the current actor role=$role auditor=$auditor consent=$consent',
+    async ({ role, auditor, consent, expected }) => {
+      const h = fixture({ module: 'rewards' });
+      const event = rewardRuleChanged('ORG-ONE', 'USR-ONE', 'RWR_' + ulid(), 2);
+      const decision = decideIntake(event, economicSource, rewardRules);
+      if (decision.kind !== 'INTENT') throw new Error('Expected a rule receipt');
+      Object.assign(h.intent, decision.intent);
+      h.recipients.splice(
+        0,
+        h.recipients.length,
+        { userId: 'USR-TWO', role: 'SYSTEM_ADMIN', email: 'other@example.test' },
+        { userId: 'USR-ONE', role, email: 'actor@example.test' },
+      );
+      if (auditor) h.recipients.push({ userId: 'USR-ONE', role: 'AUDITOR', email: null });
+      for (const userId of ['USR-ONE', 'USR-TWO']) {
+        const preference = { userId, scope: 'RULE', scopeKey: decision.intent.ruleKey };
+        h.preferences.push({ ...preference, channel: 'EMAIL', enabled: true });
+        const enabled = userId === 'USR-ONE' ? consent : true;
+        if (enabled !== undefined)
+          h.preferences.push({ ...preference, channel: 'IN_APP', enabled });
+      }
+      await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId: 'ORG-ONE',
+          roles: ['SYSTEM_ADMIN'],
+          excludedRoles: ['AUDITOR'],
+          fresh: true,
+        }),
+      );
+      expect(h.inbox).toHaveBeenCalledTimes(expected);
+      if (expected) {
+        expect(h.inbox).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              organizationId: 'ORG-ONE',
+              userId: 'USR-ONE',
+              ruleKey: 'reward.rule-changed',
+              actionPath: '/rewards/rules',
+              body: 'پیش‌نویس قاعدهٔ پاداش خرید ویرایش شد و همچنان غیرفعال است.',
+            }),
+          ],
+        });
+        expect(h.deliveries).toHaveBeenCalledWith({
+          data: expect.arrayContaining([
+            expect.objectContaining({
+              userId: 'USR-ONE',
+              channel: 'EMAIL',
+              status: 'SUPPRESSED',
+              attemptCount: 0,
+              suppressionReason: 'NO_EMAIL_TEMPLATE',
+            }),
+          ]),
+        });
+        expect(h.writes.notificationDelivery).toBe(2);
+      }
+    },
+  );
+
   it.each([true, false])(
     'limits same-label notices to the owner with consent=%s',
     async (enabled) => {
@@ -1876,7 +1967,13 @@ describe('provincial notification claims', () => {
     },
     {
       modules: ['rewards'],
-      keys: ['inspection.expiring', ...financeKeys, 'reward.granted', 'reward.level-changed'],
+      keys: [
+        'inspection.expiring',
+        ...financeKeys,
+        'reward.granted',
+        'reward.level-changed',
+        'reward.rule-changed',
+      ],
     },
     { modules: ['procurement'], keys: ['inspection.expiring', ...supplierKeys] },
     { modules: [], keys: [] },

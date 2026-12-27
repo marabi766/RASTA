@@ -1,9 +1,10 @@
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { rewardGranted, rewardLevelChanged } from '../../test/reward-granted';
+import { rewardGranted, rewardLevelChanged, rewardRuleChanged } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
+import { renderInApp } from '../rules/render';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
@@ -312,6 +313,144 @@ describe('reward grant intake', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
     expect(decideIntake(event, source, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
+
+describe('reward rule receipts', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
+  );
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+  const ruleId = 'RWR_' + ulid();
+  const edit = rewardRuleChanged('ORG-ONE', 'USR-ONE', ruleId, 2);
+  const { before, after } = edit.payload;
+
+  it.each([
+    [1, 'DRAFT_CREATED', 'پیش‌نویس قاعدهٔ پاداش خرید ثبت شد و غیرفعال است.'],
+    [2, 'DRAFT_UPDATED', 'پیش‌نویس قاعدهٔ پاداش خرید ویرایش شد و همچنان غیرفعال است.'],
+  ] as const)(
+    'projects only a trusted purchase draft notice for sequence %i',
+    (seq, notice, body) => {
+      const event = rewardRuleChanged('ORG-ONE', 'USR-ONE', ruleId, seq);
+      const decision = decideIntake(
+        { ...event, payload: { ...event.payload, notice: 'ACTIVATED', userId: 'USR-TWO' } },
+        source,
+        rules,
+      );
+      if (decision.kind !== 'INTENT') throw new Error('Expected a rule receipt');
+      const { intent, rule } = decision;
+      expect(intent).toMatchObject({
+        organizationId: 'ORG-ONE',
+        ruleKey: 'reward.rule-changed',
+        subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        sourcePartitionKey: ruleId,
+        sourceStreamSeq: BigInt(seq),
+      });
+      expect(intent.contextData).toEqual({ notice });
+      expect(renderInApp(rule.template, intent.contextData)).toEqual({
+        title: 'رسید تغییر قاعدهٔ پاداش',
+        body,
+        actionPath: '/rewards/rules',
+      });
+      const matches = rule.matchesRecipient!;
+      expect(matches(intent, 'USR-ONE', ['SYSTEM_ADMIN'])).toBe(true);
+      expect(matches(intent, 'USR-TWO', ['SYSTEM_ADMIN'])).toBe(false);
+      expect(matches(intent, 'USR-ONE', ['ORGANIZATION_ADMIN'])).toBe(false);
+      expect(matches(intent, 'USR-ONE', ['SYSTEM_ADMIN', 'AUDITOR'])).toBe(false);
+      expect(matches({ ...intent, organizationId: 'ORG-TWO' }, 'USR-ONE', ['SYSTEM_ADMIN'])).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each([
+    [null, 'ACTIVE', 'قاعدهٔ پاداش ثبت شد.'],
+    ['ACTIVE', 'ACTIVE', 'قاعدهٔ پاداش ویرایش شد.'],
+    ['INACTIVE', 'ACTIVE', 'قاعدهٔ پاداش فعال شد.'],
+    ['ACTIVE', 'INACTIVE', 'قاعدهٔ پاداش غیرفعال شد.'],
+  ])('describes a non-purchase change from %s to %s without exposing terms', (from, to, body) => {
+    const terms = { ...after, triggerEvent: 'USAGE_RECORDED', creditPerPointMinor: '45678901' };
+    const event = rewardRuleChanged('ORG-ONE', 'USR-ONE', ruleId, from ? 2 : 1);
+    const payload = {
+      ...event.payload,
+      before: from ? { ...terms, status: from } : null,
+      after: { ...terms, status: to },
+    };
+    const decision = decideIntake({ ...event, payload }, source, rules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a rule receipt');
+    const { intent, rule } = decision;
+    const rendered = renderInApp(rule.template, intent.contextData);
+    expect(rendered.body).toBe(body);
+    const visible = JSON.stringify([intent.contextData, rendered]);
+    for (const value of [
+      ruleId,
+      'USR-ONE',
+      'private-',
+      '98765',
+      '76543',
+      '45678901',
+      '2026-10-01',
+    ]) {
+      expect(visible).not.toContain(value);
+    }
+  });
+
+  it('ignores platform rules and disabled rewards even on the shared economic topic', () => {
+    const parts = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    expect(decideIntake(edit, source, parts)).toEqual({ kind: 'IGNORED' });
+    for (const seq of [1, 2]) {
+      const global = rewardRuleChanged(null, 'USR-ONE', ruleId, seq);
+      expect(decideIntake(global, source, rules)).toEqual({ kind: 'IGNORED' });
+    }
+  });
+
+  it('checks both snapshots against the envelope and never trusts a top-level tenant', () => {
+    const foreign = rewardRuleChanged('ORG-TWO', 'USR-ONE', ruleId, 2);
+    const payload = { ...foreign.payload, organizationId: 'ORG-ONE' };
+    expect(() => decideIntake({ ...edit, payload }, source, rules)).toThrow(
+      POISON_REASONS.TENANT_MISMATCH,
+    );
+    expect(() => decideIntake(edit, delivery, rules)).toThrow(POISON_REASONS.PAYLOAD_INVALID);
+  });
+
+  it.each([
+    { before: { ...before, organizationId: 'ORG-TWO' } },
+    { before: { ...before, organizationId: null } },
+    { after: { ...after, organizationId: 'ORG-TWO' } },
+    { after: { ...after, organizationId: null } },
+    { after: { ...after, organizationId: undefined } },
+    { before: { ...before, triggerEvent: 'MAINTENANCE_COMPLETED' } },
+    { after: { ...after, status: 'ACTIVE' } },
+    { after: { ...after, creditPerPointMinor: '45678901' } },
+    { after: { ...after, rewardType: 'CASHBACK' } },
+    { before: null },
+    { change: 'CREATED' },
+    { change: 'ACTIVATED' },
+    { changedAt: 'invalid' },
+    { changedBy: 'private-actor' },
+    { ruleId: 'RWR_private-rule' },
+  ])('rejects incoherent rule changes without leaking payload values %#', (fields) => {
+    const payload = { ...edit.payload, ...fields };
+    const decide = (): unknown => decideIntake({ ...edit, payload }, source, rules);
+    expect(decide).toThrow(POISON_REASONS.PAYLOAD_INVALID);
+    expect(decide).not.toThrow(/private-|45678901|USR-ONE|ORG-TWO/);
+  });
+
+  it.each([
+    { tenantId: undefined },
+    { producer: 'other-service' },
+    { eventVersion: 2 },
+    { aggregateType: 'Reward' },
+    { aggregateId: 'RWR_' + ulid() },
+    { streamKey: 'RWR_' + ulid() },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+    { streamSeq: 1.5 },
+    { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
+  ])('rejects an invalid source or stream %#', (overrides) => {
+    expect(() => decideIntake({ ...edit, ...overrides }, source, rules)).toThrow(PoisonEventError);
   });
 });
 

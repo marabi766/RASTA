@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { decideIntake, PoisonEventError } from '../intake/intake';
@@ -52,6 +52,7 @@ import {
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
+  REWARD_RULE_CHANGED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
   ruleForEvent,
@@ -84,10 +85,17 @@ function producerSource(relative: string): string {
   return readFileSync(join(REPO_ROOT, 'services', relative), 'utf8');
 }
 
-/** The keys a `z.object` payload schema declares. */
-function declaredKeys(rule: NotificationRule): string[] {
-  const schema = rule.payloadSchema as unknown as z.ZodObject<z.ZodRawShape>;
-  return Object.keys(schema.shape);
+/** Producer contracts describe the input. Templates only see the projected output. */
+function declaredObject(rule: NotificationRule, side: 'in' | 'out'): z.ZodObject {
+  let schema: unknown = rule.payloadSchema;
+  while (schema instanceof z.ZodPipe) schema = schema[side];
+  if (!(schema instanceof z.ZodObject))
+    throw new Error(`Missing ${side} schema for ${rule.ruleKey}`);
+  return schema;
+}
+
+function declaredKeys(rule: NotificationRule, side: 'in' | 'out' = 'in'): string[] {
+  return Object.keys(declaredObject(rule, side).shape);
 }
 
 const RULES = [
@@ -133,6 +141,7 @@ const RULES = [
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
+  REWARD_RULE_CHANGED_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   SUPPLIER_SUSPENDED_RULE,
@@ -160,6 +169,7 @@ describe('rule catalogue', () => {
   it.each([
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
+    REWARD_RULE_CHANGED_RULE,
     SUPPLIER_SUSPENDED_RULE,
     SUPPLIER_REINSTATED_RULE,
     INSURANCE_RECORDED_RULE,
@@ -434,6 +444,7 @@ describe('rule catalogue', () => {
       'RETURN_RESOLVED',
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
+      'REWARD_RULE_CHANGED',
       'SETTLEMENT_COMPLETED',
       'SETTLEMENT_REFUSED',
       'SUPPLIER_REINSTATED',
@@ -473,7 +484,10 @@ describe('rule catalogue', () => {
       ],
     },
     { modules: ['procurement', 'rfq'], events: [...financeEvents, ...supplierEvents] },
-    { modules: ['rewards'], events: [...financeEvents, 'REWARD_GRANTED', 'REWARD_LEVEL_CHANGED'] },
+    {
+      modules: ['rewards'],
+      events: [...financeEvents, 'REWARD_GRANTED', 'REWARD_LEVEL_CHANGED', 'REWARD_RULE_CHANGED'],
+    },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING', ...supplierEvents] },
     {
       modules: ['insurance'],
@@ -504,7 +518,7 @@ describe('rule catalogue', () => {
   it.each(RULES.map((rule) => [rule.ruleKey, rule] as const))(
     '%s: allowlist ⊆ payload, required variables ⊆ allowlist',
     (_key, rule) => {
-      const declared = declaredKeys(rule);
+      const declared = declaredKeys(rule, 'out');
       for (const key of rule.contextAllowlist) expect(declared).toContain(key);
       for (const variable of rule.template.requiredVariables) {
         expect(rule.contextAllowlist).toContain(variable);
@@ -528,6 +542,16 @@ describe('rule catalogue', () => {
     expect(notice.body).toContain('به معنی آزاد شدن وجه نیست');
     expect(notice.actionPath).toBe('/wallet');
     expect(() => renderInApp(rule.template, { kind: 'constructor' })).toThrow(RenderError);
+  });
+
+  it('never renders stored rule terms as a reward receipt', () => {
+    const { template } = REWARD_RULE_CHANGED_RULE;
+    expect(() => renderInApp(template, {})).toThrow(RenderError);
+    for (const notice of ['private-label', 'constructor', '45678901']) {
+      const render = (): unknown => renderInApp(template, { notice });
+      expect(render).toThrow(RenderError);
+      expect(render).not.toThrow(notice);
+    }
   });
 
   it.each([PAYMENT_RECONCILIATION_RESOLVED_RULE, FUNDS_RELEASED_RULE])(
@@ -937,11 +961,16 @@ describe('the producers still declare the fields the catalogue reads', () => {
   const assetEvents = producerSource('asset-service/src/asset/events.ts');
   const maintenanceEvents = producerSource('maintenance-service/src/maintenance/events.ts');
 
-  function fieldsOf(source: string, schemaName: string): string[] {
+  function fieldsOf(
+    source: string,
+    schemaName: string,
+    scope: 'export' | 'local' = 'export',
+  ): string[] {
+    const declaration = scope === 'export' ? 'export const' : 'const';
     const block = source.match(
       // Chained schemas can put .object on its own indented line.
       new RegExp(
-        `export const ${schemaName} = z\\n?( *)\\.object\\(\\{([\\s\\S]*?)^\\1\\}\\)`,
+        `^${declaration} ${schemaName} = z\\n?( *)\\.object\\(\\{([\\s\\S]*?)^\\1\\}\\)`,
         'm',
       ),
     );
@@ -961,6 +990,16 @@ describe('the producers still declare the fields the catalogue reads', () => {
   ] as const)('%s', (schema, rule) => {
     const upstream = fieldsOf(producerSource('supplier-service/src/events/events.ts'), schema);
     for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
+  });
+
+  it('REWARD_RULE_CHANGED', () => {
+    const source = producerSource('economic-service/src/events/events.ts');
+    const upstream = fieldsOf(source, 'rewardRuleChangedPayload');
+    for (const key of declaredKeys(REWARD_RULE_CHANGED_RULE)) expect(upstream).toContain(key);
+    const terms = fieldsOf(source, 'rewardRuleTerms', 'local');
+    const snapshot = declaredObject(REWARD_RULE_CHANGED_RULE, 'in').shape['after'];
+    if (!(snapshot instanceof z.ZodObject)) throw new Error('Missing reward rule snapshot');
+    for (const key of Object.keys(snapshot.shape)) expect(terms).toContain(key);
   });
 
   it('INSURANCE_EXPIRING', () => {
