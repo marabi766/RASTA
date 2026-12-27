@@ -131,6 +131,8 @@ function recoveryView(
     create: () => false,
     replace: () => false,
     remove: () => false,
+    saveRevocations: (id, head, reconcile) =>
+      id === organizationId && head === expected && !!store.saveRevocations?.(id, head, reconcile),
     savePostings(id, head, changes) {
       if (id !== organizationId || head !== expected || !store.savePostings(id, head, changes))
         return false;
@@ -188,8 +190,12 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     }
   }
 
-  function update(organizationId: string, change: (row: FixtureRow) => FixtureRow | null): boolean {
-    return access(organizationId, false, (db) => {
+  function update(
+    organizationId: string,
+    change: (row: FixtureRow) => FixtureRow | null,
+    mode: 'optimistic' | 'immediate' = 'optimistic',
+  ): boolean {
+    function write(db: DatabaseSync): boolean {
       const { raw, row } = load(db, organizationId);
       const next = fixtureRow.safeParse(change(row)).data;
       if (!next) return false;
@@ -214,6 +220,20 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
           .prepare('UPDATE pending SET record = ? WHERE organization_id = ? AND record = ?')
           .run(value, organizationId, raw).changes === 1
       );
+    }
+    return access(organizationId, false, (db) => {
+      if (mode === 'optimistic') return write(db);
+      // Only a lost claim needs a stable winner while its evidence is checked.
+      // No owner reads or other asynchronous work inside this transaction.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const saved = write(db);
+        db.exec('COMMIT');
+        return saved;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     });
   }
 
@@ -267,6 +287,22 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     remove(organizationId, expected) {
       return update(organizationId, (row) =>
         row.pending && row.pending === expected ? { ...row, pending: null } : null,
+      );
+    },
+    saveRevocations(organizationId, pending, reconcile) {
+      return update(
+        organizationId,
+        (row) => {
+          if (!pending || row.pending === pending || (!row.pending && !row.issuances)) return null;
+          const merged = reconcile(row.issuances, row.pending);
+          if (!merged || (!row.pending && merged.replacePending)) return null;
+          return {
+            ...row,
+            issuances: merged.issuances,
+            pending: merged.replacePending ?? row.pending,
+          };
+        },
+        'immediate',
       );
     },
     savePostings(organizationId, pending, input) {

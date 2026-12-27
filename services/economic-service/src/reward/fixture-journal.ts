@@ -29,6 +29,10 @@ import type { ReversalReader } from './purchase-reversal-simulation';
 export type IssuanceEvaluationTime = Date | (() => Date);
 
 type PostingChange = { expected: string | null; record: string | null };
+type ReconcileRevocations = (
+  latest: string | null,
+  head: string | null,
+) => { issuances: string; replacePending?: string } | null;
 type PendingChange =
   | { replacePending?: string; clearPending?: never }
   | { clearPending: true; replacePending?: never };
@@ -58,6 +62,12 @@ export interface PendingFixtureStore {
     organizationId: string,
     pending: string | null,
     changes: { purchases?: PostingChange; issuances?: PostingChange } & PendingChange,
+  ): boolean;
+  /** After a lost claim, append only verified revocations to the winning history. */
+  saveRevocations?(
+    organizationId: string,
+    pending: string,
+    reconcile: ReconcileRevocations,
   ): boolean;
 }
 
@@ -306,6 +316,46 @@ export class RewardFixtureJournal {
       return null;
     const serialize = (checkpoint: unknown) =>
       encode(JSON.stringify({ version, provinceId, checkpoint }));
+    const reconcile =
+      (claim: string): ReconcileRevocations =>
+      (latest, head) => {
+        const winner =
+          latest === null
+            ? { provinceId, checkpoint: { organizationId, awards: [], retained: [] } }
+            : completedIssuances.safeParse(decode(latest)).data;
+        if (!winner || winner.provinceId !== provinceId) return null;
+        const current = head && this.#parse(organizationId, head);
+        if (head && !current) return null;
+        // An arrival can replace the revision without consuming the page.
+        // Leave both histories together for that same scan to retry.
+        if (current && 'checkpoint' in current && latest === expectedIssuances) {
+          const prior = this.#parse(organizationId, claim);
+          if (
+            prior &&
+            'checkpoint' in prior &&
+            prior.checkpoint.evidence.digest === current.checkpoint.evidence.digest &&
+            current.queued.length > prior.queued.length
+          )
+            return null;
+        }
+        const merged = recovery.reconcileRevocations(
+          scope,
+          provinceId,
+          previousIssuances,
+          winner.checkpoint,
+          new Date('batch' in saved ? saved.cutoff : saved.checkpoint.cutoff),
+          current && 'checkpoint' in current ? current.checkpoint : undefined,
+        );
+        if (!merged) return null;
+        const issuances = serialize(merged.issuances);
+        if (!current || !merged.scan) return { issuances };
+        const replacePending = pendingRecord(
+          provinceId,
+          { checkpoint: merged.scan },
+          current.queued,
+        );
+        return replacePending ? { issuances, replacePending } : null;
+      };
     return (pending, change) => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (
@@ -325,14 +375,23 @@ export class RewardFixtureJournal {
           : null;
       if (
         (purchaseRecord && Buffer.byteLength(purchaseRecord) > maxPendingFixtureBytes) ||
-        (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes) ||
+        (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes)
+      )
+        return false;
+      if (
         !this.store.savePostings(organizationId, pending, {
           ...change,
           ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
           ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
         })
-      )
+      ) {
+        // A verified revocation outlives the lost claim. The worker must
+        // still stop: it cannot acknowledge, promote or advance a stale head.
+        if (pending && issuanceRecord && issuanceRecord !== expectedIssuances) {
+          this.store.saveRevocations?.(organizationId, pending, reconcile(pending));
+        }
         return false;
+      }
       previousPurchases = purchase;
       previousIssuances = issuance;
       expectedPurchases = purchaseRecord;

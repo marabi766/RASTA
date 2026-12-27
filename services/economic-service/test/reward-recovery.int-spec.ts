@@ -11,6 +11,11 @@ import {
   createPendingFixtureDirectory,
   openPendingFixtureStore,
 } from '../src/reward/fixture-store';
+import { LocalIssuanceDispatcher } from '../src/reward/issuance-dispatcher';
+import {
+  IssuancePostingFixtureStore,
+  IssuancePostingSimulation,
+} from '../src/reward/issuance-posting-simulation';
 import { PurchasePostingFixtureStore } from '../src/reward/purchase-posting-simulation';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { CreateRewardRuleDto } from '../src/reward/dto';
@@ -314,6 +319,263 @@ describe('purchase checkpoint recovery', () => {
       expect(open().read(organizationId)).toBe(replacement);
       expect(open().readPurchases(organizationId)).toBe(evidence);
     }));
+});
+
+describe('issuance checkpoint recovery', () => {
+  let directory: string;
+  const open = () => openPendingFixtureStore(directory);
+  const { award } = rows[0];
+  const { issuanceId } = award;
+  const other = 'ORG-OTHER';
+  const tenant = { organizationId };
+  const signal = { organizationId, issuanceId, status: 'ISSUED' } as const;
+  const active = {
+    ...award,
+    status: 'ISSUED',
+    verified: true,
+    simulated: false,
+    kind: 'NEW_SALE',
+    issuedAt: '2026-03-31T23:59:59.000Z',
+    revokedAt: null,
+  } as const;
+  const revoked = { ...active, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' } as const;
+  type Reader = IssuancePostingFixtureStore['owner']['readIssuance'];
+  const source = (readIssuance: Reader) => ({
+    profile: fixtureEnv.RASTA_PROVINCE_PROFILE,
+    readIssuance,
+  });
+  beforeEach(() => {
+    directory = createPendingFixtureDirectory();
+  });
+  afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  function worker(journal: RewardFixtureJournal, id: string, read: Reader): RewardFixtureRecovery {
+    const resolve = () => ({
+      rule: {
+        organizationId: id,
+        ruleId: detail.ruleId,
+        source: 'FIXTURE',
+        status: 'ACTIVE',
+        kind: active.kind,
+        validFrom: active.issuedAt,
+        validTo: null,
+        points,
+        periodType: 'MONTH',
+        periodCap: points * rows.length,
+      },
+      usage: {
+        organizationId: id,
+        beneficiaryUserId: userId,
+        ruleId: detail.ruleId,
+        periodKey: detail.periodKey,
+        usedPoints: 0,
+      },
+    });
+    const store =
+      journal.restoreIssuances({ organizationId: id }, source(read), asOf, resolve) ??
+      new IssuancePostingFixtureStore(source(read), resolve);
+    return new RewardFixtureRecovery(
+      missedAwards().purchases,
+      new IssuancePostingSimulation(store),
+    );
+  }
+
+  function stage(id: string, count = 1): RewardFixtureJournal {
+    const journal = new RewardFixtureJournal(open(), fixtureEnv);
+    const issuances = rows.slice(0, count).map(({ award }) => ({
+      ...signal,
+      organizationId: id,
+      issuanceId: award.issuanceId,
+    }));
+    const batch = { organizationId: id, purchases: [], issuances };
+    expect(journal.stage(batch, asOf)).toBe(true);
+    return journal;
+  }
+
+  function seed(id: string, count = 1): Promise<string> {
+    return runWithContext({ ...system, organizationId: id }, async () => {
+      const journal = stage(id, count);
+      const initial = worker(journal, id, async (organizationId, issuanceId) => ({
+        ...active,
+        organizationId,
+        issuanceId,
+      }));
+      expect(await initial.runJournal(journal, id, 1)).toBe('EXHAUSTED');
+      const bytes = open().readIssuances(id);
+      if (!bytes) throw new Error('Missing issuance checkpoint');
+      return bytes;
+    });
+  }
+
+  function recover(read: Reader): ReturnType<typeof recoverPendingFixtures> {
+    return recoverPendingFixtures(open(), {
+      permitted: [{ organizationId, env: fixtureEnv }],
+      maxPagesPerScope: 1,
+      scan: { purchaseLimit: 1, issuanceLimit: 1, asOf },
+      inScope: (_id, operation) => operation(),
+      restore: (id, journal) => worker(journal, id, read),
+    });
+  }
+
+  async function whileReading<T>(
+    last: Awaited<ReturnType<Reader>>,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    // Independent handles and simulations start from the same durable head.
+    let entered!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slow = jest.fn(async () => {
+      entered();
+      await held;
+      return last;
+    });
+    const pending = recover(slow);
+    await Promise.race([reading, pending]);
+    expect(slow).toHaveBeenCalledWith(organizationId, issuanceId);
+    const result = await run().finally(release);
+    expect((await pending)?.scopes[0].stopReason).toBe('FAILED');
+    return result;
+  }
+
+  it('leaves a conflicting beneficiary’s grant untouched during the first delivery', () =>
+    runWithContext(system, async () => {
+      stage(organizationId);
+      const conflicting = { ...revoked, beneficiaryUserId: 'USR-OTHER' };
+      const winner = await whileReading(conflicting, () => recover(async () => active));
+      expect(winner?.scopes[0].stopReason).toBe('EXHAUSTED');
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const saved = journal.restoreIssuances(tenant, source(jest.fn()), asOf);
+      expect(saved?.reversal(award)?.balance(award)).toEqual({ netPoints: points, offsets: [] });
+    }));
+
+  it('keeps a revocation before the first posting when another delivery is queued', () =>
+    runWithContext(system, async () => {
+      stage(organizationId);
+      const queued = await whileReading(revoked, async () => {
+        stage(organizationId, rows.length);
+        return open().read(organizationId);
+      });
+      expect(queued).toBeTruthy();
+      expect(open().read(organizationId)).toBe(queued);
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const saved = journal.restoreIssuances(tenant, source(jest.fn()), asOf);
+      expect(saved?.checkpoint(tenant)).toEqual({
+        organizationId,
+        awards: [],
+        retained: [revoked],
+      });
+      const read: Reader = async (organizationId, issuanceId) => ({
+        ...active,
+        organizationId,
+        issuanceId,
+      });
+      expect((await recover(read))?.scopes[0].stopReason).toBe('BUDGET_EXHAUSTED');
+      expect((await recover(read))?.scopes[0].stopReason).toBe('EXHAUSTED');
+      const restarted = new RewardFixtureJournal(open(), fixtureEnv).restoreIssuances(
+        tenant,
+        source(read),
+        asOf,
+      );
+      expect(restarted?.reversal(award)).toBeNull();
+      const second = rows[1].award;
+      expect(restarted?.reversal(second)?.balance(second)).toEqual({
+        netPoints: points,
+        offsets: [],
+      });
+    }));
+
+  it.each([
+    { phase: 'scan', first: active, last: revoked },
+    { phase: 'scan', first: revoked, last: active },
+    { phase: 'scan', first: revoked, last: revoked },
+    { phase: 'paged scan', first: active, last: revoked },
+    { phase: 'delivery', first: active, last: revoked },
+    { phase: 'delivery', first: revoked, last: active },
+  ])(
+    'preserves the revocation when $first.status commits before $last.status during $phase',
+    async ({ phase, first, last }) => {
+      const untouched = await seed(other);
+      const paged = phase === 'paged scan';
+      if (phase === 'delivery') runWithContext(system, () => stage(organizationId));
+      else await seed(organizationId, paged ? rows.length : 1);
+      await runWithContext(system, async () => {
+        const fast = jest.fn(async () => first);
+        const winner = await whileReading(last, () => recover(fast));
+        expect(fast).toHaveBeenCalledWith(organizationId, issuanceId);
+        expect(winner?.scopes[0].stopReason).toBe(paged ? 'BUDGET_EXHAUSTED' : 'EXHAUSTED');
+        if (paged) {
+          const second = rows[1].award;
+          const next = jest.fn(async () => ({ ...active, ...second }));
+          expect((await recover(next))?.scopes[0].stopReason).toBe('EXHAUSTED');
+          expect(next).toHaveBeenCalledTimes(1);
+          expect(next).toHaveBeenCalledWith(organizationId, second.issuanceId);
+        }
+        expect(open().read(organizationId)).toBeNull();
+
+        const restarted = new RewardFixtureJournal(open(), fixtureEnv);
+        const read = jest.fn().mockResolvedValueOnce(active).mockResolvedValue(revoked);
+        expect(
+          restarted.restoreIssuances({ organizationId: other }, source(read), asOf),
+        ).toBeNull();
+        const resolve = jest.fn();
+        const saved = restarted.restoreIssuances(tenant, source(read), asOf, resolve);
+        if (!saved) throw new Error('Missing restored award');
+        const balance = () => saved.reversal(award)?.balance(award);
+        const compensated =
+          phase === 'delivery' && first === revoked
+            ? undefined
+            : {
+                netPoints: 0,
+                offsets: [
+                  {
+                    issuanceId,
+                    ruleId: detail.ruleId,
+                    revokedAt: revoked.revokedAt,
+                    points: -points,
+                  },
+                ],
+              };
+        expect(balance()).toEqual(compensated);
+        if (paged) {
+          const second = rows[1].award;
+          expect(saved.reversal(second)?.balance(second)).toEqual({
+            netPoints: points,
+            offsets: [],
+          });
+        }
+        const dispatcher = new LocalIssuanceDispatcher(
+          new IssuancePostingSimulation(saved),
+          fixtureEnv,
+        );
+        expect(await dispatcher.dispatch(signal, asOf)).toEqual({
+          status: 'REFUSED',
+          reason: 'SOURCE_UNCONFIRMED',
+        });
+        expect(await dispatcher.dispatch({ ...signal, status: 'REVOKED' }, asOf)).toEqual({
+          status: 'REPLAY',
+          addedPoints: 0,
+        });
+        expect(resolve).not.toHaveBeenCalled();
+        expect(balance()).toEqual(compensated);
+      });
+      runWithContext({ ...system, organizationId: other }, () => {
+        expect(open().readIssuances(other)).toBe(untouched);
+        const journal = new RewardFixtureJournal(open(), fixtureEnv);
+        const saved = journal.restoreIssuances({ organizationId: other }, source(jest.fn()), asOf);
+        const matching = { ...award, organizationId: other };
+        expect(saved?.reversal(matching)?.balance(matching)).toEqual({
+          netPoints: points,
+          offsets: [],
+        });
+      });
+    },
+  );
 });
 
 describe('reward recovery R1–R2 (PostgreSQL)', () => {
