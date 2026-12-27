@@ -36,6 +36,12 @@ import { EMPTY_CREATE_DRIVER_FORM } from '@/lib/driver-fields';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { topUpSnapshot } from '@/server/top-up-request';
 import { actingAccessToken } from '@/test/session-token';
+import type * as PendingModule from '@/server/unresolved-request';
+import type * as ProjectsModule from '@/server/project-commands';
+import type * as DemandsModule from '@/server/demand-commands';
+import type * as NeedsModule from '@/server/project-need-commands';
+import type * as SuppliersModule from '@/server/supplier-commands';
+import type * as RecordsModule from '@/server/asset-records';
 import type { WebSession } from '@/server/session';
 
 jest.mock('@/server/unresolved-request', () => ({
@@ -57,17 +63,12 @@ jest.mock('@/server/asset-records', () => ({
   ...jest.requireActual('@/server/asset-records'),
 }));
 
-/* eslint-disable @typescript-eslint/no-require-imports */
-const pending =
-  require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
-const projects = require('@/server/project-commands') as typeof import('@/server/project-commands');
-const demands = require('@/server/demand-commands') as typeof import('@/server/demand-commands');
-const needs =
-  require('@/server/project-need-commands') as typeof import('@/server/project-need-commands');
-const suppliers =
-  require('@/server/supplier-commands') as typeof import('@/server/supplier-commands');
-const records = require('@/server/asset-records') as typeof import('@/server/asset-records');
-/* eslint-enable @typescript-eslint/no-require-imports */
+const pending = jest.requireMock<typeof PendingModule>('@/server/unresolved-request');
+const projects = jest.requireMock<typeof ProjectsModule>('@/server/project-commands');
+const demands = jest.requireMock<typeof DemandsModule>('@/server/demand-commands');
+const needs = jest.requireMock<typeof NeedsModule>('@/server/project-need-commands');
+const suppliers = jest.requireMock<typeof SuppliersModule>('@/server/supplier-commands');
+const records = jest.requireMock<typeof RecordsModule>('@/server/asset-records');
 let storeSession: WebSession | null = null;
 const lookupSession = jest.fn(async () => storeSession);
 jest.mock('@/server/current-session', () => ({
@@ -512,6 +513,7 @@ it.each(DIRECT_CASES)(
 );
 
 it.each([
+  ['submitReceiptPolicies', 'fetchReceiptPolicies'],
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
   ['refreshInsuranceComparison', 'freshInsuranceComparison'],
@@ -526,6 +528,9 @@ it.each([
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('unexpected dispatch'));
     const reads = {
+      fetchReceiptPolicies: jest
+        .spyOn(records, 'fetchReceiptPolicies')
+        .mockResolvedValue(undefined),
       recoverInsuranceRenewal: jest
         .spyOn(records, 'recoverInsuranceRenewal')
         .mockResolvedValue(undefined),

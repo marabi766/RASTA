@@ -4,18 +4,29 @@ import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 
 import { actionKey } from './server-action-discovery';
 
-type InsuranceActions = typeof import('@/app/assets/[id]/insurance-actions');
-type RecordActions = typeof import('@/app/assets/[id]/record-actions');
-type CancelActions = typeof import('@/app/procurement/discovery/[id]/cancel-actions');
-type EvaluationActions = typeof import('@/app/procurement/discovery/[id]/evaluation-actions');
-type QuotationActions = typeof import('@/app/procurement/discovery/[id]/quotation-actions');
-type AggregationCancelActions =
-  typeof import('@/app/procurement/discovery/aggregations/[id]/cancel-actions');
-type IssueActions = typeof import('@/app/procurement/discovery/aggregations/[id]/issue-actions');
-type QuotationStatusActions = typeof import('@/app/procurement/discovery/quotation-status-actions');
-type RewardsActions = typeof import('@/app/rewards/actions');
-type RuleActions = typeof import('@/app/rewards/rules/actions');
-type ReconciliationActions = typeof import('@/app/wallet/reconciliation/actions');
+import type * as InsuranceActionsModule from '@/app/assets/[id]/insurance-actions';
+import type * as RecordActionsModule from '@/app/assets/[id]/record-actions';
+import type * as CancelActionsModule from '@/app/procurement/discovery/[id]/cancel-actions';
+import type * as EvaluationActionsModule from '@/app/procurement/discovery/[id]/evaluation-actions';
+import type * as QuotationActionsModule from '@/app/procurement/discovery/[id]/quotation-actions';
+import type * as AggregationCancelActionsModule from '@/app/procurement/discovery/aggregations/[id]/cancel-actions';
+import type * as IssueActionsModule from '@/app/procurement/discovery/aggregations/[id]/issue-actions';
+import type * as QuotationStatusActionsModule from '@/app/procurement/discovery/quotation-status-actions';
+import type * as RewardsActionsModule from '@/app/rewards/actions';
+import type * as RuleActionsModule from '@/app/rewards/rules/actions';
+import type * as ReconciliationActionsModule from '@/app/wallet/reconciliation/actions';
+
+type InsuranceActions = typeof InsuranceActionsModule;
+type RecordActions = typeof RecordActionsModule;
+type CancelActions = typeof CancelActionsModule;
+type EvaluationActions = typeof EvaluationActionsModule;
+type QuotationActions = typeof QuotationActionsModule;
+type AggregationCancelActions = typeof AggregationCancelActionsModule;
+type IssueActions = typeof IssueActionsModule;
+type QuotationStatusActions = typeof QuotationStatusActionsModule;
+type RewardsActions = typeof RewardsActionsModule;
+type RuleActions = typeof RuleActionsModule;
+type ReconciliationActions = typeof ReconciliationActionsModule;
 
 export const INSURANCE_ACTIONS = 'apps/web/src/app/assets/[id]/insurance-actions.ts';
 export const REQUEUE_STATUS = actionKey(
@@ -29,6 +40,15 @@ const RFQ_SCOPE = { baseline: 'test-baseline', csrfToken: 'test-csrf' } as const
 // These actions refuse a missing session but have no previous-state parameter.
 // Keep their call sites type-checked and keyed by the exact runtime export.
 export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
+  [
+    actionKey(INSURANCE_ACTIONS, 'submitReceiptPolicies'),
+    (form): Parameters<InsuranceActions['submitReceiptPolicies']> => [
+      'AST_1',
+      null,
+      'receipt-lookup',
+      form,
+    ],
+  ],
   [
     actionKey(INSURANCE_ACTIONS, 'submitRenewalRecovery'),
     (form): Parameters<InsuranceActions['submitRenewalRecovery']> => ['AST_1', 'POL_1', form],
