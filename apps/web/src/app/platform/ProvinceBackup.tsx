@@ -2,7 +2,7 @@
 
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
-import { Alert, Button, ButtonLink } from '@/ui';
+import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import { databaseName, inspectFiles, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
 import {
   inspectDrillDetails,
@@ -10,11 +10,17 @@ import {
   type DrillInspection,
   type Evidence,
   type EvidenceSection,
+  type MatchedDrill,
+  type PinComparison,
   type TransactionOwner,
 } from './province-drill';
 
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>> | { kind: 'reading' | 'unreadable' } | null;
+type ReportResult =
+  | { kind: 'reading' }
+  | Exclude<DrillInspection, MatchedDrill>
+  | (MatchedDrill & { selection: number; comparison: PinComparison | null });
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
@@ -33,6 +39,12 @@ const messages: Record<Evidence | 'reading', string> = {
   misrouted: matchingEvidence('خطای مسیر پاداش'),
   exposed: matchingEvidence('باز بودن غیرمجاز مسیر انبارها'),
   '503': matchingEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
+};
+
+const pinErrors = {
+  invalid: 'شناسه باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.',
+  mismatch:
+    'شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست. سوابق ساخت و گزارش تمرین را بررسی کنید.',
 };
 
 const sectionLabels: Record<EvidenceSection, string> = {
@@ -150,10 +162,20 @@ function BackupView({ services, source }: Props): ReactElement {
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
   const [result, setResult] = useState<Result>(null);
-  const [evidence, setEvidence] = useState<DrillInspection | { kind: 'reading' } | null>(null);
+  const [evidence, setEvidence] = useState<ReportResult | null>(null);
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
+  const build = evidence && 'comparePreviousPin' in evidence ? evidence : null;
+  const comparison = build?.comparison;
+  const pinError = comparison && comparison !== 'match' ? pinErrors[comparison] : undefined;
+
+  function comparePin(event: ChangeEvent<HTMLInputElement>): void {
+    if (!build || build.selection !== ticket.current) return;
+    const { value } = event.currentTarget;
+    setEvidence({ ...build, comparison: value ? build.comparePreviousPin(value) : null });
+  }
+
   function reset(): void {
     ticket.current++;
     setResult(null);
@@ -185,8 +207,13 @@ function BackupView({ services, source }: Props): ReactElement {
     setEvidence({ kind: 'reading' });
     try {
       const raw = await file.text();
-      if (current === ticket.current)
-        setEvidence(inspectDrillDetails(raw, coverage.manifestHash, source, services));
+      if (current !== ticket.current) return;
+      const inspection = inspectDrillDetails(raw, coverage.manifestHash, source, services);
+      setEvidence(
+        'comparePreviousPin' in inspection
+          ? { ...inspection, selection: current, comparison: null }
+          : inspection,
+      );
     } catch {
       if (current === ticket.current) setEvidence({ kind: 'unverified' });
     }
@@ -276,12 +303,40 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
+            {build && (
+              <Field
+                key={build.selection}
+                label="شناسهٔ مورد انتظار ساخت قبلی"
+                hint="شناسهٔ SHA-256 را از سوابق معتبر ساخت قبلی وارد کنید. یک نسخهٔ کد می‌تواند چند ساخت متفاوت داشته باشد."
+                error={pinError}
+              >
+                {(field) => (
+                  <input
+                    {...field}
+                    className={controlClassName}
+                    dir="ltr"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={comparePin}
+                  />
+                )}
+              </Field>
+            )}
             <div role="status" aria-atomic="true" className="space-y-1 break-words">
-              {evidence && (
+              {evidence && !pinError && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
                     ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
                     : messages[evidence.kind]}
+                </p>
+              )}
+              {comparison === null && <p>شناسهٔ ساخت قبلی هنوز بررسی نشده است.</p>}
+              {comparison === 'match' && (
+                <p>
+                  شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است. این تطبیق فقط به تمرین آفلاین
+                  مربوط است و بازیابی در محیط عملیاتی را تأیید نمی‌کند.
                 </p>
               )}
               {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
