@@ -8,7 +8,7 @@ import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext, type PageParamsResult } from '@/server/page-context';
 import {
   ALL_PROPOSALS,
   fetchPaymentRefundCase,
@@ -274,6 +274,21 @@ function Queue({
               }
             />
           )}
+          {result.detail && cursor && (
+            <div dir="rtl" className="flex flex-wrap items-center gap-3">
+              <ButtonLink
+                tone="secondary"
+                href={contextHref(context, PATH, queueParams)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ادامهٔ رسیدگی در زبانهٔ جدید
+              </ButtonLink>
+              <p className="text-sm text-content-muted">
+                صف با همین فیلترها تازه می‌شود. پرونده و نتیجهٔ بررسی در این زبانه می‌مانند.
+              </p>
+            </div>
+          )}
           {result.items.length === 0 ? (
             <EmptyState
               title={
@@ -474,15 +489,28 @@ export default async function ReconciliationPage({
     return shell(<PaymentCase result={result} mode={mode} context={context} />, walletHref);
   }
 
-  const result = await fetchRefundQueue(session, page);
+  const requested = await fetchRefundQueue(session, page);
+  // Only an authenticated, empty page proves that this boundary has no more rows.
+  // A stale selection or an unreadable queue must never trigger a wider read.
+  const restart =
+    requested.kind === 'OK' &&
+    requested.items.length === 0 &&
+    typeof page.params.cursor === 'string';
+  const queuePage: PageParamsResult = restart
+    ? {
+        kind: page.kind,
+        params: { kind: page.params.kind, awaitingReview: page.params.awaitingReview },
+      }
+    : page;
+  const result = restart ? await fetchRefundQueue(session, queuePage) : requested;
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
-  const proposal = proposalOffer(session, page, result, mode);
-  const offer = reconciliationOffer(session, page, result, mode);
+  const proposal = proposalOffer(session, queuePage, result, mode);
+  const offer = reconciliationOffer(session, queuePage, result, mode);
   const context = pageContext(session);
-  const kind = refundKind.safeParse(page.params.kind).data;
-  const awaitingReview = page.params.awaitingReview === 'true';
-  const showHistory = page.params.history === ALL_PROPOSALS;
-  const { cursor, selection } = page.params;
+  const kind = refundKind.safeParse(queuePage.params.kind).data;
+  const awaitingReview = queuePage.params.awaitingReview === 'true';
+  const showHistory = queuePage.params.history === ALL_PROPOSALS;
+  const { cursor, selection } = queuePage.params;
 
   return shell(
     <>
@@ -543,6 +571,11 @@ export default async function ReconciliationPage({
           ))}
         </form>
       )}
+      {restart && result.kind === 'OK' && (
+        <p dir="rtl" role="status" className="text-sm text-content-muted">
+          صفحهٔ درخواستی خالی بود. ابتدای صف با همان فیلترها نمایش داده می‌شود.
+        </p>
+      )}
       <Queue
         kind={kind}
         action={
@@ -572,7 +605,7 @@ export default async function ReconciliationPage({
         <form method="get" action={PATH} dir="rtl" className="flex justify-center">
           <ContextField context={context} />
           {kind && <input type="hidden" name="kind" value={kind} />}
-          {page.params.awaitingReview !== undefined && (
+          {queuePage.params.awaitingReview !== undefined && (
             <input type="hidden" name="awaitingReview" value={String(awaitingReview)} />
           )}
           {typeof cursor === 'string' && <input type="hidden" name="cursor" value={cursor} />}

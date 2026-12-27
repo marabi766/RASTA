@@ -144,6 +144,7 @@ let requests: { url: URL; init: RequestInit; session: WebSession }[];
 let proposalEscalation: string;
 let response: unknown;
 let reviewResponse: unknown;
+let onQueue: ((url: URL) => Response) | undefined;
 let status: number;
 let disclosure: unknown;
 let detailResponse: unknown;
@@ -171,6 +172,7 @@ beforeEach(() => {
   proposalEscalation = escalatedAt;
   response = first;
   reviewResponse = first;
+  onQueue = undefined;
   status = 200;
   disclosure = { simulated: true };
   detailResponse = detail();
@@ -194,6 +196,7 @@ beforeEach(() => {
       return evidence instanceof Response ? evidence : Response.json(evidence);
     }
     if (url.pathname !== QUEUE) return Response.json(detailResponse, { status: detailStatus });
+    if (onQueue) return onQueue(url);
     return Response.json(
       url.searchParams.get('awaitingReview') === 'true' ? reviewResponse : response,
       { status },
@@ -263,8 +266,20 @@ async function render(
   // Exclude the shared top bar's sign-out form.
   const html = renderToStaticMarkup(shell.props.children);
   if (!writable) expect(html).not.toMatch(/method="post"|formAction=|name="ticket"/i);
+  // A signature can contain a short ID prefix by chance. Check complete IDs
+  // everywhere and inspect the readable selection payload for private fields.
+  expect(html).not.toContain(pending.id);
+  expect(html).not.toContain(requeue.id);
+  const readable = html.replace(
+    /([?&]|&amp;)selection=([\w-]+)\.[\w-]{43}(?=[&#"])/g,
+    (_token, separator: string, body: string): string => {
+      const payload = Buffer.from(body, 'base64url').toString();
+      expect(payload).not.toMatch(/PAY-|PRT_/);
+      return separator + 'selection=' + payload;
+    },
+  );
   // Only static select choices may contain wire codes. History uses localized claims.
-  expect(html.replace(/<option value="(?:NOT_REACHED|REFUNDED|DECLINED)"/g, '')).not.toMatch(
+  expect(readable.replace(/<option value="(?:NOT_REACHED|REFUNDED|DECLINED)"/g, '')).not.toMatch(
     /private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i,
   );
   return html;
@@ -450,6 +465,27 @@ async function offPageReview(): Promise<Record<string, string>> {
   reviewResponse = refundOnly;
   return selected(await render(next));
 }
+
+it('ends recovery at the empty first page without narrowing all statuses to pending reviews', async () => {
+  const filters = { ctx: pageContext(actor), kind: 'REFUND' };
+  response = refundPage;
+  const later = paging(await render(filters));
+  response = refundOnly;
+  const html = await render(selected(await render(later)), true);
+  const continuation = follow(html, 'ادامهٔ رسیدگی در زبانهٔ جدید', '/wallet/reconciliation');
+  expect(continuation).toEqual({ ...filters, cursor: later.cursor });
+  response = empty;
+  const count = requests.length;
+  const resumed = await render(continuation);
+  expect(resumed).toContain('در این صفحه موردی برای رسیدگی وجود ندارد');
+  expect(resumed).not.toMatch(/name="cursor"|name="selection"|دلیل رد پیشنهاد/);
+  expect(formParams(resumed, 'تازه‌سازی از ابتدای صف')).toEqual(filters);
+  expect(requests.slice(count).map(({ url }) => url.pathname + url.search)).toEqual([
+    QUEUE + '?limit=10&kind=REFUND&cursor=' + refundPage.nextCursor,
+    QUEUE + '?limit=10&kind=REFUND',
+    DISCLOSURE,
+  ]);
+});
 
 describe('proposal history from a pending refund', () => {
   const path = '/wallet/reconciliation#refund-detail';
@@ -3128,6 +3164,124 @@ describe('second resolver rejection', () => {
     form.set('confirm', 'reject');
     return form;
   }
+
+  describe('continuing the queue after a verified review on a later page', () => {
+    const label = 'ادامهٔ رسیدگی در زبانهٔ جدید';
+    const retry = 'تلاش دوباره برای دریافت صف';
+    const start = QUEUE + '?limit=10&awaitingReview=true&kind=REFUND';
+    const later = start + '&cursor=' + refundPage.nextCursor;
+
+    async function reviewLastRow(): Promise<Record<string, string>> {
+      const target = await offPageReview();
+      const html = await render({ ...target, history: 'all' }, true);
+      const link = html.match(/<a\b[^>]*>.*?<\/a>/gs)?.find((anchor) => anchor.includes(label));
+      expect(link).toContain('target="_blank"');
+      expect(link).toContain('rel="noopener noreferrer"');
+      const continuation = follow(html, label, '/wallet/reconciliation');
+      expect(continuation).toEqual({
+        ctx: pageContext(actor),
+        kind: 'REFUND',
+        awaitingReview: 'true',
+        cursor: target.cursor,
+      });
+      const form = decisionForm(html);
+      form.set('reason', rejectionReason);
+      form.set('confirm', 'reject');
+      onReject = jest.fn(() => Response.json(receipt));
+      expect(await submitRejection(idle, form)).toEqual({ kind: 'CONFIRMED' });
+      return continuation;
+    }
+
+    function readsAfterReview(): string[] {
+      expect(onReject).toHaveBeenCalledTimes(1);
+      const write = requests.findIndex(({ url }) => url.pathname === REJECT);
+      expect(write).toBeGreaterThan(-1);
+      return requests.slice(write + 1).map(({ url }) => url.pathname + url.search);
+    }
+
+    it('restarts an empty page once and binds the next case to the fresh filtered page', async () => {
+      const continuation = await reviewLastRow();
+      onQueue = (url) => Response.json(url.searchParams.has('cursor') ? empty : refundPage);
+      const resumed = await render(continuation);
+      expect(readsAfterReview()).toEqual([later, start, DISCLOSURE]);
+      expect(resumed).toContain('ابتدای صف با همان فیلترها');
+      expect(resumed).not.toContain('PAY-A-0');
+      const next = selected(resumed);
+      expect(next).toEqual({
+        ctx: pageContext(actor),
+        awaitingReview: 'true',
+        kind: 'REFUND',
+        selection: expect.any(String),
+      });
+      const { id, paymentIntentId } = refundPage.items[0]!;
+      const path = '/v1/payment-intents/' + paymentIntentId + '/reconciliation';
+      evidenceReads.set(path, {
+        ...detail(),
+        paymentIntentId,
+        task: { ...detail().task, id },
+        resolutions: [{ ...pending, taskId: id, paymentIntentId }],
+      });
+      expect(await render(next, true)).toContain('دلیل رد پیشنهاد');
+      expect(readsAfterReview()).toEqual([later, start, DISCLOSURE, start, path, DISCLOSURE]);
+    });
+
+    it('keeps the signed position while the same filtered page still has work', async () => {
+      const continuation = await reviewLastRow();
+      reviewResponse = { ...empty, items: [refundPage.items[0]] };
+      const resumed = await render(continuation);
+      expect(selected(resumed)).toMatchObject(continuation);
+      expect(resumed).not.toContain('ابتدای صف با همان فیلترها');
+      expect(readsAfterReview()).toEqual([later, DISCLOSURE]);
+    });
+
+    it('rejects a continuation replayed across filters or organizations before any read', async () => {
+      const continuation = await reviewLastRow();
+      const stale = 'دیگر معتبر نیست';
+      expect(await render({ ...continuation, kind: 'UNCREDITED_REFUND' })).toContain(stale);
+      expect(await render({ ...continuation, awaitingReview: 'false' })).toContain(stale);
+      actor = asResolver(resolver, 'ORG-B');
+      expect(await render(continuation)).toContain(stale);
+      expect(await render({ ...continuation, ctx: pageContext(actor) })).toContain(stale);
+      expect(readsAfterReview()).toEqual([]);
+    });
+
+    it('retries only the failed read at each boundary without replaying the decision', async () => {
+      const continuation = await reviewLastRow();
+      status = 503;
+      const unavailable = await render(continuation);
+      expect(readsAfterReview()).toEqual([later]);
+      const retryLater = getFormFields(unavailable, retry);
+      expect(retryLater).toEqual(continuation);
+      onQueue = (url) =>
+        url.searchParams.has('cursor') ? Response.json(empty) : Response.json({}, { status: 503 });
+      const failedRestart = await render(retryLater);
+      expect(failedRestart).not.toMatch(/ابتدای صف با همان فیلترها|پیشنهادی در انتظار تأیید نیست/);
+      expect(readsAfterReview()).toEqual([later, later, start]);
+      const retryStart = getFormFields(failedRestart, retry);
+      expect(retryStart).toEqual({
+        ctx: pageContext(actor),
+        kind: 'REFUND',
+        awaitingReview: 'true',
+      });
+      onQueue = undefined;
+      status = 200;
+      reviewResponse = refundPage;
+      expect(await render(retryStart)).toContain('PAY-FIRST-0');
+      expect(readsAfterReview()).toEqual([later, later, start, start, DISCLOSURE]);
+    });
+
+    it.each([false, true])('stops at a forbidden read (restart %s)', async (restart) => {
+      const continuation = await reviewLastRow();
+      onQueue = (url) =>
+        restart && url.searchParams.has('cursor')
+          ? Response.json(empty)
+          : Response.json({}, { status: 403 });
+      const denied = await render(continuation);
+      expect(denied).toContain('دسترسی ندارید');
+      expect(denied).not.toMatch(/<form|PAY-|ابتدای صف با همان فیلترها|ادامهٔ رسیدگی/);
+      expect(readsAfterReview()).toEqual(restart ? [later, start] : [later]);
+    });
+  });
 
   it('keeps the first rejection read-only after re-escalation and targets only the new proposal', async () => {
     const firstEscalation = '2026-10-10T07:30:00.000Z';
