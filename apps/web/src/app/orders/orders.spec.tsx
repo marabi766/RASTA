@@ -881,6 +881,11 @@ describe('the list', () => {
     const disclosure = { data: { simulated: true }, correlationId: 'disclosure-test' };
     const lookup = () => screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
     const open = { name: 'مشاهدهٔ سفارش' };
+    const unavailable = {
+      kind: 'UNAVAILABLE',
+      status: 503,
+      correlationId: 'queue-unavailable',
+    } as const;
 
     beforeEach(() => {
       gateway.mockReset();
@@ -1070,11 +1075,15 @@ describe('the list', () => {
       expect(gateway).toHaveBeenCalledTimes(1);
     });
 
-    async function followLookup(session: WebSession, role: 'BUYER' | 'SUPPLIER'): Promise<void> {
+    async function followLookup(
+      session: WebSession,
+      role: 'BUYER' | 'SUPPLIER',
+      result: ReadResult<OrderPage> = page([]),
+    ): Promise<void> {
       const filters = { role, status: 'CONFIRMED', cursor: 'ORD_PREV' };
       const query = { ...filters, context: pageContext(session) };
       const { rerender } = render(
-        <OrdersScreen result={page([])} query={query} demoMode="SIMULATED" />,
+        <OrdersScreen result={result} query={query} demoMode="SIMULATED" />,
       );
       fireEvent.change(lookup(), { target: { value: ` ${id} ` } });
       const link = screen.getByRole('link', open);
@@ -1431,9 +1440,14 @@ describe('the list', () => {
       expect(disputeFields.get(SUBMISSION_FIELD)).not.toBe(fields.get(SUBMISSION_FIELD));
     });
 
-    it.each(['BUYER', 'SUPPLIER'] as const)(
-      'opens an off-page dispatched order from the %s queue with only authorized controls',
-      async (role) => {
+    it.each([
+      { role: 'BUYER', result: page([]) },
+      { role: 'SUPPLIER', result: page([]) },
+      { role: 'BUYER', result: unavailable },
+      { role: 'SUPPLIER', result: unavailable },
+    ] as const)(
+      'opens a known dispatched order from the $role queue ($result.kind) with only authorized controls',
+      async ({ role, result }) => {
         const session = role === 'BUYER' ? buyer : supplier;
         const availableActions = role === 'BUYER' ? ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] : [];
         gateway
@@ -1446,7 +1460,7 @@ describe('the list', () => {
             correlationId: 'returns-test',
           })
           .mockResolvedValueOnce(disclosure);
-        await followLookup(session, role);
+        await followLookup(session, role, result);
         expect(screen.getByText(id)).toBeVisible();
         expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
           'href',
@@ -1469,10 +1483,59 @@ describe('the list', () => {
       },
     );
 
-    it('clears the lookup before rendering another organization’s queue', () => {
+    function replaceActionableQueue(result: ReadResult<OrderPage>): void {
+      const query = { role: 'BUYER', context: pageContext(buyer) } as const;
+      const actionable = page([{ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }]);
+      const { rerender } = render(
+        <OrdersScreen result={actionable} query={query} demoMode="SIMULATED" />,
+      );
+      expect(screen.getByRole('link', { name: 'تأیید دریافت' })).toBeVisible();
+      fireEvent.change(lookup(), { target: { value: id } });
+      expect(screen.getByRole('link', open)).toBeVisible();
+
+      rerender(<OrdersScreen result={result} query={query} demoMode="SIMULATED" />);
+      expect(screen.queryByRole('link', { name: 'تأیید دریافت' })).toBeNull();
+      expect(document.body).not.toHaveTextContent(ORDER.id);
+      expect(document.body).not.toHaveTextContent(
+        formatOrderAmount(ORDER.totalAmountMinor, ORDER.currency),
+      );
+    }
+
+    it('keeps only the validated lookup during a queue outage', () => {
+      replaceActionableQueue(unavailable);
+      expect(screen.getByText(unavailable.correlationId)).toBeVisible();
+      expect(screen.getByText('حالت نمایشی')).toBeVisible();
+      expect(lookup()).toHaveValue(id);
+      expect(screen.getByRole('link', open)).toHaveAttribute(
+        'href',
+        pageHref(buyer, `/orders/${id}`, { role: 'BUYER' }),
+      );
+      fireEvent.change(lookup(), { target: { value: `${id}?ctx=other` } });
+      fireEvent.keyDown(lookup(), { key: 'Enter' });
+      expect(lookup()).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByText('شناسهٔ سفارش معتبر نیست.')).toBeVisible();
+      expect(screen.queryByRole('link', open)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { kind: 'FORBIDDEN' },
+      { kind: 'NOT_FOUND' },
+      { ...unavailable, status: 401 },
+      { ...unavailable, status: 400 },
+      { kind: 'MALFORMED', correlationId: 'queue-mismatch' },
+    ] as const)('removes the lookup and stale actions on %j', (result) => {
+      replaceActionableQueue(result);
+      expect(screen.queryByRole('textbox', { name: 'شناسهٔ سفارش' })).toBeNull();
+      expect(screen.queryByRole('link', open)).toBeNull();
+      expect(screen.queryByRole('button', open)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each([page([]), unavailable])('clears lookup across organizations ($kind)', (result) => {
       const queue = (session: WebSession) => (
         <OrdersScreen
-          result={page([])}
+          result={result}
           query={{ role: 'BUYER', context: pageContext(session) }}
           demoMode="REAL"
         />
@@ -1513,7 +1576,12 @@ describe('the list', () => {
       expect(gateway).not.toHaveBeenCalled();
     });
 
-    it.each(['absent', 'misrouted'])('conceals a foreign order when %s', async (response) => {
+    it.each([
+      { response: 'absent', queue: page([]) },
+      { response: 'misrouted', queue: page([]) },
+      { response: 'absent', queue: unavailable },
+      { response: 'misrouted', queue: unavailable },
+    ])('conceals $response foreign orders ($queue.kind)', async ({ response, queue }) => {
       if (response === 'absent') {
         gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'missing-test'));
       } else {
@@ -1528,7 +1596,7 @@ describe('the list', () => {
         });
       }
       gateway.mockResolvedValueOnce(disclosure);
-      await followLookup(buyer, 'BUYER');
+      await followLookup(buyer, 'BUYER', queue);
       expect(gateway.mock.calls.map(([read]) => read.path)).toEqual([
         `/v1/orders/${id}`,
         '/v1/wallets/provider/disclosure',
@@ -2035,6 +2103,18 @@ describe('accessibility', () => {
         query={{ context: TEST_CONTEXT, role: 'BUYER' }}
       />,
     );
+    await checkAccessibility(container);
+  });
+
+  it('keeps the lookup accessible alongside a queue error', async () => {
+    const { container } = render(
+      <OrdersScreen
+        demoMode="UNKNOWN"
+        result={{ kind: 'UNAVAILABLE', status: 502, correlationId: 'queue-gateway' }}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
+      />,
+    );
+    expect(screen.getByRole('textbox', { name: 'شناسهٔ سفارش' })).toBeVisible();
     await checkAccessibility(container);
   });
 });
