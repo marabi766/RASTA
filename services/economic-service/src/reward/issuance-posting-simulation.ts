@@ -161,6 +161,13 @@ export type PersonalIssuanceBreakdown = PersonalIssuanceStatement & {
   capReductionPoints: string;
 };
 
+/** A confirmed revocation preceded any award. No grant or compensation exists. */
+export const preAwardRevocation = Object.freeze({
+  status: 'REVOKED_BEFORE_AWARD',
+  addedPoints: '0',
+} as const);
+export type PersonalIssuanceRevocation = typeof preAwardRevocation;
+
 export interface IssuanceHistoryPage {
   readonly history: readonly IssuanceHistoryEntry[];
   readonly summary: IssuanceSummary;
@@ -448,8 +455,7 @@ export class IssuancePostingFixtureStore {
     return { originalPoints, compensationPoints, remainingPoints };
   }
 
-  /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
-  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
+  private personalScope(issuanceId: string): z.infer<typeof issuanceReversalScope> {
     const caller = tryGetContext();
     if (caller?.authType !== 'USER') throw RastaError.forbidden();
     const scope = issuanceReversalScope.safeParse({
@@ -458,7 +464,25 @@ export class IssuancePostingFixtureStore {
       issuanceId,
     }).data;
     if (!scope || !canReadIssuanceHistory(this.owner, scope)) throw RastaError.forbidden();
+    return scope;
+  }
 
+  /** Expose only the points outcome. The authenticated owner record stays private. */
+  myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
+    const scope = this.personalScope(issuanceId);
+    const record = this.revokedBeforeAward.get(scope.organizationId)?.get(scope.issuanceId);
+    if (
+      record?.organizationId !== scope.organizationId ||
+      record.issuanceId !== scope.issuanceId ||
+      record.beneficiaryUserId !== scope.beneficiaryUserId
+    )
+      return null;
+    return preAwardRevocation;
+  }
+
+  /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
+  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
+    const scope = this.personalScope(issuanceId);
     const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
     if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
     const points = frozenAwardPoints(award, scope);
@@ -865,6 +889,10 @@ export class IssuancePostingSimulation {
 
   myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     return this.store.myBreakdown(issuanceId);
+  }
+
+  myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
+    return this.store.myRevocation(issuanceId);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
