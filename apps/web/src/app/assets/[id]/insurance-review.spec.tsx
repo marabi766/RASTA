@@ -6164,6 +6164,8 @@ describe('saved new-sale simulation in policy history', () => {
       const button = await history().findByRole('button', missing);
       expect(view.container).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
       expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByRole('button', olderChoice)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
       if (scenario === 'buyer change') {
         view.rerender(page({ ...outage, review: scope }, 'org-b'));
         view.rerender(page());
@@ -6429,6 +6431,160 @@ describe('saved new-sale simulation in policy history', () => {
     expect(refreshOffers).not.toHaveBeenCalled();
     return view;
   }
+
+  async function openPartialSale(missing: 'recent' | 'older'): Promise<ReturnType<typeof render>> {
+    sessionStorage.setItem(saved, twoReferences);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(
+        missing === 'recent' ? { kind: 'RETRY', confirmation: reference } : receipt,
+      )
+      .mockResolvedValueOnce(
+        missing === 'older' ? { kind: 'RETRY', confirmation: 'older-reference' } : olderReceipt,
+      );
+    const view = render(refreshed(preview.offers.sampleB));
+    await compareSaved();
+    const verified = missing === 'recent' ? olderChoice : recentChoice;
+    expect(history().getByRole('button', verified)).toHaveTextContent(
+      missing === 'recent' ? samples.sampleA : samples.sampleB,
+    );
+    expect(
+      history().queryByRole('button', missing === 'recent' ? recentChoice : olderChoice),
+    ).toBeNull();
+    expect(history().queryByRole('table', savedComparison)).toBeNull();
+    expect(
+      history().getByRole('button', { name: /^تلاش دوباره برای بررسی رسید شمارهٔ/ }),
+    ).toHaveTextContent(missing === 'recent' ? 'شمارهٔ ۱' : 'شمارهٔ ۲');
+    expect(refreshOffers).not.toHaveBeenCalled();
+    return view;
+  }
+
+  it('reopens only the verified older sale and simulates only after a fresh review and explicit confirmation', async () => {
+    const view = await openPartialSale('recent');
+    refreshOffers.mockResolvedValueOnce(currentOffers);
+    const fresh = {
+      ...freshSecond,
+      sample: 'sampleA',
+      offer,
+      confirmation: 'fresh-a',
+      recoveryReference: 'status-a',
+    } as const;
+    action
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce({ ...receipt, sample: 'sampleA', offer });
+    fireEvent.click(history().getByRole('button', olderChoice));
+    const select = await screen.findByRole('button', {
+      name: 'انتخاب پیشنهاد تازهٔ ' + samples.sampleA + ' برای بررسی',
+    });
+    expect(
+      refreshOffers.mock.calls.map(([asset, policy, key, form]) => [asset, policy, key, ...form]),
+    ).toEqual([[scope.assetId, null, scope.recoveryKey, [CSRF_FIELD, scope.csrfToken]]]);
+    const prior = screen.getByRole('region', previousComparison);
+    expect(prior).toHaveFocus();
+    expect(prior).toHaveTextContent('انتخاب رسید شمارهٔ ۲');
+    expect(prior).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+    expect(prior).toHaveTextContent(formatMoney(offer.premiumMinor));
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(select);
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+    const explicit = await screen.findByRole('button', confirm);
+    expect(action).toHaveBeenCalledTimes(4);
+    expect([...reviewCall(3)[3]]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [BASELINE_FIELD, currentOffers.tokens.sampleA],
+    ]);
+    expect(
+      history().getByRole('button', { name: /^تلاش دوباره برای بررسی رسید شمارهٔ ۱/ }),
+    ).toBeEnabled();
+    expect(view.container.innerHTML).not.toMatch(/opaque-history-status|older-reference|status-a/);
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+    await act(async () => {
+      fireEvent.click(explicit);
+    });
+    expect(action).toHaveBeenCalledTimes(5);
+    expect([...reviewCall(4)[3]]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [SUBMISSION_FIELD, fresh.confirmation],
+    ]);
+    const sale = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی بیمه' }));
+    expect(sale.getByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
+    expect(
+      sale.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect({ ...sessionStorage }).toEqual({
+      [saved]: JSON.stringify([fresh.recoveryReference, reference, 'older-reference']),
+    });
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+  });
+
+  it.each([
+    ['amounts', freshSecond],
+    ['period', { ...freshSecond, offer: changedOffer, window: shiftedWindow }],
+  ] as const)(
+    'rejects stale %s on a partial sale and retries only the missing receipt',
+    async (_, stale) => {
+      const view = await openPartialSale('older');
+      refreshOffers.mockResolvedValueOnce(currentOffers);
+      action.mockResolvedValueOnce(stale).mockResolvedValueOnce(olderReceipt);
+      fireEvent.click(history().getByRole('button', recentChoice));
+      fireEvent.click(await screen.findByRole('button', selectFreshSecond));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      expect(
+        await screen.findByText(/اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده/),
+      ).toBeVisible();
+      expect([...reviewCall(3)[3]]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+        [BASELINE_FIELD, currentOffers.tokens.sampleB],
+      ]);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(view.container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toBeNull();
+      fireEvent.click(
+        history().getByRole('button', { name: /^تلاش دوباره برای بررسی رسید شمارهٔ ۲/ }),
+      );
+      expect(await history().findByRole('table', savedComparison)).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(5);
+      expect([...reviewCall(4)[3]]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+        [NEW_SALE_STATUS_FIELD, 'older-reference'],
+      ]);
+      expect(refreshOffers).toHaveBeenCalledTimes(1);
+      expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+    },
+  );
+
+  it('refuses a partial sale when the missing reference disappears before the refresh click', async () => {
+    await openPartialSale('recent');
+    const choice = history().getByRole('button', olderChoice);
+    sessionStorage.setItem(saved, JSON.stringify(['older-reference']));
+    fireEvent.click(choice);
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(['older-reference']));
+  });
+
+  it('closes the partial sale on CSRF denial while preserving the missing status retry', async () => {
+    const view = await openPartialSale('recent');
+    const actual = jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    refreshOffers.mockImplementationOnce(actual.refreshInsuranceComparison);
+    jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+    fireEvent.click(history().getByRole('button', olderChoice));
+    expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+    expect(history().queryByRole('button', olderChoice)).toBeNull();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(view.container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+    expect(
+      history().getByRole('button', { name: /^تلاش دوباره برای بررسی رسید شمارهٔ ۱/ }),
+    ).toBeEnabled();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+  });
 
   it('reopens the first sale at fresh prices and requires a separate review and explicit simulation confirmation', async () => {
     const view = await openSaleComparison();
