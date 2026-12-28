@@ -134,7 +134,9 @@ async function observe(
 ): Promise<(cases: Case[]) => Promise<void>> {
   const db = prisma.client;
   const where = { organizationId };
-  const readBalance = () =>
+  // Prisma defers a read until awaited. Consume it under the payer's context,
+  // including the initial snapshot taken before the first page is processed.
+  const readBalance = async () =>
     db.rewardBalance.findFirstOrThrow({ where: { organizationId, userId: ITEST_ACTOR } });
   const originals = async () => ({
     grants: await db.reward.findMany({ where, orderBy: { id: 'asc' } }),
