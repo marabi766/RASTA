@@ -53,10 +53,15 @@ const reviewMessages = {
   invalid: 'فایل طرح معتبر نیست. فایل اصلی دریافت‌شده از این صفحه را بدون ویرایش انتخاب کنید.',
   unreadable: 'خواندن فایل ممکن نشد. دوباره انتخاب کنید.',
   stale: 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست. طرح تازه‌ای از همین صفحه دریافت کنید.',
-  incomplete: 'پیش‌نیازهای ماژول‌های این طرح کامل نیست. طرح را دوباره تنظیم کنید.',
+  incomplete: 'یکی از پیش‌نیازهای ماژول‌های این طرح در فهرست ماژول‌ها موجود نیست.',
   unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
 };
-type Review = keyof typeof reviewMessages | ReadonlySet<ProvinceModule>;
+interface FileCandidate {
+  readonly stage: 'original' | 'missing' | 'corrected';
+  readonly selected: ReadonlySet<ProvinceModule>;
+  readonly missing: readonly ModuleOption[];
+}
+type Review = keyof typeof reviewMessages | FileCandidate;
 
 async function inspectPlan(
   file: File,
@@ -105,9 +110,14 @@ async function inspectPlan(
   if (raw.trim() !== encodePlan(parsed.data.source, selected)) return 'invalid';
   if (parsed.data.source !== source) return 'stale';
   const plan = compare(options, selected);
-  if (!plan.valid) return 'incomplete';
-  if (!plan.changed) return 'unchanged';
-  return selected;
+  if (plan.valid && !plan.changed) return 'unchanged';
+  // Only offer the full closure. A missing catalog entry makes even a partial repair unsafe.
+  if (!plan.valid && !compare(options, plan.closure).valid) return 'incomplete';
+  return {
+    stage: plan.valid ? 'original' : 'missing',
+    selected: plan.closure,
+    missing: plan.missing,
+  };
 }
 
 function dependencyClosure(
@@ -150,6 +160,7 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
   return {
     added,
     removed,
+    closure,
     missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
     valid: proposed.length === selected.size && closure.size === selected.size && selected.size > 0,
     changed: added.length + removed.length > 0,
@@ -204,8 +215,11 @@ export function ProvincePlanner({
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const candidate = typeof review === 'string' ? null : review;
+  const filePlan =
+    candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
+  const fileSummary = useRef<HTMLParagraphElement>(null);
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
   const helpId = useId();
@@ -217,6 +231,10 @@ export function ProvincePlanner({
   useEffect(() => {
     if (removal) preview.current?.focus();
   }, [removal]);
+
+  useEffect(() => {
+    if (candidate?.stage === 'corrected') fileSummary.current?.focus();
+  }, [candidate]);
 
   function clearReview(): void {
     readId.current++;
@@ -349,23 +367,65 @@ export function ProvincePlanner({
                   {reviewMessages[review]}
                 </p>
               )}
-              {candidate && (
+              {candidate && candidate.missing.length > 0 && (
+                <Alert
+                  tone="warning"
+                  className="mt-3"
+                  title="پیش‌نیازهای ماژول‌ها در فایل کامل نیست."
+                >
+                  در طرح اصلاح‌شده این ماژول‌ها به انتخاب‌های فایل افزوده می‌شوند.
+                  <ul className="mt-1 list-inside list-disc">
+                    {candidate.missing.map((dep) => (
+                      <li key={dep.id}>
+                        {dep.label} برای{' '}
+                        {options
+                          .filter(
+                            (item) =>
+                              candidate.selected.has(item.id) && item.requires.includes(dep.id),
+                          )
+                          .map((item) => item.label)
+                          .join(' و ')}
+                      </li>
+                    ))}
+                  </ul>
+                </Alert>
+              )}
+              {filePlan && (
                 <div className="mt-4">
-                  <p role="status" className="mb-3 font-semibold text-content">
-                    تغییرهای فایل نسبت به وضعیت فعلی
+                  <p
+                    ref={fileSummary}
+                    tabIndex={-1}
+                    role="status"
+                    className="mb-3 font-semibold text-content"
+                  >
+                    {candidate?.stage === 'corrected'
+                      ? 'تغییرهای طرح اصلاح‌شده نسبت به وضعیت فعلی'
+                      : 'تغییرهای فایل نسبت به وضعیت فعلی'}
                   </p>
-                  <PlanImpact plan={compare(options, candidate)} />
+                  <PlanImpact plan={filePlan} />
+                  {!filePlan.changed && <p>{reviewMessages.unchanged}</p>}
                   <p className="text-sm leading-7 text-content-muted">
-                    هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. پیش‌نمایش این طرح جایگزین
-                    انتخاب‌های شما می‌شود و تنظیمات فعال استان را تغییر نمی‌دهد.
+                    هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. تنظیمات فعال استان تغییر
+                    نمی‌کند.
+                    {filePlan.changed && ' با پذیرش این طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
                   </p>
                 </div>
               )}
               {review !== null && (
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {candidate && (
-                    <Button type="button" onClick={() => applyFile(candidate)}>
-                      پیش‌نمایش طرح فایل
+                  {candidate?.stage === 'missing' && (
+                    <Button
+                      type="button"
+                      onClick={() => setReview({ ...candidate, stage: 'corrected' })}
+                    >
+                      پیش‌نمایش طرح با پیش‌نیازها
+                    </Button>
+                  )}
+                  {candidate && filePlan?.valid && filePlan.changed && (
+                    <Button type="button" onClick={() => applyFile(candidate.selected)}>
+                      {candidate.stage === 'corrected'
+                        ? 'اعمال طرح اصلاح‌شده در پیش‌نویس'
+                        : 'پیش‌نمایش طرح فایل'}
                     </Button>
                   )}
                   <Button
