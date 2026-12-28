@@ -61,13 +61,17 @@ export function isPurchaseDiscrepancy(value: unknown): value is PurchaseDiscrepa
 }
 
 const purchaseTrigger = 'ORDER_COMPLETED';
+const pendingReversal = z.strictObject({
+  status: z.literal('PENDING'),
+  hasPendingCase: z.literal(true),
+});
 // Only an applied reversal can coexist with a separate pending case.
 const appliedReversal = z.strictObject({
   status: z.enum(['PARTIALLY_APPLIED', 'APPLIED']),
   hasPendingCase: z.boolean(),
 });
 const purchaseReversal = z.union([
-  z.strictObject({ status: z.literal('PENDING'), hasPendingCase: z.literal(true) }),
+  pendingReversal,
   z.strictObject({ status: z.literal('REJECTED'), hasPendingCase: z.literal(false) }),
   appliedReversal,
 ]);
@@ -1309,6 +1313,7 @@ export type PurchasePoints = Omit<StatementTotals, 'compensationPoints'> & {
   compensationPoints: string | null;
 };
 export type PurchaseReversalResult =
+  | { kind: 'pending'; hasGrant: boolean }
   | { kind: 'unposted'; reversal: z.infer<typeof appliedReversal> }
   | {
       kind: 'found';
@@ -1479,7 +1484,7 @@ export async function lookupPurchaseReversal(
   if (!parsed.success) return { kind: 'invalid' };
   const reply = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/purchase/reversals/lookup?includeUnposted=true',
+    path: '/v1/rewards/me/purchase/reversals/lookup?includeUnposted=true&includePending=true',
     idempotency: 'NONE',
     body: { reversalId: parsed.data },
     schema: z.union([
@@ -1488,19 +1493,24 @@ export async function lookupPurchaseReversal(
         ...owner,
         grantId: z.null(),
         evaluation: z.literal('EVALUATED'),
-        reversal: appliedReversal,
+        reversal: z.union([pendingReversal, appliedReversal]),
       }),
+      z.strictObject({ ...owner, grantId: grantCursor, reversal: pendingReversal }),
       postedRefundRow.safeExtend(owner),
     ]),
     mapping: { paths: {}, fallback: 'بررسی امتیاز خرید انجام نشد.' },
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
-  // An applied settlement reversal before the first grant proves no point amounts.
-  if ('evaluation' in reply.data) return { kind: 'unposted', reversal: reply.data.reversal };
-  if (reply.data.grantId === null) return { kind: 'missing' };
-
-  return { kind: 'found', reversal: reply.data.reversal, ...refundPoints(reply.data.grants) };
+  const { data } = reply;
+  if (!('reversal' in data)) return { kind: 'missing' };
+  if ('grants' in data) {
+    return { kind: 'found', reversal: data.reversal, ...refundPoints(data.grants) };
+  }
+  // A pending reference carries no amounts, even when a sibling has already applied.
+  if (data.reversal.status === 'PENDING')
+    return { kind: 'pending', hasGrant: data.grantId !== null };
+  return { kind: 'unposted', reversal: data.reversal };
 }
 
 export async function lookupPurchaseStatement(
