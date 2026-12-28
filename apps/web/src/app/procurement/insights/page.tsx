@@ -31,9 +31,13 @@ export default async function Insights({
   const sample = shared && params.source !== 'company';
   const companyHref = pageHref(session, '/procurement/insights', { source: 'company' });
   const view = sample ? await presentationView(session) : null;
-  const data = sample
-    ? view && { groups: view.groups, entries: view.groups, partial: false }
-    : await purchasing(session);
+  const company = sample ? null : await purchasing(session);
+  const data = view
+    ? {
+        groups: view.groups,
+        demandCount: view.groups.reduce((total, group) => total + group.needs, 0),
+      }
+    : company && { groups: company.groups, demandCount: company.entries.length };
   const picked = view?.groups.find((g) => g.id === params.group);
   return (
     <AppShell
@@ -98,7 +102,7 @@ export default async function Insights({
           </div>
         </section>
       )}
-      {!data ? (
+      {!data || !Number.isSafeInteger(data.demandCount) ? (
         <Alert
           tone="warning"
           actions={
@@ -113,7 +117,7 @@ export default async function Insights({
         </Alert>
       ) : (
         <>
-          {data.partial && (
+          {company?.partial && (
             <Alert tone="warning">
               این گزارش محدود به گروه‌های قابل دریافت از حداکثر ۱۰۰ نیاز اخیر و ۴۰ گروه است. بخشی از
               اطلاعات در گزارش نیست.
@@ -123,7 +127,7 @@ export default async function Insights({
             key={sample ? 'report' : 'company'}
             groups={data.groups}
             now={Date.now()}
-            entries={data.entries.length}
+            entries={data.demandCount}
           />
         </>
       )}
