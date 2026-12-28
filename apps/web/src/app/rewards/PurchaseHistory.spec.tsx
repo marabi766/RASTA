@@ -20,6 +20,7 @@ import {
   purchaseHistoryAction,
   submitHistoryPurchaseLookup,
   submitPurchaseStatementRefresh,
+  submitPurchaseStatements,
 } from './actions';
 import RewardsPage from './page';
 import { PurchaseHistory } from './PurchaseHistory';
@@ -1471,15 +1472,20 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
   for (const token of [orderId, next, ref + 'x']) {
     expect(await submitPurchaseStatementRefresh(refreshForm(token))).toEqual({ kind: 'invalid' });
     expect(await submitHistoryPurchaseLookup(refreshForm(token))).toEqual({ kind: 'invalid' });
+    const mixed = refreshForm(ref);
+    mixed.append('refreshRef', token);
+    expect(await submitPurchaseStatements(mixed)).toEqual({ kind: 'invalid' });
   }
   const repeated = refreshForm(ref);
   repeated.append('refreshRef', ref);
   expect(await submitPurchaseStatementRefresh(repeated)).toEqual({ kind: 'invalid' });
   expect(await submitHistoryPurchaseLookup(repeated)).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseStatements(repeated)).toEqual({ kind: 'invalid' });
   for (const field of [
     CSRF_FIELD,
     SUBMISSION_FIELD,
     'orderId',
+    'orderIds',
     'organizationId',
     'userId',
     'continuation',
@@ -1489,6 +1495,7 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
     form.set(field, orderId);
     expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
     expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
+    expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
   }
   expect(gateway).toHaveBeenCalledTimes(1);
 });
@@ -1504,6 +1511,7 @@ it.each([
     kind: 'invalid',
   });
   expect(await submitHistoryPurchaseLookup(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseStatements(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
@@ -1526,15 +1534,191 @@ it.each([
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it('rechecks the fixture and current role for both row reads', async () => {
+it('rechecks the fixture and current role for row and batch reads', async () => {
   const { ref } = await historyLinks();
   const form = refreshForm(ref);
   delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
   expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
   process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
   session.mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
   expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+const statementsPath = '/v1/rewards/me/purchase/statements';
+const selectRows = /انتخاب ردیف/;
+const checkSelection = /بررسی هم‌زمان .* سفارش انتخاب‌شده/;
+const posted = { originalPoints: '75', compensationPoints: '0', netPoints: '75' };
+const batch = {
+  source: 'FIXTURE',
+  items: [
+    { orderId, statement: reversed },
+    { orderId: otherId, statement: corrected },
+  ],
+};
+
+it('checks only selected rows together, including matching suffixes, a full deduction and a masked order', async () => {
+  const untouched = purchase('3');
+  await showFirst({ ...second, items: [item, untouched, sameSuffix.items[1]!, secondOrder] });
+  const rows = screen.getAllByRole('listitem');
+  const choices = screen.getAllByRole('checkbox', { name: selectRows });
+  for (const index of [3, 2, 0]) fireEvent.click(choices[index]!);
+  expect(screen.getByText(/اعتبار خرید ایجاد نمی‌کنند/)).toBeInTheDocument();
+  reply({
+    source: 'FIXTURE',
+    items: [
+      { orderId, statement: reversed },
+      { orderId: otherId, statement: null },
+      { orderId: secondOrder.orderId, statement: posted },
+    ],
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی هم‌زمان ۳ سفارش انتخاب‌شده' }));
+  await within(rows[2]!).findByText(/پیدا نشد/);
+  expect(within(rows[2]!).queryByText('امتیاز خالص')).toBeNull();
+  expectChanges(rows[0]!, ['۰', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳']);
+  expectChanges(rows[3]!, ['۰', '۰', '۰']);
+  expect(rows[3]).toHaveTextContent('امتیاز خالص۷۵');
+  expect(rows[1]).toHaveTextContent('امتیاز خالص۷۵');
+  expect(within(rows[1]!).queryByLabelText(comparison)).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(2);
+  const call = gateway.mock.calls[1]![0];
+  expect(call.path).toBe(statementsPath);
+  expect(call.method).toBe('POST');
+  expect(call.body).toEqual({ orderIds: [orderId, otherId, secondOrder.orderId] });
+  expect(call.idempotencyKey).toBeUndefined();
+  expect(credentialHeaders(call.credential)).toEqual({
+    authorization: 'Bearer ' + member().accessToken,
+    'x-organization-id': 'ORG-A',
+  });
+  for (const id of [orderId, otherId, secondOrder.orderId, untouched.orderId])
+    expect(document.body.innerHTML).not.toContain(id);
+  expect(within(rows[2]!).getByText(awards)).toBeEnabled();
+  reply({ source: 'FIXTURE', statement: corrected });
+  fireEvent.click(within(rows[2]!).getByText(refresh));
+  await within(rows[2]!).findByText('۴۰');
+  expectChanges(rows[2]!, ['۰', '−۹', '−۹']);
+  expect(gateway.mock.calls[2]![0].body).toEqual({ orderId: otherId });
+});
+
+it('keeps the selection for one batch retry and compares against the last successful totals', async () => {
+  await showFirst(sameSuffix);
+  const choices = screen.getAllByRole('checkbox', { name: selectRows });
+  for (const choice of choices) fireEvent.click(choice);
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getByRole('button', { name: checkSelection }));
+  const retry = await screen.findByRole('button', { name: 'تلاش دوباره برای ۲ سفارش انتخاب‌شده' });
+  for (const choice of choices) expect(choice).toBeChecked();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.getAllByText('دریافت صورت‌حساب انجام نشد.')).toHaveLength(2);
+  reply(batch);
+  fireEvent.click(retry);
+  await screen.findByText('۴۰');
+  expectChanges(screen.getAllByRole('listitem')[1]!, ['۰', '−۹', '−۹']);
+  expect(gateway.mock.calls.slice(1).map(([call]) => [call.path, call.body])).toEqual(
+    Array(2).fill([statementsPath, { orderIds: [orderId, otherId] }]),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'لغو انتخاب‌ها' }));
+  for (const choice of choices) expect(choice).not.toBeChecked();
+  expect(screen.getByText(checkPage)).toBeEnabled();
+});
+
+it('discards late selection results on navigation and never carries the selection forward', async () => {
+  await showFirst(sameSuffix);
+  const finish = holdHistory();
+  const choice = screen.getAllByRole('checkbox', { name: selectRows })[0]!;
+  fireEvent.click(choice);
+  const check = screen.getByRole('button', { name: checkSelection });
+  fireEvent.click(check);
+  expect(choice).toBeDisabled();
+  expect(check).toBeDisabled();
+  fireEvent.click(check);
+  await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
+  expect(gateway.mock.calls[1]![0].body).toEqual({ orderIds: [orderId] });
+  reply(second);
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('222222');
+  await act(async () => finish({ ...batch, items: batch.items.slice(0, 1) }));
+  expect(screen.getByRole('checkbox', { name: selectRows })).not.toBeChecked();
+  expect(screen.getByRole('listitem')).toHaveTextContent('امتیاز خالص۷۵');
+  expect(screen.queryByLabelText(comparison)).toBeNull();
+  expect(screen.queryByText('111111')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it.each(['expired', 'signed out', 'denied'])(
+  'clears all rows when the selection is %s',
+  async (reason) => {
+    await showFirst(sameSuffix);
+    fireEvent.click(screen.getAllByRole('checkbox', { name: selectRows })[0]!);
+    if (reason === 'expired')
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+    if (reason === 'signed out') {
+      session.mockResolvedValueOnce(null);
+      jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    }
+    if (reason === 'denied')
+      gateway.mockRejectedValueOnce(
+        new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: orderId }),
+      );
+    fireEvent.click(screen.getByRole('button', { name: checkSelection }));
+    await screen.findByRole('alert');
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.queryByText(more)).toBeNull();
+    expect(document.body.innerHTML).not.toContain(orderId);
+    expect(gateway).toHaveBeenCalledTimes(reason === 'denied' ? 2 : 1);
+  },
+);
+
+async function selectionForm(data = sameSuffix): Promise<FormData> {
+  reply(data);
+  const page = await readPurchaseHistory(request());
+  if (page.kind !== 'page') throw new Error('Expected signed rows');
+  const form = request();
+  for (const row of page.items) form.append('refreshRef', row.refreshRef);
+  return form;
+}
+
+it('allows a full signed page, strips IDs and rejects empty, oversized and mixed selections locally', async () => {
+  const items = [...sameSuffix.items, secondOrder, purchase('3'), purchase('4')];
+  const form = await selectionForm({ ...first, items, nextCursor: items.at(-1)!.orderId });
+  reply({ source: 'FIXTURE', items: items.map(({ orderId }) => ({ orderId, statement: posted })) });
+  expect(await submitPurchaseStatements(form)).toEqual({
+    kind: 'batch',
+    statements: items.map(() => ({ kind: 'found', totals: posted })),
+  });
+  expect(await submitPurchaseStatements(request())).toEqual({ kind: 'invalid' });
+  const extra = purchase('5');
+  const fresh = await selectionForm({ ...second, items: [extra], nextCursor: extra.orderId });
+  const another = fresh.get('refreshRef')!;
+  form.append('refreshRef', another);
+  expect(await submitPurchaseStatements(form)).toEqual({ kind: 'invalid' });
+  fresh.append('refreshRef', form.get('refreshRef')!);
+  expect(await submitPurchaseStatements(fresh)).toEqual({ kind: 'invalid' });
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  { ...batch, source: 'LIVE' },
+  { ...batch, credit: '75' },
+  { ...batch, items: batch.items.slice(1) },
+  { ...batch, items: [...batch.items].reverse() },
+  { ...batch, items: [batch.items[0], batch.items[0]] },
+  { ...batch, items: [batch.items[0], { orderId: secondOrder.orderId, statement: null }] },
+  {
+    ...batch,
+    items: [batch.items[0], { orderId: otherId, statement: { ...posted, netPoints: '0' } }],
+  },
+  {
+    ...batch,
+    items: [batch.items[0], { orderId: otherId, statement: { ...posted, userId: 'USR-B' } }],
+  },
+])('rejects the entire mismatched batch without returning private fields (#%#)', async (data) => {
+  const form = await selectionForm();
+  reply(data);
+  expect(await submitPurchaseStatements(form)).toEqual({ kind: 'unavailable' });
+  expect(gateway).toHaveBeenCalledTimes(2);
 });

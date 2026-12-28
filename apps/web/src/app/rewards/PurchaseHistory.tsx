@@ -12,7 +12,11 @@ import type {
   PurchaseStatementResult,
 } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
-import { submitHistoryPurchaseLookup, submitPurchaseStatementRefresh } from './actions';
+import {
+  submitHistoryPurchaseLookup,
+  submitPurchaseStatementRefresh,
+  submitPurchaseStatements,
+} from './actions';
 
 const messages = {
   ...SESSION_REFUSAL_MESSAGES,
@@ -32,6 +36,7 @@ type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
 type HistoryItem = Pick<HistoryPage['items'][number], 'suffix' | 'refreshRef'> & {
   statement: PurchaseStatementResult | 'loading';
   previous: Totals | null;
+  selected: boolean;
 };
 type LookupStatus = 'loading' | 'missing' | 'unavailable';
 // Page one has an empty trail. A null before a deep link marks a missing
@@ -40,7 +45,7 @@ type HistoryTrail = readonly (string | null)[];
 type LoadedPage = Omit<HistoryPage, 'items'> & {
   items: HistoryItem[];
   trail: HistoryTrail;
-  checking?: 'row' | 'page';
+  checking?: 'row' | 'page' | 'selection';
   lookup?: { ref: string; status: LookupStatus } | null;
 };
 type HistoryState =
@@ -50,6 +55,7 @@ type HistoryState =
 
 function checkStatus({ checking, items }: LoadedPage): string {
   if (checking === 'row') return 'در حال بررسی یک سفارش…';
+  if (checking === 'selection') return 'در حال بررسی هم‌زمان سفارش‌های انتخاب‌شده…';
   if (checking === 'page') {
     const remaining = items.filter(({ statement }) => statement === 'loading').length;
     return `در حال بررسی صورت‌حساب‌ها… ${toPersianDigits(String(remaining))} صورت‌حساب باقی مانده است. با تغییر یا بارگیری دوبارهٔ صفحه، بررسی متوقف می‌شود.`;
@@ -132,6 +138,7 @@ function HistoryRow({
   item,
   position,
   busy,
+  select,
   refresh,
   lookup,
   openAwards,
@@ -139,11 +146,13 @@ function HistoryRow({
   item: HistoryItem;
   position: number;
   busy: boolean;
+  select: (checked: boolean) => void;
   refresh: () => void;
   lookup: LookupStatus | undefined;
   openAwards: () => void;
 }): React.JSX.Element {
   const { statement, previous } = item;
+  const labelId = useId();
   const row = ' برای سفارش ردیف ' + toPersianDigits(String(position));
   const awardsLabel =
     lookup === 'unavailable' ? 'تلاش دوباره برای جزئیات پاداش' : 'مشاهدهٔ جزئیات پاداش';
@@ -153,10 +162,20 @@ function HistoryRow({
       : 'به‌روزرسانی صورت‌حساب';
   return (
     <li className="space-y-2 border-t pt-2">
-      <strong>
-        ردیف {toPersianDigits(String(position))} · پایان شناسهٔ سفارش{' '}
-        <bdi dir="ltr">{item.suffix}</bdi>
-      </strong>
+      <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2">
+        <input
+          type="checkbox"
+          aria-labelledby={labelId}
+          className="size-5 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          checked={item.selected}
+          disabled={busy}
+          onChange={(event) => select(event.currentTarget.checked)}
+        />
+        <strong id={labelId}>
+          انتخاب ردیف {toPersianDigits(String(position))} · پایان شناسهٔ سفارش{' '}
+          <bdi dir="ltr">{item.suffix}</bdi>
+        </strong>
+      </Label>
       <div role="status" aria-atomic="true">
         {statement === 'loading' ? (
           'در حال دریافت صورت‌حساب…'
@@ -240,12 +259,12 @@ export function PurchaseHistory({
     return form;
   }, [csrf, submission]);
 
-  async function readRow<T>(
-    ref: string,
+  async function readRows<T>(
+    refs: readonly string[],
     action: (form: FormData) => Promise<T>,
   ): Promise<T | { kind: 'unavailable' }> {
     const form = historyForm();
-    form.set('refreshRef', ref);
+    for (const ref of refs) form.append('refreshRef', ref);
     try {
       return await action(form);
     } catch (error) {
@@ -259,7 +278,7 @@ export function PurchaseHistory({
     const operation = Symbol();
     active.current = operation;
     setResult({ ...page, checking: 'row', lookup: { ref, status: 'loading' } });
-    const response = await readRow(ref, submitHistoryPurchaseLookup);
+    const response = await readRows([ref], submitHistoryPurchaseLookup);
     if (active.current !== operation) return;
     active.current = null;
     if (response.kind === 'found') {
@@ -276,7 +295,18 @@ export function PurchaseHistory({
     }
   }
 
-  async function recheck(targets: readonly HistoryItem[], checking: 'row' | 'page'): Promise<void> {
+  function setSelection(target: HistoryItem | null, selected: boolean): void {
+    if (!page || active.current) return;
+    setResult({
+      ...page,
+      items: page.items.map((item) => (!target || item === target ? { ...item, selected } : item)),
+    });
+  }
+
+  async function recheck(
+    targets: readonly HistoryItem[],
+    checking: NonNullable<LoadedPage['checking']>,
+  ): Promise<void> {
     if (!page || active.current || !targets.length) return;
     const operation = Symbol();
     active.current = operation;
@@ -290,10 +320,15 @@ export function PurchaseHistory({
           statement !== 'loading' && statement.kind === 'found' ? statement.totals : previous,
       };
     });
-    // The server caps one page at five signed rows. Never follow a continuation here.
-    for (const target of targets) {
+    // Keep progressive page checks, but submit the entire selection in one read.
+    const groups = checking === 'selection' ? [targets] : targets.map((item) => [item]);
+    for (const group of groups) {
       setResult({ ...page, items, checking, lookup: null });
-      const statement = await readRow(target.refreshRef, submitPurchaseStatementRefresh);
+      const refs = group.map((item) => item.refreshRef);
+      const statement =
+        checking === 'selection'
+          ? await readRows(refs, submitPurchaseStatements)
+          : await readRows(refs, submitPurchaseStatementRefresh);
       if (active.current !== operation) return;
       if (
         statement.kind === 'REFUSED' ||
@@ -305,9 +340,12 @@ export function PurchaseHistory({
         setResult({ kind: reason === 'invalid' ? 'stale' : reason });
         return;
       }
-      items = items.map((item) =>
-        item.refreshRef === target.refreshRef ? { ...item, statement } : item,
-      );
+      items = items.map((item) => {
+        const index = refs.indexOf(item.refreshRef);
+        if (index < 0) return item;
+        const result = statement.kind === 'batch' ? statement.statements[index] : statement;
+        return { ...item, statement: result ?? { kind: 'unavailable' } };
+      });
     }
     active.current = null;
     setResult({ ...page, items, lookup: null });
@@ -344,6 +382,7 @@ export function PurchaseHistory({
             refreshRef,
             statement: { kind: 'found', totals },
             previous: null,
+            selected: false,
           })),
         });
       } else if (response.kind === 'unavailable') {
@@ -372,10 +411,14 @@ export function PurchaseHistory({
   }
 
   const navigationLocked = page?.checking === 'row';
+  const selected = page?.items.filter((item) => item.selected) ?? [];
   const failed =
     page?.items.filter(
       ({ statement }) => statement !== 'loading' && statement.kind === 'unavailable',
     ) ?? [];
+  const selectionAction = selected.every((item) => failed.includes(item))
+    ? 'تلاش دوباره برای'
+    : 'بررسی هم‌زمان';
   const next = page?.next;
   const currentTrail = result?.kind === 'unavailable' ? result.trail : page?.trail;
   const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
@@ -389,9 +432,9 @@ export function PurchaseHistory({
     >
       <h3 className="font-bold">سابقهٔ آزمایشی خریدهای من</h3>
       <p>
-        سفارش‌های آزمایشی شما از جدیدترین به قدیمی‌ترین نمایش داده می‌شوند. این امتیازها به موجودی
-        پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند. مشاهدهٔ جزئیات پاداش فقط سوابق ثبت‌شده را
-        می‌خواند.
+        سفارش‌های آزمایشی شما از جدیدترین به قدیمی‌ترین نمایش داده می‌شوند. این امتیازها اعتبار خرید
+        ایجاد نمی‌کنند، به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند. مشاهدهٔ جزئیات
+        پاداش فقط سوابق ثبت‌شده را می‌خواند.
       </p>
       {canRead && (
         <div>
@@ -435,27 +478,45 @@ export function PurchaseHistory({
           {page.items.length > 0 && (
             <>
               <p role="status">{checkStatus(page)}</p>
+              <p>برای بررسی هم‌زمان چند سفارش، ردیف‌های همین صفحه را انتخاب کنید.</p>
               <div className="flex flex-wrap gap-2">
                 <Button
                   type="button"
-                  tone="secondary"
+                  tone={selected.length ? 'primary' : 'secondary'}
                   className="min-h-11"
                   disabled={!!page.checking}
-                  onClick={() => void recheck(page.items, 'page')}
+                  onClick={() => {
+                    if (selected.length) void recheck(selected, 'selection');
+                    else void recheck(page.items, 'page');
+                  }}
                 >
-                  بررسی دوبارهٔ صورت‌حساب‌های این صفحه
+                  {selected.length
+                    ? `${selectionAction} ${toPersianDigits(String(selected.length))} سفارش انتخاب‌شده`
+                    : 'بررسی دوبارهٔ صورت‌حساب‌های این صفحه'}
                 </Button>
-                {failed.length > 0 && (
+                {selected.length > 0 ? (
                   <Button
                     type="button"
                     tone="secondary"
                     className="min-h-11"
                     disabled={!!page.checking}
-                    onClick={() => void recheck(failed, 'page')}
+                    onClick={() => setSelection(null, false)}
                   >
-                    تلاش دوباره فقط برای {toPersianDigits(String(failed.length))} صورت‌حساب
-                    دریافت‌نشده
+                    لغو انتخاب‌ها
                   </Button>
+                ) : (
+                  failed.length > 0 && (
+                    <Button
+                      type="button"
+                      tone="secondary"
+                      className="min-h-11"
+                      disabled={!!page.checking}
+                      onClick={() => void recheck(failed, 'page')}
+                    >
+                      تلاش دوباره فقط برای {toPersianDigits(String(failed.length))} صورت‌حساب
+                      دریافت‌نشده
+                    </Button>
+                  )
                 )}
               </div>
             </>
@@ -467,6 +528,7 @@ export function PurchaseHistory({
                 item={item}
                 position={index + 1}
                 busy={!!page.checking}
+                select={(checked) => setSelection(item, checked)}
                 refresh={() => void recheck([item], 'row')}
                 lookup={page.lookup?.ref === item.refreshRef ? page.lookup.status : undefined}
                 openAwards={() => void openAwards(item.refreshRef)}

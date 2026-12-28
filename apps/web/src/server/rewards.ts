@@ -1803,6 +1803,28 @@ function historyActor(
   return tokenPerson(session.accessToken)?.actorId ?? null;
 }
 
+const historyOrderTarget = z.strictObject({
+  actor: z.string(),
+  orderId: purchaseOrderId,
+  position: z.string().optional(),
+  pageId: z.uuid().optional(),
+});
+
+function openHistoryOrder(
+  session: WebSession,
+  actor: string,
+  reference: unknown,
+): z.infer<typeof historyOrderTarget> | null {
+  const link = verifyPayload(
+    session,
+    statementPurpose,
+    reference,
+    z.object({ sealed: z.string() }),
+  );
+  const target = link && open(link.sealed, webServerEnv().WEB_SESSION_SECRET, historyOrderTarget);
+  return target?.actor === actor ? target : null;
+}
+
 function historyOrder(
   session: WebSession,
   form: FormData,
@@ -1811,23 +1833,7 @@ function historyOrder(
   if (!actor) return { kind: 'forbidden' };
   const references = form.getAll('refreshRef');
   if (references.length !== 1) return { kind: 'invalid' };
-  const link = verifyPayload(
-    session,
-    statementPurpose,
-    references[0],
-    z.object({ sealed: z.string() }),
-  );
-  const target =
-    link &&
-    open(
-      link.sealed,
-      webServerEnv().WEB_SESSION_SECRET,
-      z.strictObject({
-        actor: z.literal(actor),
-        orderId: purchaseOrderId,
-        position: z.string().optional(),
-      }),
-    );
+  const target = openHistoryOrder(session, actor, references[0]);
   return target
     ? { kind: 'order', orderId: target.orderId, position: target.position }
     : { kind: 'invalid' };
@@ -1839,6 +1845,60 @@ export async function refreshHistoryStatement(
 ): Promise<PurchaseStatementResult> {
   const target = historyOrder(session, form);
   return target.kind === 'order' ? lookupPurchaseStatement(session, target.orderId) : target;
+}
+
+export type PurchaseStatementsResult =
+  | {
+      kind: 'batch';
+      statements: ({ kind: 'found'; totals: StatementTotals } | { kind: 'missing' })[];
+    }
+  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+
+export async function refreshHistoryStatements(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseStatementsResult> {
+  const actor = historyActor(session, form, 'refreshRef');
+  if (!actor) return { kind: 'forbidden' };
+  const references = form.getAll('refreshRef');
+  if (!references.length || references.length > historyLimit) return { kind: 'invalid' };
+  const orderIds: string[] = [];
+  let pageId: string | undefined;
+  for (const reference of references) {
+    const target = openHistoryOrder(session, actor, reference);
+    if (
+      !target?.pageId ||
+      (pageId && pageId !== target.pageId) ||
+      orderIds.includes(target.orderId)
+    )
+      return { kind: 'invalid' };
+    pageId = target.pageId;
+    orderIds.push(target.orderId);
+  }
+
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/statements',
+    idempotency: 'NONE',
+    body: { orderIds },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      // Check every association before stripping the private IDs for the browser.
+      items: z
+        .array(z.strictObject({ orderId: purchaseOrderId, statement: statementTotals.nullable() }))
+        .length(orderIds.length)
+        .refine((items) => items.every((item, index) => item.orderId === orderIds[index])),
+    }),
+    mapping: { paths: {}, fallback: 'دریافت صورت‌حساب‌های خرید انجام نشد.' },
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  return {
+    kind: 'batch',
+    statements: reply.data.items.map(({ statement }) =>
+      statement ? { kind: 'found', totals: statement } : { kind: 'missing' },
+    ),
+  };
 }
 
 export async function lookupHistoryPurchase(
@@ -1906,6 +1966,8 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
   };
   // Keep the original cursor's expiry even when the row or award is read again.
   const position = continuation ?? signPosition(null);
+  // Reloading the same cursor can return a different set of orders.
+  const pageId = randomUUID();
   return {
     kind: 'page',
     items: items.map(({ orderId, ...totals }) => ({
@@ -1914,7 +1976,7 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
       refreshRef: signPayload(
         session,
         statementPurpose,
-        { sealed: seal({ actor, orderId, position }, secret) },
+        { sealed: seal({ actor, orderId, position, pageId }, secret) },
         purchaseLinkSeconds,
       ),
     })),
