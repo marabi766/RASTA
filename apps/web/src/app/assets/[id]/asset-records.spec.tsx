@@ -4996,6 +4996,7 @@ describe('fixture comparison', () => {
       const simulated = { kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms } as const;
       const check = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
       const checkIssuance = { name: 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی' };
+      const retryComparison = { name: 'تلاش دوباره برای مقایسهٔ بیمه‌نامهٔ فعلی با نمونه' };
       const unavailable = /مدرک معتبری برای بررسی صدور در دسترس نیست/;
       const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
       const revoked = /صدور این بیمه‌نامه لغو شده است/;
@@ -5023,6 +5024,7 @@ describe('fixture comparison', () => {
         const status = within(await history.findByRole('group', issuanceGroup));
         expect(status.getByText(issued)).toBeVisible();
         expect(status.getByText(match)).toBeVisible();
+        expect(status.queryByRole('button', retryComparison)).toBeNull();
         expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
         expect(verify).not.toHaveBeenCalled();
 
@@ -5052,6 +5054,178 @@ describe('fixture comparison', () => {
           [RENEWAL_STATUS_FIELD, 'opaque-a'],
         ]);
         expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      });
+
+      it.each(['ISSUED', 'REVOKED'] as const)(
+        'retains %s evidence across a failed renewal comparison and fixture recovery',
+        async (issuance) => {
+          const current = { ...original, issuance };
+          const evidence = issuance === 'ISSUED' ? issued : revoked;
+          action.mockResolvedValueOnce(simulated);
+          verify.mockRejectedValueOnce(new Error('private-error')).mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'MATCH',
+            message: match,
+            ...(issuance === 'REVOKED' ? { issuance: 'ISSUED' as const } : {}),
+          });
+          const page = render(<AssetRecords {...home} policies={ok([current, second])} />);
+          open(first);
+          const history = row(first);
+          const status = within(await history.findByRole('group', issuanceGroup));
+          expect(verify).not.toHaveBeenCalled();
+          const retry = status.getByRole('button', retryComparison);
+          expect(retry).toHaveAttribute('type', 'button');
+          fireEvent.click(retry);
+          expect(retry).toBeDisabled();
+          expect(retry).toHaveAttribute('aria-busy', 'true');
+          expect(status.getByText('در حال بررسی نمونه…')).toBeVisible();
+          expect(history.getAllByText(evidence)).toHaveLength(2);
+          fireEvent.click(retry);
+          expect(verify).toHaveBeenCalledTimes(1);
+          expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+          expect(history.getAllByText(evidence)).toHaveLength(2);
+          expect(screen.queryByText(/private-error/)).toBeNull();
+          expect(retry).toBeEnabled();
+          fireEvent.click(retry);
+          expect(await status.findByText(match)).toBeVisible();
+          expect(history.getAllByText(match)).toHaveLength(2);
+          expect(history.getAllByText(evidence)).toHaveLength(2);
+          expect(status.queryByRole('button', retryComparison)).toBeNull();
+          expect(status.getByRole('button', checkIssuance)).toBeEnabled();
+          expect(status.getByText(/به معنی تأیید صدور یا تمدید بیمه‌نامه نیست/)).toBeVisible();
+          expect(
+            history.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+          ).toBeVisible();
+          expect(row(second).queryByText(evidence)).toBeNull();
+          expect(verify).toHaveBeenCalledTimes(2);
+          for (const [assetId, policyId, token, form] of verify.mock.calls) {
+            expect([assetId, policyId, token]).toEqual([review.assetId, first.id, refresh.token]);
+            expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+          }
+          expect(page.container.innerHTML).not.toContain(refresh.token);
+          expect(action).toHaveBeenCalledTimes(1);
+          expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+        },
+      );
+
+      it('keeps a newly discovered revocation through a retry that only resolves the comparison', async () => {
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: 'اطلاعات نمونه در دسترس نیست.',
+            issuance: 'REVOKED',
+          })
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'MATCH',
+            message: match,
+            issuance: 'UNAVAILABLE',
+          });
+        render(<AssetRecords {...home} policies={ok([missingEvidence, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', group));
+        expect(status.queryByRole('button', retryComparison)).toBeNull();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(revoked)).toBeVisible();
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(status.getByRole('button', checkIssuance)).toBeEnabled();
+        expect(history.getAllByText(revoked)).toHaveLength(2);
+        expect(await status.findByText(match)).toBeVisible();
+        expect(history.getAllByText(revoked)).toHaveLength(2);
+        expect(history.queryByText(issued)).toBeNull();
+        expect(status.queryByRole('button', retryComparison)).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(action).toHaveBeenCalledTimes(1);
+      });
+
+      it('shares comparison retries from history with a receipt that learned of issuance', async () => {
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: 'اطلاعات نمونه در دسترس نیست.',
+            issuance: 'ISSUED',
+          })
+          .mockResolvedValueOnce({ kind: 'CHECKED', result: 'MISMATCH', message: mismatch });
+        render(<AssetRecords {...home} policies={ok([original, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', group));
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(issued)).toBeVisible();
+        fireEvent.click(history.getByRole('button', { name: 'بررسی دوبارهٔ نمونه' }));
+        expect(status.getByRole('button', check)).toBeDisabled();
+        expect(status.getByText(issued)).toBeVisible();
+        expect(await status.findByText(mismatch)).toBeVisible();
+        expect(status.getByText(issued)).toBeVisible();
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(action).toHaveBeenCalledTimes(1);
+      });
+
+      it('ignores a late fixture match after a concurrent history check revokes issuance', async () => {
+        const current = { ...original, issuance: 'ISSUED' } as const;
+        let finish!: (value: VerificationState) => void;
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          )
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'MISMATCH',
+            message: mismatch,
+            issuance: 'REVOKED',
+          });
+        render(<AssetRecords {...home} policies={ok([current, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', issuanceGroup));
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(status.getByText(issued)).toBeVisible();
+        fireEvent.click(history.getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' }));
+        expect(await status.findByText(revoked)).toBeVisible();
+        await act(async () =>
+          finish({ kind: 'CHECKED', result: 'MATCH', message: match, issuance: 'ISSUED' }),
+        );
+        expect(history.getAllByText(revoked)).toHaveLength(2);
+        expect(history.getAllByText(mismatch)).toHaveLength(2);
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(history.queryByText(match)).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(action).toHaveBeenCalledTimes(1);
+      });
+
+      it('honours revocation on a comparison retry and drops both verdicts on refusal', async () => {
+        const current = { ...original, issuance: 'ISSUED' } as const;
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: 'اطلاعات نمونه در دسترس نیست.',
+            issuance: 'REVOKED',
+          })
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        render(<AssetRecords {...home} policies={ok([current, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', issuanceGroup));
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(await status.findByText(revoked)).toBeVisible();
+        expect(screen.queryByText(issued)).toBeNull();
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+        expect(history.getAllByText(unavailable)).toHaveLength(2);
+        expect(status.queryByRole('button')).toBeNull();
+        expect(history.queryByText(revoked)).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(action).toHaveBeenCalledTimes(1);
       });
 
       it('retries known issuance from a renewal receipt while the fixture stays unavailable', async () => {
