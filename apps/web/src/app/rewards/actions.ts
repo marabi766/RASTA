@@ -175,7 +175,13 @@ export async function submitPurchaseReversalLookups(
 export type IssuanceRevocationsActionResult =
   IssuanceRevocationsResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
-const revocationFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'issuanceScope', 'revocationPage']);
+const revocationFields = new Set([
+  CSRF_FIELD,
+  SUBMISSION_FIELD,
+  'issuanceScope',
+  'revocationPage',
+  'revocationView',
+]);
 
 export async function submitIssuanceRevocations(
   form: FormData,
@@ -186,14 +192,16 @@ export async function submitIssuanceRevocations(
     !boundLookupForm(session, form) ||
     form.getAll('issuanceScope').length !== 1 ||
     form.getAll('revocationPage').length > 1 ||
+    form.getAll('revocationView').length > 1 ||
     Array.from(form.keys()).some((field) => !revocationFields.has(field))
   )
     return { kind: 'forbidden' };
-  return fetchMyIssuanceRevocations(
-    session,
-    form.get('issuanceScope'),
-    form.get('revocationPage') ?? undefined,
-  );
+  const scope = form.get('issuanceScope');
+  const page = form.get('revocationPage') ?? undefined;
+  const view = form.get('revocationView');
+  return view === null
+    ? fetchMyIssuanceRevocations(session, scope, page)
+    : fetchMyIssuanceRevocations(session, scope, page, view);
 }
 
 export type IssuanceOutcomesActionResult =
