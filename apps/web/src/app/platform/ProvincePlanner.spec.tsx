@@ -26,6 +26,12 @@ const file = (contents: BlobPart): File =>
   new File([contents], 'private-file-name.json', { type: 'application/json' });
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
+const reviewDependencies = 'پیش‌نمایش طرح با پیش‌نیازها';
+const applyCorrection = 'اعمال طرح اصلاح‌شده در پیش‌نویس';
+function expectNoCorrection(): void {
+  expect(screen.queryByRole('button', { name: reviewDependencies })).toBeNull();
+  expect(screen.queryByRole('button', { name: applyCorrection })).toBeNull();
+}
 const undoName = 'بازگرداندن پیش‌نویس قبلی';
 const undo = (): HTMLElement | null => screen.queryByRole('button', { name: undoName });
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
@@ -222,6 +228,25 @@ it('discards a pending removal and resets drafts across deployments', () => {
   expect(getPlan()).toBeNull();
 });
 
+async function expectLocalOnly(action: () => Promise<void>): Promise<void> {
+  const previousFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+  const fetch = jest.fn();
+  Object.defineProperty(globalThis, 'fetch', { value: fetch, configurable: true });
+  const send = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => undefined);
+  const store = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => undefined);
+  try {
+    await action();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+  } finally {
+    if (previousFetch) Object.defineProperty(globalThis, 'fetch', previousFetch);
+    else Reflect.deleteProperty(globalThis, 'fetch');
+    send.mockRestore();
+    store.mockRestore();
+  }
+}
+
 it('reviews the actual download locally before replacing a draft, then resets to the live modules', async () => {
   const { container } = boot(['inventory']);
   toggle('مدیریت موجودی انبار');
@@ -232,12 +257,7 @@ it('reviews the actual download locally before replacing a draft, then resets to
   reset();
   toggle('بیمه');
   const draft = download();
-  const previousFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
-  const fetch = jest.fn();
-  Object.defineProperty(globalThis, 'fetch', { value: fetch, configurable: true });
-  const send = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => undefined);
-  const store = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => undefined);
-  try {
+  await expectLocalOnly(async () => {
     pick(file(exported));
     const review = within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
     const apply = await review.findByRole('button', { name: 'پیش‌نمایش طرح فایل' });
@@ -281,15 +301,7 @@ it('reviews the actual download locally before replacing a draft, then resets to
     expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
     expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).toHaveTextContent('غیرفعال');
-    expect(fetch).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect(store).not.toHaveBeenCalled();
-  } finally {
-    if (previousFetch) Object.defineProperty(globalThis, 'fetch', previousFetch);
-    else Reflect.deleteProperty(globalThis, 'fetch');
-    send.mockRestore();
-    store.mockRestore();
-  }
+  });
 });
 
 it.each([
@@ -311,6 +323,10 @@ it.each([
     pick(file(exported));
     expect(await screen.findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
     expect(preview()).toBeNull();
+    pick(file(incomplete));
+    expect(await screen.findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
+    expectNoCorrection();
+    expect(preview()).toBeNull();
     expect(getPlan()).toBeNull();
     expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).not.toBeChecked();
   },
@@ -324,10 +340,11 @@ const plan = {
   modules: ['parts'],
 };
 const raw = JSON.stringify(plan);
+const incomplete = JSON.stringify({ ...plan, modules: ['rfq'] });
 const limit = 4096;
 
 // Hold only the first read, then let the browser finish it after a newer action.
-function pickPendingFile(): () => Promise<void> {
+function pickPendingFile(contents = raw): () => Promise<void> {
   let resume!: () => Promise<void>;
   jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
     this: FileReader,
@@ -339,7 +356,7 @@ function pickPendingFile(): () => Promise<void> {
         this.readAsArrayBuffer(part);
       });
   });
-  pick(file(raw));
+  pick(file(contents));
   return resume;
 }
 
@@ -445,6 +462,8 @@ it.each([
   ['missing source', JSON.stringify({ format: plan.format, modules: plan.modules })],
   ['wrong type', JSON.stringify({ ...plan, modules: 'parts' })],
   ['unknown ID', JSON.stringify({ ...plan, modules: ['private-value'] })],
+  ['unknown ID alongside RFQ', JSON.stringify({ ...plan, modules: ['private-value', 'rfq'] })],
+  ['noncanonical RFQ', JSON.stringify({ ...plan, modules: ['rfq', 'parts'] })],
   ['duplicate ID', JSON.stringify({ ...plan, modules: ['parts', 'parts'] })],
   ['unsorted IDs', JSON.stringify({ ...plan, modules: ['parts', 'inventory'] })],
   ['empty selection', JSON.stringify({ ...plan, modules: [] })],
@@ -456,6 +475,7 @@ it.each([
   expect(await screen.findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
   expect(container.innerHTML).not.toContain('private');
   expect(preview()).toBeNull();
+  expectNoCorrection();
   expect(download()).toBe(draft);
 });
 
@@ -470,9 +490,140 @@ it.each([
     pick(file(JSON.stringify({ ...plan, modules })));
     expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
     expect(preview()).toBeNull();
+    expect(screen.getByRole('button', { name: reviewDependencies })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: applyCorrection })).toBeNull();
     expect(getPlan()).toBeNull();
   },
 );
+
+it('reviews the exact missing dependencies before applying and undoing a local correction', async () => {
+  const { container } = boot(['insurance']);
+  toggle('پاداش‌ها');
+  const draft = download();
+  await expectLocalOnly(async () => {
+    pick(file(JSON.stringify({ ...plan, modules: ['return-shipments', 'rfq'] })));
+    const review = within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
+    const missing = await review.findByRole('alert');
+    expect(within(missing).getAllByRole('listitem')).toHaveLength(3);
+    expect(missing).toHaveTextContent('سفارش مستقیم قطعات برای حمل مرجوعی قطعات');
+    expect(missing).toHaveTextContent('مدیریت موجودی انبار برای حمل مرجوعی قطعات');
+    expect(missing).toHaveTextContent('تجمیع تقاضاها برای استعلام محرمانهٔ قیمت');
+    expect(review.queryByText('فعال‌سازی')).toBeNull();
+    expect(review.queryByRole('button', { name: applyCorrection })).toBeNull();
+    expect(download()).toBe(draft);
+
+    fireEvent.click(review.getByRole('button', { name: reviewDependencies }));
+    expect(review.getByRole('status')).toHaveFocus();
+    expect(review.getByText('فعال‌سازی').parentElement).toHaveTextContent(
+      'سفارش مستقیم قطعات، تجمیع تقاضاها، استعلام محرمانهٔ قیمت، مدیریت موجودی انبار، حمل مرجوعی قطعات',
+    );
+    expect(review.getByText('غیرفعال‌سازی').parentElement).toHaveTextContent('بیمه');
+    const services = review.getByText('سرویس‌های موردنیاز جدید').parentElement;
+    for (const label of ['بازارگاه', 'تأمین‌کنندگان', 'تدارکات', 'مالی', 'انبار']) {
+      expect(services).toHaveTextContent(label);
+    }
+    expect(review.queryByRole('link')).toBeNull();
+    expect(preview()).toBeNull();
+    expect(download()).toBe(draft);
+    expect(undo()).toBeNull();
+    expect(container.innerHTML).not.toContain('private-file-name');
+    expect(await axe(container)).toHaveNoViolations();
+
+    toggle('سفارش مستقیم قطعات');
+    const atApply = download();
+    fireEvent.click(review.getByRole('button', { name: applyCorrection }));
+    expectNoCorrection();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(download()).toBe(
+      JSON.stringify({
+        ...plan,
+        modules: ['inventory', 'parts', 'procurement', 'return-shipments', 'rfq'],
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(download()).toBe(atApply);
+    expect(undo()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).toHaveTextContent('غیرفعال');
+    expect(screen.getByText('فعال').closest('li')).toContainElement(screen.getByText('بیمه'));
+  });
+});
+
+it('resolves shared and transitive prerequisites once, independent of catalog order', async () => {
+  render(
+    <ProvincePlanner
+      source={plan.source}
+      options={[
+        { id: 'parts', label: 'پایه', selected: false, requires: [], services: ['مشترک'] },
+        {
+          id: 'procurement',
+          label: 'میانی',
+          selected: false,
+          requires: ['parts'],
+          services: ['مشترک'],
+        },
+        { id: 'rfq', label: 'اول', selected: false, requires: ['procurement'], services: [] },
+        { id: 'inventory', label: 'دوم', selected: false, requires: ['procurement'], services: [] },
+        { id: 'insurance', label: 'مستقل', selected: true, requires: [], services: [] },
+      ]}
+    >
+      وضعیت فعلی
+    </ProvincePlanner>,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  pick(file(JSON.stringify({ ...plan, modules: ['inventory', 'rfq'] })));
+  const missing = within(await screen.findByRole('alert')).getAllByRole('listitem');
+  expect(missing.map((item) => item.textContent)).toEqual([
+    'پایه برای میانی',
+    'میانی برای اول و دوم',
+  ]);
+  fireEvent.click(screen.getByRole('button', { name: reviewDependencies }));
+  expect(screen.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+    /^مشترک$/,
+  );
+  fireEvent.click(screen.getByRole('button', { name: applyCorrection }));
+  expect(download()).toBe(
+    JSON.stringify({ ...plan, modules: ['inventory', 'parts', 'procurement', 'rfq'] }),
+  );
+});
+
+it('never replaces a draft when completing a file would reproduce the active profile', async () => {
+  const modules: ProvinceModule[] = ['procurement', 'rfq'];
+  boot(modules);
+  toggle('سفارش مستقیم قطعات');
+  const draft = download();
+  const source = createHash('sha256')
+    .update(JSON.stringify([provinceId, modules]))
+    .digest('hex');
+  pick(file(JSON.stringify({ ...plan, source, modules: ['rfq'] })));
+  fireEvent.click(await screen.findByRole('button', { name: reviewDependencies }));
+  expect(screen.getByText('ماژول‌های این طرح با وضعیت فعلی یکسان است.')).toBeInTheDocument();
+  expectNoCorrection();
+  expect(preview()).toBeNull();
+  expect(download()).toBe(draft);
+});
+
+it('discards or invalidates correction previews without losing the previous undo', async () => {
+  boot(['insurance']);
+  await applyFile(raw);
+  pick(file(incomplete));
+  fireEvent.click(await screen.findByRole('button', { name: reviewDependencies }));
+  fireEvent.click(screen.getByRole('button', { name: 'کنار گذاشتن فایل' }));
+  expect(picker()).toHaveFocus();
+  expectNoCorrection();
+  pick(file(incomplete));
+  fireEvent.click(await screen.findByRole('button', { name: reviewDependencies }));
+  const finish = pickPendingFile(incomplete);
+  expectNoCorrection();
+  pick(file('null'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  await act(finish);
+  expectNoCorrection();
+  expect(download()).toBe(raw);
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(getPlan()).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+});
 
 it('rejects unchanged plans and clears an earlier review even when the new file cannot be read', async () => {
   const { container } = boot(['insurance']);
@@ -499,6 +650,7 @@ it('fails closed if a required module is missing from the available options', as
       source={plan.source}
       options={[
         { id: 'insurance', label: 'بیمه', selected: true, requires: [], services: [] },
+        { id: 'inventory', label: 'وابسته', selected: false, requires: ['rfq'], services: [] },
         {
           id: 'rfq',
           label: 'استعلام محرمانهٔ قیمت',
@@ -514,6 +666,11 @@ it('fails closed if a required module is missing from the available options', as
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   pick(file(JSON.stringify({ ...plan, modules: ['rfq'] })));
   expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
+  expect(preview()).toBeNull();
+  expectNoCorrection();
+  pick(file(JSON.stringify({ ...plan, modules: ['inventory'] })));
+  expect(await screen.findByRole('alert')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expectNoCorrection();
   expect(preview()).toBeNull();
   toggle('استعلام محرمانهٔ قیمت');
   expect(screen.getByRole('status')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
