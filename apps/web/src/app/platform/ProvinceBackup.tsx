@@ -35,8 +35,8 @@ import {
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
 const replacements = [
-  { keep: 'dumps', label: 'جایگزینی فهرست بازیابی' },
-  { keep: 'targets', label: 'جایگزینی فهرست پشتیبان' },
+  { keep: 'dumps', choose: 'انتخاب فهرست بازیابی', replace: 'جایگزینی فهرست بازیابی' },
+  { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
 ] as const;
 type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
 type Comparison = PinComparison | 'reading' | 'invalid-file' | null;
@@ -157,12 +157,14 @@ function Findings({ result }: { result: Result }): ReactElement | null {
   switch (result.kind) {
     case 'reading':
       return <p>در حال بررسی فهرست‌ها…</p>;
+    case 'waiting':
+      return <p>برای مقایسه، فهرست دیگر را هم انتخاب کنید.</p>;
     case 'unreadable':
       return <p>خواندن فایل‌ها ممکن نشد. دوباره انتخاب کنید.</p>;
     case 'invalid':
       return (
         <p>
-          دو فهرست معتبر یا فقط فهرست پشتیبان را از نوع JSON انتخاب کنید. حجم هر فایل باید حداکثر ۶۴
+          دو فهرست معتبر را با هم یا جداگانه از نوع JSON انتخاب کنید. حجم هر فایل باید حداکثر ۶۴
           کیلوبایت باشد. موارد تکراری یا خارج از پیکربندی پذیرفته نمی‌شوند.
         </p>
       );
@@ -228,6 +230,7 @@ function BackupView({ services, source }: Props): ReactElement {
   const hint = useId();
   const ownerHint = useId();
   const picker = useId();
+  const singlePicker = useId();
   const label = useId();
   const replacementHint = useId();
   const reportHint = useId();
@@ -239,12 +242,13 @@ function BackupView({ services, source }: Props): ReactElement {
     result: null,
     pair: {},
   });
-  const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
+  const reportSource = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
+  const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
   const { evidence, selectReport, resetReport, review } = useReport<DrillInspection>((raw) =>
-    coverage?.manifestHash
-      ? inspectDrillDetails(raw, coverage.manifestHash, source, services)
+    reportSource?.manifestHash
+      ? inspectDrillDetails(raw, reportSource.manifestHash, source, services)
       : { kind: 'unverified' },
   );
 
@@ -259,13 +263,21 @@ function BackupView({ services, source }: Props): ReactElement {
   ): Promise<void> {
     const current = ++ticket.current;
     const files = Array.from(event.currentTarget.files ?? []);
+    const mode = event.currentTarget.multiple ? 'combined' : 'individual';
     event.currentTarget.value = '';
-    const retained = keep && pair[keep];
-    const pending = keep ? { [keep]: retained } : {};
+    let pending: InventoryPair = {};
+    if (keep) pending = { [keep]: pair[keep] };
+    else if (files.length === 1 && (!pair.dumps || !pair.targets)) pending = pair;
     resetReport();
     setSelection({ result: { kind: 'reading' }, pair: pending });
     try {
-      const next = await inspectFiles(files, source, services, retained);
+      const next = await inspectFiles(
+        files,
+        source,
+        services,
+        pending.dumps ?? pending.targets,
+        mode,
+      );
       if (current === ticket.current) setSelection(next);
     } catch {
       if (current === ticket.current)
@@ -293,11 +305,27 @@ function BackupView({ services, source }: Props): ReactElement {
           </div>
         )}
         <p id={hint} className="text-content-muted">
-          دو فهرست بازیابی و پشتیبان را هم‌زمان انتخاب کنید. برای بررسی گزارش تمرین، فهرست پشتیبان
-          به‌تنهایی کافی است. بررسی فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها
-          به سرور فرستاده نمی‌شوند.
+          برای مقایسه، فهرست‌های پشتیبان و بازیابی را جداگانه یا با هم انتخاب کنید. ترتیب انتخاب مهم
+          نیست. برای بررسی مستقل گزارش تمرین، از گزینهٔ «انتخاب دو فهرست» فقط فهرست پشتیبان را
+          انتخاب کنید. بررسی فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها به سرور
+          فرستاده نمی‌شوند. این بررسی داده‌ای را بازیابی نمی‌کند.
         </p>
         <div className="flex flex-wrap items-center gap-3">
+          {!pair.dumps && !pair.targets && (
+            <label htmlFor={singlePicker} className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              <span id={`${singlePicker}-label`}>انتخاب یک فهرست</span>
+              <input
+                id={singlePicker}
+                type="file"
+                accept=".json,application/json"
+                aria-labelledby={`${singlePicker}-label`}
+                aria-describedby={needsOwners ? `${ownerHint} ${hint}` : hint}
+                className="sr-only"
+                onChange={select}
+              />
+            </label>
+          )}
           <label htmlFor={picker} className={pickerStyle}>
             <Files size={17} aria-hidden />
             <span id={label}>انتخاب دو فهرست</span>
@@ -332,18 +360,18 @@ function BackupView({ services, source }: Props): ReactElement {
             <p id={replacementHint} className="text-content-muted">
               {!pair.targets && 'فهرست پشتیبان در این صفحه نگه داشته شد. '}
               {!pair.dumps && 'فهرست بازیابی در این صفحه نگه داشته شد. '}
-              با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای
-              بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت و اثر انگشت
-              نمایهٔ مقصد را دوباره بسنجید.
+              {choosingPartner
+                ? 'پس از انتخاب فهرست دوم، هر دو با نمایهٔ فعال سنجیده می‌شوند.'
+                : 'با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد را دوباره بسنجید.'}
             </p>
             <div className="flex flex-wrap items-center gap-3">
-              {replacements.map(({ keep, label }) => {
+              {replacements.map(({ keep, choose, replace }) => {
                 if (!pair[keep]) return null;
                 const id = `${picker}-${keep}`;
                 return (
                   <label key={keep} htmlFor={id} className={pickerStyle}>
                     <Files size={17} aria-hidden />
-                    <span id={`${id}-label`}>{label}</span>
+                    <span id={`${id}-label`}>{choosingPartner ? choose : replace}</span>
                     <input
                       id={id}
                       type="file"
@@ -363,16 +391,20 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
-          {coverage && !coverage.manifestHash && (
+          {reportSource && !reportSource.manifestHash && (
             <p>
               محاسبهٔ اثر انگشت فهرست ممکن نشد. برای بررسی گزارش، فایل اصلی را در مرورگری با
               پشتیبانی از محاسبهٔ هش و روی اتصال امن انتخاب کنید.
             </p>
           )}
         </div>
-        {coverage?.manifestHash && (
+        {reportSource?.manifestHash && (
           <div className="space-y-2 border-t border-border pt-3">
-            <p className="font-semibold">شواهد تمرین بازیابی و بازگشت</p>
+            <p className="font-semibold">
+              {reportSource.kind === 'dump'
+                ? 'بررسی مستقل گزارش تمرین با فهرست پشتیبان'
+                : 'شواهد تمرین بازیابی و بازگشت'}
+            </p>
             <p id={reportHint} className="text-content-muted">
               گزارش نهایی تمرین با داده‌های ساختگی را در قالب JSON تا ۶۴ کیلوبایت انتخاب کنید. این
               مقایسه اصالت یا تازگی گزارش، سلامت پشتیبان یا بازیابی واقعی پایگاه داده را تأیید
