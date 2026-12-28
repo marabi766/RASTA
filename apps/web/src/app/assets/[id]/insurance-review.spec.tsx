@@ -6444,6 +6444,171 @@ describe('saved renewal simulation against its source policy', () => {
       expectStatusRequests(missing);
     });
 
+    describe('full renewal history replacement', () => {
+      const references = Array.from({ length: 10 }, (_, index) => 'saved-' + index);
+      const full = JSON.stringify(references);
+      const afterReplacement = JSON.stringify([
+        missing,
+        ...references.slice(0, 3),
+        ...references.slice(4),
+      ]);
+      const anotherSlot = 'rasta:insurance:another-tenant:receipt';
+      const picker = { name: 'رسید تمدید برای جایگزینی' };
+      const replaceFourth = { name: 'تأیید جایگزینی رسید شمارهٔ ۴' };
+      const cancel = { name: 'انصراف از جایگزینی' };
+
+      async function recoverInFullHistory(value = missing): Promise<ReturnType<typeof render>> {
+        sessionStorage.setItem(slot, full);
+        action.mockResolvedValueOnce(receipt);
+        const view = render(recoveryView(true));
+        findReceipt(value);
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        return view;
+      }
+
+      function chooseFourth(): HTMLElement {
+        fireEvent.change(screen.getByRole('combobox', picker), { target: { value: '4' } });
+        return screen.getByRole('button', replaceFourth);
+      }
+
+      it('requires an explicit choice and lets the user cancel without changing storage', async () => {
+        const { container } = await recoverInFullHistory();
+        const select = screen.getByRole('combobox', picker);
+        expect(select).toHaveValue('');
+        expect(within(select).getAllByRole('option')).toHaveLength(11);
+        expect(screen.queryByRole('button', { name: /^تأیید جایگزینی/ })).toBeNull();
+        expect(chooseFourth()).toHaveAttribute('type', 'button');
+        expect(sessionStorage.getItem(slot)).toBe(full);
+        for (const ref of [missing, ...references]) expect(container.innerHTML).not.toContain(ref);
+        const back = screen.getByRole('button', cancel);
+        expect(back).toHaveAttribute('type', 'button');
+        fireEvent.click(back);
+        expect(select).toHaveValue('');
+        expect(select).toHaveFocus();
+        expect(screen.queryByRole('button', replaceFourth)).toBeNull();
+        expect(screen.queryByText(savedMessage)).toBeNull();
+        expect(screen.getByRole('heading', heading)).toBeVisible();
+        expect({ ...sessionStorage }).toEqual({ [slot]: full });
+        expectStatusRequests(missing);
+      });
+
+      it('keeps only the final choice for replacement and reopens by checking status again', async () => {
+        sessionStorage.setItem(anotherSlot, full);
+        const view = await recoverInFullHistory();
+        fireEvent.change(screen.getByRole('combobox', picker), { target: { value: '10' } });
+        expect(screen.getByRole('button', { name: 'تأیید جایگزینی رسید شمارهٔ ۱۰' })).toBeVisible();
+        const replace = chooseFourth();
+        expect(sessionStorage.getItem(slot)).toBe(full);
+        fireEvent.click(replace);
+        expect(await screen.findByText(savedMessage)).toBeVisible();
+        expect(screen.queryByRole('combobox', picker)).toBeNull();
+        expect(screen.queryByRole('heading', heading)).toBeNull();
+        const expected = { [slot]: afterReplacement, [anotherSlot]: full };
+        expect({ ...sessionStorage }).toEqual(expected);
+        expectStatusRequests(missing);
+        view.unmount();
+
+        const finish = delayReceipt();
+        const { container } = render(page(source.validTo, null, true));
+        expect(screen.queryByText(savedMessage)).toBeNull();
+        expectStatusRequests(missing);
+        fireEvent.click(
+          screen.getByRole('button', {
+            name: 'نمایش رسید شبیه‌سازی تمدید شمارهٔ ۱ برای بیمه‌نامهٔ ' + source.policyNumber,
+          }),
+        );
+        expect(screen.queryByRole('heading', heading)).toBeNull();
+        expect(container).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expectStatusRequests(missing, missing);
+        await act(async () => finish());
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(container).toHaveTextContent(
+          /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+        );
+        expect(container.innerHTML).not.toContain(missing);
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expect(verifyPolicy).not.toHaveBeenCalled();
+        expectStatusRequests(missing, missing);
+        expect({ ...sessionStorage }).toEqual(expected);
+      });
+
+      it.each(['saved-3', 'opaque.' + 'x'.repeat(43)])(
+        'never offers replacement for a stored reference or a signed confirmation (case %#)',
+        async (value) => {
+          const { container } = await recoverInFullHistory(value);
+          expect(screen.queryByRole('combobox', picker)).toBeNull();
+          expect(container.innerHTML).not.toContain(value);
+          expect({ ...sessionStorage }).toEqual({ [slot]: full });
+          expectStatusRequests(value);
+        },
+      );
+
+      it('drops the choice when the recovery scope changes even with an identical list', async () => {
+        sessionStorage.setItem(anotherSlot, full);
+        const { rerender } = await recoverInFullHistory();
+        const replace = chooseFourth();
+        rerender(recoveryView(true, 'another-tenant'));
+        expect(screen.queryByRole('combobox', picker)).toBeNull();
+        expect(screen.queryByRole('button', replaceFourth)).toBeNull();
+        fireEvent.click(replace);
+        expect(screen.queryByText(savedMessage)).toBeNull();
+        expect({ ...sessionStorage }).toEqual({ [slot]: full, [anotherSlot]: full });
+        expectStatusRequests(missing);
+      });
+
+      it.each([
+        [pendingSlot, pending],
+        [slot, JSON.stringify(references.slice(1))],
+        [slot, JSON.stringify([reference, ...references.slice(1)])],
+        [slot, JSON.stringify([...references.slice(0, 3), missing, ...references.slice(4)])],
+        [slot, JSON.stringify([references[1], references[0], ...references.slice(2)])],
+        [slot, JSON.stringify([...references, null])],
+        [slot, JSON.stringify([...references, references[0]])],
+        [slot, JSON.stringify([...references, otherReference])],
+      ] as const)('rejects a silent change before confirmation (case %#)', async (key, value) => {
+        await recoverInFullHistory();
+        const replace = chooseFourth();
+        sessionStorage.setItem(key, value);
+        const original = { ...sessionStorage };
+        const writes = jest.spyOn(Storage.prototype, 'setItem');
+        try {
+          fireEvent.click(replace);
+          expect(writes).not.toHaveBeenCalled();
+          expect(screen.queryByText(savedMessage)).toBeNull();
+          expect({ ...sessionStorage }).toEqual(original);
+          expectStatusRequests(missing);
+        } finally {
+          writes.mockRestore();
+        }
+      });
+
+      it.each(['throws', 'ignores write'])(
+        'keeps the original list and allows a local retry when storage %s',
+        async (failure) => {
+          const { container } = await recoverInFullHistory();
+          const replace = chooseFourth();
+          const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+            if (failure === 'throws') throw new Error('storage error ' + missing);
+          });
+          try {
+            fireEvent.click(replace);
+            expect(screen.getByText(/جایگزینی تأیید نشد/)).toBeVisible();
+            expect(screen.queryByText(savedMessage)).toBeNull();
+            expect(screen.getByRole('heading', heading)).toBeVisible();
+            expect(container.innerHTML).not.toContain(missing);
+            expect({ ...sessionStorage }).toEqual({ [slot]: full });
+          } finally {
+            storage.mockRestore();
+          }
+          fireEvent.click(replace);
+          expect(await screen.findByText(savedMessage)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual({ [slot]: afterReplacement });
+          expectStatusRequests(missing);
+        },
+      );
+    });
+
     it.each([
       [pendingSlot, pending],
       [slot, JSON.stringify([otherReference, reference])],
