@@ -3,6 +3,8 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { RfqEvaluationForm } from './RfqEvaluationForm';
 import { checkEvaluation, submitEvaluation } from './evaluation-actions';
 
+const mockRefresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
 jest.mock('./evaluation-actions', () => ({
   submitEvaluation: jest.fn(),
   checkEvaluation: jest.fn(),
@@ -11,6 +13,7 @@ jest.mock('./evaluation-actions', () => ({
 const submit = jest.mocked(submitEvaluation);
 const check = jest.mocked(checkEvaluation);
 beforeEach(() => {
+  mockRefresh.mockReset();
   submit.mockReset();
   check.mockReset();
 });
@@ -136,6 +139,114 @@ it.each([
     expect(submit).toHaveBeenCalledTimes(1);
   },
 );
+
+it('reopens after a competing score only on a fresh revision without replay or acceptance', async () => {
+  submit.mockResolvedValueOnce({
+    kind: 'UNCONFIRMED',
+    correlationId: 'COR-1',
+    evaluationCheck: 'signed-cell',
+  });
+  check.mockResolvedValueOnce({ status: 'ADVANCED', revision: 3 });
+  const { container, rerender } = render(<RfqEvaluationForm {...fields} />);
+  change(/تصمیم ارزیاب/, 'SCORED');
+  change(/^معیار/, 'QUALITY');
+  change(/^امتیاز/, '8');
+  fireEvent.click(screen.getByRole('button'));
+  fireEvent.click(await screen.findByRole('button', { name: /بررسی نسخه/ }));
+  expect(await screen.findByText(/به ۳ رسیده است/)).toHaveTextContent('تأیید نمی‌کند');
+  expect(mockRefresh).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: /تازه‌سازی ارزیابی/ }));
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('form')).toBeNull();
+  rerender(<RfqEvaluationForm {...fields} baseline="lagging" />);
+  expect(container.querySelector('form')).toBeNull();
+  rerender(
+    <RfqEvaluationForm
+      {...fields}
+      baseline="fresh"
+      revisions={[0, 4]}
+      criteria={[...fields.criteria].reverse()}
+    />,
+  );
+  expect(container.querySelector('form')).toHaveFocus();
+  expect(screen.getByLabelText(/^معیار/)).toHaveValue('QUALITY');
+  expect(screen.getByLabelText(/^امتیاز/)).toHaveValue('');
+  expect(screen.getByRole('button', { name: /ثبت تصمیم/ })).toBeDisabled();
+  expect(screen.getByText(/COR-1/)).toBeInTheDocument();
+  expect(screen.queryByText(/تأیید شد/)).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(check).toHaveBeenCalledTimes(1);
+  submit.mockResolvedValueOnce({ kind: 'RECORDED', decision: 'SCORED', scoreRevision: 5 });
+  change(/^امتیاز/, '7');
+  fireEvent.click(screen.getByRole('button', { name: /ثبت تصمیم/ }));
+  expect(await screen.findByText(/نسخه امتیاز.*۵/)).toBeInTheDocument();
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]?.[0]).toBeNull();
+  expect(Object.fromEntries(submit.mock.calls[1]![1])).toEqual({
+    csrf: fields.csrfToken,
+    baseline: 'fresh',
+    decision: 'SCORED',
+    criterionCode: 'QUALITY',
+    score: '7',
+    expectedRevision: '4',
+  });
+});
+
+it.each([true, false])(
+  'reopens after RELOAD with criterion still eligible = %s',
+  async (eligible) => {
+    submit.mockResolvedValueOnce({ kind: 'RELOAD' });
+    const { rerender } = render(<RfqEvaluationForm {...fields} />);
+    change(/تصمیم ارزیاب/, 'SCORED');
+    change(/^معیار/, 'QUALITY');
+    change(/^امتیاز/, '8');
+    fireEvent.click(screen.getByRole('button'));
+    await screen.findByText(/ثبت ارزیابی تأیید نشد/);
+    fireEvent.click(screen.getByRole('button', { name: /تازه‌سازی ارزیابی/ }));
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+    rerender(
+      <RfqEvaluationForm
+        {...fields}
+        baseline="fresh"
+        criteria={eligible ? fields.criteria : fields.criteria.slice(1)}
+        revisions={eligible ? [3, 0] : [0]}
+      />,
+    );
+    expect(screen.getByLabelText(/تصمیم ارزیاب/)).toHaveValue(eligible ? 'SCORED' : '');
+    if (eligible) {
+      expect(screen.getByLabelText(/^معیار/)).toHaveValue('QUALITY');
+      expect(screen.getByLabelText(/^امتیاز/)).toHaveValue('');
+    } else {
+      expect(screen.queryByLabelText(/^معیار/)).toBeNull();
+    }
+    expect(screen.getByRole('button')).toBeDisabled();
+    expect(screen.queryByText(/تأیید شد/)).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(check).not.toHaveBeenCalled();
+  },
+);
+
+it('waits for a new form after RELOAD and never restores a recusal or its reason', async () => {
+  submit.mockResolvedValueOnce({ kind: 'RELOAD' });
+  const { rerender, container } = render(<RfqEvaluationForm {...fields} />);
+  change(/تصمیم ارزیاب/, 'RECUSED');
+  change(/دلیل تصمیم/, 'CONFLICT_OF_INTEREST');
+  fireEvent.click(screen.getByRole('button'));
+  await screen.findByText(/ثبت ارزیابی تأیید نشد/);
+  rerender(<RfqEvaluationForm {...fields} baseline="intervening" />);
+  fireEvent.click(screen.getByRole('button', { name: /تازه‌سازی ارزیابی/ }));
+  expect(container.querySelector('form')).toBeNull();
+  rerender(<RfqEvaluationForm {...fields} />);
+  expect(container.querySelector('form')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /تازه‌سازی ارزیابی/ }));
+  rerender(<RfqEvaluationForm {...fields} baseline="fresh" />);
+  expect(screen.getByLabelText(/تصمیم ارزیاب/)).toHaveValue('');
+  expect(container.querySelector('[name="reasonCode"]')).toBeNull();
+  expect(screen.getByRole('button')).toBeDisabled();
+  expect(screen.queryByText(/تأیید شد|ثبت شده است/)).toBeNull();
+  expect(mockRefresh).toHaveBeenCalledTimes(2);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
 
 it('locks an unconfirmed score to the original request and shows the confirmed revision once', async () => {
   submit

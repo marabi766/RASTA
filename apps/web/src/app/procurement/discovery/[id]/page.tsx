@@ -765,14 +765,18 @@ function selectionDraftKey(session: WebSession, rfq: RfqDetail, canDraft: boolea
     .digest('base64url');
 }
 
-// mintFinalization verifies the acting organization and signs a new submission
-// ID on every read. Keep readback only for the same reviewer, login and RFQ version.
-function finalizationKey(session: WebSession, rfq: RfqDetail): string {
+// Signed submissions rotate on every read. Keep local recovery state only for
+// the same reviewer, login, permissions and RFQ version.
+function reviewerKey(
+  session: WebSession,
+  rfq: RfqDetail,
+  purpose: 'evaluation' | 'finalization',
+): string {
   const person = tokenPerson(session.accessToken);
   return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
     .update(
       JSON.stringify([
-        'rasta-web/rfq-finalization/v1',
+        `rasta-web/rfq-${purpose}/v1`,
         rfq.organizationId,
         [...new Set(sessionRoles(session))].sort(),
         session.subject,
@@ -1051,7 +1055,7 @@ async function evaluationView({
       {/* A fragment-free GET drops the action state and keeps only the validated list origin. */}
       {fields && (
         <RfqFinalizeForm
-          key={finalizationKey(session, rfq)}
+          key={reviewerKey(session, rfq, 'finalization')}
           {...fields}
           refreshHref={rankedPanelHref()}
         />
@@ -1303,6 +1307,8 @@ async function buyerQuotations({
   const eligible = data.opened && canRequestEvaluation(session, rfq);
   // Both reads are audited. Only request the matrix on explicit evaluator intent.
   const evaluations = eligible && assess ? await prepareEvaluations(session, rfq, data) : null;
+  // The enclosing list item keys each form by quotation, even if bids reorder.
+  const evaluationKey = evaluations && reviewerKey(session, rfq, 'evaluation');
   return (
     <>
       {opening}
@@ -1364,7 +1370,7 @@ async function buyerQuotations({
                   )}
                   {fields === null && <p>شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.</p>}
                   {fields && (
-                    <RfqEvaluationForm key={fields.baseline} {...fields} criteria={rfq.criteria} />
+                    <RfqEvaluationForm key={evaluationKey} {...fields} criteria={rfq.criteria} />
                   )}
                 </li>
               );

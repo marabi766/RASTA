@@ -4181,7 +4181,18 @@ describe('buyer quotation review', () => {
       expect(html).toContain('دسترسی به ثبت ارزیابی تأیید نشد');
     });
 
-    it('withholds only the recused quotation from evaluation', async () => {
+    it('stops a fresh evaluation read before fetching bids after role loss', async () => {
+      const selection = assess();
+      await formFor('SCORED', openedRfq, 2);
+      gateway.mockClear();
+      session.mockResolvedValue(evaluatorSession('ORG-A'));
+      await expect(detail(selection)).rejects.toThrow('not found');
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('withholds the previously selected quotation after recusal on a fresh read', async () => {
+      await formFor('SCORED', openedRfq, 2);
+      gateway.mockClear();
       answer(openedRfq);
       answer({
         ...review,
@@ -4192,6 +4203,9 @@ describe('buyer quotation review', () => {
       const html = await detail(assess());
       expect(html).toContain('شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.');
       expect(evaluationForms(html, 'SCORED')).toHaveLength(1);
+      expect(html.indexOf('کناره‌گیری کرده‌اید')).toBeLessThan(html.indexOf('name="decision"'));
+      expect(gateway).toHaveBeenCalledTimes(3);
+      expectScopedReads(gateway.mock.calls, evaluator);
     });
 
     it('pins each revision to its signed criterion even when the response order changes', async () => {
@@ -4256,7 +4270,11 @@ describe('buyer quotation review', () => {
         scoreScaled: 900,
       };
       lastKey({ ...command, expectedRevision: 1 });
+      gateway.mockClear();
       const fresh = await scoreForm(2);
+      expect(fresh.get(BASELINE_FIELD)).not.toBe(stale.get(BASELINE_FIELD));
+      expect(gateway).toHaveBeenCalledTimes(3);
+      expectScopedReads(gateway.mock.calls, evaluator);
       answer(openedRfq);
       answerScore(900, 2);
       expect(await submitEvaluation(null, fresh)).toMatchObject({

@@ -1,6 +1,7 @@
 'use client';
 
-import { useActionState, useState, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
+import { useActionState, useEffect, useRef, useState, useTransition } from 'react';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
@@ -28,17 +29,112 @@ function revisionMessage(result: EvaluationCheck): string {
     : `در آخرین بررسی، نسخهٔ امتیاز شما برای این معیار همچنان ${revision} بود. نتیجهٔ درخواست هنوز مشخص نیست.`;
 }
 
-export function RfqEvaluationForm(
-  props: EvaluationFields & Pick<RfqDetail, 'criteria'>,
-): React.JSX.Element {
+type EvaluationProps = EvaluationFields & Pick<RfqDetail, 'criteria'>;
+type Selection = {
+  code: string;
+  minimumRevision: number;
+  correlationId?: string;
+};
+type Recovery =
+  | { kind: 'SUBMITTED'; fields: EvaluationProps }
+  | { kind: 'REFRESH'; target: Selection; previous: readonly string[] };
+
+function PreviousAttempt({ correlationId }: Pick<Selection, 'correlationId'>): React.JSX.Element {
+  return (
+    <Alert tone="warning">
+      ثبت ارزیابی قبلی تأیید نشد. تازه‌سازی فقط وضعیت فعلی را می‌خواند و درخواست قبلی را دوباره
+      نمی‌فرستد.
+      {correlationId && (
+        <>
+          {' '}
+          کد پیگیری <bdi dir="ltr">{correlationId}</bdi>
+        </>
+      )}
+    </Alert>
+  );
+}
+
+export function RfqEvaluationForm(props: EvaluationProps): React.JSX.Element {
+  const router = useRouter();
+  const [refreshing, startRefresh] = useTransition();
+  const [recovery, setRecovery] = useState<Recovery | null>(null);
+  const fields = recovery?.kind === 'SUBMITTED' ? recovery.fields : props;
+  let selection: Selection | null = null;
+
+  function refreshPage(): void {
+    startRefresh(() => router.refresh());
+  }
+
+  if (recovery?.kind === 'REFRESH') {
+    const { target, previous } = recovery;
+    const index = props.criteria.findIndex((criterion) => criterion.code === target.code);
+    const revision = props.revisions[index];
+    // A concurrent read may still be behind the revision seen by the status check.
+    if (
+      refreshing ||
+      previous.includes(props.baseline) ||
+      (index >= 0 && (revision === undefined || revision < target.minimumRevision))
+    ) {
+      return (
+        <div dir="rtl" className="mt-4 flex flex-col gap-2">
+          <PreviousAttempt correlationId={target.correlationId} />
+          <p role="status">
+            {refreshing ? 'در حال بررسی دسترسی و نسخهٔ امتیاز…' : 'نسخهٔ تازه هنوز در دسترس نیست.'}
+          </p>
+          <Button type="button" disabled={refreshing} onClick={refreshPage}>
+            تازه‌سازی ارزیابی بدون ارسال دوباره
+          </Button>
+        </div>
+      );
+    }
+    selection = index >= 0 ? target : { ...target, code: '' };
+  }
+
+  return (
+    <EvaluationAttempt
+      key={fields.baseline}
+      fields={fields}
+      selection={selection}
+      onOpened={() => setRecovery(null)}
+      onSubmit={() => setRecovery({ kind: 'SUBMITTED', fields })}
+      onRefresh={(target) => {
+        // An intervening page read may already have rotated the submitted form.
+        setRecovery({ kind: 'REFRESH', target, previous: [fields.baseline, props.baseline] });
+        refreshPage();
+      }}
+    />
+  );
+}
+
+function EvaluationAttempt({
+  fields,
+  selection,
+  onOpened,
+  onSubmit,
+  onRefresh,
+}: {
+  fields: EvaluationProps;
+  selection: Selection | null;
+  onOpened: () => void;
+  onSubmit: () => void;
+  onRefresh: (target: Selection) => void;
+}): React.JSX.Element {
+  const { csrfToken, baseline, revisions, criteria } = fields;
+  const form = useRef<HTMLFormElement>(null);
+  const [initial] = useState(selection);
+  useEffect(() => {
+    if (selection) {
+      form.current?.focus();
+      onOpened();
+    }
+  }, [selection, onOpened]);
   const [state, action, pending] = useActionState(submitEvaluation, null);
-  const [submitted, setSubmitted] = useState<typeof props | null>(null);
-  const { csrfToken, baseline, revisions, criteria } = submitted ?? props;
   const [result, setResult] = useState<EvaluationCheck | null>(null);
+  const [advanced, setAdvanced] = useState<number | null>(null);
   const [checking, startCheck] = useTransition();
-  const [decision, setDecision] = useState('');
+  const [decision, setDecision] = useState(initial?.code ? 'SCORED' : '');
   const [reason, setReason] = useState('');
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(initial?.code ?? '');
   const [score, setScore] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
   const recusing = decision === 'RECUSED';
@@ -52,7 +148,10 @@ export function RfqEvaluationForm(
     data.set(BASELINE_FIELD, checkToken);
     startCheck(async () => {
       try {
-        setResult(await checkEvaluation(data));
+        const status = await checkEvaluation(data);
+        setResult(status);
+        if (status.status === 'ADVANCED')
+          setAdvanced((previous) => Math.max(previous ?? 0, status.revision));
       } catch {
         setResult({ status: 'UNAVAILABLE' });
       }
@@ -69,14 +168,35 @@ export function RfqEvaluationForm(
   const revision = revisions[index];
   const validScore =
     criterion && parseRfqScore(score, criterion) !== null && revision !== undefined;
+  const refreshButton = (
+    <div>
+      <p>با تازه‌سازی، دسترسی شما دوباره بررسی و مشاهدهٔ پیشنهادها ثبت می‌شود.</p>
+      <Button
+        type="button"
+        disabled={pending || checking}
+        onClick={() =>
+          onRefresh({
+            code: scoring ? code : '',
+            minimumRevision: advanced ?? revision ?? 0,
+            ...(retry && { correlationId: state.correlationId }),
+          })
+        }
+      >
+        تازه‌سازی ارزیابی بدون ارسال دوباره
+      </Button>
+    </div>
+  );
 
   if (state?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>;
   if (state?.kind === 'RELOAD')
     return (
-      <Alert tone="warning">
-        ثبت ارزیابی تأیید نشد. صفحه را تازه کنید و وضعیت پیشنهاد و شماره نسخه را بررسی کنید.
-      </Alert>
+      <div dir="rtl" className="mt-4 flex flex-col gap-2">
+        <Alert tone="warning">
+          ثبت ارزیابی تأیید نشد. وضعیت پیشنهاد و شماره نسخه را بررسی کنید.
+        </Alert>
+        {refreshButton}
+      </div>
     );
   if (state?.kind === 'RECORDED')
     return (
@@ -142,17 +262,20 @@ export function RfqEvaluationForm(
 
   return (
     <form
+      ref={form}
+      tabIndex={-1}
       action={action}
       dir="rtl"
       className="mt-4 flex flex-col gap-3 border-t border-border pt-3"
       autoComplete="off"
       onSubmit={() => {
         // A refresh must not replace the signed target of a check or an exact retry.
-        if ((scoring || readOnly) && !retry) setSubmitted(props);
+        if (!retry) onSubmit();
         setResult(null);
       }}
       onReset={(event) => event.preventDefault()}
     >
+      {initial && <PreviousAttempt correlationId={initial.correlationId} />}
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={BASELINE_FIELD} value={baseline} />
       <input type="hidden" name="decision" value={decision} />
@@ -301,6 +424,7 @@ export function RfqEvaluationForm(
             {checking ? 'در حال بررسی…' : 'بررسی نسخهٔ امتیاز بدون ارسال دوباره'}
           </Button>
           <p role="status">{!checking && !pending && result && revisionMessage(result)}</p>
+          {advanced !== null && refreshButton}
         </div>
       )}
       <div>
