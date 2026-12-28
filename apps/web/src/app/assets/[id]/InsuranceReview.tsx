@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent,
   type ReactElement,
   type Ref,
 } from 'react';
@@ -260,7 +261,7 @@ type SaleContext = {
 };
 
 // History and the purchase form mount separately. Only the matching live form can
-// accept a comparison. No receipt data or choice tokens travel through storage or URLs.
+// accept terms directly. Reopening offers requires a new status read for each receipt.
 type SaleReviewTarget = {
   recoveryKey: string;
   quote: Quote;
@@ -392,6 +393,13 @@ type ReviewProps = {
   source?: RenewalSource | undefined;
   renewalHref?: string | undefined;
   newSale: Quote | undefined;
+  reopenedSale?:
+    | {
+        context: string;
+        expiredPolicyId?: string | undefined;
+        quote: Extract<ComparisonState, { kind: 'COMPARISON' }>['quote'];
+      }
+    | undefined;
   overlapCandidates?: readonly ActivePolicy[] | undefined;
   samples: Labels;
   requireSelection: boolean;
@@ -737,12 +745,21 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
     renewalPolicyId,
     props.review.csrfToken,
     props.canRecoverWithoutQuotes,
+    props.reopenedSale?.context,
   ]);
   return <ScopedReview key={scope} {...props} />;
 }
 
 function ScopedReview(props: ReviewProps): ReactElement {
-  const [read, setRead] = useState<RefreshRequest | RefreshedComparison>();
+  const [choice] = useState(() => readSaleChoice(props));
+  return choice ? <ReopenSale {...props} choice={choice} /> : <OfferSession {...props} />;
+}
+
+function OfferSession({
+  initial,
+  ...props
+}: ReviewProps & { initial?: RefreshedComparison }): ReactElement {
+  const [read, setRead] = useState<RefreshRequest | RefreshedComparison | undefined>(initial);
   const refreshed = read && 'result' in read ? read : undefined;
   const loading = refreshed ? undefined : read;
   const savedChoice = read?.origin === 'REVIEW' ? read.savedChoice : undefined;
@@ -2040,27 +2057,209 @@ function ReadOnlyReceipt({
 
 type ReceiptChoice = { receipt: SavedReceipt; label: string };
 
+// Keep the choice in this tab, bound to one fresh-offers link and the exact
+// ordered status history. Neither the selection tokens nor receipt terms persist.
+function saleChoiceSlot(slot: string): string {
+  return slot + ':comparison';
+}
+
+const receiptPosition = z
+  .number()
+  .int()
+  .min(0)
+  .max(RECEIPT_LIMIT - 1);
+const saleChoiceSchema = z
+  .object({
+    href: z.string(),
+    references: z.array(z.string().refine(isReference)).min(2).max(RECEIPT_LIMIT),
+    positions: z.tuple([receiptPosition, receiptPosition]),
+  })
+  .strict();
+
+type SaleChoice = {
+  slot: string;
+  raw: string;
+  references: string[];
+  pair: ReceiptPair;
+};
+
+function readSaleChoice({
+  review,
+  reopenedSale,
+  requireSelection,
+}: ReviewProps): SaleChoice | undefined {
+  if (
+    !requireSelection ||
+    !reopenedSale ||
+    review.renewalPolicyId !== null ||
+    !isReference(review.recoveryKey) ||
+    !SAMPLES.some((id) => reopenedSale.quote.offers[id].status === 'AVAILABLE' && review.tokens[id])
+  )
+    return;
+  const slot = recoverySlot(review.recoveryKey);
+  try {
+    const raw = sessionStorage.getItem(saleChoiceSlot(slot));
+    if (!raw || raw.length > 2 * MAX_HISTORY_LENGTH) return;
+    const parsed = saleChoiceSchema.safeParse(JSON.parse(raw));
+    const recompare = recompareSchema.safeParse(
+      new URLSearchParams(location.search).get('recompare'),
+    );
+    if (!parsed.success || !recompare.success) return;
+    const { href, references, positions } = parsed.data;
+    const target = contextHref(
+      reopenedSale.context,
+      `/assets/${encodeURIComponent(review.assetId)}#insurance-quotes`,
+      { expiredPolicyId: reopenedSale.expiredPolicyId, recompare: recompare.data },
+    );
+    if (href !== target || href !== location.pathname + location.search + location.hash) return;
+    const first = references[positions[0]];
+    const second = references[positions[1]];
+    if (first && second && first !== second)
+      return { slot, raw, references, pair: [first, second] };
+  } catch {
+    // A disabled or corrupt tab store cannot supply a historical baseline.
+  }
+  return;
+}
+
+function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }): ReactElement {
+  const [lookup, finish] = useState<ReceiptLookup | null>();
+  const isActive = useReceiptScopeActive();
+  const started = useRef(false);
+  const stale = useRef(false);
+  useLayoutEffect(() => {
+    if (lookup !== undefined) return;
+    const current = (): boolean =>
+      isActive() && !stale.current && matchesReceiptList(choice.slot, choice.references);
+    if (!started.current) {
+      started.current = true;
+      try {
+        const key = saleChoiceSlot(choice.slot);
+        if (sessionStorage.getItem(key) !== choice.raw) {
+          finish(null);
+          return;
+        }
+        sessionStorage.removeItem(key);
+      } catch {
+        finish(null);
+        return;
+      }
+      void compareReceipts(choice.pair, null, async (reference) => {
+        if (!current()) return null;
+        const status = await readReceiptStatus(props.review, reference);
+        return current() ? (status ?? null) : null;
+      }).then((result) => {
+        if (isActive()) finish(current() ? result : null);
+      });
+    }
+    return subscribeToReceipts(() => {
+      if (!current()) stale.current = true;
+    });
+  }, [choice, isActive, lookup, props.review]);
+
+  if (lookup === undefined)
+    return (
+      <p dir="rtl" role="status">
+        در حال بررسی دوبارهٔ دو رسید…
+      </p>
+    );
+  if (lookup?.kind === 'SINGLE' && lookup.result.kind === 'REFUSED')
+    return <Alert tone="info">{STATUS_GUIDANCE[lookup.result.reason]}</Alert>;
+  if (lookup?.kind !== 'PAIR' || !props.reopenedSale)
+    return (
+      <>
+        <Alert tone="info">
+          دو رسید دوباره تأیید نشدند. برای مقایسه، از فهرست رسیدها دوباره انتخاب کنید.
+        </Alert>
+        <OfferSession {...props} />
+      </>
+    );
+  const number = toPersianDigits(String(choice.references.indexOf(choice.pair[0]) + 1));
+  return (
+    <OfferSession
+      {...props}
+      initial={{
+        origin: 'REVIEW',
+        previous: displayedTerms(lookup.receipts[0]),
+        savedChoice: { references: choice.references, label: 'انتخاب رسید شمارهٔ ' + number },
+        result: {
+          kind: 'COMPARISON',
+          quote: props.reopenedSale.quote,
+          tokens: props.review.tokens,
+        },
+      }}
+    />
+  );
+}
+
 function FreshSaleComparison({
   href,
   recoveryKey,
   references,
+  saved,
 }: {
   href: string;
   recoveryKey: string;
   references: string[];
+  saved?: { pair: ReceiptPair; choices: ReceiptChoice[]; samples: Labels } | undefined;
 }): ReactElement {
+  const [unavailable, setUnavailable] = useState(false);
+  const slot = recoverySlot(recoveryKey);
+  function prepare(event: MouseEvent<HTMLAnchorElement>, positions?: number[]): void {
+    if (!matchesReceiptList(slot, references)) {
+      event.preventDefault();
+      setUnavailable(true);
+      return;
+    }
+    try {
+      const key = saleChoiceSlot(slot);
+      if (!positions) {
+        sessionStorage.removeItem(key);
+        return;
+      }
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        !positions.includes(-1)
+      ) {
+        sessionStorage.setItem(key, JSON.stringify({ href, references, positions }));
+        return;
+      }
+    } catch {
+      // Keep the verified pair visible if the tab cannot retain the choice.
+    }
+    event.preventDefault();
+    setUnavailable(true);
+  }
   return (
     <>
       <p>
         برای شبیه‌سازی خرید جدید، یک پیشنهاد تازه را انتخاب و بررسی کنید و سپس جداگانه تأیید کنید.
         رسیدهای قبلی تغییر نمی‌کنند.
       </p>
+      {saved?.choices.map((choice, index) => {
+        const positions = saved.pair.map((ref) => references.indexOf(ref));
+        if (index === 1) positions.reverse();
+        return (
+          <a
+            key={choice.label}
+            className="self-start font-medium underline underline-offset-4"
+            href={href}
+            onClick={(event) => prepare(event, positions)}
+          >
+            مقایسهٔ {choice.label} ({saved.samples[choice.receipt.sample]}) با پیشنهادهای تازه
+          </a>
+        );
+      })}
+      {unavailable && (
+        <Alert tone="info">انتخاب رسید در این برگه ذخیره نشد. رسیدها را دوباره بررسی کنید.</Alert>
+      )}
       <a
         className="self-start font-medium underline underline-offset-4"
         href={href}
-        onClick={(event) => {
-          if (!matchesReceiptList(recoverySlot(recoveryKey), references)) event.preventDefault();
-        }}
+        onClick={(event) => prepare(event)}
       >
         مقایسهٔ تازهٔ پیشنهادهای خرید بیمهٔ جدید
       </a>
@@ -2072,12 +2271,14 @@ function SaleComparisonActions({
   review,
   saleContext,
   references,
+  pair,
   choices,
   samples,
 }: {
   review: ReceiptScope;
   saleContext: SaleContext;
   references: string[];
+  pair?: ReceiptPair | undefined;
   choices: ReceiptChoice[];
   samples: Labels;
 }): ReactElement | null {
@@ -2093,6 +2294,7 @@ function SaleComparisonActions({
         href={saleContext.comparisonHref}
         recoveryKey={saleContext.recoveryKey}
         references={references}
+        saved={pair ? { pair, choices, samples } : undefined}
       />
     );
   }
@@ -2179,6 +2381,7 @@ function ReceiptPairResult({
       review={review}
       saleContext={saleContext}
       references={references}
+      pair={comparison.kind === 'PAIR' && !recoveredReference ? comparison.references : undefined}
       samples={samples}
       choices={
         comparison.kind === 'PARTIAL'
@@ -2994,23 +3197,25 @@ function ReceiptHistoryContent({
     // Removing and restoring the same reference must still invalidate an in-flight comparison.
     historyVersion.current += 1;
   }, [historyKey]);
-  const [lookup, check, pending] = useActionState<ReceiptLookup | null, ReceiptSelection>(
+  type HistoryLookup = ReceiptLookup & { historyKey: string };
+  const [lookup, check, pending] = useActionState<HistoryLookup | null, ReceiptSelection>(
     async (previous, selection) => {
       if (!selection || !isActive()) return null;
       if (selection !== 'RETRY_MISSING' && selection.length === 1) {
         const [reference] = selection;
         const source = reference === pendingReference ? 'PENDING' : 'SAVED';
         const result = await reopenReceipt(review, slot, reference, isActive, source);
-        return { kind: 'SINGLE', reference, result };
+        return { kind: 'SINGLE', reference, result, historyKey };
       }
       const version = historyVersion.current;
       const current = (): boolean =>
         isActive() && version === historyVersion.current && matchesReceiptList(slot, references);
-      return compareReceipts(selection, previous, async (reference) => {
+      const compared = await compareReceipts(selection, previous, async (reference) => {
         if (!references.includes(reference) || !current()) return null;
         const result = await reopenReceipt(review, slot, reference, current);
         return result.kind === 'RECEIPT_UNAVAILABLE' || current() ? result : null;
       });
+      return compared && { ...compared, historyKey };
     },
     null,
   );
@@ -3020,7 +3225,12 @@ function ReceiptHistoryContent({
       ? single.reference
       : null;
   const pair = !pending && lookup?.kind !== 'SINGLE' ? lookup : null;
-  const comparison = pair?.references.every((ref) => references.includes(ref)) ? pair : null;
+  // Fresh-offer links identify a saved receipt by its position in this history.
+  const comparison =
+    pair?.references.every((ref) => references.includes(ref)) &&
+    (!saleComparisonHref || pair.historyKey === historyKey)
+      ? pair
+      : null;
   const removed =
     (single?.result.kind === 'SIMULATED' && opened === null) ||
     (single?.result.kind === 'RENEWAL_CHANGED' && !references.includes(single.reference)) ||

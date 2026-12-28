@@ -1507,6 +1507,15 @@ export function AssetRecords({
               canRecoverWithoutQuotes={!!recoveryPolicy}
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
+              reopenedSale={
+                quoteLinks.requireSelection && validComparison && renewal === undefined
+                  ? {
+                      context: quoteLinks.context,
+                      expiredPolicyId: quoteLinks.expiredPolicyId,
+                      quote: quotes.data,
+                    }
+                  : undefined
+              }
               overlapCandidates={overlapCandidates}
               refresh={receiptRefresh(originalPolicy, verificationAssetId)}
               source={renewal ? renewalSource(renewal) : undefined}
