@@ -62,6 +62,7 @@ import {
   type OutstandingPurchase,
   type OutstandingSummary,
   type PersonalIssuanceOutcomeItem,
+  type PersonalPurchaseBreakdownItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   MAX_PURCHASE_LOOKUPS,
@@ -211,14 +212,6 @@ function issuanceDetailResponse(
   };
 }
 
-const MAX_PURCHASE_STATEMENTS = 5;
-const purchaseStatementsRequest = z.strictObject({
-  orderIds: z
-    .array(purchaseStatementRequest.shape.orderId)
-    .min(1)
-    .max(MAX_PURCHASE_STATEMENTS)
-    .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct'),
-});
 const purchaseStatementBody = {
   type: 'object',
   additionalProperties: false,
@@ -237,6 +230,81 @@ const purchasePointSchema = {
   properties: purchasePointFields,
 };
 const purchaseLookupsRequest = z.strictObject({ orderIds: purchaseLookupIdsSchema });
+const purchaseBreakdownsRequest = purchaseLookupsRequest.extend({
+  includeLineRefs: purchaseBreakdownRequest.shape.includeLineRefs,
+});
+
+const purchaseBatchBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['orderIds'],
+  properties: {
+    orderIds: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_PURCHASE_LOOKUPS,
+      uniqueItems: true,
+      items: purchaseStatementBody.properties.orderId,
+    },
+  },
+};
+const includeLineRefsField = {
+  type: 'boolean',
+  default: false,
+  description: 'Include a stable opaque reference on each award and its matched compensation.',
+};
+const purchaseBreakdownSchema = {
+  type: 'object',
+  nullable: true,
+  additionalProperties: false,
+  required: [...Object.keys(purchasePointFields), 'lines'],
+  properties: {
+    ...purchasePointFields,
+    lines: {
+      type: 'array',
+      minItems: 1,
+      items: {
+        ...purchasePointSchema,
+        properties: {
+          ...purchasePointFields,
+          lineRef: {
+            type: 'string',
+            pattern: '^[a-f0-9]{64}$',
+            description: 'Only when includeLineRefs is true. Stable across reversal and replay.',
+          },
+        },
+      },
+    },
+  },
+};
+
+function purchaseBatchResponse(statement: ApiResponseSchemaHost['schema']): ApiResponseOptions {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_LOOKUPS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['orderId', 'statement'],
+            properties: {
+              orderId: purchaseStatementBody.properties.orderId,
+              statement,
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
 const purchaseLookupQuery = myPurchaseQuerySchema.pick({ includeReservedPoints: true });
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
@@ -1029,52 +1097,14 @@ export class RewardController {
     description:
       'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in order, with a null statement for missing, foreign or unseeded postings. Signed point offsets confer no spendable credit.',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['orderIds'],
-      properties: {
-        orderIds: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_STATEMENTS,
-          uniqueItems: true,
-          items: purchaseStatementBody.properties.orderId,
-        },
-      },
-    },
-  })
+  @ApiBody({ schema: purchaseBatchBody })
   @ApiBadRequestResponse({
     description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
   })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['source', 'items'],
-      properties: {
-        source: { type: 'string', enum: ['FIXTURE'] },
-        items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_STATEMENTS,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['orderId', 'statement'],
-            properties: {
-              orderId: purchaseStatementBody.properties.orderId,
-              statement: { ...purchasePointSchema, nullable: true },
-            },
-          },
-        },
-      },
-    },
-  })
+  @ApiOkResponse(purchaseBatchResponse({ ...purchasePointSchema, nullable: true }))
   myPurchaseStatements(
-    @Body(zodPipe(purchaseStatementsRequest)) body: z.infer<typeof purchaseStatementsRequest>,
+    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; items: PersonalPurchaseStatementItem[] } {
     return { source: 'FIXTURE', items: this.rewards.myPurchaseStatements(body.orderIds) };
@@ -1095,12 +1125,7 @@ export class RewardController {
       ...purchaseStatementBody,
       properties: {
         ...purchaseStatementBody.properties,
-        includeLineRefs: {
-          type: 'boolean',
-          default: false,
-          description:
-            'Include a stable opaque reference on each award and its matched compensation.',
-        },
+        includeLineRefs: includeLineRefsField,
       },
     },
   })
@@ -1115,31 +1140,7 @@ export class RewardController {
       required: ['source', 'statement'],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        statement: {
-          type: 'object',
-          nullable: true,
-          additionalProperties: false,
-          required: [...Object.keys(purchasePointFields), 'lines'],
-          properties: {
-            ...purchasePointFields,
-            lines: {
-              type: 'array',
-              minItems: 1,
-              items: {
-                ...purchasePointSchema,
-                properties: {
-                  ...purchasePointFields,
-                  lineRef: {
-                    type: 'string',
-                    pattern: '^[a-f0-9]{64}$',
-                    description:
-                      'Only when includeLineRefs is true. Stable across reversal and replay.',
-                  },
-                },
-              },
-            },
-          },
-        },
+        statement: purchaseBreakdownSchema,
       },
     },
   })
@@ -1150,6 +1151,37 @@ export class RewardController {
     return {
       source: 'FIXTURE',
       statement: this.rewards.myPurchaseBreakdown(body.orderId, body.includeLineRefs),
+    };
+  }
+
+  @Post('me/purchase/breakdowns')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated purchase award lines for a batch of orders',
+    description:
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns one item per requested order in input order. Missing, foreign and unseeded postings have a null statement. Lines retain posting order and signed compensation in decimal strings. Points confer no spendable credit.',
+  })
+  @ApiBody({
+    schema: {
+      ...purchaseBatchBody,
+      properties: { ...purchaseBatchBody.properties, includeLineRefs: includeLineRefsField },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Expected distinct order IDs, an optional boolean includeLineRefs and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse(purchaseBatchResponse(purchaseBreakdownSchema))
+  myPurchaseBreakdowns(
+    @Body(zodPipe(purchaseBreakdownsRequest)) body: z.infer<typeof purchaseBreakdownsRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalPurchaseBreakdownItem[] } {
+    return {
+      source: 'FIXTURE',
+      items: this.rewards.myPurchaseBreakdowns(body.orderIds, body.includeLineRefs),
     };
   }
 
