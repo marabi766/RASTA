@@ -22,6 +22,7 @@ import {
   wire,
   type Wiring,
 } from './helpers';
+import { verifyPurchaseReversalRestart } from './local-purchase-reversal-catch-up.fixture';
 
 /**
  * The storage of a settlement reversal (RLG-002-1; docs/24 Q-76; D-115 A).
@@ -37,6 +38,7 @@ type Tx = Prisma.TransactionClient;
 interface Settled {
   transactionId: string;
   settlementId: string;
+  payerOrganizationId: string;
   payeeOrganizationId: string;
 }
 interface Amounts {
@@ -75,6 +77,8 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   let owner: PrismaClient;
   const org = tenants();
   const payer = `${org.a}-RLG`;
+  const sweepPayer = `${org.a}-CATCH`;
+  const otherPayer = `${org.c}-CATCH`;
   const payee = `${org.b}-RLG`;
   /** Charged 10% by its own rule: 1,000 of every settlement's {@link GROSS}. */
   const chargedPayee = `${org.b}-RLG-CHARGED`;
@@ -108,8 +112,10 @@ describe('settlement reversal storage (real database, runtime role)', () => {
         'ALTER TABLE settlement_reversal DISABLE TRIGGER trg_settlement_reversal_no_delete',
       );
       await tx.$executeRawUnsafe(
-        'DELETE FROM settlement_reversal WHERE organization_id = $1',
+        'DELETE FROM settlement_reversal WHERE organization_id IN ($1, $2, $3)',
         payer,
+        sweepPayer,
+        otherPayer,
       );
       // ISOLATION-ALLOW-UNBOUNDED: as above.
       await tx.$executeRawUnsafe(
@@ -123,11 +129,16 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   });
 
   // Only the marketplace owner can originate ORDER obligations, including fixtures.
-  const createOrder = (counterpartyOrganizationId: string, gross: bigint, holdFunds: boolean) => {
+  const createOrder = (
+    counterpartyOrganizationId: string,
+    gross: bigint,
+    holdFunds: boolean,
+    buyer = payer,
+  ) => {
     const orderId = `ORD_${ulid()}`;
     return runWithContext(
       createSystemContext({
-        organizationId: payer,
+        organizationId: buyer,
         callerService: 'marketplace-service',
         correlationId: ulid(),
       }),
@@ -153,24 +164,27 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   async function settled(
     charged = false,
     holdFunds = true,
+    buyer = payer,
   ): Promise<Settled & { orderId: string | null }> {
     const payeeOrganizationId = charged ? chargedPayee : payee;
-    const transaction = await createOrder(payeeOrganizationId, GROSS, holdFunds);
-    await asActor({ organizationId: payer }, () =>
+    const transaction = await createOrder(payeeOrganizationId, GROSS, holdFunds, buyer);
+    await asActor({ organizationId: buyer }, () =>
       wiring.transactions.authoriseSettlement(transaction.id),
     );
-    await asActor({ organizationId: payer }, () =>
+    await asActor({ organizationId: buyer }, () =>
       wiring.settlements.settle(transaction.id, 'USR-ITEST'),
     );
     const [row] = await owner.$queryRawUnsafe<{ id: string; commission: bigint }[]>(
-      'SELECT id, commission_amount_minor AS commission FROM settlement WHERE transaction_id = $1',
+      'SELECT id, commission_amount_minor AS commission FROM settlement WHERE transaction_id = $1 AND organization_id = $2',
       transaction.id,
+      buyer,
     );
     expect(row!.commission).toBe(charged ? 1_000n : 0n);
     return {
       orderId: transaction.sourceReference,
       transactionId: transaction.id,
       settlementId: row!.id,
+      payerOrganizationId: buyer,
       payeeOrganizationId,
     };
   }
@@ -193,7 +207,7 @@ describe('settlement reversal storage (real database, runtime role)', () => {
          (id, organization_id, transaction_id, settlement_id, source_type, source_reference, status)
        VALUES ($1, $2, $3, $4, $5::"SettlementReversalSource", $6, $7::"SettlementReversalStatus")`,
       id,
-      overrides.organizationId ?? payer,
+      overrides.organizationId ?? fixture.payerOrganizationId,
       fixture.transactionId,
       overrides.settlementId ?? fixture.settlementId,
       overrides.sourceType ?? 'RETURN_REQUEST',
@@ -208,6 +222,7 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     amounts: Amounts,
     client: Pick<Tx, '$executeRawUnsafe'> = runtime,
     by: readonly [string, string, string] = PROPOSER,
+    buyer = payer,
   ) =>
     client.$executeRawUnsafe(
       `UPDATE settlement_reversal
@@ -215,12 +230,13 @@ describe('settlement reversal storage (real database, runtime role)', () => {
               gross_minor = $2::bigint, commission_minor = $3::bigint, net_minor = $4::bigint,
               reason = 'the goods came back', evidence_reference = 'TICKET-1',
               proposed_by = $5, proposed_by_issuer = $6, proposed_by_subject = $7, proposed_at = now()
-        WHERE id = $1`,
+        WHERE id = $1 AND organization_id = $8`,
       id,
       amounts.gross,
       amounts.commission,
       amounts.net,
       ...by,
+      buyer,
     );
 
   /** The account of one organization and purpose; the platform's revenue is whichever a settlement opened. */
@@ -412,14 +428,18 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     amounts: Amounts,
     options: { type?: string; organizationId?: string; currency?: string } = {},
   ): Promise<string> {
-    const id = await emptyJournal(tx, fixture.transactionId, options);
+    const buyer = fixture.payerOrganizationId;
+    const id = await emptyJournal(tx, fixture.transactionId, {
+      organizationId: buyer,
+      ...options,
+    });
     const { payeeOrganizationId: to } = fixture;
     const { currency = 'IRR' } = options;
     await leg(
       tx,
       id,
-      await account(tx, payer, 'WALLET', currency),
-      payer,
+      await account(tx, buyer, 'WALLET', currency),
+      buyer,
       'CREDIT',
       amounts.gross,
       currency,
@@ -447,22 +467,30 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     id: string,
     journalId: string,
     by: readonly [string, string, string] = APPROVER,
+    buyer = payer,
   ) =>
     tx.$executeRawUnsafe(
       `UPDATE settlement_reversal
           SET status = 'APPLIED', version = version + 1, journal_id = $2,
               approved_by = $3, approved_by_issuer = $4, approved_by_subject = $5, approved_at = now()
-        WHERE id = $1`,
+        WHERE id = $1 AND organization_id = $6`,
       id,
       journalId,
       ...by,
+      buyer,
     );
 
-  const moveTransaction = (tx: Pick<Tx, '$executeRawUnsafe'>, id: string, status: string) =>
+  const moveTransaction = (
+    tx: Pick<Tx, '$executeRawUnsafe'>,
+    id: string,
+    status: string,
+    buyer = payer,
+  ) =>
     tx.$executeRawUnsafe(
-      `UPDATE "transaction" SET status = $2::"TransactionStatus" WHERE id = $1`,
+      `UPDATE "transaction" SET status = $2::"TransactionStatus" WHERE id = $1 AND organization_id = $3`,
       id,
       status,
+      buyer,
     );
 
   /** The whole act of RLG-002-3, minus the wallets: journal, then case, then transaction. */
@@ -470,8 +498,8 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     runtime.$transaction(async (tx) => {
       const amounts = typeof part === 'bigint' ? noCommission(part) : part;
       const journalId = await journal(tx, fixture, amounts);
-      await markApplied(tx, id, journalId);
-      await moveTransaction(tx, fixture.transactionId, status);
+      await markApplied(tx, id, journalId, APPROVER, fixture.payerOrganizationId);
+      await moveTransaction(tx, fixture.transactionId, status, fixture.payerOrganizationId);
       return journalId;
     });
 
@@ -1829,7 +1857,12 @@ describe('settlement reversal storage (real database, runtime role)', () => {
       it('nor against a row added beside a top-up, which has no counterparty to be its payee', async () => {
         const transactionId = await settledWithNoRow(null);
         const settlementId = `STL_${ulid()}`;
-        const fixture = { transactionId, settlementId, payeeOrganizationId: payee };
+        const fixture = {
+          transactionId,
+          settlementId,
+          payerOrganizationId: payer,
+          payeeOrganizationId: payee,
+        };
         await plantSettlement({
           ...rowFor(transactionId, await forgedJournal(fixture)),
           id: settlementId,
@@ -1920,6 +1953,22 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   });
 
   describe('tenancy', () => {
+    it('resumes a failed sweep and compensates each payer grant once across concurrent replays', async () => {
+      await fundWallet(wiring, sweepPayer, 3n * GROSS);
+      await fundWallet(wiring, otherPayer, GROSS);
+      await verifyPurchaseReversalRestart(prisma, sweepPayer, otherPayer, async (buyer, grant) => {
+        const fixture = await settled(true, true, buyer);
+        const { orderId } = fixture;
+        if (!orderId) throw new Error('Expected a settled parts order');
+        await grant(orderId);
+        const reversalId = await open(fixture);
+        const amounts = { gross: GROSS, commission: 1_000n, net: GROSS - 1_000n };
+        expect(await propose(reversalId, amounts, runtime, PROPOSER, buyer)).toBe(1);
+        await apply(fixture, reversalId, amounts, 'REVERSED');
+        return { reversalId, orderId };
+      });
+    });
+
     it('pages only the payer’s APPLIED parts cases, breaking a creation-time tie by case ID', async () => {
       const fixture = await settled(true);
       // Both rows get the same PostgreSQL CURRENT_TIMESTAMP.

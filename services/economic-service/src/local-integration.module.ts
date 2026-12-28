@@ -2,6 +2,11 @@ import { type DynamicModule, Module } from '@nestjs/common';
 import { parseProvinceProfile } from '@rasta/config';
 import { InternalTokenService } from '@rasta/nest-common';
 import { type EconomicEnv, moduleSelected } from './config/env';
+import {
+  LocalPurchaseReversalRunner,
+  type ReversalCheckpoints,
+} from './local-purchase-reversal-runner';
+import { PrismaService } from './prisma/prisma.service';
 import { SourceFactsClient } from './provenance/source-facts.client';
 import { type PendingFixtureStore, RewardFixtureJournal } from './reward/fixture-journal';
 import { RewardFixtureRecovery } from './reward/fixture-recovery';
@@ -15,6 +20,8 @@ import {
   purchasePostingFixtureProvider,
   PurchasePostingSimulation,
 } from './reward/purchase-posting-simulation';
+import { RewardService } from './reward/reward.service';
+import { PurchaseReversalCatchUp } from './settlement/purchase-reversal-catch-up';
 
 type Purchase = ReturnType<Parameters<typeof purchasePostingFixtureProvider>[0]>;
 type Issuance = Parameters<typeof issuancePostingFixtureProvider>;
@@ -110,6 +117,41 @@ function bindIssuance(
 
 @Module({})
 export class LocalIntegrationModule {
+  /** Isolated PostgreSQL harness only. The caller owns the database and checkpoint directory. */
+  static registerPurchaseReversalCatchUp(
+    env: FixtureEnv,
+    adapters: { prisma: PrismaService; rewards: RewardService; checkpoints: ReversalCheckpoints },
+  ): DynamicModule {
+    const profile = parseProvinceProfile(env.RASTA_PROVINCE_PROFILE);
+    if (
+      env.NODE_ENV !== 'test' ||
+      !moduleSelected(profile, 'parts') ||
+      !moduleSelected(profile, 'rewards')
+    )
+      throw new Error('Local purchase reversal catch-up requires test parts and rewards');
+    const { prisma, rewards, checkpoints } = adapters;
+    return {
+      module: LocalIntegrationModule,
+      providers: [
+        { provide: PrismaService, useValue: prisma },
+        { provide: RewardService, useValue: rewards },
+        {
+          provide: PurchaseReversalCatchUp,
+          inject: [PrismaService, RewardService],
+          useFactory: (db: PrismaService, service: RewardService): PurchaseReversalCatchUp =>
+            new PurchaseReversalCatchUp(db, service),
+        },
+        {
+          provide: LocalPurchaseReversalRunner,
+          inject: [PurchaseReversalCatchUp],
+          useFactory: (scanner: PurchaseReversalCatchUp): LocalPurchaseReversalRunner =>
+            new LocalPurchaseReversalRunner(scanner, profile.provinceId, checkpoints),
+        },
+      ],
+      exports: [LocalPurchaseReversalRunner],
+    };
+  }
+
   /** Standalone fixture. No AppModule, broker, environment URLs or default HTTP transport. */
   static registerPurchase(
     env: Pick<
