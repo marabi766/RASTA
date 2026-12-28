@@ -885,10 +885,11 @@ describe('supplier reads from the response to the page', () => {
       expectNoPrivateRecord();
     });
 
-    async function failedDetailRead(): Promise<string> {
-      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, 'corr-detail-outage'));
-      const view = render(await readPage(initialHref));
+    async function failedDetailRead(status = 503, source = initialHref): Promise<string> {
+      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-detail-outage'));
+      const view = render(await readPage(source));
       expect(screen.getByRole('alert')).toHaveTextContent('corr-detail-outage');
+      expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
       expect(document.querySelector('form')).toBeNull();
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
       const href = retryHref(screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }));
@@ -1086,13 +1087,32 @@ describe('supplier reads from the response to the page', () => {
       );
     });
 
-    it.each(['MEASURED', 'UNAVAILABLE'] as const)(
-      'recovers the selected detail after a 503 with %s performance',
-      async (status) => {
-        await expectRecoveredDetail(await failedDetailRead(), status);
+    it.each([
+      [503, 'MEASURED'],
+      [503, 'UNAVAILABLE'],
+      [429, 'MEASURED'],
+      [429, 'UNAVAILABLE'],
+    ] as const)(
+      'recovers the selected detail after a %i with %s performance',
+      async (failure, status) => {
+        await expectRecoveredDetail(await failedDetailRead(failure), status);
         expectOwnerReads(detailPath, detailPath, performancePath);
       },
     );
+
+    it('keeps the bound detail retry on a second 429 and stops on a 403', async () => {
+      const href = await failedDetailRead(429);
+      expectOwnerReads(detailPath);
+      const retry = await failedDetailRead(429, href);
+      expect(retry).toBe(href);
+      expectOwnerReads(detailPath, detailPath);
+
+      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(403, 'corr-denied'));
+      render(await readPage(retry));
+      expectOwnerReads(detailPath, detailPath, detailPath);
+      expect(screen.getByText('این تأمین‌کننده در اختیار شما نیست.')).toBeInTheDocument();
+      expectNoPrivateRecord();
+    });
 
     async function failedDirectoryRead(
       kind: 'UNAVAILABLE' | 'MALFORMED',
@@ -1207,14 +1227,17 @@ describe('supplier reads from the response to the page', () => {
       },
     );
 
-    it('rejects a switched organization before looking up the supplier or a pending write', async () => {
-      const href = await failedDetailRead();
-      render(await readPage(`${href}&${selection}`, switched));
-      expectOwnerReads(detailPath);
-      expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
-      expectNoPrivateRecord();
-      expect(screen.getByText('این تأمین‌کننده پیدا نشد')).toBeInTheDocument();
-    });
+    it.each([503, 429])(
+      'skips supplier and pending write lookups if the organization changed after %i',
+      async (status) => {
+        const href = await failedDetailRead(status);
+        render(await readPage(`${href}&${selection}`, switched));
+        expectOwnerReads(detailPath);
+        expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
+        expectNoPrivateRecord();
+        expect(screen.getByText('این تأمین‌کننده پیدا نشد')).toBeInTheDocument();
+      },
+    );
 
     it('rechecks the current scope even when the organization tag still matches', async () => {
       const href = await failedDetailRead();
@@ -1253,13 +1276,20 @@ describe('supplier reads from the response to the page', () => {
       expectOwnerReads('/v1/suppliers/other%2Fpath');
     });
 
-    async function failedRead(): Promise<string> {
+    function expectNoMetrics(): void {
+      expect(panel().queryByRole('progressbar')).toBeNull();
+      expect(
+        panel().queryByText(/[0-9۰-۹]|سفارش واجد شرایط|نمونه|پوشش شاخص‌ها|نسخهٔ فرمول/),
+      ).toBeNull();
+    }
+
+    async function failedPerformanceRead(status = 503, source = initialHref): Promise<string> {
       mockCallGateway
         .mockResolvedValueOnce({ data: DETAIL_WIRE })
-        .mockRejectedValueOnce(new GatewayRequestError(503, 'corr-test-outage'));
-      const view = render(await readPage(initialHref));
+        .mockRejectedValueOnce(new GatewayRequestError(status, 'corr-test-outage'));
+      const view = render(await readPage(source));
       expect(panel().getByText(/دریافت امتیاز ممکن نشد/)).toBeInTheDocument();
-      expect(panel().queryByRole('progressbar')).toBeNull();
+      expectNoMetrics();
       const retry = panel().getByRole<HTMLAnchorElement>('link', {
         name: 'تلاش دوباره برای دریافت عملکرد',
       });
@@ -1268,22 +1298,41 @@ describe('supplier reads from the response to the page', () => {
       return href;
     }
 
-    it('recovers from 503 with a fresh owner read and distinct order and component counts', async () => {
-      const href = await failedRead();
+    it.each([503, 429])(
+      'recovers performance from %i with a fresh owner read and distinct order and component counts',
+      async (status) => {
+        const href = await failedPerformanceRead(status);
+        await expectRecoveredDetail(href, 'MEASURED');
+        expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
+        expect(panel().getByRole('progressbar', { name: 'تحویل به‌موقع' })).toHaveAttribute(
+          'value',
+          '92.4',
+        );
+        expect(panel().queryByRole('link')).toBeNull();
+      },
+    );
+
+    it('shows insufficient data after a 429 without inventing a score or retry', async () => {
+      await expectRecoveredDetail(await failedPerformanceRead(429), 'UNAVAILABLE');
+      expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
+    });
+
+    it('keeps the bound performance retry on a second 429 and stops on a 403', async () => {
+      const reads = [detailPath, performancePath];
+      const href = await failedPerformanceRead(429);
+      expectOwnerReads(...reads);
+      const retry = await failedPerformanceRead(429, href);
+      expect(retry).toBe(href);
+      expectOwnerReads(...reads, ...reads);
+
       mockCallGateway
         .mockResolvedValueOnce({ data: DETAIL_WIRE })
-        .mockResolvedValueOnce({ data: measured });
-      render(await readPage(href));
-
-      expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
-      expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
-      expect(panel().getByRole('progressbar', { name: 'تحویل به‌موقع' })).toHaveAttribute(
-        'value',
-        '92.4',
-      );
-      expect(panel().getByText('۱۷ سفارش واجد شرایط')).toBeInTheDocument();
-      expect(panel().getByText(/۱۲ نمونه/)).toBeInTheDocument();
+        .mockRejectedValueOnce(new GatewayRequestError(403, 'corr-denied'));
+      render(await readPage(retry));
+      expectOwnerReads(...reads, ...reads, ...reads);
+      expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
       expect(panel().queryByRole('link')).toBeNull();
+      expectNoMetrics();
     });
 
     it.each([
@@ -1293,7 +1342,7 @@ describe('supplier reads from the response to the page', () => {
       ['wrong supplier', { ...measured, supplierId: 'SUP_OTHER' }],
       ['wrong organization', { ...measured, organizationId: 'ORG_OTHER' }],
     ] as const)('withholds metrics after a %s response', async (_, response) => {
-      const href = await failedRead();
+      const href = await failedPerformanceRead();
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
       if (response instanceof GatewayRequestError) mockCallGateway.mockRejectedValueOnce(response);
       else mockCallGateway.mockResolvedValueOnce({ data: response });
@@ -1302,18 +1351,18 @@ describe('supplier reads from the response to the page', () => {
       expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
       expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
       expect(panel().queryByRole('link')).toBeNull();
-      expect(panel().queryByRole('progressbar')).toBeNull();
-      expect(
-        panel().queryByText(/۹۲٫۴۰|سفارش واجد شرایط|نمونه|پوشش شاخص‌ها|نسخهٔ فرمول/),
-      ).toBeNull();
+      expectNoMetrics();
     });
 
-    it('skips the performance request if the active organization changed before retry', async () => {
-      const href = await failedRead();
-      render(await readPage(href, switched));
-      expectOwnerReads(detailPath, performancePath);
-      expectNoPrivateRecord();
-    });
+    it.each([503, 429])(
+      'skips private reads if the organization changed before retrying performance after %i',
+      async (status) => {
+        const href = await failedPerformanceRead(status);
+        render(await readPage(href, switched));
+        expectOwnerReads(detailPath, performancePath);
+        expectNoPrivateRecord();
+      },
+    );
   });
 
   function without<T extends object>(value: T, field: keyof T): unknown {
