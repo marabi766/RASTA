@@ -9,6 +9,7 @@ import { PurchaseReservationRepository } from '../src/reward/purchase-reservatio
 import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
+  readOwnedPendingReversals,
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
   readOwnedPostedReversals,
@@ -834,6 +835,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       last,
       grants,
       evaluatedAt: at,
+      pendingPage: (
+        userId = 'member-a',
+        organizationId = buyer,
+      ): ReturnType<typeof readOwnedPendingReversals> =>
+        asActor({ organizationId, userId, subject: 'buyer-subject' }, () =>
+          readOwnedPendingReversals(tx, 1, Prisma.empty),
+        ),
       page: (
         userId = 'member-a',
         organizationId = buyer,
@@ -852,6 +860,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     tx: Tx,
     transactionId: string,
     settlementId: string,
+    proposedNet = 1n,
   ): Promise<{ open: string; proposed: string; rejected: string }> {
     const open = id('SRV');
     const proposed = id('SRV');
@@ -859,7 +868,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     await tx.$executeRaw`INSERT INTO pg_temp.settlement_reversal
       (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor)
       VALUES (${open}, ${buyer}, ${transactionId}, ${settlementId}, 'OPEN', NULL, NULL, NULL),
-             (${proposed}, ${buyer}, ${transactionId}, ${settlementId}, 'PROPOSED', 1, 0, 1),
+             (${proposed}, ${buyer}, ${transactionId}, ${settlementId}, 'PROPOSED', 1, 0, ${proposedNet}),
              (${rejected}, ${buyer}, ${transactionId}, ${settlementId}, 'REJECTED', NULL, NULL, NULL)`;
     return { open, proposed, rejected };
   }
@@ -923,10 +932,46 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('withholds discovery when a malformed proposal accompanies a valid open case', async () => {
+    await check('SETTLED', async (tx) => {
+      const { transactionId, settlementId, pendingPage } = await seedReversalLookup(tx, {
+        withAppliedSibling: false,
+        postGrants: false,
+      });
+      await seedUnappliedCases(tx, transactionId, settlementId, 2n);
+      expect(await pendingPage()).toStrictEqual([]);
+    });
+  });
+
+  it('counts only the buyer’s settlements for a pending purchase before grants post', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, evaluatedAt, transactionId, settlementId, pendingPage } =
+        await seedReversalLookup(tx, { withAppliedSibling: false, postGrants: false });
+      await seedUnappliedCases(tx, transactionId, settlementId);
+      await seedPurchase(tx, 'SETTLED', foreign, orderId, id('TXN'), id('STL'));
+      expect(await pendingPage()).toStrictEqual([
+        { sourceReference: orderId, evaluatedAt, grantId: null },
+      ]);
+      expect(await pendingPage('member-a', foreign)).toStrictEqual([]);
+      await seedPurchase(tx, 'SETTLED', buyer, orderId, id('TXN'), id('STL'));
+      expect(await pendingPage()).toStrictEqual([]);
+    });
+  });
+
   it('recovers the exact proposal after application while its open sibling stays pending', async () => {
     await check('SETTLED', async (tx) => {
-      const { transactionId, settlementId, grants, read, readPending, page } =
-        await seedReversalLookup(tx, { withAppliedSibling: false });
+      const {
+        orderId,
+        evaluatedAt,
+        transactionId,
+        settlementId,
+        grants,
+        read,
+        readPending,
+        page,
+        pendingPage,
+      } = await seedReversalLookup(tx, { withAppliedSibling: false });
+      expect(await pendingPage()).toStrictEqual([]);
       const { open, proposed, rejected } = await seedUnappliedCases(
         tx,
         transactionId,
@@ -937,6 +982,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         reversal: { status: 'PENDING', hasPendingCase: true },
       };
       const before = await writes(tx);
+      const discovery = [{ sourceReference: orderId, evaluatedAt, grantId: grants[1] }];
+      expect(await pendingPage()).toStrictEqual(discovery);
+      expect(await pendingPage()).toStrictEqual(discovery);
+      expect(await pendingPage('member-b')).toStrictEqual([]);
+      expect(await pendingPage('member-a', foreign)).toStrictEqual([]);
       for (const reference of [open, proposed]) {
         expect(await read(reference)).toBeNull();
         expect(await readPending(reference)).toStrictEqual(pending);
@@ -954,6 +1004,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         WHERE organization_id = ${buyer} AND transaction_id = ${transactionId}
           AND settlement_id = ${settlementId} AND id = ${proposed} AND status = 'PROPOSED'`;
       // Inconsistent transaction coverage must hide both cases.
+      expect(await pendingPage()).toStrictEqual([]);
       expect(await readPending(proposed)).toBeNull();
       expect(await readPending(open)).toBeNull();
       await tx.$executeRaw`UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
@@ -968,6 +1019,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         ],
       };
       expect(await readPending(proposed)).toStrictEqual(recovered);
+      expect(await pendingPage()).toStrictEqual([]);
+      expect(await page()).toStrictEqual([{ sourceReference: orderId, evaluatedAt, ...recovered }]);
       expect(await read(proposed)).toStrictEqual(recovered);
       expect(await readPending(open)).toStrictEqual(pending);
       expect(await read(open)).toBeNull();

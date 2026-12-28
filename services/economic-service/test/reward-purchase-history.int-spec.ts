@@ -324,6 +324,7 @@ async function seedAppliedReversal(
   organizationId: string,
   supplier: string,
   orderId: string,
+  beforeApplication?: () => Promise<void>,
 ): Promise<{ settlementId: string; reversalId: string }> {
   // All service calls must see the same uncommitted rows and roll back together.
   const wiring = wire(
@@ -388,6 +389,7 @@ async function seedAppliedReversal(
       },
     }),
   ).toEqual({ count: 1 });
+  await beforeApplication?.();
   const wallets = await wiring.walletRepository.lock(tx, [buyerWallet, supplierWallet]);
   expect(wallets).toHaveLength(2);
   // Without escrow the original settlement legs reverse directly, including any fee.
@@ -487,10 +489,51 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
           WHERE e.organization_id = ${org.a} AND e.subject_user_id = ${member.userId}
             AND e.trigger_event = ${triggerEvent}
         `;
+        const pending = (cursor?: string) => history.listPendingPurchaseReversals(1, cursor);
+        const others = [
+          { ...member, userId: fixtureId('USR') },
+          { ...member, organizationId: org.b },
+        ];
         expect(await page()).toEqual({ ...member, items: [] });
-        await seedAppliedReversal(prisma, tx, org.a, org.c, older);
-        await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
-        await seedAppliedReversal(prisma, tx, org.a, org.c, newer);
+        expect(await pending()).toEqual({ ...member, items: [] });
+        let pendingHead: Awaited<ReturnType<typeof pending>> | undefined;
+        await seedAppliedReversal(prisma, tx, org.a, org.c, older, async () => {
+          const tail = await pending();
+          const item = {
+            evaluatedAt: at.toISOString(),
+            evaluationRef: expect.any(String),
+            grantId: null,
+            evaluation: 'EVALUATED',
+            reversal: { status: 'PENDING', hasPendingCase: true },
+          };
+          expect(tail).toStrictEqual({ ...member, items: [item] });
+          await seedAppliedReversal(prisma, tx, org.a, org.c, newer, async () => {
+            const head = await pending();
+            expect(head).toStrictEqual({
+              ...member,
+              items: [item],
+              nextCursor: expect.any(String),
+            });
+            expect(head.items).not.toEqual(tail.items);
+            pendingHead = head;
+            const cursor = head.nextCursor;
+            expect(await pending()).toStrictEqual(head);
+            expect(await pending(cursor)).toStrictEqual(tail);
+            expect(await page()).toStrictEqual({ ...member, items: [] });
+            await expect(page(cursor)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+            for (const other of others) {
+              await asActor({ ...other, subject: fixtureId('SUB') }, async () => {
+                expect(await pending()).toStrictEqual({ ...other, items: [] });
+                await expect(pending(cursor)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+              });
+            }
+          });
+          // Applying the newer refund removes it without stranding its cursor.
+          expect(await pending()).toStrictEqual(tail);
+          expect(await pending(pendingHead?.nextCursor)).toStrictEqual(tail);
+          await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
+        });
+        expect(await pending()).toStrictEqual({ ...member, items: [] });
 
         const first = await page();
         const summary = {
@@ -506,6 +549,10 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
         expect(await page()).toEqual(first);
         const { evaluatedAt, evaluationRef } = first.items[0]!;
         const key = { evaluatedAt, evaluationRef };
+        expect(pendingHead).toMatchObject({ items: [key] });
+        await expect(pending(first.nextCursor)).rejects.toMatchObject({
+          code: 'VALIDATION_FAILED',
+        });
         expect(await history.lookupPurchase(key)).toEqual({
           ...member,
           ...summary,
@@ -518,10 +565,7 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
         });
         expect(last.items[0]!.evaluationRef).not.toBe(evaluationRef);
         expect(await page(first.nextCursor)).toEqual(last);
-        for (const other of [
-          { ...member, userId: fixtureId('USR') },
-          { ...member, organizationId: org.b },
-        ]) {
+        for (const other of others) {
           await asActor({ ...other, subject: fixtureId('SUB') }, async () => {
             expect(await page()).toEqual({ ...other, items: [] });
             await expect(page(first.nextCursor)).rejects.toMatchObject({
