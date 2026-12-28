@@ -41,6 +41,7 @@ const mockRefresh = jest.fn();
 const mockReplace = jest.fn<void, [string, { scroll: boolean }]>();
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: mockRefresh, replace: mockReplace }),
+  unstable_rethrow: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
@@ -107,6 +108,216 @@ async function page(
 function issuanceRegion(): HTMLElement {
   return screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
 }
+
+describe('selected issuance outcomes', () => {
+  const check = { name: 'بررسی صدورهای انتخاب‌شده' };
+  const retry = { name: 'تلاش دوباره برای بررسی گروهی' };
+  const results = { name: 'نتیجهٔ بررسی صدورهای انتخاب‌شده' };
+  const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
+  const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
+  const reply = { source: 'FIXTURE', items: [first, second] };
+
+  function group(): ReturnType<typeof within> {
+    return within(screen.getByRole('region', { name: 'بررسی گروهی صدورها' }));
+  }
+
+  function choice(number: string): HTMLElement {
+    return within(issuanceRegion()).getByRole('checkbox', { name: 'انتخاب صدور ' + number });
+  }
+
+  it('reads mixed outcomes once as the owner in visible order, without disclosing identifiers', async () => {
+    const session = member();
+    render(await page(fixture, session, 200, 'all'));
+    fireEvent.click(within(issuanceRegion()).getByText('جزئیات ۲ مورد صدور'));
+    expect(group().getByRole('button', check)).toBeDisabled();
+    fireEvent.click(choice('۲'));
+    fireEvent.click(choice('۱'));
+    gateway.mockClear().mockResolvedValueOnce(json(reply));
+    fireEvent.click(group().getByRole('button', check));
+    const list = await group().findByRole('list', results);
+    const rows = within(list).getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent(/صدور ۱.*۱۵٬۰۰۰.*−۲٬۶۵۵.*۱۲٬۳۴۵/);
+    expect(rows[1]).toHaveTextContent(/صدور ۲.*۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+    expect(group().getByRole('status')).toHaveTextContent(
+      /شبیه‌سازی.*قابل خرج یا تبدیل به اعتبار نیستند/,
+    );
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [url, init] = gateway.mock.calls[0]!;
+    expect(String(url)).toBe(issuanceUrl + '/outcomes');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceIds: [issued.issuanceId, revoked.issuanceId] }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(issuanceRegion().innerHTML).not.toMatch(
+      /private-|issuanceId|recheckRef|matchKey|USR-TEST|ORG-A|ریال/,
+    );
+    expect(nonStandardSpelling(issuanceRegion().innerHTML)).toBeNull();
+    fireEvent.click(choice('۱'));
+    expect(group().queryByRole('list', results)).toBeNull();
+  });
+
+  it('distinguishes a private miss from pre-award revocation without inventing point values', async () => {
+    render(await page(fixture, member(), 200, 'all'));
+    fireEvent.click(within(issuanceRegion()).getByText('جزئیات ۲ مورد صدور'));
+    fireEvent.click(choice('۱'));
+    fireEvent.click(choice('۲'));
+    gateway.mockClear().mockResolvedValueOnce(
+      json({
+        ...reply,
+        items: [
+          { ...first, outcome: absentOutcome.outcome },
+          { ...second, outcome: preAwardRevocation.outcome },
+        ],
+      }),
+    );
+    fireEvent.click(group().getByRole('button', check));
+    const list = await group().findByRole('list', results);
+    expect(list).toHaveTextContent(
+      /صدور ۱.*نتیجه‌ای برای این صدور در سابقهٔ شما پیدا نشد.*صدور ۲.*پیش از ثبت امتیاز باطل شد/,
+    );
+    expect(list.querySelector('dl')).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears prior points on an outage and stops retries once the session is lost', async () => {
+    render(await page(mixed));
+    fireEvent.click(choice('۱'));
+    gateway.mockClear().mockResolvedValueOnce(json({ ...reply, items: [first] }));
+    fireEvent.click(group().getByRole('button', check));
+    await group().findByRole('list', results);
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest
+      .mocked(missingSessionReason)
+      .mockResolvedValueOnce('SESSION_UNAVAILABLE')
+      .mockResolvedValueOnce('NO_SESSION');
+    fireEvent.click(group().getByRole('button', check));
+    expect(await group().findByRole('alert')).toHaveTextContent(
+      SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE,
+    );
+    expect(group().queryByRole('list', results)).toBeNull();
+    fireEvent.click(group().getByRole('button', retry));
+    expect(await group().findByRole('alert')).toHaveTextContent(
+      SESSION_REFUSAL_MESSAGES.NO_SESSION,
+    );
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(group().queryByRole('button', retry)).toBeNull();
+    expect(group().getByRole('button', check)).toBeDisabled();
+    expect(choice('۱')).toBeDisabled();
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries only the chosen visible row and marks a new compensation without rewriting the totals', async () => {
+    render(await page(mixed));
+    expect(within(issuanceRegion()).getAllByRole('checkbox')).toEqual([choice('۱'), choice('۳')]);
+    fireEvent.click(choice('۱'));
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json({}, { status: 503 }))
+      .mockResolvedValueOnce(
+        json({ ...reply, items: [{ ...first, outcome: issuedAfterCompensation }] }),
+      );
+    fireEvent.click(group().getByRole('button', check));
+    expect(choice('۱')).toBeDisabled();
+    expect(group().getByRole('button', check)).toBeDisabled();
+    expect(await group().findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(choice('۱')).toBeChecked();
+    fireEvent.click(group().getByRole('button', retry));
+    const list = await group().findByRole('list', results);
+    expect(list).toHaveTextContent(
+      /صدور ۱.*اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.*−۱۲٬۳۴۵/,
+    );
+    expect(issuanceRegion()).toHaveTextContent(/۱۴٬۵۰۰.*−۲٬۱۰۰.*۱۲٬۴۰۰/);
+    expect(gateway.mock.calls.map(([url, init]) => [String(url), init.body])).toEqual(
+      Array(2).fill([
+        issuanceUrl + '/outcomes',
+        JSON.stringify({ issuanceIds: [issued.issuanceId] }),
+      ]),
+    );
+    fireEvent.click(within(issuanceRegion()).getByRole('button', button));
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(choice('۱')).not.toBeChecked();
+  });
+
+  it('enforces the five-row limit while allowing deselection and a replacement', async () => {
+    const history = Array.from({ length: 6 }, (_, index) => ({
+      ...issued,
+      issuanceId: 'private-' + index,
+    }));
+    render(
+      await page({
+        ...fixture,
+        history,
+        summary: { originalPoints: '74070', compensationPoints: '0', remainingPoints: '74070' },
+      }),
+    );
+    for (const number of ['۱', '۲', '۳', '۴', '۵']) fireEvent.click(choice(number));
+    expect(choice('۶')).toBeDisabled();
+    fireEvent.click(choice('۳'));
+    fireEvent.click(choice('۶'));
+    expect(choice('۳')).toBeDisabled();
+    const issuanceIds = history.filter((_, index) => index !== 2).map((row) => row.issuanceId);
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(
+        json({ ...reply, items: issuanceIds.map((issuanceId) => ({ ...first, issuanceId })) }),
+      );
+    fireEvent.click(group().getByRole('button', check));
+    expect(within(await group().findByRole('list', results)).getAllByRole('listitem')).toHaveLength(
+      5,
+    );
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway.mock.calls[0]![1].body).toBe(JSON.stringify({ issuanceIds }));
+  });
+
+  it('drops the previous result on a fresh check and rejects an out-of-order reply in full', async () => {
+    render(await page(fixture, member(), 200, 'all'));
+    fireEvent.click(within(issuanceRegion()).getByText('جزئیات ۲ مورد صدور'));
+    fireEvent.click(choice('۱'));
+    fireEvent.click(choice('۲'));
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json(reply))
+      .mockResolvedValueOnce(json({ ...reply, items: [second, first] }));
+    fireEvent.click(group().getByRole('button', check));
+    await group().findByRole('list', results);
+    fireEvent.click(group().getByRole('button', check));
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(await group().findByRole('alert')).toHaveTextContent('تأیید نشد');
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a late response from a previous read even if the same row is selected again', async () => {
+    const view = render(await page(mixed));
+    let finish!: (value: Response) => void;
+    const deferred = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    gateway.mockClear().mockReturnValueOnce(deferred);
+    fireEvent.click(choice('۱'));
+    await act(async () => {
+      fireEvent.click(group().getByRole('button', check));
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    view.rerender(await page(mixed));
+    expect(choice('۱')).not.toBeChecked();
+    fireEvent.click(choice('۱'));
+    await act(async () => {
+      finish(json({ ...reply, items: [first] }));
+      await deferred;
+    });
+    expect(group().queryByRole('list', results)).toBeNull();
+    expect(group().queryByRole('alert')).toBeNull();
+    expect(group().getByRole('button', check)).toBeEnabled();
+  });
+});
 
 function revocationsRegion(): HTMLElement {
   return screen.getByRole('region', { name: 'ابطال‌های پیش از ثبت امتیاز صدور' });

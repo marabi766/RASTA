@@ -18,6 +18,7 @@ import {
   type HistoryReadFailure,
   type PurchaseHistoryResult,
   type IssuanceLookupResult,
+  type IssuanceOutcomesResult,
   type IssuanceRevocationsResult,
   lookupHistoryPurchase,
   lookupIssuance,
@@ -33,6 +34,7 @@ import {
   recheckPurchase,
   refreshHistoryStatement,
   refreshHistoryStatements,
+  refreshIssuanceOutcomes,
   rewardsEnabled,
 } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
@@ -164,6 +166,24 @@ export async function submitIssuanceRevocations(
     form.get('issuanceScope'),
     form.get('revocationPage') ?? undefined,
   );
+}
+
+export type IssuanceOutcomesActionResult =
+  IssuanceOutcomesResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const outcomeFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'recheckRef']);
+
+export async function submitIssuanceOutcomes(
+  form: FormData,
+): Promise<IssuanceOutcomesActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !boundLookupForm(session, form) ||
+    Array.from(form.keys()).some((field) => !outcomeFields.has(field))
+  )
+    return { kind: 'forbidden' };
+  return refreshIssuanceOutcomes(session, form.getAll('recheckRef'));
 }
 
 export type IssuanceLookupActionResult =

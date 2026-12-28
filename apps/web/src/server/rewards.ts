@@ -757,14 +757,123 @@ function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, s
 
 const issuancePurpose = 'reward-personal-issuance-statement';
 const issuanceRecheckSeconds = 60 * 60;
+export const ISSUANCE_OUTCOME_LIMIT = 5;
 
-function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: string): string {
+export function isIssuanceVisible(
+  filter: IssuanceNavigation['issuance'],
+  compensationPoints: number,
+): boolean {
+  return filter !== 'retained' || compensationPoints === 0;
+}
+
+// Only visible history rows carry a selection. A lookup or another read of
+// the same page must not be usable to extend a batch.
+const issuanceSelection = z.strictObject({
+  pageId: z.uuid(),
+  posting: issuanceDigest,
+  compensated: z.boolean(),
+  cappedOnly: z.boolean(),
+});
+type IssuanceSelection = z.infer<typeof issuanceSelection>;
+
+function issuancePosting(issuanceId: string, originalPoints: string): string {
+  return issuanceHash(JSON.stringify([issuanceId, originalPoints]));
+}
+
+function issuanceRecheckRef(
+  session: WebSession,
+  actor: string,
+  issuanceId: string,
+  selection?: IssuanceSelection,
+): string {
   // The signed envelope is readable. Seal only the target, never cached points.
   const sealed = seal(
-    { actor, issuedAt: session.issuedAt, issuanceId },
+    { actor, issuedAt: session.issuedAt, issuanceId, selection },
     webServerEnv().WEB_SESSION_SECRET,
   );
   return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
+}
+
+function openIssuanceTarget(
+  session: WebSession,
+  actor: string,
+  reference: unknown,
+): { issuanceId: string; selection?: IssuanceSelection | undefined } | null {
+  const link = verifyPayload(session, issuancePurpose, reference, comparisonReference);
+  return (
+    link &&
+    open(
+      link.sealed,
+      webServerEnv().WEB_SESSION_SECRET,
+      z.strictObject({
+        actor: z.literal(actor),
+        issuedAt: z.literal(session.issuedAt),
+        issuanceId: issuanceReference,
+        selection: issuanceSelection.optional(),
+      }),
+    )
+  );
+}
+
+export type IssuanceOutcomesResult =
+  | { kind: 'batch'; outcomes: z.infer<typeof issuanceOutcome>['outcome'][] }
+  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+
+export async function refreshIssuanceOutcomes(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<IssuanceOutcomesResult> {
+  const actor = issuanceOwner(session)?.userId.value;
+  if (!actor) return { kind: 'forbidden' };
+  if (!references.length || references.length > ISSUANCE_OUTCOME_LIMIT) return { kind: 'invalid' };
+  const issuanceIds: string[] = [];
+  const selections: IssuanceSelection[] = [];
+  for (const reference of references) {
+    const target = openIssuanceTarget(session, actor, reference);
+    if (
+      !target?.selection ||
+      (selections[0] && selections[0].pageId !== target.selection.pageId) ||
+      issuanceIds.includes(target.issuanceId)
+    )
+      return { kind: 'invalid' };
+    issuanceIds.push(target.issuanceId);
+    selections.push(target.selection);
+  }
+  // This owner read is ordered. Validate the entire reply before stripping
+  // its identifiers. A posted award can be compensated, never un-compensated.
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/outcomes',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { issuanceIds },
+    mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      items: z
+        .array(
+          z.strictObject({
+            issuanceId: issuanceReference,
+            outcome: issuanceOutcome.shape.outcome,
+          }),
+        )
+        .length(issuanceIds.length)
+        .refine((items) =>
+          items.every(({ issuanceId, outcome }, index) => {
+            const expected = selections[index];
+            if (!expected || issuanceId !== issuanceIds[index]) return false;
+            if (!outcome || outcome.status === 'REVOKED_BEFORE_AWARD') return true;
+            return (
+              issuancePosting(issuanceId, outcome.originalPoints) === expected.posting &&
+              (!expected.compensated || outcome.status === 'COMPENSATED') &&
+              (!expected.cappedOnly || outcome.capReductionPoints !== '0')
+            );
+          }),
+        ),
+    }),
+  });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'unavailable' };
+  return { kind: 'batch', outcomes: result.data.items.map(({ outcome }) => outcome) };
 }
 
 export type IssuanceRevocationsResult =
@@ -837,18 +946,7 @@ export async function lookupIssuance(
   if (!actor) return { kind: 'forbidden' };
   let issuanceId: string;
   if ('recheckRef' in request) {
-    const link = verifyPayload(session, issuancePurpose, request.recheckRef, comparisonReference);
-    const target =
-      link &&
-      open(
-        link.sealed,
-        webServerEnv().WEB_SESSION_SECRET,
-        z.strictObject({
-          actor: z.literal(actor),
-          issuedAt: z.literal(session.issuedAt),
-          issuanceId: issuanceReference,
-        }),
-      );
+    const target = openIssuanceTarget(session, actor, request.recheckRef);
     if (!target) return { kind: 'forbidden' };
     issuanceId = target.issuanceId;
   } else {
@@ -994,6 +1092,7 @@ export async function fetchMyIssuance(
       : undefined;
   // Stable within this login as seals rotate. Rechecks still require the sealed reference.
   const scope = issuanceScope(session, owner);
+  const pageId = randomUUID();
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
       originalPoints,
@@ -1002,7 +1101,19 @@ export async function fetchMyIssuance(
       matchKey: createHmac('sha256', secret)
         .update(JSON.stringify(['rasta-web/issuance-match/v1', scope, issuanceId]))
         .digest('base64url'),
-      recheckRef: issuanceRecheckRef(session, actor, issuanceId),
+      recheckRef: issuanceRecheckRef(
+        session,
+        actor,
+        issuanceId,
+        isIssuanceVisible(filter, compensationPoints)
+          ? {
+              pageId,
+              posting: issuancePosting(issuanceId, String(originalPoints)),
+              compensated: compensationPoints < 0,
+              cappedOnly: !!query?.cappedOnly,
+            }
+          : undefined,
+      ),
     }),
   );
   return {

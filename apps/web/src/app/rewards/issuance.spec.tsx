@@ -12,7 +12,7 @@ import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
-import { submitIssuanceRevocations, submitIssuanceLookup } from './actions';
+import { submitIssuanceRevocations, submitIssuanceLookup, submitIssuanceOutcomes } from './actions';
 import {
   rewardsUrl,
   issuanceUrl,
@@ -27,6 +27,7 @@ import {
 } from '@/test/reward-issuance';
 import {
   absentOutcome,
+  beforeReversal,
   cappedCompensatedPageUrl,
   cappedPageUrl,
   cappedRetainedPageUrl,
@@ -852,6 +853,232 @@ async function awardReference(session = member()): Promise<string> {
   if (result.kind !== 'found') throw new Error('Expected issuance match');
   return result.recheckRef;
 }
+
+describe('owner issuance outcome batches', () => {
+  const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
+  const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
+  const reply = { source: 'FIXTURE', items: [first, second] };
+
+  async function references(filter?: 'retained' | 'cappedOnly'): Promise<[string, string]> {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    stubReads(gateway, session, fixture, 200);
+    const history = await fetchMyIssuance(session, undefined, filter);
+    if (history?.kind !== 'OK') throw new Error('Expected issuance history');
+    return [history.data.history[0]!.recheckRef, history.data.history[1]!.recheckRef];
+  }
+
+  function selection(refs: string[], session = member()): FormData {
+    const form = recheckForm('', session);
+    form.delete('recheckRef');
+    for (const ref of refs) form.append('recheckRef', ref);
+    return form;
+  }
+
+  it('only returns the ordered, validated outcomes, with no row or account identifiers', async () => {
+    const form = selection(await references());
+    gateway.mockClear().mockResolvedValueOnce(Response.json(reply));
+    expect(await submitIssuanceOutcomes(form)).toStrictEqual({
+      kind: 'batch',
+      outcomes: [issuedBreakdown, reversedBreakdown],
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires exactly one CSRF token and login-bound submission, rejecting extra fields and missing sessions', async () => {
+    const refs = await references();
+    gateway.mockClear();
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+      const form = selection(refs);
+      form.append(field, String(form.get(field)));
+      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      form.delete(field);
+      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      form.set(field, 'wrong');
+      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+    }
+    const foreign = selection(refs);
+    foreign.set(SUBMISSION_FIELD, mintSubmissionId(member('ORG-B')));
+    expect(await submitIssuanceOutcomes(foreign)).toEqual({ kind: 'forbidden' });
+    for (const field of ['organizationId', 'beneficiaryUserId', 'issuanceIds', 'grantPoints']) {
+      const form = selection(refs);
+      form.append(field, 'untrusted');
+      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+    }
+    jest.mocked(currentSession).mockResolvedValue(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+    expect(await submitIssuanceOutcomes(selection(refs))).toEqual({
+      kind: 'REFUSED',
+      reason: 'SESSION_UNAVAILABLE',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('cannot replay a selection as another tenant, actor or login or with denied privileges', async () => {
+    const refs = await references();
+    gateway.mockClear();
+    for (const session of [
+      member('ORG-B'),
+      {
+        ...member(),
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+          sub: 'subject',
+          rasta_uid: 'USR-OTHER',
+        }),
+      },
+      { ...member(), csrfToken: 'new-login' },
+      { ...member(), issuedAt: member().issuedAt + 1 },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitIssuanceOutcomes(selection(refs, session))).toEqual({ kind: 'invalid' });
+    }
+    const auditor = member('ORG-A', ['DRIVER', 'AUDITOR']);
+    jest.mocked(currentSession).mockResolvedValue(auditor);
+    expect(await submitIssuanceOutcomes(selection(refs, auditor))).toEqual({ kind: 'forbidden' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects empty, duplicate, raw, tampered, hidden, mixed-read, lookup and expired references locally', async () => {
+    const [active, hidden] = await references('retained');
+    const [, otherRead] = await references();
+    const individual = await awardReference();
+    gateway.mockClear();
+    for (const refs of [
+      [],
+      [active, active],
+      [issued.issuanceId],
+      ['x' + active],
+      [active, hidden],
+      [active, otherRead],
+      [individual],
+    ]) {
+      expect(await submitIssuanceOutcomes(selection(refs))).toEqual({ kind: 'invalid' });
+    }
+    const later = Date.now() + 61 * 60 * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      expect(await submitIssuanceOutcomes(selection([active]))).toEqual({ kind: 'invalid' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('refuses six unique visible rows even if the client bypasses the selection limit', async () => {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const history = Array.from({ length: 6 }, (_, index) => ({
+      ...issued,
+      issuanceId: 'private-' + index,
+    }));
+    stubReads(
+      gateway,
+      session,
+      {
+        ...fixture,
+        history,
+        summary: { originalPoints: '74070', compensationPoints: '0', remainingPoints: '74070' },
+      },
+      200,
+    );
+    const read = await fetchMyIssuance(session);
+    if (read?.kind !== 'OK') throw new Error('Expected issuance history');
+    gateway.mockClear();
+    expect(
+      await submitIssuanceOutcomes(selection(read.data.history.map((row) => row.recheckRef))),
+    ).toEqual({ kind: 'invalid' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['wrong source', { ...reply, source: 'LIVE' }],
+    ['partial', { ...reply, items: [first] }],
+    ['extra', { ...reply, items: [first, second, first] }],
+    ['duplicate', { ...reply, items: [first, first] }],
+    ['out of order', { ...reply, items: [second, first] }],
+    ['foreign row', { ...reply, items: [first, { ...second, issuanceId: 'private-other' }] }],
+    ['extra field', { ...reply, items: [first, { ...second, beneficiaryUserId: 'other' }] }],
+    ['replaced original', { ...reply, items: [{ ...first, outcome: beforeReversal }, second] }],
+    ['lost compensation', { ...reply, items: [first, { ...second, outcome: beforeReversal }] }],
+    [
+      'credit on pre-award revocation',
+      {
+        ...reply,
+        items: [
+          first,
+          { ...second, outcome: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '1' } },
+        ],
+      },
+    ],
+    [
+      'incorrect cap',
+      {
+        ...reply,
+        items: [first, { ...second, outcome: { ...reversedBreakdown, grantPoints: '5001' } }],
+      },
+    ],
+    [
+      'numeric points',
+      {
+        ...reply,
+        items: [first, { ...second, outcome: { ...reversedBreakdown, remainingPoints: 0 } }],
+      },
+    ],
+    [
+      'partial reversal',
+      {
+        ...reply,
+        items: [
+          first,
+          {
+            ...second,
+            outcome: { ...reversedBreakdown, compensationPoints: '-2000', remainingPoints: '1' },
+          },
+        ],
+      },
+    ],
+  ])('discards the entire response on %s', async (_label, payload) => {
+    const form = selection(await references());
+    gateway.mockClear().mockResolvedValueOnce(Response.json(payload));
+    expect(await submitIssuanceOutcomes(form)).toStrictEqual({ kind: 'unavailable' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an uncapped receipt for a row selected from a capped page', async () => {
+    const [ref] = await references('cappedOnly');
+    const outcome = { ...issuedBreakdown, grantPoints: '12345', capReductionPoints: '0' };
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(Response.json({ ...reply, items: [{ ...first, outcome }] }));
+    expect(await submitIssuanceOutcomes(selection([ref]))).toStrictEqual({ kind: 'unavailable' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [401, 'UNAUTHENTICATED'],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+  ] as const)(
+    'does not disclose upstream errors or retry access denial (%i)',
+    async (status, code) => {
+      const form = selection(await references());
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(Response.json({ code, message: 'private-error' }, { status }));
+      expect(await submitIssuanceOutcomes(form)).toStrictEqual({ kind: 'forbidden' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('withholds unverified gateway errors without inferring access denial', async () => {
+    const form = selection(await references());
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(Response.json({ message: 'private-error' }, { status: 403 }));
+    expect(await submitIssuanceOutcomes(form)).toStrictEqual({ kind: 'unavailable' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('personal pre-award revocation pages', () => {
   const session = member();
