@@ -74,6 +74,7 @@ const root = '/v1/rewards';
 const purchaseStatements = root + '/me/purchase/statements';
 const purchaseBreakdown = root + '/me/purchase/breakdown';
 const purchaseBreakdowns = root + '/me/purchase/breakdowns';
+const purchaseReceipt = root + '/me/purchase/compensation-receipt';
 const purchaseOutcomes = root + '/me/purchase/outcomes';
 const issuanceBreakdown = root + '/me/issuance/breakdown';
 const issuanceBreakdowns = root + '/me/issuance/breakdowns';
@@ -722,14 +723,25 @@ describe('personal statements from restored posting fixtures', () => {
   it('restores a buyer receipt from confirmed offsets while new awards remain disabled', async () => {
     await drain('ACTIVE');
     await startReader();
-    const { query, readIssuance } = restore();
+    const store = open();
+    const mutations = (['create', 'replace', 'remove', 'savePostings'] as const).map((method) =>
+      jest.spyOn(store, method),
+    );
+    const { query, readIssuance } = restore(store);
     const service = harness.app.get(RewardService);
     const receipt = () =>
       runWithContext(fixtureReader, () => service.myPurchaseCompensationReceipt(orderId));
+    const readReceipt = () =>
+      harness
+        .api('fixture-owner')
+        .post(purchaseReceipt)
+        .send({ orderId })
+        .expect('Cache-Control', 'private, no-store');
     const opening = runWithContext(fixtureReader, () => service.myPurchaseBreakdown(orderId, true));
     const lineRef = opening?.lines[0]?.lineRef;
     expect(lineRef).toMatch(/^[a-f0-9]{64}$/);
     expect(receipt()).toBeNull();
+    await readReceipt().expect(200, missingReceipt);
     expect(service.grantsEnabled).toBe(false);
     expect(service.purchasePostingAvailable).toBe(false);
     const absent = fixtureRows[1].purchase.orderId;
@@ -753,8 +765,11 @@ describe('personal statements from restored posting fixtures', () => {
       receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
       lines: [{ ...purchase, lineRef }],
     });
+    const expected = { source: 'FIXTURE', receipt: confirmed };
+    await readReceipt().expect(200, expected);
     await scanSavedAwards();
     expect(receipt()).toStrictEqual(confirmed);
+    await readReceipt().expect(200, expected);
     runWithContext(fixtureReader, () => {
       expect(service.myPurchaseStatement(absent)).toBeNull();
       expect(service.myPurchaseCompensationReceipt(absent)).toBeNull();
@@ -764,6 +779,7 @@ describe('personal statements from restored posting fixtures', () => {
         service.myPurchaseCompensationReceipt(orderId),
       ),
     ).toBeNull();
+    for (const write of mutations) expect(write).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
     expect(readIssuance).not.toHaveBeenCalled();
     expect(harness.storage).not.toHaveBeenCalled();
@@ -782,6 +798,37 @@ describe('personal statements from restored posting fixtures', () => {
         harness.app.get(RewardService).myPurchaseCompensationReceipt(orderId),
       ),
     ).toStrictEqual(confirmed);
+    await readReceipt().expect(200, expected);
+  });
+
+  it('withholds the receipt when legacy offsets balance without grant-bound confirmation', async () => {
+    await drain();
+    const query = jest.fn();
+    const legacy = runWithContext(fixtureSystem, () => {
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const restored = journal.restorePurchases(scope, { $queryRaw: query });
+      const saved = restored?.checkpointTenant(scope);
+      if (!restored || !saved?.postings[0]) throw new Error('Missing fixture posting');
+      const { compensationRef, ...posting } = saved.postings[0];
+      expect(compensationRef).toMatch(/^[a-f0-9]{64}$/);
+      return restored.restoreForEvidence(scope, { ...saved, postings: [posting] });
+    });
+    if (!legacy) throw new Error('Missing legacy posting');
+    const simulation = new PurchasePostingSimulation(jest.fn(), jest.fn(), legacy);
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const owner = harness.api('fixture-owner');
+    await owner.post(purchasePath).send({ orderId }).expect(200, {
+      source: 'FIXTURE',
+      statement: purchase,
+    });
+    await owner
+      .post(purchaseReceipt)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, missingReceipt);
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
   it('serves signed offsets after queue drain on a fresh instance without awarding points', async () => {
@@ -1401,6 +1448,7 @@ describe('personal statements from restored posting fixtures', () => {
     });
     const owner = harness.api('fixture-owner');
     const order = await owner.post(purchasePath).send({ orderId }).expect(403);
+    const orderReceipt = await owner.post(purchaseReceipt).send({ orderId }).expect(403);
     const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
     const breakdown = await owner.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     const breakdowns = await owner
@@ -1419,6 +1467,7 @@ describe('personal statements from restored posting fixtures', () => {
     const history = await owner.get(issuanceOutcomes).expect(403);
     for (const response of [
       order,
+      orderReceipt,
       award,
       breakdown,
       breakdowns,
@@ -1510,7 +1559,7 @@ describe('personal statements from restored posting fixtures', () => {
   });
 });
 
-describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => {
+describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receipt and history', () => {
   const path = root + '/me/purchase/statement';
   const history = root + '/me/purchase/history';
   const enabled = profile('parts', 'rewards');
@@ -1993,7 +2042,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it('links equal awards to their own offsets on opt-in without changing the default breakdown', async () => {
+  it('binds a compensation receipt to each original grant without changing the default breakdown', async () => {
     const rules = [ruleId, `RWR_${'2'.repeat(26)}`];
     simulation = purchaseSimulation(
       rules.map((id) => ({ ruleId: id, points: 5, periodKey: '2026-03' })),
@@ -2023,6 +2072,13 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     const { statement }: { statement: PersonalPurchaseBreakdown } = opening.body;
     const refs = statement.lines.map((line) => line.lineRef);
     expect(new Set(refs).size).toBe(2);
+    const readReceipt = () =>
+      owner
+        .post(purchaseReceipt)
+        .send({ orderId })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+    expect((await readReceipt()).body).toStrictEqual(missingReceipt);
     for (const body of [{ orderId }, { orderId, includeLineRefs: false }]) {
       await owner
         .post(purchaseBreakdown)
@@ -2041,20 +2097,28 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       ),
     );
     query.mockClear();
-    expect((await linked()).body).toStrictEqual({
-      source: 'FIXTURE',
-      statement: {
-        originalPoints: '10',
-        compensationPoints: '-10',
+    const compensated = {
+      originalPoints: '10',
+      compensationPoints: '-10',
+      netPoints: '0',
+      lines: refs.map((lineRef) => ({
+        lineRef,
+        originalPoints: '5',
+        compensationPoints: '-5',
         netPoints: '0',
-        lines: refs.map((lineRef) => ({
-          lineRef,
-          originalPoints: '5',
-          compensationPoints: '-5',
-          netPoints: '0',
-        })),
+      })),
+    };
+    expect((await linked()).body).toStrictEqual({ source: 'FIXTURE', statement: compensated });
+    const first = await readReceipt();
+    expect(first.body).toStrictEqual({
+      source: 'FIXTURE',
+      receipt: {
+        ...compensated,
+        status: 'COMPENSATED',
+        receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
       },
     });
+    expect((await readReceipt()).body).toStrictEqual(first.body);
     expect(query).not.toHaveBeenCalled();
     expect(harness.db.$transaction).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();
@@ -2196,6 +2260,12 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     ]) {
       await harness
         .api(actor)
+        .post(purchaseReceipt)
+        .send({ orderId })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, missingReceipt);
+      await harness
+        .api(actor)
         .post(path)
         .send({ orderId })
         .expect('Cache-Control', 'private, no-store')
@@ -2238,6 +2308,12 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       .expect(200, missing);
     await harness
       .api('buyer')
+      .post(purchaseReceipt)
+      .send({ orderId: orderIds[1] })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, missingReceipt);
+    await harness
+      .api('buyer')
       .post(purchaseBreakdown)
       .send({ orderId: 'ORD_00000000000000000000000002' })
       .expect(200, missing);
@@ -2254,6 +2330,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
   it('denies access without an explicit fixture', async () => {
     harness = await start(enabled);
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
+    await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness
       .api('buyer')
       .post(purchaseStatements)
@@ -2272,9 +2349,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
   it.each(['parts', 'rewards'])('denies access with only %s enabled', async (selected) => {
     const read = jest.spyOn(simulation, 'myStatement');
     const breakdown = jest.spyOn(simulation, 'myBreakdown');
+    const receipt = jest.spyOn(simulation, 'myCompensationReceipt');
     const readHistory = jest.spyOn(simulation, 'myHistory');
     harness = await start(profile(selected), RewardService, undefined, simulation);
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
+    await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness
       .api('buyer')
       .post(purchaseStatements)
@@ -2289,6 +2368,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     await harness.api('buyer').post(history).send({}).expect(403);
     await harness.api('buyer').post(purchaseOutcomes).send({}).expect(403);
     expect(breakdown).not.toHaveBeenCalled();
+    expect(receipt).not.toHaveBeenCalled();
     expect(readHistory).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   });
@@ -2296,8 +2376,10 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
   it('rejects unauthorized readers and client-supplied scope before any lookup', async () => {
     const read = jest.spyOn(simulation, 'myStatement');
     const breakdown = jest.spyOn(simulation, 'myBreakdown');
+    const receipt = jest.spyOn(simulation, 'myCompensationReceipt');
     harness = await start(enabled, RewardService, undefined, simulation);
     await request(harness.app.getHttpServer()).post(path).send({ orderId }).expect(401);
+    await request(harness.app.getHttpServer()).post(purchaseReceipt).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcomes).send({}).expect(401);
     await request(harness.app.getHttpServer())
       .post(purchaseBreakdowns)
@@ -2318,6 +2400,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     for (const actor of ['no-id', 'supplier', 'auditor']) {
       await harness.api(actor).post(purchaseOutcomes).send({}).expect(403);
       await harness.api(actor).post(path).send({ orderId }).expect(403);
+      await harness.api(actor).post(purchaseReceipt).send({ orderId }).expect(403);
       await harness
         .api(actor)
         .post(purchaseStatements)
@@ -2348,7 +2431,14 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     ]) {
       await buyer.post(path).send(body).expect(400);
       await buyer.post(purchaseBreakdown).send(body).expect(400);
+      await buyer.post(purchaseReceipt).send(body).expect(400);
     }
+    await buyer
+      .post(purchaseReceipt)
+      .send({ orderId, receiptRef: 'a'.repeat(64) })
+      .expect(400);
+    await buyer.post(purchaseReceipt).send({ orderId, includeLineRefs: true }).expect(400);
+    await buyer.post(purchaseReceipt).query({ userId: scope.userId }).send({ orderId }).expect(400);
     for (const includeLineRefs of ['true', 1, null, [true]]) {
       await buyer.post(purchaseBreakdown).send({ orderId, includeLineRefs }).expect(400);
     }
@@ -2372,6 +2462,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       .query({ userId: scope.userId })
       .send({ orderId })
       .expect(400);
+    expect(receipt).not.toHaveBeenCalled();
     expect(breakdown).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   });
