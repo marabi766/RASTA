@@ -2911,10 +2911,23 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     harness = await start(enabled, RewardService, provider);
     const simulation = harness.app.get(IssuancePostingSimulation);
     const tenant = { organizationId: fixtureOrg };
+    const beneficiary = { ...tenant, beneficiaryUserId: fixtureUser };
     const newer = Array.from({ length: issuanceHistoryDefaultLimit }, (_, i) => 'newer-' + i);
     const ids = ['old-active', 'first', 'active', 'second', 'third', ...newer];
     for (const issuanceId of ids) {
-      await award({ ...tenant, beneficiaryUserId: fixtureUser, issuanceId }, 'SIMULATED', 1);
+      await award({ ...beneficiary, issuanceId }, 'SIMULATED', 1);
+    }
+    const firstRevocation = 'pre-award-first';
+    const lastRevocation = 'pre-award-last';
+    for (const [issuanceId, status] of [
+      [firstRevocation, 'RETAINED'],
+      [firstRevocation, 'REPLAY'],
+      [lastRevocation, 'RETAINED'],
+    ] as const) {
+      await expect(revokeAward(issuanceId, beneficiary)).resolves.toStrictEqual({
+        status,
+        addedPoints: 0,
+      });
     }
     const saved = await runWithContext(fixtureSystem, async () => {
       for (const issuanceId of ['third', 'first', 'second']) {
@@ -2966,6 +2979,15 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       useFactory: () => new IssuancePostingSimulation(restored),
     });
     const owner = harness.api('fixture-owner');
+    await owner
+      .get(issuanceRevocations)
+      .query({ limit: 1 })
+      .expect(200, { ...retainedPage(firstRevocation), nextCursor: firstRevocation });
+    await owner
+      .get(issuanceRevocations)
+      .query({ cursor: firstRevocation, limit: 1 })
+      .expect(200, retainedPage(lastRevocation));
+    await owner.get(issuanceRevocations).query({ cursor: 'second' }).expect(400);
     await owner
       .get(path)
       .query({ ...latest, compensatedOnly: false, retainedOnly: false })
@@ -3026,6 +3048,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     for (const [actor, cursor] of [
       ['fixture-peer', 'second'],
       ['fixture-foreign', 'second'],
+      ['fixture-owner', firstRevocation],
       ['fixture-owner', 'active'],
       ['fixture-owner', 'missing'],
     ] as const) {
@@ -3125,7 +3148,9 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       await harness.api('buyer').get(path).query(query).expect(400);
       await harness.api('buyer').get(issuanceRevocations).query(query).expect(400);
     }
-    await harness.api('buyer').get(issuanceRevocations).query({ retainedOnly: true }).expect(400);
+    for (const filter of [{ compensatedOnly: true }, { retainedOnly: true }]) {
+      await harness.api('buyer').get(issuanceRevocations).query(filter).expect(400);
+    }
     expect(revocations).not.toHaveBeenCalled();
     expect(history).not.toHaveBeenCalled();
   });
