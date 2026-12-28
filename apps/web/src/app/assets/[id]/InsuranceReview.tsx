@@ -244,7 +244,12 @@ type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: Off
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
   | { origin: 'PARTIAL' | 'RECEIPT'; previous?: never }
-  | { origin: 'REVIEW'; previous: ComparisonSnapshot; savedChoice?: SavedChoice };
+  | {
+      origin: 'REVIEW';
+      previous: ComparisonSnapshot;
+      savedChoice?: SavedChoice;
+      requestedAlternative?: keyof Labels;
+    };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
 type SavedChoice = { references: string[]; label: string };
 type SaleContext = {
@@ -3502,7 +3507,10 @@ function OfferReview({
   const restarted = state.kind === 'REVIEWED' && state.restarted;
   const showRadios = chooseOffer && (choices.length > 1 || explicit);
   const savedChoice = refreshed?.origin === 'REVIEW' ? refreshed.savedChoice : undefined;
-  const focusOffer = focus === 'first' && !savedChoice ? choices[0] : focus;
+  const requestedAlternative =
+    refreshed?.origin === 'REVIEW' ? refreshed.requestedAlternative : undefined;
+  const focusOffer =
+    focus === 'first' && !savedChoice ? (requestedAlternative ?? choices[0]) : focus;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
@@ -3578,12 +3586,31 @@ function OfferReview({
   // A changed scope without verified repricing must discard the previous terms.
   const needsFreshPage =
     expired?.kind === 'CHANGED' && expired.comparisonHref && !expired.repricing;
+  const repricedSale = !renewal && expired?.kind === 'CHANGED' ? expired.repricing : undefined;
+  const otherSample =
+    repricedSale && previous?.sample === repricedSale.sample
+      ? SAMPLES.find((id) => id !== repricedSale.sample)
+      : undefined;
   const previousSample = refreshed?.previous?.sample;
+  // The request only identifies which fresh terms to highlight. It never selects an offer.
   const alternative =
-    choosing && previousSample && refreshedQuote?.offers[previousSample].status === 'UNAVAILABLE'
-      ? choices.find((id) => id !== previousSample)
+    choosing && previousSample
+      ? choices.find(
+          (id) =>
+            id !== previousSample &&
+            (id === requestedAlternative ||
+              refreshedQuote?.offers[previousSample].status === 'UNAVAILABLE'),
+        )
       : undefined;
   const alternativeOffer = alternative && refreshedQuote?.offers[alternative];
+  function requestTerms(terms: ComparisonSnapshot, target?: keyof Labels): Promise<void> {
+    return refreshOffers({
+      origin: 'REVIEW',
+      previous: snapshot(terms),
+      ...(savedChoice && terms === refreshed?.previous && { savedChoice }),
+      ...(target && { requestedAlternative: target }),
+    });
+  }
   const refreshControl =
     previous &&
     slot &&
@@ -3603,6 +3630,16 @@ function OfferReview({
             {...(choices.includes(refreshed.previous.sample) && { onSelect: select })}
           />
         )}
+        {choosing &&
+          requestedAlternative &&
+          !alternative &&
+          refreshedQuote?.offers[requestedAlternative].status === 'AVAILABLE' && (
+            <Alert tone="info">
+              {comparison.excesses.some(({ id }) => id === requestedAlternative)
+                ? `پیشنهاد تازهٔ ${samples[requestedAlternative]} از سقف‌های انتخابی شما بیشتر است.`
+                : `بررسی پیشنهاد تازهٔ ${samples[requestedAlternative]} در دسترس نیست.`}
+            </Alert>
+          )}
         {alternative && refreshedQuote && alternativeOffer?.status === 'AVAILABLE' && (
           <section
             aria-label="پیشنهاد جایگزین برای بررسی"
@@ -3636,16 +3673,19 @@ function OfferReview({
         {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
           <PreviousComparison previous={previous} samples={samples} />
         )}
+        {otherSample && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => requestTerms(previous, otherSample)}
+          >
+            دریافت شرایط تازهٔ پیشنهاد جایگزین {samples[otherSample]}
+          </Button>
+        )}
         <Button
           type="button"
           tone="secondary"
-          onClick={() =>
-            refreshOffers({
-              origin: 'REVIEW',
-              previous: snapshot(previous),
-              ...(savedChoice && previous === refreshed?.previous && { savedChoice }),
-            })
-          }
+          onClick={() => requestTerms(previous, choosing ? requestedAlternative : undefined)}
         >
           دریافت پیشنهادهای تازه برای مقایسه
         </Button>
