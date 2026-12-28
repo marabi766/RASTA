@@ -125,10 +125,13 @@ export async function submitFinalization(previous: State | null, form: FormData)
 }
 
 async function submit(previous: State | null, form: FormData, finalize: boolean): Promise<State> {
-  // Lock retries to the signed target and the exact original decision.
+  // An uncertain disqualification has only a read token. Never return a retry
+  // fingerprint over its reason or dispatch a second write for that state.
   const retry = new FormData();
-  const request = JSON.stringify(Array.from(form.entries()));
-  retry.set(SUBMISSION_FIELD, createHash('sha256').update(request).digest('hex'));
+  if (finalize || form.get('decision') !== 'DISQUALIFIED') {
+    const request = JSON.stringify(Array.from(form.entries()));
+    retry.set(SUBMISSION_FIELD, createHash('sha256').update(request).digest('hex'));
+  }
   return keepUnconfirmedWith<State>(
     previous ?? { kind: 'IDLE' },
     retry,

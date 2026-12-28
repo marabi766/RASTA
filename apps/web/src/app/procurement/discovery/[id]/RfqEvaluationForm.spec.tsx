@@ -81,43 +81,61 @@ it('checks score bounds and restores each criterion revision when switching crit
   expect(submit).not.toHaveBeenCalled();
 });
 
-it('checks a lost recusal without resubmitting and shows only confirmed personal status', async () => {
-  submit.mockResolvedValueOnce({
-    kind: 'UNCONFIRMED',
-    correlationId: 'COR-1',
-    evaluationCheck: 'signed-recusal',
-  });
-  check
-    .mockResolvedValueOnce({ status: 'NOT_SEEN' })
-    .mockRejectedValueOnce(new Error('private detail'))
-    .mockResolvedValueOnce({ status: 'RECUSED' });
-  const { rerender } = render(<RfqEvaluationForm {...fields} />);
-  change(/تصمیم ارزیاب/, 'RECUSED');
-  change(/دلیل تصمیم/, 'CONFLICT_OF_INTEREST');
-  fireEvent.click(screen.getByRole('button'));
-  const read = await screen.findByRole('button', { name: /بررسی وضعیت کناره‌گیری/ });
-  expect(screen.getAllByRole('button')).toHaveLength(1);
-  expect(screen.getByText(/COR-1/)).toBeInTheDocument();
-  rerender(<RfqEvaluationForm {...fields} csrfToken="new-login" baseline="new" />);
-  fireEvent.click(read);
-  expect(read).toBeDisabled();
-  expect(await screen.findByText(/دیده نشد/)).toHaveTextContent('هنوز مشخص نیست');
-  fireEvent.click(read);
-  expect(await screen.findByText(/بررسی وضعیت کناره‌گیری ممکن نشد/)).toBeInTheDocument();
-  expect(screen.queryByText(/دیده نشد|private detail|ثبت شده است/)).toBeNull();
-  fireEvent.click(read);
-  expect(await screen.findByText(/کناره‌گیری شما .* ثبت شده است/)).toBeInTheDocument();
-  expect(screen.queryByText(/COR-1|تأیید شد/)).toBeNull();
-  expect(screen.queryByRole('button')).toBeNull();
-  expect(check).toHaveBeenCalledTimes(3);
-  for (const [data] of check.mock.calls) {
-    expect(Object.fromEntries(data)).toEqual({
-      csrf: fields.csrfToken,
-      baseline: 'signed-recusal',
+it.each([
+  ['RECUSED', 'CONFLICT_OF_INTEREST', 'کناره‌گیری', /کناره‌گیری شما .* ثبت شده است/],
+  [
+    'DISQUALIFIED',
+    'NON_RESPONSIVE',
+    'رد صلاحیت',
+    /تصمیم شما برای رد صلاحیت این پیشنهاد .* ثبت شده است/,
+  ],
+] as const)(
+  'checks a lost %s without resubmitting and shows only confirmed personal status',
+  async (decision, reason, label, confirmation) => {
+    submit.mockResolvedValueOnce({
+      kind: 'UNCONFIRMED',
+      correlationId: 'COR-1',
+      evaluationCheck: 'signed-check',
     });
-  }
-  expect(submit).toHaveBeenCalledTimes(1);
-});
+    check
+      .mockResolvedValueOnce({ status: 'NOT_SEEN' })
+      .mockRejectedValueOnce(new Error('private detail'))
+      .mockResolvedValueOnce({ status: decision });
+    const { rerender, container } = render(<RfqEvaluationForm {...fields} />);
+    change(/تصمیم ارزیاب/, decision);
+    change(/دلیل تصمیم/, reason);
+    fireEvent.click(screen.getByRole('button'));
+    const read = await screen.findByRole('button', {
+      name: `بررسی وضعیت ${label} بدون ارسال دوباره`,
+    });
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(container.querySelector('form, input, select')).toBeNull();
+    if (decision === 'DISQUALIFIED')
+      expect(screen.getByText(/درخواست را دوباره نفرستید/)).toBeInTheDocument();
+    expect(screen.getByText(/COR-1/)).toBeInTheDocument();
+    rerender(<RfqEvaluationForm {...fields} csrfToken="new-login" baseline="new" />);
+    fireEvent.click(read);
+    expect(read).toBeDisabled();
+    expect(await screen.findByText(/دیده نشد/)).toHaveTextContent('هنوز مشخص نیست');
+    fireEvent.click(read);
+    expect(
+      await screen.findByText(`بررسی وضعیت ${label} ممکن نشد. نتیجهٔ درخواست هنوز مشخص نیست.`),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/دیده نشد|private detail|ثبت شده است/)).toBeNull();
+    fireEvent.click(read);
+    expect(await screen.findByText(confirmation)).toBeInTheDocument();
+    expect(screen.queryByText(/COR-1|تأیید شد/)).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(check).toHaveBeenCalledTimes(3);
+    for (const [data] of check.mock.calls) {
+      expect(Object.fromEntries(data)).toEqual({
+        csrf: fields.csrfToken,
+        baseline: 'signed-check',
+      });
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+  },
+);
 
 it('locks an unconfirmed score to the original request and shows the confirmed revision once', async () => {
   submit

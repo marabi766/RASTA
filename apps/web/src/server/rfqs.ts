@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import {
   ID_PREFIXES,
   seedIdSchema,
@@ -425,6 +425,38 @@ export async function fetchBuyerEvaluation(
       consistentEvaluation(data, rfq.criteria),
     'MALFORMED',
   );
+}
+
+export async function fetchOwnDisqualification(
+  session: WebSession,
+  rfq: RfqDetail,
+  actorId: string,
+  quotationId: string,
+): Promise<ReadResult<boolean>> {
+  if (!canRequestEvaluation(session, rfq)) return { kind: 'FORBIDDEN' };
+  // The selector carries no reason, write key or raw quotation ID. Only a live,
+  // authenticated matrix can return a match for the current evaluator.
+  const tag = createHash('sha256')
+    .update(
+      JSON.stringify(['rfq-disqualification:v1', rfq.organizationId, actorId, rfq.id, quotationId]),
+    )
+    .digest('hex');
+  const result = await read(
+    session,
+    `/v1/rfqs/${encodeURIComponent(rfq.id)}/evaluation?disqualification=${tag}`,
+    evaluationSchema.extend({ ownDisqualification: z.literal(tag).nullable() }),
+    'BUYER',
+    (data) =>
+      data.rfqId === rfq.id &&
+      consistentEvaluation(data, rfq.criteria) &&
+      (data.ownDisqualification === null ||
+        (!data.rows.some((row) => row.quotationId === quotationId) &&
+          !data.ownScoring.some((row) => row.quotationId === quotationId))),
+    'MALFORMED',
+  );
+  return result.kind === 'OK'
+    ? { kind: 'OK', data: result.data.ownDisqualification !== null }
+    : result;
 }
 
 // Keep quotation identifiers out of URLs. This selects a row, never grants access.

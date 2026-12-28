@@ -3926,7 +3926,7 @@ describe('buyer quotation review', () => {
     );
 
     it.each(decisions)(
-      'holds %s unconfirmed through crossed receipts until an exact retry succeeds',
+      'keeps %s unresolved on crossed receipts and permits only supported retries',
       async (decision, reason, command) => {
         const form = await formFor(decision);
         if (reason) form.set('reasonCode', reason);
@@ -3934,12 +3934,14 @@ describe('buyer quotation review', () => {
         answer(openedRfq);
         answerDecision(decision, 'OTHER');
         const unknown = await submitEvaluation(null, form);
-        expect(unknown).toEqual({
+        const readOnly = decision === 'DISQUALIFIED';
+        const expected = {
           kind: 'UNCONFIRMED',
           correlationId: expect.any(String),
-          submissionId: expect.any(String),
-          ...(decision === 'RECUSED' ? { evaluationCheck: expect.any(String) } : {}),
-        });
+          ...(readOnly ? {} : { submissionId: expect.any(String) }),
+          ...(decision === 'QUALIFIED' ? {} : { evaluationCheck: expect.any(String) }),
+        };
+        expect(unknown).toEqual(expected);
         const key = lastKey(body);
         const tag = decisionTag(key, decision, reason || null);
         if (reason) {
@@ -3978,8 +3980,17 @@ describe('buyer quotation review', () => {
         ]) {
           answer(openedRfq);
           answer({ ...receipt, decision, decisionCommandTag: tag, ...mismatch }, 201);
-          expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+          // A disqualification can encounter each bad receipt on the first write only.
+          expect(await submitEvaluation(readOnly ? null : unknown, form)).toEqual(
+            readOnly ? expected : unknown,
+          );
           expect(lastKey(body)).toBe(key);
+        }
+        if (readOnly) {
+          gateway.mockClear();
+          expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+          expect(gateway).not.toHaveBeenCalled();
+          return;
         }
         answer(openedRfq);
         answerDecision(decision, reason || null);
