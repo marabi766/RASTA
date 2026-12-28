@@ -2610,8 +2610,8 @@ export async function fetchMyRewards(
         const ids = new Set(rewards.map(({ id }) => id));
         if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
         if (position?.previous.some((anchor) => anchor !== null && ids.has(anchor))) return false;
-        const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
-        if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
+        // Purchase reversals debit the net balance while preserving the original grants.
+        if (!purchaseSummary) return true;
         if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
         if (
           (grantedFrom || grantedThrough) &&
@@ -2674,6 +2674,7 @@ export async function fetchMyRewards(
           totalGrants += rule.grantCount;
         }
         if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
+        const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
         const orders = heads.size;
         if (!cursor && !nextCursor)
           return (
