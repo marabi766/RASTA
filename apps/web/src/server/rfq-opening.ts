@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { isoDateTime } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -115,6 +115,13 @@ export type OpeningResult =
   | { kind: 'UNCONFIRMED'; correlationId: string }
   | typeof RELOAD;
 
+// Match the exact signed intent and, for confirmation retries, the encrypted
+// handoff. This identifies the request only. The signed intent holds the key.
+export function openingRequestFingerprint(form: FormData): string {
+  const request = JSON.stringify([form.getAll(BASELINE_FIELD), form.getAll('handoff')]);
+  return createHash('sha256').update(request).digest('hex');
+}
+
 function openingReference(
   session: WebSession,
   form: FormData,
@@ -149,10 +156,16 @@ export type OpeningStatus = { kind: 'CLOSED' | 'UNAVAILABLE' } | { kind: 'OPENED
 export async function readOpeningStatus(
   session: WebSession,
   form: FormData,
+  heldProposalId?: string,
 ): Promise<OpeningStatus> {
   const unavailable = { kind: 'UNAVAILABLE' } as const;
   const ref = openingReference(session, form);
-  if (!ref || ref.stamp.intent !== 'CONFIRM' || form.has('handoff')) return unavailable;
+  const intent = heldProposalId === undefined ? 'CONFIRM' : 'PROPOSE';
+  if (!ref || ref.stamp.intent !== intent || form.has('handoff')) return unavailable;
+  // Only proposals can be matched without resending the confidential handoff.
+  if (heldProposalId !== undefined && heldProposalId !== openingRequestFingerprint(form))
+    return unavailable;
+
   const { id, expectedVersion, closedAt, organizationId } = ref.stamp;
   const result = await fetchRfq(session, id, 'BUYER');
   if (

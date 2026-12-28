@@ -1,7 +1,6 @@
 'use client';
 
 import { useActionState, useState } from 'react';
-import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { OpeningFields } from '@/server/rfq-opening';
@@ -9,14 +8,6 @@ import { Alert, Button, ButtonLink, Field, controlClassName } from '@/ui';
 import { checkRfqOpening, submitOpening, type OpeningCheck } from './opening-actions';
 
 const ACCESS_NOTICE = 'مشاهدهٔ پیشنهادها و دسترسی به اطلاعات ارزیابی ثبت می‌شود.';
-
-async function recheck(_previous: OpeningCheck | null, form: FormData): Promise<OpeningCheck> {
-  try {
-    return await checkRfqOpening(form);
-  } catch {
-    return { kind: 'UNAVAILABLE' };
-  }
-}
 
 async function submitAndNavigate(
   previous: Awaited<ReturnType<typeof submitOpening>> | null,
@@ -37,11 +28,22 @@ async function submitAndNavigate(
 
 export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): React.JSX.Element {
   const [state, action, pending] = useActionState(submitAndNavigate, null);
-  const [status, check, checking] = useActionState(recheck, null);
   const [choice, setChoice] = useState('');
   const [code, setCode] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
-  const uncertain = retry && choice === confirm;
+  const [status, check, checking] = useActionState(
+    async (_previous: OpeningCheck | null, form: FormData): Promise<OpeningCheck> => {
+      try {
+        return await checkRfqOpening(
+          form,
+          retry && choice === propose ? state.submissionId : undefined,
+        );
+      } catch {
+        return { kind: 'UNAVAILABLE' };
+      }
+    },
+    null,
+  );
 
   if (state?.kind === 'OPENED')
     return (
@@ -86,10 +88,11 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
       </div>
     );
 
-  if (uncertain && status?.kind === 'OPENED')
+  if (retry && status?.kind === 'OPENED')
     return (
       <div dir="rtl" className="flex flex-col gap-3" role="status">
         <p>طبق آخرین بررسی، پیشنهادها باز شده‌اند. کد پیگیری درخواست شما: {state.correlationId}</p>
+        {choice === propose && <p>نتیجهٔ درخواست شما همچنان مشخص نیست.</p>}
         <p>{ACCESS_NOTICE}</p>
         <div>
           <ButtonLink href={status.evaluationHref}>مشاهدهٔ پیشنهادها و ادامهٔ ارزیابی</ButtonLink>
@@ -152,16 +155,11 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
           </p>
         </>
       )}
-      {retry && (
-        <>
-          <input type="hidden" name={BASELINE_FIELD} value={choice} />
-          {!uncertain && <UnconfirmedWriteAlert correlationId={state.correlationId} />}
-        </>
-      )}
+      {retry && <input type="hidden" name={BASELINE_FIELD} value={choice} />}
       <div>
         <Button
           type="submit"
-          tone={uncertain ? 'secondary' : 'primary'}
+          tone={retry ? 'secondary' : 'primary'}
           disabled={pending || checking || !choice || (choice === confirm && !code.trim())}
         >
           {pending
@@ -178,13 +176,15 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
 
   return (
     <div dir="rtl" className="flex flex-col gap-3">
-      {uncertain && (
+      {retry && (
         <form action={check} className="flex flex-col gap-3">
           <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
-          <input type="hidden" name={BASELINE_FIELD} value={confirm} />
+          <input type="hidden" name={BASELINE_FIELD} value={choice} />
           <Alert tone="warning">
-            نتیجهٔ تأیید شما مشخص نیست. بدون ارسال دوبارهٔ کد، وضعیت بازگشایی را بررسی کنید. کد
-            پیگیری: {state.correlationId}
+            {choice === propose
+              ? 'نتیجهٔ درخواست بازگشایی شما مشخص نیست. این بررسی فقط وضعیت استعلام را نشان می‌دهد و کد محرمانه را بازیابی نمی‌کند.'
+              : 'نتیجهٔ تأیید شما مشخص نیست. بدون ارسال دوبارهٔ کد، وضعیت بازگشایی را بررسی کنید.'}{' '}
+            کد پیگیری: {state.correlationId}
           </Alert>
           <div>
             <Button type="submit" disabled={pending || checking}>
