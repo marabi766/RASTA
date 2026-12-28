@@ -44,7 +44,9 @@ export function RfqFinalizeForm({
         این صفحه تغییر کرده باشند. پس از ثبت، ویرایش صلاحیت و امتیازها ممکن نیست.
       </Alert>
       <label htmlFor={confirmationId} className="flex items-center gap-2">
+        {/* Consent covers this signed submission only. A pending readback keeps its own baseline. */}
         <input
+          key={baseline}
           id={confirmationId}
           aria-label="تأیید نهایی شدن ارزیابی"
           type="checkbox"

@@ -55,7 +55,7 @@ import {
 } from '@/server/rfqs';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { tokenPerson } from '@/server/realm-roles';
-import { actingScope, actingOrganizationId } from '@/server/session-organization';
+import { actingScope, actingOrganizationId, sessionRoles } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
@@ -759,6 +759,28 @@ function selectionDraftKey(session: WebSession, rfq: RfqDetail, canDraft: boolea
     .digest('base64url');
 }
 
+// mintFinalization verifies the acting organization and signs a new submission
+// ID on every read. Keep readback only for the same reviewer, login and RFQ version.
+function finalizationKey(session: WebSession, rfq: RfqDetail): string {
+  const person = tokenPerson(session.accessToken);
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/rfq-finalization/v1',
+        rfq.organizationId,
+        [...new Set(sessionRoles(session))].sort(),
+        session.subject,
+        person?.actorId,
+        person?.platformUser,
+        person?.memberships.slice().sort(),
+        session.csrfToken,
+        rfq.id,
+        rfq.version,
+      ]),
+    )
+    .digest('base64url');
+}
+
 async function evaluationView({
   buyerPanelHref,
   approvalPanelHref,
@@ -1021,7 +1043,13 @@ async function evaluationView({
         <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
       )}
       {/* A fragment-free GET drops the action state and keeps only the validated list origin. */}
-      {fields && <RfqFinalizeForm {...fields} refreshHref={rankedPanelHref()} />}
+      {fields && (
+        <RfqFinalizeForm
+          key={finalizationKey(session, rfq)}
+          {...fields}
+          refreshHref={rankedPanelHref()}
+        />
+      )}
     </div>
   );
   return { view, approvalHref };
