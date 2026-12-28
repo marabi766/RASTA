@@ -34,6 +34,7 @@ const replaceBackup = 'جایگزینی فهرست پشتیبان';
 const reportPicker = 'انتخاب گزارش تمرین';
 const dumpService = 'سرویس فایل پشتیبان';
 const dumpPicker = 'انتخاب فایل پشتیبان';
+const dumpSetPicker = 'انتخاب مجموعهٔ پشتیبان';
 
 function replace(label: string, ...files: unknown[]): void {
   fireEvent.change(screen.getByLabelText(label), { target: { files } });
@@ -354,12 +355,13 @@ describe('restore evidence for the active province', () => {
     jest.restoreAllMocks();
   });
 
-  describe('local integrity of one selected dump', () => {
+  describe('local integrity of selected dumps', () => {
     const bytes = Uint8Array.of(0, 255, 13, 10, 128, 42);
     const digest = createHash('sha256').update(bytes).digest('hex');
     const original = new File([bytes], 'never-render-private.dump');
     const altered = new File([Uint8Array.of(0, 255, 13, 10, 128, 43)], original.name);
     const verified = /اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس هم‌خوان است/;
+    const setVerified = /یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/;
     const changed = /اندازهٔ فایل یکسان است، اما اثر انگشت آن/;
     const unsupported = /اندازهٔ فایل برای بررسی در مرورگر پشتیبانی نمی‌شود/;
     const unreadable = /خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد/;
@@ -405,6 +407,7 @@ describe('restore evidence for the active province', () => {
       expect(screen.getByLabelText(dumpPicker)).not.toHaveAttribute('multiple');
       replace(dumpPicker, original);
       expect(await screen.findByText(verified)).toBeVisible();
+      expect(screen.queryByText(setVerified)).toBeNull();
       expect(screen.getByText(/اصالت فهرست یا موفقیت بازیابی را تأیید نمی‌کند/)).toBeVisible();
       expect(screen.queryByText(matched)).toBeNull();
       expect(screen.queryByLabelText(reportPicker)).toBeNull();
@@ -428,9 +431,11 @@ describe('restore evidence for the active province', () => {
       select(file(restore), file(JSON.stringify({ profileDigest: source, dumps: dumps.slice(1) })));
       await screen.findByText(/پوشش فهرست‌ها ناقص است/);
       expect(screen.queryByLabelText(dumpService)).toBeNull();
+      expect(screen.queryByLabelText(dumpSetPicker)).toBeNull();
       replace(replaceBackup, file(manifest.replace('rasta_identity', 'forged-database')));
       await screen.findByText(/دو فهرست معتبر/);
       expect(screen.queryByLabelText(dumpService)).toBeNull();
+      expect(screen.queryByLabelText(dumpSetPicker)).toBeNull();
       expect(container.innerHTML).not.toContain('forged-database');
     });
 
@@ -512,6 +517,129 @@ describe('restore evidence for the active province', () => {
       await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
       expect(screen.queryByText(verified)).toBeNull();
       expect(screen.queryByLabelText(dumpService)).toBeNull();
+    });
+
+    const { databases, recovery } = drillFiles();
+    const inventory = JSON.stringify({ profileDigest: recovery.profileDigest, targets: databases });
+    const contents = databases.map((_, index) => Uint8Array.of(...bytes, index));
+    const files = databases.map((name, index) => new File([contents[index]], `${name}.dump`));
+    const setEntries = databases.map((database, index) => ({
+      database,
+      bytes: contents[index].length,
+      sha256: createHash('sha256').update(contents[index]).digest('hex'),
+    }));
+    const setManifest = JSON.stringify({
+      profileDigest: recovery.profileDigest,
+      dumps: setEntries,
+    });
+
+    it('matches an unordered binary set locally and keeps restore evidence independent of altered bytes', async () => {
+      const { select, container } = open(active);
+      const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+      const store = jest.spyOn(Storage.prototype, 'setItem');
+      select(file(setManifest));
+      const picker = await screen.findByLabelText(dumpSetPicker);
+      expect(picker).toHaveAttribute('multiple');
+      expect(picker).toHaveAccessibleDescription(/جایگزین آزمایش بازیابی نیست/);
+      replace(dumpSetPicker, ...[...files].reverse());
+      expect(await screen.findByText(setVerified)).toBeVisible();
+      expect(screen.queryByText(verified)).toBeNull();
+      expect(screen.queryByText(matched)).toBeNull();
+      expect(await axe(container)).toHaveNoViolations();
+
+      drillFiles().importReport({
+        recovery: { ...recovery, dumpManifestSha256: hash(setManifest) },
+      });
+      await screen.findByText(matched);
+      const last = files[files.length - 1];
+      replace(dumpSetPicker, ...files.slice(0, -1), new File([contents[0]], last.name));
+      expect(screen.queryByText(setVerified)).toBeNull();
+      await screen.findByText(changed);
+      expect(screen.queryByText(setVerified)).toBeNull();
+      expect(screen.getByText(matched)).toBeVisible();
+      expect(container.innerHTML).not.toMatch(/never-render|private-example|rasta_|[a-f0-9]{64}/);
+      expect(fetchRequest).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(store).not.toHaveBeenCalled();
+    });
+
+    it('rejects missing, extra, duplicate, renamed and invalid-sized dumps before any read', async () => {
+      const { container } = open(active);
+      replace(singlePicker, file(setManifest));
+      await screen.findByLabelText(dumpSetPicker);
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      const hashing = jest.spyOn(crypto.subtle, 'digest');
+      const last = files[files.length - 1];
+      const rest = files.slice(0, -1);
+      const count = /دقیقاً .* فایل پشتیبان را با هم انتخاب کنید/;
+      replace(dumpSetPicker, ...rest);
+      await screen.findByText(count);
+      replace(dumpSetPicker, ...files, original);
+      await screen.findByText(count);
+      replace(dumpSetPicker, ...rest, new File([last], files[0].name));
+      await screen.findByText(/نام فایل تکراری است/);
+      replace(dumpSetPicker, ...rest, new File([last], 'never-render.dump'));
+      await screen.findByText(/نام فایل‌ها با فهرست پشتیبان هم‌خوان نیست/);
+      replace(dumpSetPicker, ...rest, new File([bytes], last.name));
+      await screen.findByText(/اندازهٔ فایل با اندازهٔ ثبت‌شده/);
+      replace(dumpSetPicker, ...rest, { name: last.name, size: MAX_DUMP_BYTES + 1 });
+      await screen.findByText(unsupported);
+      expect(read).not.toHaveBeenCalled();
+      expect(hashing).not.toHaveBeenCalled();
+      expect(screen.queryByText(setVerified)).toBeNull();
+      expect(container.innerHTML).not.toMatch(/never-render|rasta_/);
+    });
+
+    it('stops at the first unreadable dump and clears a completed check on backup replacement', async () => {
+      const { select, container } = open(active);
+      select(file(inventory), file(setManifest));
+      await screen.findByLabelText(dumpSetPicker);
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      jest.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('never-render-error'));
+      replace(dumpSetPicker, ...files);
+      await screen.findByText(unreadable);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(setVerified)).toBeNull();
+      expect(container.innerHTML).not.toContain('never-render-error');
+      replace(dumpSetPicker, ...files);
+      await screen.findByText(setVerified);
+      const replacement = delayedFile(setManifest.replace(setEntries[0].sha256, hash('changed')));
+      replace(replaceBackup, replacement.input);
+      expect(screen.queryByText(setVerified)).toBeNull();
+      expect(screen.queryByLabelText(dumpSetPicker)).toBeNull();
+      await replacement.finish();
+      await screen.findByLabelText(dumpSetPicker);
+      replace(dumpSetPicker, ...files);
+      await screen.findByText(changed);
+      expect(screen.queryByText(setVerified)).toBeNull();
+    });
+
+    it('reads one dump at a time and cancels pending work when the restore list is replaced', async () => {
+      const { select } = open(active);
+      select(file(inventory), file(setManifest));
+      const picker = await screen.findByLabelText(dumpSetPicker);
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      let finish!: (value: ArrayBuffer) => void;
+      const pending = new Promise<ArrayBuffer>((resolve) => {
+        finish = resolve;
+      });
+      const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+      replace(dumpSetPicker, ...files);
+      await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(picker).toBeDisabled();
+      expect(screen.getByLabelText(dumpService)).toBeDisabled();
+      expect(screen.getByText(/در حال بررسی فایل ۱ از/)).toBeVisible();
+      expect(screen.queryByText(setVerified)).toBeNull();
+      replace(replaceRestore, file(inventory));
+      expect(await screen.findByLabelText(dumpSetPicker)).toBeEnabled();
+      await act(async () =>
+        finish(Uint8Array.from(Buffer.from(setEntries[0].sha256, 'hex')).buffer),
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(setVerified)).toBeNull();
+      replace(dumpSetPicker, ...files);
+      await screen.findByText(setVerified);
     });
   });
 
