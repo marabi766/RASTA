@@ -438,6 +438,103 @@ function pickPendingFile(contents = raw): () => Promise<void> {
   return resume;
 }
 
+const targetModules: ProvinceModule[] = ['parts', 'procurement', 'rfq'];
+const evidence = {
+  format: 'province-change-evidence-v1',
+  targetDigest: createHash('sha256')
+    .update(JSON.stringify([provinceId, targetModules]))
+    .digest('hex'),
+  modules: targetModules,
+};
+const exportedEvidence = JSON.stringify(evidence) + '\n';
+const matchTitle = 'نمایهٔ فعال وب با مقصد طرح یکسان است.';
+const fileReview = () => within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
+
+it('verifies selective activation against the active web profile without replacing a different draft', async () => {
+  const { container } = boot(['rfq', 'parts', 'procurement']);
+  toggle('مدیریت موجودی انبار');
+  const draft = download();
+  expect(JSON.parse(draft).modules).toEqual(['inventory', ...targetModules]);
+  pick(file(exportedEvidence));
+  expect(await fileReview().findByText(matchTitle)).toBeInTheDocument();
+  expect(fileReview().getByRole('status')).toHaveTextContent('سلامت سرویس‌ها بررسی نشده است');
+  expect(fileReview().getAllByRole('button')).toHaveLength(1);
+  expect(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' })).toBeEnabled();
+  expect(fileReview().queryByText(/private-file-name|[0-9a-f]{64}/)).toBeNull();
+  expect(download()).toBe(draft);
+  expect(undo()).toBeNull();
+  expect(await axe(container)).toHaveNoViolations();
+});
+
+it('clears a successful check when the province changes and rejects the same modules elsewhere', async () => {
+  const { rerender, container } = boot(targetModules);
+  pick(file(exportedEvidence));
+  expect(await screen.findByText(matchTitle)).toBeInTheDocument();
+  const other = { provinceId: 'private-other-province', modules: targetModules };
+  jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(other));
+  rerender(<ProvinceConfiguration />);
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.queryByText(matchTitle)).toBeNull();
+  pick(file(exportedEvidence));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('اثر انگشت مقصد متفاوت است');
+  for (const value of [other.provinceId, provinceId, evidence.targetDigest, 'private-file-name']) {
+    expect(container.innerHTML).not.toContain(value);
+  }
+  expect(preview()).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
+it('flags a missing RFQ and an extra active module even when the draft matches the target', async () => {
+  boot(['parts', 'procurement', 'inventory']);
+  toggle('مدیریت موجودی انبار');
+  toggle('استعلام محرمانهٔ قیمت');
+  const draft = download();
+  expect(JSON.parse(draft).modules).toEqual(targetModules);
+  pick(file(exportedEvidence));
+  const warning = within(await fileReview().findByRole('alert'));
+  expect(warning.getByText('ماژول‌های مقصد که فعال نیستند').parentElement).toHaveTextContent(
+    'استعلام محرمانهٔ قیمت',
+  );
+  expect(warning.getByText('ماژول‌های فعال خارج از طرح').parentElement).toHaveTextContent(
+    'مدیریت موجودی انبار',
+  );
+  expect(screen.queryByText(matchTitle)).toBeNull();
+  expect(preview()).toBeNull();
+  expectNoCorrection();
+  expect(download()).toBe(draft);
+});
+
+it('rejects a stale module list even with the active digest and ignores a late matching read', async () => {
+  boot(targetModules);
+  const finish = pickPendingFile(exportedEvidence);
+  pick(file(JSON.stringify({ ...evidence, modules: ['parts', 'procurement'] })));
+  const warning = await fileReview().findByRole('alert');
+  expect(warning).toHaveTextContent('استعلام محرمانهٔ قیمت');
+  await act(finish);
+  expect(fileReview().getByRole('alert')).toBe(warning);
+  expect(screen.queryByText(matchTitle)).toBeNull();
+  expect(preview()).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
+it.each([
+  ['incomplete dependencies', JSON.stringify({ ...evidence, modules: ['rfq'] })],
+  ['unknown module', JSON.stringify({ ...evidence, modules: ['private-value'] })],
+  ['duplicate module', JSON.stringify({ ...evidence, modules: [...targetModules, 'rfq'] })],
+  ['unordered modules', JSON.stringify({ ...evidence, modules: [...targetModules].reverse() })],
+  ['duplicate field', exportedEvidence.replace('{', '{"modules":[],')],
+  ['mixed proposal', JSON.stringify({ ...evidence, source: plan.source })],
+  ['invalid digest', JSON.stringify({ ...evidence, targetDigest: 'private-value' })],
+])('never imports, repairs or echoes invalid target evidence with %s', async (_, contents) => {
+  const { container } = boot(targetModules);
+  pick(file(contents));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expect(container.innerHTML).not.toContain('private-value');
+  expectNoCorrection();
+  expect(preview()).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
 it.each([
   { kind: 'valid', contents: raw, removed: 'تجمیع تقاضاها، استعلام محرمانهٔ قیمت' },
   { kind: 'corrected', contents: incomplete, removed: 'سفارش مستقیم قطعات' },
