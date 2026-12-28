@@ -23,16 +23,22 @@ import {
   submitInsuranceReview,
   submitNewSaleRecovery,
   submitPolicyVerification,
+  submitPolicyVerifications,
   submitReceiptPolicies,
   submitRenewalRecovery,
 } from './insurance-actions';
-import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
+import {
+  MAX_VERIFICATION_SELECTIONS,
+  NEW_SALE_STATUS_FIELD,
+  RENEWAL_STATUS_FIELD,
+} from './insurance-form-fields';
 
 jest.mock('./insurance-actions', () => ({
   refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
   submitNewSaleRecovery: jest.fn(),
   submitPolicyVerification: jest.fn(),
+  submitPolicyVerifications: jest.fn(),
   submitReceiptPolicies: jest.fn(),
   submitRenewalRecovery: jest.fn(),
 }));
@@ -205,12 +211,28 @@ const match = {
   message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
 } as const;
 const verifyPolicy = jest.mocked(submitPolicyVerification);
+const verifyPolicies = jest.mocked(submitPolicyVerifications);
 const matchedPolicy = {
   ...foundPolicy,
   issuance: 'UNAVAILABLE',
   verificationRefresh: policyRefresh,
 } as const;
 const checkMatch = { name: 'بررسی دوبارهٔ صدور بیمه‌نامهٔ POL-15' };
+const checkMatches = { name: /^بررسی گروهی مدرک صدور/ };
+
+function receiptTarget(index: number): AssetRecordsModule.VerificationTarget {
+  return { policyId: `INS-MATCH-${index}`, token: `signed-match-${index}` };
+}
+
+function receiptMatch(index: number, scope = policyRefresh): InsuranceActions.ReceiptPolicyMatch {
+  return {
+    ...matchedPolicy,
+    href: `/assets/${scope.assetId}#match-${index}`,
+    policyNumber: `MATCH-${index}`,
+    verificationRefresh: { ...scope, ...receiptTarget(index) },
+  };
+}
+
 const issued = 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.';
 const unavailableIssuance = 'مدرک معتبری برای بررسی صدور در دسترس نیست.';
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
@@ -224,6 +246,7 @@ beforeEach(() => {
   action.mockReset();
   refreshOffers.mockReset();
   verifyPolicy.mockReset();
+  verifyPolicies.mockReset();
   readPolicies.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
@@ -253,6 +276,130 @@ describe('new sale after losing the tab receipt', () => {
     fireEvent.click(await screen.findByRole('button', policyLookup));
     await screen.findByRole('link', policyHistory);
   }
+
+  it('rechecks unresolved receipt matches together and retries only unavailable evidence', async () => {
+    let finish!: (value: InsuranceActions.VerificationResults) => void;
+    const retry = [3, 4, 6];
+    verifyPolicies
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({
+        kind: 'RESULTS',
+        checks: retry.map((index) => ({
+          policyId: receiptTarget(index).policyId,
+          state: { ...match, issuance: 'ISSUED' },
+        })),
+      });
+    const eligible = [1, 2, 3, 4, 5, 6];
+    await openMatches([
+      ...eligible.map((index) => receiptMatch(index)),
+      { ...receiptMatch(7), issuance: 'ISSUED' },
+      { ...receiptMatch(8), issuance: 'REVOKED' },
+      { ...foundPolicy, issuance: 'UNAVAILABLE' },
+    ]);
+    const group = screen.getByRole('button', checkMatches);
+    const row = (index: number) =>
+      within(screen.getByRole('link', { name: new RegExp(`MATCH-${index}$`) }).closest('li')!);
+    expect(group).toHaveTextContent('(۶)');
+    fireEvent.click(group);
+    expect(group).toBeDisabled();
+    expect(group).toHaveAttribute('aria-busy', 'true');
+    expect(group).toHaveTextContent('(۶) — در حال بررسی…');
+    expect(screen.getAllByText('در حال بررسی مدرک صدور…')).toHaveLength(6);
+    expect(row(1).getByRole('button')).toBeDisabled();
+    fireEvent.click(group);
+    expect(verifyPolicies).toHaveBeenCalledTimes(1);
+    expect(verifyPolicies).toHaveBeenCalledWith(
+      review.assetId,
+      eligible.map(receiptTarget),
+      expect.any(FormData),
+    );
+    expect([...verifyPolicies.mock.calls[0]![2].entries()]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+    ]);
+    await act(async () =>
+      finish({
+        kind: 'RESULTS',
+        checks: [
+          { policyId: receiptTarget(5).policyId, state: { ...match, issuance: 'REVOKED' } },
+          { policyId: receiptTarget(3).policyId, state: match },
+          { policyId: receiptTarget(2).policyId, state: { kind: 'REFUSED', reason: 'CSRF' } },
+          { policyId: receiptTarget(4).policyId, state: { kind: 'UNAVAILABLE' } },
+          { policyId: receiptTarget(1).policyId, state: { ...match, issuance: 'ISSUED' } },
+        ],
+      }),
+    );
+    expect(row(1).getByText(issued)).toBeVisible();
+    expect(row(2).getByRole('alert')).toHaveTextContent('صفحه را تازه کنید.');
+    expect(row(2).queryByRole('button')).toBeNull();
+    expect(row(5).getByText(/صدور این بیمه‌نامه لغو شده است/)).toBeVisible();
+    for (const index of retry) expect(row(index).getByText(unavailableIssuance)).toBeVisible();
+    expect(screen.queryByText(match.message)).toBeNull();
+    expect(group).not.toHaveAttribute('aria-busy', 'true');
+    expect(group).toHaveTextContent('(۳)');
+    fireEvent.click(group);
+    await waitFor(() => expect(screen.queryByRole('button', checkMatches)).toBeNull());
+    expect(verifyPolicies).toHaveBeenNthCalledWith(
+      2,
+      review.assetId,
+      retry.map(receiptTarget),
+      expect.any(FormData),
+    );
+    for (const index of retry) expect(row(index).getByText(issued)).toBeVisible();
+    expect(row(2).getByRole('alert')).toBeVisible();
+    expect(screen.getByRole('heading', heading)).toBeVisible();
+    expect(document.body.innerHTML).not.toContain('signed-match-');
+    expect(sessionStorage.length).toBe(0);
+    expect(readPolicies).toHaveBeenCalledTimes(1);
+    expect(verifyPolicy).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicit receipt selection within the limit and retries only its failed row', async () => {
+    verifyPolicies.mockResolvedValueOnce({
+      kind: 'RESULTS',
+      checks: [{ policyId: receiptTarget(0).policyId, state: { ...match, issuance: 'ISSUED' } }],
+    });
+    verifyPolicy.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+    await openMatches(
+      Array.from({ length: MAX_VERIFICATION_SELECTIONS + 1 }, (_, index) => receiptMatch(index)),
+    );
+    const picker = within(
+      screen.getByRole('group', { name: /انتخاب بیمه‌نامه برای بررسی مدرک صدور/ }),
+    );
+    const submit = picker.getByRole('button', checkMatches);
+    const rows = picker.getAllByRole('checkbox');
+    expect(submit).toBeDisabled();
+    fireEvent.click(picker.getByRole('button', { name: /مورد اولِ آمادهٔ بررسی/ }));
+    expect(rows[MAX_VERIFICATION_SELECTIONS]).toBeDisabled();
+    fireEvent.click(picker.getByRole('button', { name: 'پاک کردن انتخاب‌ها' }));
+    expect(rows[0]).toHaveAccessibleName(/MATCH-0/);
+    fireEvent.click(rows[0]!);
+    fireEvent.click(rows[MAX_VERIFICATION_SELECTIONS]!);
+    fireEvent.click(submit);
+    await screen.findByText(issued);
+    const last = receiptTarget(MAX_VERIFICATION_SELECTIONS);
+    expect(verifyPolicies).toHaveBeenCalledWith(
+      review.assetId,
+      [receiptTarget(0), last],
+      expect.any(FormData),
+    );
+    expect(submit).toHaveTextContent('(۱)');
+    fireEvent.click(submit);
+    await screen.findByText('بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید.');
+    expect(verifyPolicy).toHaveBeenCalledWith(
+      review.assetId,
+      last.policyId,
+      last.token,
+      expect.any(FormData),
+    );
+    expect(submit).toBeDisabled();
+    expect(verifyPolicies).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it('checks two receipt matches independently even when the second reply arrives first', async () => {
     let finish!: (value: InsuranceActions.VerificationState) => void;
@@ -6498,6 +6645,73 @@ describe('saved renewal simulation against its source policy', () => {
       expect(verifyPolicy).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('excludes the renewal source and foreign matches and discards a late batch on asset change', async () => {
+    sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+    action.mockResolvedValue(receipt);
+    const next = { ...sourceRefresh, assetId: 'AST-OTHER' };
+    const targets = [receiptTarget(1), receiptTarget(2)];
+    for (const scope of [sourceRefresh, next]) {
+      readPolicies.mockResolvedValueOnce({
+        ...foundPolicies,
+        policies: [
+          receiptMatch(1, scope),
+          receiptMatch(2, scope),
+          { ...receiptMatch(3, scope), verificationRefresh: scope },
+          receiptMatch(4, { ...scope, assetId: 'AST-FOREIGN' }),
+          receiptMatch(5, { ...scope, csrfToken: 'foreign-session' }),
+          {
+            ...receiptMatch(6, scope),
+            verificationRefresh: { ...scope, ...receiptTarget(6), token: '' },
+          },
+        ],
+      });
+    }
+    let finish!: (value: InsuranceActions.VerificationResults) => void;
+    verifyPolicies
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+    const view = render(pairHistory(sourceRefresh));
+    await openRenewalPair();
+    const first = within(await screen.findByRole('group', firstPeriod));
+    fireEvent.click(first.getByRole('button', policyLookup));
+    fireEvent.click(await first.findByRole('button', checkMatches));
+    expect(verifyPolicies).toHaveBeenCalledWith(
+      sourceRefresh.assetId,
+      targets,
+      expect.any(FormData),
+    );
+    expect(first.getAllByText('در حال بررسی مدرک صدور…')).toHaveLength(2);
+    view.rerender(pairHistory(next));
+    expect(screen.queryByRole('button', checkMatches)).toBeNull();
+    await openRenewalPair();
+    const reopened = within(await screen.findByRole('group', firstPeriod));
+    fireEvent.click(reopened.getByRole('button', policyLookup));
+    const group = await reopened.findByRole('button', checkMatches);
+    expect(group).toBeEnabled();
+    await act(async () =>
+      finish({
+        kind: 'RESULTS',
+        checks: targets.map(({ policyId }) => ({
+          policyId,
+          state: { ...match, issuance: 'ISSUED' },
+        })),
+      }),
+    );
+    expect(reopened.queryByText(issued)).toBeNull();
+    expect(reopened.getAllByText(unavailableIssuance)).toHaveLength(6);
+    fireEvent.click(group);
+    await waitFor(() => expect(reopened.queryByRole('button', checkMatches)).toBeNull());
+    expect(reopened.getAllByText('بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید.')).toHaveLength(
+      2,
+    );
+    expect(verifyPolicies).toHaveBeenNthCalledWith(2, next.assetId, targets, expect.any(FormData));
+    expect(verifyPolicy).not.toHaveBeenCalled();
+  });
 
   it('withholds rechecks and evidence for a foreign match or the renewal source', async () => {
     sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));

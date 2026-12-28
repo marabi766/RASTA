@@ -50,7 +50,7 @@ type Row = Lookup['history'][number] & {
   refresh: Refresh | undefined;
   issuance: PolicyIssuanceStatus | undefined;
 };
-type Choice = { row: Row; refresh: Refresh; pending: boolean };
+type Choice = { row: Row | ReceiptPolicyMatch; refresh: Refresh; pending: boolean };
 const fa = (count: number): string => toPersianDigits(String(count));
 
 function sameScope(left: Refresh, right: Refresh): boolean {
@@ -128,6 +128,25 @@ const Verification = createContext<{
   check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
 
+function choiceLabel(row: Choice['row'], pending: boolean, includesIssuance: boolean): ReactNode {
+  if ('policyNumber' in row) {
+    return (
+      <>
+        <Identifier>{row.policyNumber}</Identifier> — <IsolatedText>{row.insurerName}</IsolatedText>
+        {pending && ' (در حال بررسی مدرک صدور…)'}
+      </>
+    );
+  }
+  return (
+    <>
+      <Identifier>{row.number}</Identifier> — <IsolatedText>{row.insurer}</IsolatedText> —{' '}
+      {policyCoverageLabel(row.coverage)} تا {formatJalaliDateLong(row.validTo)}
+      {includesIssuance && (row.issuance ? ' — مدرک صدور در دسترس نیست' : ' — نمونه در دسترس نیست')}
+      {pending && (row.issuance ? ' (در حال بررسی صدور و نمونه…)' : ' (در حال بررسی نمونه…)')}
+    </>
+  );
+}
+
 function VerificationBatch({
   choices,
   check,
@@ -149,6 +168,8 @@ function VerificationBatch({
 
   const available = choices.filter(({ pending }) => !pending);
   const targets = selected.filter(({ pending }) => !pending);
+  const receipt = choices.some(({ row }) => 'policyNumber' in row);
+  const receiptPending = receipt && selected.length > 0 && !targets.length;
   const includesIssuance = choices.some(({ row }) => row.issuance);
   const checksIssuance =
     manual && targets.length ? targets.some(({ row }) => row.issuance) : includesIssuance;
@@ -156,27 +177,41 @@ function VerificationBatch({
     <Button
       type="button"
       tone="secondary"
+      aria-busy={receiptPending || undefined}
       disabled={!targets.length || (!manual && targets.length !== choices.length)}
       onClick={() => void check(targets.map(({ refresh }) => refresh))}
     >
-      {checksIssuance
-        ? 'بررسی گروهی مدرک صدور و نمونهٔ شبیه‌سازی‌شده'
-        : 'بررسی گروهی نمونه‌های خارج از دسترس'}{' '}
-      ({fa(targets.length)})
+      {receipt
+        ? 'بررسی گروهی مدرک صدور'
+        : checksIssuance
+          ? 'بررسی گروهی مدرک صدور و نمونهٔ شبیه‌سازی‌شده'
+          : 'بررسی گروهی نمونه‌های خارج از دسترس'}{' '}
+      ({fa(receiptPending ? selected.length : targets.length)})
+      {receiptPending && ' — در حال بررسی…'}
     </Button>
   );
-  if (!manual) return <div dir="rtl">{submit}</div>;
+  const hint = receipt
+    ? 'فقط بیمه‌نامه‌هایی که مدرک صدورشان در دسترس نیست دوباره بررسی می‌شوند.'
+    : 'با تغییر فیلتر، فقط انتخاب‌های قابل مشاهده باقی می‌مانند.';
+  if (!manual)
+    return (
+      <div dir="rtl">
+        {receipt && <p className="mb-2 text-sm text-content-muted">{hint}</p>}
+        {submit}
+      </div>
+    );
   const first = available.slice(0, MAX_VERIFICATION_SELECTIONS);
   return (
     <fieldset dir="rtl" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
       <legend className="font-medium">
-        {includesIssuance
-          ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور و مقایسهٔ شبیه‌سازی‌شده'
-          : 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده'}
+        {receipt
+          ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور'
+          : includesIssuance
+            ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور و مقایسهٔ شبیه‌سازی‌شده'
+            : 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده'}
       </legend>
       <p className="text-sm text-content-muted">
-        در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} بیمه‌نامه را بررسی کنید. با تغییر فیلتر، فقط
-        انتخاب‌های قابل مشاهده باقی می‌مانند.
+        در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} بیمه‌نامه را بررسی کنید. {hint}
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <Button
@@ -197,12 +232,12 @@ function VerificationBatch({
         </Button>
       </div>
       <div className="max-h-64 overflow-y-auto">
-        {choices.map(({ row, refresh: { token }, pending }, index) => {
+        {choices.map(({ row, refresh: { token, policyId }, pending }, index) => {
           const checked = tokens.includes(token);
           const inputId = `${pickerId}-${index}`;
           return (
             <label
-              key={row.id}
+              key={policyId}
               htmlFor={inputId}
               className="flex min-h-11 items-center gap-2 p-1 text-sm"
             >
@@ -219,13 +254,7 @@ function VerificationBatch({
                 }
               />
               <span id={`${inputId}-label`} className="min-w-0 break-words">
-                {fa(index + 1)}. <Identifier>{row.number}</Identifier> —{' '}
-                <IsolatedText>{row.insurer}</IsolatedText> — {policyCoverageLabel(row.coverage)} تا{' '}
-                {formatJalaliDateLong(row.validTo)}
-                {includesIssuance &&
-                  (row.issuance ? ' — مدرک صدور در دسترس نیست' : ' — نمونه در دسترس نیست')}
-                {pending &&
-                  (row.issuance ? ' (در حال بررسی صدور و نمونه…)' : ' (در حال بررسی نمونه…)')}
+                {fa(index + 1)}. {choiceLabel(row, pending, includesIssuance)}
               </span>
             </label>
           );
@@ -474,6 +503,39 @@ export function IssuanceStatus({
   );
 }
 
+function matchesReceiptScope(review: ReceiptScope, refresh: Refresh): boolean {
+  return Boolean(
+    review.assetId &&
+    review.csrfToken &&
+    refresh.token &&
+    refresh.policyId &&
+    refresh.assetId === review.assetId &&
+    refresh.csrfToken === review.csrfToken &&
+    refresh.policyId !== review.renewalPolicyId,
+  );
+}
+
+export function MatchedPolicyBatch({
+  review,
+  policies,
+}: {
+  review: ReceiptScope;
+  policies: readonly ReceiptPolicyMatch[];
+}): ReactNode {
+  const context = useContext(Verification);
+  if (!context) return null;
+  const choices: Choice[] = [];
+  for (const row of policies) {
+    const refresh = row.verificationRefresh;
+    if (!refresh || !matchesReceiptScope(review, refresh)) continue;
+    const state = policyState(context.states, refresh)?.issuance;
+    if (state?.kind === 'REFUSED' || issuanceResult(row.issuance, state) !== 'UNAVAILABLE')
+      continue;
+    choices.push({ row, refresh, pending: state?.kind === 'PENDING' });
+  }
+  return <VerificationBatch choices={choices} check={context.check} />;
+}
+
 export function MatchedPolicyVerification({
   review,
   policy,
@@ -483,17 +545,7 @@ export function MatchedPolicyVerification({
 }): ReactNode {
   const refresh = policy.verificationRefresh;
   if (!refresh) return <p>{issuanceText[policy.issuance]}</p>;
-  if (
-    !review.assetId ||
-    !review.csrfToken ||
-    !refresh.token ||
-    !refresh.policyId ||
-    refresh.assetId !== review.assetId ||
-    refresh.csrfToken !== review.csrfToken ||
-    refresh.policyId === review.renewalPolicyId
-  ) {
-    return <p>{issuanceText.UNAVAILABLE}</p>;
-  }
+  if (!matchesReceiptScope(review, refresh)) return <p>{issuanceText.UNAVAILABLE}</p>;
   return (
     <IssuanceStatus
       initial={policy.issuance}

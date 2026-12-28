@@ -31,6 +31,7 @@ import {
   controlClassName,
 } from '@/ui';
 import {
+  MatchedPolicyBatch,
   MatchedPolicyVerification,
   RenewalPolicyVerification,
   VerificationProvider,
@@ -1723,6 +1724,7 @@ function ReceiptPolicyLookup({
                 بیمه‌نامه مستقل است و ارتباط آن با شبیه‌سازی، پرداخت یا اعتبار فعلی پوشش را ثابت
                 نمی‌کند.
               </p>
+              <MatchedPolicyBatch review={review} policies={result.policies} />
               <ul className="flex flex-col gap-3">
                 {result.policies.map((policy) => (
                   <li key={policy.href} className="flex flex-col items-start gap-1">
