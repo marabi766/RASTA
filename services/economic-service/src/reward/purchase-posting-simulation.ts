@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FactoryProvider } from '@nestjs/common';
 import {
@@ -43,6 +44,9 @@ const scopeSchema = z.strictObject({
 type Scope = z.infer<typeof scopeSchema>;
 
 export const purchaseStatementRequest = scopeSchema.pick({ orderId: true });
+export const purchaseBreakdownRequest = purchaseStatementRequest.extend({
+  includeLineRefs: z.boolean().optional(),
+});
 export const purchaseStatementRoles = [
   'SYSTEM_ADMIN',
   'UNION_ADMIN',
@@ -57,7 +61,7 @@ export type PersonalPurchaseStatement = {
   netPoints: string;
 };
 export type PersonalPurchaseBreakdown = PersonalPurchaseStatement & {
-  lines: PersonalPurchaseStatement[];
+  lines: (PersonalPurchaseStatement & { lineRef?: string })[];
 };
 
 const buyerSchema = scopeSchema.omit({ orderId: true });
@@ -309,8 +313,21 @@ type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulatio
 
 type PurchaseProjection = {
   totals: PersonalPurchaseStatement;
-  lines: PersonalPurchaseStatement[];
+  lines: { points: PersonalPurchaseStatement; lineRef: string }[];
 };
+
+// Compensation targets the frozen grant even when several awards have the same value.
+// Keep its identity scoped to one buyer and posting across replays and checkpoint restores.
+function purchaseLineReference(
+  { organizationId, userId, orderId, settlementId }: Purchase,
+  grantId: string,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(['purchase-line-v1', organizationId, userId, orderId, settlementId, grantId]),
+    )
+    .digest('hex');
+}
 
 function personalPoints(
   points: Pick<PurchasePointsStatement, 'awardedPoints' | 'compensationPoints' | 'netPoints'>,
@@ -337,7 +354,13 @@ function trackPosting(
     const snapshot = seed.statement(purchase);
     if (!snapshot) return null;
     if (snapshot.compensationPoints < 0n) onCompensated();
-    return { totals: personalPoints(snapshot), lines: snapshot.lines.map(personalPoints) };
+    return {
+      totals: personalPoints(snapshot),
+      lines: snapshot.lines.map((line) => ({
+        points: personalPoints(line),
+        lineRef: purchaseLineReference(purchase, line.grantId),
+      })),
+    };
   }
   let current = project();
   return {
@@ -423,9 +446,15 @@ export class PurchasePostingFixtureStore {
     return points && { ...points.totals };
   }
 
-  myBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
+  myBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
     const points = this.ownedPoints(orderId);
-    return points && { ...points.totals, lines: points.lines.map((line) => ({ ...line })) };
+    if (!points) return null;
+    return {
+      ...points.totals,
+      lines: points.lines.map(({ points: line, lineRef }) =>
+        includeLineRefs === true ? { ...line, lineRef } : { ...line },
+      ),
+    };
   }
 
   private ownedPoints(
@@ -964,8 +993,8 @@ export class PurchasePostingSimulation {
     return this.store.myStatement(orderId);
   }
 
-  myBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
-    return this.store.myBreakdown(orderId);
+  myBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
+    return this.store.myBreakdown(orderId, includeLineRefs);
   }
 
   myHistory(input: unknown): PersonalPurchaseHistory {

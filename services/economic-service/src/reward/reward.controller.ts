@@ -46,6 +46,7 @@ import {
   type PersonalPurchaseHistory,
   personalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
+  purchaseBreakdownRequest,
   purchaseHistoryDefaultLimit,
   purchaseHistoryMaxLimit,
   purchaseStatementRequest,
@@ -1016,10 +1017,25 @@ export class RewardController {
   @ApiOperation({
     summary: 'The caller’s simulated purchase statement with one line per grant',
     description:
-      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Each line shows the awarded points, its matched signed compensation and the remaining net points in posting order. All values are decimal strings with no spendable credit. Missing, foreign and unseeded orders return a null statement.',
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Each line shows the awarded points, its matched signed compensation and the remaining net points in posting order. A partial reversal alone leaves compensation at zero. Points are decimal strings with no spendable credit. Missing, foreign and unseeded orders return a null statement.',
   })
-  @ApiBody({ schema: purchaseStatementBody })
-  @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiBody({
+    schema: {
+      ...purchaseStatementBody,
+      properties: {
+        ...purchaseStatementBody.properties,
+        includeLineRefs: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include a stable opaque reference on each award and its matched compensation.',
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Expected orderId and optional boolean includeLineRefs in the body and no query.',
+  })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse({
     schema: {
@@ -1035,17 +1051,35 @@ export class RewardController {
           required: [...Object.keys(purchasePointFields), 'lines'],
           properties: {
             ...purchasePointFields,
-            lines: { type: 'array', minItems: 1, items: purchasePointSchema },
+            lines: {
+              type: 'array',
+              minItems: 1,
+              items: {
+                ...purchasePointSchema,
+                properties: {
+                  ...purchasePointFields,
+                  lineRef: {
+                    type: 'string',
+                    pattern: '^[a-f0-9]{64}$',
+                    description:
+                      'Only when includeLineRefs is true. Stable across reversal and replay.',
+                  },
+                },
+              },
+            },
           },
         },
       },
     },
   })
   myPurchaseBreakdown(
-    @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
+    @Body(zodPipe(purchaseBreakdownRequest)) body: z.infer<typeof purchaseBreakdownRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalPurchaseBreakdown | null } {
-    return { source: 'FIXTURE', statement: this.rewards.myPurchaseBreakdown(body.orderId) };
+    return {
+      source: 'FIXTURE',
+      statement: this.rewards.myPurchaseBreakdown(body.orderId, body.includeLineRefs),
+    };
   }
 
   @Post('me/purchase/lookup')

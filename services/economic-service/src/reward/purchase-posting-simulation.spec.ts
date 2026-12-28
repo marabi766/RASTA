@@ -501,6 +501,49 @@ describe('isolated purchase posting simulation', () => {
       expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
+  it('keeps the posted grant reference through partial evidence, full compensation and recovery', () =>
+    runWithContext(principal, async () => {
+      const { handler, store, purchase, db, full, grant } = await postedSettlement();
+      const breakdown = (fixture: PurchasePostingFixtureStore) =>
+        runWithContext(buyer, () => fixture.myBreakdown(purchase.orderId, true));
+      const opening = breakdown(store);
+      const lineRef = opening?.lines[0]?.lineRef;
+      expect(lineRef).toMatch(/^[a-f0-9]{64}$/);
+      const checkpoint = store.checkpoint(purchase);
+      if (!checkpoint) throw new Error('Missing fixture posting');
+
+      // The same rule, amount and position with a different grant is a different award.
+      const replacement = PurchasePostingFixtureStore.restore(db, purchase, {
+        ...checkpoint,
+        grants: [{ ...grant, id: `RWD_${'5'.repeat(26)}` }],
+      });
+      if (!replacement) throw new Error('Missing replacement posting');
+      const otherRef = breakdown(replacement)?.lines[0]?.lineRef;
+      expect(otherRef).toMatch(/^[a-f0-9]{64}$/);
+      expect(otherRef).not.toBe(lineRef);
+
+      full.status = 'PARTIALLY_REVERSED';
+      full.fullyReversed = false;
+      expect(await handler().compensate(organizationId, caseId)).toBeNull();
+      expect(breakdown(store)).toStrictEqual(opening);
+      expect(store.checkpoint(purchase)).toStrictEqual(checkpoint);
+
+      full.status = 'REVERSED';
+      full.fullyReversed = true;
+      const offset = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' };
+      for (const added of [1, 0]) {
+        expect(await handler().compensate(organizationId, caseId)).toBe(added);
+        expect(breakdown(store)).toStrictEqual({ ...offset, lines: [{ ...offset, lineRef }] });
+      }
+      const restored = PurchasePostingFixtureStore.restore(
+        db,
+        purchase,
+        store.checkpoint(purchase),
+      );
+      if (!restored) throw new Error('Missing compensated posting');
+      expect(breakdown(restored)).toStrictEqual(breakdown(store));
+    }));
+
   it('recovers a missed case after restart and retains the exact offset before any retry', () =>
     runWithContext(principal, async () => {
       const { store, settled, purchase, grant, db, read, resolve, state } =
