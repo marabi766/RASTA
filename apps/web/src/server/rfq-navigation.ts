@@ -107,7 +107,8 @@ export async function discoveryLogin(
           id === undefined
             ? {
                 ...discoveryFilter(view, query.status),
-                cursor: discoveryCursor(query.cursor),
+                // Session-bound history cannot be checked across login.
+                cursor: query.history === undefined ? discoveryCursor(query.cursor) : undefined,
               }
             : { side: rfqSide(query.side) },
         )

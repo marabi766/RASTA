@@ -9,6 +9,7 @@ import {
   requireAggregationView,
 } from '@/server/rfq-navigation';
 import { canAccessQuotation, procurementEnabled, rfqEnabled } from '@/server/rfq-capability';
+import { discoveryPosition } from '@/server/rfq-discovery-history';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregations } from '@/server/aggregations';
@@ -37,7 +38,13 @@ export default async function DiscoveryPage(props: {
   const filter = discoveryFilter(view, params.status);
   const windows = views.includes('aggregations');
   const allowRfq = views.includes('buyer') || views.includes('supplier');
-  const cursor = discoveryCursor(params.cursor);
+  const { cursor, history, pagination } = discoveryPosition(
+    session,
+    view,
+    filter.status,
+    discoveryCursor(params.cursor),
+    params.history,
+  );
   const result =
     filter.view === 'aggregations'
       ? await fetchAggregations(session, cursor, filter.status)
@@ -85,6 +92,8 @@ export default async function DiscoveryPage(props: {
             view === 'supplier' && canAccessQuotation(session) ? session.csrfToken : undefined
           }
           cursor={cursor}
+          history={history}
+          pagination={result.kind === 'OK' ? pagination(result.data.nextCursor) : undefined}
           status={filter.status}
           result={result}
         />
