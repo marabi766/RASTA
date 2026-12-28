@@ -116,9 +116,13 @@ async function seedPurchase(tx: ExtendedPrismaClient): Promise<void> {
     VALUES (${settlementId}, ${buyer}, ${transactionId}, ${buyer}, ${supplier},
       ${gross}, ${commission}, ${net}, 'IRR')
   `;
+  await seedRule(tx, ruleId);
+}
+
+async function seedRule(tx: ExtendedPrismaClient, grantRuleId: string): Promise<void> {
   await tx.rewardRule.create({
     data: {
-      id: ruleId,
+      id: grantRuleId,
       organizationId: buyer,
       triggerEvent: completion.eventName,
       rewardType: 'POINTS',
@@ -141,26 +145,35 @@ async function seedRefundJournal(tx: ExtendedPrismaClient, journalId: string): P
   `;
 }
 
-async function seedRefundCase(tx: ExtendedPrismaClient, journalId: string): Promise<void> {
+async function seedRefundCase(
+  tx: ExtendedPrismaClient,
+  journalId: string,
+  refund = { reversalId, gross, commission, net, complete: true },
+): Promise<void> {
+  const status = refund.complete ? 'REVERSED' : 'PARTIALLY_REVERSED';
   await tx.$executeRaw`
-    UPDATE pg_temp."transaction" SET status = 'REVERSED'
+    UPDATE pg_temp."transaction" SET status = ${status}::"TransactionStatus"
      WHERE organization_id = ${buyer} AND id = ${transactionId}
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
       status, gross_minor, commission_minor, net_minor, journal_id)
-    VALUES (${reversalId}, ${buyer}, ${transactionId}, ${settlementId}, 'APPLIED',
-      ${gross}, ${commission}, ${net}, ${journalId})
+    VALUES (${refund.reversalId}, ${buyer}, ${transactionId}, ${settlementId}, 'APPLIED',
+      ${refund.gross}, ${refund.commission}, ${refund.net}, ${journalId})
   `;
 }
 
 // Model a historical grant without enabling provincial issuance.
-async function seedGrant(tx: ExtendedPrismaClient, sourceReference = orderId): Promise<Reward> {
+async function seedGrant(
+  tx: ExtendedPrismaClient,
+  sourceReference = orderId,
+  grantRuleId = ruleId,
+): Promise<Reward> {
   const original = await tx.reward.create({
     data: {
       ...member,
       id: id('RWD'),
-      ruleId,
+      ruleId: grantRuleId,
       triggerEvent: completion.eventName,
       sourceReference,
       points,
@@ -341,6 +354,25 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             });
             expect(batch.items[0]!.detail).not.toHaveProperty('reversal');
             expect(await recover()).toStrictEqual(batch);
+            const byGrant = batch.items[1]!.detail;
+            const byReversal = await asActor(actor, () =>
+              rewards.myPurchaseReversalDetails([reversalId], true),
+            );
+            expect(byReversal).toStrictEqual({
+              ...member,
+              items: [
+                {
+                  grantId: reversed.id,
+                  detail: {
+                    ...byGrant,
+                    grants: byGrant.grants.map((grant) => ({
+                      ...grant,
+                      compensationPoints: isolationLevel === 'ReadCommitted' ? -points : null,
+                    })),
+                  },
+                },
+              ],
+            });
             expect(await balance()).toStrictEqual(saved);
             for (const includePoints of [false, true, true]) {
               const byOrder = await read(member, includePoints);
@@ -403,6 +435,117 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
   it('replays a mixed order lookup on owned durable grants and evaluations without writes', () =>
     replayMixedLookup('ReadCommitted'));
 
+  it('recovers sibling grants through each applied refund before and after the recorded offset, without writes', async () => {
+    const rollback = new Error('rollback reversal detail fixture');
+    await expect(
+      runWithContext(caller(buyer), () =>
+        service.transaction(async (tx) => {
+          await seedPurchase(tx);
+          await tx.rewardBalance.create({ data: member });
+          const secondRule = id('RWR');
+          await seedRule(tx, secondRule);
+          const source = {
+            organizationId: buyer,
+            triggerEvent: 'ORDER_COMPLETED' as const,
+            sourceReference: orderId,
+          };
+          const rules = [ruleId, secondRule].sort();
+          await expect(
+            new PurchaseReservationRepository(tx).insert(
+              [source, member.userId, at],
+              completion.eventId,
+              rules.map((ruleId) => ({ ruleId, points, periodKey: '2026-03' })),
+            ),
+          ).resolves.toBe(true);
+          const grants = [await seedGrant(tx), await seedGrant(tx, orderId, secondRule)];
+          // Both were posted at the same instant, so grant id breaks the tie.
+          const ids = grants
+            .map((grant) => grant.id)
+            .sort()
+            .reverse();
+          const lastId = id('SRV');
+          const unknownId = id('SRV');
+          const rewards = rewardsInTransaction(tx);
+          const read = (scope: typeof member) =>
+            asActor({ ...scope, subject: 'fixture-subject' }, () =>
+              rewards.myPurchaseReversalDetails([lastId, unknownId, reversalId], true),
+            );
+          const miss = { grantId: null };
+          const check = async (complete: boolean, compensated: boolean): Promise<void> => {
+            const before = await writes(tx);
+            const item = {
+              grantId: ids[0],
+              detail: {
+                ...member,
+                reversal: {
+                  status: complete ? 'APPLIED' : 'PARTIALLY_APPLIED',
+                  hasPendingCase: false,
+                },
+                totalPoints: compensated ? 0 : points * ids.length,
+                grossPoints: points * ids.length,
+                outstandingRuleCount: 0,
+                outstandingPoints: 0,
+                reservationShortfallPoints: 0,
+                reservationExcessPoints: 0,
+                grants: ids.map((id) => ({
+                  ...member,
+                  id,
+                  points,
+                  triggerEvent: completion.eventName,
+                  grantedAt: completedAt,
+                  matchesEvaluation: true,
+                  matchesReservationPoints: true,
+                  reservedPoints: points,
+                  compensationPoints: compensated ? -points : null,
+                })),
+              },
+            };
+            const expected = { ...member, items: [complete ? item : miss, miss, item] };
+            expect(await read(member)).toStrictEqual(expected);
+            expect(await read(member)).toStrictEqual(expected);
+            for (const peer of [
+              { ...member, userId: 'USR-TEST-OTHER' },
+              { ...member, organizationId: foreign },
+            ]) {
+              expect(await read(peer)).toStrictEqual({ ...peer, items: [miss, miss, miss] });
+            }
+            expect(await writes(tx)).toBe(before);
+          };
+          const firstJournal = id('JRN');
+          const firstGross = gross / 2n;
+          await seedRefundJournal(tx, firstJournal);
+          await seedRefundCase(tx, firstJournal, {
+            reversalId,
+            gross: firstGross,
+            commission: 0n,
+            net: firstGross,
+            complete: false,
+          });
+          await check(false, false);
+          const lastJournal = id('JRN');
+          await seedRefundJournal(tx, lastJournal);
+          await seedRefundCase(tx, lastJournal, {
+            reversalId: lastId,
+            gross: gross - firstGross,
+            commission,
+            net: net - firstGross,
+            complete: true,
+          });
+          await check(true, false);
+          const reconcile = (caseId: string) =>
+            rewards.reconcilePurchaseReversalInTransaction(tx, {
+              organizationId: buyer,
+              reversalId: caseId,
+            });
+          await expect(reconcile(lastId)).resolves.toBe('COMPENSATED');
+          await expect(reconcile(reversalId)).resolves.toBe('ALREADY_COMPENSATED');
+          await check(true, true);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  });
+
   it.each([
     'missing reservation',
     'missing journal',
@@ -457,7 +600,11 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
           };
           const reversal = { status: 'APPLIED', hasPendingCase: false };
           const miss = { ...member, grantId: null };
-          const lookup = async (expected: object, byReversal: object = miss): Promise<void> => {
+          const lookup = async (
+            expected: object,
+            byReversal: object = miss,
+            detail: object = { grantId: null },
+          ): Promise<void> => {
             const before = await writes(tx);
             const peers = [
               { ...member, userId: 'USR-TEST-OTHER' },
@@ -483,12 +630,20 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             expect(
               await asActor(owner, () => rewards.lookupPurchaseReversal(reversalId, true)),
             ).toStrictEqual(byReversal);
+            expect(
+              await asActor(owner, () => rewards.myPurchaseReversalDetails([reversalId])),
+            ).toStrictEqual({ ...member, items: [detail] });
             for (const peer of peers) {
               expect(
                 await asActor({ ...peer, subject: 'fixture-peer' }, () =>
                   rewards.lookupPurchaseReversal(reversalId, true),
                 ),
               ).toStrictEqual({ ...peer, grantId: null });
+              expect(
+                await asActor({ ...peer, subject: 'fixture-peer' }, () =>
+                  rewards.myPurchaseReversalDetails([reversalId]),
+                ),
+              ).toStrictEqual({ ...peer, items: [{ grantId: null }] });
             }
             expect(await writes(tx)).toBe(before);
           };
@@ -515,6 +670,15 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
           }
           if (scenario !== 'delayed posting') {
             await lookup(evaluated);
+            if (scenario === 'missing journal' || scenario === 'ambiguous settlement') {
+              // Posting cannot turn an unverified refund into proof of ownership.
+              await seedGrant(tx);
+              const before = await writes(tx);
+              expect(
+                await asActor(owner, () => rewards.myPurchaseReversalDetails([reversalId], true)),
+              ).toStrictEqual({ ...member, items: [{ grantId: null }] });
+              expect(await writes(tx)).toBe(before);
+            }
             throw rollback;
           }
           const reserved = { ...member, grantId: null, evaluation: 'EVALUATED', reversal };
@@ -552,10 +716,35 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
           await expect(reconcile()).resolves.toBe('COMPENSATED');
           await expect(reconcile()).resolves.toBe('ALREADY_COMPENSATED');
           const posted = { ...member, grantId: grant.id, reversal };
-          await lookup(posted, {
-            ...posted,
-            grants: [{ grantId: grant.id, points, compensationPoints: -points }],
-          });
+          await lookup(
+            posted,
+            {
+              ...posted,
+              grants: [{ grantId: grant.id, points, compensationPoints: -points }],
+            },
+            {
+              grantId: grant.id,
+              detail: {
+                ...member,
+                reversal,
+                totalPoints: 0,
+                grossPoints: points,
+                outstandingRuleCount: 0,
+                grants: [
+                  {
+                    ...member,
+                    id: grant.id,
+                    points,
+                    compensationPoints: -points,
+                    triggerEvent: completion.eventName,
+                    grantedAt: completedAt,
+                    matchesEvaluation: true,
+                    matchesReservationPoints: true,
+                  },
+                ],
+              },
+            },
+          );
           const before = await writes(tx);
           for (let attempt = 0; attempt < 2; attempt++) {
             expect(await asActor(owner, () => readOwnedPurchaseByReversal(tx, reversalId))).toEqual(

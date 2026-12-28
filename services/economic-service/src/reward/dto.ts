@@ -291,6 +291,7 @@ export const myPurchaseQuerySchema = z
   })
   .strict();
 export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
+export const purchaseLookupQuery = myPurchaseQuerySchema.pick({ includeReservedPoints: true });
 
 export const MAX_PURCHASE_REVERSALS = 5;
 export const purchaseReversalsSchema = z.strictObject({
