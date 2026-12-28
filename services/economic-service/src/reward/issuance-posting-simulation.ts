@@ -186,15 +186,19 @@ export type PersonalIssuanceOutcome =
   | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.posted })
   | RevokedIssuanceOutcome;
 
-interface RevokedIssuanceItem {
+interface IssuanceOutcomeItem<Outcome extends PersonalIssuanceOutcome> {
   readonly issuanceId: string;
-  readonly outcome: RevokedIssuanceOutcome;
+  readonly outcome: Outcome;
 }
 
-export interface PersonalRevokedIssuancePage {
-  readonly items: readonly RevokedIssuanceItem[];
+export interface PersonalIssuanceOutcomePage<
+  Outcome extends PersonalIssuanceOutcome = PersonalIssuanceOutcome,
+> {
+  readonly items: readonly IssuanceOutcomeItem<Outcome>[];
   readonly nextCursor?: string;
 }
+
+export type PersonalRevokedIssuancePage = PersonalIssuanceOutcomePage<RevokedIssuanceOutcome>;
 
 export interface PersonalIssuanceRevocationPage {
   readonly revocations: readonly (PersonalIssuanceRevocation & { readonly issuanceId: string })[];
@@ -604,9 +608,23 @@ export class IssuancePostingFixtureStore {
     return this.outcomeFor(this.personalScope(issuanceId))?.outcome ?? null;
   }
 
-  /** Checkpoints preserve two separate orders. Visit the refusal then the grant
-   * at each beneficiary position, skipping grants without a verified offset. */
+  myOutcomeHistory(request: unknown): PersonalIssuanceOutcomePage {
+    return this.outcomePage(request, (outcome) => outcome);
+  }
+
   myRevokedOutcomes(request: unknown): PersonalRevokedIssuancePage {
+    return this.outcomePage(request, (outcome) =>
+      outcome.status === issuanceAwardStatus.posted ? null : outcome,
+    );
+  }
+
+  /** Checkpoints preserve two beneficiary orders. Visit the refusal then the grant
+   * at each position. Compensation changes the grant in place, including at a cursor.
+   * The unfiltered view needs only the requested outcomes and one lookahead. */
+  private outcomePage<Outcome extends PersonalIssuanceOutcome>(
+    request: unknown,
+    select: (outcome: PersonalIssuanceOutcome) => Outcome | null,
+  ): PersonalIssuanceOutcomePage<Outcome> {
     const scope = this.personalBeneficiary();
     const page = issuanceHistoryRequest.safeParse(request).data;
     if (!page) throw RastaError.forbidden();
@@ -617,7 +635,7 @@ export class IssuancePostingFixtureStore {
     let start = 0;
     if (cursor !== undefined) {
       const anchor = this.outcomeFor({ ...scope, issuanceId: cursor });
-      if (!anchor || anchor.outcome.status === issuanceAwardStatus.posted) throw invalidCursor();
+      if (!anchor || !select(anchor.outcome)) throw invalidCursor();
       const retained = anchor.outcome.status === preAwardRevocation.status;
       if ((retained ? refusals : awards)[anchor.beneficiaryPosition] !== cursor)
         throw invalidCursor();
@@ -625,7 +643,7 @@ export class IssuancePostingFixtureStore {
       start = retained ? anchor.beneficiaryPosition : anchor.beneficiaryPosition + 1;
     }
 
-    const items: RevokedIssuanceItem[] = [];
+    const items: IssuanceOutcomeItem<Outcome>[] = [];
     const indexes = [refusals, awards];
     const end = Math.max(refusals.length, awards.length);
     for (let position = start; position < end; position += 1) {
@@ -639,10 +657,11 @@ export class IssuancePostingFixtureStore {
           (ids === refusals) !== (row.outcome.status === preAwardRevocation.status)
         )
           throw RastaError.forbidden();
-        if (row.outcome.status === issuanceAwardStatus.posted) continue;
+        const outcome = select(row.outcome);
+        if (!outcome) continue;
         const last = items.at(-1);
         if (last && items.length === limit) return { items, nextCursor: last.issuanceId };
-        items.push({ issuanceId, outcome: row.outcome });
+        items.push({ issuanceId, outcome });
       }
     }
     return { items };
@@ -1053,6 +1072,10 @@ export class IssuancePostingSimulation {
 
   myRevocations(request: unknown): PersonalIssuanceRevocationPage {
     return this.store.myRevocations(request);
+  }
+
+  myOutcomeHistory(request: unknown): PersonalIssuanceOutcomePage {
+    return this.store.myOutcomeHistory(request);
   }
 
   myRevokedOutcomes(request: unknown): PersonalRevokedIssuancePage {
