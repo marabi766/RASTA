@@ -40,6 +40,19 @@ function checkedModules(): (string | null)[] {
 }
 const applyCorrection = 'اعمال طرح اصلاح‌شده در پیش‌نویس';
 const replaceName = 'جایگزینی پیش‌نویس';
+const previewAdditionsName = 'پیش‌نمایش افزودن ماژول‌های فایل';
+const applyAdditionsName = 'افزودن ماژول‌ها به پیش‌نویس';
+function expectNoAdditions(): void {
+  expect(fileReview().queryByRole('button', { name: previewAdditionsName })).toBeNull();
+  expect(fileReview().queryByRole('button', { name: applyAdditionsName })).toBeNull();
+}
+async function previewAdditions(): Promise<HTMLElement> {
+  fireEvent.click(await fileReview().findByRole('button', { name: previewAdditionsName }));
+  return fileReview().getByRole('region', { name: 'پیش‌نمایش افزودن به پیش‌نویس' });
+}
+function confirmAdditions(): void {
+  fireEvent.click(fileReview().getByRole('button', { name: applyAdditionsName }));
+}
 const comparison = (): HTMLElement => screen.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
 function confirmReplacement(): void {
   fireEvent.click(within(comparison()).getByRole('button', { name: replaceName }));
@@ -530,16 +543,21 @@ it.each([
     toggle('تجمیع تقاضاها');
     await applyFile(exported, 'replace');
     expect(undo()).toBeEnabled();
+    pick(file(JSON.stringify({ ...plan, modules: targetModules })));
+    await previewAdditions();
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
     rerender(<ProvinceConfiguration />);
     fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
     expect(undo()).toBeNull();
+    expectNoAdditions();
     pick(file(exported));
     expect(await screen.findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
+    expectNoAdditions();
     expect(preview()).toBeNull();
     pick(file(incomplete));
     expect(await screen.findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
     expectNoCorrection();
+    expectNoAdditions();
     expect(preview()).toBeNull();
     expect(getPlan()).toBeNull();
     expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).not.toBeChecked();
@@ -1266,6 +1284,115 @@ it.each([
   expect(getPlan()).toBeNull();
 });
 
+it('previews disjoint file additions locally and restores the exact unsaved draft without activation', async () => {
+  const { container } = boot(['insurance']);
+  toggle('بیمه');
+  toggle('سفارش مستقیم قطعات');
+  const draft = download();
+  expect(draft).toBe(raw);
+  await expectLocalOnly(async () => {
+    pick(file(JSON.stringify({ ...plan, modules: ['procurement', 'rfq'] })));
+    const region = await previewAdditions();
+    expect(region).toHaveFocus();
+    const diff = within(region);
+    expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+    );
+    expect(
+      diff.getByText('انتخاب‌های خارج از فایل که حفظ می‌شوند').nextElementSibling,
+    ).toHaveTextContent(/^سفارش مستقیم قطعات$/);
+    expect(diff.getByText('فعال‌سازی').nextElementSibling).toHaveTextContent(
+      /^سفارش مستقیم قطعات، تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+    );
+    expect(diff.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+      'بازارگاه',
+    );
+    expect(diff.queryByRole('button', { name: replaceName })).toBeNull();
+    expect(checkedModules()).toEqual(['سفارش مستقیم قطعات']);
+    expect(download()).toBe(draft);
+    expect(undo()).toBeNull();
+    expect(container.innerHTML).not.toContain('private-file-name');
+    expect(await axe(container)).toHaveNoViolations();
+
+    confirmAdditions();
+    expectNoAdditions();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(download()).toBe(JSON.stringify({ ...plan, modules: targetModules }));
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('فعال').closest('li')).toContainElement(screen.getByText('بیمه'));
+    for (const label of ['سفارش مستقیم قطعات', 'تجمیع تقاضاها', 'استعلام محرمانهٔ قیمت']) {
+      expect(screen.getByText(label).closest('li')).toHaveTextContent('غیرفعال');
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(download()).toBe(draft);
+    expect(checkedModules()).toEqual(['سفارش مستقیم قطعات']);
+    expect(undo()).toBeNull();
+  });
+});
+
+it('invalidates an additions preview on edits or a new file and cancels without losing undo', async () => {
+  boot(['insurance']);
+  await applyFile(raw);
+  const contents = JSON.stringify({ ...plan, modules: targetModules });
+  pick(file(contents));
+  const diff = within(await previewAdditions());
+  expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+    /^تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+  );
+  fireEvent.click(diff.getByRole('button', { name: 'انصراف' }));
+  expect(picker()).toHaveFocus();
+  expect(download()).toBe(raw);
+  expect(undo()).toBeEnabled();
+
+  pick(file(contents));
+  await previewAdditions();
+  toggle('مدیریت موجودی انبار');
+  toggle('مدیریت موجودی انبار');
+  expect(fileReview().queryByRole('button', { name: applyAdditionsName })).toBeNull();
+  await previewAdditions();
+  pick(file(JSON.stringify({ ...plan, confirmation: { mode: 'add', draft: ['parts'] } })));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expectNoAdditions();
+  expect(download()).toBe(raw);
+  pick(file(raw));
+  expect(await fileReview().findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+  expectNoAdditions();
+});
+
+it('preserves an incomplete draft on addition and requires explicit prerequisites before export', async () => {
+  boot(['insurance']);
+  toggle('بیمه');
+  toggle('استعلام محرمانهٔ قیمت');
+  pick(file(raw));
+  const region = await previewAdditions();
+  expect(region).toHaveTextContent(rfqPrerequisite);
+  expect(getPlan()).toBeNull();
+  confirmAdditions();
+  expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'استعلام محرمانهٔ قیمت']);
+  expect(getPlan()).toBeNull();
+  expect(completion()).toHaveTextContent(rfqPrerequisite);
+  completeDraft();
+  expect(download()).toBe(JSON.stringify({ ...plan, modules: targetModules }));
+});
+
+it('only adds a repaired file after explicit review and keeps active selections outside it', async () => {
+  boot(['insurance']);
+  toggle('سفارش مستقیم قطعات');
+  const draft = download();
+  pick(file(incomplete));
+  const correct = await fileReview().findByRole('button', { name: reviewDependencies });
+  expectNoAdditions();
+  fireEvent.click(correct);
+  const diff = within(await previewAdditions());
+  expect(diff.queryByText('غیرفعال‌سازی')).toBeNull();
+  expect(download()).toBe(draft);
+  confirmAdditions();
+  expect(download()).toBe(JSON.stringify({ ...plan, modules: ['insurance', ...targetModules] }));
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(download()).toBe(draft);
+});
+
 it.each([
   { kind: 'valid', contents: raw, removed: 'تجمیع تقاضاها، استعلام محرمانهٔ قیمت' },
   { kind: 'corrected', contents: incomplete, removed: 'سفارش مستقیم قطعات' },
@@ -1903,6 +2030,7 @@ it('fails closed if a required module is missing from the available options', as
       source={plan.source}
       options={[
         { id: 'insurance', label: 'بیمه', selected: true, requires: [], services: [] },
+        { id: 'parts', label: 'سفارش مستقیم قطعات', selected: false, requires: [], services: [] },
         { id: 'inventory', label: 'وابسته', selected: false, requires: ['rfq'], services: [] },
         {
           id: 'rfq',
@@ -1938,6 +2066,7 @@ it('fails closed if a required module is missing from the available options', as
   expect(await screen.findByRole('alert')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
   expectNoCorrection();
   expect(preview()).toBeNull();
+  expectNoAdditions();
   toggle('استعلام محرمانهٔ قیمت');
   expect(screen.getByRole('status')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
   expect(getPlan()).toBeNull();
@@ -1949,6 +2078,13 @@ it('fails closed if a required module is missing from the available options', as
   expect(screen.queryByRole('region', { name: completionTitle })).toBeNull();
   expect(screen.queryByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeNull();
   expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+
+  pick(file(raw));
+  expect(await previewAdditions()).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  confirmAdditions();
+  expect(checkedModules()).toEqual(['بیمه', 'سفارش مستقیم قطعات', 'وابسته']);
+  expect(screen.queryByRole('region', { name: completionTitle })).toBeNull();
   expect(getPlan()).toBeNull();
 });
 

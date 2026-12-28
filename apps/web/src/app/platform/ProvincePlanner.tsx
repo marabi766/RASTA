@@ -84,12 +84,16 @@ const reviewMessages = {
   incomplete: 'یکی از پیش‌نیازهای ماژول‌های این طرح در فهرست ماژول‌ها موجود نیست.',
   unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
 };
+type ImportMode = 'replace' | 'add';
 interface FileCandidate {
   readonly stage: 'original' | 'missing' | 'corrected';
   readonly selected: ReadonlySet<ProvinceModule>;
   readonly missing: readonly ModuleOption[];
   // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
-  readonly confirmFor?: ReadonlySet<ProvinceModule>;
+  readonly confirmation?: {
+    readonly draft: ReadonlySet<ProvinceModule>;
+    readonly mode: ImportMode;
+  };
 }
 interface StalePlanReview {
   readonly stage: 'stale';
@@ -534,6 +538,36 @@ function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElemen
   );
 }
 
+function FileImpact({
+  plan,
+  options,
+  replacing = false,
+}: {
+  plan: ReturnType<typeof compare>;
+  options: readonly ModuleOption[];
+  replacing?: boolean;
+}): ReactElement {
+  return (
+    <>
+      <PlanImpact plan={plan} />
+      {!plan.changed && <p>{reviewMessages.unchanged}</p>}
+      {!plan.valid &&
+        (compare(options, plan.closure).valid ? (
+          <>
+            <p>برای دریافت فایل طرح، پیش‌نیازهای پیش‌نویس را تکمیل کنید.</p>
+            <PrerequisiteList options={options} selected={plan.closure} missing={plan.missing} />
+          </>
+        ) : (
+          <p>{reviewMessages.incomplete}</p>
+        ))}
+      <p className="text-sm leading-7 text-content-muted">
+        هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. تنظیمات فعال استان تغییر نمی‌کند.
+        {replacing && ' با اعمال کل طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
+      </p>
+    </>
+  );
+}
+
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
@@ -568,11 +602,15 @@ export function ProvincePlanner({
     candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
   const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
   const draftDiff = incoming ? selectionChanges(options, selected, incoming.selected) : null;
-  const replacement = incoming?.confirmFor === selected ? draftDiff : null;
+  const confirmation =
+    incoming?.confirmation?.draft === selected ? incoming.confirmation.mode : null;
+  const combined =
+    confirmation === 'add' && incoming ? new Set([...selected, ...incoming.selected]) : null;
+  const combinedPlan = combined ? compare(options, combined) : null;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
   const fileSummary = useRef<HTMLParagraphElement>(null);
-  const replacementSummary = useRef<HTMLElement>(null);
+  const confirmationSummary = useRef<HTMLElement>(null);
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
   const helpId = useId();
@@ -594,7 +632,7 @@ export function ProvincePlanner({
   const { missing, nextServices, changed, valid } = plan;
   // A known prerequisite can itself require a module absent from the catalog.
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
-  const canComplete = completion?.valid && !removal && !replacement;
+  const canComplete = completion?.valid && !removal && !confirmation;
   // An unconfirmed removal changes the preview, but reset must save the checked draft.
   const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
   const moduleUndo = previous?.change === 'removal' || previous?.change === 'prerequisites';
@@ -607,7 +645,7 @@ export function ProvincePlanner({
   }, [removal]);
 
   useEffect(() => {
-    if (candidate?.confirmFor) replacementSummary.current?.focus();
+    if (candidate?.confirmation) confirmationSummary.current?.focus();
     else if (candidate?.stage === 'corrected') fileSummary.current?.focus();
   }, [candidate]);
 
@@ -643,17 +681,22 @@ export function ProvincePlanner({
     preview.current?.focus();
   }
 
-  function applyFile(): void {
-    if (!incoming || !draftDiff) return;
-    if (changed && draftDiff.changed && !replacement) {
-      setReview({ ...incoming, confirmFor: selected });
+  function reviewFile(mode: ImportMode): void {
+    if (!incoming || !draftDiff || (mode === 'add' && !draftDiff.added.length)) return;
+    if (mode === 'add' || (changed && draftDiff.changed)) {
+      setReview({ ...incoming, confirmation: { mode, draft: selected } });
       return;
     }
+    applyFile(incoming.selected);
+  }
+
+  function applyFile(next: ReadonlySet<ProvinceModule>): void {
+    if (!draftDiff) return;
     if (draftDiff.changed) {
-      updateDraft(incoming.selected, 'import');
+      updateDraft(next, 'import');
     } else if (moduleUndo) {
       // Reapplying the same file may retain import undo, but ends module edits.
-      updateDraft(incoming.selected);
+      updateDraft(next);
     }
     clearReview();
     preview.current?.focus();
@@ -801,7 +844,7 @@ export function ProvincePlanner({
                   />
                 </>
               )}
-              {candidate && candidate.missing.length > 0 && !replacement && (
+              {candidate && candidate.missing.length > 0 && !confirmation && (
                 <Alert
                   tone="warning"
                   className="mt-3"
@@ -815,7 +858,7 @@ export function ProvincePlanner({
                   />
                 </Alert>
               )}
-              {filePlan && (
+              {filePlan && !combinedPlan && (
                 <div className="mt-4">
                   <p
                     ref={fileSummary}
@@ -827,45 +870,61 @@ export function ProvincePlanner({
                       ? 'تغییرهای طرح اصلاح‌شده نسبت به وضعیت فعلی'
                       : 'تغییرهای فایل نسبت به وضعیت فعلی'}
                   </p>
-                  <PlanImpact plan={filePlan} />
-                  {!filePlan.changed && <p>{reviewMessages.unchanged}</p>}
-                  <p className="text-sm leading-7 text-content-muted">
-                    هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. تنظیمات فعال استان تغییر
-                    نمی‌کند.
-                    {draftDiff?.changed && ' با پذیرش این طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
-                  </p>
+                  <FileImpact
+                    plan={filePlan}
+                    options={options}
+                    replacing={draftDiff?.changed === true}
+                  />
                 </div>
               )}
-              {replacement && (
+              {confirmation && incoming && draftDiff && (
                 <section
-                  aria-label="مقایسه با پیش‌نویس"
-                  ref={replacementSummary}
+                  aria-label={combinedPlan ? 'پیش‌نمایش افزودن به پیش‌نویس' : 'مقایسه با پیش‌نویس'}
+                  ref={confirmationSummary}
                   tabIndex={-1}
                   className="mt-3"
                 >
                   <Alert
-                    tone="warning"
-                    title="پیش‌نویس فعلی جایگزین شود؟"
+                    tone={combinedPlan?.valid ? 'info' : 'warning'}
+                    title={
+                      combinedPlan
+                        ? 'ماژول‌های جدید به پیش‌نویس افزوده شوند؟'
+                        : 'پیش‌نویس فعلی جایگزین شود؟'
+                    }
                     actions={
                       <>
                         <Button type="button" tone="secondary" onClick={discardFile}>
                           انصراف
                         </Button>
-                        <Button type="button" onClick={applyFile}>
-                          جایگزینی پیش‌نویس
+                        <Button
+                          type="button"
+                          onClick={() => applyFile(combined ?? incoming.selected)}
+                        >
+                          {combinedPlan ? 'افزودن ماژول‌ها به پیش‌نویس' : 'جایگزینی پیش‌نویس'}
                         </Button>
                       </>
                     }
                   >
-                    {replacement.removed.length === 0 && <p>هیچ ماژولی از پیش‌نویس حذف نمی‌شود.</p>}
+                    {(combinedPlan || draftDiff.removed.length === 0) && (
+                      <p>هیچ ماژولی از پیش‌نویس حذف نمی‌شود.</p>
+                    )}
                     <dl>
-                      {changes('حذف از پیش‌نویس', replacement.removed)}
-                      {changes('افزودن به پیش‌نویس', replacement.added)}
+                      {changes(
+                        combinedPlan ? 'انتخاب‌های خارج از فایل که حفظ می‌شوند' : 'حذف از پیش‌نویس',
+                        draftDiff.removed,
+                      )}
+                      {changes('افزودن به پیش‌نویس', draftDiff.added)}
                     </dl>
+                    {combinedPlan && (
+                      <>
+                        <p className="font-semibold">تفاوت پیش‌نویس ترکیبی با وضعیت فعلی</p>
+                        <FileImpact plan={combinedPlan} options={options} />
+                      </>
+                    )}
                   </Alert>
                 </section>
               )}
-              {review !== null && !replacement && (
+              {review !== null && !confirmation && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {unreadable && (
                     <Button type="button" tone="secondary" onClick={retryFile}>
@@ -881,8 +940,13 @@ export function ProvincePlanner({
                       پیش‌نمایش طرح با پیش‌نیازها
                     </Button>
                   )}
+                  {draftDiff && draftDiff.added.length > 0 && (
+                    <Button type="button" onClick={() => reviewFile('add')}>
+                      پیش‌نمایش افزودن ماژول‌های فایل
+                    </Button>
+                  )}
                   {incoming && (
-                    <Button type="button" onClick={applyFile}>
+                    <Button type="button" tone="secondary" onClick={() => reviewFile('replace')}>
                       {incoming.stage === 'corrected'
                         ? 'اعمال طرح اصلاح‌شده در پیش‌نویس'
                         : 'پیش‌نمایش طرح فایل'}
