@@ -618,7 +618,7 @@ describe('RFQ pages', () => {
     );
 
     it.each([undefined, 'OPEN'] as const)(
-      'returns from the issued RFQ to the second grouped page with status %s',
+      'returns from the issued RFQ to grouped page three and walks back with status %s',
       async (status) => {
         const ctx = pageContext(buyer);
         const list = (query: Record<string, string | undefined>) =>
@@ -633,10 +633,18 @@ describe('RFQ pages', () => {
           view: 'aggregations',
           ...(status ? { status } : {}),
           cursor,
+          history: expect.any(String),
           ctx,
         });
-        respond({ items: [status ? open : issued], nextCursor: null });
+        const thirdCursor = 'AGG-1+&review=1#window';
+        respond({ items: [], nextCursor: thirdCursor });
         rerender(await list(Object.fromEntries(next.searchParams)));
+        const third = link('صفحه بعد');
+        const history = third.searchParams.get('history');
+        expect(history).toBeTruthy();
+        expect(third.searchParams.get('cursor')).toBe(thirdCursor);
+        respond({ items: [status ? open : issued], nextCursor: null });
+        rerender(await list(Object.fromEntries(third.searchParams)));
         if (status) {
           // An OPEN window can issue an RFQ between the list and the detail reads.
           expect(screen.queryByRole('link', { name: /مشاهده استعلام/ })).not.toBeInTheDocument();
@@ -644,7 +652,8 @@ describe('RFQ pages', () => {
           expect(selected.pathname).toBe(`/procurement/discovery/aggregations/${issued.id}`);
           expect(Object.fromEntries(selected.searchParams)).toEqual({
             status,
-            listCursor: cursor,
+            listCursor: thirdCursor,
+            history,
             ctx,
           });
           respond(issued);
@@ -662,14 +671,15 @@ describe('RFQ pages', () => {
           side: 'BUYER',
           from: 'aggregations',
           ...(status ? { status } : {}),
-          cursor,
+          cursor: thirdCursor,
+          history,
           ctx,
         });
         respond(rfq);
         rerender(await page(Object.fromEntries(detail.searchParams)));
         expect(screen.getByRole('heading', { name: 'مشخصات استعلام' })).toBeVisible();
         const back = link('بازگشت به خریدهای تجمیعی');
-        expect(back.href).toBe(next.href);
+        expect(back.href).toBe(third.href);
 
         respond({ items: status ? [] : [issued], nextCursor: null });
         rerender(await list(Object.fromEntries(back.searchParams)));
@@ -678,8 +688,20 @@ describe('RFQ pages', () => {
         const request = gateway.mock.lastCall?.[0];
         const requestUrl = new URL(request?.path ?? '', request?.baseUrl);
         expect(requestUrl.pathname).toBe('/v1/aggregations');
-        expect(requestUrl.searchParams.get('cursor')).toBe(cursor);
+        expect(requestUrl.searchParams.get('cursor')).toBe(thirdCursor);
         expect(requestUrl.searchParams.get('status')).toBe(status ?? null);
+        expect(requestUrl.searchParams.has('history')).toBe(false);
+        const previous = link('صفحه قبل');
+        expect(previous.searchParams.get('cursor')).toBe(cursor);
+        expect(previous.searchParams.get('status')).toBe(status ?? null);
+        respond({ items: [], nextCursor: thirdCursor });
+        rerender(await list(Object.fromEntries(previous.searchParams)));
+        expect(screen.getByRole('combobox')).toHaveValue(status ?? '');
+        expect(Object.fromEntries(link('صفحه قبل').searchParams)).toEqual({
+          view: 'aggregations',
+          ...(status ? { status } : {}),
+          ctx,
+        });
       },
     );
 
@@ -821,6 +843,56 @@ describe('RFQ pages', () => {
         );
         if (view === 'supplier') expect(main.innerHTML).not.toContain('AGG-1');
       }
+
+      it('restores page three from detail and reads both previous pages with the applied status', async () => {
+        const start = { ctx: pageContext(actor), view, status };
+        const read = (url: URL) =>
+          DiscoveryPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+        const fullPage = (highest: number) => ({
+          items: Array.from({ length: 20 }, (_, i) => ({ ...item, id: 'RFQ-' + (highest - i) })),
+          nextCursor: 'RFQ-' + (highest - 19),
+        });
+        respond(fullPage(69), fullPage(49), results);
+        const { rerender } = render(await DiscoveryPage({ searchParams: Promise.resolve(start) }));
+        expect(screen.queryByRole('link', { name: 'صفحه قبل' })).toBeNull();
+        rerender(await read(link('صفحه بعد')));
+        const third = link('صفحه بعد');
+        rerender(await read(third));
+        const selected = itemLink();
+        expect(selected.href).not.toMatch(/QOT-2|ORG-C|987654321|private-note/);
+        expect(selected.searchParams.get('history')).toBeTruthy();
+        respond(item);
+        if (view === 'supplier') respond(undefined);
+        rerender(await openDetail(selected));
+        const origin = link(back);
+        expect(origin.href).toBe(third.href);
+        respond(results, fullPage(49), fullPage(69));
+        rerender(await read(origin));
+        expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        expect(Object.fromEntries(link('از ابتدای فهرست').searchParams)).toEqual(start);
+        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CLOSED' } });
+        const form = screen.getByRole<HTMLFormElement>('form', { name: 'پالایش استعلام‌ها' });
+        expect(Object.fromEntries(new FormData(form))).toEqual({ ...start, status: 'CLOSED' });
+        rerender(await read(link('صفحه قبل')));
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        const first = link('صفحه قبل');
+        expect(Object.fromEntries(first.searchParams)).toEqual(start);
+        rerender(await read(first));
+        expect(screen.queryByRole('link', { name: 'صفحه قبل' })).toBeNull();
+        const secondPath = firstPath + '&cursor=RFQ-50';
+        const thirdPath = firstPath + '&cursor=RFQ-30';
+        expectReads(
+          firstPath,
+          secondPath,
+          thirdPath,
+          detailPath,
+          ...(view === 'supplier' ? [minePath] : []),
+          thirdPath,
+          secondPath,
+          firstPath,
+        );
+      });
 
       async function outage(read = list): Promise<ReturnType<typeof render>> {
         gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));

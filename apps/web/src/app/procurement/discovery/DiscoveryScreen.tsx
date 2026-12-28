@@ -3,6 +3,7 @@ import { ContextField } from '@/app/ContextField';
 import { PRODUCT_ID_PATTERN } from '@/lib/demand-commands';
 import { ownText } from '@/lib/own-key';
 import { compareRfqInstants } from '@/server/rfq-instant';
+import type { DiscoveryPagination } from '@/server/rfq-discovery-history';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
 import {
@@ -49,8 +50,9 @@ export function discoveryHref(
   view: View,
   cursor?: string,
   status?: DiscoveryStatus,
+  history?: string,
 ): string {
-  return contextHref(context, discoveryPath, { view, status, cursor });
+  return contextHref(context, discoveryPath, { view, status, cursor, history });
 }
 const rfqLabels: Record<RfqStatus, string> = {
   PUBLISHED: 'منتشرشده',
@@ -106,6 +108,8 @@ export function DiscoveryScreen({
   context,
   quotationCsrf,
   cursor,
+  history,
+  pagination,
   status,
   result,
 }: {
@@ -114,6 +118,8 @@ export function DiscoveryScreen({
   context: string;
   quotationCsrf?: string;
   cursor?: string;
+  history?: string;
+  pagination?: DiscoveryPagination;
   status?: DiscoveryStatus;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
 }): React.JSX.Element {
@@ -127,9 +133,11 @@ export function DiscoveryScreen({
   const canNavigate = result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND';
   const navigationViews = canNavigate ? views : views.filter((key) => key !== view);
   const firstPage = discoveryHref(context, view, undefined, status);
+  const previous = pagination?.previous;
   const listOrigin: AggregationListState = {
     status: status === 'OPEN' ? status : undefined,
     listCursor: cursor,
+    history,
   };
   const rfqOrigin = { status: status === 'OPEN' ? undefined : status, cursor };
   const at = new Date().toISOString();
@@ -272,12 +280,10 @@ export function DiscoveryScreen({
                       <Link
                         className="font-medium underline"
                         prefetch={view === 'supplier' ? false : undefined}
-                        href={rfqHref(
-                          context,
-                          row.id,
-                          view === 'supplier' ? 'SUPPLIER' : 'BUYER',
-                          rfqOrigin,
-                        )}
+                        href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER', {
+                          ...rfqOrigin,
+                          history,
+                        })}
                       >
                         استعلام <Identifier>{row.id}</Identifier>
                       </Link>
@@ -307,15 +313,31 @@ export function DiscoveryScreen({
               ))}
             </ul>
           )}
-          {result.data.nextCursor ? (
-            <div className="mt-4">
-              <ButtonLink
-                tone="secondary"
-                href={discoveryHref(context, view, result.data.nextCursor, status)}
-              >
-                صفحه بعد
-              </ButtonLink>
-            </div>
+          {previous || result.data.nextCursor ? (
+            <nav aria-label="صفحه‌های فهرست" className="mt-4 flex flex-wrap gap-2">
+              {previous ? (
+                <ButtonLink
+                  tone="secondary"
+                  href={discoveryHref(context, view, previous.cursor, status, previous.history)}
+                >
+                  صفحه قبل
+                </ButtonLink>
+              ) : null}
+              {result.data.nextCursor ? (
+                <ButtonLink
+                  tone="secondary"
+                  href={discoveryHref(
+                    context,
+                    view,
+                    result.data.nextCursor,
+                    status,
+                    pagination?.nextHistory,
+                  )}
+                >
+                  صفحه بعد
+                </ButtonLink>
+              ) : null}
+            </nav>
           ) : null}
         </Section>
       )}

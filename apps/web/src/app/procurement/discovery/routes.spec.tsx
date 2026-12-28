@@ -222,6 +222,17 @@ function linkQuery(html: string, path: string): Record<string, string> {
   return Object.fromEntries(new URL(href!, 'http://web.test').searchParams);
 }
 
+function pageLink(
+  html: string,
+  label: 'صفحه بعد' | 'صفحه قبل' | 'از ابتدای فهرست',
+): Record<string, string> {
+  const href = html.match(new RegExp(`href="([^"]*)"[^>]*>${label}</a>`))?.[1];
+  expect(href).toBeDefined();
+  const url = new URL(href!.replaceAll('&amp;', '&'), 'http://web.test');
+  expect(url.pathname).toBe('/procurement/discovery');
+  return Object.fromEntries(url.searchParams);
+}
+
 it.each([
   { view: 'buyer', side: 'BUYER', actor: buyer },
   { view: 'supplier', side: 'SUPPLIER', actor: supplier },
@@ -658,6 +669,143 @@ it.each([
   expectScopedReads(gateway.mock.calls, actor);
 });
 
+it('drops stale or altered history before a scoped read and on return from a window', async () => {
+  const first = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
+  answer({ items: [], nextCursor: 'opaque+&review=1#window' });
+  const next = pageLink(await list(first), 'صفحه بعد');
+  answer({ items: [windowRecord], nextCursor: null });
+  const selected = linkQuery(await list(next), '/procurement/discovery/aggregations/AGG-1');
+  expect(selected.history).toEqual(expect.any(String));
+  const changed = member('ORG-A', 'PROCUREMENT_USER', 'WORKSHOP');
+  session.mockResolvedValue(changed);
+  answer(windowRecord);
+  expect(linkQuery(await aggregation(selected), '/procurement/discovery')).toEqual({
+    ...first,
+    ctx: pageContext(changed),
+  });
+
+  const replays: [WebSession, Query][] = [
+    [changed, {}],
+    [member('ORG-C', 'PROCUREMENT_USER'), {}],
+    [{ ...buyer, subject: 'another-user' }, {}],
+    [{ ...buyer, csrfToken: 'rotated' }, {}],
+    [buyer, { cursor: 'other' }],
+    [buyer, { history: '' }],
+    [buyer, { history: next.history + '!' }],
+    [buyer, { history: [next.history!, next.history!] }],
+    [buyer, { history: 'x'.repeat(4096) }],
+  ];
+  for (const [actor, change] of replays) {
+    session.mockResolvedValue(actor);
+    answer({ items: [], nextCursor: null });
+    const html = await list({ ...next, ...change, ctx: pageContext(actor) });
+    expect(html).not.toMatch(/صفحه قبل|از ابتدای فهرست|history=|cursor=|sealed-marker/);
+    expect(String(gateway.mock.calls.at(-1)?.[0])).toBe(
+      'http://gateway.test:3000/v1/aggregations?limit=20&status=OPEN',
+    );
+    expectScopedReads(gateway.mock.calls.slice(-1), actor);
+  }
+  session.mockResolvedValue(supplier);
+  const count = gateway.mock.calls.length;
+  await expect(list({ ...next, ctx: pageContext(supplier) })).rejects.toThrow('not found');
+  session.mockResolvedValue(null);
+  await expect(list(next)).rejects.toThrow(
+    '/login?returnTo=' +
+      encodeURIComponent('/procurement/discovery?view=aggregations&status=OPEN&ctx=' + first.ctx),
+  );
+  expect(gateway).toHaveBeenCalledTimes(count);
+});
+
+it('drops supplier history without reading quotations after quotation access is revoked', async () => {
+  session.mockResolvedValue(supplier);
+  const first = { view: 'supplier', status: 'PUBLISHED', ctx: pageContext(supplier) };
+  const items = Array.from({ length: 20 }, (_, i) => ({ ...rfq, id: 'RFQ-' + (49 - i) }));
+  answer({ items, nextCursor: 'RFQ-30' });
+  const next = pageLink(await list(first), 'صفحه بعد');
+  answer({ items: [rfq], nextCursor: null });
+  const page = await list(next);
+  expect(page).toContain('بررسی وضعیت پیشنهاد من');
+  expect(page).not.toContain('sealed-marker');
+  const selected = linkQuery(page, '/procurement/discovery/RFQ-1');
+  expect(selected.history).toEqual(expect.any(String));
+  await expect(detail({ ...selected, quotation: 'status' })).rejects.toThrow('not found');
+  expectScopedReads(gateway.mock.calls, supplier);
+
+  const restricted = member('ORG-B', 'SUPPLIER', 'UNION_ADMIN');
+  session.mockResolvedValue(restricted);
+  const ctx = pageContext(restricted);
+  answer(rfq);
+  const opened = await detail({ ...selected, ctx });
+  expect(linkQuery(opened, '/procurement/discovery')).toEqual({ ...first, ctx });
+  answer({ items: [rfq], nextCursor: null });
+  const reset = await list({ ...next, ctx });
+  expect(opened + reset).not.toMatch(/sealed-marker|history=|RFQ-30|بررسی وضعیت پیشنهاد من/);
+  expect(gateway.mock.calls.slice(2).map(([url]) => String(url))).toEqual([
+    'http://gateway.test:3000/v1/rfqs/RFQ-1',
+    'http://gateway.test:3000/v1/rfqs?side=SUPPLIER&limit=20&status=PUBLISHED',
+  ]);
+  expectScopedReads(gateway.mock.calls.slice(2), restricted);
+});
+
+it('resets the cursor on a changed filter or view while preserving the newly applied status', async () => {
+  const first = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
+  answer({ items: [], nextCursor: 'private-cursor' });
+  const next = pageLink(await list(first), 'صفحه بعد');
+  for (const change of [{ status: undefined }, { view: 'buyer', status: 'PUBLISHED' }]) {
+    answer({ items: [], nextCursor: null });
+    const html = await list({ ...next, ...change });
+    expect(html).not.toMatch(/صفحه قبل|از ابتدای فهرست|private-cursor|history=|sealed-marker/);
+  }
+  expect(gateway.mock.calls.slice(1).map(([url]) => String(url))).toEqual([
+    'http://gateway.test:3000/v1/aggregations?limit=20',
+    'http://gateway.test:3000/v1/rfqs?side=BUYER&limit=20&status=PUBLISHED',
+  ]);
+  expectScopedReads(gateway.mock.calls, buyer);
+});
+
+it('keeps three opaque previous positions and a clean first-page escape for a deeper list', async () => {
+  const first = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
+  let page: Record<string, string> = first;
+  const cursors = ['second', 'third', 'fourth', 'fifth', 'sixth'].map((id) => 'opaque/' + id);
+  for (const cursor of cursors) {
+    answer({ items: [], nextCursor: cursor });
+    page = pageLink(await list(page), 'صفحه بعد');
+    expect(page.cursor).toBe(cursor);
+    expect(page.history).toMatch(/^[a-zA-Z0-9_-]+$/);
+    expect(page.history).not.toContain('opaque/');
+  }
+  for (const cursor of cursors.slice(1, -1).reverse()) {
+    answer({ items: [], nextCursor: null });
+    page = pageLink(await list(page), 'صفحه قبل');
+    expect(page).toMatchObject({ ...first, cursor });
+  }
+  answer({ items: [], nextCursor: null });
+  const oldest = await list(page);
+  expect(oldest).not.toContain('صفحه قبل');
+  expect(pageLink(oldest, 'از ابتدای فهرست')).toEqual(first);
+  expect(gateway.mock.calls.every(([url]) => !String(url).includes('history'))).toBe(true);
+  expectScopedReads(gateway.mock.calls, buyer);
+});
+
+it('drops the oldest large cursors before exceeding the sealed history budget', async () => {
+  const first = { view: 'aggregations', ctx: pageContext(buyer) };
+  let page: Record<string, string> = first;
+  const latest = 'ب'.repeat(512);
+  for (const cursor of ['الف'.repeat(170), latest, 'opaque/fourth']) {
+    answer({ items: [], nextCursor: cursor });
+    page = pageLink(await list(page), 'صفحه بعد');
+    expect(page.history!.length).toBeLessThanOrEqual(2304);
+  }
+  answer({ items: [], nextCursor: null });
+  const previous = pageLink(await list(page), 'صفحه قبل');
+  expect(previous.cursor).toBe(latest);
+  answer({ items: [], nextCursor: null });
+  const oldest = await list(previous);
+  expect(oldest).not.toContain('صفحه قبل');
+  expect(pageLink(oldest, 'از ابتدای فهرست')).toEqual(first);
+  expectScopedReads(gateway.mock.calls, buyer);
+});
+
 it('pages the signed OPEN queue through the gateway before applying the page limit', async () => {
   const query = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
   const open = Array.from({ length: 21 }, (_, index) => ({
@@ -687,12 +835,8 @@ it('pages the signed OPEN queue through the gateway before applying the page lim
     );
   const first = await list(query);
   expect(ids(first)).toEqual(open.slice(0, 20).map((row) => row.id));
-  const href = first.match(/href="([^"]*\bcursor=[^"]*)"/)?.[1];
-  expect(href).toBeDefined();
-  const next = new URL(href!.replaceAll('&amp;', '&'), 'http://web.test');
-  expect(next.pathname).toBe('/procurement/discovery');
-  const params = Object.fromEntries(next.searchParams);
-  expect(params).toEqual({ ...query, cursor: 'AGG-11' });
+  const params = pageLink(first, 'صفحه بعد');
+  expect(params).toEqual({ ...query, cursor: 'AGG-11', history: expect.any(String) });
   const last = await list(params);
   expect(ids(last)).toEqual(['AGG-10']);
   expect(linkQuery(first, '/procurement/discovery/aggregations/AGG-30')).toEqual({
@@ -700,7 +844,7 @@ it('pages the signed OPEN queue through the gateway before applying the page lim
     ctx: query.ctx,
   });
   expect(last).not.toContain('صفحه بعد');
-  expect(linkQuery(last, next.pathname)).toEqual(query);
+  expect(pageLink(last, 'صفحه قبل')).toEqual(query);
   expect(first + last).not.toContain(issued.rfqId);
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
     'http://gateway.test:3000/v1/aggregations?limit=20&status=OPEN',
@@ -765,27 +909,25 @@ const demand = {
 };
 
 it.each(['OPEN', undefined])(
-  'returns to aggregation page two after paging member demands (status %s)',
+  'returns to aggregation page three after paging member demands (status %s)',
   async (status) => {
     const ctx = pageContext(buyer);
     const path = '/procurement/discovery';
     const windowPath = path + '/aggregations/' + windowRecord.id;
     const filter = status ? { status } : {};
-    const listCursor = 'AGG-2+&cursor=other#test';
+    const secondCursor = 'AGG-3+&cursor=other#test';
+    const listCursor = 'AGG-2?cursor=more&status=other';
     const queue = { view: 'aggregations', ...filter, ctx };
+    answer({ items: [{ ...windowRecord, id: 'AGG-3' }], nextCursor: secondCursor });
+    const middle = pageLink(await list(queue), 'صفحه بعد');
     answer({ items: [{ ...windowRecord, id: 'AGG-2' }], nextCursor: listCursor });
-    const firstList = await list(queue);
-    const href = firstList.match(/href="([^"]*\bcursor=[^"]*)"/)?.[1];
-    expect(href).toBeDefined();
-    const origin = Object.fromEntries(
-      new URL(href!.replaceAll('&amp;', '&'), 'http://web.test').searchParams,
-    );
-    expect(origin).toEqual({ ...queue, cursor: listCursor });
+    const origin = pageLink(await list(middle), 'صفحه بعد');
+    expect(origin).toEqual({ ...queue, cursor: listCursor, history: expect.any(String) });
     const row = { ...demand, id: 'DMD-2', productId: windowRecord.productId, note: 'private-note' };
     const page = { items: [windowRecord], nextCursor: null };
     answer(page);
     const selected = linkQuery(await list(origin), windowPath);
-    expect(selected).toEqual({ ctx, ...filter, listCursor });
+    expect(selected).toEqual({ ctx, ...filter, listCursor, history: origin.history });
 
     answer(windowRecord);
     const html = await aggregation({
@@ -813,14 +955,21 @@ it.each(['OPEN', undefined])(
     const back = linkQuery(second, path);
     expect(back).toEqual(origin);
     answer(page);
-    expect(linkQuery(await list(back), windowPath)).toEqual(selected);
+    const restored = await list(back);
+    expect(linkQuery(restored, windowPath)).toEqual(selected);
+    const previous = pageLink(restored, 'صفحه قبل');
+    expect(previous).toEqual({ ...queue, cursor: secondCursor, history: expect.any(String) });
+    answer({ items: [], nextCursor: listCursor });
+    expect(pageLink(await list(previous), 'صفحه قبل')).toEqual(queue);
     const queueUrl =
       'http://gateway.test:3000/v1/aggregations?limit=20' + (status ? '&status=OPEN' : '');
     const pageUrl = queueUrl + '&cursor=' + encodeURIComponent(listCursor);
+    const middleUrl = queueUrl + '&cursor=' + encodeURIComponent(secondCursor);
     const windowUrl = 'http://gateway.test:3000/v1/aggregations/AGG-1';
     const members = 'http://gateway.test:3000/v1/demand-requests?limit=20&aggregationId=AGG-1';
     expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
       queueUrl,
+      middleUrl,
       pageUrl,
       windowUrl,
       windowUrl,
@@ -828,10 +977,9 @@ it.each(['OPEN', undefined])(
       windowUrl,
       members + '&cursor=DMD-2',
       pageUrl,
+      middleUrl,
     ]);
-    for (const [, init] of gateway.mock.calls) {
-      expect(new Headers(init.headers).get('x-organization-id')).toBe(buyer.organizationId);
-    }
+    expectScopedReads(gateway.mock.calls, buyer);
   },
 );
 
@@ -1190,7 +1338,12 @@ describe('aggregation-only profile', () => {
     expect(String(gateway.mock.calls[0]?.[0])).toMatch(
       /\/v1\/aggregations\?limit=20&cursor=current$/,
     );
-    expect(html).toContain('view=aggregations&amp;cursor=next&amp;ctx=' + ctx);
+    expect(pageLink(html, 'صفحه بعد')).toEqual({
+      view: 'aggregations',
+      cursor: 'next',
+      history: expect.any(String),
+      ctx,
+    });
     expect(html).toContain('/procurement/discovery/aggregations/AGG-1');
     answer(issued);
     for (const page of [html, await aggregation(), await renderDemand(demand.productId)]) {
@@ -1299,7 +1452,12 @@ it('connects the buyer list, window and RFQ in both directions with fresh scoped
   answer({ items: [issued], nextCursor: 'next' });
   const windows = await list();
   expect(windows).toContain(source);
-  expect(windows).toContain('view=aggregations&amp;cursor=next&amp;ctx=' + ctx);
+  expect(pageLink(windows, 'صفحه بعد')).toEqual({
+    view: 'aggregations',
+    cursor: 'next',
+    history: expect.any(String),
+    ctx,
+  });
   answer(issued);
   const html = await aggregation();
   expect(String(gateway.mock.calls[1]?.[0])).toMatch(/\/v1\/aggregations\/AGG-1$/);

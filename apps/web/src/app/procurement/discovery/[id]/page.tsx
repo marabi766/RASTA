@@ -3,6 +3,7 @@ import { notFound } from 'next/navigation';
 import { z } from 'zod';
 import { discoveryCursorSchema } from '@/server/rfq-links';
 import { canAccessQuotation, canIssueRfq, rfqEnabled } from '@/server/rfq-capability';
+import { discoveryPosition } from '@/server/rfq-discovery-history';
 import {
   discoveryLogin,
   quotationStatusQuery,
@@ -202,16 +203,21 @@ export default async function RfqPage(props: {
       : rfqListStateSchema;
   const origin = query.side === side ? originSchema.safeParse(query).data : undefined;
   const fromAggregations = origin?.from === 'aggregations';
-  const backHref = discoveryHref(
-    pageContext(session),
-    fromAggregations ? 'aggregations' : side === 'BUYER' ? 'buyer' : 'supplier',
-    origin?.cursor,
+  const view = fromAggregations ? 'aggregations' : side === 'BUYER' ? 'buyer' : 'supplier';
+  const { cursor, history } = discoveryPosition(
+    session,
+    view,
     origin?.status,
+    origin?.cursor,
+    query.history,
   );
+  const backHref = discoveryHref(pageContext(session), view, cursor, origin?.status, history);
   const buyerPanelHref: BuyerPanelHref = (panel) =>
     pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
       side: 'BUYER',
       ...origin,
+      cursor,
+      history,
       ...panel,
     });
   const approvalPanelHref = (

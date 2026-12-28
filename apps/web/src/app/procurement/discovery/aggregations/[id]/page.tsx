@@ -5,6 +5,7 @@ import { AggregationActions } from './AggregationActions';
 import { Contributions } from './Contributions';
 import { procurementEnabled } from '@/server/rfq-capability';
 import { discoveryViews } from '@/server/rfq-navigation';
+import { discoveryPosition } from '@/server/rfq-discovery-history';
 import { z } from 'zod';
 import { notFound, redirect } from 'next/navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
@@ -52,7 +53,14 @@ export default async function AggregationPage({
   if (query.kind === 'rejected') notFound();
   const parsed = windowQuery.safeParse(query.params);
   if (!parsed.success || (parsed.data.cursor && !parsed.data.contributions)) notFound();
-  const { status, listCursor, cursor } = parsed.data;
+  const { status, cursor } = parsed.data;
+  const { cursor: listCursor, history } = discoveryPosition(
+    session,
+    'aggregations',
+    status,
+    parsed.data.listCursor,
+    query.params.history,
+  );
   // An RFQ read grants no demand access. Always ask the aggregation endpoint.
   const result = await fetchAggregation(session, id);
   const contributions =
@@ -78,7 +86,10 @@ export default async function AggregationPage({
         description="نیازهای یک کالا در سازمان فعال و تنظیمات زمان آغاز تجمیع"
       />
       <div>
-        <ButtonLink tone="quiet" href={discoveryHref(context, 'aggregations', listCursor, status)}>
+        <ButtonLink
+          tone="quiet"
+          href={discoveryHref(context, 'aggregations', listCursor, status, history)}
+        >
           بازگشت به خریدهای تجمیعی
         </ButtonLink>
       </div>
@@ -86,12 +97,12 @@ export default async function AggregationPage({
         allowBuyerRfq={views.includes('buyer')}
         result={result}
         context={context}
-        listOrigin={status || listCursor ? { status, listCursor } : undefined}
+        listOrigin={status || listCursor ? { status, listCursor, history } : undefined}
       />
       {result.kind === 'OK' && (
         <WindowContributions
           aggregationId={result.data.id}
-          origin={{ context, status, listCursor }}
+          origin={{ context, status, listCursor, history }}
           result={contributions}
           hasCursor={!!cursor}
         />

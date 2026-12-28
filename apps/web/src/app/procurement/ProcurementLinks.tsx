@@ -3,9 +3,9 @@ import { Identifier } from '@/ui';
 import { contextHref } from '@/lib/page-context';
 import type { RfqDiscovery, RfqSide } from '@/server/rfqs';
 
-type RfqListOrigin =
-  | { from?: undefined; status?: RfqDiscovery['status']; cursor?: string }
-  | { from: 'aggregations'; status?: 'OPEN'; cursor?: string };
+type RfqListOrigin = { cursor?: string; history?: string } & (
+  { from?: undefined; status?: RfqDiscovery['status'] } | { from: 'aggregations'; status?: 'OPEN' }
+);
 
 export function rfqHref(
   context: string,
@@ -18,12 +18,14 @@ export function rfqHref(
     from: origin.from,
     status: origin.status,
     cursor: origin.cursor,
+    history: origin.history,
   });
 }
 
 export type AggregationListState = {
   status?: 'OPEN';
   listCursor?: string;
+  history?: string;
 };
 
 export type AggregationOrigin = AggregationListState & { context: string };
@@ -45,6 +47,7 @@ export function IssuedRfqLink({
       from: 'aggregations',
       status: listOrigin.status,
       cursor: listOrigin.listCursor,
+      history: listOrigin.history,
     },
   );
   return (
@@ -64,6 +67,7 @@ export function aggregationHref(
   return contextHref(origin.context, members ? path + '#contributions' : path, {
     status: origin.status,
     listCursor: origin.listCursor,
+    history: origin.history,
     contributions: members ? '1' : undefined,
     cursor: members?.cursor,
   });
