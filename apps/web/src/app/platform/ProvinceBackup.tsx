@@ -24,8 +24,12 @@ type ReportResult =
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
-function matchingEvidence(reason: string): string {
-  return `شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش تمرین، ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.`;
+function matchingEvidence(outcome: string): string {
+  return `شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش تمرین، ${outcome}. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.`;
+}
+
+function rejectionEvidence(reason: string): string {
+  return matchingEvidence(`ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد`);
 }
 
 const messages: Record<Evidence | 'reading', string> = {
@@ -36,9 +40,12 @@ const messages: Record<Evidence | 'reading', string> = {
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
   incomplete:
     'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید و گزارش نهایی را دوباره انتخاب کنید.',
-  misrouted: matchingEvidence('خطای مسیر پاداش'),
-  exposed: matchingEvidence('باز بودن غیرمجاز مسیر انبارها'),
-  '503': matchingEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
+  planned: matchingEvidence(
+    'ساخت پیشنهادی بررسی سلامت را گذراند و در بازگشت برنامه‌ریزی‌شده، ساخت قبلی بازگردانده شد',
+  ),
+  misrouted: rejectionEvidence('خطای مسیر پاداش'),
+  exposed: rejectionEvidence('باز بودن غیرمجاز مسیر انبارها'),
+  '503': rejectionEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
 };
 
 const pinErrors = {

@@ -19,19 +19,19 @@ const databases = services.map(({ service }) => 'rasta_' + service.replaceAll('-
 const dumps = databases.map((database) => ({ database, bytes: 42, sha256: hash(database) }));
 const manifest = JSON.stringify({ profileDigest: source, dumps }, null, 2) + '\n';
 const revision = 'f'.repeat(40);
-const rejected = {
+const candidate = {
   pin: hash('candidate'),
   profileDigest: hash(JSON.stringify([profile.provinceId, [...profile.modules, 'rewards'].sort()])),
   revision,
 };
-const recovery = {
+const previous = {
   pin: hash('previous'),
   profileDigest: source,
   revision,
-  rejected,
   databases,
   dumpManifestSha256: hash(manifest),
 };
+const recovery = { ...previous, rejected: candidate };
 const requiredRestores = services.map(({ service }, index) => ({
   service,
   database: databases[index],
@@ -55,6 +55,12 @@ const restored = {
 const province = { ...restored, candidateStatus: 200, failedRoute: '/v1/rewards/me' };
 const exposed = { ...restored, candidateStatus: 200, failedRoute: '/v1/warehouses' };
 const unhealthy = { ...restored, candidateStatus: 503 };
+const planned = {
+  ...restored,
+  candidateStatus: 200,
+  recovery: { ...previous, replaced: candidate },
+};
+const mixed = { ...planned.recovery, rejected: candidate };
 const report = {
   project: 'restore-drill-0123456789abcdef',
   temporary: '/private/operator-directory/rasta-restore-drill-ABC123',
@@ -80,43 +86,55 @@ const withProvince = (changes: Partial<typeof province>) =>
   writeReport({ ...province, ...changes });
 
 it.each([
-  { fault: 'misrouted', evidence: province },
-  { fault: 'exposed', evidence: exposed },
-  { fault: '503', evidence: unhealthy },
-])('compares only the previous pin for a verified $fault drill', ({ evidence, fault }) => {
+  { kind: 'misrouted', evidence: province },
+  { kind: 'exposed', evidence: exposed },
+  { kind: '503', evidence: unhealthy },
+  { kind: 'planned', evidence: planned },
+])('compares only the previous pin for a verified $kind drill', ({ evidence, kind }) => {
   const result = inspectDrillDetails(writeReport(evidence), hash(manifest), source, services);
-  expect(result.kind).toBe(fault);
+  expect(result.kind).toBe(kind);
   if (!('comparePreviousPin' in result)) throw new Error('Missing previous build comparison');
   expect(result.comparePreviousPin(recovery.pin)).toBe('match');
-  expect(result.comparePreviousPin(rejected.pin)).toBe('mismatch');
+  expect(result.comparePreviousPin(candidate.pin)).toBe('mismatch');
   expect(result.comparePreviousPin(hash('same revision, different artifact'))).toBe('mismatch');
   expect(result.comparePreviousPin(revision)).toBe('invalid');
   expect(JSON.stringify(result)).not.toContain(recovery.pin);
 });
 
-it('withholds the pin check until the exact manifest, profile, cleanup and restore lists pass', () => {
-  for (const result of [
-    inspectDrillDetails(raw, hash(manifest.trimEnd()), source, services),
-    inspectDrillDetails(raw, hash(manifest), hash('other profile'), services),
-    inspectDrillDetails(
-      JSON.stringify({ ...report, cleanup: { passed: false } }),
-      hash(manifest),
-      source,
-      services,
-    ),
-    inspectDrillDetails(withProvince({ databases: [] }), hash(manifest), source, services),
-  ]) {
-    expect(result).not.toHaveProperty('comparePreviousPin');
-  }
-});
+it.each([
+  { kind: 'rejection', evidence: province },
+  { kind: 'planned rollback', evidence: planned },
+])(
+  'withholds the pin check for a $kind until the exact manifest, profile, cleanup and restore lists pass',
+  ({ evidence }) => {
+    const text = writeReport(evidence);
+    const inspect = (raw: string, digest = hash(manifest), profile = source) =>
+      inspectDrillDetails(raw, digest, profile, services);
+    for (const result of [
+      inspect(text, hash(manifest.trimEnd())),
+      inspect(text, hash(manifest), hash('other profile')),
+      inspect(JSON.stringify({ ...report, province: evidence, cleanup: { passed: false } })),
+      inspect(writeReport({ ...evidence, databases: [] })),
+      inspect(writeReport({ ...evidence, recovery: { ...evidence.recovery, databases: [] } })),
+      inspect(
+        writeReport({
+          ...evidence,
+          restartRecommendation: { ...restartRecommendation, requiredRestores: [] },
+        }),
+      ),
+    ]) {
+      expect(result).not.toHaveProperty('comparePreviousPin');
+    }
+  },
+);
 
 it('checks the restored build against the active profile and distinguishes the rejected build', () => {
   expect(check(raw)).toBe('misrouted');
   for (const change of [
-    { ...rejected, rejected: { pin: recovery.pin, profileDigest: source, revision } },
-    { rejected: { ...rejected, profileDigest: source } },
-    { rejected: { ...rejected, revision: 'a'.repeat(40) } },
-    { pin: rejected.pin },
+    { ...candidate, rejected: { pin: recovery.pin, profileDigest: source, revision } },
+    { rejected: { ...candidate, profileDigest: source } },
+    { rejected: { ...candidate, revision: 'a'.repeat(40) } },
+    { pin: candidate.pin },
     { dumpManifestSha256: hash('another dump list') },
   ]) {
     expect(check(withProvince({ recovery: { ...recovery, ...change } }))).toBe('mismatch');
@@ -124,8 +142,36 @@ it('checks the restored build against the active profile and distinguishes the r
   expect(inspectDrill(raw, hash(manifest), hash('new profile'), services)).toBe('mismatch');
 });
 
+it('requires a distinct, well-formed replaced build from the same revision', () => {
+  const withReplacement = (replaced: unknown) =>
+    check(writeReport({ ...planned, recovery: { ...previous, replaced } }));
+  for (const invalid of [
+    undefined,
+    null,
+    { ...candidate, pin: revision },
+    { ...candidate, profileDigest: '' },
+  ]) {
+    expect(withReplacement(invalid)).toBe('unverified');
+  }
+  for (const change of [
+    { pin: previous.pin },
+    { profileDigest: source },
+    { revision: 'a'.repeat(40) },
+  ]) {
+    expect(withReplacement({ ...candidate, ...change })).toBe('mismatch');
+  }
+});
+
 it('rejects contradictions between candidate health, failed route and restored routes', () => {
   for (const invalid of [
+    { ...planned, recovery: mixed },
+    { ...province, recovery: mixed },
+    { ...unhealthy, recovery: mixed },
+    { ...planned, candidateStatus: 503 },
+    { ...planned, failedRoute: province.failedRoute },
+    { ...planned, failedRoute: exposed.failedRoute },
+    { ...planned, failedRoute: null },
+    { ...planned, failedCheck: 'payment' },
     { ...unhealthy, failedRoute: province.failedRoute },
     { ...unhealthy, failedRoute: exposed.failedRoute },
     { ...unhealthy, failedRoute: null },
@@ -146,14 +192,14 @@ it.each([unhealthy, exposed])(
     for (const invalid of [
       { ...recovery, dumpManifestSha256: recovery.dumpManifestSha256.slice(1) },
       { ...recovery, profileDigest: source.toUpperCase() },
-      { ...recovery, rejected: { ...rejected, pin: 'z'.repeat(64) } },
-      { ...recovery, rejected: { ...rejected, profileDigest: '' } },
+      { ...recovery, rejected: { ...candidate, pin: 'z'.repeat(64) } },
+      { ...recovery, rejected: { ...candidate, profileDigest: '' } },
     ]) {
       expect(check(writeReport({ ...evidence, recovery: invalid }))).toBe('unverified');
     }
     expect(inspectDrill(writeReport(evidence), hash('other'), source, services)).toBe('mismatch');
     expect(
-      inspectDrill(writeReport(evidence), hash(manifest), rejected.profileDigest, services),
+      inspectDrill(writeReport(evidence), hash(manifest), candidate.profileDigest, services),
     ).toBe('mismatch');
   },
 );
@@ -232,6 +278,22 @@ it('requires complete, unique coverage in the database lists and isolated restar
   expect(inspectDrill(partial, hash(manifest), source, limited)).toBe('incomplete');
 });
 
+it('rejects conflicting standalone outcomes alongside a versioned drill', () => {
+  for (const change of [
+    { mode: 'offline-recovery' },
+    { scenario: '503' },
+    { candidateStatus: 503 },
+    { failedRoute: province.failedRoute },
+    { failedCheck: 'payment' },
+    { restored: 'candidate' },
+    { recovery },
+    { restartRecommendation: { ...restartRecommendation, slot: 'candidate' } },
+  ]) {
+    expect(check(JSON.stringify({ ...report, province: planned, ...change }))).toBe('unverified');
+  }
+  expect(check(JSON.stringify({ ...report, recovery: planned.recovery }))).toBe('unverified');
+});
+
 it('never accepts a partial run, summary, legacy drill or ambiguous JSON as matching evidence', () => {
   for (const change of [
     { passed: false },
@@ -251,6 +313,13 @@ it('never accepts a partial run, summary, legacy drill or ambiguous JSON as matc
     'not-json',
     JSON.stringify({ passed: true, databases: databases.length, cleanup: report.cleanup }),
     JSON.stringify({ scenario: '503', restored: 'previous', candidateStatus: 503 }),
+    JSON.stringify({
+      ...planned,
+      databases: undefined,
+      mode: 'offline-rollback',
+      scenario: 'good',
+      recheckedTenants: 2,
+    }),
     withProvince({ restored: 'candidate' }),
     withProvince({ enabled: [] }),
     raw.replace('"pin":', '"p\\u0069n":"shadow","pin":'),
@@ -271,6 +340,9 @@ const select = (input: HTMLElement, ...files: unknown[]): void => {
 };
 const reportLabel = 'انتخاب گزارش تمرین';
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
+const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
+const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
+const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
 
 function open() {
   const view = render(<ProvinceBackup source={source} services={services} />);
@@ -310,7 +382,7 @@ it.each([
       report.project,
       exposed.failedRoute,
       source,
-      rejected.pin,
+      candidate.pin,
     ]) {
       expect(container.innerHTML).not.toContain(secret);
     }
@@ -323,6 +395,63 @@ it.each([
   },
 );
 
+it('distinguishes a planned rollback from rejection and compares only the previous build', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(writeReport(planned)));
+  const outcome = await screen.findByText(plannedRollback);
+  expect(outcome).toHaveTextContent(/طبق گزارش تمرین، ساخت پیشنهادی بررسی سلامت را گذراند/);
+  expect(outcome).toHaveTextContent(/ساخت قبلی بازگردانده شد/);
+  expect(outcome).not.toHaveTextContent(/رد شد|خطای مسیر|۵۰۳|انبارها/);
+  expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+  for (const value of [
+    previous.pin,
+    candidate.pin,
+    candidate.profileDigest,
+    previous.dumpManifestSha256,
+  ]) {
+    expect(container.innerHTML).not.toContain(value);
+  }
+
+  const pin = screen.getByLabelText(expectedPin);
+  fireEvent.change(pin, { target: { value: previous.pin } });
+  expect(screen.getByText(pinMatched)).toHaveTextContent(
+    /بازیابی در محیط عملیاتی را تأیید نمی‌کند/,
+  );
+  fireEvent.change(pin, { target: { value: candidate.pin } });
+  expect(screen.getByRole('alert')).toHaveTextContent(/با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/);
+  expect(screen.queryByText(plannedRollback)).toBeNull();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+
+  select(picker, file(raw));
+  expect(await screen.findByText(matching)).toBeVisible();
+  expect(screen.queryByText(plannedRollback)).toBeNull();
+  expect(screen.getByLabelText(expectedPin)).toHaveValue('');
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('withholds the outcome and pin field for mixed evidence or a different manifest', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(writeReport(planned)));
+  await screen.findByText(plannedRollback);
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+  expect(screen.getByText(pinMatched)).toBeVisible();
+  select(picker, file(writeReport({ ...planned, recovery: mixed })));
+  expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+  expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
+  expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+
+  select(input, file(manifest.trimEnd()));
+  select(await screen.findByLabelText(reportLabel), file(writeReport(planned)));
+  expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+  expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
+  expect(screen.queryByLabelText(expectedPin)).toBeNull();
+});
+
 it('binds to the exact original bytes, alone or with a restore list, without disclosing file data', async () => {
   const { input, container } = open();
   select(input, file(manifest));
@@ -333,7 +462,7 @@ it('binds to the exact original bytes, alone or with a restore list, without dis
   expect(container.innerHTML).not.toMatch(
     /sensitive-filename|operator-directory|rasta_|profileDigest|dumpManifestSha256/,
   );
-  for (const value of [source, recovery.pin, rejected.pin, revision, hash(manifest)]) {
+  for (const value of [source, recovery.pin, candidate.pin, revision, hash(manifest)]) {
     expect(container.innerHTML).not.toContain(value);
   }
   expect(await axe(container)).toHaveNoViolations();
@@ -374,8 +503,6 @@ it('rejects oversize reports before reading and suppresses reader errors', async
 });
 
 it('forgets evidence across replacement, reset and profile changes even when reads finish late', async () => {
-  const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
-  const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
   const { input, rerender } = open();
   select(input, file(manifest));
   const picker = await screen.findByLabelText(reportLabel);
