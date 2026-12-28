@@ -616,8 +616,14 @@ it('keeps unsaved terms in the seller tab when previewing the published offer', 
   expect(preview.target).toBe('_blank');
   expect(preview.hash).toBe(`#offer-${saved.id}`);
   expect(Object.fromEntries(new URL(preview.href).searchParams)).toEqual(
-    boundQuery(seller, { from: 'seller-offers' }),
+    boundQuery(seller, { from: 'seller-offers', focus: expect.any(String) }),
   );
+  const editor = new FormData(days.closest('form')!);
+  for (const field of ['csrf', 'submission', 'baseline']) {
+    const value = editor.get(field);
+    expect(value).toEqual(expect.any(String));
+    expect(decodeURIComponent(preview.href)).not.toContain(String(value));
+  }
   fireEvent.click(preview);
   expect(days).toHaveValue('۳');
   expect(screen.getByRole('checkbox', { name: /توقف انتشار/ })).toBeDisabled();

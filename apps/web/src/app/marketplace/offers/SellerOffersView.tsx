@@ -109,17 +109,20 @@ export function ProductLabel({
   );
 }
 
-function comparisonLink(context: string, { id, productId }: SellerOffer): ReactElement | null {
+function comparisonLink(
+  context: string,
+  { id, productId }: SellerOffer,
+  focus: string,
+): ReactElement | null {
   const rowId = offerRowId(id);
   if (!rowId) return null;
   // Keep the signed seller history and unsaved form state in the original tab.
   return (
     <a
-      href={contextHref(
-        context,
-        `/marketplace/${encodeURIComponent(productId)}#${rowId}`,
-        SELLER_PREVIEW,
-      )}
+      href={contextHref(context, `/marketplace/${encodeURIComponent(productId)}#${rowId}`, {
+        ...SELLER_PREVIEW,
+        focus,
+      })}
       target="_blank"
       rel="noopener noreferrer"
       referrerPolicy="no-referrer"
@@ -204,7 +207,11 @@ export function OffersTable({
                 offer.status === 'PUBLISHED' &&
                 productsById.has(offer.productId) &&
                 PRODUCT_SEGMENT.test(offer.productId)
-                  ? comparisonLink(comparisonContext, offer)
+                  ? comparisonLink(
+                      comparisonContext,
+                      offer,
+                      mintReviewFocus(session, offer, filters),
+                    )
                   : null}
               </td>
               <td className="p-3">
