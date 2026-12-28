@@ -171,6 +171,17 @@ const policyId = 'INS-TEST';
 const renewalRecord = { name: 'مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی' };
 const renewalHref = '/assets/AST-TEST?policyFocus=policy-source&ctx=org-a#policy-source';
 const overlapHref = '/assets/AST-TEST?policyFocus=policy-other&ctx=org-a#policy-other';
+const recoveredOverlaps = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی' };
+const existingSalePolicy = {
+  ...preview.current,
+  ...coverageWindow,
+  id: 'INS_01J00000000000000000000001',
+  status: 'ACTIVE' as const,
+  daysUntilExpiry: 366,
+  renewalEligible: false,
+  insurerName: 'نمونه',
+  policyNumber: 'test-overlap',
+};
 const receiptProps = {
   ...choiceProps,
   renewalHref,
@@ -179,8 +190,8 @@ const receiptProps = {
       coverage: coverageWindow.coverage,
       start: Date.parse(coverageWindow.validFrom),
       end: Date.parse(coverageWindow.validTo),
-      insurerName: 'نمونه',
-      policyNumber: 'test-overlap',
+      insurerName: existingSalePolicy.insurerName,
+      policyNumber: existingSalePolicy.policyNumber,
       href: overlapHref,
     },
   ],
@@ -560,6 +571,99 @@ describe('new sale after losing the tab receipt', () => {
     expect(screen.queryByRole('button', direct)).toBeNull();
     expect(recovery).toHaveBeenCalledTimes(1);
     expect(action).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'inspects an active policy for the recovered period without leaving the receipt (selection %s)',
+    async (requireSelection) => {
+      const earlier = { ...coverageWindow, validFrom: '2027-01-10T00:00:00Z' };
+      const policy = {
+        ...existingSalePolicy,
+        validFrom: earlier.validFrom,
+        validTo: coverageWindow.validFrom,
+        historyAnchor: 'policy-other',
+      };
+      recovery.mockResolvedValueOnce({ ...receipt, window: earlier });
+      const view = render(
+        salePage(preview.offers, requireSelection, review.tokens, { kind: 'OK', data: [policy] }),
+      );
+      if (!requireSelection) fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+      fireEvent.click(await screen.findByRole('button', lookup));
+      const link = within(await screen.findByRole('list', recoveredOverlaps)).getByRole('link', {
+        name: /test-overlap.*برگهٔ جدید/,
+      });
+      expect(link).toHaveAttribute('href', overlapHref.replace('org-a', 'test-context'));
+      expect(document.getElementById(policy.historyAnchor)).toHaveTextContent(policy.policyNumber);
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      fireEvent.click(link);
+      expect(screen.getByRole('heading', heading)).toBeVisible();
+      expect(
+        screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+      ).toBeVisible();
+      expect(
+        screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+
+      view.rerender(
+        salePage(preview.offers, requireSelection, review.tokens, { kind: 'FORBIDDEN' }),
+      );
+      expect(screen.queryByRole('list', recoveredOverlaps)).toBeNull();
+      expect(screen.queryByText(policy.policyNumber)).toBeNull();
+      expect(screen.getByRole('heading', heading)).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(action).not.toHaveBeenCalled();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    },
+  );
+
+  it('rejects foreign, ambiguous and stale history on a recovered sale', async () => {
+    const policy = receiptProps.overlapCandidates[0]!;
+    function page(
+      candidates: React.ComponentProps<typeof InsuranceReview>['overlapCandidates'],
+      context = 'org-a',
+    ): React.ReactElement {
+      return (
+        <VerificationProvider dossier={{ assetId: sale.assetId, context }}>
+          <InsuranceReview {...saleProps} review={sale} overlapCandidates={candidates} />
+        </VerificationProvider>
+      );
+    }
+
+    recovery.mockResolvedValueOnce(receipt);
+    const view = render(page([policy]));
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('list', recoveredOverlaps)).toBeVisible();
+    for (const candidates of [
+      [{ ...policy, href: overlapHref.replace('org-a', 'org-b') }],
+      [{ ...policy, href: overlapHref.replace(sale.assetId, 'AST-OTHER') }],
+      [{ ...policy, href: 'https://example.invalid' + overlapHref }],
+      [{ ...policy, href: overlapHref.replace('#policy-other', '#policy-source') }],
+      [{ ...policy, renewalReviewHref: renewalHref }],
+      [policy, policy],
+      [{ ...policy, coverage: otherCoverage }],
+      [{ ...policy, start: policy.end, end: Date.parse(shiftedWindow.validTo) }],
+      undefined,
+    ]) {
+      view.rerender(page(candidates));
+      expect(screen.queryByRole('list', recoveredOverlaps)).toBeNull();
+      expect(screen.queryByText(policy.policyNumber)).toBeNull();
+      expect(screen.getByRole('heading', heading)).toBeVisible();
+    }
+    view.rerender(page([policy]));
+    expect(screen.getByRole('list', recoveredOverlaps)).toBeVisible();
+    view.rerender(page([{ ...policy, href: overlapHref.replace('org-a', 'org-b') }], 'org-b'));
+    expect(screen.queryByRole('list', recoveredOverlaps)).toBeNull();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
   });
 
   it('finds a lost sale on demand after storage is cleared, without resubmitting an offer', async () => {
@@ -1746,16 +1850,7 @@ describe('coverage before confirmation', () => {
   }
 
   describe('new sale policy navigation', () => {
-    const existing = {
-      ...preview.current,
-      ...coverageWindow,
-      id: 'INS_01J00000000000000000000001',
-      status: 'ACTIVE' as const,
-      daysUntilExpiry: 366,
-      renewalEligible: false,
-      insurerName: policy.insurerName,
-      policyNumber: policy.policyNumber,
-    };
+    const existing = existingSalePolicy;
     const linked = { ...existing, historyAnchor: `policy-${'A'.repeat(43)}` };
     const authorized = { kind: 'OK' as const, data: [linked] };
     const saleHref = `/assets/${review.assetId}?policyFocus=${linked.historyAnchor}&ctx=test-context#${linked.historyAnchor}`;
@@ -8495,6 +8590,41 @@ describe('saved new-sale simulation in policy history', () => {
       expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(screen.queryByRole('button', confirm)).toBeNull();
     }
+
+    it('inspects an overlap before returning to fresh quotes and withdraws it on an unverified retry', async () => {
+      recovery.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+      render(
+        <AssetRecords
+          now={new Date('2027-01-10T08:00:00Z')}
+          inspections={{ kind: 'OK', data: [] }}
+          policies={{
+            kind: 'OK',
+            data: [{ ...existingSalePolicy, historyAnchor: 'policy-other' }],
+          }}
+          quoteLinks={{ assetId: scope.assetId, context: 'org-a', requireSelection: true }}
+          quotes={{ ...outage, review: scope }}
+        />,
+      );
+      fireEvent.click(history().getByRole('button', lookup));
+      const link = within(await history().findByRole('list', recoveredOverlaps)).getByRole('link');
+      expect(link).toHaveAttribute('href', overlapHref);
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      fireEvent.click(link);
+      expect(history().getByRole('heading', heading)).toBeVisible();
+      expect(history().getByRole('link', freshSale)).toBeVisible();
+      expect(history().getByText(/هیچ پرداختی انجام نشد/)).toBeVisible();
+      fireEvent.click(history().getByRole('button', lookup));
+      expect(history().queryByRole('list', recoveredOverlaps)).toBeNull();
+      expect(await history().findByText(/درخواست یکتایی برای این دارایی تأیید نشد/)).toBeVisible();
+      expect(history().queryByRole('list', recoveredOverlaps)).toBeNull();
+      expect(history().queryByRole('heading', heading)).toBeNull();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
+      expect(recovery).toHaveBeenCalledTimes(2);
+      expect(action).not.toHaveBeenCalled();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    });
 
     it('returns explicitly from a recovered simulation to an unselected fresh comparison', async () => {
       recovery.mockResolvedValueOnce(receipt);

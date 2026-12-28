@@ -128,6 +128,10 @@ const Verification = createContext<{
   check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
 
+export function useVerificationDossier(): Dossier | undefined {
+  return useContext(Verification)?.dossier;
+}
+
 function choiceLabel(row: Choice['row'], pending: boolean, includesIssuance: boolean): ReactNode {
   if ('policyNumber' in row) {
     return (
@@ -305,7 +309,7 @@ export function VerificationProvider({
   dossier?: Dossier | undefined;
 }): ReactNode {
   // Receipt lookups have independent verdicts but return to the same pinned dossier.
-  const inheritedDossier = useContext(Verification)?.dossier;
+  const inheritedDossier = useVerificationDossier();
   const [states, setStates] = useState<PolicyStates>(new Map());
   const pending = useRef(new Map<string, CheckRequest>());
   async function check(targets: readonly Refresh[], mode: CheckMode = 'full'): Promise<void> {
@@ -483,7 +487,7 @@ function IssuanceEvidence({
 }
 
 function DossierReturn({ assetId }: { assetId: string }): ReactNode {
-  const dossier = useContext(Verification)?.dossier;
+  const dossier = useVerificationDossier();
   if (!dossier?.context || dossier.assetId !== assetId) return null;
   // This mounts only after a refused client check. Even a second return must load a
   // fresh document, since a fragment-only navigation would keep the rejected scope.
