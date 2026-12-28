@@ -6821,6 +6821,230 @@ describe('saved renewal simulation against its source policy', () => {
     expect(action).toHaveBeenCalledTimes(1);
   });
 
+  describe('refreshing outstanding saved renewals', () => {
+    const refresh = { name: /^بررسی وضعیت رسیدهای باقی‌ماندهٔ تمدید/ };
+    const retry = { name: /^بررسی دوبارهٔ رسیدهای ناموفق تمدید/ };
+    const otherSlot = 'rasta:insurance:other:receipt';
+    const history = (policy = source): React.ReactElement => (
+      <HistoryReceipt
+        allowPending
+        review={{ ...review, renewalPolicyId: policy.id }}
+        recoveryKey={policy.renewalRecoveryKey}
+        policyNumber={policy.policyNumber}
+        samples={samples}
+      />
+    );
+    const row = (number: string): { name: string } => ({
+      name: 'وضعیت رسید شمارهٔ ' + number + ' برای بیمه‌نامهٔ ' + source.policyNumber,
+    });
+
+    function expectStatusOnly(references: string[]): void {
+      expect(
+        action.mock.calls.map(([asset, policy, previous, form]) => [
+          asset,
+          policy,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        references.map((ref) => [
+          review.assetId,
+          source.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, ref],
+        ]),
+      );
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect(verifyPolicies).not.toHaveBeenCalled();
+    }
+
+    it('keeps verified terms and retries only transient status failures in a mixed history', async () => {
+      const refs = [reference, 'busy', 'expired', 'changed', 'offline', 'mismatch', 'write'];
+      sessionStorage.setItem(slot, JSON.stringify(refs));
+      sessionStorage.setItem(otherSlot, 'unrelated');
+      let finish!: (value: typeof otherReceipt) => void;
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'busy' })
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'changed' })
+        .mockRejectedValueOnce(new Error('private-error'))
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'wrong-reference' })
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'write', retryConfirmation: true })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(otherReceipt);
+      render(history());
+      expect(action).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', refresh));
+      const again = await screen.findByRole('button', retry);
+      expect(again).toHaveTextContent('(۲)');
+      const first = screen.getByRole('group', row('۱'));
+      expect(first).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(first).toHaveTextContent(formatMoney(offer.deductibleMinor));
+      expect(first).toHaveTextContent(samples.sampleB);
+      expect(screen.getByRole('group', row('۲'))).toHaveTextContent('تأیید رسید فعلاً ممکن نیست');
+      expect(screen.getByRole('group', row('۳'))).toHaveTextContent('رسید در دسترس نیست');
+      expect(screen.getByRole('group', row('۴'))).toHaveTextContent('شرایط تمدید تغییر کرده است');
+      expect(screen.getByRole('group', row('۵'))).toHaveTextContent('تأیید رسید فعلاً ممکن نیست');
+      for (const number of ['۶', '۷'])
+        expect(screen.getByRole('group', row(number))).toHaveTextContent(
+          'وضعیت این رسید تأیید نشد',
+        );
+      expectStatusOnly(refs);
+      fireEvent.click(again);
+      expect(again).toBeDisabled();
+      fireEvent.click(again);
+      expect(first).toBeVisible();
+      expectStatusOnly([...refs, 'busy']);
+      await act(async () => finish(otherReceipt));
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expect(screen.getByRole('group', row('۱'))).toHaveTextContent(
+        formatMoney(receipt.offer.premiumMinor),
+      );
+      for (const number of ['۲', '۵'])
+        expect(screen.getByRole('group', row(number))).toHaveTextContent(samples.sampleA);
+      expectStatusOnly([...refs, 'busy', 'offline']);
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify(refs));
+      expect(sessionStorage.getItem(otherSlot)).toBe('unrelated');
+      expect(document.body.innerHTML).not.toMatch(
+        /private-error|opaque-renewal|verified-lookup|wrong-reference/,
+      );
+      expect(document.body).toHaveTextContent(
+        'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.',
+      );
+      expect(document.body).toHaveTextContent('بیمه‌نامهٔ فعلی تمدید نشد.');
+      expect(document.body).not.toHaveTextContent(issued);
+    });
+
+    it('checks at most ten distinct valid references including the already open receipt', async () => {
+      const refs = Array.from({ length: 10 }, (_, index) => 'ref-' + index);
+      const saved = JSON.stringify([null, 'bad ref', 'ref-0', ...refs, 'too-old']);
+      sessionStorage.setItem(slot, saved);
+      action.mockResolvedValueOnce(receipt).mockResolvedValue(otherReceipt);
+      render(history());
+      fireEvent.click(
+        screen.getByRole('button', { name: /نمایش رسید شبیه‌سازی تمدید شمارهٔ ۲ برای/ }),
+      );
+      await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB });
+      const remaining = screen.getByRole('button', refresh);
+      expect(remaining).toHaveTextContent('(۹)');
+      fireEvent.click(remaining);
+      await screen.findByRole('group', row('۱۰'));
+      expect(screen.getByRole('group', row('۲'))).toHaveTextContent(samples.sampleB);
+      expectStatusOnly(['ref-1', ...refs.filter((ref) => ref !== 'ref-1')]);
+      expect(screen.queryByRole('button', refresh)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(saved);
+    });
+
+    it('discards late retries and stops the queue when the current policy changes', async () => {
+      const saved = JSON.stringify([reference, 'busy', 'later']);
+      sessionStorage.setItem(slot, saved);
+      sessionStorage.setItem(otherSlot, JSON.stringify([reference, otherReference]));
+      let finish!: (value: typeof receipt) => void;
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'busy' })
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'later' })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        )
+        .mockResolvedValue(otherReceipt);
+      const { rerender } = render(history());
+      fireEvent.click(screen.getByRole('button', refresh));
+      fireEvent.click(await screen.findByRole('button', retry));
+      expect(screen.getByRole('group', row('۱'))).toHaveTextContent(samples.sampleB);
+      rerender(history(other));
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      fireEvent.click(screen.getByRole('button', refresh));
+      await screen.findAllByText(/رسید شبیه‌سازی بیمه‌گر نمونهٔ الف تأیید شد/);
+      await act(async () => finish(receipt));
+      expect(
+        action.mock.calls.map(([, policy, , form]) => [policy, form.get(RENEWAL_STATUS_FIELD)]),
+      ).toEqual([
+        [source.id, reference],
+        [source.id, 'busy'],
+        [source.id, 'later'],
+        [source.id, 'busy'],
+        [other.id, reference],
+        [other.id, otherReference],
+      ]);
+      expect(screen.getAllByText(/رسید شبیه‌سازی بیمه‌گر نمونهٔ الف تأیید شد/)).toHaveLength(2);
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(sessionStorage.getItem(slot)).toBe(saved);
+    });
+
+    it('stops at a CSRF refusal without confirming or exposing earlier results', async () => {
+      sessionStorage.setItem(slot, JSON.stringify([reference, 'denied', 'later']));
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockImplementation(submit);
+      const csrf = jest
+        .mocked(verifyCsrf)
+        .mockReset()
+        .mockReturnValueOnce({ ok: true })
+        .mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+      const check = jest
+        .mocked(confirmInsuranceSimulation)
+        .mockReset()
+        .mockResolvedValueOnce(receipt);
+      render(history());
+      fireEvent.click(screen.getByRole('button', refresh));
+      expect(await screen.findByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+      expectStatusOnly([reference, 'denied']);
+      expect(csrf).toHaveBeenCalledTimes(2);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(check).toHaveBeenCalledWith(
+        expect.anything(),
+        review.assetId,
+        source.id,
+        reference,
+        'RENEWAL_STATUS',
+      );
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    });
+
+    it('yields to a newly pending request even if the same history returns before the reply', async () => {
+      const saved = JSON.stringify([reference, otherReference]);
+      sessionStorage.setItem(slot, saved);
+      let finish!: (value: typeof receipt) => void;
+      action.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      render(history());
+      fireEvent.click(screen.getByRole('button', refresh));
+      sessionStorage.setItem(pendingSlot, pending);
+      act(() => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(screen.queryByRole('button', refresh)).toBeNull();
+      expect(screen.getByRole('button', { name: /پیگیری وضعیت شبیه‌سازی تمدید/ })).toBeVisible();
+      sessionStorage.removeItem(pendingSlot);
+      act(() => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      await act(async () => finish(receipt));
+      expectStatusOnly([reference]);
+      expect(screen.getByRole('button', refresh)).toBeEnabled();
+      expect(screen.queryByRole('group', row('۱'))).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(saved);
+    });
+  });
+
   async function compareRenewals(): Promise<void> {
     render(page(source.validTo, null, true));
     await openRenewalPair();

@@ -3231,6 +3231,59 @@ type ReceiptHistoryProps = HistoryProps & {
   pendingReference: string | null;
 };
 
+type RenewalStatus = SavedReceipt | 'RETRY' | 'CHANGED' | 'UNAVAILABLE' | 'UNVERIFIED';
+type RenewalRefresh = {
+  historyKey: string;
+  statuses: ReadonlyMap<string, RenewalStatus>;
+  pending: boolean;
+  refused?: Extract<InsuranceReviewState, { kind: 'REFUSED' }>;
+};
+
+function confirmedRenewals(lookup: ReceiptLookup | null): Map<string, RenewalStatus> {
+  const statuses = new Map<string, RenewalStatus>();
+  if (lookup?.kind === 'SINGLE' && lookup.result.kind === 'SIMULATED')
+    statuses.set(lookup.reference, lookup.result);
+  if (lookup?.kind === 'PARTIAL') statuses.set(lookup.verified, lookup.receipt);
+  if (lookup?.kind === 'PAIR') {
+    statuses.set(lookup.references[0], lookup.receipts[0]);
+    statuses.set(lookup.references[1], lookup.receipts[1]);
+  }
+  return statuses;
+}
+
+function renewalStatus(result: InsuranceReviewState | undefined, reference: string): RenewalStatus {
+  if (!result || canRetryReceipt(result, reference)) return 'RETRY';
+  if (result.kind === 'SIMULATED') return result;
+  if (result.kind === 'STATUS_TERMS_CHANGED' && result.confirmation === reference) return 'CHANGED';
+  if (result.kind === 'UNAVAILABLE' || result.kind === 'CHANGED') return 'UNAVAILABLE';
+  return 'UNVERIFIED';
+}
+
+function RenewalStatusSummary({
+  status,
+  samples,
+}: {
+  status: RenewalStatus;
+  samples: Labels;
+}): ReactElement {
+  if (status === 'RETRY') return <p>{RECEIPT_RETRY_MESSAGE}</p>;
+  if (status === 'CHANGED') return <p>{RENEWAL_CHANGED_MESSAGE}</p>;
+  if (status === 'UNAVAILABLE') return <p>{RECEIPT_UNAVAILABLE_MESSAGE}</p>;
+  if (status === 'UNVERIFIED') return <p>وضعیت این رسید تأیید نشد.</p>;
+  return (
+    <div className="flex flex-col gap-1">
+      <p className="font-medium">رسید شبیه‌سازی {samples[status.sample]} تأیید شد.</p>
+      <p>
+        <CoveragePeriod period={status.window} />
+      </p>
+      <p>
+        حق بیمهٔ نمونه {formatMoney(status.offer.premiumMinor)}، فرانشیز نمونه{' '}
+        {formatMoney(status.offer.deductibleMinor)}
+      </p>
+    </div>
+  );
+}
+
 function ReceiptHistory(props: ReceiptHistoryProps): ReactElement {
   const [enterReference, setEnterReference] = useState(false);
   const { renewalHref, renewalComparisonHref } = validatedRenewalLinks(props);
@@ -3286,7 +3339,7 @@ function ReceiptHistoryContent({
     historyVersion.current += 1;
   }, [historyKey]);
   type HistoryLookup = ReceiptLookup & { historyKey: string };
-  const [lookup, check, pending] = useActionState<HistoryLookup | null, ReceiptSelection>(
+  const [lookup, check, checking] = useActionState<HistoryLookup | null, ReceiptSelection>(
     async (previous, selection) => {
       if (!selection || !isActive()) return null;
       if (selection !== 'RETRY_MISSING' && selection.length === 1) {
@@ -3307,6 +3360,46 @@ function ReceiptHistoryContent({
     },
     null,
   );
+  // Keep reads outside React's shared transition queue so a slow previous policy
+  // cannot delay this policy's status results.
+  const [renewals, setRenewals] = useState<RenewalRefresh | null>(null);
+  if (renewals && renewals.historyKey !== historyKey) setRenewals(null);
+  const pending = checking || !!renewals?.pending;
+  const statuses =
+    renewals?.statuses ?? confirmedRenewals(lookup?.historyKey === historyKey ? lookup : null);
+  const outstanding = references.filter(
+    (ref) => !statuses.has(ref) || statuses.get(ref) === 'RETRY',
+  );
+  async function refreshRenewals(): Promise<void> {
+    if (
+      !renewal ||
+      pending ||
+      pendingReference ||
+      !isActive() ||
+      !matchesReceiptList(slot, references)
+    )
+      return;
+    const version = historyVersion.current;
+    if (lookup) startTransition(() => check(null));
+    setRenewals({ historyKey, statuses, pending: true });
+    const next = new Map(statuses);
+    // receiptReferences caps and deduplicates this list. Stop serial reads on
+    // scope change or refusal, without ever mutating saved references.
+    for (const reference of outstanding) {
+      const result = await readReceiptStatus(review, reference);
+      if (!isActive() || version !== historyVersion.current) return;
+      if (!matchesReceiptList(slot, references)) {
+        setRenewals(null);
+        return;
+      }
+      if (result?.kind === 'REFUSED') {
+        setRenewals({ historyKey, pending: false, statuses: new Map(), refused: result });
+        return;
+      }
+      next.set(reference, renewalStatus(result, reference));
+    }
+    setRenewals({ historyKey, statuses: next, pending: false });
+  }
   const single = !pending && lookup?.kind === 'SINGLE' ? lookup : null;
   const opened =
     single?.result.kind === 'SIMULATED' && references.includes(single.reference)
@@ -3439,6 +3532,29 @@ function ReceiptHistoryContent({
         />
       )}
       {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
+      {renewal && references.length > 1 && outstanding.length > 0 && !renewals?.refused && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={pending}
+          aria-busy={renewals?.pending}
+          onClick={() => void refreshRenewals()}
+        >
+          {renewals?.pending
+            ? 'در حال بررسی وضعیت رسیدهای تمدید…'
+            : renewals
+              ? 'بررسی دوبارهٔ رسیدهای ناموفق تمدید'
+              : 'بررسی وضعیت رسیدهای باقی‌ماندهٔ تمدید'}
+          {policyLabel} ({toPersianDigits(String(outstanding.length))})
+        </Button>
+      )}
+      {renewals?.refused && <Alert tone="info">{reviewMessage(renewals.refused)}</Alert>}
+      {renewals && !renewals.refused && (
+        <Alert tone="info">
+          این بررسی فقط برای نمایش وضعیت شبیه‌سازی است. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد
+          و پوششی ایجاد نشد. بیمه‌نامهٔ فعلی تمدید نشد.
+        </Alert>
+      )}
       {references.length > 1 && !opened && !pending && !comparison && (
         <p>برای مقایسه، ابتدا یکی از رسیدها را باز کنید.</p>
       )}
@@ -3446,9 +3562,16 @@ function ReceiptHistoryContent({
         const number = toPersianDigits(String(index + 1));
         const title = references.length > 1 ? label + ' شمارهٔ ' + number : label;
         const result = single?.reference === reference ? single.result : undefined;
+        const status = renewals?.statuses.get(reference);
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
+            {status && (
+              <div role="group" aria-label={'وضعیت رسید شمارهٔ ' + number + policyLabel}>
+                <p className="font-medium">وضعیت رسید شمارهٔ {number}</p>
+                <RenewalStatusSummary status={status} samples={samples} />
+              </div>
+            )}
             {result?.kind === 'SIMULATED' ? (
               <>
                 <OfferTerms
@@ -3477,7 +3600,10 @@ function ReceiptHistoryContent({
                   type="button"
                   tone="secondary"
                   disabled={pending}
-                  onClick={() => startTransition(() => check([reference]))}
+                  onClick={() => {
+                    setRenewals(null);
+                    startTransition(() => check([reference]));
+                  }}
                   aria-label={title + policyLabel}
                 >
                   {title}
