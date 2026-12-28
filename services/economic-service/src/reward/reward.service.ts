@@ -103,6 +103,7 @@ import {
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
   readOwnedReservationReversal,
+  readOwnedReservationReversals,
   type OwnedPurchaseByReversal,
   type OwnedReversedPurchase,
   type PurchaseReversal,
@@ -147,6 +148,10 @@ export interface OutstandingPurchase extends RewardOwner {
 }
 export interface PurchaseReversals extends RewardOwner {
   items: { grantId: string; reversal?: PurchaseReversal }[];
+}
+export interface UnpostedPurchaseReversals extends RewardOwner {
+  items: (EvaluationKey & Extract<OwnedPurchaseByReversal, { grantId: null }>)[];
+  nextCursor?: string;
 }
 export type PurchaseReversalLookup = RewardOwner &
   (OwnedPurchaseByReversal | { grantId: null; evaluation?: never; reversal?: never });
@@ -348,13 +353,15 @@ function postedReservationDifferences(
 }
 
 type OutstandingStatus = MyRewardsQuery['outstandingStatus'];
+const UNPOSTED_REVERSALS = 'unpostedReversals';
+type EvaluationCursorScope = OutstandingStatus | typeof UNPOSTED_REVERSALS;
 
 // An opaque discriminator for simultaneous decisions, never an authorization credential.
 function evaluationReference(
   owner: RewardOwner,
   evaluatedAt: Date,
   source: string,
-  status?: OutstandingStatus,
+  cursorScope?: EvaluationCursorScope,
 ): string {
   return createHash('sha256')
     .update(
@@ -363,64 +370,88 @@ function evaluationReference(
         owner.userId,
         evaluatedAt,
         source,
-        ...(status ? [status] : []),
+        ...(cursorScope ? [cursorScope] : []),
       ]),
     )
     .digest('hex');
 }
 
 type EvaluationKey = Extract<PurchaseLookupDto, { evaluationRef: string }>;
+type OwnedEvaluation = Prisma.RewardSourceEvaluationGetPayload<{
+  select: typeof purchaseEvaluation & { evaluatedAt: true };
+}>;
+
+// Resolve an opaque reference without loading every rule list from a burst of
+// simultaneous evaluations. The source is unique within this tenant and trigger.
+const EVALUATION_TIE_BATCH = 64;
 
 async function findOwnedEvaluation(
   tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
   scope: RewardOwner,
   input: EvaluationKey,
-  status?: OutstandingStatus,
-): Promise<
-  | Prisma.RewardSourceEvaluationGetPayload<{
-      select: typeof purchaseEvaluation & { evaluatedAt: true };
-    }>
-  | undefined
-> {
-  const ties = await tx.rewardSourceEvaluation.findMany({
-    where: {
-      organizationId: scope.organizationId,
-      subjectUserId: scope.userId,
-      triggerEvent: PURCHASE_TRIGGER,
-      origin: 'EVENT',
-      outcome: 'EVALUATED',
-      evaluatedAt: new Date(input.evaluatedAt),
-    },
-    select: { ...purchaseEvaluation, evaluatedAt: true },
-  });
-  return ties.find(
-    (row) =>
-      matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
-      row.outcome === 'EVALUATED' &&
-      row.evaluatedAt.toISOString() === input.evaluatedAt &&
-      evaluationReference(scope, row.evaluatedAt, row.sourceReference, status) ===
-        input.evaluationRef,
-  );
+  cursorScope?: EvaluationCursorScope,
+): Promise<OwnedEvaluation | undefined> {
+  let before: string | undefined;
+  for (;;) {
+    const ties: OwnedEvaluation[] = await tx.rewardSourceEvaluation.findMany({
+      where: {
+        organizationId: scope.organizationId,
+        subjectUserId: scope.userId,
+        triggerEvent: PURCHASE_TRIGGER,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        evaluatedAt: new Date(input.evaluatedAt),
+        ...(before !== undefined && { sourceReference: { lt: before } }),
+      },
+      orderBy: { sourceReference: 'desc' },
+      take: EVALUATION_TIE_BATCH,
+      select: { ...purchaseEvaluation, evaluatedAt: true },
+    });
+    const match = ties.find(
+      (row) =>
+        matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
+        row.outcome === 'EVALUATED' &&
+        row.evaluatedAt.toISOString() === input.evaluatedAt &&
+        evaluationReference(scope, row.evaluatedAt, row.sourceReference, cursorScope) ===
+          input.evaluationRef,
+    );
+    const last = ties.at(-1);
+    if (match || !last || ties.length < EVALUATION_TIE_BATCH) return match;
+    before = last.sourceReference;
+  }
 }
 
 // A millisecond UTC instant occupies 32 base64url characters. Never put the
 // order reference in a URL. An anchor remains valid after its last grant posts.
 const INSTANT_CHARS = 32;
-async function outstandingBoundary(
+function evaluationCursor(
+  owner: RewardOwner,
+  last: { evaluatedAt: Date; sourceReference: string },
+  cursorScope: EvaluationCursorScope,
+): string {
+  const time = Buffer.from(last.evaluatedAt.toISOString()).toString('base64url');
+  return time + evaluationReference(owner, last.evaluatedAt, last.sourceReference, cursorScope);
+}
+
+async function evaluationBoundary(
   tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
   owner: RewardOwner,
   cursor: string,
-  status: OutstandingStatus,
+  cursorScope: EvaluationCursorScope,
 ): Promise<Prisma.Sql> {
   const encoded = cursor.slice(0, INSTANT_CHARS);
   const input = evaluationKeySchema.safeParse({
     evaluatedAt: Buffer.from(encoded, 'base64url').toString('utf8'),
     evaluationRef: cursor.slice(INSTANT_CHARS),
   });
-  const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data, status));
+  const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data, cursorScope));
   if (!anchor) {
-    const message = 'Invalid outstanding purchase cursor';
-    throw RastaError.validation([{ path: 'outstandingCursor', message }], message);
+    const reversals = cursorScope === UNPOSTED_REVERSALS;
+    const path = reversals ? 'cursor' : 'outstandingCursor';
+    const message = reversals
+      ? 'Invalid unposted reversal cursor'
+      : 'Invalid outstanding purchase cursor';
+    throw RastaError.validation([{ path, message }], message);
   }
   return Prisma.sql`AND (e.evaluated_at, e.source_reference) < (${anchor.evaluatedAt}, ${anchor.sourceReference})`;
 }
@@ -545,11 +576,9 @@ async function outstandingPage(
     );
   const last = rows[OUTSTANDING_PURCHASE_LIMIT - 1];
   if (!last || rows.length <= OUTSTANDING_PURCHASE_LIMIT) return { outstandingPurchases };
-  const time = Buffer.from(last.evaluatedAt.toISOString()).toString('base64url');
   return {
     outstandingPurchases,
-    nextOutstandingCursor:
-      time + evaluationReference(owner, last.evaluatedAt, last.sourceReference, status),
+    nextOutstandingCursor: evaluationCursor(owner, last, status),
   };
 }
 
@@ -2294,15 +2323,54 @@ export class RewardService {
     );
   }
 
-  async lookupPurchaseReversal(
-    reversalId: string,
-    includeUnposted = false,
-  ): Promise<PurchaseReversalLookup> {
+  private purchaseReversalReader(): RewardOwner {
     assertNotAuditor();
     const scope = this.standingReader();
     const caller = getContext();
     if (caller.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
     assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
+    return scope;
+  }
+
+  async listUnpostedPurchaseReversals(
+    limit: number,
+    cursor?: string,
+  ): Promise<UnpostedPurchaseReversals> {
+    const owner = this.purchaseReversalReader();
+    return this.prisma.client.$transaction(
+      async (tx): Promise<UnpostedPurchaseReversals> => {
+        const boundary =
+          cursor === undefined
+            ? Prisma.empty
+            : await evaluationBoundary(tx, owner, cursor, UNPOSTED_REVERSALS);
+        const rows = await readOwnedReservationReversals(tx, limit, boundary);
+        const items: UnpostedPurchaseReversals['items'] = rows
+          .slice(0, limit)
+          .map(({ evaluatedAt, sourceReference, reversal }) => ({
+            evaluatedAt: evaluatedAt.toISOString(),
+            evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+            grantId: null,
+            evaluation: 'EVALUATED',
+            reversal,
+          }));
+        const last = rows[limit - 1];
+        return {
+          ...owner,
+          items,
+          ...(last && rows.length > limit
+            ? { nextCursor: evaluationCursor(owner, last, UNPOSTED_REVERSALS) }
+            : {}),
+        };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async lookupPurchaseReversal(
+    reversalId: string,
+    includeUnposted = false,
+  ): Promise<PurchaseReversalLookup> {
+    const scope = this.purchaseReversalReader();
     const purchase = await readOwnedPurchaseByReversal(
       this.prisma.client,
       reversalId,
@@ -2511,7 +2579,7 @@ export class RewardService {
     return this.prisma.client.$transaction(
       async (tx) => {
         const outstandingAfter = range.outstandingCursor
-          ? await outstandingBoundary(tx, scope, range.outstandingCursor, range.outstandingStatus)
+          ? await evaluationBoundary(tx, scope, range.outstandingCursor, range.outstandingStatus)
           : Prisma.empty;
         // Ranks change with the date range. Resolve the rule from an owned grant
         // in this snapshot, even when the new range excludes that grant.

@@ -1,12 +1,12 @@
 import { ID_PREFIXES, prefixedIdSchema, ULID_REGEX } from '@rasta/contracts';
-import { getOrganizationId, tryGetContext } from '@rasta/nest-common';
+import { getOrganizationId, RastaError, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { Prisma, type SettlementReversalStatus, type TransactionStatus } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
-import { createRewardRuleSchema } from './dto';
+import { createRewardRuleSchema, MAX_PURCHASE_REVERSALS } from './dto';
 
 type PurchaseReview =
   { status: 'PENDING' | 'APPLIED'; rewardIds: string[] } | { status: 'REJECTED'; rewardIds: [] };
@@ -212,7 +212,8 @@ const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
   AND d.rule_id = rule.id`;
 
 const ulidSuffix = ULID_REGEX.source.slice(1);
-export const frozenRuleIdSchema = z.string().regex(new RegExp(`^RWR_${ulidSuffix}`));
+const frozenRulePattern = `^RWR_${ulidSuffix}`;
+export const frozenRuleIdSchema = z.string().regex(new RegExp(frozenRulePattern));
 
 /** One row per frozen purchase. The evaluation, reservation and grant are
  * keyed by source, so collapse verified settlements before joining them.
@@ -482,6 +483,7 @@ function verifiedPurchases(
   organizationId: string,
   lookup:
     | (SnapshotLookup & { caseView?: 'applied' | 'pending' })
+    | { reservation: true; caseView: 'applied' }
     | { reversalId: string }
     | { cursor: string | undefined; view: 'applied' }
     | { cursor: string | undefined; view: 'pending'; postedGrantsOnly: boolean | undefined },
@@ -517,6 +519,9 @@ function verifiedPurchases(
   let selection: Prisma.Sql;
   if (exact) {
     selection = validIds;
+  } else if ('reservation' in lookup) {
+    // The lateral lookup counts all candidate settlements for this evaluation.
+    selection = Prisma.sql`AND t.source_reference = e.source_reference`;
   } else if ('grantId' in lookup) {
     // Count all tenant-local rows before eligibility checks. A duplicate ID
     // must not resolve even if only one of its orders has a reversal.
@@ -684,12 +689,80 @@ function completeUnpostedReservation(organizationId: string): Prisma.Sql {
       )
       AND (SELECT count(*) = cardinality(e.rule_ids)
                   AND count(DISTINCT d.rule_id) = cardinality(e.rule_ids)
-                  AND bool_and((rule.id IS NOT NULL AND btrim(d.period_key) <> ''
+                  AND bool_and((rule.id COLLATE "C" ~ ${frozenRulePattern} AND btrim(d.period_key) <> ''
                        AND d.points BETWEEN 1 AND ${createRewardRuleSchema.shape.points.maxValue}) IS TRUE)
            FROM reward_purchase_reservation_detail d
            LEFT JOIN reward_rule rule ON rule.id = d.rule_id AND ${frozenRule(organizationId)}
            WHERE d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
              AND d.source_reference = e.source_reference)`;
+}
+
+// Evaluate the same complete order evidence for detail and discovery. Each
+// source contributes at most one row, independent of rule and sibling counts.
+function ownedReservationReversals(organizationId: string, userId: string): Prisma.Sql {
+  return Prisma.sql`
+    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           e.source_reference AS "sourceReference", e.evaluated_at AS "evaluatedAt",
+           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
+    FROM reward_source_evaluation e
+    CROSS JOIN LATERAL (
+      ${verifiedPurchases(organizationId, { reservation: true, caseView: 'applied' })}
+      SELECT * FROM verified WHERE ${appliedCoverage}
+    ) t
+    WHERE ${purchaseEvaluation(organizationId)} AND e.subject_user_id = ${userId}
+      AND e.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}
+      AND ${noOtherSettlement(organizationId)} AND ${completeUnpostedReservation(organizationId)}
+  `;
+}
+
+const ownedReservationRow = ownedAppliedReversal.extend({
+  sourceReference: orderIdSchema,
+  evaluatedAt: z.date(),
+});
+
+export async function readOwnedReservationReversals(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  limit: number,
+  boundary: Prisma.Sql,
+): Promise<
+  {
+    sourceReference: string;
+    evaluatedAt: Date;
+    reversal: OwnedReversedPurchase['reversal'];
+  }[]
+> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    caller.platformUserId !== true ||
+    !caller.organizationId?.trim() ||
+    !caller.userId?.trim() ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_PURCHASE_REVERSALS
+  )
+    throw RastaError.forbidden();
+
+  const { organizationId, userId } = caller;
+  const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
+    ${ownedReservationReversals(organizationId, userId)} ${boundary}
+    ORDER BY e.evaluated_at DESC, e.source_reference DESC
+    LIMIT ${limit + 1}
+  `);
+  const result = z
+    .array(ownedReservationRow)
+    .max(limit + 1)
+    .safeParse(rows);
+  if (
+    !result.success ||
+    result.data.some((row) => row.organizationId !== organizationId || row.userId !== userId)
+  )
+    throw RastaError.forbidden();
+  return result.data.map((row) => ({
+    sourceReference: row.sourceReference,
+    evaluatedAt: row.evaluatedAt,
+    reversal: appliedReversal(row),
+  }));
 }
 
 /** Before posting, only a complete frozen reservation can establish ownership.
@@ -712,14 +785,8 @@ export async function readOwnedReservationReversal(
 
   const { organizationId, userId } = caller;
   const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
-    ${verifiedPurchases(organizationId, { orderId, settlementId: undefined, caseView: 'applied' })}
-    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
-           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
-    FROM (SELECT * FROM verified WHERE ${appliedCoverage}) t
-    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
-      AND e.subject_user_id = ${userId} AND e.rule_ids = ${ruleIds}::text[]
-    WHERE t.settlement_id ~ ${settlementPattern} AND ${noOtherSettlement(organizationId)}
-      AND ${completeUnpostedReservation(organizationId)}
+    ${ownedReservationReversals(organizationId, userId)}
+      AND e.source_reference = ${orderId} AND e.rule_ids = ${ruleIds}::text[]
   `);
   const result = ownedAppliedReversal.safeParse(rows.length === 1 ? rows[0] : null);
   if (

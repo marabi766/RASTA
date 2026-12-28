@@ -436,6 +436,127 @@ async function seedAppliedReversal(
   return { settlementId, reversalId };
 }
 
+it('pages only owned refunded reservations and keeps the cursor when a grant posts', async () => {
+  const prisma = newPrisma();
+  const org = tenants();
+  const member = { organizationId: org.a, userId: ITEST_ACTOR };
+  const actor = { ...member, subject: fixtureId('SUB') };
+  const triggerEvent = 'ORDER_COMPLETED';
+  const at = new Date('2026-01-15T00:00:00Z');
+  const older = 'ORD_' + ulid(at.getTime());
+  const newer = 'ORD_' + ulid(at.getTime() + 1000);
+  const ruleIds = ['RWR_' + ulid(), 'RWR_' + ulid()];
+  try {
+    await asActor(actor, () =>
+      withDetailFixture(prisma, async (tx) => {
+        const history = transactionHistory(prisma, tx);
+        const page = (cursor?: string) => history.listUnpostedPurchaseReversals(1, cursor);
+        await tx.rewardRule.createMany({
+          data: ruleIds.map((id) => ({
+            id,
+            organizationId: org.a,
+            label: 'private-' + id,
+            triggerEvent,
+            points: 7,
+            validFrom: at,
+            createdBy: member.userId,
+            updatedBy: member.userId,
+          })),
+        });
+        await tx.rewardBalance.create({ data: { ...member, totalPoints: 0 } });
+        await tx.rewardSourceEvaluation.createMany({
+          data: [older, newer].map((sourceReference) => ({
+            organizationId: org.a,
+            subjectUserId: member.userId,
+            triggerEvent,
+            sourceReference,
+            eventId: 'EVT_' + ulid(),
+            origin: 'EVENT',
+            outcome: 'EVALUATED',
+            occurredAt: at,
+            evaluatedAt: at,
+            ruleIds,
+          })),
+        });
+        await tx.$executeRaw`
+          INSERT INTO reward_purchase_reservation_detail
+            (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+          SELECT e.organization_id, e.trigger_event, e.source_reference, f.rule_id, 7, '2026-01'
+          FROM reward_source_evaluation e
+          CROSS JOIN LATERAL unnest(e.rule_ids) AS f(rule_id)
+          WHERE e.organization_id = ${org.a} AND e.subject_user_id = ${member.userId}
+            AND e.trigger_event = ${triggerEvent}
+        `;
+        expect(await page()).toEqual({ ...member, items: [] });
+        await seedAppliedReversal(prisma, tx, org.a, org.c, older);
+        await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
+        await seedAppliedReversal(prisma, tx, org.a, org.c, newer);
+
+        const first = await page();
+        const summary = {
+          grantId: null,
+          evaluation: 'EVALUATED',
+          reversal: { status: 'APPLIED', hasPendingCase: false },
+        };
+        expect(first).toEqual({
+          ...member,
+          items: [{ ...summary, evaluatedAt: at.toISOString(), evaluationRef: expect.any(String) }],
+          nextCursor: expect.any(String),
+        });
+        expect(await page()).toEqual(first);
+        const { evaluatedAt, evaluationRef } = first.items[0]!;
+        const key = { evaluatedAt, evaluationRef };
+        expect(await history.lookupPurchase(key)).toEqual({
+          ...member,
+          ...summary,
+          outstandingRuleCount: ruleIds.length,
+        });
+        const last = await page(first.nextCursor);
+        expect(last).toEqual({
+          ...member,
+          items: [{ ...summary, evaluatedAt, evaluationRef: expect.any(String) }],
+        });
+        expect(last.items[0]!.evaluationRef).not.toBe(evaluationRef);
+        expect(await page(first.nextCursor)).toEqual(last);
+        for (const other of [
+          { ...member, userId: fixtureId('USR') },
+          { ...member, organizationId: org.b },
+        ]) {
+          await asActor({ ...other, subject: fixtureId('SUB') }, async () => {
+            expect(await page()).toEqual({ ...other, items: [] });
+            await expect(page(first.nextCursor)).rejects.toMatchObject({
+              code: 'VALIDATION_FAILED',
+            });
+            expect(await history.lookupPurchase(key)).toEqual({ ...other, grantId: null });
+          });
+        }
+
+        // The first of two grants removes the whole purchase, even mid-page.
+        await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
+        await tx.reward.create({
+          data: {
+            ...member,
+            id: 'RWD_' + ulid(),
+            ruleId: ruleIds[0]!,
+            sourceReference: newer,
+            triggerEvent,
+            points: 7,
+            periodKey: '2026-01',
+            occurredAt: at,
+            grantedAt: at,
+          },
+        });
+        await tx.rewardBalance.updateMany({ where: member, data: { totalPoints: 7 } });
+        await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+        expect(await page(first.nextCursor)).toEqual(last);
+        expect(await page()).toEqual(last);
+      }),
+    );
+  } finally {
+    await prisma.stop();
+  }
+});
+
 it('keeps six frozen purchases across both cursors and subtracts each posted rule once', async () => {
   const prisma = newPrisma();
   const org = tenants();
