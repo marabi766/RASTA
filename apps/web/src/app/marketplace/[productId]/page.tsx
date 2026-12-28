@@ -11,6 +11,7 @@ import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { stampOffer } from '@/server/offer-stamp';
 import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import {
+  catalogueCursor,
   catalogueQuery,
   fetchOffers,
   fetchProduct,
@@ -84,13 +85,22 @@ export default async function ProductOffersPage({
       </>,
     );
   }
-  const sort = OFFER_SORTS.find((option) => option === singleTerm(search.sort));
-  const catalogue = {
+  const criteria = {
     q: searchText.safeParse(singleTerm(search.q)).data,
     category: categoryText.safeParse(singleTerm(search.category)).data,
+    sort: OFFER_SORTS.find((option) => option === singleTerm(search.sort)),
     limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === search.limit),
     quantity: quantityOf(search.quantity),
   };
+  // Never attach a cursor to a search that lost a malformed criterion. Only the
+  // catalogue service can verify the cursor against the original ranking.
+  const intact = Object.entries(criteria).every(
+    ([name, value]) => search[name] === undefined || value !== undefined,
+  );
+  const cursor = intact ? catalogueCursor.safeParse(search.cursor).data : undefined;
+  const catalogue = { ...criteria, cursor };
+  const offerSort = cursor ? OFFER_SORTS.find((option) => option === search.offerSort) : undefined;
+  const sort = offerSort ?? criteria.sort;
 
   const [product, offers] = await Promise.all([
     fetchProduct(session, productId),

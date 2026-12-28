@@ -40,7 +40,7 @@ const SPLIT_TERMS = 'کمترین قیمت و سریع‌ترین تحویل د�
 const OFFER = {
   id: 'OFR_1',
   productId: 'PRD_1',
-  supplierOrganizationId: 'ORG_9',
+  supplierOrganizationId: 'ORG-9',
   unitPriceMinor: '300000',
   currency: 'IRR',
   availableQuantity: 15,
@@ -92,11 +92,14 @@ describe('ranked marketplace results', () => {
 
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(buyer);
-    jest.mocked(callGateway).mockImplementation(async ({ path }) => {
-      const { searchParams } = new URL(path, 'http://gateway.test');
-      const limit = Number(searchParams.get('limit') ?? 25);
-      return { data: { items: matches.slice(0, limit) }, correlationId: 'test-search' };
-    });
+    jest
+      .mocked(callGateway)
+      .mockReset()
+      .mockImplementation(async ({ path }) => {
+        const { searchParams } = new URL(path, 'http://gateway.test');
+        const limit = Number(searchParams.get('limit') ?? 25);
+        return { data: { items: matches.slice(0, limit) }, correlationId: 'test-search' };
+      });
   });
 
   async function results(params: ReturnType<typeof boundQuery>): Promise<ReactElement> {
@@ -120,18 +123,19 @@ describe('ranked marketplace results', () => {
     return renderedQuery(/تلاش دوباره/, '/marketplace');
   }
 
-  function submittedSearch(): Record<string, string> {
-    const form = screen.getByRole<HTMLFormElement>('form');
-    return Object.fromEntries(
-      Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
-    );
+  function submittedSearch(name?: string): Record<string, string> {
+    const form = screen.getByRole<HTMLFormElement>('form', { name });
+    const fields = Array.from(new FormData(form), ([key, value]) => [key, String(value)] as const);
+    const params = Object.fromEntries(fields);
+    expect(fields).toHaveLength(Object.keys(params).length);
+    return params;
   }
 
   const cursor = `PRD_25.${'a'.repeat(64)}`;
   const search = { ...filters, limit: '25' };
   const applied = { ...search, quantity: '15' };
 
-  it('continues the service ranking and compares second-page offers for the same quantity', async () => {
+  it('returns to the same ranked page and quantity after sorting second-page offers', async () => {
     // Quantity moves the first item to the bottom. Only the service knows the next anchor.
     const items = [{ ...rankedProduct(1), offers: [] }, ...matches.slice(1, 25)];
     const gateway = jest.mocked(callGateway);
@@ -145,7 +149,7 @@ describe('ranked marketplace results', () => {
     const alternative = {
       ...ranked.offers[0],
       id: 'OFR_27',
-      supplierOrganizationId: 'ORG_8',
+      supplierOrganizationId: 'ORG-8',
       unitPriceMinor: '320000',
     };
     const product = { ...ranked, offers: [...ranked.offers, alternative] };
@@ -161,29 +165,58 @@ describe('ranked marketplace results', () => {
     expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
     expect(renderedQuery(/صفحهٔ اول/, '/marketplace')).toEqual(boundQuery(buyer, applied));
     const comparison = renderedQuery(product.name, '/marketplace/PRD_26');
-    expect(comparison).toEqual(boundQuery(buyer, applied));
+    expect(comparison).toEqual(next);
     expect(await axe(view.container)).toHaveNoViolations();
 
-    gateway
-      .mockResolvedValueOnce({ data: product, correlationId: 'product' })
-      .mockResolvedValueOnce({ data: { items: product.offers }, correlationId: 'offers' })
-      .mockResolvedValueOnce({
-        data: { items: [], nextCursor: null, hasMore: false },
-        correlationId: 'directory',
+    async function compare(
+      params: Record<string, string>,
+      offers: typeof product.offers,
+    ): Promise<void> {
+      gateway
+        .mockResolvedValueOnce({ data: product, correlationId: 'product' })
+        .mockResolvedValueOnce({ data: { items: offers }, correlationId: 'offers' })
+        .mockResolvedValueOnce({
+          data: { items: [], nextCursor: null, hasMore: false },
+          correlationId: 'directory',
+        });
+      const detail = await ProductOffersPage({
+        params: Promise.resolve({ productId: product.id }),
+        searchParams: Promise.resolve(params),
       });
-    const detail = await ProductOffersPage({
-      params: Promise.resolve({ productId: product.id }),
-      searchParams: Promise.resolve(comparison),
-    });
-    view.rerender((detail.props as { children: ReactElement }).children);
-    expect(gateway.mock.calls[3][0].path).toBe('/v1/products/PRD_26/offers?sort=LEAD_TIME_ASC');
+      view.rerender((detail.props as { children: ReactElement }).children);
+    }
+
+    await compare(comparison, product.offers);
     const comparisonTable = screen.getByRole('table', { name: /فهرست پیشنهادهای تأمین‌کنندگان/ });
     expect(comparisonTable).toHaveTextContent(formatMoney(OFFER.unitPriceMinor));
     expect(comparisonTable).toHaveTextContent(formatMoney(alternative.unitPriceMinor));
-    expect(screen.getByRole('form', { name: 'ترتیب پیشنهادها' })).toHaveFormValues({
-      quantity: '15',
+    expect(renderedQuery(/بازگشت به نتایج/, '/marketplace')).toEqual(next);
+    const offerSort = 'PRICE_DESC';
+    fireEvent.change(screen.getByRole('combobox', { name: 'ترتیب' }), {
+      target: { value: offerSort },
     });
-    expect(renderedQuery(/بازگشت به نتایج/, '/marketplace')).toEqual(boundQuery(buyer, applied));
+    const sorted = submittedSearch('ترتیب پیشنهادها');
+    expect(sorted).toEqual({ ...next, offerSort });
+    await compare(sorted, [...product.offers].reverse());
+    const reads = gateway.mock.calls.slice(2).map(([request]) => request.path);
+    expect(reads.filter((url) => url.startsWith('/v1/products'))).toEqual([
+      '/v1/products/PRD_26',
+      '/v1/products/PRD_26/offers?sort=LEAD_TIME_ASC',
+      '/v1/products/PRD_26',
+      '/v1/products/PRD_26/offers?sort=PRICE_DESC',
+    ]);
+    expect(screen.getByRole('table').querySelector('tbody tr')).toHaveTextContent(
+      formatMoney(alternative.unitPriceMinor),
+    );
+    const back = renderedQuery(/بازگشت به نتایج/, '/marketplace');
+    expect(back).toEqual(next);
+    gateway.mockResolvedValueOnce({
+      data: { items: [product], nextCursor: null },
+      correlationId: 'return',
+    });
+    view.rerender(await results(back));
+    expect(gateway).toHaveBeenLastCalledWith(expect.objectContaining({ path, credential }));
+    expect(renderedQuery(product.name, '/marketplace/PRD_26')).toEqual(next);
   });
 
   it('starts a new ranked search when criteria change on a continued page', async () => {
@@ -228,7 +261,9 @@ describe('ranked marketplace results', () => {
     const view = render(await results(boundQuery(buyer, { cursor })));
     const next = renderedQuery('صفحهٔ بعد', '/marketplace');
     expect(next).toEqual(boundQuery(buyer, { cursor: nextCursor }));
-    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(boundQuery(buyer, {}));
+    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(
+      boundQuery(buyer, { cursor }),
+    );
     view.rerender(await results(next));
     expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
     expect(screen.getByText('شیلنگ مدل 51')).toBeVisible();
@@ -301,9 +336,7 @@ describe('ranked marketplace results', () => {
     }
     expect(screen.queryByText('شیلنگ مدل 1')).toBeNull();
     expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
-    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(
-      boundQuery(buyer, applied),
-    );
+    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(continued);
   });
 
   it('retries the same Persian catalogue search once by GET from the rendered link', async () => {
