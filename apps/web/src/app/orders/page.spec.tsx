@@ -9,18 +9,24 @@ import { ORDER_PLACED, type OrderCommand, type OrderListRole } from '@/lib/order
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { offerStampField } from '@/lib/place-order-fields';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
+import {
+  clearUnresolvedOrder,
+  restoreUnresolvedOrder,
+  saveUnresolvedOrder,
+} from '@/lib/unresolved-order';
 import { currentSession } from '@/server/current-session';
+import { webServerEnv } from '@/server/env';
 import { flashHref } from '@/server/flash';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
-import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
+import { drawnOffer, matchesPlacementTerms, stampOffer } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
 import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
-import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
+import { isBoundSubmissionId, mintSubmissionId, submissionBinding } from '@/server/submission';
 import type { SupplierSummary } from '@/server/suppliers';
 import { landing as readLanding } from '@/test/landing';
 import { ORDER_ID } from '@/test/return-fixtures';
@@ -1551,6 +1557,67 @@ describe('comparing again from a completed purchase', () => {
   beforeEach(async () => {
     jest.mocked(currentSession).mockResolvedValue(session);
     await followShortcut(`/orders/${order.id}`, { ...order, availableActions: ['REVIEW'] });
+  });
+
+  async function checkBuyerRecovery(): Promise<void> {
+    const form = within(screen.getByRole('form', { name: 'ثبت سفارش' }));
+    const link = form.getByRole('link', { name: 'فهرست سفارش‌ها' });
+    const target = href(link);
+    expect(target).toBe(pageHref(session, '/orders', { role: 'BUYER' }));
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+    const writes = jest.mocked(callGatewayWrite).mockClear();
+    // Let the page harness handle navigation in place of jsdom.
+    link.addEventListener('click', (event) => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    const own = row('BUYER', 'PENDING');
+    await visit(target, `role=BUYER&limit=${ORDERS_PER_PAGE}`, [own]);
+    expect(screen.getByText(own.id)).toBeVisible();
+    expect(writes).not.toHaveBeenCalled();
+
+    const query = Object.fromEntries(new URL(target, 'http://portal.test').searchParams);
+    await expectOrdersRestart(query, { ...session, organizationId: 'ORG_B' });
+    expect(document.body).not.toHaveTextContent(own.id);
+    await expectOrdersRestart({ ...query, [CONTEXT_PARAM]: 'invalid' }, session);
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  }
+
+  it('checks the original buyer list without posting a mismatched line', async () => {
+    await compare(firstLink(), [fresh]);
+    const form = screen.getByRole('form', { name: 'ثبت سفارش' });
+    fireEvent.change(within(form).getByRole('combobox'), { target: { value: fresh.id } });
+    // Simulate a browser restoring a different quantity without a change event.
+    within(form).getByRole<HTMLInputElement>('textbox').value = '4';
+    fireEvent.submit(form);
+    expect(screen.getByText(/اطلاعات فرم با خلاصهٔ سفارش یکسان نیست/)).toBeVisible();
+    await checkBuyerRecovery();
+  });
+
+  it('checks the original buyer list without resending or discarding an unresolved order', async () => {
+    const binding = submissionBinding(session);
+    const submissionId = mintSubmissionId(session);
+    try {
+      saveUnresolvedOrder(
+        fresh.productId,
+        {
+          submissionId,
+          values: { offerId: fresh.id, quantity: '5', offerStamp: stampOffer(session, fresh) },
+          correlationId: 'COR_ORIGINAL',
+        },
+        binding,
+      );
+      await compare(firstLink(), [fresh]);
+      expect(screen.getByText(/COR_ORIGINAL/)).toBeVisible();
+      await checkBuyerRecovery();
+      const restored = restoreUnresolvedOrder(
+        fresh.productId,
+        binding,
+        webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+      );
+      expect(restored?.order.submissionId).toBe(submissionId);
+    } finally {
+      clearUnresolvedOrder(fresh.productId, submissionId, binding);
+    }
   });
 
   it('compares the completed line quantity against fresh stock and requires a new selection', async () => {

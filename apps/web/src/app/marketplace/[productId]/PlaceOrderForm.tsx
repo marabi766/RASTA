@@ -1,7 +1,6 @@
 'use client';
 
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import Link from 'next/link';
 import {
   createContext,
   useCallback,
@@ -252,6 +251,8 @@ export interface PlaceOrderFormProps {
   readonly offerStamps: Readonly<Record<string, string>>;
   readonly csrfToken: string;
   readonly submissionId: string;
+  /** The page's opaque organization tag. Without it there is no safe orders shortcut. */
+  readonly context?: string;
   /** This page's own address: following it is a full navigation that mints a new submission id. */
   readonly newOrderHref: string;
   /** The product this form orders for: an unresolved order is remembered per product. */
@@ -336,6 +337,7 @@ function OrderForm({
   supplierNames,
   csrfToken,
   submissionId,
+  context,
   newOrderHref,
   productId,
   binding,
@@ -402,6 +404,17 @@ function OrderForm({
     setMissing(new Set(missing).add(state.values.offerId));
   }
 
+  // Full navigation lets the orders page check the current session before reading the buyer list.
+  const ordersLink = context?.trim() ? (
+    <a
+      href={contextHref(context, '/orders', { role: 'BUYER' })}
+      className="underline"
+      referrerPolicy="no-referrer"
+    >
+      فهرست سفارش‌ها
+    </a>
+  ) : null;
+
   if (state.kind === 'UNCONFIRMED') {
     return (
       <UnconfirmedOrder
@@ -410,6 +423,7 @@ function OrderForm({
         pending={pending}
         csrfToken={csrfToken}
         offers={offers}
+        ordersLink={ordersLink}
         newOrderHref={newOrderHref}
         onStartNew={() => clearUnresolvedOrder(productId, state.submissionId, binding)}
       />
@@ -448,6 +462,7 @@ function OrderForm({
       values={values}
       errors={errors}
       missing={missing}
+      ordersLink={ordersLink}
       newOrderHref={newOrderHref}
       offers={offers}
       offerStamps={offerStamps}
@@ -466,6 +481,7 @@ function OrderEntry({
   values,
   errors,
   missing,
+  ordersLink,
   newOrderHref,
   offers,
   offerStamps,
@@ -480,6 +496,7 @@ function OrderEntry({
   values: PlaceOrderFormValues;
   errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
   missing: ReadonlySet<string>;
+  ordersLink: ReactNode;
   newOrderHref: string;
   offers: readonly Offer[];
   offerStamps: Readonly<Record<string, string>>;
@@ -604,11 +621,7 @@ function OrderEntry({
       ) : null}
       {needsRefresh || state.kind === 'NOT_FOUND' ? (
         <div className="flex flex-wrap gap-4 text-sm">
-          {needsRefresh ? (
-            <Link href="/orders" className="underline">
-              فهرست سفارش‌ها
-            </Link>
-          ) : null}
+          {needsRefresh ? ordersLink : null}
           <a href={newOrderHref} className="underline">
             دیدن دوبارهٔ پیشنهادها
           </a>
@@ -849,6 +862,7 @@ function UnconfirmedOrder({
   pending,
   csrfToken,
   offers,
+  ordersLink,
   newOrderHref,
   onStartNew,
 }: {
@@ -857,6 +871,7 @@ function UnconfirmedOrder({
   pending: boolean;
   csrfToken: string;
   offers: readonly Offer[];
+  ordersLink: ReactNode;
   newOrderHref: string;
   /** Forgets the unresolved order: called by the one action that is allowed to. */
   onStartNew: () => void;
@@ -885,10 +900,8 @@ function UnconfirmedOrder({
       </h3>
       <Alert tone="warning">
         نتوانستیم تأیید کنیم که سفارش ثبت شد یا نه؛ ممکن است سفارش ثبت شده باشد. پیش از هر کار دیگر،{' '}
-        <Link href="/orders" className="underline">
-          فهرست سفارش‌های
-        </Link>{' '}
-        خود را ببینید.{state.correlationId ? ` کد پیگیری: ${state.correlationId}` : ''}
+        {ordersLink ?? 'فهرست سفارش‌ها'} را ببینید.
+        {state.correlationId ? ` کد پیگیری: ${state.correlationId}` : ''}
       </Alert>
       {state.retryRefused ? (
         <Alert tone="warning">
