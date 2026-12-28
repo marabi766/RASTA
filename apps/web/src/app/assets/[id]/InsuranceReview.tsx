@@ -382,7 +382,7 @@ type ActivePolicy = {
   end: number;
   insurerName: string;
   policyNumber: string;
-  // Receipt destinations and reviewed renewals have separate scopes.
+  // Sale history and reviewed renewals have separate scopes.
   href: string | undefined;
   renewalReviewHref?: string | undefined;
 };
@@ -1623,11 +1623,13 @@ function PolicyOverlaps({
   policies,
   renewal,
   simulated,
+  saleHistoryLinks,
 }: {
   period: Quote['window'];
   policies: ReviewProps['overlapCandidates'];
   renewal: boolean;
   simulated: boolean;
+  saleHistoryLinks: ReadonlySet<string> | undefined;
 }): ReactElement | null {
   const start = Date.parse(period.validFrom);
   const end = Date.parse(period.validTo);
@@ -1652,6 +1654,7 @@ function PolicyOverlaps({
       <p>اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد با بیمه‌نامه‌های فعال کافی نیست.</p>
     ) : null;
   if (!matches.length) return unavailable;
+  const saleReview = !renewal && !simulated;
   const label = simulated
     ? 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی'
     : 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده';
@@ -1674,7 +1677,7 @@ function PolicyOverlaps({
           (
             {
               policy: {
-                href: receiptHref,
+                href: historyHref,
                 renewalReviewHref,
                 insurerName,
                 policyNumber,
@@ -1686,7 +1689,11 @@ function PolicyOverlaps({
             },
             index,
           ) => {
-            const href = renewal ? renewalReviewHref : simulated ? receiptHref : undefined;
+            const destination = renewal ? renewalReviewHref : historyHref;
+            const href =
+              destination && (!saleReview || saleHistoryLinks?.has(destination))
+                ? destination
+                : undefined;
             const title = (
               <>
                 <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
@@ -1696,8 +1703,14 @@ function PolicyOverlaps({
             return (
               <li key={href ?? index} className="break-words">
                 {href ? (
-                  <a href={href} className="underline underline-offset-4">
+                  <a
+                    href={href}
+                    target={saleReview ? '_blank' : undefined}
+                    rel={saleReview ? 'noopener noreferrer' : undefined}
+                    className="underline underline-offset-4"
+                  >
                     {title}
+                    {saleReview && ' (مشاهدهٔ سابقه در برگهٔ جدید)'}
                   </a>
                 ) : (
                   title
@@ -1841,6 +1854,7 @@ function OfferTerms({
   quote,
   eligibleSamples,
   overlapCandidates,
+  saleHistoryLinks,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
@@ -1851,6 +1865,7 @@ function OfferTerms({
   quote: Quote | undefined;
   eligibleSamples: readonly (keyof Labels)[];
   overlapCandidates: ReviewProps['overlapCandidates'];
+  saleHistoryLinks?: ReadonlySet<string> | undefined;
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
   const renewal = review.renewalPolicyId !== null;
@@ -1922,6 +1937,7 @@ function OfferTerms({
           policies={overlapCandidates}
           renewal={renewal}
           simulated={simulated}
+          saleHistoryLinks={saleHistoryLinks}
         />
       )}
       {!shifted && available.length > 0 && (
@@ -2521,24 +2537,49 @@ type ReceiptRecoveryActions = {
 const POLICY_ANCHOR_PREFIX = 'policy-';
 const recompareSchema = z.string().uuid();
 
-// AssetRecords selects the authorized policy. Accept only its canonical history
-// and fresh comparison links, never a URL or policy supplied by a receipt.
+// Only accept the canonical history destination supplied by AssetRecords.
+function policyRecordContext(assetId: string, href: string): string | undefined {
+  const [path, anchor] = href.split('#');
+  if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return;
+  const suffix = anchor.slice(POLICY_ANCHOR_PREFIX.length);
+  if (!/^[\w-]+$/.test(suffix)) return;
+  const context = new URLSearchParams(path?.split('?')[1]).get(CONTEXT_PARAM);
+  if (!context || !/^[\w-]+$/.test(context)) return;
+  const expected = contextHref(context, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
+    policyFocus: anchor,
+  });
+  return href === expected ? context : undefined;
+}
+
+function validatedSaleHistoryLinks(
+  assetId: string,
+  context: string | undefined,
+  policies: readonly ActivePolicy[],
+): ReadonlySet<string> | undefined {
+  const links = new Set<string>();
+  // Direct sales receive their page context only through the scoped history links.
+  let pageContext = context;
+  for (const { href, renewalReviewHref } of policies) {
+    if (renewalReviewHref !== undefined) return;
+    if (!href) continue;
+    const scope = policyRecordContext(assetId, href);
+    if (!scope) continue;
+    pageContext ??= scope;
+    if (scope !== pageContext || links.has(href)) return;
+    links.add(href);
+  }
+  return links;
+}
+
+// Never use a URL or policy supplied by a receipt.
 function validatedRenewalLinks({
   review,
   renewalHref,
   renewalComparisonHref,
 }: RenewalLinks & { review: ReceiptScope }): RenewalLinks {
   if (!review.renewalPolicyId || !renewalHref) return {};
-  const [path, anchor] = renewalHref.split('#');
-  if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return {};
-  const suffix = anchor.slice(POLICY_ANCHOR_PREFIX.length);
-  if (!/^[\w-]+$/.test(suffix)) return {};
-  const context = new URLSearchParams(path?.split('?')[1]).get(CONTEXT_PARAM);
-  if (!context || !/^[\w-]+$/.test(context)) return {};
-  const expected = contextHref(context, `/assets/${encodeURIComponent(review.assetId)}#${anchor}`, {
-    policyFocus: anchor,
-  });
-  if (renewalHref !== expected) return {};
+  const context = policyRecordContext(review.assetId, renewalHref);
+  if (!context) return {};
   if (!renewalComparisonHref) return { renewalHref };
   const params = new URLSearchParams(renewalComparisonHref.split('#')[0]?.split('?')[1]);
   const recompare = recompareSchema.safeParse(params.get('recompare'));
@@ -3912,6 +3953,7 @@ function OfferReview({
   renewalHref,
   source,
   newSale,
+  reopenedSale,
   overlapCandidates,
   samples,
   requireSelection,
@@ -4109,6 +4151,18 @@ function OfferReview({
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const recoveryUnavailable =
     !checking && (!slot || !('recoveryReference' in state && isReference(state.recoveryReference)));
+  // A new sale has no renewal destination. Mixed scopes must not expose receipt links early.
+  const saleHistoryLinks =
+    reviewed &&
+    !renewal &&
+    !renewalHref &&
+    !pending &&
+    !recoveryUnavailable &&
+    newSale &&
+    matchesQuote(newSale, state) &&
+    overlapCandidates
+      ? validatedSaleHistoryLinks(assetId, reopenedSale?.context, overlapCandidates)
+      : undefined;
   const expired = state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE' ? state : undefined;
   const failed = expired?.failedSample;
   const priorOffer = failed && quote?.offers[failed];
@@ -4480,6 +4534,7 @@ function OfferReview({
             quote={restored ? quote : undefined}
             eligibleSamples={renewal ? choices : SAMPLES}
             overlapCandidates={overlapCandidates}
+            saleHistoryLinks={saleHistoryLinks}
           />
         ) : null}
         {reviewed && refreshControl}
