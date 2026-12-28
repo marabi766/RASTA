@@ -8,6 +8,7 @@ import {
   fetchMyRewards,
   lookupPurchaseEvaluations,
   lookupPurchaseReversal,
+  lookupPurchaseReversalDetails,
   lookupPurchaseReversals,
   readPendingRefund,
   readPostedRefund,
@@ -15,6 +16,7 @@ import {
   type PendingRefundResult,
   type PostedRefundResult,
   type PurchaseEvaluationsResult,
+  type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type ReversalReview,
@@ -41,6 +43,7 @@ jest.mock('@/server/rewards', () => ({
   fetchMyRecognition: jest.fn(),
   lookupPurchaseEvaluations: jest.fn(),
   lookupPurchaseReversal: jest.fn(),
+  lookupPurchaseReversalDetails: jest.fn(),
   lookupPurchaseReversals: jest.fn(),
   readPendingRefund: jest.fn(),
   readPostedRefund: jest.fn(),
@@ -773,9 +776,11 @@ describe('unposted refund history', () => {
 describe('private reversal investigation', () => {
   const lookup = jest.mocked(lookupPurchaseReversal);
   const batch = jest.mocked(lookupPurchaseReversals);
+  const details = jest.mocked(lookupPurchaseReversalDetails);
   beforeEach(() => {
     lookup.mockReset();
     batch.mockReset();
+    details.mockReset();
   });
   const reference = 'SRV_' + '1'.repeat(26);
   const sibling = 'SRV_' + '2'.repeat(26);
@@ -785,6 +790,7 @@ describe('private reversal investigation', () => {
   };
   const snapshot: PurchaseReversalResult = {
     kind: 'found',
+    detailRef: 'sealed-award',
     reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
     totals: { originalPoints: '16', compensationPoints: '-7', netPoints: '9' },
     lines: [
@@ -962,6 +968,161 @@ describe('private reversal investigation', () => {
     return { form, input, view: within(form) };
   }
 
+  describe('details of posted awards', () => {
+    const open = 'نمایش جزئیات پاداش خرید';
+    const recheck = 'بررسی دوبارهٔ جزئیات پاداش خرید';
+    const fresh = {
+      kind: 'found',
+      reversal: { status: 'APPLIED', hasPendingCase: false },
+      outstandingRuleCount: 1,
+      outstandingPoints: 8,
+      totals: { originalPoints: '16', compensationPoints: '-16', netPoints: '0' },
+      grants: [5, 11].map((points) => ({
+        points,
+        grantedAt: '2026-04-04T10:00:00.000Z',
+        matchesEvaluation: true as const,
+        matchesReservationPoints: true as const,
+        reservedPoints: points,
+        line: {
+          originalPoints: String(points),
+          compensationPoints: String(-points),
+          netPoints: '0',
+        },
+      })),
+    } as const;
+    const success: PurchaseReversalDetailsResult = { kind: 'batch', balance: 0, items: [fresh] };
+
+    it('replaces older offsets, separates reservations and retries only the sealed detail read', async () => {
+      lookup.mockResolvedValueOnce(snapshot);
+      details
+        .mockResolvedValueOnce(success)
+        .mockRejectedValueOnce(new Error(reference))
+        .mockResolvedValueOnce({ kind: 'batch', items: [{ kind: 'missing' }] });
+      render(await page(first));
+      const { input, form, view } = investigation();
+      fireEvent.change(input, { target: { value: reference } });
+      fireEvent.submit(form);
+      await view.findByText('−۷');
+      fireEvent.click(view.getByRole('button', { name: open }));
+      expect(view.queryByText('−۷')).toBeNull();
+      expect(await view.findByText('موجودی هنگام بررسی ۰ امتیاز')).toBeVisible();
+      expect(view.getByText('−۱۶')).toHaveAttribute('dir', 'ltr');
+      expect(form).toHaveTextContent('برگشت کل مبلغ تسویه');
+      expect(form).not.toHaveTextContent('درخواست دیگری');
+      expect(form).toHaveTextContent(
+        '۸ امتیاز برای ۱ قاعده رزرو شده و هنوز به موجودی اضافه نشده است.',
+      );
+      const [firstGrant, secondGrant] = view.getAllByRole('listitem');
+      expect(firstGrant).toHaveTextContent(
+        /ثبت‌شده۵ امتیاز.*امتیاز رزروشده۵.*امتیاز کسرشده−۵.*امتیاز باقی‌مانده۰/,
+      );
+      expect(secondGrant).toHaveTextContent(
+        /ثبت‌شده۱۱ امتیاز.*امتیاز رزروشده۱۱.*امتیاز کسرشده−۱۱.*امتیاز باقی‌مانده۰/,
+      );
+      expect(form.querySelector('time')).toHaveAttribute('datetime', fresh.grants[0]!.grantedAt);
+      expect(form.innerHTML).not.toContain(snapshot.detailRef);
+      fireEvent.click(view.getByRole('button', { name: recheck }));
+      expect(await view.findByRole('alert')).toHaveTextContent('دریافت جزئیات پاداش خرید ممکن نشد');
+      expect(form).not.toHaveTextContent(/−۱۶|−۷|موجودی هنگام بررسی|امتیاز رزروشده/);
+      expect(form).not.toHaveTextContent(reference);
+      fireEvent.click(
+        view.getByRole('button', { name: 'تلاش دوباره برای دریافت جزئیات پاداش خرید' }),
+      );
+      expect(await view.findByRole('status')).toHaveTextContent(
+        'در این بررسی پاداشی برای این برگشت تأیید نشد',
+      );
+      expect(form).not.toHaveTextContent(/−۱۶|−۷|موجودی هنگام بررسی|جمع امتیاز/);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(details.mock.calls).toEqual(Array(3).fill([session, [snapshot.detailRef]]));
+      expect(window.location.href).not.toContain(reference);
+    });
+
+    it('retains the original row numbers, skips pending evidence and shows each shared award only once', async () => {
+      const ids = ['1', '2', '3', '4', '5'].map((digit) => 'SRV_' + digit.repeat(26)).join('\n');
+      const references = ['one', 'two', 'three', 'four', 'five'].map((name) => 'sealed-' + name);
+      const refs = [snapshot.detailRef, 'sealed-second-award', 'sealed-third-award'];
+      batch.mockResolvedValueOnce({
+        kind: 'batch',
+        references,
+        items: [
+          { kind: 'pending', hasGrant: true },
+          snapshot,
+          unposted,
+          { ...snapshot, detailRef: refs[1]! },
+          { ...snapshot, detailRef: refs[2]! },
+        ],
+      });
+      details
+        .mockResolvedValueOnce({
+          kind: 'batch',
+          balance: 14,
+          items: [fresh, { kind: 'missing' }, { kind: 'same', index: 0 }],
+        })
+        .mockResolvedValueOnce({ kind: 'forbidden' });
+      render(await page(first));
+      const { form, input, view } = groupForm();
+      fireEvent.change(input, { target: { value: ids } });
+      fireEvent.submit(form);
+      fireEvent.click(await view.findByRole('button', { name: open }));
+      await view.findByText('موجودی هنگام بررسی ۱۴ امتیاز');
+      expect(details).toHaveBeenCalledWith(session, refs);
+      expect(batch).toHaveBeenCalledTimes(1);
+      expectPrivateBatch(form, ids, [...references, ...refs]);
+      const rows = view
+        .getAllByRole('heading', { level: 3 })
+        .map((node: HTMLElement) => node.closest('li'));
+      expect(rows).toHaveLength(5);
+      expect(rows[0]).toHaveTextContent(/نتیجهٔ برگشت ۱.*در دست بررسی است/);
+      expect(rows[1]).toHaveTextContent(/نتیجهٔ برگشت ۲.*−۱۶/);
+      expect(rows[2]).toHaveTextContent(/نتیجهٔ برگشت ۳.*هنوز امتیازی/);
+      expect(rows[3]).toHaveTextContent(/نتیجهٔ برگشت ۴.*پاداشی برای این برگشت تأیید نشد/);
+      expect(rows[4]).toHaveTextContent(/نتیجهٔ برگشت ۵.*در نتیجهٔ برگشت ۲ آمده است/);
+      expect(view.getAllByText('جمع امتیاز همین خرید')).toHaveLength(1);
+      expect(view.queryByText('−۷')).toBeNull();
+      fireEvent.click(view.getByRole('button', { name: recheck }));
+      await view.findByRole('alert');
+      expect(view.queryByRole('checkbox')).toBeNull();
+      expect(view.queryByRole('heading')).toBeNull();
+      expect(form).not.toHaveTextContent(/−۱۶|−۷|موجودی هنگام بررسی|هنوز امتیازی/);
+      expectPrivateBatch(form, ids, [...references, ...refs]);
+    });
+
+    it('retires late results after edits or resets, including a denial for a previous selection', async () => {
+      const late: ((response: PurchaseReversalDetailsResult) => void)[] = [];
+      details.mockImplementation(() => new Promise((resolve) => late.push(resolve)));
+      lookup
+        .mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce({ ...snapshot, detailRef: 'new-ref' })
+        .mockResolvedValueOnce(unposted);
+      render(await page(first));
+      const { input, form, view } = investigation();
+      for (const value of [reference, sibling]) {
+        fireEvent.change(input, { target: { value } });
+        fireEvent.submit(form);
+        fireEvent.click(await view.findByRole('button', { name: open }));
+        expect(view.getByRole('button', { name: 'در حال دریافت جزئیات پاداش…' })).toBeDisabled();
+        expect(view.queryByText('−۷')).toBeNull();
+      }
+      fireEvent.click(view.getByRole('button', { name: 'پاک کردن شناسه و نتیجه' }));
+      fireEvent.change(input, { target: { value: reference } });
+      fireEvent.submit(form);
+      await view.findByText(/هنوز امتیازی برای آن ثبت نشده است/);
+      await act(async () => {
+        late[1]!(success);
+        late[0]!({ kind: 'forbidden' });
+      });
+      expect(input).toHaveValue(reference);
+      expect(view.queryByRole('button', { name: open })).toBeNull();
+      expect(view.queryByRole('alert')).toBeNull();
+      expect(form).not.toHaveTextContent(/−۱۶|−۷|موجودی هنگام بررسی/);
+      expect(form).toHaveTextContent('هنوز امتیازی برای آن ثبت نشده است');
+      expect(details.mock.calls).toEqual([
+        [session, [snapshot.detailRef]],
+        [session, ['new-ref']],
+      ]);
+    });
+  });
+
   it('replaces shared offsets across references without changing gross totals or echoing IDs', async () => {
     lookup.mockResolvedValue(snapshot);
     render(await page(first));
@@ -1104,6 +1265,7 @@ describe('private reversal investigation', () => {
       .mockRejectedValueOnce(new Error(reference))
       .mockResolvedValueOnce({
         kind: 'found',
+        detailRef: 'sealed-award',
         reversal: { status: 'APPLIED', hasPendingCase: false },
         totals: points,
         lines: [points],
