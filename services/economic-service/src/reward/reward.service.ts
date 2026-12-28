@@ -180,6 +180,16 @@ export const reversalLookupIdsSchema = reversalIdSchema
   .min(1)
   .max(MAX_PURCHASE_REVERSALS)
   .refine((ids) => new Set(ids).size === ids.length, 'Reversal IDs must be distinct');
+
+function checkedReversalIds(reversalIds: readonly string[]): string[] {
+  const ids = reversalLookupIdsSchema.safeParse(reversalIds);
+  if (!ids.success) {
+    const message = 'Invalid reversal ID list';
+    throw RastaError.validation([{ path: 'reversalIds', message }], message);
+  }
+  return ids.data;
+}
+
 type PurchaseReversalLookupItem =
   | OwnedPurchaseByReversal
   | PendingPurchaseByReversal
@@ -294,6 +304,40 @@ export interface PurchaseDetail extends RewardOwner {
 
 export interface PurchaseDetails extends RewardOwner {
   items: { grantId: string; detail: PurchaseDetail }[];
+}
+
+type ReversedPurchaseDetail = Omit<PurchaseDetail, 'reversal' | 'grants'> & {
+  reversal: OwnedReversedPurchase['reversal'];
+  grants: (PurchaseDetail['grants'][number] & { compensationPoints: number | null })[];
+};
+
+export interface PurchaseReversalDetails extends RewardOwner {
+  items: ({ grantId: null } | { grantId: string; detail: ReversedPurchaseDetail })[];
+}
+
+// Both readers order the complete grant set by grantedAt and id, newest first.
+// Never attach an offset to a different grant or expose a partially verified purchase.
+function reversedPurchaseDetail(
+  purchase: OwnedReversedPurchase | null,
+  details: PurchaseDetails['items'],
+): PurchaseReversalDetails['items'][number] {
+  if (!purchase) return { grantId: null };
+  const detail = details.find(({ grantId }) => grantId === purchase.grantId)?.detail;
+  if (!detail || detail.grants.length !== purchase.grants.length) return { grantId: null };
+  const grants: ReversedPurchaseDetail['grants'] = [];
+  for (const [index, grant] of detail.grants.entries()) {
+    const verified = purchase.grants[index];
+    if (
+      !verified ||
+      verified.grantId !== grant.id ||
+      verified.points !== grant.points ||
+      !grant.matchesEvaluation ||
+      !grant.matchesReservationPoints
+    )
+      return { grantId: null };
+    grants.push({ ...grant, compensationPoints: verified.compensationPoints });
+  }
+  return { grantId: purchase.grantId, detail: { ...detail, reversal: purchase.reversal, grants } };
 }
 
 export interface PurchaseSummary extends RewardOwner {
@@ -2636,17 +2680,13 @@ export class RewardService {
     includePending = false,
   ): Promise<PurchaseReversalLookups> {
     const scope = this.verifiedPurchaseReader();
-    const ids = reversalLookupIdsSchema.safeParse(reversalIds);
-    if (!ids.success) {
-      const message = 'Invalid reversal ID list';
-      throw RastaError.validation([{ path: 'reversalIds', message }], message);
-    }
+    const ids = checkedReversalIds(reversalIds);
 
     // Keep siblings on the same snapshot. Match by position without returning private references.
     return this.prisma.client.$transaction(
       async (tx) => {
         const items: PurchaseReversalLookupItem[] = [];
-        for (const id of ids.data) {
+        for (const id of ids) {
           const purchase = await readOwnedPurchaseByReversal(
             tx,
             id,
@@ -2656,6 +2696,41 @@ export class RewardService {
           items.push(purchase ?? { grantId: null });
         }
         return { ...scope, items };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async myPurchaseReversalDetails(
+    reversalIds: readonly string[],
+    includeReservedPoints = false,
+  ): Promise<PurchaseReversalDetails> {
+    const scope = this.verifiedPurchaseReader();
+    const ids = checkedReversalIds(reversalIds);
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        // Only the exact applied case authorizes recovery. A settled sibling cannot qualify it.
+        const matches: (OwnedReversedPurchase | null)[] = [];
+        const grantIds = new Set<string>();
+        for (const id of ids) {
+          const purchase = await readOwnedPurchaseByReversal(tx, id);
+          matches.push(purchase);
+          if (purchase) grantIds.add(purchase.grantId);
+        }
+
+        const details = grantIds.size
+          ? await this.purchaseDetailsInSnapshot(
+              tx,
+              scope,
+              [...grantIds],
+              includeReservedPoints,
+              'reversal',
+            )
+          : [];
+        return {
+          ...scope,
+          items: matches.map((purchase) => reversedPurchaseDetail(purchase, details)),
+        };
       },
       { isolationLevel: 'RepeatableRead' },
     );
@@ -2741,75 +2816,96 @@ export class RewardService {
     grantIds: string[],
     includeReservedPoints: boolean,
   ): Promise<PurchaseDetails> {
+    return this.prisma.client.$transaction(
+      async (tx) => ({
+        ...scope,
+        items: await this.purchaseDetailsInSnapshot(
+          tx,
+          scope,
+          grantIds,
+          includeReservedPoints,
+          'grant',
+        ),
+      }),
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  private async purchaseDetailsInSnapshot(
+    tx: Pick<
+      ExtendedPrismaClient,
+      'reward' | 'rewardSourceEvaluation' | 'rewardBalance' | '$queryRaw'
+    >,
+    scope: RewardOwner,
+    grantIds: string[],
+    includeReservedPoints: boolean,
+    lookup: 'grant' | 'reversal',
+  ): Promise<PurchaseDetails['items']> {
     const [firstGrantId] = grantIds;
     if (!firstGrantId) throw RastaError.forbidden();
     const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
-    return this.prisma.client.$transaction(
-      async (tx) => {
-        // Resolve every private order from an owned grant before returning any detail.
-        const anchors =
-          grantIds.length === 1
-            ? [
-                await tx.reward.findFirst({
-                  where: { ...history, id: firstGrantId },
-                  select: purchaseIdentity,
-                }),
-              ]
-            : await tx.reward.findMany({
-                where: { ...history, id: { in: grantIds } },
-                select: purchaseIdentity,
-              });
-        const ordered = grantIds.map((grantId) => {
-          const anchor = anchors.find((row) => row?.id === grantId);
-          if (
-            anchors.length !== grantIds.length ||
-            !anchor ||
-            anchor.organizationId !== scope.organizationId ||
-            anchor.userId !== scope.userId ||
-            anchor.triggerEvent !== PURCHASE_TRIGGER ||
-            !anchor.sourceReference ||
-            /\s/u.test(anchor.sourceReference)
-          ) {
-            const message = 'Invalid purchase grant';
-            throw RastaError.validation([{ path: 'grantId', message }], message);
-          }
-          return anchor;
-        });
+    // Resolve every private order from an owned grant before returning any detail.
+    const anchors =
+      grantIds.length === 1
+        ? [
+            await tx.reward.findFirst({
+              where: { ...history, id: firstGrantId },
+              select: purchaseIdentity,
+            }),
+          ]
+        : await tx.reward.findMany({
+            where: { ...history, id: { in: grantIds } },
+            select: purchaseIdentity,
+          });
+    const ordered = grantIds.map((grantId) => {
+      const anchor = anchors.find((row) => row?.id === grantId);
+      if (
+        anchors.length !== grantIds.length ||
+        !anchor ||
+        anchor.organizationId !== scope.organizationId ||
+        anchor.userId !== scope.userId ||
+        anchor.triggerEvent !== PURCHASE_TRIGGER ||
+        !anchor.sourceReference ||
+        /\s/u.test(anchor.sourceReference)
+      ) {
+        const message = 'Invalid purchase grant';
+        throw RastaError.validation([{ path: 'grantId', message }], message);
+      }
+      return anchor;
+    });
 
-        const balance = await tx.rewardBalance.findUnique({
-          where: { organizationId_userId: scope },
-          select: { organizationId: true, userId: true, totalPoints: true },
-        });
-        if (!balance) throw RastaError.forbidden();
-        assertOwnRewardRows([balance]);
+    const balance = await tx.rewardBalance.findUnique({
+      where: { organizationId_userId: scope },
+      select: { organizationId: true, userId: true, totalPoints: true },
+    });
+    if (!balance) throw RastaError.forbidden();
+    assertOwnRewardRows([balance]);
 
-        // Siblings share the frozen evidence, but reversal eligibility belongs to each grant.
-        const orders = new Map<string, PurchaseDetail>();
-        const items: PurchaseDetails['items'] = [];
-        for (const anchor of ordered) {
-          const { id: grantId, sourceReference } = anchor;
-          let detail = orders.get(sourceReference);
-          if (!detail) {
-            detail = await this.readPurchaseOrder(
-              tx,
-              scope,
-              anchor,
-              balance.totalPoints,
-              includeReservedPoints,
-            );
-            orders.set(sourceReference, detail);
-          }
-          const selected = detail.grants.find((grant) => grant.id === grantId);
-          if (!selected) throw RastaError.forbidden();
-          const reversal = selected.matchesEvaluation
-            ? await readOwnedPurchaseReversal(tx, grantId, sourceReference)
-            : null;
-          items.push({ grantId, detail: reversal ? { ...detail, reversal } : detail });
-        }
-        return { ...scope, items };
-      },
-      { isolationLevel: 'RepeatableRead' },
-    );
+    // Siblings share the frozen evidence, but reversal eligibility belongs to each grant.
+    const orders = new Map<string, PurchaseDetail>();
+    const items: PurchaseDetails['items'] = [];
+    for (const anchor of ordered) {
+      const { id: grantId, sourceReference } = anchor;
+      let detail = orders.get(sourceReference);
+      if (!detail) {
+        detail = await this.readPurchaseOrder(
+          tx,
+          scope,
+          anchor,
+          balance.totalPoints,
+          includeReservedPoints,
+        );
+        orders.set(sourceReference, detail);
+      }
+      const selected = detail.grants.find((grant) => grant.id === grantId);
+      if (!selected) throw RastaError.forbidden();
+      const reversal =
+        lookup === 'grant' && selected.matchesEvaluation
+          ? await readOwnedPurchaseReversal(tx, grantId, sourceReference)
+          : null;
+      items.push({ grantId, detail: reversal ? { ...detail, reversal } : detail });
+    }
+    return items;
   }
 
   private async readPurchaseOrder(

@@ -78,6 +78,7 @@ import {
   purchaseLookupIdsSchema,
   type PurchaseReversalLookup,
   type PurchaseReversalLookups,
+  type PurchaseReversalDetails,
   type PurchaseReversals,
   type PendingPurchaseReversals,
   type PostedPurchaseReversals,
@@ -107,6 +108,7 @@ import {
   myParticipationQuerySchema,
   myRecognitionQuerySchema,
   myPurchaseQuerySchema,
+  purchaseLookupQuery,
   purchaseLookupSchema,
   purchaseReversalsSchema,
   myRewardsQuerySchema,
@@ -410,7 +412,6 @@ function purchaseBatchResponse(statement: ApiResponseSchemaHost['schema']): ApiR
   };
 }
 
-const purchaseLookupQuery = myPurchaseQuerySchema.pick({ includeReservedPoints: true });
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 const reversalLookupsRequest = z.strictObject({ reversalIds: reversalLookupIdsSchema });
@@ -449,6 +450,14 @@ const purchaseReversalSchema = {
       description: 'An open or proposed case exists, including alongside an applied reversal.',
     },
   },
+};
+
+const reservedPointsQuery = {
+  name: 'includeReservedPoints',
+  required: false,
+  enum: ['true'],
+  description:
+    'Include verified reservation points and differences as on the single purchase read.',
 };
 
 const purchaseGrantBatchBody = {
@@ -663,6 +672,20 @@ const pendingReversalSchema = {
 };
 
 const reversalLookupId = { type: 'string', description: 'SRV_ followed by a 26-character ULID' };
+const reversalLookupsBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['reversalIds'],
+  properties: {
+    reversalIds: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_PURCHASE_REVERSALS,
+      uniqueItems: true,
+      items: reversalLookupId,
+    },
+  },
+};
 const reversalLookupPending = {
   name: 'includePending',
   required: false,
@@ -689,6 +712,49 @@ const reversalLookupFields = {
 };
 
 const postedGrantId = { type: 'string', description: 'Newest posted grant for purchase detail.' };
+const purchaseGrantDetail = purchaseDetailSchema.properties.grants.items;
+const reversalDetailItem: ApiResponseSchemaHost['schema'] = {
+  oneOf: [
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['grantId'],
+      properties: { grantId: { type: 'string', nullable: true, enum: [null] } },
+    },
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: ['grantId', 'detail'],
+      properties: {
+        grantId: postedGrantId,
+        detail: {
+          ...purchaseDetailSchema,
+          required: [...purchaseDetailSchema.required, 'reversal', 'outstandingRuleCount'],
+          properties: {
+            ...purchaseDetailSchema.properties,
+            reversal: appliedReversalSchema,
+            grants: {
+              ...purchaseDetailSchema.properties.grants,
+              items: {
+                ...purchaseGrantDetail,
+                required: [
+                  ...purchaseGrantDetail.required,
+                  'matchesEvaluation',
+                  'matchesReservationPoints',
+                  'compensationPoints',
+                ],
+                properties: {
+                  ...purchaseGrantDetail.properties,
+                  compensationPoints: reversalGrantsSchema.items.properties.compensationPoints,
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  ],
+};
 const unpostedReversalItem = {
   type: 'object',
   additionalProperties: false,
@@ -1691,22 +1757,7 @@ export class RewardController {
   })
   @ApiQuery(reversalLookupPending)
   @ApiQuery(reversalLookupUnposted)
-  @ApiBody({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['reversalIds'],
-      properties: {
-        reversalIds: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_REVERSALS,
-          uniqueItems: true,
-          items: reversalLookupId,
-        },
-      },
-    },
-  })
+  @ApiBody({ schema: reversalLookupsBody })
   @ApiOkResponse({
     schema: {
       type: 'object',
@@ -1743,6 +1794,38 @@ export class RewardController {
       query.includePending === 'true',
     );
     assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/reversals/details')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'Recover my posted purchase details by exact applied reversal IDs',
+    description:
+      'Read only. One item per ID in request order from one snapshot. IDs are never echoed. Missing, foreign, pending, rejected, unposted or unverified cases return only a null grantId. Multiple applied cases for a purchase repeat its coverage and stored per-grant offsets. The balance is shared across all purchases.',
+  })
+  @ApiBody({ schema: reversalLookupsBody })
+  @ApiQuery(reservedPointsQuery)
+  @ApiOkResponse(purchaseGrantBatchResponse(reversalDetailItem))
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range reversal IDs or unexpected fields.',
+  })
+  async purchaseReversalDetails(
+    @Body(zodPipe(reversalLookupsRequest)) body: z.infer<typeof reversalLookupsRequest>,
+    @Query(zodPipe(purchaseLookupQuery)) query: z.infer<typeof purchaseLookupQuery>,
+  ): Promise<PurchaseReversalDetails> {
+    this.assertAccess();
+    const result = await this.rewards.myPurchaseReversalDetails(
+      body.reversalIds,
+      query.includeReservedPoints === 'true',
+    );
+    assertOwnRewardRows([result]);
+    for (const item of result.items) {
+      if (item.grantId !== null) assertOwnRewardRows([item.detail, ...item.detail.grants]);
+    }
     return result;
   }
 
@@ -1789,13 +1872,7 @@ export class RewardController {
       'Read only. One detail per distinct grant ID in request order. Sibling grants repeat the same purchase totals. The balance is shared across all items. If any grant is unknown or outside the caller’s purchase history the entire request fails.',
   })
   @ApiBody({ schema: purchaseGrantBatchBody })
-  @ApiQuery({
-    name: 'includeReservedPoints',
-    required: false,
-    enum: ['true'],
-    description:
-      'Include verified reservation points and differences as on the single purchase read.',
-  })
+  @ApiQuery(reservedPointsQuery)
   @ApiOkResponse(
     purchaseGrantBatchResponse({
       type: 'object',
