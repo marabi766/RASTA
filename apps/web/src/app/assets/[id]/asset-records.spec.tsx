@@ -115,8 +115,15 @@ const inspection = (over: Partial<InspectionSummary> = {}): InspectionSummary =>
 const ok = <T,>(data: T) => ({ kind: 'OK' as const, data });
 
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
+const returnToDossier = 'بازگشت به پروندهٔ بیمه‌نامه‌ها و بررسی دوبارهٔ دسترسی';
 
-describe('claim follow-up', () => {
+function clickReceiptReturn(link: HTMLElement): void {
+  expect(link).toHaveAttribute('href', '/assets/AST-TEST?policyRetry=1&ctx=pinned#policies');
+  link.addEventListener('click', (event) => event.preventDefault(), { once: true });
+  fireEvent.click(link);
+}
+
+describe('policy history and claim follow-up', () => {
   const recorded = policy({ id: 'INS-OLD', historyAnchor: 'policy-selected' });
   const coveragePeriod = { validFrom: recorded.validFrom, validTo: recorded.validTo };
   const props = { policies: ok([recorded]), inspections: ok([]), now: NOW };
@@ -308,7 +315,7 @@ describe('claim follow-up', () => {
     }
   });
 
-  describe('opening and retrying claims with readable policy history', () => {
+  describe('opening and retrying insurance records in the asset dossier', () => {
     const assetId = 'AST-TEST';
     const path = `/assets/${assetId}`;
     const claimsPath = `/v1${path}/insurance-claims`;
@@ -362,9 +369,26 @@ describe('claim follow-up', () => {
 
     afterEach(() => {
       jest.mocked(readFromGateway).mockReset();
+      jest.mocked(submitPolicyVerification).mockReset();
       gateway.mockReset();
       window.history.replaceState(null, '', '/');
     });
+
+    async function dossierRecords(): Promise<ReactElement> {
+      const url = new URL(window.location.href);
+      const shell: ReactElement<{ children: ReactElement<{ records: ReactElement }> }> =
+        await AssetDossierPage({
+          params: Promise.resolve({ id: assetId }),
+          searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+        });
+      for (const [request] of gateway.mock.calls) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request).not.toHaveProperty('body');
+      }
+      expect(writeThroughGateway).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      return shell.props.children.props.records;
+    }
 
     async function records(
       status: number,
@@ -388,12 +412,7 @@ describe('claim follow-up', () => {
         }
         return { data: [], correlationId };
       });
-      const url = new URL(window.location.href);
-      const shell: ReactElement<{ children: ReactElement<{ records: ReactElement }> }> =
-        await AssetDossierPage({
-          params: Promise.resolve({ id: assetId }),
-          searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
-        });
+      const result = await dossierRecords();
       const reads = gateway.mock.calls.map(([request]) => request);
       const expectedPaths = detailStatus === undefined ? [claimsPath] : [claimsPath, detailPath];
       expect(reads.filter((request) => request.path.startsWith(claimsPath))).toEqual(
@@ -404,13 +423,7 @@ describe('claim follow-up', () => {
           }),
         ),
       );
-      for (const request of reads) {
-        expect(request.method ?? 'GET').toBe('GET');
-        expect(request).not.toHaveProperty('body');
-      }
-      expect(writeThroughGateway).not.toHaveBeenCalled();
-      expect(callGatewayWrite).not.toHaveBeenCalled();
-      return shell.props.children.props.records;
+      return result;
     }
 
     function expectHistory(): void {
@@ -437,6 +450,103 @@ describe('claim follow-up', () => {
       fireEvent.click(anchor);
       return new URL(window.location.href);
     }
+
+    it.each([200, 403])(
+      'returns from refused verification through a fresh policy GET (%i) without replaying a sale or renewal',
+      async (status) => {
+        const manager = {
+          ...session,
+          accessToken: actingAccessToken(session.organizationId, ['FLEET_MANAGER']),
+        };
+        const policiesPath = `/v1${path}/insurance-policies`;
+        const check = { name: 'بررسی دوبارهٔ صدور و نمونه' };
+        const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
+        const matched = /با نمونه مطابقت دارند/;
+        const verify = jest
+          .mocked(submitPolicyVerification)
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        const context = pageContext(manager);
+        jest.mocked(currentSession).mockResolvedValue(manager);
+        window.history.replaceState(null, '', `${path}?policyRetry=1&ctx=${context}#policies`);
+        let reads = 0;
+        gateway.mockImplementation(async ({ path: requestPath }) => {
+          const correlationId = 'test';
+          if (requestPath !== policiesPath) return { data: [], correlationId };
+          reads++;
+          if (reads > 1 && status === 403) throw new GatewayRequestError(status, correlationId);
+          const row = {
+            ...policy({ id: recorded.id }),
+            ...scope,
+            verification: {
+              source: 'FIXTURE',
+              live: 'UNCONFIRMED',
+              result: reads === 1 ? 'MATCH' : 'UNAVAILABLE',
+            },
+            issuance: {
+              source: 'OFFLINE',
+              assetId,
+              policyId: recorded.id,
+              status: reads === 1 ? 'ISSUED' : 'REVOKED',
+              verified: true,
+              simulated: false,
+            },
+          };
+          return { data: [row], correlationId };
+        });
+
+        const view = render(await dossierRecords());
+        expect(screen.getByText(issued)).toBeVisible();
+        expect(screen.getByText(matched)).toBeVisible();
+        fireEvent.click(screen.getByRole('button', check));
+        const link = await screen.findByRole<HTMLAnchorElement>('link', { name: returnToDossier });
+        expect(screen.queryByRole('button', check)).toBeNull();
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(screen.queryByText(matched)).toBeNull();
+        expect(link).toHaveAttribute('href', `${path}?policyRetry=2&ctx=${context}#policies`);
+        follow(link);
+        view.unmount();
+
+        const fresh = { ...manager, csrfToken: 'fresh-csrf' };
+        jest.mocked(currentSession).mockResolvedValue(fresh);
+        render(await dossierRecords());
+        expect(fetchDossier).toHaveBeenLastCalledWith(fresh, assetId);
+        expect(reads).toBe(2);
+        for (const [request] of gateway.mock.calls) {
+          if (request.path === policiesPath) {
+            expect(request.credential).toMatchObject({ organizationId: manager.organizationId });
+          }
+        }
+        expect(verify).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(screen.queryByText(matched)).toBeNull();
+        expect(screen.queryByRole('link', { name: returnToDossier })).toBeNull();
+        if (status === 403) {
+          expect(screen.getByText(/اجازهٔ دیدن بیمه‌نامه‌های این دارایی/)).toBeVisible();
+          expect(document.body.innerHTML).not.toContain(recorded.policyNumber);
+          expect(screen.queryByRole('button', check)).toBeNull();
+        } else {
+          expect(screen.getByText(/صدور این بیمه‌نامه لغو شده است/)).toBeVisible();
+          verify.mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'MATCH',
+            message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+            issuance: 'REVOKED',
+          });
+          fireEvent.click(screen.getByRole('button', check));
+          expect(await screen.findByText(matched)).toBeVisible();
+          expect(verify).toHaveBeenCalledTimes(2);
+          const [asset, id, token, form] = verify.mock.calls[1]!;
+          expect([asset, id]).toEqual([assetId, recorded.id]);
+          expect(token).not.toBe(verify.mock.calls[0]![2]);
+          expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, fresh.csrfToken]]);
+        }
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+        expect(submitReceiptPolicies).not.toHaveBeenCalled();
+        expect(refreshInsuranceComparison).not.toHaveBeenCalled();
+        expect(callGatewayWrite).not.toHaveBeenCalled();
+        expect(writeThroughGateway).not.toHaveBeenCalled();
+      },
+    );
 
     it('blocks the claim list, evidence and its retry after a manager switches organization', async () => {
       const manager = (organizationId: string) => ({
@@ -1046,6 +1156,7 @@ describe('the policies', () => {
         );
         expect(screen.queryByRole('button', { name: /بررسی گروهی/ })).toBeNull();
         expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeNull();
+        expect(screen.getAllByRole('link', { name: returnToDossier })).toHaveLength(2);
         expect(action).not.toHaveBeenCalled();
       });
 
@@ -1152,8 +1263,13 @@ describe('the policies', () => {
           expect(screen.queryByText(revoked)).toBeNull();
           if (state.kind === 'REFUSED') {
             expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeNull();
+            expect(screen.getByRole('link', { name: returnToDossier })).toHaveAttribute(
+              'href',
+              '/assets/AST-A?policyRetry=1&ctx=pinned#policies',
+            );
           } else {
             expect(retry()).toBeEnabled();
+            expect(screen.queryByRole('link', { name: returnToDossier })).toBeNull();
           }
         },
       );
@@ -1254,6 +1370,7 @@ describe('the policies', () => {
       expect(submit()).toBeDisabled();
       expect(picker().getAllByRole('checkbox')).toHaveLength(1);
       expect(button()).toBeEnabled();
+      expect(screen.getByRole('link', { name: returnToDossier })).toBeVisible();
       expect(submitInsuranceReview).not.toHaveBeenCalled();
     });
 
@@ -4379,6 +4496,12 @@ describe('fixture comparison', () => {
               href: '/assets/current?ctx=buyer&policyFocus=policy-abc#policy-abc',
               status: 'ACTIVE',
               issuance: 'ISSUED',
+              verificationRefresh: {
+                assetId: quoteLinks.assetId,
+                policyId: 'INS-NEW',
+                token: 'signed-match',
+                csrfToken: selectable.review.csrfToken,
+              },
             },
             {
               insurerName: 'بیمهٔ دوم',
@@ -4472,6 +4595,20 @@ describe('fixture comparison', () => {
       expect(Array.from(read.mock.calls[0]![3].entries())).toEqual([
         [CSRF_FIELD, review.csrfToken],
       ]);
+      const verify = jest
+        .mocked(submitPolicyVerification)
+        .mockReset()
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      const matched = within(first.closest('li')!);
+      fireEvent.click(matched.getByRole('button', { name: /بررسی دوبارهٔ صدور بیمه‌نامهٔ/ }));
+      clickReceiptReturn(await matched.findByRole('link', { name: returnToDossier }));
+      expect(first.closest('li')).not.toHaveTextContent(
+        'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.',
+      );
+      expect(matched.queryByRole('button')).toBeNull();
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(action).toHaveBeenCalledTimes(2);
       fireEvent.click(section.getByRole('radio', { checked: false }));
       expect(section.queryByText(/^رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
       expect(section.queryByRole('button', lookup)).toBeNull();
@@ -5013,9 +5150,10 @@ describe('fixture comparison', () => {
       const receiptFresh = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
       const renderEvidence = (
         evidence: NonNullable<ReceiptRefresh['evidence']>,
+        dossier?: typeof quoteLinks,
       ): ReturnType<typeof within> => {
         render(
-          <VerificationProvider>
+          <VerificationProvider dossier={dossier}>
             <RenewalPolicyVerification review={scoped} refresh={{ ...refresh, evidence }} />
           </VerificationProvider>,
         );
@@ -5065,24 +5203,31 @@ describe('fixture comparison', () => {
         expect(action).not.toHaveBeenCalled();
       });
 
-      it('clears initial evidence and both retry controls on organization refusal', async () => {
-        verify.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' });
-        const comparison = 'بررسی نمونه فعلاً ممکن نیست.';
-        const status = renderEvidence({
-          issuance: 'ISSUED',
-          comparisonResult: 'UNAVAILABLE',
-          comparison,
-        });
-        expect(status.getByText(issued)).toBeVisible();
-        fireEvent.click(status.getByRole('button', retryComparison));
-        expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
-        expect(status.getByText(unavailable)).toBeVisible();
-        expect(status.queryByText(issued)).toBeNull();
-        expect(status.queryByText(comparison)).toBeNull();
-        expect(status.queryByRole('button')).toBeNull();
-        expect(verify).toHaveBeenCalledTimes(1);
-        expect(action).not.toHaveBeenCalled();
-      });
+      it.each([undefined, { ...quoteLinks, assetId: 'AST-OTHER' }])(
+        'clears initial evidence and both retry controls on organization refusal without a matching dossier %#',
+        async (dossier) => {
+          verify.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' });
+          const comparison = 'بررسی نمونه فعلاً ممکن نیست.';
+          const status = renderEvidence(
+            {
+              issuance: 'ISSUED',
+              comparisonResult: 'UNAVAILABLE',
+              comparison,
+            },
+            dossier,
+          );
+          expect(status.getByText(issued)).toBeVisible();
+          fireEvent.click(status.getByRole('button', retryComparison));
+          expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+          expect(status.getByText(unavailable)).toBeVisible();
+          expect(status.queryByText(issued)).toBeNull();
+          expect(status.queryByText(comparison)).toBeNull();
+          expect(status.queryByRole('button')).toBeNull();
+          expect(status.queryByRole('link')).toBeNull();
+          expect(verify).toHaveBeenCalledTimes(1);
+          expect(action).not.toHaveBeenCalled();
+        },
+      );
 
       it.each(['MATCH', 'MISMATCH'] as const)(
         'does not offer a comparison retry for %s based on localized wording',
@@ -5316,6 +5461,7 @@ describe('fixture comparison', () => {
         expect(history.getAllByText(unavailable)).toHaveLength(2);
         expect(status.queryByRole('button')).toBeNull();
         expect(history.queryByText(revoked)).toBeNull();
+        clickReceiptReturn(status.getByRole('link', { name: returnToDossier }));
         expect(verify).toHaveBeenCalledTimes(2);
         expect(action).toHaveBeenCalledTimes(1);
       });

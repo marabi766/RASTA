@@ -1261,10 +1261,11 @@ export function AssetRecords({
   const showRenewalDetails = !!quoteLinks && quotes?.kind !== 'FORBIDDEN';
   const reviewMatches = !quotes?.review || !!review;
   const canCompareHistory = !!quoteLinks && quotes?.kind !== 'RECEIPT_ONLY' && reviewMatches;
-  const verificationAssetId =
-    canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
-      ? quoteLinks?.assetId
+  const verificationDossier =
+    quoteLinks && reviewMatches && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
+      ? { assetId: quoteLinks.assetId, context: quoteLinks.context }
       : undefined;
+  const verificationAssetId = canCompareHistory ? verificationDossier?.assetId : undefined;
   // A blocked policy can still have visible history even when no quote can be issued.
   const historyLinks =
     showRenewalDetails && reviewMatches && history && (renewal === undefined || originalPolicy)
@@ -1329,7 +1330,7 @@ export function AssetRecords({
         )
       : undefined;
   return (
-    <VerificationProvider>
+    <VerificationProvider dossier={verificationDossier}>
       {policies ? (
         <Section
           headingId="policies"
