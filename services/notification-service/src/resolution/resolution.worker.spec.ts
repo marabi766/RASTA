@@ -3,6 +3,7 @@ import {
   orderCompleted,
   orderCreated,
   orderFulfilled,
+  orderFundsHeld,
   orderReceiptConfirmed,
 } from '../../test/order-fulfilled';
 import { reviewSubmitted } from '../../test/review-submitted';
@@ -308,6 +309,7 @@ describe('supplier notice recipients', () => {
     OFFER_PUBLISHED: offerPublished,
     REVIEW_SUBMITTED: reviewSubmitted,
     ORDER_CREATED: (supplier: string) => orderCreated('ORG-BUYER', supplier),
+    ORDER_FUNDS_HELD: (supplier: string) => orderFundsHeld.makeEvent('ORG-BUYER', supplier),
     ORDER_RECEIPT_CONFIRMED: (supplier: string) =>
       orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
     ORDER_COMPLETED: (supplier: string) => orderCompleted(orderFulfilled('ORG-BUYER', supplier)),
@@ -319,7 +321,10 @@ describe('supplier notice recipients', () => {
     failFirst = false,
   ) {
     const isOrder =
-      name === 'ORDER_CREATED' || name === 'ORDER_RECEIPT_CONFIRMED' || name === 'ORDER_COMPLETED';
+      name === 'ORDER_CREATED' ||
+      name === 'ORDER_FUNDS_HELD' ||
+      name === 'ORDER_RECEIPT_CONFIRMED' ||
+      name === 'ORDER_COMPLETED';
     const decision =
       name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED' || isOrder
         ? decideIntake(
@@ -366,6 +371,7 @@ describe('supplier notice recipients', () => {
     'OFFER_PUBLISHED',
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
+    'ORDER_FUNDS_HELD',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
   ] as const;

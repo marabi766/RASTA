@@ -16,6 +16,7 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
+  orderFundsHeld,
   orderFundsHolds,
   orderReceiptConfirmed,
   orderSettlementStarted,
@@ -536,6 +537,7 @@ describe('DispatcherConsumer.handle', () => {
     const buyer = 'ORG-BUYER';
     const supplier = 'ORG-SUPPLIER';
     const confirmation = orderConfirmed(buyer, supplier);
+    const awaitingConfirmation = orderFundsHeld.makeEvent(buyer, supplier);
     const event = orderFulfilled(buyer, supplier);
     const receipt = orderReceiptConfirmed(event);
     const completion = orderCompleted(receipt);
@@ -559,15 +561,22 @@ describe('DispatcherConsumer.handle', () => {
     });
 
     it.each(orderFundsHolds)(
-      'renders $scenario privately for the buyer',
+      'keeps $scenario private and prompts the supplier only for a confirmable order',
       async ({ makeEvent, status }) => {
         const { consumer, ingest, logger } = setup();
         const held = makeEvent(buyer, supplier);
         const { payload } = held;
-        await consumer.handle(held, marketplace);
-        await consumer.handle({ ...held, eventId: ulid() }, retry);
+        await runWithContext(marketplaceContext, async () => {
+          await consumer.handle(held, { ...marketplace, key: held.aggregateId });
+          await consumer.handle({ ...held, eventId: ulid() }, { ...retry, key: held.aggregateId });
+        });
+        const recipients = status === 'FUNDS_HELD' ? [buyer, supplier] : [buyer];
+        expect(ingest.mock.calls.map(([row]) => row.organizationId)).toEqual([
+          ...recipients,
+          ...recipients,
+        ]);
         const intent = ingest.mock.calls[0]![0];
-        expect(ingest.mock.calls[1]![0].dedupeKey).toBe(intent.dedupeKey);
+        expect(ingest.mock.calls[recipients.length]![0].dedupeKey).toBe(intent.dedupeKey);
         expect(intent).toMatchObject({
           organizationId: buyer,
           ruleKey: 'order.funds-held',
@@ -586,19 +595,43 @@ describe('DispatcherConsumer.handle', () => {
               : 'وجه سفارش رزرو شد. برای پیگیری، جزئیات سفارش را ببینید.',
           actionPath: '/orders/' + held.aggregateId,
         });
+        const financial = [String(payload.transactionId), String(payload.totalAmountMinor), 'IRR'];
         expectNotDisclosed(
           [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
-          [supplier, String(payload.transactionId), String(payload.totalAmountMinor), 'IRR'],
+          [supplier, ...financial],
           { input: payload },
         );
+        if (status === 'FUNDS_HELD') {
+          const seller = ingest.mock.calls[1]![0];
+          expect(seller).toMatchObject({
+            ruleKey: 'order.funds-held-supplier',
+            subjectType: 'Order',
+            subjectId: held.aggregateId,
+            sourceEventId: held.eventId + ':order.funds-held-supplier',
+          });
+          expect(seller.contextData).toEqual({ orderId: held.aggregateId });
+          expect(seller.dedupeKey).not.toBe(intent.dedupeKey);
+          expect(ingest.mock.calls[3]![0].dedupeKey).toBe(seller.dedupeKey);
+          expect(emailTemplateForRule(seller.ruleKey)).toBeUndefined();
+          expectNotDisclosed(
+            { ...seller, sourceStreamSeq: String(seller.sourceStreamSeq) },
+            [buyer, ...financial],
+            { input: payload },
+          );
+        }
       },
     );
 
     it('rejects misrouted or invalid holds before ingest without logging payment details', async () => {
       const { consumer, ingest, logger } = setup();
-      const held = orderFundsHolds[0]!.makeEvent(buyer, supplier);
+      const held = awaitingConfirmation;
       const { payload } = held;
       for (const override of [
+        { eventId: held.eventId + ':order.funds-held-supplier' },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { tenantId: supplier },
         { tenantId: 'ORG-FOREIGN' },
         { producer: 'economic-service' },
@@ -612,11 +645,15 @@ describe('DispatcherConsumer.handle', () => {
         { payload: { ...payload, transactionId: 'PRIVATE-INVALID' } },
         { payload: { ...payload, totalAmountMinor: '1.5' } },
       ]) {
-        await expect(consumer.handle({ ...held, ...override }, retry)).rejects.toBeInstanceOf(
-          PoisonEventError,
-        );
+        await expect(
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...held, ...override }, retry),
+          ),
+        ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await expect(consumer.handle(held, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(
+        runWithContext(marketplaceContext, () => consumer.handle(held, delivery)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(
         logger.lines,
@@ -1073,6 +1110,7 @@ describe('DispatcherConsumer.handle', () => {
 
     it.each([
       { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
+      { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
     ])(
@@ -1107,6 +1145,7 @@ describe('DispatcherConsumer.handle', () => {
 
     const dualReceipts = [
       orderCreated(buyer, supplier),
+      awaitingConfirmation,
       receipt,
       completion,
       orderCancelled(event),

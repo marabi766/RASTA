@@ -94,6 +94,7 @@ describe('in-app deployment scope', () => {
         'order.created',
         'order.created-supplier',
         'order.funds-held',
+        'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
@@ -154,6 +155,8 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'offer.published' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.funds-held' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.funds-held' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.funds-held-supplier' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.funds-held-supplier' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.confirmed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.confirmed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.fulfilled' },
@@ -176,6 +179,7 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved-supplier' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved-supplier' },
+      { ...actor, id: 'NTN_22', ruleKey: 'order.funds-held-supplier' },
       { ...actor, id: 'NTN_21', ruleKey: 'order.completed-supplier' },
       { ...actor, id: 'NTN_20', ruleKey: 'order.dispute-resolved-supplier' },
       { ...actor, id: 'NTN_19', ruleKey: 'order.disputed-supplier' },
@@ -207,7 +211,7 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    const visibleCount = 21;
+    const visibleCount = 22;
     expect(await listPage({ actor, now, limit: visibleCount })).toEqual({
       rows: rows.slice(-visibleCount),
       hasMore: false,
@@ -259,6 +263,10 @@ describe('in-app deployment scope', () => {
     });
     expect(await listPage({ actor, now, limit: 1, ruleKey: 'order.completed-supplier' })).toEqual({
       rows: [{ ...actor, id: 'NTN_21', ruleKey: 'order.completed-supplier' }],
+      hasMore: false,
+    });
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'order.funds-held-supplier' })).toEqual({
+      rows: [{ ...actor, id: 'NTN_22', ruleKey: 'order.funds-held-supplier' }],
       hasMore: false,
     });
     expect(await unreadCount(actor, visibleCount + 1)).toBe(visibleCount);

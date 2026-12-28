@@ -27,6 +27,7 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
+  orderFundsHeld,
   orderFundsHolds,
   orderReceiptConfirmed,
   orderSettlementFailed,
@@ -471,31 +472,42 @@ describe('notification dedupe window', () => {
         });
       const { repository } = dedupeRepository(db, () => start, persist);
       const consumer = partsConsumer(repository);
-      const order = orderFundsHolds[0]!.makeEvent('ORG-ONE', 'ORG-TWO');
+      const order = orderFundsHeld.makeEvent('ORG-ONE', 'ORG-TWO');
       const held = fundsHeld('ORG-ONE', 'TRANSACTION', String(order.payload.transactionId));
-      const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
+      const source = createSystemContext({
+        organizationId: 'ORG-ONE',
+        callerService: order.producer,
+        correlationId: order.correlationId,
+      });
+      const dispatchOrder = (record: EventEnvelope) =>
+        runWithContext(source, () =>
+          consumer.handle(record, { ...marketplaceSource, key: order.aggregateId }),
+        );
       const retry = { ...economicSource, topic: economicSource.topic + '.retry' };
       const stored = db.prepare('SELECT id FROM notification_intent WHERE organization_id = ?');
       await expect(consumer.handle(held, economicSource)).rejects.toBe(unavailable);
       expect(stored.all('ORG-ONE')).toHaveLength(0);
-      await expect(consumer.handle(order, marketplace)).resolves.toBeUndefined();
+      await expect(dispatchOrder(order)).resolves.toBeUndefined();
       await expect(consumer.handle(held, retry)).resolves.toBeUndefined();
-      for (const [event, source] of [
-        [order, marketplace],
-        [held, economicSource],
-      ] as const) {
-        await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
-        await expect(consumer.handle({ ...event, eventId: ulid() }, source)).resolves.toBe(
-          'SKIPPED',
-        );
-      }
+      await expect(dispatchOrder(order)).resolves.toBe('SKIPPED');
+      await expect(dispatchOrder({ ...order, eventId: ulid() })).resolves.toBe('SKIPPED');
+      await expect(consumer.handle(held, economicSource)).resolves.toBe('SKIPPED');
+      await expect(consumer.handle({ ...held, eventId: ulid() }, economicSource)).resolves.toBe(
+        'SKIPPED',
+      );
       expect(stored.all('ORG-ONE')).toHaveLength(2);
+      expect(stored.all('ORG-TWO')).toHaveLength(1);
       const committed = persist.mock.results.filter(({ type }) => type === 'return');
       expect(committed.map(({ value }) => value)).toMatchObject([
         {
           organizationId: 'ORG-ONE',
           ruleKey: 'order.funds-held',
           contextData: { orderId: order.aggregateId, status: 'FUNDS_HELD' },
+        },
+        {
+          organizationId: 'ORG-TWO',
+          ruleKey: 'order.funds-held-supplier',
+          contextData: { orderId: order.aggregateId },
         },
         { organizationId: 'ORG-ONE', ruleKey: 'funds.held', sourceTopic: economicSource.topic },
       ]);
@@ -797,6 +809,7 @@ describe('notification dedupe window', () => {
     ...supplierDecisions,
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
+    'ORDER_FUNDS_HELD',
     'ORDER_CANCELLED',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
@@ -812,6 +825,7 @@ describe('notification dedupe window', () => {
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
+    if (name === 'ORDER_FUNDS_HELD') return orderFundsHeld.makeEvent(buyer, supplier);
     if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
     return supplierTransition(name, { organizationId: supplier });
   }
@@ -868,6 +882,7 @@ describe('notification dedupe window', () => {
       await consumer.start();
       const isOrder =
         name === 'ORDER_CREATED' ||
+        name === 'ORDER_FUNDS_HELD' ||
         name === 'ORDER_CANCELLED' ||
         name === 'ORDER_RECEIPT_CONFIRMED' ||
         name === 'ORDER_COMPLETED';
@@ -900,6 +915,7 @@ describe('notification dedupe window', () => {
       if (isOrder) {
         const ruleKey = {
           ORDER_CREATED: 'order.created',
+          ORDER_FUNDS_HELD: 'order.funds-held',
           ORDER_CANCELLED: 'order.cancelled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
           ORDER_COMPLETED: 'order.completed',
@@ -1914,6 +1930,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی سفارش، جزئیات آن را ببینید.',
     },
     {
+      ruleKey: 'order.funds-held-supplier',
+      envelope: (supplier: string) => orderFundsHeld.makeEvent('ORG-BUYER', supplier),
+      title: 'سفارش قطعات در انتظار تأیید شماست',
+      body: 'جزئیات سفارش را بررسی کنید و در صورت پذیرش، آن را تأیید کنید.',
+    },
+    {
       ruleKey: 'order.disputed-supplier',
       envelope: (supplier: string) => orderDisputes[0]!.makeEvent('ORG-BUYER', supplier),
       title: 'برای سفارش قطعات اختلاف ثبت شد',
@@ -2683,6 +2705,7 @@ describe('provincial notification claims', () => {
         'order.created',
         'order.created-supplier',
         'order.funds-held',
+        'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
@@ -2727,6 +2750,7 @@ describe('provincial notification claims', () => {
         'order.created',
         'order.created-supplier',
         'order.funds-held',
+        'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
