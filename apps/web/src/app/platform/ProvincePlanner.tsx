@@ -94,6 +94,7 @@ interface FileCandidate {
 interface StalePlanReview {
   readonly stage: 'stale';
   readonly fileModules: ReadonlySet<ProvinceModule>;
+  readonly visiting?: ProvinceModule;
 }
 interface EvidenceReview {
   readonly stage: 'evidence';
@@ -198,10 +199,12 @@ function serviceNames(items: readonly ModuleOption[]): Set<string> {
   return new Set(items.flatMap((item) => item.services));
 }
 
+type ModuleRenderer = (item: ModuleOption) => ReactElement;
+
 function changes(
   title: string,
   items: readonly string[] | readonly ModuleOption[],
-  renderModule?: (item: ModuleOption) => ReactElement,
+  renderModule?: ModuleRenderer,
 ): ReactElement | null {
   if (!items.length) return null;
   return (
@@ -223,16 +226,18 @@ function PrerequisiteList({
   options,
   selected,
   missing,
+  renderModule,
 }: {
   options: readonly ModuleOption[];
   selected: ReadonlySet<ProvinceModule>;
   missing: readonly ModuleOption[];
+  renderModule?: ModuleRenderer | undefined;
 }): ReactElement {
   return (
     <ul className="mt-1 list-inside list-disc">
       {missing.map((dep) => (
         <li key={dep.id}>
-          {dep.label} برای{' '}
+          {renderModule?.(dep) ?? dep.label} برای{' '}
           {options
             .filter((item) => selected.has(item.id) && item.requires.includes(dep.id))
             .map((item) => item.label)
@@ -243,18 +248,31 @@ function PrerequisiteList({
   );
 }
 
-function StalePlanResult({
+function compareStalePlan(
+  options: readonly ModuleOption[],
+  fileModules: ReadonlySet<ProvinceModule>,
+  draft: ReadonlySet<ProvinceModule>,
+) {
+  const plan = compare(options, fileModules);
+  return {
+    ...plan,
+    completeCatalog: plan.valid || compare(options, plan.closure).valid,
+    remaining: modulesOnlyIn(options, fileModules, draft),
+    // An extra prerequisite satisfies the current catalog even if the old file omitted it.
+    extra: modulesOnlyIn(options, draft, plan.closure),
+    outstanding: plan.missing.filter((item) => !draft.has(item.id)),
+  };
+}
+
+function StalePlanWarning({
   options,
-  fileModules,
-  draft,
+  comparison,
 }: {
   options: readonly ModuleOption[];
-  fileModules: ReadonlySet<ProvinceModule>;
-  draft: ReadonlySet<ProvinceModule>;
+  comparison: ReturnType<typeof compareStalePlan>;
 }): ReactElement {
-  const { added, removed, changed, closure, missing, valid } = compare(options, fileModules);
-  const completeCatalog = valid || compare(options, closure).valid;
-  const warning = (
+  const { added, removed, changed, closure, missing, completeCatalog } = comparison;
+  return (
     <Alert tone="warning" className="mt-3" title="طرح با نمایهٔ فعلی این استان هم‌خوان نیست.">
       <p>
         این فایل قابل اعمال نیست و پیش‌نویس شما را تغییر نمی‌دهد. برای ساخت طرح تازه، ماژول‌های
@@ -277,36 +295,49 @@ function StalePlanResult({
       {!completeCatalog && <p>{reviewMessages.incomplete}</p>}
     </Alert>
   );
+}
 
-  // An extra prerequisite satisfies the current catalog even if the old file omitted it.
-  const remaining = modulesOnlyIn(options, fileModules, draft);
-  const extra = modulesOnlyIn(options, draft, closure);
-  const outstanding = missing.filter((item) => !draft.has(item.id));
+function StaleDraftResult({
+  panelId,
+  options,
+  comparison,
+  link,
+}: {
+  panelId: string;
+  options: readonly ModuleOption[];
+  comparison: ReturnType<typeof compareStalePlan>;
+  link: ModuleRenderer | undefined;
+}): ReactElement {
+  const { remaining, extra, outstanding, closure, completeCatalog } = comparison;
+  const hasDifferences = remaining.length + extra.length + outstanding.length > 0;
   return (
-    <>
-      {warning}
-      <DraftComparison title="مقایسهٔ پیش‌نویس با فایل ناسازگار">
-        {remaining.length + extra.length > 0 && (
-          <dl>
-            {changes('ماژول‌های فایل که در پیش‌نویس نیستند', remaining)}
-            {changes('ماژول‌های پیش‌نویس خارج از فایل و پیش‌نیازهای آن', extra)}
-          </dl>
-        )}
-        {outstanding.length > 0 && (
-          <>
-            <p className="font-medium">پیش‌نیازهای باقی‌مانده برای ماژول‌های فایل</p>
-            <PrerequisiteList options={options} selected={closure} missing={outstanding} />
-          </>
-        )}
-        {remaining.length + extra.length + outstanding.length === 0 && (
-          <p>
-            {completeCatalog
-              ? 'پیش‌نویس با ماژول‌های فایل و پیش‌نیازهای فعلی آن‌ها یکسان است. فایل همچنان قابل اعمال نیست.'
-              : 'به‌دلیل نبود برخی پیش‌نیازها در فهرست، مقایسه کامل نیست.'}
-          </p>
-        )}
-      </DraftComparison>
-    </>
+    <DraftComparison id={panelId + '-stale'} title="مقایسهٔ پیش‌نویس با فایل ناسازگار">
+      {link && hasDifferences && <DraftNavigationHint />}
+      {remaining.length + extra.length > 0 && (
+        <dl>
+          {changes('ماژول‌های فایل که در پیش‌نویس نیستند', remaining, link)}
+          {changes('ماژول‌های پیش‌نویس خارج از فایل و پیش‌نیازهای آن', extra, link)}
+        </dl>
+      )}
+      {outstanding.length > 0 && (
+        <>
+          <p className="font-medium">پیش‌نیازهای باقی‌مانده برای ماژول‌های فایل</p>
+          <PrerequisiteList
+            options={options}
+            selected={closure}
+            missing={outstanding}
+            renderModule={link}
+          />
+        </>
+      )}
+      {!hasDifferences && (
+        <p>
+          {completeCatalog
+            ? 'پیش‌نویس با ماژول‌های فایل و پیش‌نیازهای فعلی آن‌ها یکسان است. فایل همچنان قابل اعمال نیست.'
+            : 'به‌دلیل نبود برخی پیش‌نیازها در فهرست، مقایسه کامل نیست.'}
+        </p>
+      )}
+    </DraftComparison>
   );
 }
 
@@ -362,7 +393,7 @@ function DraftComparison({
   title,
   children,
 }: {
-  id?: string;
+  id: string;
   title: string;
   children: ReactNode;
 }): ReactElement {
@@ -370,9 +401,9 @@ function DraftComparison({
   return (
     <section
       id={id}
-      tabIndex={id ? -1 : undefined}
+      tabIndex={-1}
       aria-labelledby={titleId}
-      className="mt-3 rounded-lg bg-surface-sunken p-4 text-sm leading-7 text-content focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
+      className="mt-3 min-w-0 rounded-lg bg-surface-sunken p-4 text-sm leading-7 text-content focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus lg:col-span-2"
     >
       <h3 id={titleId} className="font-semibold">
         {title}
@@ -410,24 +441,26 @@ function PlannerLink({
   );
 }
 
+function DraftNavigationHint(): ReactElement {
+  return (
+    <p className="text-content-muted">
+      برای رفتن به گزینهٔ هر ماژول در پیش‌نویس، نام آن را انتخاب کنید. این کار انتخاب‌ها را تغییر
+      نمی‌دهد.
+    </p>
+  );
+}
+
 function DraftEvidenceResult({
   panelId,
-  onVisit,
+  link,
   difference,
   pendingRemoval,
 }: {
   panelId: string;
-  onVisit: ((id: ProvinceModule) => void) | undefined;
+  link: ModuleRenderer | undefined;
   difference: ReturnType<typeof selectionChanges> | null;
   pendingRemoval: boolean;
 }): ReactElement {
-  const link = onVisit
-    ? (item: ModuleOption): ReactElement => (
-        <PlannerLink targetId={panelId + '-' + item.id} onFollow={() => onVisit(item.id)}>
-          {item.label}
-        </PlannerLink>
-      )
-    : undefined;
   return (
     <DraftComparison id={panelId + '-evidence'} title="مقایسهٔ پیش‌نویس با مقصد طرح">
       {!difference ? (
@@ -438,12 +471,7 @@ function DraftEvidenceResult({
         </p>
       ) : difference.changed ? (
         <>
-          {link && (
-            <p className="text-content-muted">
-              برای رفتن به گزینهٔ هر ماژول در پیش‌نویس، نام آن را انتخاب کنید. این کار انتخاب‌ها را
-              تغییر نمی‌دهد.
-            </p>
-          )}
+          {link && <DraftNavigationHint />}
           <dl>
             {changes('ماژول‌های مقصد که در پیش‌نویس نیستند', difference.added, link)}
             {changes('ماژول‌های پیش‌نویس خارج از طرح', difference.removed, link)}
@@ -522,9 +550,9 @@ export function ProvincePlanner({
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
+  const stale = checkedFile?.stage === 'stale' ? checkedFile : null;
+  const staleComparison = stale ? compareStalePlan(options, stale.fileModules, selected) : null;
   const evidence = checkedFile?.stage === 'evidence' ? checkedFile : null;
-  // A match on just the fingerprint or just the module list is contradictory.
-  const canVisit = evidence && evidence.digestMatches === matchesActiveModules(evidence);
   const candidate =
     checkedFile?.stage === 'original' ||
     checkedFile?.stage === 'missing' ||
@@ -543,6 +571,19 @@ export function ProvincePlanner({
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
   const helpId = useId();
+  // A match on just the fingerprint or just the module list is contradictory.
+  const navigable =
+    evidence && evidence.digestMatches === matchesActiveModules(evidence) ? evidence : stale;
+  const linkToControl = navigable
+    ? (item: ModuleOption): ReactElement => (
+        <PlannerLink
+          targetId={panelId + '-' + item.id}
+          onFollow={() => setReview({ ...navigable, visiting: item.id })}
+        >
+          {item.label}
+        </PlannerLink>
+      )
+    : undefined;
   const proposed = removal?.remaining ?? selected;
   const plan = compare(options, proposed);
   const { missing, nextServices, changed, valid } = plan;
@@ -571,7 +612,7 @@ export function ProvincePlanner({
   }
 
   function clearReviewForDraftChange(): void {
-    if (checkedFile?.stage !== 'stale' && !evidence) clearReview();
+    if (!stale && !evidence) clearReview();
   }
 
   function discardFile(): void {
@@ -726,12 +767,8 @@ export function ProvincePlanner({
                   {reviewMessages[review]}
                 </p>
               )}
-              {checkedFile?.stage === 'stale' && (
-                <StalePlanResult
-                  options={options}
-                  fileModules={checkedFile.fileModules}
-                  draft={selected}
-                />
+              {staleComparison && (
+                <StalePlanWarning options={options} comparison={staleComparison} />
               )}
               {evidence && (
                 <>
@@ -739,9 +776,7 @@ export function ProvincePlanner({
                   <DraftEvidenceResult
                     panelId={panelId}
                     pendingRemoval={removal !== null}
-                    onVisit={
-                      canVisit ? (visiting) => setReview({ ...evidence, visiting }) : undefined
-                    }
+                    link={linkToControl}
                     difference={
                       validatedDraft
                         ? selectionChanges(options, validatedDraft, evidence.targetModules)
@@ -837,6 +872,14 @@ export function ProvincePlanner({
                 </div>
               )}
             </section>
+            {staleComparison && (
+              <StaleDraftResult
+                panelId={panelId}
+                options={options}
+                comparison={staleComparison}
+                link={staleComparison.completeCatalog && !removal ? linkToControl : undefined}
+              />
+            )}
             <fieldset className="min-w-0" aria-describedby={helpId}>
               <legend className="font-semibold text-content">ماژول‌های پیشنهادی</legend>
               <p className="mb-3 mt-1 text-sm leading-6 text-content-muted" id={helpId}>
@@ -890,6 +933,16 @@ export function ProvincePlanner({
                 return (
                   <Fragment key={item.id}>
                     {control}
+                    {stale?.visiting === item.id && (
+                      <PlannerLink
+                        targetId={panelId + '-stale'}
+                        onFollow={() =>
+                          setReview({ stage: 'stale', fileModules: stale.fileModules })
+                        }
+                      >
+                        بازگشت به مقایسهٔ پیش‌نویس با فایل ناسازگار
+                      </PlannerLink>
+                    )}
                     {evidence?.visiting === item.id && (
                       <PlannerLink targetId={panelId + '-evidence'}>
                         بازگشت به مقایسهٔ پیش‌نویس با مقصد طرح
