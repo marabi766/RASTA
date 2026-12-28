@@ -12,6 +12,29 @@ const returnLabel = 'بازگشت به تأیید بستن استعلام';
 const closeButton = (): HTMLElement => screen.getByRole('button', { name: 'بستن استعلام' });
 const checkButton = (): HTMLElement => screen.getByRole('button', { name: 'بررسی وضعیت استعلام' });
 
+it('loads the confirmed document once and retains a link without a second close control', async () => {
+  const previous = window.location.href;
+  try {
+    const detailHref = '#closed-document';
+    const submit = jest
+      .mocked(submitRfqClose)
+      .mockResolvedValueOnce({ kind: 'CLOSED', detailHref });
+    render(<RfqCloseForm csrfToken="csrf" baseline="sample-baseline" />);
+    fireEvent.click(closeButton());
+    expect(await screen.findByRole('link', { name: 'مشاهدهٔ استعلام' })).toHaveAttribute(
+      'href',
+      detailHref,
+    );
+    expect(window.location.hash).toBe(detailHref);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0]?.[2]).toBe('document');
+    expect(checkRfqClose).not.toHaveBeenCalled();
+  } finally {
+    window.history.replaceState(null, '', previous);
+  }
+});
+
 it('requires a new confirmation after a lost reply and consumes the published read only once', async () => {
   const submit = jest
     .mocked(submitRfqClose)

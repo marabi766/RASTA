@@ -269,6 +269,23 @@ it.each([
   expect(JSON.stringify(state)).not.toContain(privateText);
 });
 
+it('returns only the signed buyer destination after a confirmed document close', async () => {
+  session.mockResolvedValue(buyer);
+  const form = await closeForm();
+  form.set('id', 'RFQ-2');
+  form.set('detailHref', '/wrong-buyer-context');
+  answer(closed);
+  const receipt = await submitRfqClose(null, form, 'document');
+  expect(receipt).toStrictEqual({
+    kind: 'CLOSED',
+    detailHref: '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+  });
+  const duplicate = await submitRfqClose(receipt, form, 'document');
+  expect(duplicate.kind).toBe('RELOAD');
+  expect(duplicate).not.toHaveProperty('detailHref');
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
 it('does not confirm a gateway timeout or disclose its response body', async () => {
   const form = await closeForm();
   answer({ message: privateText }, 504);
