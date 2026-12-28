@@ -101,6 +101,7 @@ import { previewPurchasePointsBreakdown } from './purchase-preview';
 import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import {
+  readOwnedPendingReversals,
   readOwnedPostedReversals,
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
@@ -158,6 +159,13 @@ export interface PostedPurchaseReversals extends RewardOwner {
 }
 export interface UnpostedPurchaseReversals extends RewardOwner {
   items: (EvaluationKey & Extract<OwnedPurchaseByReversal, { grantId: null }>)[];
+  nextCursor?: string;
+}
+export interface PendingPurchaseReversals extends RewardOwner {
+  items: (
+    | Extract<PendingPurchaseByReversal, { grantId: string }>
+    | (EvaluationKey & Extract<PendingPurchaseByReversal, { grantId: null }>)
+  )[];
   nextCursor?: string;
 }
 export type PurchaseReversalLookup = RewardOwner &
@@ -366,8 +374,15 @@ function postedReservationDifferences(
 type OutstandingStatus = MyRewardsQuery['outstandingStatus'];
 const UNPOSTED_REVERSALS = 'unpostedReversals';
 const POSTED_REVERSALS = 'postedReversals';
-type ReversalCursorScope = typeof UNPOSTED_REVERSALS | typeof POSTED_REVERSALS;
+const PENDING_REVERSALS = 'pendingReversals';
+type ReversalCursorScope =
+  typeof UNPOSTED_REVERSALS | typeof POSTED_REVERSALS | typeof PENDING_REVERSALS;
 type EvaluationCursorScope = OutstandingStatus | ReversalCursorScope;
+const reversalViews = new Map<EvaluationCursorScope, string>([
+  [UNPOSTED_REVERSALS, 'unposted'],
+  [POSTED_REVERSALS, 'posted'],
+  [PENDING_REVERSALS, 'pending'],
+]);
 
 // An opaque discriminator for simultaneous decisions, never an authorization credential.
 function evaluationReference(
@@ -459,10 +474,10 @@ async function evaluationBoundary(
   });
   const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data, cursorScope));
   if (!anchor) {
-    const reversals = cursorScope === UNPOSTED_REVERSALS || cursorScope === POSTED_REVERSALS;
-    const path = reversals ? 'cursor' : 'outstandingCursor';
-    const message = reversals
-      ? `Invalid ${cursorScope === POSTED_REVERSALS ? 'posted' : 'unposted'} reversal cursor`
+    const view = reversalViews.get(cursorScope);
+    const path = view ? 'cursor' : 'outstandingCursor';
+    const message = view
+      ? `Invalid ${view} reversal cursor`
       : 'Invalid outstanding purchase cursor';
     throw RastaError.validation([{ path, message }], message);
   }
@@ -2379,6 +2394,32 @@ export class RewardService {
         };
       },
       { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async listPendingPurchaseReversals(
+    limit: number,
+    cursor?: string,
+  ): Promise<PendingPurchaseReversals> {
+    return this.purchaseReversalPage(
+      limit,
+      cursor,
+      PENDING_REVERSALS,
+      readOwnedPendingReversals,
+      (
+        { grantId, evaluatedAt, sourceReference },
+        owner,
+      ): PendingPurchaseReversals['items'][number] => {
+        const reversal = { status: 'PENDING', hasPendingCase: true } as const;
+        if (grantId !== null) return { grantId, reversal };
+        return {
+          grantId,
+          evaluation: 'EVALUATED',
+          evaluatedAt: evaluatedAt.toISOString(),
+          evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+          reversal,
+        };
+      },
     );
   }
 

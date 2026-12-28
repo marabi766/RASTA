@@ -141,8 +141,9 @@ const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
   ((status = 'REVERSED' AND "fullyReversed")
     OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
 const hasPendingSibling = Prisma.sql`('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases))`;
-const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
-  OR ${appliedCoverage}`;
+const settledWithoutApplication = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))`;
+const settledOrApplied = Prisma.sql`${settledWithoutApplication} OR ${appliedCoverage}`;
+const pendingOnly = Prisma.sql`${settledWithoutApplication} AND ${hasPendingSibling}`;
 
 const pendingQuery = worklistQuery.extend({
   postedGrantsOnly: z.boolean().optional(),
@@ -476,6 +477,16 @@ function casePage<T extends { reversalId: string }>(
   return rows.length > limit && last ? { items, nextCursor: last.reversalId } : { items };
 }
 
+// The transaction and settlement amounts must match in candidates. Validate
+// every pending sibling in discovery just as we would an exact reference.
+const validCaseAmounts = Prisma.sql`CASE r.status
+  WHEN 'OPEN' THEN r.gross_minor IS NULL AND r.commission_minor IS NULL AND r.net_minor IS NULL
+  WHEN 'PROPOSED' THEN r.gross_minor > 0 AND r.commission_minor >= 0 AND r.net_minor >= 0
+    AND r.gross_minor = r.commission_minor::numeric + r.net_minor
+    AND r.commission_minor <= t.commission_amount_minor AND r.net_minor <= t.net_amount_minor
+  WHEN 'APPLIED' THEN TRUE
+  ELSE FALSE END`;
+
 /** Count ambiguity before filtering a detail lookup. For discovery, use a
  * semi-join so matching siblings never multiply settlements or applied sums.
  * Both paths check all sibling journals and exact amounts in the same snapshot.
@@ -484,7 +495,7 @@ function verifiedPurchases(
   organizationId: string,
   lookup:
     | (SnapshotLookup & { caseView?: 'applied' | 'pending' })
-    | { reservation: true; caseView: 'applied' }
+    | { reservation: true; caseView: 'applied' | 'pending' }
     | { reversalId: string }
     | { cursor: string | undefined; view: 'applied' }
     | { cursor: string | undefined; view: 'pending'; postedGrantsOnly: boolean | undefined },
@@ -503,18 +514,8 @@ function verifiedPurchases(
                gross_minor, commission_minor, net_minor
         FROM settlement_reversal
         WHERE organization_id = ${organizationId} AND id = ${lookup.reversalId}
-      ) target ON target.transaction_id = t.id AND target.settlement_id = s.id
-       AND target.matches = 1
-       AND CASE target.status
-         WHEN 'OPEN' THEN target.gross_minor IS NULL AND target.commission_minor IS NULL
-                          AND target.net_minor IS NULL
-         WHEN 'PROPOSED' THEN target.gross_minor > 0 AND target.commission_minor >= 0
-                          AND target.net_minor >= 0
-                          AND target.gross_minor = target.commission_minor::numeric + target.net_minor
-                          AND target.commission_minor <= s.commission_amount_minor
-                          AND target.net_minor <= s.net_amount_minor
-         WHEN 'APPLIED' THEN TRUE
-         ELSE FALSE END`
+      ) r ON r.transaction_id = t.id AND r.settlement_id = s.id
+       AND r.matches = 1 AND ${validCaseAmounts}`
     : Prisma.empty;
   const validIds = Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}`;
   let selection: Prisma.Sql;
@@ -553,7 +554,7 @@ function verifiedPurchases(
     WITH candidates AS (
       SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
              s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
-             ${exact ? Prisma.sql`, target.id AS reversal_id, target.status::text AS case_status` : Prisma.empty}
+             ${exact ? Prisma.sql`, r.id AS reversal_id, r.status::text AS case_status` : Prisma.empty}
              ${detail ? Prisma.sql`, count(*) OVER () AS matches` : Prisma.empty}
       FROM "transaction" t
       JOIN settlement s ON s.transaction_id = t.id
@@ -591,6 +592,11 @@ function verifiedPurchases(
          WHERE r.organization_id = ${organizationId}
            AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
         HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
+           ${
+             'reservation' in lookup && lookup.caseView === 'pending'
+               ? Prisma.sql`AND bool_and((r.status = 'REJECTED' OR ${validCaseAmounts}) IS TRUE)`
+               : Prisma.empty
+           }
            ${
              exact || (detail && lookup.caseView)
                ? Prisma.sql`AND count(*) FILTER (WHERE ${caseScope}) =
@@ -747,21 +753,31 @@ function postedPurchaseGrants(organizationId: string): Prisma.Sql {
 
 // Collapse siblings before the page limit. An applied refund can have no
 // recorded point offset, so eligibility never requires a compensation row.
-function postedPurchaseEvidence(organizationId: string): Prisma.Sql {
-  return Prisma.sql`CROSS JOIN LATERAL (
-    SELECT jsonb_agg(jsonb_build_object(
+function postedPurchaseEvidence(organizationId: string, view: 'posted' | 'pending'): Prisma.Sql {
+  const projection =
+    view === 'pending'
+      ? Prisma.sql`(array_agg(g.id ORDER BY g.granted_at DESC, g.id DESC))[1] AS "grantId"`
+      : Prisma.sql`jsonb_agg(jsonb_build_object(
              'grantId', g.id, 'points', g.points, 'compensationPoints', g.compensation_points
-           ) ORDER BY g.granted_at DESC, g.id DESC) AS grants
+           ) ORDER BY g.granted_at DESC, g.id DESC) AS grants`;
+  // Only a genuinely unposted source may return a null grant anchor.
+  const beforePosting =
+    view === 'pending'
+      ? Prisma.sql`OR (count(*) = 0 AND ${completeUnpostedReservation(organizationId)})`
+      : Prisma.empty;
+  return Prisma.sql`CROSS JOIN LATERAL (
+    SELECT ${projection}
     FROM (${postedPurchaseGrants(organizationId)}) g
-    HAVING count(*) = max(g.grant_count)
+    HAVING (count(*) = max(g.grant_count)
        AND count(DISTINCT g.rule_id) = count(*) AND count(DISTINCT g.id) = count(*)
        AND bool_and((g.id COLLATE "C" ~ ${grantPattern} AND g.rule_id COLLATE "C" ~ ${frozenRulePattern}
             AND g.points <= ${createRewardRuleSchema.shape.points.maxValue} AND g.granted_at IS NOT NULL
-            AND (g.compensation_points IS NULL OR g.compensation_points >= -g.points)) IS TRUE)
+            AND (g.compensation_points IS NULL OR g.compensation_points >= -g.points)) IS TRUE))
+       ${beforePosting}
   ) posted`;
 }
 
-type ReversalView = 'unposted' | 'posted';
+type ReversalView = 'unposted' | 'posted' | 'pending';
 
 // Evaluate the same complete order evidence for detail and discovery. Each
 // source contributes at most one row, independent of rule and sibling counts.
@@ -770,17 +786,23 @@ function ownedEvaluationReversals(
   userId: string,
   view: ReversalView,
 ): Prisma.Sql {
+  const caseView = view === 'pending' ? 'pending' : 'applied';
+  const fields = {
+    pending: Prisma.sql`, posted."grantId"`,
+    posted: Prisma.sql`, posted.grants`,
+    unposted: Prisma.empty,
+  };
   return Prisma.sql`
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            e.source_reference AS "sourceReference", e.evaluated_at AS "evaluatedAt",
            t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
-           ${view === 'posted' ? Prisma.sql`, posted.grants` : Prisma.empty}
+           ${fields[view]}
     FROM reward_source_evaluation e
     CROSS JOIN LATERAL (
-      ${verifiedPurchases(organizationId, { reservation: true, caseView: 'applied' })}
-      SELECT * FROM verified WHERE ${appliedCoverage}
+      ${verifiedPurchases(organizationId, { reservation: true, caseView })}
+      SELECT * FROM verified WHERE ${view === 'pending' ? pendingOnly : appliedCoverage}
     ) t
-    ${view === 'posted' ? postedPurchaseEvidence(organizationId) : Prisma.empty}
+    ${view === 'unposted' ? Prisma.empty : postedPurchaseEvidence(organizationId, view)}
     WHERE ${purchaseEvaluation(organizationId)} AND e.subject_user_id = ${userId}
       AND e.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}
       AND ${noOtherSettlement(organizationId)}
@@ -791,6 +813,12 @@ function ownedEvaluationReversals(
 const ownedReservationRow = ownedAppliedReversal.extend({
   sourceReference: orderIdSchema,
   evaluatedAt: z.date(),
+});
+
+const ownedPendingRow = ownedReservationRow.extend({
+  grantId: grantIdSchema.nullable(),
+  fullyReversed: z.literal(false),
+  hasPendingCase: z.literal(true),
 });
 
 const ownedPostedRow = ownedReservationRow.extend({
@@ -839,6 +867,19 @@ async function readOwnedReversalRows<T extends z.infer<typeof ownedReservationRo
   )
     throw RastaError.forbidden();
   return result.data;
+}
+
+export async function readOwnedPendingReversals(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  limit: number,
+  boundary: Prisma.Sql,
+): Promise<Pick<z.infer<typeof ownedPendingRow>, 'sourceReference' | 'evaluatedAt' | 'grantId'>[]> {
+  const rows = await readOwnedReversalRows(db, limit, boundary, 'pending', ownedPendingRow);
+  return rows.map(({ sourceReference, evaluatedAt, grantId }) => ({
+    sourceReference,
+    evaluatedAt,
+    grantId,
+  }));
 }
 
 export async function readOwnedReservationReversals(

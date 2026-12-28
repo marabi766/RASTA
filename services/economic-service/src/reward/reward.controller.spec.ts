@@ -2677,6 +2677,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
       await admin.get(root + '/me/purchase/reversals/unposted'),
       await admin.get(root + '/me/purchase/reversals/posted'),
+      await admin.get(root + '/me/purchase/reversals/pending'),
       await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
       await admin
         .post(root + '/me/purchase/reversals')
@@ -3726,6 +3727,75 @@ describe('reward module selection', () => {
 
     const postedPath = reversalsPath + '/posted';
     const postedRow = { ...unpostedRow, grants: [reversedGrant] };
+    const pendingPath = reversalsPath + '/pending';
+    const pendingRow = {
+      ...unpostedRow,
+      caseStatus: 'OPEN',
+      fullyReversed: false,
+      hasPendingCase: true,
+    };
+
+    it('pages pending purchases privately across pre-grant and posted cases without a case ID', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue, run } = harness;
+      const head = { ...pendingRow, sourceReference: 'ORD_' + '2'.repeat(26) };
+      const tail = { ...pendingRow, grantId, caseStatus: 'PROPOSED', points: 15 };
+      const read = () => api('driver').get(pendingPath).query({ limit: 1 });
+      tx.$queryRaw.mockResolvedValue([head, tail]);
+      const first = await read().expect(200);
+      expect(first.headers['cache-control']).toBe('private, no-store');
+      const reversal = { status: 'PENDING', hasPendingCase: true };
+      expect(first.body).toStrictEqual({
+        ...owner,
+        items: [
+          {
+            evaluatedAt: at.toISOString(),
+            evaluationRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+            grantId: null,
+            evaluation: 'EVALUATED',
+            reversal,
+          },
+        ],
+        nextCursor: expect.stringMatching(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/),
+      });
+      await read().expect(200, first.body);
+      const cursor: string = first.body.nextCursor;
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue([
+        {
+          ...frozenSource,
+          sourceReference: head.sourceReference,
+          evaluatedAt: at,
+          ruleIds: head.ruleIds,
+        },
+      ]);
+      await api('driver').get(unpostedPath).query({ cursor }).expect(400);
+      await api('driver').get(postedPath).query({ cursor }).expect(400);
+      await api('operator').get(pendingPath).query({ cursor }).expect(400);
+      tx.$queryRaw.mockResolvedValue([tail]);
+      await read()
+        .query({ cursor })
+        .expect(200, { ...owner, items: [{ grantId, reversal }] });
+      expect(tx.$queryRaw.mock.calls[2]?.[0].values.slice(-3)).toEqual([
+        at,
+        head.sourceReference,
+        2,
+      ]);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('refuses inconsistent pending evidence even on the next purchase', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      for (const invalid of [
+        { fullyReversed: true },
+        { hasPendingCase: false },
+        { grantId: reversalId },
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce([pendingRow, { ...pendingRow, ...invalid }]);
+        await api('driver').get(pendingPath).query({ limit: 1 }).expect(403);
+      }
+    });
 
     it('pages posted purchases with all sibling grants, including a partial refund without offsets', async () => {
       harness = await start(profile('rewards'));
@@ -3817,12 +3887,15 @@ describe('reward module selection', () => {
       }
     });
 
-    it.each([unpostedPath, postedPath])(
+    it.each([
+      [unpostedPath, unpostedRow],
+      [postedPath, postedRow],
+      [pendingPath, pendingRow],
+    ] as const)(
       'denies mixed owner evidence including a foreign lookahead row on %s',
-      async (path) => {
+      async (path, row) => {
         harness = await start(profile('rewards'));
         const { api, tx } = harness;
-        const row = path === postedPath ? postedRow : unpostedRow;
         for (const rows of [
           [{ ...row, userId: 'USR_peer' }],
           [row, { ...row, organizationId: tenantB }],
@@ -3834,7 +3907,7 @@ describe('reward module selection', () => {
       },
     );
 
-    it.each([unpostedPath, postedPath])(
+    it.each([unpostedPath, postedPath, pendingPath])(
       'requires an enabled, identified purchase reader and bounded discovery parameters on %s',
       async (path) => {
         harness = await start(profile('rewards'));

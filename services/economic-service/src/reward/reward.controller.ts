@@ -63,6 +63,7 @@ import {
   type PurchaseLookup,
   type PurchaseReversalLookup,
   type PurchaseReversals,
+  type PendingPurchaseReversals,
   type PostedPurchaseReversals,
   type UnpostedPurchaseReversals,
   type PurchaseSummary,
@@ -288,7 +289,58 @@ const reversalPageCursor = {
   description: 'Opaque nextCursor from the previous page for this owner.',
 };
 
-function reversalPageResponse(view: 'posted' | 'unposted'): ApiResponseOptions {
+const pendingReversalSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'hasPendingCase'],
+  properties: {
+    status: { type: 'string', enum: ['PENDING'] },
+    hasPendingCase: { type: 'boolean', enum: [true] },
+  },
+};
+
+const postedGrantId = { type: 'string', description: 'Newest posted grant for purchase detail.' };
+const unpostedReversalItem = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['evaluatedAt', 'evaluationRef', 'grantId', 'evaluation', 'reversal'],
+  properties: {
+    evaluatedAt: { type: 'string', format: 'date-time' },
+    evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    grantId: { type: 'string', nullable: true, description: 'Always null before posting.' },
+    evaluation: { type: 'string', enum: ['EVALUATED'] },
+    reversal: appliedReversalSchema,
+  },
+};
+const reversalPageItems = {
+  posted: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['grantId', 'reversal', 'grants'],
+    properties: {
+      grantId: postedGrantId,
+      reversal: appliedReversalSchema,
+      grants: reversalGrantsSchema,
+    },
+  },
+  unposted: unpostedReversalItem,
+  pending: {
+    oneOf: [
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['grantId', 'reversal'],
+        properties: { grantId: postedGrantId, reversal: pendingReversalSchema },
+      },
+      {
+        ...unpostedReversalItem,
+        properties: { ...unpostedReversalItem.properties, reversal: pendingReversalSchema },
+      },
+    ],
+  },
+};
+
+function reversalPageResponse(view: keyof typeof reversalPageItems): ApiResponseOptions {
   return {
     schema: {
       type: 'object',
@@ -300,37 +352,7 @@ function reversalPageResponse(view: 'posted' | 'unposted'): ApiResponseOptions {
         items: {
           type: 'array',
           maxItems: MAX_PURCHASE_REVERSALS,
-          items:
-            view === 'posted'
-              ? {
-                  type: 'object',
-                  additionalProperties: false,
-                  required: ['grantId', 'reversal', 'grants'],
-                  properties: {
-                    grantId: {
-                      type: 'string',
-                      description: 'Newest posted grant for purchase detail.',
-                    },
-                    reversal: appliedReversalSchema,
-                    grants: reversalGrantsSchema,
-                  },
-                }
-              : {
-                  type: 'object',
-                  additionalProperties: false,
-                  required: ['evaluatedAt', 'evaluationRef', 'grantId', 'evaluation', 'reversal'],
-                  properties: {
-                    evaluatedAt: { type: 'string', format: 'date-time' },
-                    evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-                    grantId: {
-                      type: 'string',
-                      nullable: true,
-                      description: 'Always null before posting.',
-                    },
-                    evaluation: { type: 'string', enum: ['EVALUATED'] },
-                    reversal: appliedReversalSchema,
-                  },
-                },
+          items: reversalPageItems[view],
         },
         nextCursor: { type: 'string' },
       },
@@ -972,6 +994,28 @@ export class RewardController {
     return result;
   }
 
+  @Get('me/purchase/reversals/pending')
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'List my purchases with pending reversals and no applied refund',
+    description:
+      'One purchase per entry, newest evaluation first. Use grantId for purchase detail or evaluatedAt and evaluationRef before posting. Purchases with an applied case stay in applied history. This read never awards or deducts points.',
+  })
+  @ApiQuery(reversalPageLimit)
+  @ApiQuery(reversalPageCursor)
+  @ApiOkResponse(reversalPageResponse('pending'))
+  @ApiBadRequestResponse({ description: 'Invalid limit, cursor or unexpected query fields.' })
+  async listPendingPurchaseReversals(
+    @Query(zodPipe(reversalPageQuery)) query: z.infer<typeof reversalPageQuery>,
+  ): Promise<PendingPurchaseReversals> {
+    this.assertAccess();
+    const result = await this.rewards.listPendingPurchaseReversals(query.limit, query.cursor);
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
   @Get('me/purchase/reversals/unposted')
   @Header('Cache-Control', 'private, no-store')
   @RequirePlatformUserId()
@@ -1064,20 +1108,7 @@ export class RewardController {
           enum: ['EVALUATED'],
           description: 'Only for a verified unposted reservation with includeUnposted=true.',
         },
-        reversal: {
-          oneOf: [
-            appliedReversalSchema,
-            {
-              type: 'object',
-              additionalProperties: false,
-              required: ['status', 'hasPendingCase'],
-              properties: {
-                status: { type: 'string', enum: ['PENDING'] },
-                hasPendingCase: { type: 'boolean', enum: [true] },
-              },
-            },
-          ],
-        },
+        reversal: { oneOf: [appliedReversalSchema, pendingReversalSchema] },
         grants: reversalGrantsSchema,
       },
     },
