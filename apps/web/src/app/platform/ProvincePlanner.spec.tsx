@@ -558,7 +558,7 @@ const incomplete = JSON.stringify({ ...plan, modules: ['rfq'] });
 const limit = 4096;
 
 // Hold only the first read, then let the browser finish it after a newer action.
-function pickPendingFile(contents = raw): () => Promise<void> {
+function holdFileRead(start: () => void): () => Promise<void> {
   let resume!: () => Promise<void>;
   jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
     this: FileReader,
@@ -570,8 +570,12 @@ function pickPendingFile(contents = raw): () => Promise<void> {
         this.readAsArrayBuffer(part);
       });
   });
-  pick(file(contents));
+  start();
   return resume;
+}
+
+function pickPendingFile(contents = raw): () => Promise<void> {
+  return holdFileRead(() => pick(file(contents)));
 }
 
 const targetModules: ProvinceModule[] = ['parts', 'procurement', 'rfq'];
@@ -1778,6 +1782,101 @@ it('discards or invalidates correction previews without losing the previous undo
   expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
 });
 
+const retryReadName = 'تلاش دوباره برای خواندن فایل طرح';
+
+async function pickWithReadFailure(contents: string): Promise<HTMLElement> {
+  const selected = file(contents);
+  jest.spyOn(selected, 'slice').mockImplementationOnce(() => {
+    throw new Error('private-error');
+  });
+  pick(selected);
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('خواندن فایل ممکن نشد');
+  expect(preview()).toBeNull();
+  return fileReview().getByRole('button', { name: retryReadName });
+}
+
+it('validates the same local file on retry and keeps the draft until confirmed replacement', async () => {
+  const { container } = boot(['insurance']);
+  await expectLocalOnly(async () => {
+    const draft = JSON.stringify({ ...plan, modules: ['inventory'] });
+    const incoming = JSON.stringify({ ...plan, modules: targetModules });
+    await applyFile(draft);
+    const retry = await pickWithReadFailure(incoming);
+    expect(container.innerHTML).not.toContain('private');
+    expect(download()).toBe(draft);
+    expect(undo()).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+
+    fireEvent.click(retry);
+    expect(picker()).toHaveFocus();
+    expect(fileReview().queryByRole('button', { name: retryReadName })).toBeNull();
+    const apply = await fileReview().findByRole('button', { name: 'پیش‌نمایش طرح فایل' });
+    expect(fileReview().queryByRole('alert')).toBeNull();
+    expect(download()).toBe(draft);
+    expect(undo()).toBeEnabled();
+    fireEvent.click(apply);
+    expect(download()).toBe(draft);
+    confirmReplacement();
+    expect(download()).toBe(incoming);
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(download()).toBe(draft);
+  });
+});
+
+it('keeps a foreign province plan read-only after retry even with the same active modules', async () => {
+  const { container } = boot(['insurance']);
+  toggle('مدیریت موجودی انبار');
+  const draft = download();
+  const source = createHash('sha256')
+    .update(JSON.stringify(['another-province', ['insurance']]))
+    .digest('hex');
+  const retry = await pickWithReadFailure(
+    JSON.stringify({ ...plan, source, modules: targetModules }),
+  );
+  fireEvent.click(retry);
+  const warning = await fileReview().findByRole('alert');
+  expect(warning).toHaveTextContent('نمایهٔ فعلی این استان');
+  expect(warning).toHaveTextContent('قابل اعمال نیست');
+  expectReadOnlyFile();
+  expectNoCorrection();
+  expect(preview()).toBeNull();
+  expect(download()).toBe(draft);
+  expect(container.innerHTML).not.toContain(source);
+});
+
+it.each(['reset', 'discard', 'close', 'replace'])(
+  'ignores a late retry after %s',
+  async (action) => {
+    boot(['insurance']);
+    toggle('مدیریت موجودی انبار');
+    const draft = download();
+    const retry = await pickWithReadFailure(raw);
+    const finish = holdFileRead(() => fireEvent.click(retry));
+    expect(fileReview().getByRole('status')).toHaveTextContent('در حال بررسی فایل طرح…');
+    if (action === 'reset') reset();
+    if (action === 'discard')
+      fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    if (action === 'close') {
+      fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    }
+    if (action === 'replace') {
+      pick(file('null'));
+      expect(await fileReview().findByRole('alert')).toHaveTextContent('معتبر نیست');
+    }
+    await act(finish);
+    if (action === 'replace') {
+      expect(fileReview().getByRole('alert')).toHaveTextContent('معتبر نیست');
+      expectReadOnlyFile();
+    } else {
+      expect(fileReview().queryByRole('alert')).toBeNull();
+      expect(fileReview().queryByRole('button')).toBeNull();
+    }
+    expect(preview()).toBeNull();
+    expect(download()).toBe(action === 'reset' ? '' : draft);
+  },
+);
+
 it('rejects unchanged plans and clears an earlier review even when the new file cannot be read', async () => {
   const { container } = boot(['insurance']);
   pick(file(JSON.stringify({ ...plan, modules: ['insurance'] })));
@@ -1907,6 +2006,11 @@ it.each([
   expect(await screen.findByRole('alert')).toHaveTextContent(message);
   expect(preview()).toBeNull();
   expect(getPlan()).toBeNull();
+  if (outcome === 'aborted') {
+    fireEvent.click(fileReview().getByRole('button', { name: retryReadName }));
+    expect(await fileReview().findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+    expect(getPlan()).toBeNull();
+  } else expectReadOnlyFile();
 });
 
 it('reads a bounded slice at exactly 4096 bytes and lets the operator discard a review', async () => {

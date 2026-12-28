@@ -80,7 +80,7 @@ const reviewMessages = {
   reading: 'در حال بررسی فایل طرح…',
   size: 'یک فایل غیرخالی با حجم حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت انتخاب کنید.',
   invalid: 'فایل طرح معتبر نیست. فایل اصلی طرح یا تطبیق مقصد را بدون ویرایش انتخاب کنید.',
-  unreadable: 'خواندن فایل ممکن نشد. دوباره انتخاب کنید.',
+  unreadable: 'خواندن فایل ممکن نشد. پیش‌نویس شما تغییر نکرد.',
   incomplete: 'یکی از پیش‌نیازهای ماژول‌های این طرح در فهرست ماژول‌ها موجود نیست.',
   unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
 };
@@ -104,13 +104,16 @@ interface EvidenceReview {
   readonly unexpected: readonly ModuleOption[];
   readonly visiting?: ProvinceModule;
 }
-type Review = keyof typeof reviewMessages | FileCandidate | StalePlanReview | EvidenceReview;
+type Inspection = keyof typeof reviewMessages | FileCandidate | StalePlanReview | EvidenceReview;
+type Review =
+  | Exclude<Inspection, 'unreadable'>
+  | { readonly stage: 'unreadable'; readonly file: File; readonly attempt: number };
 
 async function inspectPlan(
   file: File,
   source: string,
   options: readonly ModuleOption[],
-): Promise<Review> {
+): Promise<Inspection> {
   const { size } = file;
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PLAN_BYTES) return 'size';
   let bytes: ArrayBuffer | null;
@@ -550,6 +553,8 @@ export function ProvincePlanner({
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
+  const unreadable = checkedFile?.stage === 'unreadable' ? checkedFile : null;
+  const message = typeof review === 'string' ? review : unreadable?.stage;
   const stale = checkedFile?.stage === 'stale' ? checkedFile : null;
   const staleComparison = stale ? compareStalePlan(options, stale.fileModules, selected) : null;
   const evidence = checkedFile?.stage === 'evidence' ? checkedFile : null;
@@ -676,19 +681,30 @@ export function ProvincePlanner({
     setRemoval({ prerequisite: item, dependents, remaining: next });
   }
 
-  async function selectFile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    setRemoval(null);
+  async function readFile(file: File | undefined): Promise<void> {
     const id = ++readId.current;
-    const { files } = event.currentTarget;
-    const file = files?.length === 1 ? files[0] : undefined;
-    event.currentTarget.value = '';
     if (!file) {
       setReview('size');
       return;
     }
     setReview('reading');
     const result = await inspectPlan(file, source, options);
-    if (readId.current === id) setReview(result);
+    if (readId.current !== id) return;
+    setReview(result === 'unreadable' ? { stage: result, file, attempt: id } : result);
+  }
+
+  function selectFile(event: ChangeEvent<HTMLInputElement>): void {
+    setRemoval(null);
+    const { files } = event.currentTarget;
+    const file = files?.length === 1 ? files[0] : undefined;
+    event.currentTarget.value = '';
+    void readFile(file);
+  }
+
+  function retryFile(): void {
+    if (!unreadable || unreadable.attempt !== readId.current) return;
+    picker.current?.focus();
+    void readFile(unreadable.file);
   }
 
   const summary = !proposed.size
@@ -759,12 +775,12 @@ export function ProvincePlanner({
                   نمایهٔ فعال وب و ماژول‌های پیش‌نویس انتخاب کنید. پیش‌نویس تغییر نمی‌کند.
                 </p>
               </div>
-              {typeof review === 'string' && (
+              {message && (
                 <p
-                  role={review === 'reading' ? 'status' : 'alert'}
+                  role={message === 'reading' ? 'status' : 'alert'}
                   className="mt-3 text-sm leading-7 text-content"
                 >
-                  {reviewMessages[review]}
+                  {reviewMessages[message]}
                 </p>
               )}
               {staleComparison && (
@@ -851,6 +867,12 @@ export function ProvincePlanner({
               )}
               {review !== null && !replacement && (
                 <div className="mt-3 flex flex-wrap gap-2">
+                  {unreadable && (
+                    <Button type="button" tone="secondary" onClick={retryFile}>
+                      <RotateCcw size={16} aria-hidden />
+                      تلاش دوباره برای خواندن فایل طرح
+                    </Button>
+                  )}
                   {candidate?.stage === 'missing' && (
                     <Button
                       type="button"
