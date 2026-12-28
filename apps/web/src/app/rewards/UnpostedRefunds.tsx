@@ -19,7 +19,7 @@ import {
   type UnpostedRefundActionResult,
 } from './actions';
 import { points } from './PurchasePointsOverview';
-import { AppliedReversal, RefundPoints, ReversalResult } from './ReviewedPurchases';
+import { AppliedReversal, RefundPoints, ReversalResults } from './ReviewedPurchases';
 
 type Position = { token: string; offset: number };
 type Request = {
@@ -253,14 +253,15 @@ export function PurchaseReversalLookups({
         {result?.kind === 'batch' ? (
           <>
             <p>چند برگشت ممکن است برای یک خرید باشند. امتیاز ردیف‌ها را با هم جمع نکنید.</p>
-            <ol className="space-y-3">
-              {result.items.map((item, index) => (
-                <li key={index}>
-                  <h3 className="font-bold">نتیجهٔ برگشت {points(selected[index]!.number)}</h3>
-                  <ReversalResult result={item} totalsHeading="h4" />
-                </li>
-              ))}
-            </ol>
+            <ReversalResults
+              source={result}
+              csrf={csrf}
+              submission={submission}
+              numbers={selected.map((row) => row.number)}
+              onDenied={(failure) =>
+                setView((current) => (current === view ? { rows: [], result: failure } : current))
+              }
+            />
           </>
         ) : (
           result &&

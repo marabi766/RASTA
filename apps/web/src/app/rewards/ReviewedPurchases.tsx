@@ -10,10 +10,15 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
 import { controlClassName } from '@/ui/form/Field';
 import {
+  submitPurchaseReversalDetails,
   submitPurchaseReversalLookup,
+  type PurchaseReversalDetailsActionResult as Details,
   type PurchaseReversalLookupActionResult as Lookup,
+  type PurchaseReversalsActionResult,
 } from './actions';
+import { GrantFacts } from './GrantFacts';
 import { PointTotals } from './PurchaseLookup';
+import { points } from './PurchasePointsOverview';
 
 type LookupState = Lookup | { kind: 'loading' } | null;
 const lookupMessages = {
@@ -74,7 +79,7 @@ export function RefundPoints({
   );
 }
 
-export function ReversalResult({
+function ReversalResult({
   result,
   totalsHeading: TotalsHeading = 'h3',
 }: {
@@ -112,6 +117,165 @@ export function ReversalResult({
             ? 'برای این خرید امتیاز ثبت شده است.'
             : 'این خرید ارزیابی شده است. هنوز امتیازی برای آن ثبت نشده است.'}
         </p>
+      )}
+    </div>
+  );
+}
+
+type Batch = Extract<PurchaseReversalsActionResult, { kind: 'batch' }>;
+type DetailItem = Extract<Details, { kind: 'batch' }>['items'][number];
+type DetailRead = { source: Lookup | Batch; result: Details | { kind: 'loading' } };
+
+function AwardDetails({
+  item,
+  numbers,
+  heading: Heading,
+}: {
+  item: DetailItem;
+  numbers: number[];
+  heading: 'h3' | 'h4';
+}): React.JSX.Element {
+  if (item.kind === 'missing')
+    return <p role="status">در این بررسی پاداشی برای این برگشت تأیید نشد.</p>;
+  if (item.kind === 'same')
+    return <p>این خرید و کسرهای آن در نتیجهٔ برگشت {points(numbers[item.index]!)} آمده است.</p>;
+  return (
+    <div className="space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
+      <AppliedReversal reversal={item.reversal} />
+      <Heading className="font-bold">جمع امتیاز همین خرید</Heading>
+      <PointTotals totals={item.totals} perGrant />
+      <p className="text-content-muted">
+        {item.outstandingRuleCount === 0
+          ? 'پاداشی در انتظار ثبت نیست.'
+          : item.outstandingPoints === undefined
+            ? `پاداش ${points(item.outstandingRuleCount)} قاعده در انتظار ثبت است. مقدار امتیاز رزروشده نامشخص است.`
+            : `${points(item.outstandingPoints)} امتیاز برای ${points(item.outstandingRuleCount)} قاعده رزرو شده و هنوز به موجودی اضافه نشده است.`}
+      </p>
+      <ol className="space-y-3">
+        {item.grants.map((grant, index) => (
+          <li key={index} className="space-y-2 rounded-md bg-surface-base p-3">
+            <strong>پاداش {points(index + 1)}</strong>
+            <GrantFacts grant={grant} detail />
+            <PointTotals totals={grant.line} perGrant />
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+export function ReversalResults({
+  source,
+  csrf,
+  submission,
+  numbers,
+  onDenied,
+}: {
+  source: Lookup | Batch;
+  csrf: string;
+  submission: string;
+  numbers?: number[];
+  onDenied: (failure: { kind: 'forbidden' } | Extract<Details, { kind: 'REFUSED' }>) => void;
+}): React.JSX.Element {
+  const [read, setRead] = useState<DetailRead>();
+  const result = read?.source === source ? read.result : undefined;
+  const rows = source.kind === 'batch' ? source.items : [source];
+  // Only settled rows have a detail reference. Preserve their original input numbers across gaps.
+  const selected = rows.flatMap((row, index) =>
+    row.kind === 'found'
+      ? [{ index, reference: row.detailRef, number: numbers?.[index] ?? 1 }]
+      : [],
+  );
+  const busy = result?.kind === 'loading';
+
+  async function load(): Promise<void> {
+    if (busy || !selected.length) return;
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(SUBMISSION_FIELD, submission);
+    for (const row of selected) form.append('reversalDetailRef', row.reference);
+    const request: DetailRead = { source, result: { kind: 'loading' } };
+    setRead(request);
+    let response: Details;
+    try {
+      response = await submitPurchaseReversalDetails(form);
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    if (response.kind === 'forbidden') return onDenied({ kind: 'forbidden' });
+    if (response.kind === 'REFUSED' && response.reason !== 'SESSION_UNAVAILABLE')
+      return onDenied(response);
+    if (response.kind === 'batch' && response.items.length !== selected.length)
+      response = { kind: 'unavailable' };
+    setRead((current) => (current === request ? { source, result: response } : current));
+  }
+
+  function renderRow(row: Lookup, index: number): React.JSX.Element | null {
+    const heading = numbers ? 'h4' : 'h3';
+    if (row.kind !== 'found' || !result)
+      return <ReversalResult result={row} totalsHeading={heading} />;
+    // A detail read replaces the earlier snapshot, including on an unknown result or outage.
+    if (result.kind !== 'batch') return null;
+    const position = selected.findIndex((entry) => entry.index === index);
+    return (
+      <AwardDetails
+        item={result.items[position]!}
+        numbers={selected.map((entry) => entry.number)}
+        heading={heading}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-3" aria-busy={busy}>
+      {selected.length > 0 && result?.kind !== 'invalid' && (
+        <Button type="button" disabled={busy} onClick={() => void load()}>
+          {busy
+            ? 'در حال دریافت جزئیات پاداش…'
+            : result?.kind === 'batch'
+              ? 'بررسی دوبارهٔ جزئیات پاداش خرید'
+              : result
+                ? 'تلاش دوباره برای دریافت جزئیات پاداش خرید'
+                : 'نمایش جزئیات پاداش خرید'}
+        </Button>
+      )}
+      {result?.kind === 'batch' && result.balance !== undefined && (
+        <div role="status" className="space-y-1">
+          <p className="font-medium tabular-nums">
+            موجودی هنگام بررسی {points(result.balance)} امتیاز
+          </p>
+          <p className="text-sm text-content-muted">
+            امتیاز رزروشده جداگانه به موجودی اضافه نمی‌شود. امتیاز باقی‌مانده از امتیاز ثبت‌شده پس
+            از کسرهای ثبت‌شدهٔ همهٔ برگشت‌های همان خرید به دست می‌آید.
+          </p>
+        </div>
+      )}
+      {result && result.kind !== 'loading' && result.kind !== 'batch' && (
+        <p role="alert">
+          {result.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[result.reason]
+            : result.kind === 'invalid'
+              ? 'این انتخاب دیگر معتبر نیست. برگشت را دوباره بررسی کنید.'
+              : 'دریافت جزئیات پاداش خرید ممکن نشد. دوباره تلاش کنید.'}
+        </p>
+      )}
+      {numbers ? (
+        <ol className="space-y-3">
+          {rows.map((row, index) => {
+            const content = renderRow(row, index);
+            return (
+              content && (
+                <li key={index}>
+                  <h3 className="font-bold">نتیجهٔ برگشت {points(numbers[index]!)}</h3>
+                  {content}
+                </li>
+              )
+            );
+          })}
+        </ol>
+      ) : (
+        renderRow(rows[0]!, 0)
       )}
     </div>
   );
@@ -197,7 +361,14 @@ export function PurchaseReversalLookup({
           پاک کردن شناسه و نتیجه
         </Button>
       </div>
-      {result && result.kind !== 'loading' && <ReversalResult result={result} />}
+      {result && result.kind !== 'loading' && (
+        <ReversalResults
+          source={result}
+          csrf={csrf}
+          submission={submission}
+          onDenied={(failure) => setResult((current) => (current === result ? failure : current))}
+        />
+      )}
     </form>
   );
 }

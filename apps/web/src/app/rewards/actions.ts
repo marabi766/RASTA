@@ -26,10 +26,12 @@ import {
   lookupPurchaseDetails,
   lookupPurchaseEvaluations,
   lookupPurchaseReversal,
+  lookupPurchaseReversalDetails,
   lookupPurchaseReversals,
   lookupPurchaseStatement,
   type PurchaseDetailsResult,
   type PurchaseEvaluationsResult,
+  type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type PurchaseStatementIntent,
@@ -204,6 +206,22 @@ export async function submitPurchaseReversalLookups(
   if (references.length || ids.length !== 1 || typeof ids[0] !== 'string')
     return { kind: 'invalid' };
   return lookupPurchaseReversals(session, { ids: ids[0] });
+}
+
+export type PurchaseReversalDetailsActionResult =
+  PurchaseReversalDetailsResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const reversalDetailFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'reversalDetailRef']);
+
+export async function submitPurchaseReversalDetails(
+  form: FormData,
+): Promise<PurchaseReversalDetailsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  if (Array.from(form.keys()).some((field) => !reversalDetailFields.has(field)))
+    return { kind: 'invalid' };
+  return lookupPurchaseReversalDetails(session, form.getAll('reversalDetailRef'));
 }
 
 export type IssuanceRevocationsActionResult =
