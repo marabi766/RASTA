@@ -2,6 +2,7 @@
 
 import { Check, Download, FileSearch, Layers3, RotateCcw, Settings2, Undo2 } from 'lucide-react';
 import {
+  Fragment,
   useEffect,
   useId,
   useRef,
@@ -98,8 +99,9 @@ interface EvidenceReview {
   readonly stage: 'evidence';
   readonly targetModules: ReadonlySet<ProvinceModule>;
   readonly digestMatches: boolean;
-  readonly inactive: readonly string[];
-  readonly unexpected: readonly string[];
+  readonly inactive: readonly ModuleOption[];
+  readonly unexpected: readonly ModuleOption[];
+  readonly visiting?: ProvinceModule;
 }
 type Review = keyof typeof reviewMessages | FileCandidate | StalePlanReview | EvidenceReview;
 
@@ -196,12 +198,23 @@ function serviceNames(items: readonly ModuleOption[]): Set<string> {
   return new Set(items.flatMap((item) => item.services));
 }
 
-function changes(title: string, items: readonly string[]): ReactElement | null {
+function changes(
+  title: string,
+  items: readonly string[] | readonly ModuleOption[],
+  renderModule?: (item: ModuleOption) => ReactElement,
+): ReactElement | null {
   if (!items.length) return null;
   return (
     <div className="grid gap-1 border-t border-border py-3">
       <dt className="text-xs font-medium text-content-muted">{title}</dt>
-      <dd className="text-sm font-medium leading-7 text-content">{items.join('، ')}</dd>
+      <dd className="text-sm font-medium leading-7 text-content">
+        {items.map((item, index) => (
+          <Fragment key={typeof item === 'string' ? item : item.id}>
+            {index > 0 && '، '}
+            {typeof item === 'string' ? item : (renderModule?.(item) ?? item.label)}
+          </Fragment>
+        ))}
+      </dd>
     </div>
   );
 }
@@ -266,8 +279,8 @@ function StalePlanResult({
   );
 
   // An extra prerequisite satisfies the current catalog even if the old file omitted it.
-  const remaining = moduleLabelsOnlyIn(options, fileModules, draft);
-  const extra = moduleLabelsOnlyIn(options, draft, closure);
+  const remaining = modulesOnlyIn(options, fileModules, draft);
+  const extra = modulesOnlyIn(options, draft, closure);
   const outstanding = missing.filter((item) => !draft.has(item.id));
   return (
     <>
@@ -297,9 +310,13 @@ function StalePlanResult({
   );
 }
 
+function matchesActiveModules(review: EvidenceReview): boolean {
+  return review.inactive.length === 0 && review.unexpected.length === 0;
+}
+
 function EvidenceResult({ review }: { review: EvidenceReview }): ReactElement {
   const { digestMatches, inactive, unexpected } = review;
-  const sameModules = inactive.length === 0 && unexpected.length === 0;
+  const sameModules = matchesActiveModules(review);
   if (digestMatches && sameModules) {
     return (
       <Alert tone="success" className="mt-3" title="نمایهٔ فعال وب با مقصد طرح یکسان است.">
@@ -311,7 +328,7 @@ function EvidenceResult({ review }: { review: EvidenceReview }): ReactElement {
     <Alert tone="warning" className="mt-3" title="نمایهٔ فعال وب با مقصد طرح هم‌خوان نیست.">
       {sameModules
         ? 'ماژول‌ها یکسان‌اند، اما اثر انگشت مقصد متفاوت است. استان و نسخهٔ فایل را بررسی کنید.'
-        : 'فهرست ماژول‌های فعال با مقصد طرح تفاوت دارد.'}
+        : 'فهرست ماژول‌های فعال با مقصد طرح تفاوت دارد. پیش از ویرایش، استان و نسخهٔ فایل را بررسی کنید.'}
       {!sameModules && (
         <dl>
           {changes('ماژول‌های مقصد که فعال نیستند', inactive)}
@@ -322,12 +339,12 @@ function EvidenceResult({ review }: { review: EvidenceReview }): ReactElement {
   );
 }
 
-function moduleLabelsOnlyIn(
+function modulesOnlyIn(
   options: readonly ModuleOption[],
   included: ReadonlySet<ProvinceModule>,
   excluded: ReadonlySet<ProvinceModule>,
-): string[] {
-  return options.filter((x) => included.has(x.id) && !excluded.has(x.id)).map((x) => x.label);
+): ModuleOption[] {
+  return options.filter((x) => included.has(x.id) && !excluded.has(x.id));
 }
 
 function selectionChanges(
@@ -335,23 +352,27 @@ function selectionChanges(
   before: ReadonlySet<ProvinceModule>,
   after: ReadonlySet<ProvinceModule>,
 ) {
-  const added = moduleLabelsOnlyIn(options, after, before);
-  const removed = moduleLabelsOnlyIn(options, before, after);
+  const added = modulesOnlyIn(options, after, before);
+  const removed = modulesOnlyIn(options, before, after);
   return { added, removed, changed: added.length + removed.length > 0 };
 }
 
 function DraftComparison({
+  id,
   title,
   children,
 }: {
+  id?: string;
   title: string;
   children: ReactNode;
 }): ReactElement {
   const titleId = useId();
   return (
     <section
+      id={id}
+      tabIndex={id ? -1 : undefined}
       aria-labelledby={titleId}
-      className="mt-3 rounded-lg bg-surface-sunken p-4 text-sm leading-7 text-content"
+      className="mt-3 rounded-lg bg-surface-sunken p-4 text-sm leading-7 text-content focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
     >
       <h3 id={titleId} className="font-semibold">
         {title}
@@ -363,20 +384,71 @@ function DraftComparison({
   );
 }
 
-function DraftEvidenceResult({
-  difference,
+function PlannerLink({
+  targetId,
+  children,
+  onFollow,
 }: {
-  difference: ReturnType<typeof selectionChanges> | null;
+  targetId: string;
+  children: string;
+  onFollow?: () => void;
 }): ReactElement {
   return (
-    <DraftComparison title="مقایسهٔ پیش‌نویس با مقصد طرح">
+    <a
+      href={'#' + targetId}
+      className="inline-flex min-h-11 items-center text-sm font-medium text-accent-on-surface underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-focus"
+      onClick={(event) => {
+        event.preventDefault();
+        const target = event.currentTarget.ownerDocument.getElementById(targetId);
+        if (!target) return;
+        target.focus();
+        onFollow?.();
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+function DraftEvidenceResult({
+  panelId,
+  onVisit,
+  difference,
+  pendingRemoval,
+}: {
+  panelId: string;
+  onVisit: ((id: ProvinceModule) => void) | undefined;
+  difference: ReturnType<typeof selectionChanges> | null;
+  pendingRemoval: boolean;
+}): ReactElement {
+  const link = onVisit
+    ? (item: ModuleOption): ReactElement => (
+        <PlannerLink targetId={panelId + '-' + item.id} onFollow={() => onVisit(item.id)}>
+          {item.label}
+        </PlannerLink>
+      )
+    : undefined;
+  return (
+    <DraftComparison id={panelId + '-evidence'} title="مقایسهٔ پیش‌نویس با مقصد طرح">
       {!difference ? (
-        <p>برای مقایسه، دست‌کم یک ماژول را همراه با همهٔ پیش‌نیازهایش انتخاب کنید.</p>
+        <p>
+          {pendingRemoval
+            ? 'برای ادامهٔ مقایسه، حذف از پیش‌نویس را تأیید یا لغو کنید.'
+            : 'برای مقایسه، دست‌کم یک ماژول را همراه با همهٔ پیش‌نیازهایش انتخاب کنید.'}
+        </p>
       ) : difference.changed ? (
-        <dl>
-          {changes('ماژول‌های مقصد که در پیش‌نویس نیستند', difference.added)}
-          {changes('ماژول‌های پیش‌نویس خارج از طرح', difference.removed)}
-        </dl>
+        <>
+          {link && (
+            <p className="text-content-muted">
+              برای رفتن به گزینهٔ هر ماژول در پیش‌نویس، نام آن را انتخاب کنید. این کار انتخاب‌ها را
+              تغییر نمی‌دهد.
+            </p>
+          )}
+          <dl>
+            {changes('ماژول‌های مقصد که در پیش‌نویس نیستند', difference.added, link)}
+            {changes('ماژول‌های پیش‌نویس خارج از طرح', difference.removed, link)}
+          </dl>
+        </>
       ) : (
         <>
           <p>فهرست ماژول‌های پیش‌نویس با مقصد طرح یکسان است.</p>
@@ -450,6 +522,9 @@ export function ProvincePlanner({
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
+  const evidence = checkedFile?.stage === 'evidence' ? checkedFile : null;
+  // A match on just the fingerprint or just the module list is contradictory.
+  const canVisit = evidence && evidence.digestMatches === matchesActiveModules(evidence);
   const candidate =
     checkedFile?.stage === 'original' ||
     checkedFile?.stage === 'missing' ||
@@ -496,7 +571,7 @@ export function ProvincePlanner({
   }
 
   function clearReviewForDraftChange(): void {
-    if (checkedFile?.stage !== 'stale') clearReview();
+    if (checkedFile?.stage !== 'stale' && !evidence) clearReview();
   }
 
   function discardFile(): void {
@@ -658,13 +733,18 @@ export function ProvincePlanner({
                   draft={selected}
                 />
               )}
-              {checkedFile?.stage === 'evidence' && (
+              {evidence && (
                 <>
-                  <EvidenceResult review={checkedFile} />
+                  <EvidenceResult review={evidence} />
                   <DraftEvidenceResult
+                    panelId={panelId}
+                    pendingRemoval={removal !== null}
+                    onVisit={
+                      canVisit ? (visiting) => setReview({ ...evidence, visiting }) : undefined
+                    }
                     difference={
                       validatedDraft
-                        ? selectionChanges(options, validatedDraft, checkedFile.targetModules)
+                        ? selectionChanges(options, validatedDraft, evidence.targetModules)
                         : null
                     }
                   />
@@ -768,10 +848,9 @@ export function ProvincePlanner({
                 const missingForRow = options.filter(
                   (dep) => item.requires.includes(dep.id) && !selected.has(dep.id),
                 );
-                return (
+                const control = (
                   <label
                     htmlFor={panelId + '-' + item.id}
-                    key={item.id}
                     className="flex min-h-12 cursor-pointer items-center gap-3 border-t border-border py-3 text-sm text-content transition-colors hover:bg-surface-sunken focus-within:outline focus-within:outline-2 focus-within:outline-focus"
                   >
                     <input
@@ -807,6 +886,16 @@ export function ProvincePlanner({
                           : 'غیرفعال'}
                     </span>
                   </label>
+                );
+                return (
+                  <Fragment key={item.id}>
+                    {control}
+                    {evidence?.visiting === item.id && (
+                      <PlannerLink targetId={panelId + '-evidence'}>
+                        بازگشت به مقایسهٔ پیش‌نویس با مقصد طرح
+                      </PlannerLink>
+                    )}
+                  </Fragment>
                 );
               })}
               <Button
