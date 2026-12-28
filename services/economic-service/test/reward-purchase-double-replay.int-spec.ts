@@ -235,7 +235,21 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                 ),
               ).resolves.toBe(true);
             };
+            const actor = { ...member, subject: 'fixture-subject' };
+            // Capture the public key while each purchase is the only unposted one.
+            const pendingKey = async (): Promise<{
+              evaluatedAt: string;
+              evaluationRef: string;
+            }> => {
+              const history = await asActor(actor, () =>
+                rewards.myRewards(1, undefined, 'ORDER_COMPLETED'),
+              );
+              const pending = history.outstandingPurchases?.[0];
+              if (!pending?.evaluationRef) throw new Error('Expected pending purchase reference');
+              return { evaluatedAt: pending.evaluatedAt, evaluationRef: pending.evaluationRef };
+            };
             await reserve(orderId, member, points);
+            const compensatedKey = await pendingKey();
             const compensated = await seedGrant(tx);
             const journalId = id('JRN');
             await seedRefundJournal(tx, journalId);
@@ -255,8 +269,10 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             const peer = { ...member, userId: 'USR-TEST-OTHER' };
             const remainder = 5;
             await reserve(postedId, member, points);
+            const postedKey = await pendingKey();
             const posted = await seedGrant(tx, postedId);
             await reserve(reservedId, member, remainder);
+            const reservedKey = await pendingKey();
             await reserve(foreignId, stranger, 0);
             await reserve(peerId, peer, 0);
             const orderIds = [reservedId, foreignId, orderId, peerId, postedId];
@@ -266,9 +282,21 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
               );
             const miss = { grantId: null };
             const noRule = { ...miss, evaluation: 'NO_RULE' };
+            const evaluations = [
+              postedKey,
+              { ...reservedKey, evaluationRef: '0'.repeat(64) },
+              compensatedKey,
+              { ...postedKey, evaluatedAt: '2000-01-01T00:00:00.000Z' },
+              reservedKey,
+            ];
+            const readEvaluations = (owner: typeof member, includePoints: boolean) =>
+              asActor({ ...owner, subject: 'fixture-subject' }, () =>
+                rewards.lookupPurchases(evaluations, includePoints),
+              );
             const before = await writes(tx);
             for (const includePoints of [false, true, true]) {
-              expect(await read(member, includePoints)).toStrictEqual({
+              const byOrder = await read(member, includePoints);
+              expect(byOrder).toStrictEqual({
                 ...member,
                 items: [
                   {
@@ -286,7 +314,23 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                   { grantId: posted.id },
                 ],
               });
+              const [unpostedItem, , compensatedItem, , postedItem] = byOrder.items;
+              expect(await readEvaluations(member, includePoints)).toStrictEqual({
+                ...member,
+                items: [postedItem, miss, compensatedItem, miss, unpostedItem],
+              });
             }
+            for (const other of [stranger, peer]) {
+              expect(await readEvaluations(other, true)).toStrictEqual({
+                ...other,
+                items: evaluations.map(() => miss),
+              });
+            }
+            await expect(
+              asActor(actor, () =>
+                rewards.lookupPurchases([postedKey, { ...reservedKey, evaluationRef: 'invalid' }]),
+              ),
+            ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
             expect(await read(stranger, true)).toStrictEqual({
               ...stranger,
               items: [miss, noRule, miss, miss, miss],
