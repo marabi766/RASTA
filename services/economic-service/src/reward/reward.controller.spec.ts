@@ -3109,6 +3109,9 @@ describe('reward module selection', () => {
       await admin
         .post(root + '/me/purchase/reversals/lookup')
         .send({ reversalId: 'SRV_' + '0'.repeat(26) }),
+      await admin
+        .post(root + '/me/purchase/reversals/lookups')
+        .send({ reversalIds: ['SRV_' + '0'.repeat(26)] }),
       await admin.get(root + '/me/participation'),
       await admin.get(root + '/me/recognition'),
       await admin.get(root + '/rules'),
@@ -4421,6 +4424,233 @@ describe('reward module selection', () => {
         await api(actor).post(path).query(optIn).send(body).expect(200);
         await api(actor).post(path).query(withPending).send(body).expect(200);
       }
+    });
+
+    describe('batch settlement reversal lookups', () => {
+      const path = reversalsPath + '/lookups';
+      const siblingId = 'SRV_' + '9'.repeat(26);
+      const unpostedId = 'SRV_' + '4'.repeat(26);
+      const proposedId = 'SRV_' + '2'.repeat(26);
+      const tooMany = [1, 2, 3, 4, 5, 6].map((n) => 'SRV_' + String(n).repeat(26));
+      const both = { includePending: 'true', includeUnposted: 'true' };
+      const pending = { status: 'PENDING', hasPendingCase: true };
+      const applied = { status: 'APPLIED', hasPendingCase: false };
+      const posted = {
+        grantId,
+        reversal: applied,
+        grants: [{ grantId, points: 15, compensationPoints: -15 }],
+      };
+      const unposted = { grantId: null, evaluation: 'EVALUATED', reversal: applied };
+      const miss = { grantId: null };
+      const proposed = {
+        ...reversedReservation,
+        reversalId: proposedId,
+        caseStatus: 'PROPOSED',
+        fullyReversed: false,
+        hasPendingCase: true,
+      };
+
+      it('recovers posted and unposted cases on a fresh snapshot without leaking sibling offsets or writing', async () => {
+        harness = await start(profile('rewards'));
+        const { api, db, tx, enqueue, run } = harness;
+        // Distinguish any accidental reads outside the transaction from its client.
+        db.$queryRaw = jest.fn();
+        const reversalIds = [siblingId, proposedId, reversalId];
+        const partial = {
+          ...reversedGrant,
+          fullyReversed: false,
+          hasPendingCase: true,
+          compensationPoints: -6,
+        };
+        const before = {
+          rows: [
+            { ...partial, reversalId: siblingId, caseStatus: 'OPEN', grossMinor: credit },
+            proposed,
+            partial,
+          ],
+          items: [
+            { grantId, reversal: pending },
+            { ...unposted, reversal: pending },
+            {
+              grantId,
+              reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+              grants: [{ grantId, points: 15, compensationPoints: -6 }],
+            },
+          ],
+        };
+        const after = {
+          rows: [
+            { ...reversedGrant, reversalId: siblingId },
+            { ...reversedReservation, reversalId: proposedId },
+            reversedGrant,
+          ],
+          items: [posted, unposted, posted],
+        };
+        for (const { rows, items } of [before, before, after, after]) {
+          tx.$queryRaw.mockClear();
+          for (const row of rows) tx.$queryRaw.mockResolvedValueOnce([row]);
+          const response = await api('driver')
+            .post(path)
+            .query(both)
+            .send({ reversalIds })
+            .expect(200);
+          expect(response.headers['cache-control']).toBe('private, no-store');
+          expect(response.body).toStrictEqual({ ...owner, items });
+          expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+            isolationLevel: 'RepeatableRead',
+          });
+          expect(tx.$queryRaw).toHaveBeenCalledTimes(reversalIds.length);
+          reversalIds.forEach((id, index) => {
+            expect(tx.$queryRaw.mock.calls[index]?.[0].values).toEqual(
+              expect.arrayContaining([owner.organizationId, owner.userId, id]),
+            );
+          });
+        }
+        expect(db.$transaction).toHaveBeenCalledTimes(4);
+        expect(db.$queryRaw).not.toHaveBeenCalled();
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+        expect(tx.reward.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+        expect(tx.idempotencyKey.create).not.toHaveBeenCalled();
+        expect(tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(tx.idempotencyKey.deleteMany).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+      });
+
+      it('requires each disclosure opt-in independently and both before showing an unposted pending case', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        const reversalIds = [unpostedId, siblingId, reversalId, proposedId];
+        const open = { grantId: rewardId(3), reversal: pending };
+        for (const [query, items] of [
+          [{}, [miss, miss, posted, miss]],
+          [{ includePending: 'true' }, [miss, open, posted, miss]],
+          [{ includeUnposted: 'true' }, [unposted, miss, posted, miss]],
+          [both, [unposted, open, posted, { ...unposted, reversal: pending }]],
+        ] as const) {
+          tx.$queryRaw
+            .mockResolvedValueOnce([{ ...reversedReservation, reversalId: unpostedId }])
+            .mockResolvedValueOnce([
+              {
+                ...reversedGrant,
+                grantId: open.grantId,
+                reversalId: siblingId,
+                caseStatus: 'OPEN',
+                hasPendingCase: true,
+              },
+            ])
+            .mockResolvedValueOnce([reversedGrant])
+            .mockResolvedValueOnce([proposed]);
+          const response = await api('driver')
+            .post(path)
+            .query(query)
+            .send({ reversalIds })
+            .expect(200);
+          expect(response.body).toStrictEqual({ ...owner, items });
+        }
+      });
+
+      it('keeps foreign tenants, peers, rejected, mismatched and absent references indistinguishable', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        const missingId = 'SRV_' + '3'.repeat(26);
+        const reversalIds = [proposedId, unpostedId, reversalId, siblingId, missingId];
+        for (const last of [[], [reversedGrant]]) {
+          tx.$queryRaw
+            .mockResolvedValueOnce([{ ...proposed, organizationId: tenantB }])
+            .mockResolvedValueOnce([
+              { ...reversedGrant, reversalId: unpostedId, userId: 'USR_peer' },
+            ])
+            .mockResolvedValueOnce([reversedGrant])
+            .mockResolvedValueOnce([
+              { ...reversedGrant, reversalId: siblingId, caseStatus: 'REJECTED' },
+            ])
+            .mockResolvedValueOnce(last);
+          const response = await api('driver')
+            .post(path)
+            .query(both)
+            .send({ reversalIds })
+            .expect(200);
+          expect(response.body).toStrictEqual({
+            ...owner,
+            items: [miss, miss, posted, miss, miss],
+          });
+        }
+      });
+
+      it('fails the whole batch without exposing earlier results or the failing reference', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        tx.$queryRaw
+          .mockResolvedValueOnce([reversedGrant])
+          .mockRejectedValueOnce(new Error('failed lookup ' + siblingId));
+        const response = await api('driver')
+          .post(path)
+          .send({ reversalIds: [reversalId, siblingId] })
+          .expect(500);
+        expect(response.body).not.toHaveProperty('items');
+        expectNotDisclosed(response.body, [owner.userId, grantId, reversalId, siblingId]);
+      });
+
+      it('enforces user identity, roles and bounds for direct service calls before storage', async () => {
+        harness = await start(profile('rewards'));
+        const service = harness.app.get(RewardService);
+        const lookup = () => service.lookupPurchaseReversals([reversalId], true, true);
+        for (const [context, code] of [
+          [fixtureSystem, 'FORBIDDEN'],
+          [{ ...fixtureReader, platformUserId: false }, 'FORBIDDEN'],
+          [{ ...fixtureReader, roles: ['DRIVER', 'AUDITOR'] }, 'FORBIDDEN'],
+          [{ ...fixtureReader, roles: ['SUPPLIER'] }, 'INSUFFICIENT_ROLE'],
+        ] as const) {
+          await expect(runWithContext(context, lookup)).rejects.toMatchObject({ code });
+        }
+        for (const ids of [[], [reversalId, reversalId], [orderId], tooMany]) {
+          await expect(
+            runWithContext(fixtureReader, () => service.lookupPurchaseReversals(ids)),
+          ).rejects.toMatchObject({
+            code: 'VALIDATION_FAILED',
+          });
+        }
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+
+      it('checks personal access and rejects invalid batches and query flags before storage', async () => {
+        harness = await start(profile('rewards'));
+        const { app, api, storage, tx } = harness;
+        const body = { reversalIds: [reversalId] };
+        await request(app.getHttpServer()).post(path).query(both).send(body).expect(401);
+        for (const actor of ['auditor', 'supplier', 'no-id']) {
+          await api(actor).post(path).query(both).send(body).expect(403);
+        }
+        await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
+        for (const invalid of [
+          {},
+          { reversalIds: reversalId },
+          { reversalIds: [] },
+          { reversalIds: [reversalId, reversalId] },
+          { reversalIds: [reversalId, orderId] },
+          { reversalIds: tooMany },
+          { ...body, ...owner },
+          { ...body, ...both },
+        ]) {
+          await api('driver').post(path).send(invalid).expect(400);
+        }
+        for (const query of [
+          body,
+          owner,
+          { includePending: 'false' },
+          { includeUnposted: ['true', 'true'] },
+        ]) {
+          await api('driver').post(path).query(query).send(body).expect(400);
+        }
+        expect(storage).not.toHaveBeenCalled();
+        tx.$queryRaw.mockResolvedValue([]);
+        for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+          await api(actor).post(path).query(both).send(body).expect(200);
+        }
+      });
     });
 
     it('replays five ordered reversal results in one read snapshot per request', async () => {

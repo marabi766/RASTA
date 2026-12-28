@@ -66,11 +66,13 @@ import {
   type PurchaseDetail,
   type PurchaseLookup,
   type PurchaseReversalLookup,
+  type PurchaseReversalLookups,
   type PurchaseReversals,
   type PendingPurchaseReversals,
   type PostedPurchaseReversals,
   type UnpostedPurchaseReversals,
   type PurchaseSummary,
+  reversalLookupIdsSchema,
   RewardService,
 } from './reward.service';
 import { ParticipationService } from './participation.service';
@@ -233,6 +235,7 @@ const purchasePointSchema = {
 };
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
+const reversalLookupsRequest = z.strictObject({ reversalIds: reversalLookupIdsSchema });
 const reversalLookupQuery = z.strictObject({
   includeUnposted: z.literal('true').optional(),
   includePending: z.literal('true').optional(),
@@ -323,6 +326,32 @@ const pendingReversalSchema = {
     status: { type: 'string', enum: ['PENDING'] },
     hasPendingCase: { type: 'boolean', enum: [true] },
   },
+};
+
+const reversalLookupId = { type: 'string', description: 'SRV_ followed by a 26-character ULID' };
+const reversalLookupPending = {
+  name: 'includePending',
+  required: false,
+  enum: ['true'],
+  description:
+    'Return PENDING for this open or proposed case, even with an applied sibling. No grants, amounts or balance changes. Before the first grant, includeUnposted=true is also required.',
+};
+const reversalLookupUnposted = {
+  name: 'includeUnposted',
+  required: false,
+  enum: ['true'],
+  description:
+    'Before the first grant, include evaluation and reversal only for a complete owned reservation. The grantId stays null and no grants or point amounts are returned.',
+};
+const reversalLookupFields = {
+  grantId: { type: 'string', nullable: true },
+  evaluation: {
+    type: 'string',
+    enum: ['EVALUATED'],
+    description: 'Only for a verified unposted reservation with includeUnposted=true.',
+  },
+  reversal: { oneOf: [appliedReversalSchema, pendingReversalSchema] },
+  grants: reversalGrantsSchema,
 };
 
 const postedGrantId = { type: 'string', description: 'Newest posted grant for purchase detail.' };
@@ -1251,28 +1280,14 @@ export class RewardController {
     description:
       'Read only. Applied cases by default. The newest grantId opens the purchase detail. Missing, foreign, rejected and unverified references return a null grantId without evaluation or reversal. Only applied references return purchase-wide compensation evidence.',
   })
-  @ApiQuery({
-    name: 'includePending',
-    required: false,
-    enum: ['true'],
-    description:
-      'Return PENDING for this open or proposed case, even with an applied sibling. No grants, amounts or balance changes. Before the first grant, includeUnposted=true is also required.',
-  })
-  @ApiQuery({
-    name: 'includeUnposted',
-    required: false,
-    enum: ['true'],
-    description:
-      'Before the first grant, include evaluation and reversal only for a complete owned reservation. The grantId stays null and no grants or point amounts are returned.',
-  })
+  @ApiQuery(reversalLookupPending)
+  @ApiQuery(reversalLookupUnposted)
   @ApiBody({
     schema: {
       type: 'object',
       additionalProperties: false,
       required: ['reversalId'],
-      properties: {
-        reversalId: { type: 'string', description: 'SRV_ followed by a 26-character ULID' },
-      },
+      properties: { reversalId: reversalLookupId },
     },
   })
   @ApiOkResponse({
@@ -1283,14 +1298,7 @@ export class RewardController {
       properties: {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
-        grantId: { type: 'string', nullable: true },
-        evaluation: {
-          type: 'string',
-          enum: ['EVALUATED'],
-          description: 'Only for a verified unposted reservation with includeUnposted=true.',
-        },
-        reversal: { oneOf: [appliedReversalSchema, pendingReversalSchema] },
-        grants: reversalGrantsSchema,
+        ...reversalLookupFields,
       },
     },
   })
@@ -1302,6 +1310,73 @@ export class RewardController {
     this.assertAccess();
     const result = await this.rewards.lookupPurchaseReversal(
       body.reversalId,
+      query.includeUnposted === 'true',
+      query.includePending === 'true',
+    );
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/reversals/lookups')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'Find my purchases by exact settlement reversal IDs',
+    description:
+      'Read only. One result per ID in request order from a single snapshot. IDs are not echoed. Only applied, posted cases are visible by default. Missing, foreign, rejected or unverified references return only a null grantId.',
+  })
+  @ApiQuery(reversalLookupPending)
+  @ApiQuery(reversalLookupUnposted)
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reversalIds'],
+      properties: {
+        reversalIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_REVERSALS,
+          uniqueItems: true,
+          items: reversalLookupId,
+        },
+      },
+    },
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_REVERSALS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['grantId'],
+            properties: reversalLookupFields,
+          },
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range reversal IDs or unexpected fields.',
+  })
+  async lookupPurchaseReversals(
+    @Body(zodPipe(reversalLookupsRequest)) body: z.infer<typeof reversalLookupsRequest>,
+    @Query(zodPipe(reversalLookupQuery)) query: z.infer<typeof reversalLookupQuery>,
+  ): Promise<PurchaseReversalLookups> {
+    this.assertAccess();
+    const result = await this.rewards.lookupPurchaseReversals(
+      body.reversalIds,
       query.includeUnposted === 'true',
       query.includePending === 'true',
     );
