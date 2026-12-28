@@ -482,14 +482,19 @@ it('FU-181 refuses the stale partial contracts barrel', () => {
         /export \{[^}]*publishedRefinementPattern,[^}]*\} from '\.\/common\/pattern-refinement';/,
         "export { patternRefinement, publishedRefinementPattern } from './common/pattern-refinement';",
       );
-    writeFileSync(barrel, stale);
-    assert.equal(
-      createHash('sha256').update(stale).digest('hex'),
-      // Only the four exports above regress. The provincial additions remain in this rejected fixture.
-      'cdd3733b0b5fc256679c672f1480c78b34943edc913617b824a2e38b64f4cd88',
+    // Reject the same four regressions in both reviewed provincial variants.
+    const previous = stale.replace(
+      /export \{[^}]*\} from '\.\/events\/purchase-compensation-audit';\n\n/,
+      '',
     );
-    assert.equal(imported(root, '@rasta/contracts', 'isoDateTime'), undefined);
-    assert.equal(imported(root, '@rasta/contracts', 'plainText'), undefined);
+    const assertRefused = (source, digest) => {
+      assert.equal(createHash('sha256').update(source).digest('hex'), digest);
+      writeFileSync(barrel, source);
+      assert.equal(imported(root, '@rasta/contracts', 'isoDateTime'), undefined);
+      assert.equal(imported(root, '@rasta/contracts', 'plainText'), undefined);
+    };
+    assertRefused(previous, 'cdd3733b0b5fc256679c672f1480c78b34943edc913617b824a2e38b64f4cd88');
+    assertRefused(stale, 'd228803f2a2a0997cef17901bc439df9b9b3e005736bcdd3724b8eb874a3ff45');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
