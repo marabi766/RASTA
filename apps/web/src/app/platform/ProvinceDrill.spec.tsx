@@ -425,6 +425,12 @@ const select = (input: HTMLElement, ...files: unknown[]): void => {
   fireEvent.change(input, { target: { files } });
 };
 const reportLabel = 'انتخاب گزارش تمرین';
+const targetLabel = 'انتخاب فایل تطبیق مقصد';
+const targetEvidence = {
+  format: 'province-change-evidence-v1',
+  targetDigest,
+  modules: [...profile.modules, 'rewards'].sort(),
+};
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
 const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
 const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
@@ -610,11 +616,12 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const { input } = open();
     fireEvent.click(screen.getByText(summary));
     const independent = screen.getByLabelText(label);
-    expect(screen.queryByLabelText('انتخاب فایل تطبیق مقصد')).toBeNull();
+    expect(screen.queryByLabelText(targetLabel)).toBeNull();
     select(independent, file(plannedText));
     fireEvent.change(await screen.findByLabelText(standalonePin), {
       target: { value: previous.pin },
     });
+    expect(screen.queryByLabelText(targetLabel)).toBeNull();
     select(input, file(manifest));
     const bound = await screen.findByLabelText(reportLabel);
     select(bound, file(plannedText));
@@ -1173,42 +1180,121 @@ it('forgets evidence across replacement, reset and profile changes even when rea
 
 it('replaces independent target evidence without changing the build pins', async () => {
   const { input, container } = open();
-  const label = 'انتخاب فایل تطبیق مقصد';
-  expect(screen.queryByLabelText(label)).toBeNull();
+  expect(screen.queryByLabelText(targetLabel)).toBeNull();
   select(input, file(manifest));
   const report = await screen.findByLabelText(reportLabel);
   select(report, file(raw));
-  const picker = await screen.findByLabelText(label);
-  const target = {
-    format: 'province-change-evidence-v1',
-    targetDigest,
-    modules: [...profile.modules, 'rewards'].sort(),
-  };
+  const picker = await screen.findByLabelText(targetLabel);
+  expect(picker).toHaveAccessibleName(targetLabel);
+  expect(picker).toHaveAccessibleDescription(/فقط در همین مرورگر.*JSON تا ۴ کیلوبایت/);
   const load = (value: unknown): void =>
-    select(picker, new File([JSON.stringify(value)], 'private-target.json'));
+    select(picker, new File([JSON.stringify(value) + '\n'], 'private-target.json'));
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
-  load(target);
+  load(targetEvidence);
   expect(await screen.findByText(profileMatched)).toBeVisible();
   expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
   expect(screen.getByLabelText(rejectedPin)).toHaveValue('');
-  load({ ...target, targetDigest: hash('another') });
+  load({ ...targetEvidence, targetDigest: hash('another') });
   expect(screen.queryByText(profileMatched)).toBeNull();
   expect(await screen.findByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  expect(screen.queryByText(matching)).toBeNull();
   for (const invalid of [
-    { ...target, modules: ['rfq'] },
-    { ...target, modules: ['parts', 'parts'] },
-    { ...target, extra: true },
+    { ...targetEvidence, modules: ['rfq'] },
+    { ...targetEvidence, modules: ['parts', 'parts'] },
+    { ...targetEvidence, modules: ['procurement', 'parts'] },
+    { ...targetEvidence, targetDigest: targetDigest.toUpperCase() },
+    { ...targetEvidence, extra: true },
     null,
   ]) {
     load(invalid);
     expect(await screen.findByText(/فایل تطبیق مقصد معتبر نیست/)).toBeVisible();
     expect(screen.queryByText(profileMatched)).toBeNull();
   }
-  load(target);
+  load(targetEvidence);
   expect(await screen.findByText(profileMatched)).toBeVisible();
   expect(screen.getByText(pinMatched)).toBeVisible();
   expect(container.innerHTML).not.toContain(targetDigest);
   expect(container.innerHTML).not.toContain('private-target');
+  select(picker, new File(['{"targetDigest":'], 'broken.json'));
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(await screen.findByText(/فایل تطبیق مقصد معتبر نیست/)).toBeVisible();
+  expect(screen.getByText(pinMatched)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  load(targetEvidence);
+  expect(await screen.findByText(profileMatched)).toBeVisible();
   select(report, file(raw));
   expect(await screen.findByText(profilePending)).toBeVisible();
+});
+
+function selectPendingTarget(picker: HTMLElement, evidence: File): () => Promise<void> {
+  let finish!: () => Promise<void>;
+  jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+    this: FileReader,
+    part: Blob,
+  ) {
+    finish = () =>
+      new Promise<void>((done) => {
+        this.addEventListener('loadend', () => done(), { once: true });
+        this.readAsArrayBuffer(part);
+      });
+  });
+  select(picker, evidence);
+  return finish;
+}
+
+it('keeps the latest manual comparison when a planned rollback target file finishes late', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  select(await screen.findByLabelText(reportLabel), file(writeReport(planned)));
+  const picker = await screen.findByLabelText(targetLabel);
+  const manual = screen.getByLabelText(expectedProfile);
+  fireEvent.change(screen.getByLabelText(replacedPin), { target: { value: candidate.pin } });
+  fireEvent.change(manual, { target: { value: targetDigest } });
+  expect(screen.getByText(profileMatched)).toBeVisible();
+
+  const evidence = new File([JSON.stringify(targetEvidence)], 'target.json');
+  const finish = selectPendingTarget(picker, evidence);
+  expect(manual).toHaveValue('');
+  expect(screen.getByText(/در حال بررسی فایل تطبیق مقصد/)).toBeVisible();
+  expect(screen.queryByText(profilePending)).toBeNull();
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(screen.queryByText(plannedRollback)).toBeNull();
+  fireEvent.change(manual, { target: { value: hash('other target') } });
+  await act(finish);
+  expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(screen.queryByText(plannedRollback)).toBeNull();
+  expect(screen.getByText(replacedMatched)).toBeVisible();
+
+  select(picker, evidence);
+  expect(await screen.findByText(profileMatched)).toBeVisible();
+  expect(screen.getByText(plannedRollback)).toBeVisible();
+  expect(screen.getByText(replacedMatched)).toBeVisible();
+  expect(manual).toHaveValue('');
+});
+
+it('ignores late matches after replacing the target file or the whole drill report', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const report = await screen.findByLabelText(reportLabel);
+  select(report, file(raw));
+  const status = screen.getByText(/در حال بررسی گزارش تمرین/).closest('[role="status"]');
+  const picker = await screen.findByLabelText(targetLabel);
+  const evidence = new File([JSON.stringify(targetEvidence)], 'target.json');
+  const finishFirst = selectPendingTarget(picker, evidence);
+  const other = { ...targetEvidence, targetDigest: hash('other target') };
+  select(picker, new File([JSON.stringify(other)], 'other.json'));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  await act(finishFirst);
+  expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  expect(screen.queryByText(profileMatched)).toBeNull();
+
+  const finishSecond = selectPendingTarget(picker, evidence);
+  expect(status).toHaveTextContent(/در حال بررسی فایل تطبیق مقصد/);
+  select(report, file(writeReport(planned)));
+  expect(await screen.findByText(plannedRollback)).toBeVisible();
+  await act(finishSecond);
+  expect(status).toHaveTextContent(profilePending);
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
