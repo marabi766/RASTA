@@ -202,6 +202,19 @@ function dependencyClosure(
   return closure;
 }
 
+function missingPrerequisitesFor(
+  options: readonly ModuleOption[],
+  selected: ReadonlySet<ProvinceModule>,
+  item: ModuleOption,
+): readonly ModuleOption[] | null {
+  if (!selected.has(item.id) || !item.requires.length) return [];
+  // Follow even the prerequisites already selected, but never offer an incomplete chain.
+  const chain = dependencyClosure(options, new Set([item.id]));
+  const known = options.filter((option) => chain.has(option.id));
+  if (known.length !== chain.size) return null;
+  return known.filter((option) => !selected.has(option.id));
+}
+
 function serviceNames(items: readonly ModuleOption[]): Set<string> {
   return new Set(items.flatMap((item) => item.services));
 }
@@ -632,7 +645,8 @@ export function ProvincePlanner({
   const { missing, nextServices, changed, valid } = plan;
   // A known prerequisite can itself require a module absent from the catalog.
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
-  const canComplete = completion?.valid && !removal && !confirmation;
+  const canEditPrerequisites = !removal && !confirmation;
+  const canComplete = completion?.valid && canEditPrerequisites;
   // An unconfirmed removal changes the preview, but reset must save the checked draft.
   const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
   const moduleUndo = previous?.change === 'removal' || previous?.change === 'prerequisites';
@@ -671,6 +685,12 @@ export function ProvincePlanner({
 
   function togglePrerequisitePreview(): void {
     setDraft({ ...draft, prerequisitesDismissed: !draft.prerequisitesDismissed });
+    preview.current?.focus();
+  }
+
+  function completePrerequisites(additions: readonly ModuleOption[]): void {
+    clearReviewForDraftChange();
+    updateDraft(new Set([...selected, ...additions.map((item) => item.id)]), 'prerequisites');
     preview.current?.focus();
   }
 
@@ -974,9 +994,14 @@ export function ProvincePlanner({
               {options.map((item) => {
                 const checked = selected.has(item.id);
                 const changedRow = checked !== item.selected;
-                const missingForRow = options.filter(
-                  (dep) => item.requires.includes(dep.id) && !selected.has(dep.id),
-                );
+                const missingForRow = missingPrerequisitesFor(options, selected, item);
+                const needsId = panelId + '-needs-' + item.id;
+                const needs =
+                  missingForRow === null
+                    ? 'فهرست پیش‌نیازهای این ماژول ناقص است.'
+                    : missingForRow.length > 0
+                      ? 'نیازمند ' + missingForRow.map((dep) => dep.label).join(' و ')
+                      : null;
                 const control = (
                   <label
                     htmlFor={panelId + '-' + item.id}
@@ -989,13 +1014,17 @@ export function ProvincePlanner({
                       className="size-5 shrink-0 accent-accent"
                       checked={checked}
                       aria-label={item.label}
+                      aria-describedby={needs ? needsId : undefined}
                       onChange={() => toggleModule(item)}
                     />
                     <span className="min-w-0 flex-1 font-medium">
                       {item.label}
-                      {checked && missingForRow.length > 0 && (
-                        <span className="mt-1 block text-xs leading-6 text-content-muted">
-                          نیازمند {missingForRow.map((dep) => dep.label).join(' و ')}
+                      {needs && (
+                        <span
+                          id={needsId}
+                          className="mt-1 block text-xs leading-6 text-content-muted"
+                        >
+                          {needs}
                         </span>
                       )}
                     </span>
@@ -1019,6 +1048,20 @@ export function ProvincePlanner({
                 return (
                   <Fragment key={item.id}>
                     {control}
+                    {canEditPrerequisites &&
+                      !draft.prerequisitesDismissed &&
+                      missingForRow &&
+                      missingForRow.length > 0 && (
+                        <Button
+                          type="button"
+                          tone="secondary"
+                          className="mb-3 min-h-11 max-w-full"
+                          aria-describedby={needsId}
+                          onClick={() => completePrerequisites(missingForRow)}
+                        >
+                          تکمیل پیش‌نیازهای {item.label}
+                        </Button>
+                      )}
                     {stale?.visiting === item.id && (
                       <PlannerLink
                         targetId={panelId + '-stale'}
@@ -1139,14 +1182,7 @@ export function ProvincePlanner({
                     <Button type="button" tone="secondary" onClick={togglePrerequisitePreview}>
                       انصراف
                     </Button>
-                    <Button
-                      type="button"
-                      onClick={() => {
-                        clearReviewForDraftChange();
-                        updateDraft(plan.closure, 'prerequisites');
-                        preview.current?.focus();
-                      }}
-                    >
+                    <Button type="button" onClick={() => completePrerequisites(missing)}>
                       افزودن پیش‌نیازها
                     </Button>
                   </div>
