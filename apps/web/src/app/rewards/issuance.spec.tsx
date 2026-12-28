@@ -32,8 +32,10 @@ import {
   cappedPageUrl,
   cappedRetainedPageUrl,
   compensatedPageUrl,
+  firstIssuanceOutcomes,
   firstRevocations,
   firstRevokedOutcomes,
+  issuanceOutcomesUrl,
   issuancePageUrl,
   issuanceResponse,
   issuedAfterCompensation,
@@ -1119,6 +1121,96 @@ describe('personal issuance revocation pages', () => {
     return form;
   }
 
+  function outcomesForm(page?: string, reader = session): FormData {
+    const form = formFor(reader, page);
+    form.set('revocationView', 'outcomes');
+    return form;
+  }
+
+  async function outcomesPage(): Promise<{ nextPage: string; ref: string }> {
+    gateway.mockResolvedValueOnce(Response.json(firstIssuanceOutcomes));
+    const result = await submitIssuanceRevocations(outcomesForm());
+    if (result.kind !== 'found' || !result.nextPage) throw new Error('Expected outcomes page');
+    expect(result.revocations).toStrictEqual(
+      firstIssuanceOutcomes.items.map(({ outcome }) => ({
+        outcome,
+        recheckRef: expect.any(String),
+      })),
+    );
+    return { nextPage: result.nextPage, ref: result.revocations[0]!.recheckRef };
+  }
+
+  it('reads all outcomes in owner order and rechecks an active award after compensation', async () => {
+    const { nextPage, ref } = await outcomesPage();
+    gateway.mockResolvedValueOnce(Response.json(lastRevokedOutcomes));
+    expect(await submitIssuanceRevocations(outcomesForm(nextPage))).toStrictEqual({
+      kind: 'found',
+      revocations: [{ recheckRef: expect.any(String), outcome: issuedAfterCompensation }],
+    });
+    for (const token of [ref, nextPage]) {
+      expectNotDisclosed(Buffer.from(token.split('.')[0]!, 'base64url').toString(), [
+        'private-',
+        'ORG-A',
+        'USR-TEST',
+        'POSTED',
+        'compensationPoints',
+      ]);
+    }
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceOutcomesUrl,
+      issuanceOutcomesUrl + '&cursor=' + firstIssuanceOutcomes.nextCursor,
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(
+        Response.json({ source: 'FIXTURE', outcome: issuedAfterCompensation }),
+      );
+    expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({
+      kind: 'found',
+      points: issuedAfterCompensation,
+      recheckRef: expect.any(String),
+    });
+    expectOutcomes(session, [firstIssuanceOutcomes.items[0]!.issuanceId]);
+  });
+
+  it('rejects repeated issuance evidence even when the award was compensated between pages', async () => {
+    const { nextPage } = await outcomesPage();
+    const active = firstIssuanceOutcomes.items[0]!;
+    const corrected = { ...active, outcome: issuedAfterCompensation };
+    gateway
+      .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', items: [active, corrected] }))
+      .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', items: [corrected] }));
+    expect(await submitIssuanceRevocations(outcomesForm())).toStrictEqual({ kind: 'malformed' });
+    expect(await submitIssuanceRevocations(outcomesForm(nextPage))).toStrictEqual({
+      kind: 'malformed',
+    });
+  });
+
+  it.each([
+    null,
+    { ...issuedBreakdown, originalPoints: '0' },
+    { ...issuedBreakdown, compensationPoints: '-1' },
+    { ...issuedBreakdown, remainingPoints: '0' },
+    { ...issuedAfterCompensation, compensationPoints: '-12344' },
+    { ...preAwardRevocation.outcome, addedPoints: '1' },
+    { ...issuedBreakdown, organizationId: 'ORG-B' },
+  ])('discards the entire outcomes page for invalid or foreign evidence %#', async (outcome) => {
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        source: 'FIXTURE',
+        items: [...lastRevokedOutcomes.items, { issuanceId: 'private-invalid', outcome }],
+      }),
+    );
+    expect(await submitIssuanceRevocations(outcomesForm())).toStrictEqual({ kind: 'malformed' });
+  });
+
   async function mixedPage(
     data = firstRevokedOutcomes,
   ): Promise<{ nextPage: string; ref: string }> {
@@ -1173,8 +1265,15 @@ describe('personal issuance revocation pages', () => {
   it('rejects forged, cross-view and expired mixed positions or rechecks before making a request', async () => {
     const { nextPage, ref } = await mixedPage();
     const preAward = await firstPage();
+    const outcomes = await outcomesPage();
     gateway.mockClear();
     for (const form of [
+      outcomesForm(nextPage),
+      outcomesForm(preAward.nextPage),
+      outcomesForm(outcomes.ref),
+      outcomesForm(outcomes.nextPage + 'x'),
+      mixedForm(outcomes.nextPage),
+      formFor(session, outcomes.nextPage),
       formFor(session, nextPage),
       mixedForm(preAward.nextPage),
       mixedForm(nextPage + 'x'),
@@ -1190,9 +1289,15 @@ describe('personal issuance revocation pages', () => {
     const duplicate = mixedForm();
     duplicate.append('revocationView', 'all');
     expect(await submitIssuanceRevocations(duplicate)).toStrictEqual({ kind: 'forbidden' });
+    const conflicting = outcomesForm();
+    conflicting.append('revocationView', 'all');
+    expect(await submitIssuanceRevocations(conflicting)).toStrictEqual({ kind: 'forbidden' });
     const later = Date.now() + 61 * 60 * 1000;
     const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
     try {
+      expect(await submitIssuanceRevocations(outcomesForm(outcomes.nextPage))).toStrictEqual({
+        kind: 'stale',
+      });
       expect(await submitIssuanceRevocations(mixedForm(nextPage))).toStrictEqual({ kind: 'stale' });
       expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({ kind: 'forbidden' });
     } finally {
@@ -1380,6 +1485,8 @@ describe('personal issuance revocation pages', () => {
   it('refuses another tenant, actor or login even with valid new form credentials and identical subject', async () => {
     const { nextPage, ref } = await firstPage();
     const all = await mixedPage();
+    const outcomes = await outcomesPage();
+    const originalOutcomes = outcomesForm();
     const originalMixed = mixedForm();
     const original = formFor();
     gateway.mockClear();
@@ -1395,6 +1502,17 @@ describe('personal issuance revocation pages', () => {
       },
     ]) {
       jest.mocked(currentSession).mockResolvedValue(reader);
+      expect(await submitIssuanceRevocations(originalOutcomes)).toStrictEqual({
+        kind: 'forbidden',
+      });
+      expect(
+        await submitIssuanceRevocations(outcomesForm(outcomes.nextPage, reader)),
+      ).toStrictEqual({
+        kind: 'stale',
+      });
+      expect(await submitIssuanceLookup(recheckForm(outcomes.ref, reader))).toStrictEqual({
+        kind: 'forbidden',
+      });
       expect(await submitIssuanceRevocations(originalMixed)).toStrictEqual({ kind: 'forbidden' });
       expect(await submitIssuanceRevocations(mixedForm(all.nextPage, reader))).toStrictEqual({
         kind: 'stale',
@@ -1411,6 +1529,7 @@ describe('personal issuance revocation pages', () => {
       });
     }
     jest.mocked(currentSession).mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
+    expect(await submitIssuanceRevocations(originalOutcomes)).toStrictEqual({ kind: 'forbidden' });
     expect(await submitIssuanceRevocations(originalMixed)).toStrictEqual({ kind: 'forbidden' });
     expect(await submitIssuanceRevocations(original)).toStrictEqual({ kind: 'forbidden' });
     expect(gateway).not.toHaveBeenCalled();
@@ -1452,6 +1571,10 @@ describe('personal issuance revocation pages', () => {
       jest.mocked(currentSession).mockResolvedValue(null);
       jest.mocked(missingSessionReason).mockResolvedValue(reason);
       expect(await submitIssuanceRevocations(formFor())).toStrictEqual({ kind: 'REFUSED', reason });
+      expect(await submitIssuanceRevocations(outcomesForm())).toStrictEqual({
+        kind: 'REFUSED',
+        reason,
+      });
       expect(gateway).not.toHaveBeenCalled();
     },
   );
@@ -1461,6 +1584,10 @@ describe('personal issuance revocation pages', () => {
     async (status) => {
       gateway.mockResolvedValueOnce(Response.json(lastRevocations, { status }));
       expect(await submitIssuanceRevocations(formFor())).toStrictEqual({
+        kind: [401, 403, 404].includes(status) ? 'forbidden' : 'unavailable',
+      });
+      gateway.mockResolvedValueOnce(Response.json(firstIssuanceOutcomes, { status }));
+      expect(await submitIssuanceRevocations(outcomesForm())).toStrictEqual({
         kind: [401, 403, 404].includes(status) ? 'forbidden' : 'unavailable',
       });
     },
