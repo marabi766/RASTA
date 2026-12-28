@@ -6,7 +6,7 @@ import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
-import type { IssuanceNavigation } from '@/server/rewards';
+import type { IssuanceNavigation, RevokedIssuanceOutcome } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { type IssuanceLookupActionResult, submitIssuanceLookup } from './actions';
@@ -81,7 +81,13 @@ export function IssuanceLookup({
   initialResult?: Result | undefined;
   row?: RecheckTarget & {
     number: string;
-    revocation?: { onAccessLost: (reason?: SessionRefusal) => void };
+    revocation?: {
+      outcome: RevokedIssuanceOutcome | undefined;
+      onFailure: (
+        failure:
+          { kind: 'forbidden' | 'unavailable' } | { kind: 'REFUSED'; reason: SessionRefusal },
+      ) => void;
+    };
   };
 }): React.JSX.Element {
   const [lastResult, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
@@ -110,13 +116,13 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
-      if (row?.revocation && response.kind === 'forbidden') {
-        row.revocation.onAccessLost();
-        return;
-      }
-      if (row?.revocation && response.kind === 'REFUSED' && !canRetry(response)) {
-        row.revocation.onAccessLost(response.reason);
-        return;
+      if (row?.revocation) {
+        const { outcome, onFailure } = row.revocation;
+        if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
+        if (response.kind === 'REFUSED' && (outcome || !canRetry(response)))
+          return onFailure(response);
+        // An unconfirmed POST may be a bodyless denial. Hide all amounts until a fresh list read.
+        if (outcome && response.kind === 'unavailable') return onFailure({ kind: 'unavailable' });
       }
       if (!canRetry(response)) setTarget(recheckTarget(response));
       setResult(
@@ -132,6 +138,7 @@ export function IssuanceLookup({
       }
     } catch (error) {
       unstable_rethrow(error);
+      if (row?.revocation?.outcome) return row.revocation.onFailure({ kind: 'unavailable' });
       setResult({ kind: 'unavailable' });
     } finally {
       setPending(false);
@@ -206,11 +213,25 @@ export function IssuanceLookup({
     <IssuanceRefreshButton />
   );
   if (row) {
+    const outcome = row.revocation?.outcome;
     return (
       <div dir="rtl" className="space-y-2">
-        {row.revocation && result?.kind !== 'found' && (
+        {row.revocation && !outcome && result?.kind !== 'found' && (
           <p>ابطال {row.number} · امتیاز افزوده‌شده ۰</p>
         )}
+        {outcome &&
+          !result &&
+          !busy &&
+          (outcome.status === 'COMPENSATED' ? (
+            <>
+              <p className="font-semibold">
+                ابطال {row.number} · امتیاز آزمایشی پس از ثبت به‌طور کامل کسر شد
+              </p>
+              <IssuancePoints values={outcome} />
+            </>
+          ) : (
+            <p>ابطال {row.number} · پیش از ثبت امتیاز آزمایشی · امتیاز افزوده‌شده ۰</p>
+          ))}
         {recheck}
         {feedback}
         {refreshHistory}
