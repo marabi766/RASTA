@@ -642,6 +642,32 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
         expect(await history.myPurchase(anchor)).toEqual(detail);
         expect((await history.myPurchase(tail)).grants.map(({ id }) => id)).toEqual([tail]);
 
+        const grantIds = [tail, sibling, anchor];
+        const recover = () => history.myPurchaseDetails(grantIds, true);
+        const batch = await recover();
+        const twoRules = await history.myPurchase(sibling, true);
+        expect(twoRules).toMatchObject({
+          totalPoints: 21,
+          grossPoints: 14,
+          outstandingPoints: 0,
+          reversal: summary.reversal,
+          grants: [{ reservedPoints: 7 }, { reservedPoints: 7 }],
+        });
+        const oneRule = await history.myPurchase(tail, true);
+        expect(oneRule).toMatchObject({ totalPoints: 21, grossPoints: 7, outstandingPoints: 7 });
+        expect(batch).toStrictEqual({
+          ...member,
+          items: [
+            { grantId: tail, detail: oneRule },
+            { grantId: sibling, detail: twoRules },
+            { grantId: anchor, detail: twoRules },
+          ],
+        });
+        await expect(history.myPurchaseDetails([anchor, tail, anchor])).rejects.toMatchObject({
+          code: 'VALIDATION_FAILED',
+        });
+        expect(await recover()).toStrictEqual(batch);
+
         for (const other of [
           { ...member, userId: fixtureId('USR') },
           { ...member, organizationId: org.b },
@@ -654,6 +680,7 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
             await expect(history.myPurchase(sibling)).rejects.toMatchObject({
               code: 'VALIDATION_FAILED',
             });
+            await expect(recover()).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
           });
         }
       }),
@@ -1152,6 +1179,12 @@ it('counts every purchase grant but each member order once across cursor pages',
     expect(purchase.grants.map((row) => row.points)).toEqual([11, 7, 5]);
     for (const grant of purchase.grants) expect(grant).not.toHaveProperty('matchesEvaluation');
     expect(purchase).toMatchObject({ ...member, grossPoints: 23, totalPoints: 72 });
+    const buyer = { ...member, subject: fixtureId('SUB') };
+    for (const unavailable of [peerId, foreignId, 'RWD_' + ulid()]) {
+      await expect(
+        asActor(buyer, () => rewards.myPurchaseDetails([grantId, unavailable])),
+      ).rejects.toThrow('Invalid purchase grant');
+    }
     for (const { id } of siblings) {
       const detail = await asActor(member, () => rewards.myPurchase(id));
       expect(detail.grants.map((row) => row.id)).toEqual(siblings.map((row) => row.id));

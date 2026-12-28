@@ -66,6 +66,7 @@ import {
   type PersonalPurchaseBreakdownItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
+  type PurchaseDetails,
   MAX_PURCHASE_LOOKUPS,
   type PurchaseLookup,
   type PurchaseLookups,
@@ -359,6 +360,112 @@ const purchaseReversalSchema = {
     hasPendingCase: {
       type: 'boolean',
       description: 'An open or proposed case exists, including alongside an applied reversal.',
+    },
+  },
+};
+
+const purchaseGrantBatchBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['grantIds'],
+  properties: {
+    grantIds: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_PURCHASE_REVERSALS,
+      uniqueItems: true,
+      items: { type: 'string', description: 'Purchase reward grant ID (RWD_…)' },
+    },
+  },
+};
+
+function purchaseGrantBatchResponse(item: ApiResponseSchemaHost['schema']): ApiResponseOptions {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_REVERSALS,
+          items: item,
+        },
+      },
+    },
+  };
+}
+
+const purchaseDetailSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['organizationId', 'userId', 'totalPoints', 'grossPoints', 'grants'],
+  properties: {
+    organizationId: { type: 'string' },
+    userId: { type: 'string' },
+    totalPoints: { type: 'integer', minimum: 0 },
+    grossPoints: { type: 'integer', minimum: 1 },
+    reversal: purchaseReversalSchema,
+    reservationShortfallPoints: {
+      type: 'integer',
+      minimum: 0,
+      description:
+        'With includeReservedPoints=true, sum of reserved minus posted points for matched grants below their reservation. Excludes unposted rules.',
+    },
+    reservationExcessPoints: {
+      type: 'integer',
+      minimum: 0,
+      description:
+        'With includeReservedPoints=true, sum of posted minus reserved points for matched grants above their reservation. Excludes unposted rules.',
+    },
+    outstandingRuleCount: {
+      type: 'integer',
+      minimum: 0,
+      description:
+        'Distinct frozen rules without a grant for this member. Omitted with matchesEvaluation when the member has no usable frozen evaluation.',
+    },
+    outstandingPoints: {
+      type: 'integer',
+      minimum: 0,
+      description:
+        'Sum of frozen post-cap points for rules without a grant. Only returned with includeReservedPoints=true and complete evidence for the remaining rules. Zero when none remain. Excluded from grossPoints and totalPoints.',
+    },
+    grants: {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['organizationId', 'userId', 'id', 'triggerEvent', 'points', 'grantedAt'],
+        properties: {
+          organizationId: { type: 'string' },
+          userId: { type: 'string' },
+          id: { type: 'string' },
+          triggerEvent: { type: 'string', enum: ['ORDER_COMPLETED'] },
+          points: { type: 'integer', minimum: 1 },
+          grantedAt: { type: 'string', format: 'date-time' },
+          matchesEvaluation: {
+            type: 'boolean',
+            description:
+              'Whether the grant rule belongs to the frozen evaluation. Present on every grant only when outstandingRuleCount is available.',
+          },
+          matchesReservationPoints: {
+            type: 'boolean',
+            description:
+              'Whether posted points equal the frozen reservation after caps. Omitted unless the rule matched and reservation detail exists.',
+          },
+          reservedPoints: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 1_000_000,
+            description:
+              'Frozen points after caps. Only returned with includeReservedPoints=true and matchesReservationPoints present. Subtract from posted points for the signed difference.',
+          },
+        },
+      },
     },
   },
 };
@@ -1588,44 +1695,15 @@ export class RewardController {
     description:
       'Read only. One item per submitted ID in request order. Unknown, foreign and unverified grants return only the submitted ID.',
   })
-  @ApiBody({
-    schema: {
+  @ApiBody({ schema: purchaseGrantBatchBody })
+  @ApiOkResponse(
+    purchaseGrantBatchResponse({
       type: 'object',
       additionalProperties: false,
-      required: ['grantIds'],
-      properties: {
-        grantIds: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_REVERSALS,
-          uniqueItems: true,
-          items: { type: 'string', description: 'Purchase reward grant ID (RWD_…)' },
-        },
-      },
-    },
-  })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['organizationId', 'userId', 'items'],
-      properties: {
-        organizationId: { type: 'string' },
-        userId: { type: 'string' },
-        items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_REVERSALS,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['grantId'],
-            properties: { grantId: { type: 'string' }, reversal: purchaseReversalSchema },
-          },
-        },
-      },
-    },
-  })
+      required: ['grantId'],
+      properties: { grantId: { type: 'string' }, reversal: purchaseReversalSchema },
+    }),
+  )
   @ApiBadRequestResponse({
     description: 'Invalid, duplicate or out-of-range grant list or unexpected fields.',
   })
@@ -1636,6 +1714,50 @@ export class RewardController {
     this.assertAccess();
     const result = await this.rewards.myPurchaseReversals(body.grantIds);
     assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/details')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'Recover the caller’s purchase details by grant in one snapshot',
+    description:
+      'Read only. One detail per distinct grant ID in request order. Sibling grants repeat the same purchase totals. The balance is shared across all items. If any grant is unknown or outside the caller’s purchase history the entire request fails.',
+  })
+  @ApiBody({ schema: purchaseGrantBatchBody })
+  @ApiQuery({
+    name: 'includeReservedPoints',
+    required: false,
+    enum: ['true'],
+    description:
+      'Include verified reservation points and differences as on the single purchase read.',
+  })
+  @ApiOkResponse(
+    purchaseGrantBatchResponse({
+      type: 'object',
+      additionalProperties: false,
+      required: ['grantId', 'detail'],
+      properties: { grantId: { type: 'string' }, detail: purchaseDetailSchema },
+    }),
+  )
+  @ApiBadRequestResponse({
+    description:
+      'Invalid, duplicate, out-of-range or unavailable purchase grants or unexpected fields.',
+  })
+  async purchaseDetails(
+    @Body(zodPipe(purchaseReversalsSchema)) body: PurchaseReversalsDto,
+    @Query(zodPipe(purchaseLookupQuery)) query: z.infer<typeof purchaseLookupQuery>,
+  ): Promise<PurchaseDetails> {
+    this.assertAccess();
+    const result = await this.rewards.myPurchaseDetails(
+      body.grantIds,
+      query.includeReservedPoints === 'true',
+    );
+    assertOwnRewardRows([result]);
+    for (const { detail } of result.items) assertOwnRewardRows([detail, ...detail.grants]);
     return result;
   }
 
@@ -1658,78 +1780,7 @@ export class RewardController {
     description:
       'Include post-cap reservations, separate posted shortfall and excess totals, and the unposted remainder. Both posted totals require at least one matched grant and complete evidence for every matched grant. They do not affect gross points or balance.',
   })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['organizationId', 'userId', 'totalPoints', 'grossPoints', 'grants'],
-      properties: {
-        organizationId: { type: 'string' },
-        userId: { type: 'string' },
-        totalPoints: { type: 'integer', minimum: 0 },
-        grossPoints: { type: 'integer', minimum: 1 },
-        reversal: purchaseReversalSchema,
-        reservationShortfallPoints: {
-          type: 'integer',
-          minimum: 0,
-          description:
-            'With includeReservedPoints=true, sum of reserved minus posted points for matched grants below their reservation. Excludes unposted rules.',
-        },
-        reservationExcessPoints: {
-          type: 'integer',
-          minimum: 0,
-          description:
-            'With includeReservedPoints=true, sum of posted minus reserved points for matched grants above their reservation. Excludes unposted rules.',
-        },
-        outstandingRuleCount: {
-          type: 'integer',
-          minimum: 0,
-          description:
-            'Distinct frozen rules without a grant for this member. Omitted with matchesEvaluation when the member has no usable frozen evaluation.',
-        },
-        outstandingPoints: {
-          type: 'integer',
-          minimum: 0,
-          description:
-            'Sum of frozen post-cap points for rules without a grant. Only returned with includeReservedPoints=true and complete evidence for the remaining rules. Zero when none remain. Excluded from grossPoints and totalPoints.',
-        },
-        grants: {
-          type: 'array',
-          minItems: 1,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['organizationId', 'userId', 'id', 'triggerEvent', 'points', 'grantedAt'],
-            properties: {
-              organizationId: { type: 'string' },
-              userId: { type: 'string' },
-              id: { type: 'string' },
-              triggerEvent: { type: 'string', enum: ['ORDER_COMPLETED'] },
-              points: { type: 'integer', minimum: 1 },
-              grantedAt: { type: 'string', format: 'date-time' },
-              matchesEvaluation: {
-                type: 'boolean',
-                description:
-                  'Whether the grant rule belongs to the frozen evaluation. Present on every grant only when outstandingRuleCount is available.',
-              },
-              matchesReservationPoints: {
-                type: 'boolean',
-                description:
-                  'Whether posted points equal the frozen reservation after caps. Omitted unless the rule matched and reservation detail exists.',
-              },
-              reservedPoints: {
-                type: 'integer',
-                minimum: 1,
-                maximum: 1_000_000,
-                description:
-                  'Frozen points after caps. Only returned with includeReservedPoints=true and matchesReservationPoints present. Subtract from posted points for the signed difference.',
-              },
-            },
-          },
-        },
-      },
-    },
-  })
+  @ApiOkResponse({ schema: purchaseDetailSchema })
   @ApiBadRequestResponse({ description: 'Invalid grant or outside the caller’s purchase history.' })
   async purchase(
     @Query(zodPipe(myPurchaseQuerySchema)) query: MyPurchaseQuery,

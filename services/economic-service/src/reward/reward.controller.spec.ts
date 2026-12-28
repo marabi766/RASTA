@@ -5641,6 +5641,236 @@ describe('reward module selection', () => {
       expect(tx.$queryRaw.mock.calls[0]?.[0].values).toContain(grantId);
     });
 
+    describe('batch purchase details', () => {
+      const path = purchasePath + '/details';
+      const sibling = { ...pointsGrant, id: rewardId(3), ruleId: 'RWR_sibling', points: 5 };
+      const legacy = { ...pointsGrant, id: rewardId(4), ruleId: 'RWR_legacy' };
+      const other = { ...purchase, id: rewardId(5), sourceReference: 'ORD_' + '2'.repeat(26) };
+      const last = { ...other, id: rewardId(6), ruleId: sibling.ruleId };
+      const grantIds = [sibling.id, other.id, legacy.id, grantId, last.id];
+      const tooMany = [...grantIds, rewardId(7)];
+
+      it('shares one balance and frozen evaluation per purchase but verifies each selected reversal independently', async () => {
+        harness = await start(profile('rewards'));
+        const { api, db, tx, queryRaw, enqueue } = harness;
+        const read = async (includePoints: boolean) => {
+          tx.reward.findMany
+            .mockResolvedValueOnce([pointsGrant, sibling, legacy, other, last])
+            .mockResolvedValueOnce([legacy, sibling, pointsGrant])
+            .mockResolvedValueOnce([last, other]);
+          tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+          tx.rewardSourceEvaluation.findFirst
+            .mockResolvedValueOnce({
+              ...frozenSource,
+              sourceReference: orderId,
+              ruleIds: [purchase.ruleId, sibling.ruleId, 'RWR_unposted'],
+            })
+            .mockResolvedValueOnce(null);
+          queryRaw
+            .mockResolvedValueOnce([
+              { ...owner, ruleId: purchase.ruleId, points: 4 },
+              { ...owner, ruleId: sibling.ruleId, points: 5 },
+              { ...owner, ruleId: 'RWR_unposted', points: 7 },
+            ])
+            .mockResolvedValueOnce([full])
+            .mockResolvedValueOnce([]);
+          const response = await api('driver')
+            .post(path)
+            .query(includePoints ? { includeReservedPoints: 'true' } : {})
+            .send({ grantIds })
+            .expect('Cache-Control', 'private, no-store')
+            .expect(200);
+          return response.body;
+        };
+        const base = { ...owner, triggerEvent: purchase.triggerEvent, grantedAt: at.toISOString() };
+        const detail = {
+          ...owner,
+          totalPoints: 3,
+          grossPoints: 11,
+          outstandingRuleCount: 1,
+          outstandingPoints: 7,
+          reservationShortfallPoints: 1,
+          reservationExcessPoints: 0,
+          grants: [
+            { ...base, id: legacy.id, points: 3, matchesEvaluation: false },
+            {
+              ...base,
+              id: sibling.id,
+              points: 5,
+              matchesEvaluation: true,
+              matchesReservationPoints: true,
+              reservedPoints: 5,
+            },
+            {
+              ...base,
+              id: grantId,
+              points: 3,
+              matchesEvaluation: true,
+              matchesReservationPoints: false,
+              reservedPoints: 4,
+            },
+          ],
+        };
+        const unevaluated = {
+          ...owner,
+          totalPoints: 3,
+          grossPoints: 6,
+          grants: [last, other].map(({ id, points }) => ({ ...base, id, points })),
+        };
+        const batch = await read(true);
+        expect(batch).toStrictEqual({
+          ...owner,
+          items: [
+            {
+              grantId: sibling.id,
+              detail: { ...detail, reversal: { status: 'APPLIED', hasPendingCase: false } },
+            },
+            { grantId: other.id, detail: unevaluated },
+            { grantId: legacy.id, detail },
+            { grantId, detail },
+            { grantId: last.id, detail: unevaluated },
+          ],
+        });
+        expect(db.$transaction).toHaveBeenCalledTimes(1);
+        expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+          isolationLevel: 'RepeatableRead',
+        });
+        expect(tx.reward.findMany).toHaveBeenNthCalledWith(1, {
+          where: { ...owner, triggerEvent: purchase.triggerEvent, id: { in: grantIds } },
+          select: {
+            id: true,
+            userId: true,
+            organizationId: true,
+            triggerEvent: true,
+            sourceReference: true,
+          },
+        });
+        expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
+        expect(tx.rewardBalance.findUnique).toHaveBeenCalledTimes(1);
+        expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledTimes(2);
+        expect(queryRaw).toHaveBeenCalledTimes(3);
+        expect(queryRaw.mock.calls[0]?.[0].values).toEqual([
+          owner.organizationId,
+          owner.userId,
+          purchase.triggerEvent,
+          orderId,
+        ]);
+        expect(queryRaw.mock.calls[1]?.[0].values).toContain(sibling.id);
+        expect(queryRaw.mock.calls[2]?.[0].values).toContain(grantId);
+        expect(await read(true)).toStrictEqual(batch);
+        const summary = await read(false);
+        expectNotDisclosed(summary, [
+          'reservedPoints',
+          'outstandingPoints',
+          'reservationShortfallPoints',
+          'reservationExcessPoints',
+          orderId,
+          other.sourceReference,
+          sibling.ruleId,
+          String(credit),
+          full.settlementId,
+        ]);
+        expect(enqueue).not.toHaveBeenCalled();
+      });
+
+      it('rejects the whole selection before balance or evidence reads for a missing or foreign grant', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx, queryRaw } = harness;
+        for (const invalid of [
+          [],
+          [{ ...sibling, userId: 'peer' }],
+          [{ ...sibling, organizationId: tenantB }],
+          [{ ...sibling, triggerEvent: grant.triggerEvent }],
+          [{ ...sibling, sourceReference: 'bad reference' }],
+          [pointsGrant],
+        ]) {
+          tx.reward.findMany.mockResolvedValueOnce([pointsGrant, ...invalid]);
+          const response = await api('driver')
+            .post(path)
+            .send({ grantIds: [grantId, sibling.id] })
+            .expect(400);
+          expect(response.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+          expectNotDisclosed(response.body, [
+            owner.userId,
+            orderId,
+            grantId,
+            sibling.id,
+            'peer',
+            tenantB,
+          ]);
+        }
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+        expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
+        expect(queryRaw).not.toHaveBeenCalled();
+      });
+
+      it('discards the whole response if a selected sibling disappears or changes owner', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        for (const rows of [[pointsGrant], [pointsGrant, { ...sibling, userId: 'peer' }]]) {
+          tx.reward.findMany
+            .mockResolvedValueOnce([pointsGrant, sibling])
+            .mockResolvedValueOnce(rows);
+          tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+          const response = await api('driver')
+            .post(path)
+            .send({ grantIds: [grantId, sibling.id] })
+            .expect(403);
+          expect(response.body).not.toHaveProperty('items');
+          expectNotDisclosed(response.body, [owner.userId, grantId, sibling.id, orderId]);
+        }
+      });
+
+      it('applies the same owner roles and a strict bounded grant list before storage', async () => {
+        harness = await start(profile('rewards'));
+        const { app, api, db, tx } = harness;
+        const body = { grantIds: [grantId] };
+        await request(app.getHttpServer()).post(path).send(body).expect(401);
+        for (const actor of ['auditor', 'supplier', 'no-id']) {
+          await api(actor).post(path).send(body).expect(403);
+        }
+        await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
+        for (const query of [{ userId: 'peer' }, { grantId }, { includeReservedPoints: 'false' }]) {
+          await api('driver').post(path).query(query).send(body).expect(400);
+        }
+        const invalid = [[], [grantId, grantId], [grantId, orderId], tooMany];
+        for (const input of [
+          {},
+          { ...body, organizationId: tenantB },
+          ...invalid.map((ids) => ({ grantIds: ids })),
+        ]) {
+          await api('driver').post(path).send(input).expect(400);
+        }
+        const service = app.get(RewardService);
+        for (const context of [
+          fixtureSystem,
+          { ...fixtureReader, platformUserId: false },
+          { ...fixtureReader, roles: ['DRIVER', 'AUDITOR'] },
+        ]) {
+          await expect(
+            runWithContext(context, () => service.myPurchaseDetails(grantIds)),
+          ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        }
+        for (const ids of invalid) {
+          await expect(
+            runWithContext(fixtureReader, () => service.myPurchaseDetails(ids)),
+          ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+        }
+        expect(db.$transaction).not.toHaveBeenCalled();
+        for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+          const anchor = { ...pointsGrant, userId: 'USR_' + actor };
+          tx.reward.findFirst.mockResolvedValueOnce(anchor);
+          tx.reward.findMany.mockResolvedValueOnce([anchor]);
+          tx.rewardBalance.findUnique.mockResolvedValueOnce({
+            ...storedBalance,
+            userId: anchor.userId,
+          });
+          const result = await api(actor).post(path).send(body).expect(200);
+          expect(result.body).toMatchObject({ userId: anchor.userId, items: [{ grantId }] });
+        }
+      });
+    });
+
     it('replays only verified settlement status and pending indication without changing points', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;

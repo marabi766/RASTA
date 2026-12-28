@@ -121,6 +121,7 @@ import {
   MAX_PURCHASE_REVERSALS,
   PURCHASE_TRIGGER,
   evaluationKeySchema,
+  purchaseReversalsSchema,
   type CreateRewardRuleDto,
   type MyRewardsQuery,
   type PurchaseLookupDto,
@@ -281,6 +282,10 @@ export interface PurchaseDetail extends RewardOwner {
     points: number;
     grantedAt: string;
   })[];
+}
+
+export interface PurchaseDetails extends RewardOwner {
+  items: { grantId: string; detail: PurchaseDetail }[];
 }
 
 export interface PurchaseSummary extends RewardOwner {
@@ -2676,122 +2681,193 @@ export class RewardService {
     );
   }
 
-  // Resolve the private order from an owned grant, never from a caller-supplied source.
   async myPurchase(grantId: string, includeReservedPoints = false): Promise<PurchaseDetail> {
-    const scope = this.standingReader();
+    const result = await this.readPurchaseDetails(
+      this.standingReader(),
+      [grantId],
+      includeReservedPoints,
+    );
+    const [item] = result.items;
+    if (!item) throw RastaError.forbidden();
+    return item.detail;
+  }
+
+  async myPurchaseDetails(
+    grantIds: readonly string[],
+    includeReservedPoints = false,
+  ): Promise<PurchaseDetails> {
+    const scope = this.verifiedPurchaseReader();
+    const ids = purchaseReversalsSchema.shape.grantIds.safeParse(grantIds);
+    if (!ids.success) {
+      const message = 'Invalid purchase grant list';
+      throw RastaError.validation([{ path: 'grantIds', message }], message);
+    }
+    return this.readPurchaseDetails(scope, ids.data, includeReservedPoints);
+  }
+
+  private async readPurchaseDetails(
+    scope: RewardOwner,
+    grantIds: string[],
+    includeReservedPoints: boolean,
+  ): Promise<PurchaseDetails> {
+    const [firstGrantId] = grantIds;
+    if (!firstGrantId) throw RastaError.forbidden();
     const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
     return this.prisma.client.$transaction(
       async (tx) => {
-        const anchor = await tx.reward.findFirst({
-          where: { ...history, id: grantId },
-          select: purchaseIdentity,
+        // Resolve every private order from an owned grant before returning any detail.
+        const anchors =
+          grantIds.length === 1
+            ? [
+                await tx.reward.findFirst({
+                  where: { ...history, id: firstGrantId },
+                  select: purchaseIdentity,
+                }),
+              ]
+            : await tx.reward.findMany({
+                where: { ...history, id: { in: grantIds } },
+                select: purchaseIdentity,
+              });
+        const ordered = grantIds.map((grantId) => {
+          const anchor = anchors.find((row) => row?.id === grantId);
+          if (
+            anchors.length !== grantIds.length ||
+            !anchor ||
+            anchor.organizationId !== scope.organizationId ||
+            anchor.userId !== scope.userId ||
+            anchor.triggerEvent !== PURCHASE_TRIGGER ||
+            !anchor.sourceReference ||
+            /\s/u.test(anchor.sourceReference)
+          ) {
+            const message = 'Invalid purchase grant';
+            throw RastaError.validation([{ path: 'grantId', message }], message);
+          }
+          return anchor;
         });
-        if (
-          !anchor ||
-          anchor.id !== grantId ||
-          anchor.organizationId !== scope.organizationId ||
-          anchor.userId !== scope.userId ||
-          anchor.triggerEvent !== PURCHASE_TRIGGER ||
-          !anchor.sourceReference ||
-          /\s/u.test(anchor.sourceReference)
-        ) {
-          throw RastaError.validation(
-            [{ path: 'grantId', message: 'Invalid purchase grant' }],
-            'Invalid purchase grant',
-          );
-        }
-        const rows = await tx.reward.findMany({
-          where: { ...history, sourceReference: anchor.sourceReference },
-          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          select: { ...purchaseIdentity, ruleId: true, points: true, grantedAt: true },
-        });
+
         const balance = await tx.rewardBalance.findUnique({
           where: { organizationId_userId: scope },
           select: { organizationId: true, userId: true, totalPoints: true },
         });
         if (!balance) throw RastaError.forbidden();
-        assertOwnRewardRows([balance, ...rows]);
-        const ids = new Set(rows.map((row) => row.id));
-        if (!ids.has(grantId) || ids.size !== rows.length) throw RastaError.forbidden();
-        let grossPoints = 0;
-        const grants = rows.map<PurchaseDetail['grants'][number]>(
-          ({ id, triggerEvent, sourceReference, points, grantedAt }) => {
-            if (
-              triggerEvent !== PURCHASE_TRIGGER ||
-              sourceReference !== anchor.sourceReference ||
-              !Number.isSafeInteger(points) ||
-              points <= 0
-            )
-              throw RastaError.forbidden();
-            grossPoints += points;
-            return { ...scope, id, triggerEvent, points, grantedAt: grantedAt.toISOString() };
-          },
-        );
-        if (!Number.isSafeInteger(grossPoints)) throw RastaError.forbidden();
-        const detail = { ...scope, totalPoints: balance.totalPoints, grossPoints, grants };
-        const evaluation = await tx.rewardSourceEvaluation.findFirst({
-          where: {
-            organizationId: scope.organizationId,
-            subjectUserId: scope.userId,
-            triggerEvent: PURCHASE_TRIGGER,
-            sourceReference: anchor.sourceReference,
-            origin: 'EVENT',
-            outcome: 'EVALUATED',
-          },
-          select: purchaseEvaluation,
-        });
-        if (
-          !evaluation ||
-          !matchesPurchaseEvaluation(evaluation, scope, anchor.sourceReference) ||
-          evaluation.outcome !== 'EVALUATED'
-        )
-          return detail;
+        assertOwnRewardRows([balance]);
 
-        // Legacy grants outside the frozen set cannot satisfy a different rule.
-        const frozen = frozenPurchaseRules(evaluation.ruleIds);
-        if (!frozen) return detail;
-        const outstanding = new Set(frozen);
-        const matchedGrants = new Map<string, string>();
-        for (const { id, ruleId } of rows) {
-          if (frozen.has(ruleId)) matchedGrants.set(id, ruleId);
-          outstanding.delete(ruleId);
+        // Siblings share the frozen evidence, but reversal eligibility belongs to each grant.
+        const orders = new Map<string, PurchaseDetail>();
+        const items: PurchaseDetails['items'] = [];
+        for (const anchor of ordered) {
+          const { id: grantId, sourceReference } = anchor;
+          let detail = orders.get(sourceReference);
+          if (!detail) {
+            detail = await this.readPurchaseOrder(
+              tx,
+              scope,
+              anchor,
+              balance.totalPoints,
+              includeReservedPoints,
+            );
+            orders.set(sourceReference, detail);
+          }
+          const selected = detail.grants.find((grant) => grant.id === grantId);
+          if (!selected) throw RastaError.forbidden();
+          const reversal = selected.matchesEvaluation
+            ? await readOwnedPurchaseReversal(tx, grantId, sourceReference)
+            : null;
+          items.push({ grantId, detail: reversal ? { ...detail, reversal } : detail });
         }
-        const reserved =
-          matchedGrants.size || includeReservedPoints
-            ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
-            : undefined;
-        const reversal = matchedGrants.has(grantId)
-          ? await readOwnedPurchaseReversal(tx, grantId, anchor.sourceReference)
-          : null;
-        const outstandingPoints =
-          includeReservedPoints && reserved
-            ? outstandingReservationPoints(outstanding, reserved)
-            : undefined;
-        const compared = grants.map((grant) => {
-          const ruleId = matchedGrants.get(grant.id);
-          const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);
-          return {
-            ...grant,
-            matchesEvaluation: ruleId !== undefined,
-            ...(expected !== undefined && {
-              matchesReservationPoints: grant.points === expected,
-              ...(includeReservedPoints && { reservedPoints: expected }),
-            }),
-          };
-        });
-        return {
-          ...detail,
-          ...(reversal && { reversal }),
-          outstandingRuleCount: outstanding.size,
-          ...(outstandingPoints !== undefined && { outstandingPoints }),
-          ...(includeReservedPoints &&
-            matchedGrants.size > 0 &&
-            postedReservationDifferences(compared)),
-          grants: compared,
-        };
+        return { ...scope, items };
       },
       { isolationLevel: 'RepeatableRead' },
     );
+  }
+
+  private async readPurchaseOrder(
+    tx: Pick<ExtendedPrismaClient, 'reward' | 'rewardSourceEvaluation' | '$queryRaw'>,
+    scope: RewardOwner,
+    anchor: Pick<Reward, 'id' | 'sourceReference'>,
+    totalPoints: number,
+    includeReservedPoints: boolean,
+  ): Promise<PurchaseDetail> {
+    const rows = await tx.reward.findMany({
+      where: { ...scope, triggerEvent: PURCHASE_TRIGGER, sourceReference: anchor.sourceReference },
+      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      select: { ...purchaseIdentity, ruleId: true, points: true, grantedAt: true },
+    });
+    assertOwnRewardRows(rows);
+    const ids = new Set(rows.map((row) => row.id));
+    if (!ids.has(anchor.id) || ids.size !== rows.length) throw RastaError.forbidden();
+    let grossPoints = 0;
+    const grants = rows.map<PurchaseDetail['grants'][number]>(
+      ({ id, triggerEvent, sourceReference, points, grantedAt }) => {
+        if (
+          triggerEvent !== PURCHASE_TRIGGER ||
+          sourceReference !== anchor.sourceReference ||
+          !Number.isSafeInteger(points) ||
+          points <= 0
+        )
+          throw RastaError.forbidden();
+        grossPoints += points;
+        return { ...scope, id, triggerEvent, points, grantedAt: grantedAt.toISOString() };
+      },
+    );
+    if (!Number.isSafeInteger(grossPoints)) throw RastaError.forbidden();
+    const detail = { ...scope, totalPoints, grossPoints, grants };
+    const evaluation = await tx.rewardSourceEvaluation.findFirst({
+      where: {
+        organizationId: scope.organizationId,
+        subjectUserId: scope.userId,
+        triggerEvent: PURCHASE_TRIGGER,
+        sourceReference: anchor.sourceReference,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+      },
+      select: purchaseEvaluation,
+    });
+    if (
+      !evaluation ||
+      !matchesPurchaseEvaluation(evaluation, scope, anchor.sourceReference) ||
+      evaluation.outcome !== 'EVALUATED'
+    )
+      return detail;
+
+    // Legacy grants outside the frozen set cannot satisfy a different rule.
+    const frozen = frozenPurchaseRules(evaluation.ruleIds);
+    if (!frozen) return detail;
+    const outstanding = new Set(frozen);
+    const matchedGrants = new Map<string, string>();
+    for (const { id, ruleId } of rows) {
+      if (frozen.has(ruleId)) matchedGrants.set(id, ruleId);
+      outstanding.delete(ruleId);
+    }
+    const reserved =
+      matchedGrants.size || includeReservedPoints
+        ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
+        : undefined;
+    const outstandingPoints =
+      includeReservedPoints && reserved
+        ? outstandingReservationPoints(outstanding, reserved)
+        : undefined;
+    const compared = grants.map((grant) => {
+      const ruleId = matchedGrants.get(grant.id);
+      const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);
+      return {
+        ...grant,
+        matchesEvaluation: ruleId !== undefined,
+        ...(expected !== undefined && {
+          matchesReservationPoints: grant.points === expected,
+          ...(includeReservedPoints && { reservedPoints: expected }),
+        }),
+      };
+    });
+    return {
+      ...detail,
+      outstandingRuleCount: outstanding.size,
+      ...(outstandingPoints !== undefined && { outstandingPoints }),
+      ...(includeReservedPoints &&
+        matchedGrants.size > 0 &&
+        postedReservationDifferences(compared)),
+      grants: compared,
+    };
   }
 
   /**
