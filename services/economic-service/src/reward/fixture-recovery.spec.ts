@@ -258,6 +258,23 @@ function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purcha
   };
 }
 
+function excludedPurchase({ orderId, settlementId }: (typeof rows)[number]['purchase']) {
+  return {
+    settlementId,
+    decision: { eligible: false, reason: 'NO_ELIGIBLE_RULE' },
+    evaluation: {
+      organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: orderId,
+      origin: 'EVENT',
+      outcome: 'NO_RULE',
+      subjectUserId: userId,
+      ruleIds: [],
+    },
+    details: [],
+  };
+}
+
 function retainedFixture() {
   const { purchase, award } = rows[0];
   const { orderId, settlementId } = purchase;
@@ -449,20 +466,7 @@ describe('retained initial reward signals', () => {
       const record = retainedRecord(refused);
       batch.purchases.unshift(record);
       const route = { ...refused, journalId: record.payload.payload.journalId, settledAt };
-      const evidence = {
-        settlementId: refused.settlementId,
-        decision: { eligible: false, reason: 'NO_ELIGIBLE_RULE' },
-        evaluation: {
-          organizationId,
-          triggerEvent: 'ORDER_COMPLETED',
-          sourceReference: refused.orderId,
-          origin: 'EVENT',
-          outcome: 'NO_RULE',
-          subjectUserId: userId,
-          ruleIds: [],
-        },
-        details: [],
-      };
+      const evidence = excludedPurchase(refused);
       resolveSettlement.mockResolvedValueOnce(route);
       readFixture.mockRejectedValueOnce(new Error('unavailable'));
       expect(await replay()).toMatchObject({
@@ -632,6 +636,51 @@ describe('pending local reward deliveries', () => {
       issuances: [{ organizationId, issuanceId: award.issuanceId, status: 'ISSUED' }],
     };
   }
+
+  it('retains a verified exclusion on its own without a grant or another delivery', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, readFixture, db } = retainedFixture();
+      const { purchase } = rows[0];
+      readFixture.mockResolvedValueOnce(excludedPurchase(purchase));
+      const journal = new RewardFixtureJournal(openStore(), env);
+      const delivery = { ...batch, issuances: [] };
+      expect(journal.stage(delivery, asOf)).toBe(true);
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        purchases: [{ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' }],
+        retry: false,
+        acknowledged: true,
+      });
+      const store = openStore();
+      const reopened = new RewardFixtureJournal(store, env);
+      expect(reopened.stage(delivery, asOf)).toBe(false);
+      const purchases = store.readPurchases(organizationId);
+      if (!purchases) throw new Error('Missing purchase checkpoint');
+      expect(reopened.acceptsPostings(organizationId, { purchases, issuances: null })).toBe(false);
+      const saved = reopened.restorePurchases(scope, db);
+      if (!saved) throw new Error('Missing exclusion');
+      expect(saved.reversal(purchase)).toBeNull();
+      const reader = {
+        ...system,
+        authType: 'USER' as const,
+        platformUserId: true,
+        roles: ['DRIVER'],
+        userId,
+      };
+      runWithContext(reader, () => {
+        expect(saved.myHistory({})).toStrictEqual({ items: [] });
+        expect(saved.myOutcomeHistory({})).toStrictEqual({
+          items: [
+            {
+              orderId: purchase.orderId,
+              outcome: { eligible: false, status: 'NO_ELIGIBLE_RULE', addedPoints: '0' },
+            },
+          ],
+        });
+      });
+      expect(readFixture).toHaveBeenCalledTimes(1);
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
 
   it('recovers both signals after the staging process has exited', () =>
     runWithContext(system, async () => {

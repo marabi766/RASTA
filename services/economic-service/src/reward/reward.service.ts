@@ -98,6 +98,8 @@ import {
   type PersonalPurchaseCompensationReceipt,
   type PersonalPurchaseHistory,
   type PersonalPurchaseHistoryRequest,
+  type PersonalPurchaseOutcomePage,
+  type PersonalPurchaseOutcomeRequest,
   type PersonalPurchaseStatement,
   PurchasePostingSimulation,
   purchaseStatementRoles,
@@ -973,7 +975,7 @@ export interface PersonalPurchaseBreakdownItem {
 type StatementFixtures = {
   readonly parts: Pick<
     PurchasePostingSimulation,
-    'myStatement' | 'myBreakdown' | 'myCompensationReceipt' | 'myHistory'
+    'myStatement' | 'myBreakdown' | 'myCompensationReceipt' | 'myHistory' | 'myOutcomeHistory'
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
@@ -1579,6 +1581,11 @@ export class RewardService {
 
   myPurchaseHistory(request: PersonalPurchaseHistoryRequest): PersonalPurchaseHistory {
     return this.personalFixture('parts').myHistory(request);
+  }
+
+  myPurchaseOutcomeHistory(request: PersonalPurchaseOutcomeRequest): PersonalPurchaseOutcomePage {
+    // Eligibility, grants and offsets must all come from the same authorized snapshot.
+    return this.personalFixture('parts').myOutcomeHistory(request);
   }
 
   myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {

@@ -113,6 +113,7 @@ const savedRecord = z.union([pending, scanning]);
 // Read the tenant-scoped keys for duplicate suppression, preserving all
 // evidence for full validation by the posting stores before dispatch.
 const purchaseKey = z.looseObject({ ...tenantScope.shape, settlementId: settlementIdSchema });
+const purchaseRows = z.array(z.looseObject({ purchase: purchaseKey }));
 const issuanceKey = z.looseObject({
   ...tenantScope.shape,
   issuanceId: insuranceIssuanceSignalSchema.shape.issuanceId,
@@ -121,9 +122,12 @@ const completedPurchases = z.strictObject({
   version: z.literal(version),
   provinceId: z.string().min(1),
   checkpoint: tenantScope
-    .extend({ postings: z.array(z.looseObject({ purchase: purchaseKey })).nonempty() })
-    .refine(({ organizationId, postings }) =>
-      postings.every(({ purchase }) => purchase.organizationId === organizationId),
+    .extend({ postings: purchaseRows, excluded: purchaseRows.nonempty().optional() })
+    .refine(
+      ({ organizationId, postings, excluded = [] }) =>
+        (postings.length > 0 || excluded.length > 0) &&
+        postings.every(({ purchase }) => purchase.organizationId === organizationId) &&
+        excluded.every(({ purchase }) => purchase.organizationId === organizationId),
     ),
 });
 const completedIssuances = completedPurchases.extend({
@@ -470,7 +474,10 @@ export class RewardFixtureJournal {
       const current = collect();
       if (!current) return false;
       const { purchase, issuance } = current;
-      const purchaseRecord = purchase?.postings.length ? serialize(purchase) : null;
+      const purchaseRecord =
+        purchase && (purchase.postings.length || purchase.excluded?.length)
+          ? serialize(purchase)
+          : null;
       const issuanceRecord =
         issuance && (issuance.awards.length || issuance.retained.length)
           ? serialize(issuance)
@@ -534,8 +541,11 @@ export class RewardFixtureJournal {
       const outstanding = saved?.queued.map((delivery) => delivery.batch) ?? [];
       if (saved && 'batch' in saved) outstanding.unshift(saved.batch);
       const fresh = distinctSignals(batch, outstanding, {
-        purchases:
-          purchases?.checkpoint.postings.map(({ purchase }) => purchase.settlementId) ?? [],
+        purchases: purchases
+          ? [...purchases.checkpoint.postings, ...(purchases.checkpoint.excluded ?? [])].map(
+              ({ purchase }) => purchase.settlementId,
+            )
+          : [],
         issuances: issuances
           ? [
               ...issuances.checkpoint.awards.map(({ grant }) => grant.issuanceId),
@@ -583,14 +593,17 @@ export class RewardFixtureJournal {
     }
   }
 
-  /** Retained issuance signals alone have no grant to compensate. Validate
+  /** Exclusions and retained issuance signals alone have no grant to compensate. Validate
    * enabled histories from the same authorized row before calling restore. */
   acceptsPostings(organizationId: string, snapshot: PostingSnapshot): boolean {
     try {
       if (!this.#allowed(organizationId)) return false;
       const { provinceId } = this.env.RASTA_PROVINCE_PROFILE;
       const histories = this.#postingHistories(organizationId, provinceId, snapshot);
-      return !!(histories?.purchases || histories?.issuances?.checkpoint.awards.length);
+      return !!(
+        histories?.purchases?.checkpoint.postings.length ||
+        histories?.issuances?.checkpoint.awards.length
+      );
     } catch {
       return false;
     }
