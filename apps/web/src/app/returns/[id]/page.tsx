@@ -23,6 +23,7 @@ import {
   returnCommandsFor,
   sideOf,
 } from '@/server/returns';
+import { PURCHASE_HISTORY, purchaseReversalLookupEnabled } from '@/server/rewards';
 import { actingScope } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
 import { submissionBinding } from '@/server/submission';
@@ -118,6 +119,11 @@ export default async function ReturnPage({
       : null;
 
   const refund = evidence?.refund ?? null;
+  // The payer enters the verified reference in the rewards form. Keep it out of URLs.
+  const reversalLookupHref =
+    refund?.status === 'APPLIED' && refund.reversalId && purchaseReversalLookupEnabled(session)
+      ? pageHref(session, '/rewards#reversalId', { history: PURCHASE_HISTORY })
+      : null;
   const walletRefund =
     query.params.walletRefund !== undefined
       ? await walletRefundOrigin(session, query.params, id, verifiedOrder, evidence)
@@ -182,6 +188,7 @@ export default async function ReturnPage({
           orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
+          reversalLookupHref={reversalLookupHref}
           walletRefund={walletRefund}
           context={pageContext(session)}
           settlementHref={settlementHref}
