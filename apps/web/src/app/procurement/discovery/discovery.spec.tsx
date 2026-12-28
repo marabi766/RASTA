@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { expectNotDisclosed } from '@rasta/testing';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
@@ -7,12 +8,17 @@ import type { WebSession } from '@/server/session';
 import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './[id]/page';
+import { submitQuotation } from './[id]/quotation-actions';
 import AggregationPage from './aggregations/[id]/page';
 import { DiscoveryScreen } from './DiscoveryScreen';
 import DiscoveryPage from './page';
 import { checkQuotationStatus } from './quotation-status-actions';
 
 const mockRefresh = jest.fn();
+jest.mock('./[id]/quotation-actions', () => ({
+  submitQuotation: jest.fn(),
+  checkQuotationReceipt: jest.fn(),
+}));
 jest.mock('./quotation-status-actions', () => ({ checkQuotationStatus: jest.fn() }));
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: mockRefresh }),
@@ -492,14 +498,17 @@ describe('RFQ pages', () => {
   function link(name: string | RegExp): URL {
     return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
   }
-  function clickRetry(read: () => Promise<React.JSX.Element>): Promise<React.JSX.Element> {
+  function clickRetry(
+    read: () => Promise<React.JSX.Element>,
+    name = 'تلاش دوباره',
+  ): Promise<React.JSX.Element> {
     // Simulate the App Router fetching the same server page only on refresh.
     expect(mockRefresh).not.toHaveBeenCalled();
     let refreshed: Promise<React.JSX.Element> | undefined;
     mockRefresh.mockImplementationOnce(() => {
       refreshed = read();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
+    fireEvent.click(screen.getByRole('button', { name }));
     expect(mockRefresh).toHaveBeenCalledTimes(1);
     if (!refreshed) throw new Error('Expected a fresh procurement read');
     return refreshed;
@@ -730,6 +739,9 @@ describe('RFQ pages', () => {
     };
     const detailPath = `/v1/rfqs/${rfq.id}`;
     const minePath = `${detailPath}/quotations/mine`;
+    const refreshName = 'به‌روزرسانی وضعیت پیشنهاد';
+    const commitment = 'a'.repeat(64);
+    const digest = 'b'.repeat(64);
     let query: Record<string, string>;
 
     beforeEach(() => {
@@ -737,6 +749,7 @@ describe('RFQ pages', () => {
       query = { ctx: pageContext(supplier), side: 'SUPPLIER' };
       jest.mocked(currentSession).mockResolvedValue(supplier);
       mockRefresh.mockReset();
+      jest.mocked(submitQuotation).mockClear();
       jest.mocked(checkQuotationStatus).mockClear();
     });
     afterEach(() => {
@@ -968,27 +981,87 @@ describe('RFQ pages', () => {
       gateway.mockRejectedValueOnce(error);
     }
 
-    async function retry(expectedPaths: string[]): Promise<void> {
-      const { container, rerender } = render(await page(query));
-      const competingBid = /QOT-2|ORG-C|private-note|درجه دو|987654321|۹۸۷٬۶۵۴٬۳۲۱/;
-      expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
-      expect(screen.getByText('COR-503')).toBeInTheDocument();
-      expect(container.querySelector('[name="operation"]')).toBeNull();
-      expect(container.innerHTML).not.toMatch(competingBid);
+    function receipt(status: 'SUBMITTED' | 'WITHDRAWN'): ReturnType<typeof taggedReceipt> {
+      return taggedReceipt(
+        {
+          quotationId: 'QOT-1',
+          rfqId: rfq.id,
+          status,
+          revision: 1,
+          receivedAt: rfq.issuedAt,
+          contentCommitment: commitment,
+          receipt: digest,
+          withdrawnAt: status === 'WITHDRAWN' ? rfq.issuedAt : null,
+        },
+        {
+          headers: {
+            authorization: `Bearer ${supplier.accessToken}`,
+            'x-organization-id': supplier.organizationId,
+          },
+        },
+      );
+    }
 
-      rerender(await clickRetry(() => page(query)));
-      expect(container.innerHTML).not.toContain('COR-503');
-
-      expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
-        detailPath,
-        minePath,
-        ...expectedPaths,
+    function expectNoReceipt(): void {
+      expectNotDisclosed(document.body.innerHTML, [
+        'QOT-1',
+        commitment,
+        digest,
+        'آخرین رسید تأییدشده',
+        'انصراف قطعی ثبت شد',
       ]);
+      expect(
+        document.querySelector('[name="operation"], [name="baseline"], [name="unitPriceMinor"]'),
+      ).toBeNull();
+    }
+
+    function expectSupplierReads(...paths: string[]): void {
+      expect(submitQuotation).not.toHaveBeenCalled();
+      expect(gateway.mock.calls.map(([call]) => call.path)).toEqual(paths);
       for (const [call] of gateway.mock.calls) {
         expect(call.method ?? 'GET').toBe('GET');
         expect(call.credential.organizationId).toBe(supplier.organizationId);
       }
-      expect(container.innerHTML).not.toMatch(competingBid);
+      expectNotDisclosed(document.body.innerHTML, [
+        'QOT-2',
+        'ORG-C',
+        'private-note',
+        'درجه دو',
+        'سه روز',
+        '987654321',
+        '۹۸۷٬۶۵۴٬۳۲۱',
+      ]);
+    }
+
+    function expectReceiptOutage(): void {
+      expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
+      expect(screen.getByText('COR-503')).toBeInTheDocument();
+      expectNoReceipt();
+      const refresh = screen.getByRole('button', { name: refreshName });
+      expect(refresh).toBeEnabled();
+      expect(refresh).toHaveAttribute('type', 'button');
+      expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
+    }
+
+    async function retry(expectedPaths: string[]): Promise<void> {
+      const { container, rerender } = render(await page(query));
+      expectReceiptOutage();
+      expectSupplierReads(detailPath, minePath);
+      rerender(await clickRetry(() => page(query), refreshName));
+      expect(container.innerHTML).not.toContain('COR-503');
+      expectSupplierReads(detailPath, minePath, ...expectedPaths);
+    }
+
+    async function outageAfterReceipt(): Promise<ReturnType<typeof render>> {
+      respond(published, receipt('SUBMITTED'));
+      const rendered = render(await page(query));
+      expect(screen.getByText('QOT-1')).toBeVisible();
+      failReceipt();
+      rendered.rerender(await page(query));
+      expectReceiptOutage();
+      expectSupplierReads(detailPath, minePath, detailPath, minePath);
+      gateway.mockClear();
+      return rendered;
     }
 
     it('rechecks the linked RFQ on retry without restoring a stale revision or an editable form', async () => {
@@ -1028,7 +1101,7 @@ describe('RFQ pages', () => {
         url.hash.slice(1),
       );
       expect(screen.getByText(/هنوز رسیدی برای سازمان شما یافت نشد/)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'به‌روزرسانی وضعیت پیشنهاد' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: refreshName })).toBeEnabled();
       expect(screen.getByRole('main').innerHTML).not.toMatch(
         /نسخه ۳|name="operation"|answer\.QUALITY/,
       );
@@ -1039,41 +1112,63 @@ describe('RFQ pages', () => {
       expect(checkQuotationStatus).toHaveBeenCalledTimes(1);
     });
 
+    describe.each(['detail', 'status'])('%s view after a receipt outage', (view) => {
+      beforeEach(() => {
+        if (view === 'status') query.quotation = 'status';
+      });
+
+      it.each([
+        ['SUBMITTED', /آخرین رسید تأییدشده/],
+        ['WITHDRAWN', /انصراف قطعی ثبت شد/],
+      ] as const)('recovers a %s receipt using only reads', async (status, message) => {
+        failReceipt();
+        const confirmed = receipt(status);
+        respond(published, confirmed);
+        await retry([detailPath, minePath]);
+        expect(screen.getByText(message)).toBeVisible();
+        expect(screen.getByText(confirmed.quotationId)).toBeVisible();
+        expect(screen.getByText(confirmed.receipt)).toBeVisible();
+        expect(checkQuotationStatus).not.toHaveBeenCalled();
+        if (view === 'status') {
+          expect(screen.getByRole('button', { name: refreshName })).toBeEnabled();
+        } else {
+          expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+        }
+        if (view === 'detail' && status === 'SUBMITTED') {
+          expect(screen.getByRole('combobox', { name: /نوع درخواست/ })).toHaveValue('REVISE');
+        } else {
+          expect(screen.getByRole('main').innerHTML).not.toMatch(
+            /name="operation"|name="baseline"|answer\.QUALITY/,
+          );
+        }
+      });
+
+      it.each([401, 403, 404])(
+        'withholds the previous receipt, reference and form after refresh returns %i',
+        async (status) => {
+          const { rerender } = await outageAfterReceipt();
+          failReceipt(new GatewayRequestError(status, 'COR-DENIED'));
+          rerender(await clickRetry(() => page(query), refreshName));
+          expectSupplierReads(detailPath, minePath);
+          expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
+          expect(document.body.innerHTML).not.toMatch(/COR-DENIED|COR-503/);
+          expectNoReceipt();
+          expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+        },
+      );
+    });
+
     it('refreshes a withdrawn quotation even when its receipt digest did not change', async () => {
       const target = { ...query, quotation: 'status' };
-      const init = {
-        headers: {
-          authorization: `Bearer ${supplier.accessToken}`,
-          'x-organization-id': supplier.organizationId,
-        },
-      };
-      const submitted = {
-        quotationId: 'QOT-1',
-        rfqId: rfq.id,
-        status: 'SUBMITTED',
-        revision: 1,
-        receivedAt: rfq.issuedAt,
-        contentCommitment: 'a'.repeat(64),
-        receipt: 'b'.repeat(64),
-        withdrawnAt: null,
-      };
-      const withdrawn = { ...submitted, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt };
-      respond(published, taggedReceipt(submitted, init), published, taggedReceipt(withdrawn, init));
+      respond(published, receipt('SUBMITTED'), published, receipt('WITHDRAWN'));
       const { container, rerender } = render(await page(target));
       expect(screen.getByText(/آخرین رسید تأییدشده/)).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'به‌روزرسانی وضعیت پیشنهاد' }));
-      expect(mockRefresh).toHaveBeenCalledTimes(1);
-      rerender(await page(target));
+      rerender(await clickRetry(() => page(target), refreshName));
       expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
       expect(screen.getByText(/انصراف قطعی ثبت شد/)).toBeInTheDocument();
       expect(container.querySelector('[name="operation"]')).toBeNull();
-      expect(gateway.mock.calls.map(([call]) => call.method ?? 'GET')).toEqual([
-        'GET',
-        'GET',
-        'GET',
-        'GET',
-      ]);
+      expectSupplierReads(detailPath, minePath, detailPath, minePath);
     });
 
     it('restores the eligible form only after a fresh read confirms no receipt', async () => {
@@ -1094,23 +1189,39 @@ describe('RFQ pages', () => {
       expect(document.querySelector('[name="operation"]')).toBeNull();
     });
 
-    it.each([401, 403, 404])(
-      'withholds the receipt reference and form after %i',
-      async (status) => {
-        failReceipt();
-        failReceipt(new GatewayRequestError(status, 'COR-DENIED'));
-        await retry([detailPath, minePath]);
-        expect(screen.getByText(/وضعیت پیشنهاد خوانده نشد/)).toBeInTheDocument();
-        expect(document.body.innerHTML).not.toContain('COR-DENIED');
-        expect(document.querySelector('[name="operation"]')).toBeNull();
-      },
-    );
+    it('drops the previous receipt when the supplier becomes a union administrator before refresh', async () => {
+      const { rerender } = await outageAfterReceipt();
+      jest.mocked(currentSession).mockResolvedValue({
+        ...supplier,
+        accessToken: actingAccessToken(supplier.organizationId, ['SUPPLIER', 'UNION_ADMIN']),
+      });
+      respond(published);
+      rerender(await clickRetry(() => page(query), refreshName));
+      expectSupplierReads(detailPath);
+      expectNoReceipt();
+      expect(screen.queryByText('پیشنهاد محرمانه')).toBeNull();
+      expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+    });
+
+    it('rejects a status-only refresh before reading when the supplier role is lost', async () => {
+      query.quotation = 'status';
+      await outageAfterReceipt();
+      jest.mocked(currentSession).mockResolvedValue({
+        ...supplier,
+        accessToken: actingAccessToken(supplier.organizationId, ['ORGANIZATION_ADMIN']),
+      });
+      await expect(clickRetry(() => page(query), refreshName)).rejects.toThrow('not found');
+      expect(submitQuotation).not.toHaveBeenCalled();
+      expect(gateway).not.toHaveBeenCalled();
+      expectNoReceipt();
+    });
 
     it.each([408, 429, 504])('shows the gateway UUID for %i without a form', async (status) => {
       const id = '00000000-0000-4000-8000-000000000001';
       failReceipt(new GatewayRequestError(status, id));
       const { container } = render(await page(query));
       expect(screen.getByText(id)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: refreshName })).toBeEnabled();
       expect(container.querySelector('[name="operation"]')).toBeNull();
     });
 
@@ -1121,6 +1232,7 @@ describe('RFQ pages', () => {
         failReceipt(Object.assign(error, { correlationId: id }));
         const { container } = render(await page(query));
         expect(screen.getByText('در دسترس نیست')).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
         expect(container.innerHTML).not.toContain('COR-');
         expect(container.querySelector('[name="operation"]')).toBeNull();
       },
