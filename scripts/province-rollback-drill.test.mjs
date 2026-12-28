@@ -175,7 +175,7 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   );
   assert.doesNotMatch(
     stdout,
-    /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor/i,
+    /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor|attachment-[01]|document-[01]|documentId|documentRemovedAt|2026-12-02T12:00:00/i,
   );
   assert.doesNotMatch(
     stdout,
@@ -585,7 +585,7 @@ function traceCLI(flag, fault, phase, input) {
           : schedule(fn, delay, ...args);
     }
     const owner = payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
-      { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset' }[fault] ?? 'procurement';
+      { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset', tombstone: 'asset' }[fault] ?? 'procurement';
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync } = fs;
     fs.renameSync = (from, to) => {
@@ -691,7 +691,7 @@ function traceCLI(flag, fault, phase, input) {
       const damage = phase === 'rollback preflight' ? slot === 'candidate'
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault)) {
+      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault)) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
@@ -719,6 +719,7 @@ function traceCLI(flag, fault, phase, input) {
             policy.premiumMinor = (BigInt(policy.premiumMinor) + 1n).toString();
           }
           if (fault === 'claim') data.records[1][1].policyId = data.records[0][0].id;
+          if (fault === 'tombstone') data.records[1][2][1].documentRemovedAt = null;
           if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
           writeFileSync(restored, JSON.stringify(data));
         }
@@ -932,6 +933,7 @@ for (const [fault, when, ...extra] of [
   ['closed policy', 'probe', 'previous--check', 'previous'],
   ['premium', 'pause', 'altered'],
   ['claim', 'recovery verification', 'previous--check', 'previous', 'altered'],
+  ['tombstone', 'recovery verification', 'previous--check', 'previous', 'altered'],
 ]) {
   test(`guided insurance recovery stops on ${fault} during ${when}`, () => {
     const { run, steps } = traceCLI(GUIDED_INSURANCE, fault, when, 'recheck\n');

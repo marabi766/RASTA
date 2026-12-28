@@ -335,9 +335,21 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
       case ASSET: {
         const assetId = 'asset-' + i;
         const policyId = 'policy-' + i;
+        const claimId = 'claim-' + i;
+        const documents = [null, '2026-12-02T12:00:00.123Z'].map((documentRemovedAt, index) => ({
+          organizationId,
+          id: 'attachment-' + i + '-' + index,
+          claimId,
+          assetId,
+          documentId: 'document-' + i + '-' + index,
+          documentRemovedAt,
+          createdAt: '2026-12-01T12:00:00.000Z',
+          createdBy: 'creator-' + i,
+        }));
         return [
           { organizationId, id: policyId, assetId, premiumMinor: amountMinor },
-          { organizationId, id: 'claim-' + i, assetId, policyId, claimedAmountMinor: amountMinor },
+          { organizationId, id: claimId, assetId, policyId, claimedAmountMinor: amountMinor },
+          documents,
         ];
       }
       default:
@@ -351,7 +363,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
  * @typedef {OrderKey & {origin: string, outcome: string, ruleIds: string[], eventId: string, subjectUserId: string, occurredAt: string}} Reservation
  * @typedef {OrderKey & {ruleId: string, points: number, periodKey: string}} ReservationDetail
  * @typedef {{organizationId: string, id?: string, assetId?: string, policyId?: string, paymentIntentId?: string, taskId?: string}} FixtureRow
- * @typedef {FixtureRow | Reservation | ReservationDetail[]} FixtureTable
+ * @typedef {FixtureRow | Reservation | ReservationDetail[] | FixtureRow[]} FixtureTable
  */
 
 // Each synthetic tenant has one evaluated purchase. Match the complete set
@@ -379,6 +391,7 @@ function checkPurchaseReservation(tables, organizationId) {
   const remaining = new Set(reservation.ruleIds);
   for (const detail of details) {
     if (
+      !('ruleId' in detail) ||
       detail.organizationId !== organizationId ||
       detail.triggerEvent !== reservation.triggerEvent ||
       detail.sourceReference !== reservation.sourceReference ||
@@ -418,6 +431,31 @@ function nonempty(value) {
 /** @param {unknown} start @param {unknown} end @returns {boolean} */
 function inSequence(start, end) {
   return nonempty(start) && nonempty(end) && Date.parse(start) <= Date.parse(end);
+}
+
+/** @param {string} org @param {unknown[]} tables @returns {string[]} */
+function insuranceEvidence(org, [policy, claim, documents, ...extra]) {
+  if (
+    extra.length ||
+    !tenantRow(policy, org) ||
+    !nonempty(policy.assetId) ||
+    !tenantRow(claim, org) ||
+    claim.policyId !== policy.id ||
+    claim.assetId !== policy.assetId ||
+    !Array.isArray(documents) ||
+    !documents.length ||
+    !documents.every(
+      (row) =>
+        tenantRow(row, org) &&
+        row.claimId === claim.id &&
+        row.assetId === claim.assetId &&
+        nonempty(row.documentId) &&
+        (row.documentRemovedAt === null ||
+          (nonempty(row.documentRemovedAt) && Number.isFinite(Date.parse(row.documentRemovedAt)))),
+    )
+  )
+    throw new Error();
+  return [rowDigest(policy), rowDigest(claim), rowDigest(documents)];
 }
 
 // Hash the buyer's confirmation with the supplier's fulfilment. The final
@@ -645,20 +683,8 @@ function fingerprints(database, records, { purchaseRewards, returnRefunds, purch
       if (returnRefunds) evidence.push(refundReferences(organizationId, tables.at(-1)));
       return evidence;
     }
+    if (database === ASSET) return [organizationId, ...insuranceEvidence(organizationId, tables)];
     if (Array.isArray(tables[0])) throw new Error();
-    if (database === ASSET) {
-      const [policy, claim] = tables;
-      if (
-        Array.isArray(claim) ||
-        !('id' in policy && 'policyId' in claim) ||
-        !policy.id ||
-        !policy.assetId ||
-        claim.organizationId !== policy.organizationId ||
-        claim.policyId !== policy.id ||
-        claim.assetId !== policy.assetId
-      )
-        throw new Error();
-    }
     return [tables[0].organizationId, ...tables.map(rowDigest)];
   });
 }

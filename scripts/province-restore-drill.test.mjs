@@ -62,7 +62,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
         'ledger_entry',
       ],
     ],
-    ['rasta_asset', ['insurance_policy', 'insurance_claim']],
+    ['rasta_asset', ['insurance_policy', 'insurance_claim', 'insurance_claim_document']],
   ]);
   assert.deepEqual([...TRANSACTION_CHECKS.keys()], [...tables.keys()]);
   for (const [database, { sql, columns }] of TRANSACTION_CHECKS) {
@@ -114,6 +114,19 @@ test('snapshot queries fingerprint each transaction table separately for both fi
   assert.match(
     insurance.sql,
     /p\.organization_id = t\.organization_id AND p\.id = t\.policy_id AND p\.asset_id = t\.asset_id/,
+  );
+  assert.match(
+    insurance.sql,
+    /CASE WHEN bool_and\(EXISTS \(\s*SELECT 1 FROM public\.insurance_claim c/,
+  );
+  assert.match(
+    insurance.sql,
+    /c\.organization_id = t\.organization_id AND c\.id = t\.claim_id AND c\.asset_id = t\.asset_id/,
+  );
+  // Both active and removed references must participate in the whole-row digest.
+  assert.match(
+    insurance.sql,
+    /FROM public\.insurance_claim_document t WHERE t\.organization_id = tenant\)/,
   );
 });
 
@@ -994,13 +1007,15 @@ const insuranceFailure = {
   }),
 };
 
-test('insurance preflight requires trusted policy and claim evidence for each tenant before startup', async (t) => {
+test('insurance preflight requires trusted policy, claim and document evidence for each tenant before startup', async (t) => {
   const { bundle, drill, state } = fixture(t, 'clean', insured, true);
   const trusted = JSON.parse(bundle.restoreManifest);
+  /** @type {(string | null)[][]} */
   const [a, b] = tenants.map((tenant, i) => [
     tenant,
     String(i).repeat(64),
     String(i + 2).repeat(64),
+    String(i + 4).repeat(64),
   ]);
   let started = false;
   const target = {
@@ -1014,9 +1029,13 @@ test('insurance preflight requires trusted policy and claim evidence for each te
     [a],
     [b, a],
     [a, a],
-    [a, [b[0], null, b[2]]],
-    [[a[0], a[1], null], b],
-    [a, [b[0], b[1], 'private claim data']],
+    [a, b.with(1, null)],
+    [a.with(2, null), b],
+    [a, b.with(2, 'private claim data')],
+    [a.slice(0, 3), b.slice(0, 3)],
+    [a, b.slice(0, 3)],
+    [a.with(3, null), b],
+    [a, b.with(3, 'private document data')],
     [a, [...b, b[2]]],
   ]) {
     const restoreManifest = JSON.stringify({
@@ -1036,10 +1055,18 @@ test('insurance preflight requires trusted policy and claim evidence for each te
   assert.equal(state.calls, 0);
 });
 
-test('intact insurance passes both readbacks and swapped claim fingerprints stop the first with private guidance', async (t) => {
+test('intact insurance passes both readbacks and swapped claim or document fingerprints stop the first with private guidance', async (t) => {
   const policies = tenants.map((organizationId, i) => [
     { organizationId, id: 'policy-' + i, assetId: 'asset-' + i },
     { organizationId, id: 'claim-' + i, assetId: 'asset-' + i, policyId: 'policy-' + i },
+    {
+      organizationId,
+      id: 'attachment-' + i,
+      assetId: 'asset-' + i,
+      claimId: 'claim-' + i,
+      documentId: 'document-' + i,
+      documentRemovedAt: i === 0 ? null : '2026-12-02T12:00:00.123Z',
+    },
   ]);
   const tables = { ...records, rasta_asset: policies };
   const intact = fixture(t, 'clean', insured, true, tables);
@@ -1047,20 +1074,26 @@ test('intact insurance passes both readbacks and swapped claim fingerprints stop
   await restored.recheck();
   assert.deepEqual(intact.state.readbacks, [...databases, ...databases]);
 
-  const source = fixture(t, 'clean', insured, true, tables);
-  const trusted = JSON.parse(source.bundle.restoreManifest);
-  const [a, b] = trusted.transactions.rasta_asset;
-  [a[2], b[2]] = [b[2], a[2]];
-  source.bundle.restoreManifest = JSON.stringify(trusted);
-  await assert.rejects(disposable(source).restore(recoveryPlan(insured)), insuranceFailure);
-  assert.deepEqual(source.state.restores, ['rasta_asset']);
+  for (const column of [2, 3]) {
+    const source = fixture(t, 'clean', insured, true, tables);
+    const trusted = JSON.parse(source.bundle.restoreManifest);
+    const [a, b] = trusted.transactions.rasta_asset;
+    [a[column], b[column]] = [b[column], a[column]];
+    source.bundle.restoreManifest = JSON.stringify(trusted);
+    await assert.rejects(disposable(source).restore(recoveryPlan(insured)), insuranceFailure);
+    assert.deepEqual(source.state.restores, ['rasta_asset']);
+  }
   const { steps, database } = insuranceFailure.provinceFailure;
   assert.equal(database, 'rasta_asset');
   const guidance = steps.join(' ');
   assert.match(guidance, /missing or swapped insurance policy and claim/);
+  assert.match(guidance, /claim document fingerprints, including removal timestamps/);
   assert.match(guidance, /same tenant and asset/);
   assert.match(guidance, /fresh empty isolated target/);
-  assert.doesNotMatch(guidance, /ORG-DRILL-|policy-[01]|claim-[01]|[0-9a-f]{64}/);
+  assert.doesNotMatch(
+    guidance,
+    /ORG-DRILL-|policy-[01]|claim-[01]|attachment-|document-|2026-|[0-9a-f]{64}/,
+  );
 });
 
 /** @param {import('node:test').TestContext} t @param {string} source @param {typeof requiredRestores} [targets] */
@@ -1571,24 +1604,59 @@ test('offline insurance restores both linked tenants and rejects changed policie
   for (const damaged of [
     undefined,
     [a],
-    [[null, a[1]], b],
-    [a, [b[0]]],
-    [
-      [b[0], a[1]],
-      [a[0], b[1]],
-    ],
-    [
-      [a[0], b[1]],
-      [b[0], a[1]],
-    ],
-    [a, [b[0], { ...b[1], policyId: a[0].id }]],
-    [[a[0], { ...a[1], assetId: b[0].assetId }], b],
-    [[{ ...a[0], premiumMinor: changedMinor }, a[1]], b],
-    [a, [b[0], { ...b[1], claimedAmountMinor: a[1].claimedAmountMinor }]],
+    [a.with(0, null), b],
+    [a, b.toSpliced(1, 1)],
+    [a.with(0, b[0]), b.with(0, a[0])],
+    [a.with(1, b[1]), b.with(1, a[1])],
+    [a, b.with(1, { ...b[1], policyId: a[0].id })],
+    [a.with(1, { ...a[1], assetId: b[0].assetId }), b],
+    [a.with(0, { ...a[0], premiumMinor: changedMinor }), b],
+    [a, b.with(1, { ...b[1], claimedAmountMinor: a[1].claimedAmountMinor })],
   ]) {
     writeFileSync(file, JSON.stringify({ rows, records: damaged }));
     await assert.rejects(restored.recheck(), insuranceFailure);
   }
+});
+
+test('offline insurance binds active and removed claim documents to each tenant, claim and asset', async (t) => {
+  const { restored, file } = await offlineRestore(t, insured);
+  const intact = readFileSync(file, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(intact);
+  for (const [i, [, claim, documents]] of [a, b].entries()) {
+    assert.equal(documents.length, 2);
+    for (const [index, document] of documents.entries()) {
+      assert.equal(document.organizationId, tenants[i]);
+      assert.equal(document.claimId, claim.id);
+      assert.equal(document.assetId, claim.assetId);
+      assert.equal(document.documentId, 'document-' + i + '-' + index);
+      assert.equal(document.documentRemovedAt, index === 0 ? null : '2026-12-02T12:00:00.123Z');
+    }
+  }
+  const [active, removed] = a[2];
+  for (const damaged of [
+    [a.slice(0, 2), b],
+    [a, b.with(2, [])],
+    [a.with(2, [active]), b],
+    [a.with(2, [removed]), b],
+    [a.with(2, [active, removed, active]), b],
+    [a.with(2, b[2]), b.with(2, a[2])],
+    [a.with(2, [active, { ...removed, documentRemovedAt: '2026-12-02T12:00:00.124Z' }]), b],
+    [a.with(2, [active, { ...removed, documentRemovedAt: null }]), b],
+    [a.with(2, [{ ...active, documentRemovedAt: removed.documentRemovedAt }, removed]), b],
+    [a.with(2, [{ ...active, documentRemovedAt: undefined }, removed]), b],
+    [a.with(2, [{ ...active, documentId: b[2][0].documentId }, removed]), b],
+    [a.with(2, [active, { ...removed, organizationId: tenants[1] }]), b],
+    [a.with(2, [{ ...active, claimId: b[1].id }, removed]), b],
+    [a, b.with(2, [b[2][0], { ...b[2][1], assetId: a[1].assetId }])],
+  ]) {
+    writeFileSync(file, JSON.stringify({ rows, records: damaged }));
+    await assert.rejects(restored.recheck(), insuranceFailure);
+  }
+  writeFileSync(file, intact);
+  await restored.recheck();
 });
 
 test('disabled insurance keeps two asset markers without policy or claim checks', async (t) => {
@@ -1597,7 +1665,7 @@ test('disabled insurance keeps two asset markers without policy or claim checks'
   assert.deepEqual(data, { rows: tenants.map((id) => [id, 'rasta_asset/' + id + '/' + revision]) });
 });
 
-test('insurance alone checks policies and claims without unrelated transaction databases', async (t) => {
+test('insurance alone checks policies, claims and documents without unrelated transaction databases', async (t) => {
   const source = JSON.stringify({ provinceId: 'آزمایش', modules: ['insurance'] });
   const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
   const { file } = await offlineRestore(
