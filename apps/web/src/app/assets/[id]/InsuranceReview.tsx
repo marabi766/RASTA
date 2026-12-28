@@ -2329,6 +2329,7 @@ function ReadOnlyReceiptList({
   // The checked receipt is a comparison candidate only for this view. The storage
   // snapshot must still match the original saved list and pending request exactly.
   const recoveredReference = recovered?.reference;
+  const saleContext = pendingReference ? undefined : recovered?.saleContext;
   const secondInput = useRef<HTMLInputElement>(null);
   const [secondError, setSecondError] = useState('');
   function secondReferenceError(reference: string): string {
@@ -2471,6 +2472,7 @@ function ReadOnlyReceiptList({
       {!busy && lookup && lookup.kind !== 'SINGLE' && (
         <ReceiptPairResult
           comparison={lookup}
+          saleContext={saleContext}
           references={references}
           recoveredReference={recoveredReference}
           review={review}
@@ -2493,10 +2495,10 @@ function ReadOnlyReceiptList({
             refresh={recovered ? refresh : undefined}
             renewalHref={renewalHref}
           />
-          {recovered?.saleContext && !pendingReference && (
+          {saleContext && (
             <SaleComparisonActions
               review={review}
-              saleContext={recovered.saleContext}
+              saleContext={saleContext}
               references={references}
               samples={samples}
               choices={[{ receipt: result, label: 'انتخاب رسید بازیابی‌شده' }]}
