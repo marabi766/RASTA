@@ -245,10 +245,10 @@ type OfferPair = Record<keyof Labels, OfferAmounts>;
 // Only display data survives a failed read. A snapshot can never authorize a review.
 type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
 type AlternativeRequest = { sample: keyof Labels; current: Preview['current'] | undefined };
-// A partial quote retry and a changed receipt both lack a reviewed selection,
+// Pre-review reads and a changed receipt both lack a reviewed selection,
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
-  | { origin: 'PARTIAL' | 'RECEIPT'; previous?: never }
+  | { origin: 'SALE' | 'PARTIAL' | 'RECEIPT'; previous?: never }
   | {
       origin: 'REVIEW';
       previous: ComparisonSnapshot;
@@ -390,6 +390,7 @@ type ActivePolicy = {
 
 type ReviewProps = {
   canRecoverWithoutQuotes?: boolean;
+  canRefreshSale?: boolean;
   comparisonRetryHref?: string | undefined;
   refresh?: ReceiptRefresh | undefined;
   review: InsuranceReviewForm;
@@ -804,6 +805,12 @@ function OfferSession({
       returnedFromReceipt: false,
     },
   );
+  // Losing access to policy history cancels this read without discarding a
+  // recovered receipt or a review that is already in progress.
+  if (loading?.origin === 'SALE' && !props.canRefreshSale) {
+    setRead({ origin: 'SALE', result: { kind: 'UNAVAILABLE' } });
+    select(EMPTY_LIMITS);
+  }
   async function refreshOffers(request: RefreshRequest): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading) return;
@@ -1391,33 +1398,45 @@ function FreshOfferDetails({
   );
 }
 
-function PartialComparisonRetry({
+function ComparisonRefresh({
   result,
+  saleWindow,
   samples,
   onRetry,
 }: {
   result: ComparisonState | undefined;
+  saleWindow: Quote['window'] | undefined;
   samples: Labels;
-  onRetry: () => void;
+  onRetry: (() => void) | undefined;
 }): ReactElement {
   const canRetry =
     !result ||
     result.kind === 'UNAVAILABLE' ||
     (result.kind === 'COMPARISON' &&
-      SAMPLES.some((id) => result.quote.offers[id].status === 'UNAVAILABLE'));
+      (!!saleWindow || SAMPLES.some((id) => result.quote.offers[id].status === 'UNAVAILABLE')));
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col gap-2 text-sm text-content">
       {result && (
         <>
           <p>پیشنهادهای بالای صفحه مربوط به مقایسهٔ قبلی‌اند و دیگر قابل انتخاب نیستند.</p>
-          <FreshOfferDetails result={result} samples={samples} />
+          {!onRetry && result.kind === 'UNAVAILABLE' ? (
+            <Alert tone="info">
+              با دسترسی فعلی به سوابق بیمه، دریافت پیشنهادهای تازه ممکن نیست.
+            </Alert>
+          ) : (
+            <FreshOfferDetails result={result} samples={samples} previousWindow={saleWindow} />
+          )}
         </>
       )}
-      {canRetry && (
+      {canRetry && onRetry && (
         <>
-          <p>با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.</p>
+          <p>
+            {saleWindow
+              ? 'سقف‌های واردشده حفظ می‌شوند. برای ادامه باید یک پیشنهاد تازه انتخاب کنید و شرایط آن را بررسی کنید.'
+              : 'با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.'}
+          </p>
           <Button type="button" tone="secondary" onClick={onRetry}>
-            دریافت دوبارهٔ پیشنهادهای بیمه
+            {saleWindow ? 'دریافت پیشنهادهای تازه برای مقایسه' : 'دریافت دوبارهٔ پیشنهادهای بیمه'}
           </Button>
         </>
       )}
@@ -4101,6 +4120,7 @@ function OfferReview({
   refreshed,
   refreshOffers,
   canRecoverWithoutQuotes,
+  canRefreshSale,
   comparisonRetryHref,
   refresh,
   renewalHref,
@@ -4463,18 +4483,30 @@ function OfferReview({
         </Button>
       </div>
     ) : null;
-  // Only retry a partial comparison authorized by the page. A retry before review has
-  // no previously reviewed terms and must keep the buyer's limits local to this scope.
-  const retryHref =
-    !pending && !recovering && state.kind === 'IDLE' ? comparisonRetryHref : undefined;
+  // A complete sale needs both signed offers to start. After a read, keep its
+  // refresh available even if a provider drops out or the read fails.
+  const beforeReview = !pending && !recovering && (state.kind === 'IDLE' || canReopen);
+  const completeSale =
+    (!refreshed || refreshed.origin === 'PARTIAL') &&
+    SAMPLES.every((id) => newSale?.offers[id].status === 'AVAILABLE' && review.tokens[id]);
+  const saleWindow =
+    beforeReview && ((canRefreshSale && completeSale) || refreshed?.origin === 'SALE')
+      ? saleQuote?.window
+      : undefined;
+  const retryHref = beforeReview && state.kind === 'IDLE' ? comparisonRetryHref : undefined;
+  const retryPartial =
+    retryHref && (refreshed ? refreshed.origin === 'PARTIAL' : quote && comparison.active);
   const retry =
-    retryHref &&
-    slot &&
-    (refreshed ? refreshed.origin === 'PARTIAL' : quote && comparison.active) ? (
-      <PartialComparisonRetry
+    slot && (saleWindow || retryPartial) ? (
+      <ComparisonRefresh
         result={refreshed?.result}
+        saleWindow={saleWindow}
         samples={samples}
-        onRetry={() => refreshOffers({ origin: 'PARTIAL' })}
+        onRetry={
+          saleWindow && !canRefreshSale
+            ? undefined
+            : () => refreshOffers({ origin: saleWindow ? 'SALE' : 'PARTIAL' })
+        }
       />
     ) : retryHref && !refreshed ? (
       <p dir="rtl" className="text-sm text-content">
