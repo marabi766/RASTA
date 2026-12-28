@@ -158,6 +158,9 @@ export default async function HomePage() {
   // token's active organization's, which a switch made elsewhere moves.
   const roles = sessionRoles(session) ?? [];
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
+  const portalRole = roles.includes('SYSTEM_ADMIN')
+    ? roles.includes('ORGANIZATION_ADMIN') ? 'مدیر سامانه و سازمان' : 'مدیر سامانه'
+    : roles.includes('ORGANIZATION_ADMIN') ? 'مدیر سازمان' : null;
   // Identity can withdraw a membership before token renewal. Check only the
   // pinned membership before any tenant probes. Its rows never grant actions.
   const result = await fetchCurrentUser(session);
@@ -350,7 +353,12 @@ export default async function HomePage() {
         <>
           <header className="flex flex-wrap items-center justify-between gap-2 text-content">
             <h1 className="flex items-center gap-2 text-xl font-bold"><LayoutGrid size={18} aria-hidden /> خانه</h1>
-            {result.kind === 'USER' && <IsolatedText>{displayName(result.user)}</IsolatedText>}
+            {result.kind === 'USER' && (
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <IsolatedText>{displayName(result.user)}</IsolatedText>
+                <span data-portal-role className="text-sm text-accent-on-surface">{portalRole}</span>
+              </span>
+            )}
             <Presentation />
           </header>
           <ProvinceBoard data={province} compact />
@@ -361,7 +369,15 @@ export default async function HomePage() {
             <h1 className={styles.eyebrow}><LayoutGrid size={18} aria-hidden /> خانه</h1>
             <p className={styles.scopeName}>{scopeName}</p>
             {result.kind === 'USER' ? (
-              <p className={styles.welcome}><UserRound size={17} aria-hidden /> <IsolatedText>{displayName(result.user)}</IsolatedText></p>
+              <p className={styles.welcome}>
+                <UserRound size={17} aria-hidden />
+                <IsolatedText>{displayName(result.user)}</IsolatedText>
+                {portalRole && (
+                  <span data-portal-role className="text-primary-200 text-xs font-semibold">
+                    <span aria-hidden="true" className="me-2">·</span>{portalRole}
+                  </span>
+                )}
+              </p>
             ) : null}
           </div>
           <div className={styles.network} aria-hidden="true" />

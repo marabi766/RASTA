@@ -26,7 +26,7 @@
   font-weight: 800;
   line-height: var(--leading-tight);
 }
-.welcome { margin-block-start: calc(var(--spacing) * 5); font-size: var(--text-sm); }
+.welcome { flex-wrap: wrap; margin-block-start: calc(var(--spacing) * 5); font-size: var(--text-sm); }
 .welcome svg, .eyebrow svg { flex-shrink: 0; color: var(--color-primary-300); }
 
 .network {

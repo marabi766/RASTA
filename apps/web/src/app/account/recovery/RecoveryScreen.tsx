@@ -1,3 +1,4 @@
+import { SWITCH_ACCOUNT_HREF } from '@/lib/switch-account';
 import { Alert, Button, ButtonLink, PageHeader, ThemeSwitch } from '@/ui';
 
 /**
@@ -36,7 +37,7 @@ export const RECOVERY_LOGOUT = 'خروج از این حساب';
 export const RECOVERY_SWITCH = 'ورود با حساب دیگر';
 
 /** The sign-in that asks for credentials again (`app/auth/login/route.ts`). */
-export const SWITCH_ACCOUNT_HREF = '/auth/login?prompt=login';
+export { SWITCH_ACCOUNT_HREF };
 
 export function RecoveryScreen({
   csrfToken,
