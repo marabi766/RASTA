@@ -501,9 +501,11 @@ function PurchaseList({
 function ReversalStatus({
   evidence,
   previous,
+  explanation = 'این وضعیت به معنی کسر امتیاز نیست.',
 }: {
   evidence: ReviewItem | undefined;
   previous?: ReviewItem | undefined;
+  explanation?: string;
 }): React.JSX.Element {
   if (!evidence && !previous)
     return <p className="mt-2 text-sm text-content-muted">در این نوبت بررسی نشده است.</p>;
@@ -547,7 +549,7 @@ function ReversalStatus({
           {current.hasPendingCase && current.status !== 'PENDING' && (
             <p>درخواست دیگری هم در دست بررسی است.</p>
           )}
-          <p className="text-content-muted">این وضعیت به معنی کسر امتیاز نیست.</p>
+          <p className="text-content-muted">{explanation}</p>
         </>
       )}
     </div>
@@ -1545,6 +1547,14 @@ export default async function RewardsPage({
             {notice.outstandingPoints !== undefined &&
               ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
           </p>
+        )}
+        {notice?.reversal && (
+          <div role="status">
+            <ReversalStatus
+              evidence={notice.reversal}
+              explanation="این برگشت به معنی کسر امتیاز، قابل پرداخت بودن پاداش یا تغییر موجودی نیست."
+            />
+          </div>
         )}
       </PurchaseLookup>
     </form>

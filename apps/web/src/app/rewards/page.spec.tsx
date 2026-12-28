@@ -1403,6 +1403,60 @@ describe('exact purchase lookup', () => {
     const recheck = source === 'evaluation recheck';
     const params = recheck ? history : query;
     const matched = { ...owner, grantId: purchaseGrant.id };
+    const reservation = { grantId: null, evaluation: 'EVALUATED', outstandingRuleCount: 2 };
+
+    it.each([
+      ['APPLIED', false, 'برگشت کل مبلغ تسویه ثبت شده است.'],
+      ['PARTIALLY_APPLIED', true, 'برگشت بخشی از مبلغ تسویه ثبت شده است.'],
+    ] as const)(
+      'shows a %s refund before posting without crediting a grant',
+      async (status, hasPendingCase, label) => {
+        const form = recheck ? await pendingForm() : formFor(orderId);
+        const notice = {
+          evaluation: reservation.evaluation,
+          outstandingRuleCount: reservation.outstandingRuleCount,
+          ...(hasPendingCase && { outstandingPoints: 20 }),
+          reversal: { status, hasPendingCase },
+        };
+        gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null, ...notice }));
+        const url = await submit(form);
+        const token = url.searchParams.get('evaluation');
+        if (!token) throw new Error('Missing evaluation notice');
+        expect(Object.fromEntries(url.searchParams)).toEqual({ ...params, evaluation: token });
+        expect(readPurchaseEvaluation(member(), token)).toEqual(notice);
+        expectNotDisclosed(url.href, [
+          orderId,
+          evaluationRef,
+          status,
+          'reversal',
+          'hasPendingCase',
+        ]);
+
+        answer({ ...emptyHistory, balance });
+        const page = await render(Object.fromEntries(url.searchParams));
+        expect(page).toContain('dir="rtl"');
+        expect(page).toContain('در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.');
+        expect(page.includes('۲۰ امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.')).toBe(
+          hasPendingCase,
+        );
+        expect(page).toContain('وضعیت برگشت تسویه');
+        expect(page).toContain(label);
+        expect(page.includes('درخواست دیگری هم در دست بررسی است.')).toBe(hasPendingCase);
+        expect(page).toContain(
+          'این برگشت به معنی کسر امتیاز، قابل پرداخت بودن پاداش یا تغییر موجودی نیست.',
+        );
+        expect(page).toContain('>۱٬۲۳۴</dd>');
+        expect(page.match(/>۰<\/dd>/g)).toHaveLength(2);
+        expect(page).not.toContain('detail=');
+        expectNotDisclosed(page, [
+          orderId,
+          evaluationRef,
+          status,
+          'hasPendingCase',
+          balance.lifetimeCreditMinor,
+        ]);
+      },
+    );
 
     it.each([
       ['PENDING', true],
@@ -1455,7 +1509,17 @@ describe('exact purchase lookup', () => {
         { reversal, reversalId: 'private-reversal' },
         { reversal, grantId: null },
         { reversal, grantId: null, evaluation: 'NO_RULE' },
-        { reversal, grantId: null, evaluation: 'EVALUATED', outstandingRuleCount: 1 },
+        { reversal, grantId: null, evaluation: 'EVALUATED' },
+        { ...reservation, reversal: { status: 'PENDING', hasPendingCase: true } },
+        { ...reservation, reversal: { status: 'REJECTED', hasPendingCase: false } },
+        { ...reservation, reversal: { status: 'APPLIED' } },
+        { ...reservation, reversal: { ...reversal, hasPendingCase: 'false' } },
+        { ...reservation, reversal: { ...reversal, amountMinor: '10' } },
+        { ...reservation, reversal, compensationPoints: '-1' },
+        { ...reservation, reversal, outstandingPoints: 1 },
+        { ...reservation, reversal, evaluation: 'NO_RULE' },
+        { ...reservation, reversal, userId: 'USR-B' },
+        { ...reservation, reversal, organizationId: 'ORG-B' },
         { reversal, evaluation: 'EVALUATED' },
         { reversal, userId: 'USR-B' },
         { reversal, organizationId: 'ORG-B' },
@@ -1826,6 +1890,53 @@ describe('exact purchase lookup', () => {
     expectNotDisclosed(page, [orderId, rewardId(101), balance.lifetimeCreditMinor, 'IRR']);
   });
 
+  it('seals refund evidence without disclosing its presence or accepting a replay in another context', async () => {
+    const session = member();
+    const reservation = { evaluation: 'EVALUATED', outstandingRuleCount: 2 };
+    const lengths = new Set<number>();
+    for (const extra of [
+      {},
+      { outstandingPoints: 20 },
+      { reversal: { status: 'APPLIED', hasPendingCase: true } },
+      { outstandingPoints: 20, reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: false } },
+    ]) {
+      const notice = { ...reservation, ...extra };
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null, ...notice }));
+      const token = (await submit(formFor(orderId))).searchParams.get('evaluation');
+      if (!token) throw new Error('Missing evaluation notice');
+      lengths.add(token.length);
+      const body = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString());
+      expect(body).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+      expect(readPurchaseEvaluation(session, token)).toEqual(notice);
+      const purpose = 'reward-purchase-evaluation';
+      for (const invalid of [
+        signPayload(session, purpose, notice, 60),
+        signPayload(session, purpose, { sealed: 'invalid' }, 60),
+        signPayload(session, purpose, { ...body, ...notice }, 60),
+        signPayload(session, purpose, body, -1),
+        token + 'x',
+      ]) {
+        expect(readPurchaseEvaluation(session, invalid)).toBeUndefined();
+      }
+      for (const other of [
+        { ...session, csrfToken: 'new-session' },
+        member(['DRIVER', 'AUDITOR']),
+        member(['DRIVER'], { rasta_uid: 'USR-B' }),
+        {
+          ...session,
+          organizationId: 'ORG-B',
+          accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+            sub: session.subject,
+            rasta_uid: owner.userId,
+          }),
+        },
+      ]) {
+        expect(readPurchaseEvaluation(other, token)).toBeUndefined();
+      }
+    }
+    expect(lengths.size).toBe(1);
+  });
+
   it.each([
     [{ evaluation: 'NO_RULE' }, 'هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.'],
     [
@@ -1849,27 +1960,8 @@ describe('exact purchase lookup', () => {
       if (!token) throw new Error('Missing evaluation notice');
       expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, evaluation: token });
       const body = Buffer.from(token.split('.')[0] ?? '', 'base64url').toString();
-      const visible =
-        'outstandingPoints' in notice
-          ? {
-              evaluation: notice.evaluation,
-              outstandingRuleCount: notice.outstandingRuleCount,
-              sealedPoints: expect.any(String),
-            }
-          : notice;
-      expect(JSON.parse(body)).toEqual({ ...visible, exp: expect.any(Number) });
-      if ('outstandingPoints' in notice) {
-        const purpose = 'reward-purchase-evaluation';
-        const session = member();
-        const damaged = { ...visible, sealedPoints: 'invalid' };
-        for (const invalid of [
-          signPayload(session, purpose, notice, 60),
-          signPayload(session, purpose, damaged, 60),
-          signPayload(session, purpose, JSON.parse(body), -1),
-        ]) {
-          expect(readPurchaseEvaluation(session, invalid)).toBeUndefined();
-        }
-      }
+      expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+      expect(readPurchaseEvaluation(member(), token)).toEqual(notice);
       answer({
         balance,
         purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
@@ -1878,6 +1970,7 @@ describe('exact purchase lookup', () => {
       const page = await render({ ...query, evaluation: token });
       expect(page).toContain('dir="rtl"');
       expect(page).toContain('<p role="status">' + message + '</p>');
+      expect(page).not.toContain('وضعیت برگشت تسویه');
       expect(page).not.toContain('detail=');
       expect(page).not.toContain('برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.');
       expect(page.match(/>۰<\/dd>/g)).toHaveLength(2);
