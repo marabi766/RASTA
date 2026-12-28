@@ -1,10 +1,17 @@
+import { z } from 'zod';
 import { canonicalQuantity, PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
-import { OFFER_SORTS } from '@/server/marketplace';
+import {
+  catalogueCursor,
+  catalogueQuery,
+  OFFER_SORTS,
+  PRODUCT_SEARCH_LIMITS,
+} from '@/server/marketplace';
 import type { PageParams } from '@/server/page-context';
 import { canReadSuppliers } from '@/server/portal-nav';
 import { sessionAuthority, type SessionTokens } from '@/server/session-organization';
 import { PLATFORM_ROLES } from '@/server/supplier-commands';
 import type { SupplierSummary } from '@/server/suppliers';
+import { MAX_CATALOGUE_CATEGORY } from '../marketplace/MarketplaceScreen';
 
 export type SupplierRecordScope =
   | { readonly kind: 'PLATFORM' }
@@ -34,28 +41,39 @@ export function supplierRecordHref(
 
 // Match the product segments used for comparison links on order lines.
 const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
-const COMPARISON_FIELDS = new Set(['fromProduct', 'sort', 'quantity']);
+const searchText = catalogueQuery.regex(/^\P{Cc}*$/u);
+const sort = z.enum(OFFER_SORTS).optional();
+const comparisonSchema = z
+  .strictObject({
+    fromProduct: z.string().regex(PRODUCT_SEGMENT),
+    q: searchText.optional(),
+    category: searchText.max(MAX_CATALOGUE_CATEGORY).optional(),
+    sort,
+    quantity: z
+      .string()
+      .refine(
+        (value) =>
+          value.length <= String(PLACE_ORDER_LIMITS.quantity.max).length &&
+          canonicalQuantity(value) === value,
+      )
+      .optional(),
+    limit: z
+      .string()
+      .refine((value) => PRODUCT_SEARCH_LIMITS.some((n) => String(n) === value))
+      .optional(),
+    cursor: catalogueCursor.optional(),
+    offerSort: sort,
+  })
+  .refine(({ cursor, offerSort }) => offerSort === undefined || cursor !== undefined);
 
-export interface SupplierComparison {
-  readonly fromProduct: string;
-  readonly sort?: (typeof OFFER_SORTS)[number];
-  readonly quantity?: string;
-}
+export type SupplierComparison = Readonly<z.infer<typeof comparisonSchema>>;
 
 /** Project the same bounded selection on both legs. Never carry a destination URL. */
 export function supplierComparison(params: PageParams): SupplierComparison | undefined {
-  const { fromProduct, quantity } = params;
-  if (typeof fromProduct !== 'string' || !PRODUCT_SEGMENT.test(fromProduct)) return undefined;
-  if (Object.keys(params).some((key) => !COMPARISON_FIELDS.has(key))) return undefined;
-  const sort = OFFER_SORTS.find((option) => option === params.sort);
-  if (params.sort !== undefined && !sort) return undefined;
-  if (
-    quantity !== undefined &&
-    (typeof quantity !== 'string' ||
-      quantity.length > String(PLACE_ORDER_LIMITS.quantity.max).length ||
-      canonicalQuantity(quantity) !== quantity)
-  ) {
+  const selection = comparisonSchema.safeParse(params).data;
+  // Never reuse a continuation after normalizing one of its search terms.
+  if (!selection || selection.q !== params.q || selection.category !== params.category) {
     return undefined;
   }
-  return { fromProduct, sort, quantity };
+  return selection;
 }

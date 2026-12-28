@@ -223,6 +223,11 @@ const CATALOGUE_OFFER: Offer = {
   supplierQualification: 'QUALIFIED',
 };
 
+const SELLER_RECORD = {
+  data: { ...SELLER, registeredBy: 'USR_A', qualifications: [], suspensions: [] },
+  correlationId: 'supplier',
+};
+
 const FILTERS = { q: 'شیلنگ + مهره & واشر #۱', category: 'قطعات یدکی', limit: '50' };
 const CURSOR = `PRD_50.${'c'.repeat(64)}`;
 
@@ -274,24 +279,50 @@ async function readPage(
   return render(<>{(page.props as { children: ReactNode }).children}</>);
 }
 
-function retryUrl(view: ReturnType<typeof render>): URL {
-  const retry = view.getByRole('link', { name: /تلاش دوباره/ });
-  if (!(retry instanceof HTMLAnchorElement)) throw new Error('Expected a retry anchor');
-  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
-  return new URL(retry.href);
+async function readCatalogue(
+  viewer: WebSession,
+  query: Record<string, string | string[] | undefined>,
+): Promise<ReturnType<typeof render>> {
+  jest.mocked(currentSession).mockResolvedValueOnce(viewer);
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce({
+      data: { items: [PRODUCT], nextCursor: null },
+      correlationId: 'catalogue',
+    })
+    .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+  const page = await MarketplacePage({ searchParams: Promise.resolve(query) });
+  return render(<>{(page.props as { children: ReactNode }).children}</>);
 }
 
-function resultsQuery(view: ReturnType<typeof render>): Record<string, string> {
-  const link = view.getByRole('link', { name: /بازگشت به نتایج/ });
-  if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected a results anchor');
+async function readSupplier(viewer: WebSession, url: URL): Promise<ReturnType<typeof render>> {
+  jest.mocked(currentSession).mockResolvedValueOnce(viewer);
+  const page = await SupplierPage({
+    params: Promise.resolve({ id: url.pathname.slice('/suppliers/'.length) }),
+    searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+  });
+  return render(<>{(page.props as { children: ReactNode }).children}</>);
+}
+
+function navigationLink(view: ReturnType<typeof render>, name: string | RegExp): HTMLAnchorElement {
+  const link = view.getByRole('link', { name });
+  if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected a navigation anchor');
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   const url = new URL(link.href);
   expect(url.origin).toBe(window.location.origin);
-  expect(url.pathname).toBe('/marketplace');
   expect(url.hash).toBe('');
-  const params = Object.fromEntries(url.searchParams);
-  expect([...url.searchParams]).toHaveLength(Object.keys(params).length);
-  return params;
+  expect([...url.searchParams]).toHaveLength(new Set(url.searchParams.keys()).size);
+  return link;
+}
+
+function retryUrl(view: ReturnType<typeof render>): URL {
+  return new URL(navigationLink(view, /تلاش دوباره/).href);
+}
+
+function resultsQuery(view: ReturnType<typeof render>): Record<string, string> {
+  const url = new URL(navigationLink(view, /بازگشت به نتایج/).href);
+  expect(url.pathname).toBe('/marketplace');
+  return Object.fromEntries(url.searchParams);
 }
 
 function comparisonForm(view: ReturnType<typeof render>, name: string | RegExp): HTMLFormElement {
@@ -365,20 +396,13 @@ describe('reading the offers page', () => {
     expect(back).toEqual(submitted);
     sorted.unmount();
 
-    jest.mocked(currentSession).mockResolvedValueOnce(buyer);
-    jest
-      .mocked(callGateway)
-      .mockResolvedValueOnce({ data: { items: [PRODUCT] }, correlationId: 'catalogue' })
-      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
-    const page = await MarketplacePage({ searchParams: Promise.resolve(back) });
-    const results = render(<>{(page.props as { children: ReactNode }).children}</>);
+    const results = await readCatalogue(buyer, back);
     expect(results.getByRole('searchbox', { name: 'جست‌وجو' })).toHaveValue(FILTERS.q);
     expect(results.getByRole('searchbox', { name: 'دسته' })).toHaveValue(FILTERS.category);
     expect(results.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(FILTERS.limit);
     expect(results.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(sort);
     expect(results.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('7');
-    const product = results.getByRole('link', { name: PRODUCT.name });
-    if (!(product instanceof HTMLAnchorElement)) throw new Error('Expected a product anchor');
+    const product = navigationLink(results, PRODUCT.name);
     expect(Object.fromEntries(new URL(product.href).searchParams)).toEqual(submitted);
     expect(submitPlaceOrder).not.toHaveBeenCalled();
     expect(callGatewayWrite).not.toHaveBeenCalled();
@@ -496,29 +520,45 @@ describe('reading the offers page', () => {
     },
   );
 
-  it('returns from a supplier to fresh offers with the live quantity and sort but no checkout selection', async () => {
+  it('returns through fresh offers to the same catalogue page with independent sorts and live quantity', async () => {
     const buyer = {
       ...buyerSession(),
       accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'UNION_ADMIN']),
     };
-    const sort = 'LEAD_TIME_ASC';
+    const search = {
+      q: FILTERS.q,
+      category: FILTERS.category,
+      sort: 'PRICE_ASC',
+      limit: FILTERS.limit,
+      cursor: CURSOR,
+    };
+    const initial = boundQuery(buyer, { ...search, quantity: '3' });
+    const catalogue = await readCatalogue(buyer, initial);
+    const product = navigationLink(catalogue, PRODUCT.name);
+    const productUrl = new URL(product.href);
+    expect(Object.fromEntries(productUrl.searchParams)).toEqual(initial);
+    catalogue.unmount();
+
     mockReads();
-    const view = await readPage(
+    const offers = await readPage(
       buyer,
-      PRODUCT.id,
-      boundQuery(buyer, {
-        ...FILTERS,
-        cursor: CURSOR,
-        sort: 'PRICE_ASC',
-        offerSort: sort,
-        quantity: '3',
-      }),
+      productUrl.pathname.slice('/marketplace/'.length),
+      Object.fromEntries(productUrl.searchParams),
     );
+    const sort = 'LEAD_TIME_ASC';
+    fireEvent.change(offers.getByRole('combobox', { name: 'ترتیب' }), { target: { value: sort } });
+    const form = comparisonForm(offers, 'ترتیب پیشنهادها');
+    const sorted = Object.fromEntries(
+      Array.from(new FormData(form), ([key, value]) => [key, String(value)] as const),
+    );
+    expect(sorted).toEqual({ ...initial, offerSort: sort });
+    offers.unmount();
+
+    mockReads();
+    const view = await readPage(buyer, PRODUCT.id, sorted);
     const quantity = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
-    const supplier = view.getByRole('link', { name: SELLER.displayName });
-    if (!(supplier instanceof HTMLAnchorElement)) throw new Error('Expected a supplier anchor');
+    const supplier = navigationLink(view, SELLER.displayName);
     expect(supplier.closest('form')).toBeNull();
-    expect(supplier).toHaveAttribute('referrerpolicy', 'no-referrer');
     for (const value of ['', '۰', '۱۰۰۰۰۰۱']) {
       fireEvent.change(quantity, { target: { value } });
       expect(new URL(supplier.href).searchParams.has('quantity')).toBe(false);
@@ -528,32 +568,31 @@ describe('reading the offers page', () => {
     expect(within(view.getByRole('form', { name: 'ثبت سفارش' })).getByRole('combobox')).toHaveValue(
       OFFER.id,
     );
-    const detailUrl = new URL(supplier.href);
-    expect(detailUrl.origin).toBe(window.location.origin);
+    const detailUrl = new URL(navigationLink(view, SELLER.displayName).href);
     expect(detailUrl.pathname).toBe(`/suppliers/${SELLER.id}`);
     const params = Object.fromEntries(detailUrl.searchParams);
-    expect(params).toEqual(boundQuery(buyer, { fromProduct: PRODUCT.id, sort, quantity: '4' }));
+    const comparison = { ...sorted, quantity: '4' };
+    expect(params).toEqual({ fromProduct: PRODUCT.id, ...comparison });
     view.unmount();
 
-    jest.mocked(currentSession).mockResolvedValueOnce(buyer);
-    jest.mocked(callGateway).mockResolvedValueOnce({
-      data: { ...SELLER, registeredBy: 'USR_A', qualifications: [], suspensions: [] },
-      correlationId: 'supplier',
-    });
-    const page = await SupplierPage({
-      params: Promise.resolve({ id: detailUrl.pathname.slice('/suppliers/'.length) }),
-      searchParams: Promise.resolve(params),
-    });
-    const detail = render(<>{(page.props as { children: ReactNode }).children}</>);
-    const back = detail.getByRole('link', { name: 'بازگشت به مقایسهٔ پیشنهادها' });
-    if (!(back instanceof HTMLAnchorElement)) throw new Error('Expected a comparison anchor');
+    const beforeSupplier = jest.mocked(callGateway).mock.calls.length;
+    jest.mocked(callGateway).mockResolvedValueOnce(SELLER_RECORD);
+    const detail = await readSupplier(buyer, detailUrl);
+    const panel = within(detail.getByRole('region', { name: 'عملکرد تأمین‌کننده' }));
+    expect(panel.getByText(/در دسترس نیست/)).toBeInTheDocument();
+    expect(panel.queryByRole('progressbar')).toBeNull();
+    expect(
+      jest
+        .mocked(callGateway)
+        .mock.calls.slice(beforeSupplier)
+        .map(([request]) => request.path),
+    ).toEqual([`/v1/suppliers/${SELLER.id}`]);
+    const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها');
     expect(back.closest('form')).toBeNull();
-    expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
     const returnUrl = new URL(back.href);
-    expect(returnUrl.origin).toBe(window.location.origin);
     expect(returnUrl.pathname).toBe(`/marketplace/${PRODUCT.id}`);
     const query = Object.fromEntries(returnUrl.searchParams);
-    expect(query).toEqual(boundQuery(buyer, { sort, quantity: '4' }));
+    expect(query).toEqual(comparison);
     detail.unmount();
 
     const reads = jest.mocked(callGateway).mock.calls.length;
@@ -574,6 +613,18 @@ describe('reading the offers page', () => {
     const checkout = within(returned.getByRole('form', { name: 'ثبت سفارش' }));
     expect(checkout.getByRole('combobox')).toHaveValue('');
     expect(checkout.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    const results = resultsQuery(returned);
+    expect(results).toEqual({ ...initial, quantity: '4' });
+    returned.unmount();
+
+    const listing = await readCatalogue(buyer, results);
+    expect(jest.mocked(callGateway).mock.calls.at(-2)?.[0].path).toBe(
+      `/v1/products?${new URLSearchParams(search)}`,
+    );
+    expect(listing.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(search.sort);
+    expect(listing.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('4');
+    const again = navigationLink(listing, PRODUCT.name);
+    expect(Object.fromEntries(new URL(again.href).searchParams)).toEqual(results);
     for (const [request] of jest.mocked(callGateway).mock.calls) {
       expect(request.method ?? 'GET').toBe('GET');
       expect(request).not.toHaveProperty('body');
@@ -581,6 +632,70 @@ describe('reading the offers page', () => {
     expect(submitPlaceOrder).not.toHaveBeenCalled();
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { reason: 'insufficient data', message: /تعداد سفارش‌های واجد شرایط.*کافی نیست/ },
+    { reason: '503', message: /دریافت امتیاز ممکن نشد/ },
+  ])(
+    'keeps a read-only comparison when owner performance is unavailable ($reason)',
+    async ({ reason, message }) => {
+      const owner = {
+        ...buyerSession(SELLER.organizationId),
+        accessToken: actingAccessToken(SELLER.organizationId, ['SUPPLIER']),
+      };
+      const results = boundQuery(owner, { ...FILTERS, cursor: CURSOR, quantity: '5' });
+      const query = { ...results, offerSort: 'PRICE_DESC' };
+      mockReads();
+      const offers = await readPage(owner, PRODUCT.id, query);
+      expect(offers.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      const link = navigationLink(offers, SELLER.displayName);
+      const destination = new URL(link.href);
+      expect(Object.fromEntries(destination.searchParams)).toEqual({
+        fromProduct: PRODUCT.id,
+        ...query,
+      });
+      offers.unmount();
+
+      const gateway = jest.mocked(callGateway).mockResolvedValueOnce(SELLER_RECORD);
+      if (reason === '503') {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'performance'));
+      } else {
+        gateway.mockResolvedValueOnce({
+          data: {
+            supplierId: SELLER.id,
+            organizationId: SELLER.organizationId,
+            status: 'UNAVAILABLE',
+            reason: 'INSUFFICIENT_DATA',
+          },
+          correlationId: 'performance',
+        });
+      }
+      const detail = await readSupplier(owner, destination);
+      expect(gateway.mock.calls.at(-1)?.[0]).toMatchObject({
+        path: `/v1/suppliers/${SELLER.id}/performance`,
+        credential: { organizationId: SELLER.organizationId },
+      });
+      const panel = detail.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+      expect(panel).toHaveTextContent(message);
+      expect(within(panel).queryByRole('progressbar')).toBeNull();
+      const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها');
+      const returnUrl = new URL(back.href);
+      const returned = Object.fromEntries(returnUrl.searchParams);
+      expect(returned).toEqual(query);
+      detail.unmount();
+
+      mockReads();
+      const comparison = await readPage(
+        owner,
+        returnUrl.pathname.slice('/marketplace/'.length),
+        returned,
+      );
+      expect(comparison.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(query.offerSort);
+      expect(resultsQuery(comparison)).toEqual(results);
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['product', 'offers', 'directory'] as const)(
     'recovers from a %s 503 by reading the same comparison again without ordering',
