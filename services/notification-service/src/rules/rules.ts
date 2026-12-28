@@ -1508,21 +1508,44 @@ function settlementAttemptBucket(timestamp: string, streamSeq?: number): string 
   return streamSeq === undefined ? timestamp : `attempt:${streamSeq}`;
 }
 
-export const ORDER_SETTLEMENT_STARTED_RULE: NotificationRule<
-  z.infer<typeof orderSettlementStartedPayload>
-> = {
+const orderSettlementStart = {
   ...buyerOrderRule,
-  ruleKey: 'order.settlement-started',
   eventName: 'ORDER_SETTLEMENT_STARTED',
   eventVersion: 1,
   payloadSchema: orderSettlementStartedPayload,
-  dedupeBucket: ({ startedAt }, streamSeq) => settlementAttemptBucket(startedAt, streamSeq),
+  sourceIdentity: orderSourceIdentity,
+  dedupeBucket: (
+    { startedAt }: z.infer<typeof orderSettlementStartedPayload>,
+    streamSeq?: number,
+  ) => settlementAttemptBucket(startedAt, streamSeq),
+} as const;
+
+const orderSettlementStartTemplate = {
+  ...orderTemplate,
+  title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
+  body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
+} as const;
+
+export const ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderSettlementStartedPayload>
+> = {
+  ...orderSettlementStart,
+  ...supplierReceipt,
+  ruleKey: 'order.settlement-started-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   template: {
-    ...orderTemplate,
-    key: 'order.settlement-started.in-app',
-    title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
-    body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
+    ...orderSettlementStartTemplate,
+    key: 'order.settlement-started-supplier.in-app',
   },
+};
+
+export const ORDER_SETTLEMENT_STARTED_RULE: NotificationRule<
+  z.infer<typeof orderSettlementStartedPayload>
+> = {
+  ...orderSettlementStart,
+  ruleKey: 'order.settlement-started',
+  additionalRecipient: ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
+  template: { ...orderSettlementStartTemplate, key: 'order.settlement-started.in-app' },
 };
 
 const orderSettlementFailure = {
