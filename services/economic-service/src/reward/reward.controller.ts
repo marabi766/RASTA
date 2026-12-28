@@ -61,8 +61,11 @@ import {
   assertOwnRewardRows,
   assertOwnRewardStanding,
   assertVisibleRewardRules,
+  issuanceLookupIdsSchema,
+  MAX_ISSUANCE_LOOKUPS,
   type OutstandingPurchase,
   type OutstandingSummary,
+  type PersonalIssuanceBreakdownItem,
   type PersonalIssuanceOutcomeItem,
   type PersonalPurchaseBreakdownItem,
   type PersonalPurchaseStatementItem,
@@ -165,14 +168,23 @@ const issuanceStatementBody = {
     issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
   },
 };
-const MAX_ISSUANCE_OUTCOMES = 5;
-const issuanceOutcomesRequest = z.strictObject({
-  issuanceIds: z
-    .array(issuanceStatementRequest.shape.issuanceId)
-    .min(1)
-    .max(MAX_ISSUANCE_OUTCOMES)
-    .refine((ids) => new Set(ids).size === ids.length, 'Issuance IDs must be distinct'),
-});
+const issuanceBatchRequest = z.strictObject({ issuanceIds: issuanceLookupIdsSchema });
+const issuanceBatchBody = {
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['issuanceIds'],
+    properties: {
+      issuanceIds: {
+        type: 'array',
+        minItems: 1,
+        maxItems: MAX_ISSUANCE_LOOKUPS,
+        uniqueItems: true,
+        items: issuanceStatementBody.properties.issuanceId,
+      },
+    },
+  },
+};
 const issuancePointFields = {
   originalPoints: { type: 'string', pattern: '^[0-9]+$' },
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
@@ -239,6 +251,36 @@ function issuanceDetailResponse(
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
         [field]: issuanceDetailSchema(...variants),
+      },
+    },
+  };
+}
+
+function issuanceBatchResponse(
+  field: 'statement' | 'outcome',
+  ...variants: [IssuanceFields, ...IssuanceFields[]]
+): ApiResponseOptions {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ISSUANCE_LOOKUPS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['issuanceId', field],
+            properties: {
+              issuanceId: issuanceStatementBody.properties.issuanceId,
+              [field]: issuanceDetailSchema(...variants),
+            },
+          },
+        },
       },
     },
   };
@@ -801,6 +843,29 @@ export class RewardController {
     return { source: 'FIXTURE', statement: this.rewards.myIssuanceBreakdown(body.issuanceId) };
   }
 
+  @Post('me/issuance/breakdowns')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated reward breakdowns for a batch of insurance issuances',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in input order. Missing, unowned and pre-award revoked issuances return a null statement. Grant points minus the cap reduction give original points. Adding signed compensation gives remaining points. All values are decimal strings with no spendable credit.',
+  })
+  @ApiBody(issuanceBatchBody)
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range issuance list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceBatchResponse('statement', issuanceBreakdownFields))
+  myIssuanceBreakdowns(
+    @Body(zodPipe(issuanceBatchRequest)) body: z.infer<typeof issuanceBatchRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalIssuanceBreakdownItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myIssuanceBreakdowns(body.issuanceIds) };
+  }
+
   @Post('me/issuance/outcome')
   @HttpCode(200)
   @Roles(...issuanceReaderRoles)
@@ -834,52 +899,14 @@ export class RewardController {
     description:
       'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in input order. Missing and unowned outcomes return null. Point values are decimal strings with no spendable credit.',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['issuanceIds'],
-      properties: {
-        issuanceIds: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_ISSUANCE_OUTCOMES,
-          uniqueItems: true,
-          items: issuanceStatementBody.properties.issuanceId,
-        },
-      },
-    },
-  })
+  @ApiBody(issuanceBatchBody)
   @ApiBadRequestResponse({
     description: 'Invalid, duplicate or out-of-range issuance list, unexpected fields or query.',
   })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['source', 'items'],
-      properties: {
-        source: { type: 'string', enum: ['FIXTURE'] },
-        items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_ISSUANCE_OUTCOMES,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['issuanceId', 'outcome'],
-            properties: {
-              issuanceId: issuanceStatementBody.properties.issuanceId,
-              outcome: issuanceDetailSchema(...issuanceOutcomeVariants),
-            },
-          },
-        },
-      },
-    },
-  })
+  @ApiOkResponse(issuanceBatchResponse('outcome', ...issuanceOutcomeVariants))
   myIssuanceOutcomes(
-    @Body(zodPipe(issuanceOutcomesRequest)) body: z.infer<typeof issuanceOutcomesRequest>,
+    @Body(zodPipe(issuanceBatchRequest)) body: z.infer<typeof issuanceBatchRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; items: PersonalIssuanceOutcomeItem[] } {
     return { source: 'FIXTURE', items: this.rewards.myIssuanceOutcomes(body.issuanceIds) };
