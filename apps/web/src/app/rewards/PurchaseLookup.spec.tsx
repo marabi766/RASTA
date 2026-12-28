@@ -24,10 +24,19 @@ const compensated = {
   kind: 'found',
   totals: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
 } as const;
+const firstRef = 'a'.repeat(64);
+const secondRef = 'a'.repeat(63) + 'b';
+const firstLine = { ...compensated.totals, lineRef: firstRef };
+const secondLine = {
+  originalPoints: '11',
+  compensationPoints: '-2',
+  netPoints: '9',
+  lineRef: secondRef,
+};
 const breakdown = {
   kind: 'found',
   totals: { originalPoints: '16', compensationPoints: '-7', netPoints: '9' },
-  lines: [compensated.totals, { originalPoints: '11', compensationPoints: '-2', netPoints: '9' }],
+  lines: [firstLine, secondLine],
 } satisfies PurchaseStatementResult;
 const csrf = 'test-csrf';
 const submission = 'test-submission';
@@ -36,6 +45,8 @@ function expectOrderForm(form: FormData): void {
   expect(form.getAll('orderId')).toEqual([orderId]);
   expect(form.getAll(CSRF_FIELD)).toEqual([csrf]);
   expect(form.getAll(SUBMISSION_FIELD)).toEqual([submission]);
+  expect(form.has('lineRef')).toBe(false);
+  expect(form.has('includeLineRefs')).toBe(false);
 }
 
 function lookupForm(boundSubmission = submission): React.JSX.Element {
@@ -109,12 +120,55 @@ it('shows each simulated grant in posting order with signed deductions and remai
   expect(screen.queryByRole('button', { name: recheckBreakdown })).toBeNull();
 });
 
+it('matches a reordered compensation to the second of two equal awards only once', async () => {
+  const first = { ...award.totals, lineRef: firstRef };
+  const second = { ...award.totals, lineRef: secondRef };
+  const corrected = { ...compensated.totals, lineRef: secondRef };
+  const totals = { originalPoints: '10', compensationPoints: '-5', netPoints: '5' };
+  lookup
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: { originalPoints: '10', compensationPoints: '0', netPoints: '10' },
+      lines: [first, second],
+    })
+    .mockResolvedValueOnce({ kind: 'found', totals, lines: [corrected, first] })
+    .mockResolvedValueOnce({ kind: 'found', totals, lines: [first, corrected] });
+  enterOrder();
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  expect(await screen.findByRole('list')).not.toHaveTextContent('بررسی پیشین');
+  fireEvent.click(screen.getByRole('button', { name: recheckBreakdown }));
+  const rows = await screen.findAllByRole('listitem');
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent('پاداش ۱');
+  expect(rows[0]).not.toHaveTextContent('بررسی پیشین');
+  expect(within(rows[0]).getByText('امتیاز باقی‌مانده').nextElementSibling).toHaveTextContent(
+    /^۵$/,
+  );
+  expect(rows[1]).toHaveTextContent('پاداش ۲');
+  expect(rows[1]).toHaveTextContent(
+    'از بررسی پیشین، ۵ امتیاز آزمایشی دیگر از این پاداش کسر شده است.',
+  );
+  expect(within(rows[1]).getByText('−۵')).toHaveAttribute('dir', 'ltr');
+  expect(screen.getByRole('status')).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+  for (const ref of [firstRef, secondRef]) {
+    expect(document.body.innerHTML).not.toContain(ref);
+    expect(window.location.href).not.toContain(ref);
+  }
+  fireEvent.click(screen.getByRole('button', { name: recheckBreakdown }));
+  expect(await screen.findByRole('list')).not.toHaveTextContent('بررسی پیشین');
+  expect(screen.getAllByRole('listitem')[1]).toHaveTextContent('−۵');
+  for (const [form] of lookup.mock.calls) expectOrderForm(form);
+});
+
 it('replaces changed grant rows even when the totals are identical and clears them for a summary', async () => {
   lookup
     .mockResolvedValueOnce(breakdown)
     .mockResolvedValueOnce({
       ...breakdown,
-      lines: [award.totals, { originalPoints: '11', compensationPoints: '-7', netPoints: '4' }],
+      lines: [
+        { ...award.totals, lineRef: firstRef },
+        { ...secondLine, compensationPoints: '-7', netPoints: '4' },
+      ],
     })
     .mockResolvedValueOnce({ kind: 'found', totals: breakdown.totals });
   enterOrder();
@@ -123,6 +177,9 @@ it('replaces changed grant rows even when the totals are identical and clears th
   fireEvent.click(screen.getByRole('button', { name: recheckBreakdown }));
   expect(await screen.findByText('۴')).toBeVisible();
   expect(screen.queryByText('−۲')).toBeNull();
+  const rows = screen.getAllByRole('listitem');
+  expect(rows[0]).toHaveTextContent('۵ امتیاز آزمایشی کمتر شده است');
+  expect(rows[1]).toHaveTextContent('۵ امتیاز آزمایشی دیگر از این پاداش کسر شده است');
   expect(screen.queryByText(/آخرین بررسی موفق/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: label }));
   expect(await screen.findByRole('button', { name: recheck })).toBeVisible();
@@ -137,10 +194,7 @@ it('discards the breakdown on a transient failure and retries the same order wit
     .mockResolvedValueOnce({
       kind: 'found',
       totals: { originalPoints: '16', compensationPoints: '-16', netPoints: '0' },
-      lines: [
-        compensated.totals,
-        { originalPoints: '11', compensationPoints: '-11', netPoints: '0' },
-      ],
+      lines: [{ ...secondLine, compensationPoints: '-11', netPoints: '0' }, firstLine],
     });
   const input = enterOrder();
   fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
@@ -151,6 +205,7 @@ it('discards the breakdown on a transient failure and retries the same order wit
   expect(input).toHaveValue(orderId);
   fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره برای دریافت ریز پاداش‌ها' }));
   expect(await screen.findByText('−۱۱')).toBeVisible();
+  expect(screen.getAllByRole('listitem')[1]).toHaveTextContent('۹ امتیاز آزمایشی دیگر');
   expect(screen.queryByText('−۲')).toBeNull();
   expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
   expect(lookup).toHaveBeenCalledTimes(3);
@@ -160,10 +215,90 @@ it('discards the breakdown on a transient failure and retries the same order wit
   }
 });
 
+it.each([
+  {
+    mismatch: 'substituted reference',
+    response: { ...breakdown, lines: [firstLine, { ...secondLine, lineRef: 'c'.repeat(64) }] },
+  },
+  {
+    mismatch: 'swapped original amounts',
+    response: {
+      ...breakdown,
+      lines: [
+        { ...firstLine, lineRef: secondRef },
+        { ...secondLine, lineRef: firstRef },
+      ],
+    },
+  },
+  {
+    mismatch: 'missing award',
+    response: { ...compensated, lines: [firstLine] },
+  },
+  {
+    mismatch: 'extra award',
+    response: {
+      ...breakdown,
+      totals: { originalPoints: '21', compensationPoints: '-7', netPoints: '14' },
+      lines: [firstLine, secondLine, { ...award.totals, lineRef: 'c'.repeat(64) }],
+    },
+  },
+  { mismatch: 'summary only', response: { kind: 'found' as const, totals: breakdown.totals } },
+])('withholds a $mismatch and retries against the last valid awards', async ({ response }) => {
+  lookup
+    .mockResolvedValueOnce(breakdown)
+    .mockResolvedValueOnce(response)
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: { originalPoints: '16', compensationPoints: '-8', netPoints: '8' },
+      lines: [firstLine, { ...secondLine, compensationPoints: '-3', netPoints: '8' }],
+    });
+  enterOrder();
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  fireEvent.click(await screen.findByRole('button', { name: recheckBreakdown }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+  expect(screen.queryByRole('list')).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(document.body.innerHTML).not.toContain('c'.repeat(64));
+  fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره برای دریافت ریز پاداش‌ها' }));
+  expect((await screen.findAllByRole('listitem'))[1]).toHaveTextContent('۱ امتیاز آزمایشی دیگر');
+});
+
+it('keeps single-point changes above safe integer precision scoped to the same order', async () => {
+  const before = {
+    originalPoints: '9007199254740997',
+    compensationPoints: '-9007199254740992',
+    netPoints: '5',
+  };
+  const after = { ...before, compensationPoints: '-9007199254740993', netPoints: '4' };
+  lookup
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: before,
+      lines: [{ ...before, lineRef: firstRef }],
+    })
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: after,
+      lines: [{ ...after, lineRef: firstRef }],
+    })
+    .mockResolvedValueOnce(breakdown);
+  const input = enterOrder();
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  fireEvent.click(await screen.findByRole('button', { name: recheckBreakdown }));
+  expect(await screen.findByRole('listitem')).toHaveTextContent('۱ امتیاز آزمایشی دیگر');
+  fireEvent.change(input, { target: { value: 'ORD_' + '2'.repeat(26) } });
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  expect(await screen.findByRole('list')).not.toHaveTextContent('بررسی پیشین');
+  expect(screen.getAllByRole('listitem')).toHaveLength(2);
+});
+
 it.each(['forbidden', 'missing'] as const)(
   'drops all breakdown data on a %s recheck',
   async (kind) => {
-    lookup.mockResolvedValueOnce(breakdown).mockResolvedValueOnce({ kind });
+    lookup
+      .mockResolvedValueOnce(breakdown)
+      .mockResolvedValueOnce({ kind })
+      .mockResolvedValueOnce({ ...compensated, lines: [firstLine] });
     enterOrder();
     fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
     fireEvent.click(await screen.findByRole('button', { name: recheckBreakdown }));
@@ -171,6 +306,8 @@ it.each(['forbidden', 'missing'] as const)(
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.queryByText('امتیاز اولیه')).toBeNull();
     expect(screen.queryByText('امتیاز خالص')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+    expect(await screen.findByRole('listitem')).not.toHaveTextContent('بررسی پیشین');
   },
 );
 

@@ -53,7 +53,9 @@ const totals = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' }
 const fixture = { source: 'FIXTURE', statement: totals };
 const partial = { originalPoints: '11', compensationPoints: '-2', netPoints: '9' };
 const breakdownTotals = { originalPoints: '16', compensationPoints: '-7', netPoints: '9' };
-const breakdown = { ...breakdownTotals, lines: [totals, partial] };
+const firstLine = { ...totals, lineRef: 'a'.repeat(64) };
+const secondLine = { ...partial, lineRef: 'b'.repeat(64) };
+const breakdown = { ...breakdownTotals, lines: [firstLine, secondLine] };
 const breakdownFixture = { source: 'FIXTURE', statement: breakdown };
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 const originalFixture = process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
@@ -259,20 +261,23 @@ it.each([
 });
 
 it.each([
-  { intent: 'statement', payload: fixture, expected: { kind: 'found', totals } },
+  { intent: 'statement', payload: fixture, expected: { kind: 'found', totals }, body: { orderId } },
   {
     intent: 'breakdown',
     payload: breakdownFixture,
-    expected: { kind: 'found', totals: breakdownTotals, lines: [totals, partial] },
+    expected: { kind: 'found', totals: breakdownTotals, lines: breakdown.lines },
+    body: { orderId, includeLineRefs: true },
   },
 ] as const)(
-  'retries the private $intent with only the order in the body and the session tenant',
-  async ({ intent, payload, expected }) => {
+  'retries the private $intent with the session tenant and server-selected fields',
+  async ({ intent, payload, expected, body: expectedBody }) => {
     const session = member();
     jest.mocked(currentSession).mockResolvedValue(session);
     const form = submission(session);
     form.set('organizationId', 'ORG-B');
     form.set('userId', 'USR-B');
+    form.set('includeLineRefs', intent === 'statement' ? 'true' : 'false');
+    form.set('lineRef', 'c'.repeat(64));
     const submissionProof = form.get(SUBMISSION_FIELD);
     expect(submissionProof).toEqual(expect.any(String));
     gateway
@@ -289,7 +294,7 @@ it.each([
       const body = String(init?.body);
       expect(body).not.toContain(session.csrfToken);
       expect(body).not.toContain(submissionProof);
-      expect(JSON.parse(body)).toEqual({ orderId });
+      expect(JSON.parse(body)).toEqual(expectedBody);
       const headers = new Headers(init?.headers);
       expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
       expect(headers.get('x-organization-id')).toBe(session.organizationId);
@@ -310,8 +315,13 @@ it('preserves exact integer strings beyond safe JS numbers', async () => {
     totals: statement,
   });
   const lines = [
-    { originalPoints: '9007199254740993', compensationPoints: '0', netPoints: '9007199254740993' },
-    { originalPoints: '4', compensationPoints: '-4', netPoints: '0' },
+    {
+      lineRef: firstLine.lineRef,
+      originalPoints: '9007199254740993',
+      compensationPoints: '0',
+      netPoints: '9007199254740993',
+    },
+    { lineRef: secondLine.lineRef, originalPoints: '4', compensationPoints: '-4', netPoints: '0' },
   ];
   gateway.mockResolvedValueOnce(Response.json({ ...fixture, statement: { ...statement, lines } }));
   expect(await findPurchasePoints(submission(), 'breakdown')).toEqual({
@@ -335,6 +345,7 @@ it.each([
     { netPoints: '-1', compensationPoints: '-6' },
     { originalPoints: '9007199254740993', compensationPoints: '0', netPoints: '9007199254740992' },
     { creditAmountMinor: '123' },
+    { lineRef: firstLine.lineRef },
   ].map((fields) => ({ ...fixture, statement: { ...totals, ...fields } })),
 ])('rejects malformed or disclosing statement %#', async (reply) => {
   gateway.mockResolvedValueOnce(Response.json(reply));
@@ -347,21 +358,33 @@ it.each([
   { ...breakdownFixture, orderId },
   ...[
     { lines: [] },
-    { lines: [partial] }, // Same net, different original and compensated totals.
-    { lines: [totals, { ...partial, compensationPoints: 'bad' }] },
-    { lines: [totals, { ...partial, originalPoints: 11 }] },
-    { lines: [totals, { ...partial, grantId: 'private' }] },
-    { lines: [totals, { ...partial, creditAmountMinor: '123' }] },
+    { lines: [secondLine] }, // Same net, different original and compensated totals.
+    { lines: [totals, partial] },
+    { lines: [firstLine, partial] },
+    ...[
+      null,
+      1,
+      '',
+      'A'.repeat(64),
+      'g'.repeat(64),
+      'b'.repeat(63),
+      'b'.repeat(65),
+      firstLine.lineRef,
+    ].map((lineRef) => ({ lines: [firstLine, { ...secondLine, lineRef }] })),
+    { lines: [firstLine, { ...secondLine, compensationPoints: 'bad' }] },
+    { lines: [firstLine, { ...secondLine, originalPoints: 11 }] },
+    { lines: [firstLine, { ...secondLine, grantId: 'private' }] },
+    { lines: [firstLine, { ...secondLine, creditAmountMinor: '123' }] },
     {
       lines: [
-        { ...totals, netPoints: '1' },
-        { ...partial, netPoints: '8' },
+        { ...firstLine, netPoints: '1' },
+        { ...secondLine, netPoints: '8' },
       ],
     },
     {
       lines: [
-        { ...totals, compensationPoints: '-6', netPoints: '-1' },
-        { ...partial, compensationPoints: '-1', netPoints: '10' },
+        { ...firstLine, compensationPoints: '-6', netPoints: '-1' },
+        { ...secondLine, compensationPoints: '-1', netPoints: '10' },
       ],
     },
     { originalPoints: '17', netPoints: '10' },
@@ -372,6 +395,7 @@ it.each([
       netPoints: '9007199254740992',
       lines: [
         {
+          lineRef: firstLine.lineRef,
           originalPoints: '9007199254740993',
           compensationPoints: '0',
           netPoints: '9007199254740993',
@@ -445,7 +469,7 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
   expect(await findPurchasePoints(form, 'breakdown')).toEqual({
     kind: 'found',
     totals: breakdownTotals,
-    lines: [totals, partial],
+    lines: breakdown.lines,
   });
   const nextUser = {
     ...member(),

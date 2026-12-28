@@ -28,11 +28,12 @@ function points(value: string): string {
     : toPersianDigits(groupDigits(value));
 }
 
-type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
+type FoundStatement = Extract<PurchaseStatementResult, { kind: 'found' }>;
+type Totals = FoundStatement['totals'];
 type Statement = {
   intent: PurchaseStatementIntent;
   result: PurchaseStatementResult | { kind: 'loading' };
-  previous: Totals | null;
+  previous: FoundStatement | null;
 };
 
 function statementLabel(intent: PurchaseStatementIntent, statement: Statement | null): string {
@@ -58,6 +59,35 @@ function comparison(previous: Totals, current: Totals): string {
   if (offset === 0n && previous.originalPoints === current.originalPoints)
     return 'امتیازهای این سفارش از آخرین بررسی موفق تغییری نکرده‌اند.';
   return 'صورت‌حساب این سفارش از آخرین بررسی موفق تغییر کرده است.';
+}
+
+function matchBreakdown(
+  current: FoundStatement,
+  previous: FoundStatement | null,
+): PurchaseStatementResult {
+  if (!current.lines?.length) return { kind: 'unavailable' };
+  if (!previous) return current;
+  if (previous.lines?.length !== current.lines.length) return { kind: 'unavailable' };
+
+  // Keep the first posting order even when equal awards arrive in a different order.
+  const byRef = new Map(current.lines.map((line) => [line.lineRef, line]));
+  const lines: typeof current.lines = [];
+  for (const original of previous.lines) {
+    const line = byRef.get(original.lineRef);
+    if (!line || line.originalPoints !== original.originalPoints) return { kind: 'unavailable' };
+    lines.push(line);
+  }
+  return { ...current, lines };
+}
+
+function deductionChange(previous: Totals | undefined, current: Totals): string | null {
+  if (!previous) return null;
+  const offset = BigInt(previous.compensationPoints) - BigInt(current.compensationPoints);
+  if (offset > 0n)
+    return `از بررسی پیشین، ${points(offset.toString())} امتیاز آزمایشی دیگر از این پاداش کسر شده است.`;
+  if (offset < 0n)
+    return `کسری این پاداش نسبت به بررسی پیشین ${points((-offset).toString())} امتیاز آزمایشی کمتر شده است.`;
+  return null;
 }
 
 export function PointTotals({
@@ -99,22 +129,29 @@ function PurchaseStatement({ result, previous }: Statement): React.JSX.Element |
   if (result.kind === 'loading') return null;
   if (result.kind !== 'found')
     return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{messages[result.kind]}</p>;
+  const previousLines = new Map(previous?.lines?.map((line) => [line.lineRef, line]));
   return (
     <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
       <h3 className="font-bold">صورت‌حساب امتیاز آزمایشی این سفارش</h3>
       <p className="text-sm">
         این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.
       </p>
-      {previous && <p className="font-bold">{comparison(previous, result.totals)}</p>}
+      {previous && !result.lines && (
+        <p className="font-bold">{comparison(previous.totals, result.totals)}</p>
+      )}
       <PointTotals totals={result.totals} />
       {result.lines && (
         <ol aria-label="ریز پاداش‌ها به ترتیب ثبت" className="divide-y divide-border">
-          {result.lines.map((line, index) => (
-            <li key={index} className="space-y-1 py-2">
-              <h4 className="font-bold">پاداش {points(String(index + 1))}</h4>
-              <PointTotals totals={line} perGrant />
-            </li>
-          ))}
+          {result.lines.map((line, index) => {
+            const change = deductionChange(previousLines.get(line.lineRef), line);
+            return (
+              <li key={line.lineRef} className="space-y-1 py-2">
+                <h4 className="font-bold">پاداش {points(String(index + 1))}</h4>
+                {change && <p className="font-bold">{change}</p>}
+                <PointTotals totals={line} perGrant />
+              </li>
+            );
+          })}
         </ol>
       )}
     </div>
@@ -135,16 +172,16 @@ export function PurchaseLookup({
 
   async function readStatement(form: FormData, intent: PurchaseStatementIntent): Promise<void> {
     if (busy) return;
-    // Equal totals do not imply that individual grants are unchanged.
-    const summary = intent === 'statement' && statement?.intent === intent ? statement : null;
-    const previous =
-      summary?.result.kind === 'found' ? summary.result.totals : (summary?.previous ?? null);
+    const prior = statement?.intent === intent ? statement : null;
+    const previous = prior?.result.kind === 'found' ? prior.result : (prior?.previous ?? null);
     const request: Statement = { intent, result: { kind: 'loading' }, previous };
     setStatement(request);
     setEdited(true);
     let result: PurchaseStatementResult;
     try {
       result = await findPurchasePoints(form, intent);
+      if (intent === 'breakdown' && result.kind === 'found')
+        result = matchBreakdown(result, previous);
     } catch (error) {
       unstable_rethrow(error);
       result = { kind: 'unavailable' };
