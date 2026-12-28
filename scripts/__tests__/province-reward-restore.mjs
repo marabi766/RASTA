@@ -250,6 +250,11 @@ const tokenVerifier = {
   },
 };
 
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {import('../../services/economic-service/dist/reward/fixture-store.js').LocalPendingFixtureStore} store
+ * @param {{disabled?: string, missing?: string, otherProvince?: boolean}} [options]
+ */
 export async function statementApi(t, store, { disabled, missing, otherProvince = false } = {}) {
   const selected = modules.filter((name) => name !== disabled);
   const local = profile(...selected);
