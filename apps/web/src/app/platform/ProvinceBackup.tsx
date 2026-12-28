@@ -19,6 +19,7 @@ import {
   type InventoryPair,
 } from './province-backup';
 import {
+  compareTargetFile,
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
@@ -51,6 +52,7 @@ type Selection = {
   selection: number;
   comparisons: Partial<Record<ComparisonKey, PinComparison | null>>;
 };
+type TargetReview = { selection: number; result: PinComparison | 'reading' };
 type ReportResult<T> = { kind: 'reading' | 'unverified' } | (T & Selection);
 type ReviewProps = {
   build: ((MatchedDrill | StandaloneRollback) & Selection) | null;
@@ -573,7 +575,7 @@ function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonF
       key: 'compareCandidateProfileDigest',
       check: build.compareCandidateProfileDigest,
       label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
-      hint: 'مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
+      hint: 'فایل تطبیق مقصد را انتخاب کنید یا مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
       subject: 'اثر انگشت نمایهٔ مقصد',
       match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
       mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
@@ -587,9 +589,38 @@ function ReportReview({
   compare,
   children,
 }: ReviewProps & { children: ReactNode }): ReactElement {
+  const targetPicker = useId();
+  const targetLabel = useId();
+  const targetHint = useId();
+  const manualTarget = useRef<HTMLInputElement>(null);
+  const [targetFile, setTargetFile] = useState<TargetReview | null>(null);
+  // Keep the live region mounted, but never reuse a comparison across report selections.
+  const fileResult =
+    targetFile && targetFile.selection === build?.selection ? targetFile.result : null;
+
+  async function selectTarget(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    if (!build || !('compareCandidateProfileDigest' in build)) return;
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    if (manualTarget.current) manualTarget.current.value = '';
+    const pending: TargetReview = { selection: build.selection, result: 'reading' };
+    setTargetFile(pending);
+    const result =
+      files.length === 1
+        ? await compareTargetFile(files[0], build.compareCandidateProfileDigest)
+        : 'invalid';
+    setTargetFile((current) => (current === pending ? { ...pending, result } : current));
+  }
   const standalone = build && !('compareCandidateProfileDigest' in build);
   const checks = build
     ? comparisonFields(build).map((field) => {
+        if (field.key === 'compareCandidateProfileDigest' && fileResult) {
+          const error =
+            fileResult === 'invalid'
+              ? 'فایل تطبیق مقصد معتبر نیست. فایل اصلی طرح تأییدشده را انتخاب کنید.'
+              : comparisonError(field, fileResult === 'reading' ? null : fileResult);
+          return { ...field, comparison: fileResult, error };
+        }
         const comparison = build.comparisons[field.key] ?? null;
         return { ...field, comparison, error: comparisonError(field, comparison) };
       })
@@ -599,12 +630,27 @@ function ReportReview({
     <>
       {build && (
         <div key={build.selection} className="space-y-3">
-          <p className="text-content-muted">
+          <p id={targetHint} className="text-content-muted">
             {standalone
               ? 'شناسه‌های ساخت را از مرجعی مستقل از این گزارش وارد کنید.'
-              : 'شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند.'}{' '}
+              : 'شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند. فایل تطبیق مقصدِ طرح تأییدشده (JSON تا ۴ کیلوبایت) جایگزین اثر انگشت دستی می‌شود.'}{' '}
             از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت.
           </p>
+          {!standalone && (
+            <label htmlFor={targetPicker} className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              <span id={targetLabel}>انتخاب فایل تطبیق مقصد</span>
+              <input
+                id={targetPicker}
+                aria-labelledby={targetLabel}
+                aria-describedby={targetHint}
+                className="sr-only"
+                type="file"
+                accept=".json,application/json"
+                onChange={selectTarget}
+              />
+            </label>
+          )}
           {checks.map((check) => (
             <Field
               key={check.key}
@@ -621,7 +667,11 @@ function ReportReview({
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  onChange={(event) => compare(check, event.currentTarget.value)}
+                  ref={check.key === 'compareCandidateProfileDigest' ? manualTarget : undefined}
+                  onChange={(event) => {
+                    if (check.key === 'compareCandidateProfileDigest') setTargetFile(null);
+                    compare(check, event.currentTarget.value);
+                  }}
                 />
               )}
             </Field>
@@ -630,7 +680,8 @@ function ReportReview({
       )}
       <div role="status" aria-atomic="true" className="space-y-1 break-words">
         {children}
-        {build && !checks.some(({ error }) => error) && (
+        {fileResult === 'reading' && <p>در حال بررسی فایل تطبیق مقصد…</p>}
+        {build && fileResult !== 'reading' && !checks.some(({ error }) => error) && (
           <p>{standalone ? standaloneMessages[build.kind] : messages[build.kind]}</p>
         )}
         {checks.map(({ key, subject, comparison }) =>

@@ -1,8 +1,41 @@
-import type { ProvinceService } from '@rasta/config';
+import { PROVINCE_MODULE_REGISTRY, type ProvinceModule, type ProvinceService } from '@rasta/config';
 import { z } from 'zod';
 import { databaseName, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+const MAX_TARGET_BYTES = 4096;
+const targetEvidence = z.strictObject({
+  format: z.literal('province-change-evidence-v1'),
+  targetDigest: sha256,
+  modules: z.array(z.enum(Object.keys(PROVINCE_MODULE_REGISTRY) as ProvinceModule[])).min(1),
+});
+
+// Match the planner's canonical export. Never pass the file contents to the view.
+export async function compareTargetFile(file: File, check: DigestCheck): Promise<PinComparison> {
+  try {
+    const { size } = file;
+    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_TARGET_BYTES) return 'invalid';
+    const part = file.slice(0, size + 1);
+    if (part.size !== size) return 'invalid';
+    const bytes = await new Promise<ArrayBuffer | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+      reader.readAsArrayBuffer(part);
+    });
+    if (bytes?.byteLength !== size) return 'invalid';
+    const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    const { format, targetDigest, modules } = targetEvidence.parse(JSON.parse(raw));
+    const selected = new Set(modules);
+    if (raw.trim() !== JSON.stringify({ format, targetDigest, modules: [...selected].sort() }))
+      return 'invalid';
+    if (modules.some((id) => PROVINCE_MODULE_REGISTRY[id].some((dep) => !selected.has(dep))))
+      return 'invalid';
+    return check(targetDigest);
+  } catch {
+    return 'invalid';
+  }
+}
+
 const build = z.strictObject({
   pin: sha256,
   profileDigest: sha256,
