@@ -4,9 +4,10 @@ import { readReturnReversal } from './return-reversal';
 
 const settlementId = 'STL_' + 'A'.repeat(26);
 const returnRequestId = 'RET_' + 'B'.repeat(26);
+const reversalId = 'SRV_' + 'C'.repeat(26);
 const scope = { organizationId: 'payer', transactionId: 'txn', settlementId };
 const amounts = { grossMinor: 40n, commissionMinor: 4n, netMinor: 36n };
-const applied = { ...amounts, status: 'APPLIED', journalId: 'journal' };
+const applied = { ...amounts, id: reversalId, status: 'APPLIED', journalId: 'journal' };
 
 function fixture() {
   const settlement = {
@@ -123,7 +124,7 @@ describe('simulated post-settlement return evidence', () => {
       currency: 'IRR',
       simulated: true,
       grossAmountMinor: '100',
-      outcome: { status: 'APPLIED', grossMinor: '40' },
+      outcome: { status: 'APPLIED', grossMinor: '40', reversalId },
     });
     await expect(read()).resolves.toEqual(first);
     expect(tx.transaction.findFirst).toHaveBeenCalledWith(
@@ -144,6 +145,7 @@ describe('simulated post-settlement return evidence', () => {
     expect(tx.settlementReversal.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { ...scope, sourceType: 'RETURN_REQUEST', sourceReference: returnRequestId },
+        select: expect.objectContaining({ id: true, journalId: true }),
       }),
     );
     expect(tx.settlementReversal.aggregate).toHaveBeenCalledWith(
@@ -188,10 +190,10 @@ describe('simulated post-settlement return evidence', () => {
     ['OPEN', 'PENDING'],
     ['PROPOSED', 'PENDING'],
     ['REJECTED', 'REJECTED'],
-  ])('never discloses a proposed amount or reports credit for %s', async (status, expected) => {
+  ])('withholds both amount and case reference for %s', async (status, expected) => {
     const { tx, read } = fixture();
     tx.settlementReversal.findFirst.mockResolvedValue(
-      status ? { ...amounts, status, journalId: null } : null,
+      status ? { ...applied, status, journalId: null } : null,
     );
     expect((await read()).outcome).toEqual({ status: expected });
     expect(tx.journal.findFirst).not.toHaveBeenCalled();
@@ -203,7 +205,20 @@ describe('simulated post-settlement return evidence', () => {
       _sum: { grossMinor: 100n, commissionMinor: 10n, netMinor: 90n },
     });
     tx.transaction.findFirst.mockResolvedValue({ sourceReference: 'order', status: 'REVERSED' });
-    expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40' });
+    expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40', reversalId });
+  });
+
+  it.each([
+    undefined,
+    settlementId,
+    returnRequestId,
+    reversalId + '/extra',
+    'SRV_' + 'I'.repeat(26),
+  ])('withholds an applied claim with an invalid case ID %#', async (id) => {
+    const { tx, read } = fixture();
+    tx.settlementReversal.findFirst.mockResolvedValue({ ...applied, id });
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.journal.findFirst).not.toHaveBeenCalled();
   });
 
   it.each([

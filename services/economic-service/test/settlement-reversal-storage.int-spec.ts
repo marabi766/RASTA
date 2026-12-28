@@ -150,7 +150,10 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   };
 
   /** A really settled transaction, through the service's own settlement path. */
-  async function settled(charged = false, holdFunds = true): Promise<Settled> {
+  async function settled(
+    charged = false,
+    holdFunds = true,
+  ): Promise<Settled & { orderId: string | null }> {
     const payeeOrganizationId = charged ? chargedPayee : payee;
     const transaction = await createOrder(payeeOrganizationId, GROSS, holdFunds);
     await asActor({ organizationId: payer }, () =>
@@ -164,7 +167,12 @@ describe('settlement reversal storage (real database, runtime role)', () => {
       transaction.id,
     );
     expect(row!.commission).toBe(charged ? 1_000n : 0n);
-    return { transactionId: transaction.id, settlementId: row!.id, payeeOrganizationId };
+    return {
+      orderId: transaction.sourceReference,
+      transactionId: transaction.id,
+      settlementId: row!.id,
+      payeeOrganizationId,
+    };
   }
 
   const open = async (
@@ -1963,6 +1971,51 @@ describe('settlement reversal storage (real database, runtime role)', () => {
       expect((await page(payer, first.nextCursor)).results).toEqual([
         { reversalId: low, status: 'NO_GRANTS' },
       ]);
+    });
+
+    it('returns only the payer’s posted case for the exact return and order on every read', async () => {
+      const fixture = await settled(true);
+      const other = await settled(true);
+      const returnRequestId = `RET_${ulid()}`;
+      const part = { gross: 1_000n, commission: 100n, net: 900n };
+      const reversalId = await open(fixture, { sourceReference: returnRequestId });
+      const read = (organizationId: string, target = fixture, source = returnRequestId) =>
+        asActor({ organizationId }, () =>
+          wiring.settlements.returnReversal(organizationId, target.settlementId, source),
+        );
+
+      await propose(reversalId, part);
+      expect((await read(payer)).outcome).toEqual({ status: 'PENDING' });
+      await apply(fixture, reversalId, part, 'PARTIALLY_REVERSED');
+
+      // Neither an equal credit on this order nor one on another order is interchangeable.
+      expect(other.orderId).not.toEqual(fixture.orderId);
+      for (const target of [fixture, other]) {
+        const source = `RET_${ulid()}`;
+        const id = await open(target, { sourceReference: source });
+        await propose(id, part);
+        await apply(target, id, part, 'PARTIALLY_REVERSED');
+        expect((await read(payer, target, source)).outcome).toEqual({
+          status: 'APPLIED',
+          grossMinor: '1000',
+          reversalId: id,
+        });
+      }
+
+      const posted = await read(payer);
+      expect(posted).toMatchObject({
+        orderId: fixture.orderId,
+        transactionId: fixture.transactionId,
+        settlementId: fixture.settlementId,
+        returnRequestId,
+        payerOrganizationId: payer,
+      });
+      expect(posted.outcome).toEqual({ status: 'APPLIED', grossMinor: '1000', reversalId });
+      await expect(read(payer)).resolves.toEqual(posted);
+      expect((await read(payer, other)).outcome).toEqual({ status: 'UNLINKED' });
+      for (const foreign of [chargedPayee, `${org.c}-RLG`]) {
+        await expect(read(foreign)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      }
     });
 
     it('another organization neither reads a case nor writes it through the guarded client', async () => {

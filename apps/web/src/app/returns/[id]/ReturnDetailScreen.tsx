@@ -385,6 +385,15 @@ function RefundNotice({
             <bdi>{formatMoney(refund.receivedValueMinor, IRR)}</bdi> است. این مقایسه نشان‌دهندهٔ
             بدهی یا طلب نیست.
           </p>
+          {refund.reversalId ? (
+            <p className="mt-2">
+              برای پیگیری امتیازها از این شناسهٔ برگشت تسویه استفاده کنید.
+              <span className="my-1 block w-fit max-w-full select-all break-all">
+                <Identifier>{refund.reversalId}</Identifier>
+              </span>
+              این شناسه تغییر امتیازها را تأیید نمی‌کند.
+            </p>
+          ) : null}
           {canRecheckTransaction ? (
             <p className="mt-2">
               پیوند تراکنش در دسترس نیست. بررسی دوباره درخواست بازپرداخت تازه‌ای ثبت نمی‌کند.

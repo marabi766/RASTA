@@ -68,6 +68,7 @@ const shipment = {
   dispositions: [row],
 };
 const assessment = { kind: 'KNOWN' as const, verified: [shipment], unverified: 0 };
+const reversalId = 'SRV_' + 'C'.repeat(26);
 const record = {
   orderId: order.id,
   transactionId: order.economicTransactionId,
@@ -211,7 +212,7 @@ it('rechecks only the same return with uncached GETs before and after the journa
     [{ status: 'REFUNDED', refundJournal: 'UNVERIFIED' }, unavailable],
     [{ ...record.outcome, refundJournal: 'UNVERIFIED' }, unavailable],
     [record.outcome, posted],
-    [record.outcome, posted],
+    [{ ...record.outcome, reversalId }, posted],
   ] as const) {
     respond({ ...record, outcome });
     expect(await readReturnRefund(actor, id, request, order, assessment)).toEqual(expected);
@@ -283,7 +284,7 @@ it.each([
 ])('keeps the credit without following a disabled or invalid target %#', async (entry) => {
   const { transactionId, enabled } = entry;
   jest.mocked(provincePageEnabled).mockReturnValueOnce(true).mockReturnValueOnce(enabled);
-  respond({ ...record, transactionId });
+  respond({ ...record, transactionId, outcome: { ...record.outcome, reversalId } });
   const refund = await readReturnRefund(
     session(),
     id,

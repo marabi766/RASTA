@@ -31,6 +31,7 @@ export type ListSettlementsQuery = z.infer<typeof listSettlementsQuerySchema>;
 
 export const settlementIdSchema = z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/);
 export const returnIdSchema = z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/);
+export const settlementReversalIdSchema = z.string().regex(/^SRV_[0-9A-HJKMNP-TV-Z]{26}$/);
 
 // Proposals, actors, evidence and reasons never cross this boundary.
 export const returnReversalSchema = z
@@ -47,7 +48,13 @@ export const returnReversalSchema = z
     outcome: z.union([
       z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
       z
-        .object({ status: z.literal('APPLIED'), grossMinor: z.string().regex(/^[1-9]\d*$/) })
+        .object({
+          status: z.literal('APPLIED'),
+          grossMinor: z.string().regex(/^[1-9]\d*$/),
+          reversalId: settlementReversalIdSchema.describe(
+            'Payer lookup reference for the posted reversal. Reward effects require separate verification.',
+          ),
+        })
         .strict(),
     ]),
   })

@@ -219,8 +219,16 @@ export async function readReturnRefundEvidence(
     {},
     { bindPath: true },
   );
+  // Only the payer's detail view can carry a lookup reference. A posted
+  // reversal says nothing about whether a reward was granted or adjusted.
+  const showReference =
+    outcome.reversalId && transaction.businessLine === 'PARTS' && provincePageEnabled('/rewards');
   return {
-    refund: { ...refund, transactionHref },
+    refund: {
+      ...refund,
+      transactionHref,
+      ...(showReference ? { reversalId: outcome.reversalId } : {}),
+    },
     posting: { netAmountMinor: transaction.netAmountMinor, settledAt: transaction.settledAt },
   };
 }
@@ -289,7 +297,9 @@ function settlementReturnHref(session: WebSession, settlementId: string, returnI
 
 export type OrderReturnOutcome =
   | Exclude<Outcome, { status: 'APPLIED' }>
-  | (Extract<Outcome, { status: 'APPLIED' }> & { readonly settlementHref: string });
+  | (Pick<Extract<Outcome, { status: 'APPLIED' }>, 'status' | 'grossMinor'> & {
+      readonly settlementHref: string;
+    });
 
 export interface OrderReturnCredit {
   /** Only applied reversals reduce the original value. The difference is not a receivable. */
