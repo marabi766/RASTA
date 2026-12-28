@@ -50,6 +50,20 @@ export const lastRevocations = {
   revocations: [{ issuanceId: 'private-pre-award-26', ...preAwardRevocation.outcome }],
 };
 
+export const revokedOutcomesUrl = issuanceUrl + '/revoked-outcomes?limit=25';
+export const firstRevokedOutcomes = {
+  source: 'FIXTURE',
+  items: Array.from({ length: 25 }, (_, index) => ({
+    issuanceId: 'private-revoked-' + (index + 1),
+    outcome: index % 2 === 0 ? preAwardRevocation.outcome : reversedBreakdown,
+  })),
+  nextCursor: 'private-revoked-25',
+};
+export const lastRevokedOutcomes = {
+  source: 'FIXTURE',
+  items: [{ issuanceId: 'private-revoked-26', outcome: issuedAfterCompensation }],
+};
+
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
 export const compensatedPageUrl = issuancePageUrl + '&compensatedOnly=true';

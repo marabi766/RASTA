@@ -33,15 +33,18 @@ import {
   cappedRetainedPageUrl,
   compensatedPageUrl,
   firstRevocations,
+  firstRevokedOutcomes,
   issuancePageUrl,
   issuanceResponse,
   issuedAfterCompensation,
   issuedBreakdown,
   lastRevocations,
+  lastRevokedOutcomes,
   preAwardRevocation,
   retainedPageUrl,
   reversedBreakdown,
   revocationsUrl,
+  revokedOutcomesUrl,
   stubReads,
 } from './__tests__/issuance-history.fixture';
 import RewardsPage from './page';
@@ -1080,7 +1083,7 @@ describe('owner issuance outcome batches', () => {
   });
 });
 
-describe('personal pre-award revocation pages', () => {
+describe('personal issuance revocation pages', () => {
   const session = member();
   const row = lastRevocations.revocations[0]!;
   function formFor(reader = session, page?: string): FormData {
@@ -1109,6 +1112,189 @@ describe('personal pre-award revocation pages', () => {
     expect(result.revocations).toHaveLength(25);
     return { nextPage: result.nextPage, ref: result.revocations[0]!.recheckRef };
   }
+
+  function mixedForm(page?: string, reader = session): FormData {
+    const form = formFor(reader, page);
+    form.set('revocationView', 'all');
+    return form;
+  }
+
+  async function mixedPage(
+    data = firstRevokedOutcomes,
+  ): Promise<{ nextPage: string; ref: string }> {
+    gateway.mockResolvedValueOnce(Response.json(data));
+    const result = await submitIssuanceRevocations(mixedForm());
+    if (result.kind !== 'found' || !result.nextPage) throw new Error('Expected mixed page');
+    expect(result.revocations).toStrictEqual(
+      data.items.map(({ outcome }) => ({ outcome, recheckRef: expect.any(String) })),
+    );
+    return { nextPage: result.nextPage, ref: result.revocations[1]!.recheckRef };
+  }
+
+  it('reads both revoked outcomes in owner order and seals the cursor and recheck targets', async () => {
+    const { nextPage, ref } = await mixedPage();
+    gateway.mockResolvedValueOnce(Response.json(lastRevokedOutcomes));
+    const last = await submitIssuanceRevocations(mixedForm(nextPage));
+    expect(last).toStrictEqual({
+      kind: 'found',
+      revocations: [{ recheckRef: expect.any(String), outcome: issuedAfterCompensation }],
+    });
+    for (const token of [ref, nextPage]) {
+      expectNotDisclosed(Buffer.from(token.split('.')[0]!, 'base64url').toString(), [
+        'private-revoked',
+        'ORG-A',
+        'USR-TEST',
+        'compensationPoints',
+        'COMPENSATED',
+      ]);
+    }
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      revokedOutcomesUrl,
+      revokedOutcomesUrl + '&cursor=' + firstRevokedOutcomes.nextCursor,
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }));
+    expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({
+      kind: 'found',
+      points: reversedBreakdown,
+      recheckRef: expect.any(String),
+    });
+    expectOutcomes(session, [firstRevokedOutcomes.items[1]!.issuanceId]);
+  });
+
+  it('rejects forged, cross-view and expired mixed positions or rechecks before making a request', async () => {
+    const { nextPage, ref } = await mixedPage();
+    const preAward = await firstPage();
+    gateway.mockClear();
+    for (const form of [
+      formFor(session, nextPage),
+      mixedForm(preAward.nextPage),
+      mixedForm(nextPage + 'x'),
+      mixedForm(ref),
+    ]) {
+      expect(await submitIssuanceRevocations(form)).toStrictEqual({ kind: 'stale' });
+    }
+    for (const key of [CSRF_FIELD, SUBMISSION_FIELD, 'issuanceScope', 'revocationView', 'userId']) {
+      const form = mixedForm(nextPage);
+      form.set(key, 'other');
+      expect(await submitIssuanceRevocations(form)).toStrictEqual({ kind: 'forbidden' });
+    }
+    const duplicate = mixedForm();
+    duplicate.append('revocationView', 'all');
+    expect(await submitIssuanceRevocations(duplicate)).toStrictEqual({ kind: 'forbidden' });
+    const later = Date.now() + 61 * 60 * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      expect(await submitIssuanceRevocations(mixedForm(nextPage))).toStrictEqual({ kind: 'stale' });
+      expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({ kind: 'forbidden' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects an earlier id even when its outcome changes between mixed pages', async () => {
+    const { nextPage } = await mixedPage();
+    const repeat = { ...firstRevokedOutcomes.items[0]!, outcome: reversedBreakdown };
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', items: [repeat] }));
+    expect(await submitIssuanceRevocations(mixedForm(nextPage))).toStrictEqual({
+      kind: 'malformed',
+    });
+  });
+
+  it('bounds long mixed tokens and verifies the entire preceding page again before continuing', async () => {
+    const items = firstRevokedOutcomes.items.map((item) => ({
+      ...item,
+      issuanceId: 'x'.repeat(100) + item.issuanceId,
+    }));
+    const data = { ...firstRevokedOutcomes, items, nextCursor: items.at(-1)!.issuanceId };
+    const { nextPage } = await mixedPage(data);
+    expect(nextPage.length).toBeLessThanOrEqual(4096);
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(
+        Response.json({ ...data, items: [items[1], items[0], ...items.slice(2)] }),
+      )
+      .mockResolvedValueOnce(Response.json(data, { status: 403 }))
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(Response.json(lastRevokedOutcomes));
+    expect(await submitIssuanceRevocations(mixedForm(nextPage))).toStrictEqual({ kind: 'stale' });
+    expect(await submitIssuanceRevocations(mixedForm(nextPage))).toStrictEqual({
+      kind: 'forbidden',
+    });
+    expect(await submitIssuanceRevocations(mixedForm(nextPage))).toMatchObject({ kind: 'found' });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      revokedOutcomesUrl,
+      revokedOutcomesUrl,
+      revokedOutcomesUrl,
+      revokedOutcomesUrl + '&cursor=' + data.nextCursor,
+    ]);
+  });
+
+  it('catches a first-page duplicate after replaying 125 earlier rows in bounded batches', async () => {
+    const rows = Array.from({ length: 125 }, (_, index) => ({
+      issuanceId: 'history-' + String(index).padStart(3, '0'),
+      outcome: firstRevokedOutcomes.items[index % 25]!.outcome,
+    }));
+    function page(start: number, limit: number): Response {
+      const items = rows.slice(start, start + limit);
+      return Response.json({ source: 'FIXTURE', items, nextCursor: items.at(-1)!.issuanceId });
+    }
+
+    // The first 100 IDs still fit in the seal. At 125 only their digest fits.
+    let token: string | undefined;
+    for (let start = 0; start < rows.length; start += 25) {
+      gateway.mockResolvedValueOnce(page(start, 25));
+      const result = await submitIssuanceRevocations(mixedForm(token));
+      if (result.kind !== 'found' || !result.nextPage) throw new Error('Missing continuation');
+      token = result.nextPage;
+      expect(token.length).toBeLessThanOrEqual(4096);
+    }
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(page(0, 100))
+      .mockResolvedValueOnce(page(100, 25))
+      .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', items: [rows[0]] }));
+    expect(await submitIssuanceRevocations(mixedForm(token))).toStrictEqual({ kind: 'malformed' });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceUrl + '/revoked-outcomes?limit=100',
+      revokedOutcomesUrl + '&cursor=history-099',
+      revokedOutcomesUrl + '&cursor=history-124',
+    ]);
+  });
+
+  const compensated = lastRevokedOutcomes.items[0]!;
+  it.each([
+    { ...lastRevokedOutcomes, source: 'LIVE' },
+    { ...lastRevokedOutcomes, userId: 'other' },
+    { ...lastRevokedOutcomes, nextCursor: compensated.issuanceId },
+    { ...firstRevokedOutcomes, nextCursor: compensated.issuanceId },
+    { items: [...firstRevokedOutcomes.items, compensated] },
+    { items: [compensated, { ...compensated, outcome: preAwardRevocation.outcome }] },
+    { items: [{ ...compensated, issuanceId: 'bad/id' }] },
+    { items: [{ ...compensated, amountRial: '990001' }] },
+    ...[
+      null,
+      issuedBreakdown,
+      { ...preAwardRevocation.outcome, addedPoints: '1' },
+      { ...reversedBreakdown, remainingPoints: '1' },
+      { ...reversedBreakdown, compensationPoints: '2001' },
+      { ...reversedBreakdown, compensationPoints: '-5000' },
+      { ...reversedBreakdown, capReductionPoints: '0' },
+      { ...reversedBreakdown, spendablePoints: '2001' },
+    ].map((outcome) => ({ items: [{ ...compensated, outcome }] })),
+  ])('withholds invalid or unrelated mixed outcomes (case %#)', async (data) => {
+    gateway.mockResolvedValueOnce(Response.json({ ...lastRevokedOutcomes, ...data }));
+    expect(await submitIssuanceRevocations(mixedForm())).toStrictEqual({ kind: 'malformed' });
+  });
 
   it('uses the authorized owner cursor and exposes only sealed references, never credit or identity', async () => {
     const { nextPage, ref } = await firstPage();
@@ -1193,6 +1379,8 @@ describe('personal pre-award revocation pages', () => {
 
   it('refuses another tenant, actor or login even with valid new form credentials and identical subject', async () => {
     const { nextPage, ref } = await firstPage();
+    const all = await mixedPage();
+    const originalMixed = mixedForm();
     const original = formFor();
     gateway.mockClear();
     for (const reader of [
@@ -1207,6 +1395,13 @@ describe('personal pre-award revocation pages', () => {
       },
     ]) {
       jest.mocked(currentSession).mockResolvedValue(reader);
+      expect(await submitIssuanceRevocations(originalMixed)).toStrictEqual({ kind: 'forbidden' });
+      expect(await submitIssuanceRevocations(mixedForm(all.nextPage, reader))).toStrictEqual({
+        kind: 'stale',
+      });
+      expect(await submitIssuanceLookup(recheckForm(all.ref, reader))).toStrictEqual({
+        kind: 'forbidden',
+      });
       expect(await submitIssuanceRevocations(original)).toStrictEqual({ kind: 'forbidden' });
       expect(await submitIssuanceRevocations(formFor(reader, nextPage))).toStrictEqual({
         kind: 'stale',
@@ -1216,6 +1411,7 @@ describe('personal pre-award revocation pages', () => {
       });
     }
     jest.mocked(currentSession).mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
+    expect(await submitIssuanceRevocations(originalMixed)).toStrictEqual({ kind: 'forbidden' });
     expect(await submitIssuanceRevocations(original)).toStrictEqual({ kind: 'forbidden' });
     expect(gateway).not.toHaveBeenCalled();
   });

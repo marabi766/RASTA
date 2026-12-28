@@ -396,21 +396,27 @@ const originalPosting = z.strictObject({
 });
 
 const issuanceLimit = 25;
-const issuanceRevocations = z
-  .strictObject({
-    source: z.literal('FIXTURE'),
-    revocations: z
-      .array(preAwardRevocation.extend({ issuanceId: issuanceReference }))
-      .max(issuanceLimit),
-    nextCursor: issuanceReference.optional(),
-  })
-  .refine(({ revocations, nextCursor }) => {
-    const ids = revocations.map(({ issuanceId }) => issuanceId);
-    return (
-      new Set(ids).size === ids.length &&
-      (!nextCursor || (ids.length === issuanceLimit && nextCursor === ids.at(-1)))
-    );
-  });
+const issuanceReadLimit = 100; // Economic service's maximum history page size.
+const revokedIssuanceOutcome = z.discriminatedUnion('status', [
+  preAwardRevocation,
+  issuanceBreakdown.safeExtend({ status: z.literal('COMPENSATED') }),
+]);
+export type RevokedIssuanceOutcome = z.infer<typeof revokedIssuanceOutcome>;
+
+const revokedOutcomes = z.strictObject({
+  source: z.literal('FIXTURE'),
+  items: z
+    .array(z.strictObject({ issuanceId: issuanceReference, outcome: revokedIssuanceOutcome }))
+    .max(issuanceReadLimit),
+  nextCursor: issuanceReference.optional(),
+});
+const issuanceRevocations = z.strictObject({
+  source: z.literal('FIXTURE'),
+  revocations: z
+    .array(preAwardRevocation.extend({ issuanceId: issuanceReference }))
+    .max(issuanceLimit),
+  nextCursor: issuanceReference.optional(),
+});
 const issuanceOrder = 'desc';
 // An older link resumed in the opposite direction would revisit the same awards.
 const issuancePagePurpose = 'reward-personal-issuance-page-' + issuanceOrder;
@@ -498,7 +504,6 @@ export interface IssuanceHistory {
 // Leave space for the cursor, totals, actor and both base64url envelopes under
 // signed-payload's 4096-character limit. IDs are ASCII and stay inside the seal.
 const inlineIssuanceBytes = 1500;
-const issuanceReadLimit = 100; // Economic service's maximum history page size.
 const issuancePath = '/v1/rewards/me/issuance';
 type IssuancePageRead<T> = ReadResult<T> | { readonly kind: 'STALE' };
 
@@ -876,56 +881,122 @@ export async function refreshIssuanceOutcomes(
   return { kind: 'batch', outcomes: result.data.items.map(({ outcome }) => outcome) };
 }
 
+type RevocationReadFailure = { kind: 'forbidden' | 'stale' | 'unavailable' | 'malformed' };
 export type IssuanceRevocationsResult =
-  | { kind: 'found'; revocations: { recheckRef: string }[]; nextPage?: string }
-  | { kind: 'forbidden' | 'stale' | 'unavailable' | 'malformed' };
+  | {
+      kind: 'found';
+      revocations: { recheckRef: string; outcome?: RevokedIssuanceOutcome }[];
+      nextPage?: string;
+    }
+  | RevocationReadFailure;
 
-export async function fetchMyIssuanceRevocations(
+const revocationPosition = z.strictObject({
+  cursor: issuanceReference,
+  prefix: issuancePosition.pick({ offset: true, seen: true }).optional(),
+});
+
+async function readRevocations(
   session: WebSession,
-  scope: unknown,
-  page?: unknown,
-): Promise<IssuanceRevocationsResult> {
-  const owner = issuanceOwner(session);
-  // Even the first read must still belong to the actor and login that opened this view.
-  if (!owner || scope !== issuanceScope(session, owner)) return { kind: 'forbidden' };
-  const purpose = 'reward-personal-issuance-revocations-' + scope;
-  const secret = webServerEnv().WEB_SESSION_SECRET;
-  const query = new URLSearchParams({ limit: String(issuanceLimit) });
-  let cursor: string | undefined;
-  if (page !== undefined) {
-    const link = verifyPayload(session, purpose, page, comparisonReference);
-    const position =
-      link && open(link.sealed, secret, z.strictObject({ cursor: issuanceReference }));
-    if (!position) return { kind: 'stale' };
-    cursor = position.cursor;
-    query.set('cursor', cursor);
-  }
-
-  // The owner retains these in first-retention order, independently of grant filters and totals.
+  mixed: boolean,
+  cursor: string | undefined,
+  seen: Set<string>,
+  limit = issuanceLimit,
+): Promise<
+  | {
+      kind: 'found';
+      items: z.infer<typeof revokedOutcomes>['items'];
+      nextCursor: string | undefined;
+    }
+  | RevocationReadFailure
+> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (cursor) query.set('cursor', cursor);
   const result = await readFromGateway(
     session,
-    issuancePath + '/revocations?' + query.toString(),
-    issuanceRevocations.refine(
-      ({ revocations }) =>
-        !cursor ||
-        (revocations.length > 0 && revocations.every(({ issuanceId }) => issuanceId !== cursor)),
-    ),
+    issuancePath + (mixed ? '/revoked-outcomes?' : '/revocations?') + query.toString(),
+    mixed ? revokedOutcomes : issuanceRevocations,
   );
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind === 'UNAVAILABLE' && result.status === 400 && cursor) return { kind: 'stale' };
   if (result.kind === 'MALFORMED') return { kind: 'malformed' };
   if (result.kind !== 'OK') return { kind: 'unavailable' };
-  const { revocations, nextCursor } = result.data;
+  const { nextCursor } = result.data;
+  const items =
+    'items' in result.data
+      ? result.data.items
+      : result.data.revocations.map(({ issuanceId, ...outcome }) => ({ issuanceId, outcome }));
+  if (items.length > limit || (cursor && !items.length)) return { kind: 'malformed' };
+  if (nextCursor && (items.length !== limit || nextCursor !== items.at(-1)?.issuanceId))
+    return { kind: 'malformed' };
+  for (const { issuanceId } of items) {
+    if (issuanceId === cursor || seen.has(issuanceId)) return { kind: 'malformed' };
+    seen.add(issuanceId);
+  }
+  return { kind: 'found', items, nextCursor };
+}
+
+export async function fetchMyIssuanceRevocations(
+  session: WebSession,
+  scope: unknown,
+  page?: unknown,
+  view?: unknown,
+): Promise<IssuanceRevocationsResult> {
+  const owner = issuanceOwner(session);
+  // Even the first read must still belong to the actor and login that opened this view.
+  if (!owner || scope !== issuanceScope(session, owner)) return { kind: 'forbidden' };
+  if (view !== undefined && view !== 'all') return { kind: 'forbidden' };
+  const mixed = view === 'all';
+  const purpose =
+    (mixed
+      ? 'reward-personal-issuance-revoked-outcomes-'
+      : 'reward-personal-issuance-revocations-') + scope;
+  const secret = webServerEnv().WEB_SESSION_SECRET;
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  if (page !== undefined) {
+    const link = verifyPayload(session, purpose, page, comparisonReference);
+    const position = link && open(link.sealed, secret, revocationPosition);
+    if (!position || !!position.prefix !== mixed) return { kind: 'stale' };
+    const { prefix } = position;
+    if (prefix && Array.isArray(prefix.seen)) {
+      for (const id of prefix.seen) seen.add(id);
+    } else if (prefix) {
+      // Reconstruct long prefixes at the owner instead of growing the sealed page token.
+      while (seen.size < prefix.offset) {
+        const limit = Math.min(issuanceReadLimit, prefix.offset - seen.size);
+        const prior = await readRevocations(session, mixed, cursor, seen, limit);
+        if (prior.kind !== 'found') return prior;
+        cursor = prior.nextCursor;
+        if (!cursor) return { kind: 'stale' };
+      }
+      if (cursor !== position.cursor || issuanceFingerprint([...seen]) !== prefix.seen)
+        return { kind: 'stale' };
+    }
+    cursor = position.cursor;
+  }
+
+  const result = await readRevocations(session, mixed, cursor, seen);
+  if (result.kind !== 'found') return result;
+  const { items, nextCursor } = result;
   return {
     kind: 'found',
-    revocations: revocations.map(({ issuanceId }) => ({
+    revocations: items.map(({ issuanceId, outcome }) => ({
       recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId),
+      ...(mixed && { outcome }),
     })),
     ...(nextCursor && {
       nextPage: signPayload(
         session,
         purpose,
-        { sealed: seal({ cursor: nextCursor }, secret) },
+        {
+          sealed: seal(
+            {
+              cursor: nextCursor,
+              ...(mixed && { prefix: { offset: seen.size, seen: issuanceProof([...seen]) } }),
+            },
+            secret,
+          ),
+        },
         issuanceRecheckSeconds,
       ),
     }),
