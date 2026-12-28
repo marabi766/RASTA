@@ -72,6 +72,7 @@ import {
   IssuancePostingSimulation,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
+  type PersonalIssuanceOutcome,
   type PersonalIssuanceRevocation,
   type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
@@ -848,7 +849,7 @@ type StatementFixtures = {
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
-    'myStatement' | 'myBreakdown' | 'myRevocation' | 'myRevocations' | 'historyPage'
+    'myStatement' | 'myBreakdown' | 'myOutcome' | 'myRevocation' | 'myRevocations' | 'historyPage'
   > | null;
 };
 
@@ -1424,6 +1425,10 @@ export class RewardService {
 
   myIssuanceBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     return this.personalFixture('insurance').myBreakdown(issuanceId);
+  }
+
+  myIssuanceOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
+    return this.personalFixture('insurance').myOutcome(issuanceId);
   }
 
   myIssuanceRevocation(issuanceId: string): PersonalIssuanceRevocation | null {

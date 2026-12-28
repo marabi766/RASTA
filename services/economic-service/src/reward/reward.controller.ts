@@ -25,6 +25,7 @@ import { RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-c
 import { z } from 'zod';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  issuanceAwardStatus,
   type IssuanceHistoryEntry,
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
@@ -32,6 +33,7 @@ import {
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   personalIssuanceHistoryRequest,
+  type PersonalIssuanceOutcome,
   type PersonalIssuanceRevocation,
   type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
@@ -148,16 +150,27 @@ const issuanceBreakdownFields = {
   grantPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
   capReductionPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
 };
+const issuanceAwardFields = {
+  ...issuanceBreakdownFields,
+  status: { type: 'string', enum: Object.values(issuanceAwardStatus) },
+};
 
 const issuanceRevocationFields = {
   status: { type: 'string', enum: [preAwardRevocation.status] },
   addedPoints: { type: 'string', enum: [preAwardRevocation.addedPoints] },
 };
 
+type IssuanceFields = typeof issuancePointFields | typeof issuanceRevocationFields;
 function issuanceDetailResponse(
-  field: 'statement' | 'revocation',
-  properties: typeof issuancePointFields | typeof issuanceRevocationFields,
+  field: 'statement' | 'revocation' | 'outcome',
+  ...variants: [IssuanceFields, ...IssuanceFields[]]
 ): ApiResponseOptions {
+  const objects = variants.map((properties) => ({
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  }));
   return {
     schema: {
       type: 'object',
@@ -165,13 +178,10 @@ function issuanceDetailResponse(
       required: ['source', field],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        [field]: {
-          type: 'object',
-          nullable: true,
-          additionalProperties: false,
-          required: Object.keys(properties),
-          properties,
-        },
+        [field]:
+          objects.length === 1
+            ? { ...objects[0], nullable: true }
+            : { oneOf: [...objects, { type: 'object', nullable: true, enum: [null] }] },
       },
     },
   };
@@ -417,6 +427,29 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalIssuanceBreakdown | null } {
     return { source: 'FIXTURE', statement: this.rewards.myIssuanceBreakdown(body.issuanceId) };
+  }
+
+  @Post('me/issuance/outcome')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated reward outcome for one insurance issuance',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. POSTED and COMPENSATED show the frozen grant breakdown and signed offset. REVOKED_BEFORE_AWARD added zero points and has no grant. All point values are decimal strings with no spendable credit. Missing and unowned outcomes return null.',
+  })
+  @ApiBody({ schema: issuanceStatementBody })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceDetailResponse('outcome', issuanceAwardFields, issuanceRevocationFields))
+  myIssuanceOutcome(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; outcome: PersonalIssuanceOutcome | null } {
+    return { source: 'FIXTURE', outcome: this.rewards.myIssuanceOutcome(body.issuanceId) };
   }
 
   @Post('me/issuance/revocation')

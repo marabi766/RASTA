@@ -565,6 +565,7 @@ describe('SYSTEM issuance store recovery', () => {
         userId: beneficiaryUserId,
       };
       const read = () => recovered.myRevocation(issuanceId);
+      const outcome = () => recovered.myOutcome(issuanceId);
       const list = () => recovered.myRevocations({});
       readIssuance.mockClear();
       expect(read).toThrow();
@@ -584,6 +585,7 @@ describe('SYSTEM issuance store recovery', () => {
         status: 'REVOKED_BEFORE_AWARD',
         addedPoints: '0',
       });
+      expect(runWithContext(reader, outcome)).toStrictEqual(runWithContext(reader, read));
       expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
       expect(runWithContext({ ...reader, organizationId: otherTenant }, read)).toBeNull();
       expect(runWithContext(reader, () => recovered.myStatement(issuanceId))).toBeNull();
@@ -595,6 +597,15 @@ describe('SYSTEM issuance store recovery', () => {
       const other = setup();
       await other.simulate();
       expect(restore({ ...other.store.checkpoint(tenant), retained: [revoked] })).toBeNull();
+
+      // Simulate conflicting indexes after restore. Only the owner can encounter the error.
+      restored['awardsByOrganization'].set(
+        organizationId,
+        other.store['awardsByOrganization'].get(organizationId)!,
+      );
+      expect(() => runWithContext(reader, outcome)).toThrow();
+      expect(runWithContext({ ...reader, userId: otherUser }, outcome)).toBeNull();
+      expect(readIssuance).not.toHaveBeenCalled();
     }));
 
   it('offsets a capped award posted while the first scoped revocation read is pending', () =>
@@ -2211,7 +2222,7 @@ describe('isolated issuance awards', () => {
       expect(readIssuance).toHaveBeenCalledTimes(7);
     }));
 
-  it('rejects inconsistent frozen points and grant ownership in both personal reads', async () => {
+  it('rejects inconsistent frozen points and grant ownership in personal reads', async () => {
     const { store, simulate, readIssuance } = setup();
     await expect(simulate()).resolves.toStrictEqual(first);
     await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
@@ -2237,6 +2248,7 @@ describe('isolated issuance awards', () => {
         awards.set(nextIssuance.issuanceId, corrupted);
         expect(store.historyPage(historyScope, { cappedOnly: true })).toBeNull();
         expect(() => store.myBreakdown(nextIssuance.issuanceId)).toThrow();
+        expect(() => store.myOutcome(nextIssuance.issuanceId)).toThrow();
       }
     });
     expect(readIssuance).not.toHaveBeenCalled();
@@ -2251,6 +2263,7 @@ describe('isolated issuance awards', () => {
     const sibling = runWithContext(principal(), () => store.reversal(request))!;
     const unrelated = jest.spyOn(sibling, 'compensationPoints');
     const read = () => recreate().myStatement(nextIssuance.issuanceId);
+    const outcome = () => recreate().myOutcome(nextIssuance.issuanceId);
     const reader = {
       ...principal(),
       authType: 'USER' as const,
@@ -2260,8 +2273,11 @@ describe('isolated issuance awards', () => {
     };
     expect(read).toThrow();
     expect(() => runWithContext(principal(), read)).toThrow();
+    expect(outcome).toThrow();
+    expect(() => runWithContext(principal(), outcome)).toThrow();
     for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
       expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
+      expect(() => runWithContext({ ...reader, ...change }, outcome)).toThrow();
     }
     expect(runWithContext(reader, read)).toStrictEqual({
       originalPoints: '30',
@@ -2270,8 +2286,12 @@ describe('isolated issuance awards', () => {
     });
     expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
     expect(runWithContext({ ...reader, organizationId: otherTenant }, read)).toBeNull();
+    expect(runWithContext(reader, outcome)?.status).toBe('POSTED');
+    expect(runWithContext({ ...reader, userId: otherUser }, outcome)).toBeNull();
+    expect(runWithContext({ ...reader, organizationId: otherTenant }, outcome)).toBeNull();
     modules.pop();
     expect(() => runWithContext(reader, read)).toThrow();
+    expect(() => runWithContext(reader, outcome)).toThrow();
     expect(history).not.toHaveBeenCalled();
     expect(unrelated).not.toHaveBeenCalled();
     expect(readIssuance).toHaveBeenCalledTimes(2);
@@ -2299,9 +2319,9 @@ describe('isolated issuance awards', () => {
 
     const row = { issuanceId, originalPoints: 50, compensationPoints: 0, remainingPoints: 50 };
     const foreignScope = { ...historyScope, organizationId: otherTenant };
-    for (const [tenant, points] of [
-      [organizationId, '50'],
-      [otherTenant, '30'],
+    for (const [tenant, points, capReductionPoints] of [
+      [organizationId, '50', '0'],
+      [otherTenant, '30', '20'],
     ] as const) {
       const reader = {
         ...principal(tenant),
@@ -2311,6 +2331,14 @@ describe('isolated issuance awards', () => {
         userId: beneficiaryUserId,
       };
       expect(runWithContext(reader, () => recreate().myStatement(issuanceId))).toStrictEqual({
+        originalPoints: points,
+        compensationPoints: '0',
+        remainingPoints: points,
+      });
+      expect(runWithContext(reader, () => recreate().myOutcome(issuanceId))).toStrictEqual({
+        status: 'POSTED',
+        grantPoints: '50',
+        capReductionPoints,
         originalPoints: points,
         compensationPoints: '0',
         remainingPoints: points,
