@@ -29,6 +29,11 @@ const undoMessages = {
     description: 'پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.',
     label: 'بازگرداندن پیش‌نویس قبلی',
   },
+  prerequisites: {
+    description:
+      'پیش‌نیازها فقط به پیش‌نویس افزوده شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
+    label: 'لغو تکمیل پیش‌نیازها',
+  },
   removal: {
     description:
       'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.',
@@ -44,6 +49,7 @@ type DraftChange = keyof typeof undoMessages;
 
 interface Draft {
   readonly selected: ReadonlySet<ProvinceModule>;
+  readonly prerequisitesDismissed?: boolean;
   readonly previous?: {
     readonly change: DraftChange;
     readonly selected: ReadonlySet<ProvinceModule>;
@@ -194,6 +200,30 @@ function changes(title: string, items: readonly string[]): ReactElement | null {
   );
 }
 
+function PrerequisiteList({
+  options,
+  selected,
+  missing,
+}: {
+  options: readonly ModuleOption[];
+  selected: ReadonlySet<ProvinceModule>;
+  missing: readonly ModuleOption[];
+}): ReactElement {
+  return (
+    <ul className="mt-1 list-inside list-disc">
+      {missing.map((dep) => (
+        <li key={dep.id}>
+          {dep.label} برای{' '}
+          {options
+            .filter((item) => selected.has(item.id) && item.requires.includes(dep.id))
+            .map((item) => item.label)
+            .join(' و ')}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function EvidenceResult({ review }: { review: EvidenceReview }): ReactElement {
   const { digestMatches, inactive, unexpected } = review;
   const sameModules = inactive.length === 0 && unexpected.length === 0;
@@ -284,7 +314,8 @@ export function ProvincePlanner({
   const [open, setOpen] = useState(false);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
-  const [{ selected, previous }, setDraft] = useState<Draft>(() => ({ selected: active }));
+  const [draft, setDraft] = useState<Draft>(() => ({ selected: active }));
+  const { selected, previous } = draft;
   const [removal, setRemoval] = useState<Removal | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -305,9 +336,13 @@ export function ProvincePlanner({
   const proposed = removal?.remaining ?? selected;
   const plan = compare(options, proposed);
   const { missing, nextServices, changed, valid } = plan;
+  // A known prerequisite can itself require a module absent from the catalog.
+  const completion = missing.length > 0 ? compare(options, plan.closure) : null;
+  const canComplete = completion?.valid && !removal && !replacement;
   // An unconfirmed removal changes the preview, but reset must save the checked draft.
   const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
-  const canResetDraft = draftChanged || previous?.change === 'removal';
+  const moduleUndo = previous?.change === 'removal' || previous?.change === 'prerequisites';
+  const canResetDraft = draftChanged || moduleUndo;
   const proposal = !removal && valid && changed ? encodePlan(source, selected) : null;
 
   useEffect(() => {
@@ -335,6 +370,11 @@ export function ProvincePlanner({
     setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
   }
 
+  function togglePrerequisitePreview(): void {
+    setDraft({ ...draft, prerequisitesDismissed: !draft.prerequisitesDismissed });
+    preview.current?.focus();
+  }
+
   function resetDraft(): void {
     clearReview();
     if (canResetDraft) updateDraft(active, draftChanged ? 'reset' : undefined);
@@ -350,8 +390,8 @@ export function ProvincePlanner({
     }
     if (draftDiff.changed) {
       updateDraft(incoming.selected, 'import');
-    } else if (previous?.change === 'removal') {
-      // Reapplying the same file may retain import undo, but ends removal undo.
+    } else if (moduleUndo) {
+      // Reapplying the same file may retain import undo, but ends module edits.
       updateDraft(incoming.selected);
     }
     clearReview();
@@ -397,7 +437,7 @@ export function ProvincePlanner({
 
   const summary = !proposed.size
     ? 'دست‌کم یک ماژول را انتخاب کنید.'
-    : missing.length
+    : completion?.valid
       ? 'برای تکمیل پیش‌نیازها، ' + missing.map((x) => x.label).join(' و ') + ' را هم انتخاب کنید.'
       : !valid
         ? 'یکی از پیش‌نیازها در فهرست ماژول‌ها موجود نیست.'
@@ -479,20 +519,11 @@ export function ProvincePlanner({
                   title="پیش‌نیازهای ماژول‌ها در فایل کامل نیست."
                 >
                   در طرح اصلاح‌شده این ماژول‌ها به انتخاب‌های فایل افزوده می‌شوند.
-                  <ul className="mt-1 list-inside list-disc">
-                    {candidate.missing.map((dep) => (
-                      <li key={dep.id}>
-                        {dep.label} برای{' '}
-                        {options
-                          .filter(
-                            (item) =>
-                              candidate.selected.has(item.id) && item.requires.includes(dep.id),
-                          )
-                          .map((item) => item.label)
-                          .join(' و ')}
-                      </li>
-                    ))}
-                  </ul>
+                  <PrerequisiteList
+                    options={options}
+                    selected={candidate.selected}
+                    missing={candidate.missing}
+                  />
                 </Alert>
               )}
               {filePlan && (
@@ -702,18 +733,48 @@ export function ProvincePlanner({
               <p role="status" className="mb-3 text-sm leading-7 text-content">
                 {summary}
               </p>
-              {!removal && missing.length > 0 && (
-                <Button
-                  type="button"
-                  tone="secondary"
-                  onClick={() =>
-                    updateDraft(new Set([...selected, ...missing.map((dep) => dep.id)]))
-                  }
+              {canComplete && !draft.prerequisitesDismissed ? (
+                <section
+                  aria-labelledby={panelId + '-prerequisites'}
+                  className="border-t border-border pt-3 text-sm leading-7 text-content"
                 >
-                  افزودن پیش‌نیازها
-                </Button>
+                  <h3 id={panelId + '-prerequisites'} className="font-semibold">
+                    پیش‌نمایش تکمیل پیش‌نیازها
+                  </h3>
+                  <p>با تأیید شما، موارد زیر فقط به پیش‌نویس افزوده می‌شوند.</p>
+                  <PrerequisiteList options={options} selected={plan.closure} missing={missing} />
+                  <p className="my-2 font-medium">
+                    {completion.changed
+                      ? 'تغییرهای طرح تکمیل‌شده نسبت به وضعیت فعلی'
+                      : 'طرح تکمیل‌شده با وضعیت فعلی یکسان می‌شود.'}
+                  </p>
+                  <PlanImpact plan={completion} />
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" tone="secondary" onClick={togglePrerequisitePreview}>
+                      انصراف
+                    </Button>
+                    <Button
+                      type="button"
+                      onClick={() => {
+                        clearReview();
+                        updateDraft(plan.closure, 'prerequisites');
+                        preview.current?.focus();
+                      }}
+                    >
+                      افزودن پیش‌نیازها
+                    </Button>
+                  </div>
+                </section>
+              ) : (
+                <>
+                  {canComplete && (
+                    <Button type="button" tone="secondary" onClick={togglePrerequisitePreview}>
+                      پیش‌نمایش تکمیل پیش‌نیازها
+                    </Button>
+                  )}
+                  <PlanImpact plan={plan} />
+                </>
               )}
-              <PlanImpact plan={plan} />
               {proposal && (
                 <div className="space-y-3 border-t border-border pt-3">
                   <p className="flex items-center gap-2 text-sm text-accent-on-surface">

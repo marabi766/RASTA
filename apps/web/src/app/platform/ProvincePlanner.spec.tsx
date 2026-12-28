@@ -27,6 +27,17 @@ const file = (contents: BlobPart): File =>
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
 const reviewDependencies = 'پیش‌نمایش طرح با پیش‌نیازها';
+const completionTitle = 'پیش‌نمایش تکمیل پیش‌نیازها';
+const completion = (): HTMLElement => screen.getByRole('region', { name: completionTitle });
+const undoCompletionName = 'لغو تکمیل پیش‌نیازها';
+function completeDraft(): void {
+  fireEvent.click(within(completion()).getByRole('button', { name: 'افزودن پیش‌نیازها' }));
+}
+function checkedModules(): (string | null)[] {
+  return screen
+    .getAllByRole('checkbox', { checked: true })
+    .map((item) => item.getAttribute('aria-label'));
+}
 const applyCorrection = 'اعمال طرح اصلاح‌شده در پیش‌نویس';
 const replaceName = 'جایگزینی پیش‌نویس';
 const comparison = (): HTMLElement => screen.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
@@ -971,7 +982,7 @@ it('reviews the exact missing dependencies before applying and undoing a local c
   });
 });
 
-it('resolves shared and transitive prerequisites once, independent of catalog order', async () => {
+function openTransitivePlanner(): void {
   render(
     <ProvincePlanner
       source={plan.source}
@@ -993,6 +1004,135 @@ it('resolves shared and transitive prerequisites once, independent of catalog or
     </ProvincePlanner>,
   );
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+}
+
+it('previews every shared and transitive draft addition once before allowing confirmation or cancellation', () => {
+  openTransitivePlanner();
+  toggle('اول');
+  toggle('دوم');
+  const additions = within(completion());
+  expect(additions.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    'پایه برای میانی',
+    'میانی برای اول و دوم',
+  ]);
+  expect(additions.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+    /^مشترک$/,
+  );
+  expect(screen.getByRole('checkbox', { name: 'پایه' })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'میانی' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(additions.getByRole('button', { name: 'انصراف' }));
+  expect(screen.queryByRole('region', { name: completionTitle })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeNull();
+  expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+  expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+  expect(screen.getByRole('status')).toHaveTextContent('پایه و میانی');
+  expect(checkedModules()).toEqual(['اول', 'دوم', 'مستقل']);
+  expect(getPlan()).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: completionTitle }));
+  completeDraft();
+  expect(JSON.parse(download())).toEqual({
+    ...plan,
+    modules: ['insurance', 'inventory', 'parts', 'procurement', 'rfq'],
+  });
+  fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+  expect(checkedModules()).toEqual(['اول', 'دوم', 'مستقل']);
+  expect(within(completion()).getAllByRole('listitem')).toHaveLength(2);
+  expect(getPlan()).toBeNull();
+});
+
+it('recomputes a dismissed preview after a manual selection and ignores a file read overtaken by confirmation', async () => {
+  openTransitivePlanner();
+  toggle('اول');
+  fireEvent.click(within(completion()).getByRole('button', { name: 'انصراف' }));
+  toggle('پایه');
+  expect(within(completion()).getByRole('listitem')).toHaveTextContent(/^میانی برای اول$/);
+  expect(getPlan()).toBeNull();
+
+  const finish = pickPendingFile();
+  completeDraft();
+  await act(finish);
+  expect(preview()).toBeNull();
+  expect(JSON.parse(download()).modules).toEqual(['insurance', 'parts', 'procurement', 'rfq']);
+  fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+  expect(checkedModules()).toEqual(['پایه', 'اول', 'مستقل']);
+  expect(getPlan()).toBeNull();
+});
+
+it('undoes only bulk additions, preserving manual edits and the active profile without a late file review', async () => {
+  const { container } = boot(['parts', 'insurance']);
+  await expectLocalOnly(async () => {
+    toggle('بیمه');
+    toggle('حمل مرجوعی قطعات');
+    toggle('استعلام محرمانهٔ قیمت');
+    toggle('پاداش‌ها');
+    const before = checkedModules();
+    const warning = screen.getByRole('status').textContent;
+    expect(within(completion()).getAllByRole('listitem')).toHaveLength(2);
+    expect(completion()).toHaveTextContent('تجمیع تقاضاها برای استعلام محرمانهٔ قیمت');
+    expect(completion()).toHaveTextContent('مدیریت موجودی انبار برای حمل مرجوعی قطعات');
+    expect(await axe(container)).toHaveNoViolations();
+    completeDraft();
+    const repaired = download();
+    expect(JSON.parse(repaired).modules).toEqual([
+      'inventory',
+      'parts',
+      'procurement',
+      'return-shipments',
+      'rewards',
+      'rfq',
+    ]);
+    const finish = pickPendingFile(repaired);
+    fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+    await act(finish);
+    expect(preview()).toBeNull();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(checkedModules()).toEqual(before);
+    expect(screen.getByRole('status').textContent).toBe(warning);
+    expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+    expect(getPlan()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('سفارش مستقیم قطعات').parentElement).toHaveTextContent(
+      /^سفارش مستقیم قطعات\s*فعال$/,
+    );
+    expect(screen.getByText('بیمه').parentElement).toHaveTextContent(/^بیمه\s*فعال$/);
+    expect(screen.getByText('تجمیع تقاضاها').closest('li')).toHaveTextContent('غیرفعال');
+  });
+});
+
+it('allows undo or reset when adding prerequisites would match the active profile', () => {
+  boot(['procurement', 'rfq']);
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('تجمیع تقاضاها');
+  toggle('استعلام محرمانهٔ قیمت');
+  expect(completion()).toHaveTextContent('با وضعیت فعلی یکسان');
+  completeDraft();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+  completeDraft();
+  reset();
+  expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+  expect(undoReset()).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
+it('expires completion undo on an edit or explicit reapplication of the same draft', async () => {
+  boot(['insurance']);
+  toggle('استعلام محرمانهٔ قیمت');
+  completeDraft();
+  await applyFile(download());
+  expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+  toggle('حمل مرجوعی قطعات');
+  completeDraft();
+  toggle('بیمه');
+  expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+});
+
+it('resolves shared and transitive prerequisites once, independent of catalog order', async () => {
+  openTransitivePlanner();
   pick(file(JSON.stringify({ ...plan, modules: ['inventory', 'rfq'] })));
   const missing = within(await screen.findByRole('alert')).getAllByRole('listitem');
   expect(missing.map((item) => item.textContent)).toEqual([
@@ -1097,6 +1237,15 @@ it('fails closed if a required module is missing from the available options', as
   expect(preview()).toBeNull();
   toggle('استعلام محرمانهٔ قیمت');
   expect(screen.getByRole('status')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(getPlan()).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'کنار گذاشتن فایل' }));
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('وابسته');
+  expect(screen.getByRole('status')).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(screen.queryByRole('region', { name: completionTitle })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
   expect(getPlan()).toBeNull();
 });
 
