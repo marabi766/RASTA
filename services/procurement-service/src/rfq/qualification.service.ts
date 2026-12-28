@@ -110,7 +110,7 @@ export class RfqQualificationService {
     );
   }
 
-  async matrix(id: string): Promise<EvaluationMatrix> {
+  async matrix(id: string, disqualification?: string): Promise<EvaluationMatrix> {
     this.access.assertProcurementEnabled();
     const { organizationId, authType } = getContext();
     if (authType === 'SERVICE' || !organizationId) throw RastaError.notFound('Rfq', id);
@@ -142,6 +142,7 @@ export class RfqQualificationService {
                 this.keys,
                 locked,
                 bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
+                disqualification,
               );
           assertFreshMemberships(grant.asOf, await this.clock.now(tx), this.env);
         } catch (error) {
@@ -158,7 +159,7 @@ export class RfqQualificationService {
               ? view.status === 500
                 ? 'INCONSISTENT'
                 : 'DENIED'
-              : view.rows.length || view.ownScoring.length
+              : view.rows.length || view.ownScoring.length || view.ownDisqualification
                 ? 'READ'
                 : 'EMPTY',
           missingRole: view instanceof RastaError && view.code === ERROR_CODES.INSUFFICIENT_ROLE,

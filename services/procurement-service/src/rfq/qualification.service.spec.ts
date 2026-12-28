@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { MAX_INVITEES_LIMIT, type ProcurementEnv } from '../config/env';
@@ -435,8 +435,8 @@ async function fixture(
       runWithContext(context(overrides), () =>
         service.evaluate(id, version, idempotentRequest({ 'idempotency-key': key })),
       ),
-    matrix: (overrides: Partial<RequestContext> = {}) =>
-      runWithContext(context(overrides), () => service.matrix(id)),
+    matrix: (overrides: Partial<RequestContext> = {}, disqualification?: string) =>
+      runWithContext(context(overrides), () => service.matrix(id, disqualification)),
     issue,
     criteria,
     env,
@@ -1866,6 +1866,10 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
 });
 
 describe('buyer evaluation matrix', () => {
+  const tag = (bid = quotationId, actor = actorId) =>
+    createHash('sha256')
+      .update(JSON.stringify(['rfq-disqualification:v1', organizationId, actor, id, bid]))
+      .digest('hex');
   const row = { quotationId, totalScaled: '6200000', rank: 1, tied: false };
   const empty = { rfqId: id, ready: false, rows: [], ownScoring: [] };
   const fit = (revision: number) => ({ criterionCode: 'fit', revision });
@@ -1896,9 +1900,53 @@ describe('buyer evaluation matrix', () => {
     });
   });
 
+  it('confirms only the requested disqualification for the original evaluator without a second write', async () => {
+    const f = await fixture(undefined, true);
+    const pending = {
+      ...empty,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+      ownDisqualification: null,
+    };
+    await expect(f.matrix({}, tag())).resolves.toEqual(pending);
+    await f.call(reject);
+    f.execute.mockClear();
+    f.enqueue.mockClear();
+    const confirmed = { ...pending, ownDisqualification: tag() };
+    expect(evaluationMatrixSchema.parse(await f.matrix({}, tag()))).toEqual(confirmed);
+    expect(f.enqueue.mock.calls.at(-1)?.[1].payload).toMatchObject({ outcome: 'READ' });
+    await expect(f.matrix({}, tag(absentId))).resolves.toEqual(pending);
+    await expect(f.matrix(other, tag(quotationId, other.userId))).resolves.toEqual(pending);
+    for (const ctx of [other, { userId: 'USR_ALIAS' }, { subject: 'changed' }, { issuer: 'other' }])
+      await expect(f.matrix(ctx, tag())).resolves.toEqual(pending);
+    await expect(f.matrix({}, tag())).resolves.toEqual(confirmed);
+    expect(f.execute).not.toHaveBeenCalled();
+    for (const [, event] of f.enqueue.mock.calls) {
+      expect(event.eventName).toBe('QUOTATION_ACCESSED');
+      expect(JSON.stringify(event)).not.toContain(tag());
+    }
+    const decision = f.records.find((row) => row.key === quotationId)!;
+    expect(decision.responseBody).toMatchObject({ actorId, command: reject });
+    decision.requestHash = 'invalid';
+    await expect(f.matrix({}, tag())).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('requires live membership in the owning organization and a committed audit for a check', async () => {
+    const f = await fixture();
+    await f.call(reject);
+    await expect(
+      f.matrix({ organizationId: supplier, organizationIds: [supplier] }, tag()),
+    ).rejects.toMatchObject({ status: 404 });
+    f.enqueue.mockRejectedValueOnce(new Error('audit unavailable'));
+    await expect(f.matrix({}, tag())).rejects.toThrow('audit unavailable');
+    f.live.memberships = [];
+    await expect(f.matrix({}, tag())).rejects.toMatchObject({ status: 403 });
+    expect(f.enqueue.mock.calls.at(-1)?.[1].payload).toMatchObject({ outcome: 'DENIED' });
+  });
+
   it('recovers a lost receipt from verified history without disclosing it to another identity', async () => {
     const f = await fixture();
     await f.call();
+    await expect(f.matrix({}, tag())).resolves.toMatchObject({ ownDisqualification: null });
     await f.call(score, {}, 'lost');
     const partial = { ...empty, readinessBlockedBy: 'INCOMPLETE_SCORING' };
     const recovered = { ...partial, ownScoring: [{ quotationId, revisions: [fit(1)] }] };
@@ -2285,6 +2333,7 @@ describe('freeze evaluation', () => {
       })),
     };
     await expect(f.matrix()).resolves.toEqual(frozen);
+    await expect(f.matrix({}, 'a'.repeat(64))).resolves.toEqual(frozen);
     await expect(f.matrix(other)).resolves.toEqual(frozen);
     const g = await ready(keys, true);
     await g.evaluate(other);

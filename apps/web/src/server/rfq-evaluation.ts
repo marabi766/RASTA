@@ -18,6 +18,7 @@ import {
   canRequestEvaluation,
   canRequestReview,
   fetchBuyerEvaluation,
+  fetchOwnDisqualification,
   fetchRfq,
   rfqDetailSchema,
   type BuyerEvaluation,
@@ -231,12 +232,13 @@ const checkSchema = baselineSchema.extend({
   target: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('SCORE'), criterionCode: z.string().min(1).max(50) }),
     z.strictObject({ kind: z.literal('RECUSAL') }),
+    z.strictObject({ kind: z.literal('DISQUALIFICATION') }),
   ]),
 });
 const checkPurpose = (actorId: string): string => `rfq-evaluation-check:${actorId}`;
 export type EvaluationCheck =
   | { status: 'UNAVAILABLE' }
-  | { status: 'RECUSED' | 'NOT_SEEN' }
+  | { status: 'RECUSED' | 'DISQUALIFIED' | 'NOT_SEEN' }
   | { status: 'UNCHANGED' | 'ADVANCED'; revision: number };
 
 async function loadEvaluation(
@@ -280,6 +282,16 @@ export async function readEvaluationStatus(
   const current = await loadEvaluation(session, stamp);
   if (!current) return unavailable;
   // Only the audited read can establish live access. Ranks can come from other evaluators.
+  if (stamp.target.kind === 'DISQUALIFICATION') {
+    const check = await fetchOwnDisqualification(
+      session,
+      current.rfq,
+      evaluator.actorId,
+      stamp.quotationId,
+    );
+    if (check.kind !== 'OK' || Date.now() >= current.replayDeadline) return unavailable;
+    return { status: check.data ? 'DISQUALIFIED' : 'NOT_SEEN' };
+  }
   const matrix = await fetchBuyerEvaluation(session, current.rfq);
   if (matrix.kind !== 'OK' || Date.now() >= current.replayDeadline) return unavailable;
   const own = matrix.data.ownScoring.find((row) => row.quotationId === stamp.quotationId);
@@ -363,12 +375,12 @@ export async function evaluateQuotation(
       };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
-      if (operation.kind === 'SCORE' || operation.kind === 'RECUSAL') {
+      if (operation.kind !== 'QUALIFICATION' || !operation.qualified) {
         // Bind the read after dispatch, omitting scores and reasons and preserving the deadline.
         const target =
           operation.kind === 'SCORE'
             ? { kind: operation.kind, criterionCode: operation.criterionCode }
-            : { kind: operation.kind };
+            : { kind: operation.kind === 'QUALIFICATION' ? 'DISQUALIFICATION' : operation.kind };
         const evaluationCheck = signPayload(
           session,
           checkPurpose(actorId),

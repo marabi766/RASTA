@@ -42,8 +42,9 @@ export function RfqEvaluationForm(
   const [score, setScore] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
   const recusing = decision === 'RECUSED';
+  const readOnly = recusing || decision === 'DISQUALIFIED';
   const scoring = decision === 'SCORED';
-  const checkToken = retry && (scoring || recusing) && state.evaluationCheck;
+  const checkToken = retry && (scoring || readOnly) && state.evaluationCheck;
   function checkStatus(): void {
     if (!checkToken || pending || checking) return;
     const data = new FormData();
@@ -100,32 +101,44 @@ export function RfqEvaluationForm(
       </div>
     );
 
-  if (retry && recusing)
+  if (retry && readOnly) {
+    const label = recusing ? 'کناره‌گیری' : 'رد صلاحیت';
+    const outcome = recusing
+      ? 'کناره‌گیری شما از ارزیابی این پیشنهاد'
+      : 'تصمیم شما برای رد صلاحیت این پیشنهاد';
     return (
       <div dir="rtl" className="mt-4 flex flex-col gap-2">
-        {result?.status === 'RECUSED' ? (
-          <p role="status">کناره‌گیری شما از ارزیابی این پیشنهاد در سامانه ثبت شده است.</p>
+        {result?.status === decision ? (
+          <p role="status">{outcome} در سامانه ثبت شده است.</p>
         ) : (
           <>
-            <UnconfirmedWriteAlert correlationId={state.correlationId} />
+            {recusing ? (
+              <UnconfirmedWriteAlert correlationId={state.correlationId} />
+            ) : (
+              <Alert tone="warning">
+                نتیجهٔ رد صلاحیت هنوز مشخص نیست. درخواست را دوباره نفرستید. وضعیت را همین‌جا بررسی
+                کنید. کد پیگیری <bdi dir="ltr">{state.correlationId}</bdi>
+              </Alert>
+            )}
             <Button
               type="button"
               disabled={!checkToken || pending || checking}
               onClick={checkStatus}
             >
-              {checking ? 'در حال بررسی…' : 'بررسی وضعیت کناره‌گیری بدون ارسال دوباره'}
+              {checking ? 'در حال بررسی…' : `بررسی وضعیت ${label} بدون ارسال دوباره`}
             </Button>
             <p role="status">
               {!checking &&
                 result &&
                 (result.status === 'NOT_SEEN'
-                  ? 'در آخرین بررسی، کناره‌گیری شما از ارزیابی این پیشنهاد دیده نشد. نتیجهٔ درخواست هنوز مشخص نیست.'
-                  : 'بررسی وضعیت کناره‌گیری ممکن نشد. نتیجهٔ درخواست هنوز مشخص نیست.')}
+                  ? `در آخرین بررسی، ${outcome} دیده نشد. نتیجهٔ درخواست هنوز مشخص نیست.`
+                  : `بررسی وضعیت ${label} ممکن نشد. نتیجهٔ درخواست هنوز مشخص نیست.`)}
             </p>
           </>
         )}
       </div>
     );
+  }
 
   return (
     <form
@@ -134,8 +147,8 @@ export function RfqEvaluationForm(
       className="mt-4 flex flex-col gap-3 border-t border-border pt-3"
       autoComplete="off"
       onSubmit={() => {
-        // A refresh must not replace the signed target or revision of an exact retry.
-        if ((scoring || recusing) && !retry) setSubmitted(props);
+        // A refresh must not replace the signed target of a check or an exact retry.
+        if ((scoring || readOnly) && !retry) setSubmitted(props);
         setResult(null);
       }}
       onReset={(event) => event.preventDefault()}

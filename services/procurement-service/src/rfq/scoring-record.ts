@@ -8,7 +8,7 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RequestHasher } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
 import { criteriaDigest, issueRfqSchema, type Criterion } from './dto';
-import { distinctFromSelector } from './evaluator-identity';
+import { distinctFromSelector, evaluatorIdentity } from './evaluator-identity';
 import type { RfqKeyProvider } from './key-provider';
 import { readQualification, readQualifications, type OpenBid } from './qualification-record';
 import {
@@ -364,6 +364,15 @@ async function frozenCriteria(tx: ExtendedPrismaClient, rfq: Rfq): Promise<Crite
   return frozen.data;
 }
 
+// The tag selects one quotation. It is not proof of identity or authorization.
+function disqualificationTag(rfq: Rfq, actorId: string, quotationId: string): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(['rfq-disqualification:v1', rfq.organizationId, actorId, rfq.id, quotationId]),
+    )
+    .digest('hex');
+}
+
 // Called under the RFQ lock with the standing subset of the authenticated opening.
 // Never short-circuit on an incomplete bid: all other evidence must still verify.
 export async function evaluationMatrix(
@@ -371,8 +380,9 @@ export async function evaluationMatrix(
   keys: RfqKeyProvider,
   rfq: Rfq,
   bids: readonly OpenBid[],
+  disqualification?: string,
 ): Promise<EvaluationMatrix> {
-  return (await inspectEvaluation(tx, keys, rfq, bids)).matrix;
+  return (await inspectEvaluation(tx, keys, rfq, bids, false, disqualification)).matrix;
 }
 
 // Bind decisions and authenticated scoring heads, including revisions and recusals
@@ -383,6 +393,7 @@ export async function inspectEvaluation(
   rfq: Rfq,
   bids: readonly OpenBid[],
   checkSelector = false,
+  disqualification?: string,
 ): Promise<{ matrix: EvaluationMatrix; evidenceDigest: string; selectorConflict: boolean }> {
   const historyDigest = createHash('sha256');
   let selectorConflict = false;
@@ -414,6 +425,10 @@ export async function inspectEvaluation(
   }
 
   const ownScoring: EvaluationMatrix['ownScoring'] = [];
+  const actorId = disqualification
+    ? currentActor({ requirePlatformUserId: true }).userId
+    : undefined;
+  let ownDisqualification: string | null = null;
   const totals = new Map<string, bigint>();
   let pending = false;
   let qualified = 0;
@@ -430,6 +445,15 @@ export async function inspectEvaluation(
     if (!decision?.command.qualified) {
       if (head || rows.length) throw RastaError.internal('Unexpected scoring history');
       if (!decision) pending = true;
+      else if (
+        disqualification &&
+        decision.actorId === actorId &&
+        decision.identity &&
+        disqualificationTag(rfq, actorId, bid.id) === disqualification &&
+        isDeepStrictEqual(decision.identity, evaluatorIdentity(keys, rfq, actorId))
+      ) {
+        ownDisqualification = disqualification;
+      }
       continue;
     }
     qualified++;
@@ -458,6 +482,7 @@ export async function inspectEvaluation(
         : null;
   const matrix: EvaluationMatrix = {
     rfqId: rfq.id,
+    ...(disqualification ? { ownDisqualification } : {}),
     ready: readinessBlockedBy === null,
     readinessBlockedBy,
     ownScoring,

@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { createHash } from 'node:crypto';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
@@ -106,7 +107,7 @@ const held = { kind: 'UNCONFIRMED', correlationId: 'COR-1' } as const;
 const unavailable = { ...held, status: 'UNAVAILABLE' };
 
 describe('audited evaluation after a lost response', () => {
-  const decisions = ['SCORED', 'RECUSED'] as const;
+  const decisions = ['SCORED', 'RECUSED', 'DISQUALIFIED'] as const;
   const quotationId = matrix.rows[0]!.quotationId;
   const otherId = 'QOT_01J00000000000000000000002';
   const target = {
@@ -119,6 +120,15 @@ describe('audited evaluation after a lost response', () => {
     })),
   };
   const denied = { status: 'UNAVAILABLE' };
+  const pending = {
+    ...matrix,
+    ready: false,
+    readinessBlockedBy: 'PENDING_QUALIFICATION',
+    rows: [],
+  };
+  const disqualification = createHash('sha256')
+    .update(JSON.stringify(['rfq-disqualification:v1', 'ORG-A', 'USR-test', rfq.id, quotationId]))
+    .digest('hex');
 
   function snapshot(revision: number | null): BuyerEvaluation {
     const revisions = [{ criterionCode: 'DELIVERY', revision: 7 }];
@@ -138,13 +148,14 @@ describe('audited evaluation after a lost response', () => {
   async function lostDecision(
     decision: (typeof decisions)[number],
     revision = 2,
+    reply?: Response,
   ): Promise<{
     data: FormData;
     write: FormData;
     state: Awaited<ReturnType<typeof submitEvaluation>>;
     original: RequestInit;
   }> {
-    answer(snapshot(revision));
+    answer(decision === 'DISQUALIFIED' ? pending : snapshot(revision));
     const forms = await prepareEvaluations(buyer, target, {
       opened: true,
       rfqId: target.id,
@@ -171,9 +182,11 @@ describe('audited evaluation after a lost response', () => {
       write.set('criterionCode', 'QUALITY');
       write.set('score', '۸');
       write.set('expectedRevision', String(revision));
-    } else write.set('reasonCode', 'CONFLICT_OF_INTEREST');
+    } else
+      write.set('reasonCode', decision === 'RECUSED' ? 'CONFLICT_OF_INTEREST' : 'NON_RESPONSIVE');
     answer(target);
-    gateway.mockRejectedValueOnce(new Error('lost'));
+    if (reply) gateway.mockResolvedValueOnce(reply);
+    else gateway.mockRejectedValueOnce(new Error('lost'));
     const state = await submitEvaluation(null, write);
     if (state.kind !== 'UNCONFIRMED' || !state.evaluationCheck)
       throw new Error('Expected unresolved evaluation');
@@ -255,6 +268,111 @@ describe('audited evaluation after a lost response', () => {
     }
   });
 
+  it('checks only the original disqualification without a retry or disclosing the reason', async () => {
+    const { data, original, write, state } = await lostDecision('DISQUALIFIED');
+    expect(JSON.parse(String(original.body))).toEqual({
+      kind: 'QUALIFICATION',
+      quotationId,
+      qualified: false,
+      reasonCode: 'NON_RESPONSIVE',
+    });
+    expect(state).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      evaluationCheck: data.get('baseline'),
+    });
+    const token = String(data.get('baseline'));
+    expect(Buffer.from(token.split('.')[0]!, 'base64url').toString()).not.toMatch(
+      /NON_RESPONSIVE|reasonCode|unitPriceMinor|answers|supplierOrganizationId|USR-test/,
+    );
+    expect(await submitEvaluation(state, write)).toEqual(state);
+    write.set('decision', 'QUALIFIED');
+    write.delete('reasonCode');
+    expect(await submitEvaluation(state, write)).toEqual(state);
+    expect(gateway).not.toHaveBeenCalled();
+    addActionReference(data);
+    const empty = { ...pending, readinessBlockedBy: 'NO_QUALIFIED_QUOTATIONS' };
+    for (const [view, status] of [
+      [{ ...pending, ownDisqualification: null }, 'NOT_SEEN'],
+      [{ ...empty, ownDisqualification: null }, 'NOT_SEEN'],
+      [{ ...matrix, ownDisqualification: null }, 'NOT_SEEN'],
+      [{ ...empty, ownDisqualification: disqualification }, 'DISQUALIFIED'],
+    ] as const) {
+      answer(target);
+      answer(view);
+      expect(await checkEvaluation(data)).toEqual({ status });
+      expect(
+        gateway.mock.calls.map(([url, init]) => [
+          String(url),
+          init?.method,
+          new Headers(init?.headers).get('x-organization-id'),
+          new Headers(init?.headers).get('idempotency-key'),
+          init?.body,
+        ]),
+      ).toEqual([
+        [root, 'GET', 'ORG-A', null, undefined],
+        [
+          root + '/evaluation?disqualification=' + disqualification,
+          'GET',
+          'ORG-A',
+          null,
+          undefined,
+        ],
+      ]);
+      gateway.mockClear();
+    }
+  });
+
+  it('keeps an in-progress disqualification read-only and rejects evidence arriving after expiry', async () => {
+    const reply = Response.json(
+      { code: 'CONFLICT', message: 'busy', correlationId: 'COR-WAIT' },
+      { status: 409, headers: { 'Retry-After': '1' } },
+    );
+    const { data, write, state, original } = await lostDecision('DISQUALIFIED', 0, reply);
+    expect(state).toMatchObject({
+      correlationId: new Headers(original.headers).get('x-correlation-id'),
+    });
+    expect(await submitEvaluation(state, write)).toEqual(state);
+    write.set('baseline', String(data.get('baseline')));
+    expect(await submitEvaluation(null, write)).toEqual({ kind: 'RELOAD' });
+    expect(gateway).not.toHaveBeenCalled();
+
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      answer(target);
+      gateway.mockImplementationOnce(async () => {
+        clock.mockReturnValue(Date.now() + 86400000);
+        return Response.json({ ...pending, ownDisqualification: disqualification });
+      });
+      expect(await checkEvaluation(data)).toEqual(denied);
+      expect(gateway.mock.calls.map(([, request]) => request?.method)).toEqual(['GET', 'GET']);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('withholds disqualification on lost access, outage, missing or contradictory evidence', async () => {
+    const { data } = await lostDecision('DISQUALIFIED');
+    const match = { ...pending, ownDisqualification: disqualification };
+    for (const [status, payload] of [
+      [403, { private: 'conflict' }],
+      [404, { private: 'not found' }],
+      [503, { private: 'unavailable' }],
+      [200, pending],
+      [200, { ...match, ownDisqualification: '0'.repeat(64) }],
+      [200, { ...match, rfqId: 'RFQ_01J00000000000000000000001' }],
+      [200, { ...matrix, ownDisqualification: disqualification }],
+      [200, { ...snapshot(null), ownDisqualification: disqualification }],
+      [200, { ...match, reasonCode: 'OTHER' }],
+      [200, { ...match, unitPriceMinor: '123' }],
+    ] as const) {
+      answer(target);
+      answer(payload, status);
+      expect(await checkEvaluation(data)).toEqual(denied);
+    }
+    expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
   it('keeps recusal unresolved on lost authority, outage or inconsistent matrix', async () => {
     const { data } = await lostDecision('RECUSED');
     const recused = snapshot(null);
@@ -326,6 +444,7 @@ describe('audited evaluation after a lost response', () => {
       ['baseline', 'forged'],
       ['baseline', write.get('baseline')!],
       ['quotationId', otherId],
+      ['reasonCode', 'OTHER'],
       ['decision', 'RECUSED'],
       ['criterionCode', 'DELIVERY'],
       ['expectedRevision', '0'],

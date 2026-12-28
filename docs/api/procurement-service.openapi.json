@@ -3472,6 +3472,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "disqualification",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Check only your own disqualification. SHA-256 hex of JSON.stringify([\"rfq-disqualification:v1\", organizationId, actorId, rfqId, quotationId]). Omit reasons and submission keys."
+            }
           }
         ],
         "responses": {
@@ -3485,6 +3495,12 @@
                     "rfqId": {
                       "type": "string",
                       "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "ownDisqualification": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "nullable": true,
+                      "description": "Only during EVALUATING when requested. Echoes the tag for your verified disqualification, otherwise null."
                     },
                     "ready": {
                       "type": "boolean"
@@ -3566,7 +3582,7 @@
             }
           },
           "400": {
-            "description": "Invalid RFQ identifier.",
+            "description": "Invalid RFQ identifier or disqualification query.",
             "content": {
               "application/json": {
                 "schema": {

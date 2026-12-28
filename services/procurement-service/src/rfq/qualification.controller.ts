@@ -7,6 +7,7 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -17,6 +18,8 @@ import { openingId } from './opening.dto';
 import {
   evaluateSchema,
   type Evaluate,
+  evaluationQuerySchema,
+  type EvaluationQuery,
   evaluationSchema,
   type Evaluation,
   type EvaluationMatrix,
@@ -40,8 +43,11 @@ export class RfqQualificationController {
     description:
       'Buyer evaluators only. EVALUATED returns frozen ranks with empty ownScoring. During EVALUATING ranks are provisional. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. ownScoring contains only your scored criteria and their latest revisions, including incomplete quotations. Missing criteria start at zero. Null revisions indicate your permanent recusal. This read does not freeze the matrix or select a supplier.',
   })
-  matrix(@Param('id', zodPipe(openingId)) id: string): Promise<EvaluationMatrix> {
-    return this.qualification.matrix(id);
+  matrix(
+    @Param('id', zodPipe(openingId)) id: string,
+    @Query(zodPipe(evaluationQuerySchema)) query: EvaluationQuery,
+  ): Promise<EvaluationMatrix> {
+    return this.qualification.matrix(id, query.disqualification);
   }
 
   @RequirePlatformUserId()

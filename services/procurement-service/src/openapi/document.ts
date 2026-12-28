@@ -60,6 +60,7 @@ import {
   EVALUATE_ENDPOINT,
   QUALIFY_ENDPOINT,
   evaluationMatrixSchema,
+  evaluationQuerySchema,
   evaluateSchema,
   evaluationSchema,
   evaluationResultSchema,
@@ -122,7 +123,7 @@ const PRIVATE_APPROVAL_READS = new Set([
   INBOX_DETAIL_ENDPOINT,
 ]);
 const MATRIX_ERRORS: Record<string, string> = {
-  400: 'Invalid RFQ identifier.',
+  400: 'Invalid RFQ identifier or disqualification query.',
   409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
   500: 'Integrity or audit failure. No matrix returned.',
   503: 'Membership verification or key unavailable. No matrix returned.',
@@ -305,6 +306,7 @@ const QUERY_SCHEMAS: Record<string, z.ZodTypeAny> = {
   'GET /v1/demand-requests': listDemandsQuerySchema,
   'GET /v1/aggregations': listAggregationsQuerySchema,
   'GET /v1/rfqs': listRfqsQuerySchema,
+  [MATRIX_ENDPOINT]: evaluationQuerySchema,
 };
 
 /** The replay fence's header, as every keyed command reads it (FU-156, PM decision D-125). */
