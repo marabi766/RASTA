@@ -1,8 +1,8 @@
 import { ButtonLink, Section } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import type { ReadResult, SupplierDetail, SupplierPerformance } from '@/server/suppliers';
+import { canRetrySupplierRead } from './supplier-read-retry';
 
-const HTTP_SERVER_ERROR_MIN = 500;
 const labels = {
   QUALITY: 'کیفیت',
   ON_TIME: 'تحویل به‌موقع',
@@ -56,8 +56,7 @@ export function PerformancePanel({
       : undefined;
   const title = 'عملکرد تأمین‌کننده';
   if (record?.status !== 'MEASURED') {
-    const retry =
-      result?.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN && retryHref;
+    const retry = canRetrySupplierRead(result) && retryHref;
     const message = record
       ? missing[record.reason]
       : retry

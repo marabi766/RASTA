@@ -27,10 +27,10 @@ import type {
   SuspensionRecord,
 } from '@/server/suppliers';
 import { PerformancePanel } from './PerformancePanel';
+import { canRetrySupplierRead } from './supplier-read-retry';
 import { ownValue } from '@/lib/own-key';
 import { contextHref } from '@/lib/page-context';
 
-const HTTP_SERVER_ERROR_MIN = 500;
 const SUPPLIER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /**
@@ -98,7 +98,7 @@ export function SupplierDetailScreen({
           description="پرونده‌ی تأمین‌کننده خوانده نشد. کمی بعد دوباره تلاش کنید."
           correlationId={result.correlationId}
         />
-        {result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN && retryHref ? (
+        {canRetrySupplierRead(result) && retryHref ? (
           <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
             تلاش دوباره برای دریافت پرونده‌ی تأمین‌کننده
           </ButtonLink>
