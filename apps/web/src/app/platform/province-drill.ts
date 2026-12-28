@@ -62,6 +62,40 @@ const recommendation = {
   }),
 };
 
+// scripts/province-rollback-drill.mjs prints a single isolated rehearsal, without
+// the versioned drill's top-level database readback or its cleanup envelope.
+const rehearsal = { ...recommendation, recheckedTenants: z.literal(2) };
+const standalone = z.discriminatedUnion('mode', [
+  planned.omit({ databases: true }).extend({
+    ...rehearsal,
+    mode: z.literal('offline-rollback'),
+    scenario: z.literal('good'),
+  }),
+  failedRoute.omit({ databases: true }).extend({
+    ...rehearsal,
+    mode: z.literal('offline-recovery'),
+    scenario: z.literal('misrouted'),
+    failedRoute: z.literal(REWARDS),
+  }),
+]);
+
+// Public fixture only. SHA-256 of JSON.stringify(['آزمایش', sortedModules])
+// for parts + procurement + rfq, then the same set with rewards enabled.
+const fixturePrevious = '02949fc1fdbc86aecf4ca13026113656906527318a1ea2cd2d70794b0ff6d965';
+const fixtureCandidate = 'b0994500afc6fe64aabe35fe3437b2497964811b32f98e7bcfd40ad9c7660f36';
+const fixtureServices = [
+  'asset',
+  'audit',
+  'document',
+  'economic',
+  'identity',
+  'marketplace',
+  'notification',
+  'organization',
+  'procurement',
+  'supplier',
+] as const satisfies readonly ProvinceService[];
+
 // The standalone rollback output and legacy database list cannot bind a dump.
 const envelope = z.object({
   version: z.literal(5),
@@ -71,6 +105,9 @@ const envelope = z.object({
   // Never strip a second, standalone rollback outcome alongside the versioned one.
   mode: z.never().optional(),
   scenario: z.never().optional(),
+  recheckedTenants: z.never().optional(),
+  enabled: z.never().optional(),
+  disabled: z.never().optional(),
   candidateStatus: z.never().optional(),
   failedRoute: z.never().optional(),
   failedCheck: z.never().optional(),
@@ -138,10 +175,13 @@ const report = z.union([successful, checkpoint, failure]);
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
 type DigestCheck = (expected: string) => PinComparison;
-export type MatchedDrill = {
-  kind: 'planned' | 'misrouted' | 'exposed' | '503';
+type PinChecks = {
   comparePreviousPin: DigestCheck;
   compareCandidatePin: DigestCheck;
+};
+export type StandaloneRollback = PinChecks & { kind: z.infer<typeof standalone>['mode'] };
+export type MatchedDrill = PinChecks & {
+  kind: 'planned' | 'misrouted' | 'exposed' | '503';
   compareCandidateProfileDigest: DigestCheck;
 };
 export type DrillInspection =
@@ -159,6 +199,56 @@ function digestCheck(digest: string): DigestCheck {
   return (expected) => {
     if (!sha256.safeParse(expected).success) return 'invalid';
     return expected === digest ? 'match' : 'mismatch';
+  };
+}
+
+function readReport(raw: string): unknown {
+  if (!raw || raw.length > MAX_LIST_BYTES) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    // Compare with the writer's serialization, ignoring formatting but never
+    // accepting duplicate keys (including escaped spellings) lost by JSON.parse.
+    const compact = raw.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (s) => (s.startsWith('"') ? s : ''));
+    return JSON.stringify(value) === compact ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// This result cannot enter the dump-bound DrillInspection path. The fixture
+// manifest hash is only a format check, never a comparison against a real dump.
+export function inspectStandaloneRollback(
+  raw: string,
+): StandaloneRollback | { kind: 'unverified' } {
+  const parsed = standalone.safeParse(readReport(raw));
+  const unverified = { kind: 'unverified' } as const;
+  if (!parsed.success) return unverified;
+  const { mode, recovery, restartRecommendation } = parsed.data;
+  const candidate = 'replaced' in recovery ? recovery.replaced : recovery.rejected;
+  const { requiredRestores } = restartRecommendation;
+  if (
+    recovery.profileDigest !== fixturePrevious ||
+    candidate.profileDigest !== fixtureCandidate ||
+    candidate.pin === recovery.pin ||
+    candidate.revision !== recovery.revision ||
+    recovery.databases.length !== fixtureServices.length ||
+    requiredRestores.length !== fixtureServices.length
+  )
+    return unverified;
+  for (const [index, service] of fixtureServices.entries()) {
+    const target = requiredRestores[index];
+    const database = databaseName({ service, label: service });
+    if (
+      recovery.databases[index] !== database ||
+      target.service !== service ||
+      target.database !== database
+    )
+      return unverified;
+  }
+  return {
+    kind: mode,
+    comparePreviousPin: digestCheck(recovery.pin),
+    compareCandidatePin: digestCheck(candidate.pin),
   };
 }
 
@@ -180,14 +270,8 @@ export function inspectDrillDetails(
 ): DrillInspection {
   const unverified = { kind: 'unverified' } as const;
   const mismatch = { kind: 'mismatch' } as const;
-  if (!raw || raw.length > MAX_LIST_BYTES) return unverified;
   try {
-    const value: unknown = JSON.parse(raw);
-    // Compare with the writer's serialization, ignoring formatting but never
-    // accepting duplicate keys (including escaped spellings) lost by JSON.parse.
-    const compact = raw.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (s) => (s.startsWith('"') ? s : ''));
-    if (JSON.stringify(value) !== compact) return unverified;
-    const parsed = report.safeParse(value);
+    const parsed = report.safeParse(readReport(raw));
     if (!parsed.success) return unverified;
     const { passed, province, startedAt, finishedAt, interrupted, signals } = parsed.data;
     if (finishedAt && Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;

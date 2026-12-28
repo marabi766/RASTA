@@ -1,10 +1,10 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { parseProvinceProfile, provinceServices } from '@rasta/config';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { ProvinceBackup } from './ProvinceBackup';
 import { MAX_LIST_BYTES } from './province-backup';
-import { inspectDrill, inspectDrillDetails } from './province-drill';
+import { inspectDrill, inspectDrillDetails, inspectStandaloneRollback } from './province-drill';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 const profile = parseProvinceProfile({
@@ -453,6 +453,229 @@ afterEach(() => {
 
 const unfinished = /تمرین بازیابی ناتمام مانده/;
 const rerun = 'مراحل تکرار تمرین بازیابی';
+
+describe('standalone province-rollback-drill.mjs output', () => {
+  // The CLI emits one object with the rehearsal mode, no versioned envelope or database readback.
+  const rollback = {
+    ...planned,
+    databases: undefined,
+    mode: 'offline-rollback',
+    scenario: 'good',
+    recheckedTenants: 2,
+  };
+  const rejection = {
+    ...province,
+    databases: undefined,
+    mode: 'offline-recovery',
+    scenario: 'misrouted',
+    recheckedTenants: 2,
+  };
+  const plannedText = JSON.stringify(rollback) + '\n';
+  const rejectedText = JSON.stringify(rejection, null, 2) + '\n';
+  const summary = 'بررسی گزارش مستقل بازگشت';
+  const label = 'انتخاب گزارش مستقل بازگشت';
+  const standalonePin = expectedPin + ' در تمرین مستقل';
+  const invalid = /گزارش مستقل قابل بررسی نیست/;
+  const plannedResult = /طبق گزارش مستقل، بازگشت برنامه‌ریزی‌شده/;
+  const rejectedResult = /طبق گزارش مستقل، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد/;
+
+  it('keeps standalone and dump-bound evidence separate even with the same manifest and pins', () => {
+    for (const text of [plannedText, rejectedText]) {
+      expect(check(text)).toBe('unverified');
+      expect(check(writeReport(JSON.parse(text)))).toBe('unverified');
+    }
+    for (const extra of [
+      { recheckedTenants: 2 },
+      { enabled: restored.enabled },
+      { disabled: restored.disabled },
+    ]) {
+      expect(check(JSON.stringify({ ...report, ...extra }))).toBe('unverified');
+    }
+    for (const text of [
+      raw,
+      writeReport(planned),
+      manifest,
+      plannedText + rejectedText,
+      plannedText.replace('"pin":', '"p\\u0069n":"shadow","pin":'),
+      plannedText + ' '.repeat(MAX_LIST_BYTES),
+    ]) {
+      expect(inspectStandaloneRollback(text)).toEqual({ kind: 'unverified' });
+    }
+  });
+
+  it('rejects inconsistent scenarios, ambiguous builds and incomplete fixture readbacks', () => {
+    for (const change of [
+      { scenario: 'misrouted' },
+      { mode: 'offline-recovery' },
+      { candidateStatus: 503 },
+      { failedRoute: '/v1/rewards/me' },
+      { restored: 'candidate' },
+      { recheckedTenants: 1 },
+      { enabled: restored.enabled.slice(0, -1) },
+      { disabled: [] },
+      { databases },
+      { recovery },
+      { recovery: mixed },
+      { recovery: { ...planned.recovery, dumpManifestSha256: undefined } },
+      { recovery: { ...planned.recovery, profileDigest: hash('other') } },
+      { recovery: { ...planned.recovery, databases: databases.slice(1) } },
+      { recovery: { ...planned.recovery, pin: candidate.pin } },
+      { recovery: { ...planned.recovery, pin: previous.pin.toUpperCase() } },
+      { recovery: { ...planned.recovery, replaced: { ...candidate, revision: 'a'.repeat(40) } } },
+      { recovery: { ...planned.recovery, replaced: { ...candidate, profileDigest: source } } },
+      { restartRecommendation: { ...restartRecommendation, scope: 'live' } },
+      { restartRecommendation: { ...restartRecommendation, slot: 'candidate' } },
+      {
+        restartRecommendation: {
+          ...restartRecommendation,
+          requiredRestores: requiredRestores.slice(1),
+        },
+      },
+      {
+        restartRecommendation: {
+          ...restartRecommendation,
+          requiredRestores: requiredRestores.with(0, requiredRestores[1]),
+        },
+      },
+    ]) {
+      expect(inspectStandaloneRollback(JSON.stringify({ ...rollback, ...change }))).toEqual({
+        kind: 'unverified',
+      });
+    }
+    for (const change of [
+      { failedRoute: undefined },
+      { failedRoute: '/v1/warehouses' },
+      { recovery: planned.recovery },
+      { scenario: 'good' },
+    ]) {
+      expect(inspectStandaloneRollback(JSON.stringify({ ...rejection, ...change }))).toEqual({
+        kind: 'unverified',
+      });
+    }
+  });
+
+  it.each([
+    [plannedText, plannedResult, replacedPin, replacedMatched],
+    [rejectedText, rejectedResult, rejectedPin, rejectedMatched],
+  ] as const)(
+    'compares both expected pins locally without a dump (case %#)',
+    async (text, result, candidateLabel, matched) => {
+      const { container } = render(
+        <ProvinceBackup source={hash('different active profile')} services={[]} />,
+      );
+      fireEvent.click(screen.getByText(summary));
+      const picker = screen.getByLabelText(label);
+      select(picker, file(text));
+      const status = screen.getByText(/در حال خواندن گزارش مستقل/).closest('[role="status"]');
+      expect(await screen.findByText(result)).toHaveTextContent('دو مستأجر آزمایشی');
+      expect(status).toHaveTextContent(result);
+      expect(
+        screen.getByText(/بازیابی پشتیبان استان را تأیید نمی‌کند و مجوز انتشار نیست/),
+      ).toBeVisible();
+      expect(screen.queryByLabelText(reportLabel)).toBeNull();
+      expect(screen.queryByLabelText(expectedProfile)).toBeNull();
+      const old = screen.getByLabelText(standalonePin);
+      const next = screen.getByLabelText(candidateLabel + ' در تمرین مستقل');
+      expect(old).toHaveValue('');
+      expect(next).toHaveValue('');
+      fireEvent.change(old, { target: { value: candidate.pin } });
+      fireEvent.change(next, { target: { value: previous.pin } });
+      expect(screen.getAllByText(/در گزارش هم‌خوان نیست/)).toHaveLength(2);
+      expect(screen.queryByText(result)).toBeNull();
+      fireEvent.change(old, { target: { value: previous.pin } });
+      fireEvent.change(next, { target: { value: candidate.pin.toUpperCase() } });
+      expect(screen.getByText(/باید دقیقاً ۶۴ نویسه/)).toBeVisible();
+      expect(screen.queryByText(result)).toBeNull();
+      fireEvent.change(next, { target: { value: candidate.pin } });
+      expect(screen.getByText(pinMatched)).toHaveTextContent(matched);
+      expect(status).toHaveTextContent(pinMatched);
+      expect(screen.getByText(result)).toBeVisible();
+      expect(screen.queryByText(/شواهد تمرین با فهرست پشتیبان/)).toBeNull();
+      for (const secret of [
+        previous.pin,
+        candidate.pin,
+        source,
+        targetDigest,
+        revision,
+        previous.dumpManifestSha256,
+        file(text).name,
+      ]) {
+        expect(container.innerHTML).not.toContain(secret);
+      }
+      expect(await axe(container)).toHaveNoViolations();
+    },
+  );
+
+  it('does not promote a standalone result through either picker or share comparison state', async () => {
+    const { input } = open();
+    fireEvent.click(screen.getByText(summary));
+    const independent = screen.getByLabelText(label);
+    select(independent, file(plannedText));
+    fireEvent.change(await screen.findByLabelText(standalonePin), {
+      target: { value: previous.pin },
+    });
+    select(input, file(manifest));
+    const bound = await screen.findByLabelText(reportLabel);
+    select(bound, file(plannedText));
+    expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+    expect(screen.getByText(plannedResult)).toBeVisible();
+    select(bound, file(raw));
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    select(independent, file(raw));
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.getByText(matching)).toBeVisible();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+  });
+
+  it('drops stale reads and private data on failure, replacement, clearing, collapse and profile change', async () => {
+    const { container, rerender } = open();
+    fireEvent.click(screen.getByText(summary));
+    const picker = screen.getByLabelText(label);
+    const text = jest.fn().mockRejectedValue(new Error('private-error'));
+    select(picker, { size: MAX_LIST_BYTES + 1, text });
+    select(picker, { size: 10, text }, file(plannedText));
+    expect(text).not.toHaveBeenCalled();
+    expect(screen.getByText(invalid)).toBeVisible();
+    select(picker, { size: 10, text });
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(container.innerHTML).not.toContain('private-error');
+    let resolve!: (value: string) => void;
+    const slow = {
+      size: plannedText.length,
+      text: () =>
+        new Promise<string>((done) => {
+          resolve = done;
+        }),
+    };
+    select(picker, slow);
+    select(picker, file(rejectedText));
+    await screen.findByText(rejectedResult);
+    await act(async () => resolve(plannedText));
+    expect(screen.getByText(rejectedResult)).toBeVisible();
+    fireEvent.change(screen.getByLabelText(standalonePin), { target: { value: previous.pin } });
+    select(picker, file(plannedText));
+    await screen.findByText(plannedResult);
+    expect(screen.getByLabelText(standalonePin)).toHaveValue('');
+    select(picker, file(JSON.stringify({ ...rollback, private: 'private-value' })));
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.queryByLabelText(standalonePin)).toBeNull();
+    expect(container.innerHTML).not.toContain('private-value');
+    select(picker, slow);
+    fireEvent.click(screen.getByRole('button', { name: 'پاک کردن گزارش مستقل' }));
+    await act(async () => resolve(plannedText));
+    expect(picker).toHaveFocus();
+    expect(screen.queryByText(plannedResult)).toBeNull();
+    select(picker, file(plannedText));
+    await screen.findByText(plannedResult);
+    fireEvent.click(screen.getByText(summary));
+    await waitFor(() => expect(screen.queryByLabelText(standalonePin)).toBeNull());
+    fireEvent.click(screen.getByText(summary));
+    select(picker, slow);
+    rerender(<ProvinceBackup source={hash('other')} services={services} />);
+    await act(async () => resolve(plannedText));
+    expect(screen.queryByText(plannedResult)).toBeNull();
+  });
+});
 
 it('guides a fresh isolated rerun and accepts only a valid replacement for the selected dump', async () => {
   const { input, container } = open();

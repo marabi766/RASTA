@@ -1,7 +1,15 @@
 'use client';
 
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
-import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
+import {
+  Fragment,
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
   databaseName,
@@ -12,12 +20,14 @@ import {
 } from './province-backup';
 import {
   inspectDrillDetails,
+  inspectStandaloneRollback,
   missingTransactionOwners,
   type DrillInspection,
   type Evidence,
   type EvidenceSection,
   type MatchedDrill,
   type PinComparison,
+  type StandaloneRollback,
   type TransactionOwner,
 } from './province-drill';
 
@@ -30,19 +40,22 @@ const replacements = [
 type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
 type ComparisonField = {
   key: ComparisonKey;
+  check: MatchedDrill['comparePreviousPin'];
   label: string;
   hint: string;
   subject: string;
   match: string;
   mismatch: string;
 };
-type ReportResult =
-  | { kind: 'reading' }
-  | Exclude<DrillInspection, MatchedDrill>
-  | (MatchedDrill & {
-      selection: number;
-      comparisons: Partial<Record<ComparisonKey, PinComparison | null>>;
-    });
+type Selection = {
+  selection: number;
+  comparisons: Partial<Record<ComparisonKey, PinComparison | null>>;
+};
+type ReportResult<T> = { kind: 'reading' | 'unverified' } | (T & Selection);
+type ReviewProps = {
+  build: ((MatchedDrill | StandaloneRollback) & Selection) | null;
+  compare: (field: ComparisonField, value: string) => void;
+};
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
@@ -72,11 +85,13 @@ const messages: Record<Evidence | 'reading', string> = {
 };
 
 function buildPinField(
+  build: MatchedDrill | StandaloneRollback,
   key: 'comparePreviousPin' | 'compareCandidatePin',
   label: string,
 ): ComparisonField {
   return {
     key,
+    check: build[key],
     label: `شناسهٔ مورد انتظار ${label}`,
     hint: `اثر انگشت ۶۴ کاراکتری ${label} را از گزارش معتبر همان ساخت وارد کنید.`,
     subject: `شناسهٔ ${label}`,
@@ -196,7 +211,12 @@ interface Props {
 
 export function ProvinceBackup(props: Props): ReactElement {
   const key = JSON.stringify([props.source, props.services.map(databaseName)]);
-  return <BackupView key={key} {...props} />;
+  return (
+    <Fragment key={key}>
+      <BackupView {...props} />
+      <StandaloneReview />
+    </Fragment>
+  );
 }
 
 function BackupView({ services, source }: Props): ReactElement {
@@ -214,46 +234,19 @@ function BackupView({ services, source }: Props): ReactElement {
     result: null,
     pair: {},
   });
-  const [evidence, setEvidence] = useState<ReportResult | null>(null);
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
-  const build = evidence && 'selection' in evidence ? evidence : null;
-  const candidateLabel = build?.kind === 'planned' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده';
-  const fields: ComparisonField[] = [
-    buildPinField('comparePreviousPin', 'ساخت قبلی'),
-    buildPinField('compareCandidatePin', candidateLabel),
-    {
-      key: 'compareCandidateProfileDigest',
-      label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
-      hint: 'مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
-      subject: 'اثر انگشت نمایهٔ مقصد',
-      match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
-      mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
-    },
-  ];
-  const checks = build
-    ? fields.map((field) => {
-        const comparison = build.comparisons[field.key] ?? null;
-        return { ...field, comparison, error: comparisonError(field, comparison) };
-      })
-    : [];
-  const matches = checks.filter(({ comparison }) => comparison === 'match');
-
-  function compare(key: ComparisonKey, value: string): void {
-    if (!build || build.selection !== ticket.current) return;
-    const comparison = value ? build[key](value) : null;
-    setEvidence((current) =>
-      current && 'selection' in current && current.selection === build.selection
-        ? { ...current, comparisons: { ...current.comparisons, [key]: comparison } }
-        : current,
-    );
-  }
+  const { evidence, selectReport, resetReport, review } = useReport<DrillInspection>((raw) =>
+    coverage?.manifestHash
+      ? inspectDrillDetails(raw, coverage.manifestHash, source, services)
+      : { kind: 'unverified' },
+  );
 
   function reset(): void {
     ticket.current++;
     setSelection({ result: null, pair: {} });
-    setEvidence(null);
+    resetReport();
   }
   async function select(
     event: ChangeEvent<HTMLInputElement>,
@@ -264,7 +257,7 @@ function BackupView({ services, source }: Props): ReactElement {
     event.currentTarget.value = '';
     const retained = keep && pair[keep];
     const pending = keep ? { [keep]: retained } : {};
-    setEvidence(null);
+    resetReport();
     setSelection({ result: { kind: 'reading' }, pair: pending });
     try {
       const next = await inspectFiles(files, source, services, retained);
@@ -272,30 +265,6 @@ function BackupView({ services, source }: Props): ReactElement {
     } catch {
       if (current === ticket.current)
         setSelection({ result: { kind: 'unreadable' }, pair: pending });
-    }
-  }
-
-  async function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const current = ++ticket.current;
-    const files = Array.from(event.currentTarget.files ?? []);
-    event.currentTarget.value = '';
-    const [file] = files;
-    if (!coverage?.manifestHash || files.length !== 1 || !file.size || file.size > MAX_LIST_BYTES) {
-      setEvidence({ kind: 'unverified' });
-      return;
-    }
-    setEvidence({ kind: 'reading' });
-    try {
-      const raw = await file.text();
-      if (current !== ticket.current) return;
-      const inspection = inspectDrillDetails(raw, coverage.manifestHash, source, services);
-      setEvidence(
-        'comparePreviousPin' in inspection
-          ? { ...inspection, selection: current, comparisons: {} }
-          : inspection,
-      );
-    } catch {
-      if (current === ticket.current) setEvidence({ kind: 'unverified' });
     }
   }
 
@@ -417,32 +386,8 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
-            {build && (
-              <div key={build.selection} className="space-y-3">
-                <p className="text-content-muted">
-                  شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند.
-                  از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت.
-                </p>
-                {checks.map(({ key, label, hint, error }) => (
-                  <Field key={key} label={label} hint={hint} error={error}>
-                    {(field) => (
-                      <input
-                        {...field}
-                        className={`${controlClassName} [-webkit-text-security:disc]`}
-                        dir="ltr"
-                        autoComplete="off"
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        onChange={(event) => compare(key, event.currentTarget.value)}
-                      />
-                    )}
-                  </Field>
-                ))}
-              </div>
-            )}
-            <div role="status" aria-atomic="true" className="space-y-1 break-words">
-              {evidence && !checks.some(({ error }) => error) && (
+            <ReportReview {...review}>
+              {evidence && !('comparePreviousPin' in evidence) && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
                     ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
@@ -467,15 +412,6 @@ function BackupView({ services, source }: Props): ReactElement {
                   <li>پس از موفقیت تمرین و پاک‌سازی، گزارش نهایی جدید را انتخاب کنید.</li>
                 </ol>
               )}
-              {checks.map(({ key, subject, comparison }) =>
-                comparison === null ? <p key={key}>{subject} هنوز بررسی نشده است.</p> : null,
-              )}
-              {matches.length > 0 && (
-                <p>
-                  {matches.map(({ match }) => match).join(' ')} این تطبیق فقط به تمرین آفلاین مربوط
-                  است و بازیابی در محیط عملیاتی را تأیید نمی‌کند.
-                </p>
-              )}
               {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
                 <ul aria-label="سرویس‌های دارای شواهد ناقص" className="list-inside list-disc">
                   {evidence.missing.map(({ label, sections }) => (
@@ -486,10 +422,227 @@ function BackupView({ services, source }: Props): ReactElement {
                   ))}
                 </ul>
               )}
-            </div>
+            </ReportReview>
           </div>
         )}
       </div>
     </details>
+  );
+}
+
+function selectedBuild(
+  evidence: ReportResult<DrillInspection | StandaloneRollback> | null,
+): ReviewProps['build'] {
+  return evidence && 'comparePreviousPin' in evidence ? evidence : null;
+}
+
+function useReport<T extends DrillInspection | StandaloneRollback>(
+  inspect: (raw: string) => T,
+): {
+  evidence: ReportResult<T> | null;
+  review: ReviewProps;
+  selectReport: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
+  resetReport: () => void;
+} {
+  const ticket = useRef(0);
+  const [evidence, setEvidence] = useState<ReportResult<T> | null>(null);
+  const build = selectedBuild(evidence);
+
+  function compare({ key, check }: ComparisonField, value: string): void {
+    if (!build || build.selection !== ticket.current) return;
+    const comparison = value ? check(value) : null;
+    setEvidence((current) =>
+      current && 'selection' in current && current.selection === build.selection
+        ? { ...current, comparisons: { ...current.comparisons, [key]: comparison } }
+        : current,
+    );
+  }
+
+  function resetReport(): void {
+    ticket.current++;
+    setEvidence(null);
+  }
+
+  async function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const current = ++ticket.current;
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    const [file] = files;
+    if (files.length !== 1 || !file.size || file.size > MAX_LIST_BYTES) {
+      setEvidence({ kind: 'unverified' });
+      return;
+    }
+    setEvidence({ kind: 'reading' });
+    try {
+      const raw = await file.text();
+      if (current !== ticket.current) return;
+      setEvidence({ ...inspect(raw), selection: current, comparisons: {} });
+    } catch {
+      if (current === ticket.current) setEvidence({ kind: 'unverified' });
+    }
+  }
+
+  return { evidence, selectReport, resetReport, review: { build, compare } };
+}
+
+const standaloneMessages: Record<StandaloneRollback['kind'] | 'reading' | 'unverified', string> = {
+  reading: 'در حال خواندن گزارش مستقل…',
+  unverified:
+    'گزارش مستقل قابل بررسی نیست. یک خروجی کامل و بدون تغییر از تمرین بازگشت یا رد ساخت را انتخاب کنید.',
+  'offline-rollback':
+    'طبق گزارش مستقل، بازگشت برنامه‌ریزی‌شده به ساخت قبلی انجام شد و دو مستأجر آزمایشی دوباره بررسی شدند.',
+  'offline-recovery':
+    'طبق گزارش مستقل، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد. پس از بازگشت به ساخت قبلی، دو مستأجر آزمایشی دوباره بررسی شدند.',
+};
+
+function StandaloneReview(): ReactElement {
+  const hint = useId();
+  const picker = useId();
+  const label = useId();
+  const control = useRef<HTMLInputElement>(null);
+  const { evidence, selectReport, resetReport, review } = useReport(inspectStandaloneRollback);
+  return (
+    <details
+      dir="rtl"
+      className="min-w-0 border-t border-border pt-3"
+      onToggle={(event) => {
+        if (!event.currentTarget.open) resetReport();
+      }}
+    >
+      <summary className="cursor-pointer rounded-md py-1 text-sm font-semibold text-content focus-visible:outline focus-visible:outline-2">
+        <span className="inline-flex items-center gap-2 align-middle">
+          <RotateCcw size={18} aria-hidden /> بررسی گزارش مستقل بازگشت
+        </span>
+      </summary>
+      <div className="mt-3 space-y-3 text-sm leading-7 text-content">
+        <p id={hint} className="text-content-muted">
+          برای مرور تمرین با داده‌های ساختگی، خروجی <bdi dir="ltr">offline-rollback</bdi> یا{' '}
+          <bdi dir="ltr">offline-recovery</bdi> را در قالب JSON تا ۶۴ کیلوبایت انتخاب کنید. فایل و
+          شناسه‌ها فقط در همین مرورگر بررسی می‌شوند و به سرور فرستاده نمی‌شوند.
+        </p>
+        <p className="font-semibold">
+          این بررسی اصالت گزارش یا بازیابی پشتیبان استان را تأیید نمی‌کند و مجوز انتشار نیست.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor={picker} className={pickerStyle}>
+            <Files size={17} aria-hidden />
+            <span id={label}>انتخاب گزارش مستقل بازگشت</span>
+            <input
+              ref={control}
+              id={picker}
+              type="file"
+              accept=".json,application/json"
+              aria-labelledby={label}
+              aria-describedby={hint}
+              className="sr-only"
+              onChange={selectReport}
+            />
+          </label>
+          {evidence && (
+            <Button
+              tone="secondary"
+              type="button"
+              onClick={() => {
+                resetReport();
+                control.current?.focus();
+              }}
+            >
+              <RotateCcw size={16} aria-hidden /> پاک کردن گزارش مستقل
+            </Button>
+          )}
+        </div>
+        <ReportReview {...review}>
+          {evidence && !('comparePreviousPin' in evidence) && standaloneMessages[evidence.kind]}
+        </ReportReview>
+      </div>
+    </details>
+  );
+}
+
+function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonField[] {
+  const candidateLabel =
+    build.kind === 'planned' || build.kind === 'offline-rollback'
+      ? 'ساخت جایگزین‌شده'
+      : 'ساخت ردشده';
+  const fields: ComparisonField[] = [
+    buildPinField(build, 'comparePreviousPin', 'ساخت قبلی'),
+    buildPinField(build, 'compareCandidatePin', candidateLabel),
+  ];
+  if ('compareCandidateProfileDigest' in build) {
+    fields.push({
+      key: 'compareCandidateProfileDigest',
+      check: build.compareCandidateProfileDigest,
+      label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
+      hint: 'مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
+      subject: 'اثر انگشت نمایهٔ مقصد',
+      match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
+      mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
+    });
+  }
+  return fields;
+}
+
+function ReportReview({
+  build,
+  compare,
+  children,
+}: ReviewProps & { children: ReactNode }): ReactElement {
+  const standalone = build && !('compareCandidateProfileDigest' in build);
+  const checks = build
+    ? comparisonFields(build).map((field) => {
+        const comparison = build.comparisons[field.key] ?? null;
+        return { ...field, comparison, error: comparisonError(field, comparison) };
+      })
+    : [];
+  const matches = checks.filter(({ comparison }) => comparison === 'match');
+  return (
+    <>
+      {build && (
+        <div key={build.selection} className="space-y-3">
+          <p className="text-content-muted">
+            {standalone
+              ? 'شناسه‌های ساخت را از مرجعی مستقل از این گزارش وارد کنید.'
+              : 'شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند.'}{' '}
+            از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت.
+          </p>
+          {checks.map((check) => (
+            <Field
+              key={check.key}
+              label={standalone ? check.label + ' در تمرین مستقل' : check.label}
+              hint={check.hint}
+              error={check.error}
+            >
+              {(field) => (
+                <input
+                  {...field}
+                  className={`${controlClassName} [-webkit-text-security:disc]`}
+                  dir="ltr"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onChange={(event) => compare(check, event.currentTarget.value)}
+                />
+              )}
+            </Field>
+          ))}
+        </div>
+      )}
+      <div role="status" aria-atomic="true" className="space-y-1 break-words">
+        {children}
+        {build && !checks.some(({ error }) => error) && (
+          <p>{standalone ? standaloneMessages[build.kind] : messages[build.kind]}</p>
+        )}
+        {checks.map(({ key, subject, comparison }) =>
+          comparison === null ? <p key={key}>{subject} هنوز بررسی نشده است.</p> : null,
+        )}
+        {matches.length > 0 && (
+          <p>
+            {matches.map(({ match }) => match).join(' ')} این تطبیق فقط به تمرین آفلاین مربوط است و
+            بازیابی در محیط عملیاتی را تأیید نمی‌کند.
+          </p>
+        )}
+      </div>
+    </>
   );
 }
