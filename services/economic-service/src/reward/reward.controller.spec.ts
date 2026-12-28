@@ -215,19 +215,20 @@ async function start(
     };
   }
   const rewardRule = rules();
+  const queryRaw = jest
+    .fn()
+    .mockImplementation(async (sql: TemplateStringsArray, id, tenant, allowGlobal) => {
+      if (sql.join('').includes('FROM reward_rule')) {
+        const row = await rewardRule.findUnique();
+        return row?.id === id &&
+          ((allowGlobal && row.organizationId === null) || row.organizationId === tenant)
+          ? [{ id, organizationId: row.organizationId }]
+          : [];
+      }
+      return [{ now: new Date(), at: new Date() }];
+    });
   const snapshot = {
-    $queryRaw: jest
-      .fn()
-      .mockImplementation(async (sql: TemplateStringsArray, id, tenant, allowGlobal) => {
-        if (sql.join('').includes('FROM reward_rule')) {
-          const row = await rewardRule.findUnique();
-          return row?.id === id &&
-            ((allowGlobal && row.organizationId === null) || row.organizationId === tenant)
-            ? [{ id, organizationId: row.organizationId }]
-            : [];
-        }
-        return [{ now: new Date(), at: new Date() }];
-      }),
+    $queryRaw: queryRaw,
     participationRule: rules(),
     recognitionRule: rules(),
     rewardRule: {
@@ -377,6 +378,7 @@ async function start(
     run,
     db,
     tx,
+    queryRaw,
     receipt,
     enqueue,
     store,
@@ -1320,6 +1322,35 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       expect(await simulation.compensate(tenantA, reversalId)).toBe(added);
     }
   }
+
+  it('never substitutes fixture points for a durable order lookup miss', async () => {
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-purchase-lookups',
+    });
+    await runWithContext(principal, async () => {
+      expect(await simulation.simulate(scope)).toBe(5);
+    });
+    const buyer = harness.api('buyer');
+    await buyer
+      .post(path)
+      .send({ orderId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+      });
+    await buyer
+      .post(root + '/me/purchase/lookups')
+      .query({ includeReservedPoints: 'true' })
+      .send({ orderIds: [orderId] })
+      .expect(200, {
+        organizationId: scope.organizationId,
+        userId: scope.userId,
+        items: [{ grantId: null }],
+      });
+  });
 
   it('returns only private fixture statements and rejects cursors outside the caller’s history', async () => {
     harness = await start(enabled, RewardService, undefined, simulation);
@@ -3103,6 +3134,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/me/purchase/reversals/posted'),
       await admin.get(root + '/me/purchase/reversals/pending'),
       await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
+      await admin.post(root + '/me/purchase/lookups').send({ orderIds: ['ORD_' + '0'.repeat(26)] }),
       await admin
         .post(root + '/me/purchase/reversals')
         .send({ grantIds: ['RWD_' + '0'.repeat(26)] }),
@@ -3722,6 +3754,216 @@ describe('reward module selection', () => {
       cases: ['APPLIED', 'REJECTED'],
       fullyReversed: true,
     };
+
+    describe('batch purchase lookups', () => {
+      const path = purchasePath + '/lookups';
+      const postedId = 'ORD_' + '2'.repeat(26);
+      const evaluatedId = 'ORD_' + '3'.repeat(26);
+      const foreignId = 'ORD_' + '4'.repeat(26);
+      const missingId = 'ORD_' + '5'.repeat(26);
+      const orderIds = [orderId, foreignId, evaluatedId, postedId, missingId];
+      const tooMany = [...orderIds, 'ORD_' + '6'.repeat(26)];
+      const ruleId = 'RWR_' + '1'.repeat(26);
+      const miss = { grantId: null };
+      const posted = { ...purchase, id: rewardId(4), sourceReference: postedId };
+      const evaluated = { ...frozenSource, sourceReference: evaluatedId, ruleIds: [ruleId] };
+
+      it('keeps mixed results in request order on one owned snapshot per read or replay', async () => {
+        harness = await start(profile('rewards'));
+        const { api, db, tx, queryRaw, enqueue, run } = harness;
+        for (const [index, optIn] of [false, true, true].entries()) {
+          tx.reward.findFirst
+            .mockClear()
+            .mockResolvedValueOnce({ ...pointsGrant, ruleId })
+            .mockResolvedValueOnce({
+              ...pointsGrant,
+              organizationId: tenantB,
+              sourceReference: foreignId,
+            })
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(posted)
+            .mockResolvedValueOnce(null);
+          tx.rewardSourceEvaluation.findFirst
+            .mockClear()
+            .mockResolvedValueOnce({ ...evaluated, sourceReference: orderId })
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(evaluated)
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(null);
+          queryRaw.mockClear().mockResolvedValueOnce([full]).mockResolvedValueOnce([]);
+          if (optIn) queryRaw.mockResolvedValueOnce([{ ...owner, ruleId, points: 7 }]);
+
+          const response = await api('driver')
+            .post(path)
+            .query(optIn ? { includeReservedPoints: 'true' } : {})
+            .send({ orderIds })
+            .expect(200);
+          expect(response.headers['cache-control']).toBe('private, no-store');
+          expect(response.body).toStrictEqual({
+            ...owner,
+            items: [
+              { grantId, reversal: { status: 'APPLIED', hasPendingCase: false } },
+              miss,
+              {
+                ...miss,
+                evaluation: 'EVALUATED',
+                outstandingRuleCount: 1,
+                ...(optIn && { outstandingPoints: 7 }),
+              },
+              { grantId: posted.id },
+              miss,
+            ],
+          });
+          expect(db.$transaction).toHaveBeenCalledTimes(index + 1);
+          expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+            isolationLevel: 'RepeatableRead',
+          });
+          orderIds.forEach((sourceReference, position) => {
+            const source = {
+              organizationId: owner.organizationId,
+              triggerEvent: purchase.triggerEvent,
+              sourceReference,
+            };
+            expect(tx.reward.findFirst).toHaveBeenNthCalledWith(
+              position + 1,
+              expect.objectContaining({ where: { ...source, userId: owner.userId } }),
+            );
+            expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenNthCalledWith(
+              position + 1,
+              expect.objectContaining({
+                where: { ...source, subjectUserId: owner.userId, origin: 'EVENT' },
+              }),
+            );
+          });
+          expect(queryRaw).toHaveBeenCalledTimes(optIn ? 3 : 2);
+          for (const [position, id] of [
+            orderId,
+            evaluatedId,
+            ...(optIn ? [evaluatedId] : []),
+          ].entries()) {
+            expect(queryRaw.mock.contexts[position]).toBe(tx);
+            expect(queryRaw.mock.calls[position]?.[0].values).toEqual(
+              expect.arrayContaining([owner.organizationId, owner.userId, id]),
+            );
+          }
+        }
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+        expect(tx.reward.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+        expect(tx.idempotencyKey.create).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+      });
+
+      it('hides other subjects, tenants and mismatched sources without probing their refunds', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx, queryRaw } = harness;
+        tx.reward.findFirst.mockResolvedValueOnce({ ...pointsGrant, userId: 'peer' });
+        tx.rewardSourceEvaluation.findFirst
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({
+            ...evaluated,
+            organizationId: tenantB,
+            sourceReference: foreignId,
+          })
+          .mockResolvedValueOnce({ ...evaluated, subjectUserId: 'peer' })
+          .mockResolvedValueOnce(evaluated)
+          .mockResolvedValueOnce({
+            ...evaluated,
+            sourceReference: missingId,
+            outcome: 'NO_RULE',
+            ruleIds: [],
+          });
+        const response = await api('driver')
+          .post(path)
+          .query({ includeReservedPoints: 'true' })
+          .send({ orderIds })
+          .expect(200);
+        expect(response.body).toStrictEqual({
+          ...owner,
+          items: [miss, miss, miss, miss, { ...miss, evaluation: 'NO_RULE' }],
+        });
+        expect(queryRaw).not.toHaveBeenCalled();
+      });
+
+      it('discards partial results on failure and retries from fresh durable reads', async () => {
+        harness = await start(profile('rewards'));
+        const { api, tx, db } = harness;
+        const read = () =>
+          api('driver')
+            .post(path)
+            .send({ orderIds: [postedId, evaluatedId] });
+        tx.reward.findFirst.mockResolvedValueOnce(posted);
+        tx.rewardSourceEvaluation.findFirst
+          .mockResolvedValueOnce(null)
+          .mockRejectedValueOnce(new Error('failed lookup ' + evaluatedId));
+        const response = await read().expect(500);
+        expect(response.body).not.toHaveProperty('items');
+        expectNotDisclosed(response.body, [owner.userId, posted.id, postedId, evaluatedId]);
+        tx.reward.findFirst
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ ...pointsGrant, sourceReference: evaluatedId });
+        await read().expect(200, { ...owner, items: [miss, { grantId }] });
+        expect(db.$transaction).toHaveBeenCalledTimes(2);
+      });
+
+      it('checks caller identity, roles, strict input and bounds before storage', async () => {
+        harness = await start(profile('rewards'));
+        const { api, app, storage } = harness;
+        const body = { orderIds: [orderId] };
+        await request(app.getHttpServer()).post(path).send(body).expect(401);
+        for (const actor of ['auditor', 'supplier', 'no-id']) {
+          await api(actor).post(path).send(body).expect(403);
+        }
+        await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
+        for (const invalid of [
+          {},
+          { orderIds: orderId },
+          { orderIds: [] },
+          { orderIds: [orderId, orderId] },
+          { orderIds: [orderId, grantId] },
+          { orderIds: [orderId.slice(1)] },
+          { orderIds: tooMany },
+          { ...body, ...owner },
+          { ...body, includeReservedPoints: true },
+        ]) {
+          await api('driver').post(path).send(invalid).expect(400);
+        }
+        for (const query of [
+          body,
+          owner,
+          { includeReservedPoints: 'false' },
+          { includeReservedPoints: ['true', 'true'] },
+        ]) {
+          await api('driver').post(path).query(query).send(body).expect(400);
+        }
+        expect(storage).not.toHaveBeenCalled();
+        for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+          await api(actor).post(path).send(body).expect(200);
+        }
+      });
+
+      it('also rejects unverified, unauthorized or malformed direct service calls', async () => {
+        harness = await start(profile('rewards'));
+        const service = harness.app.get(RewardService);
+        const lookup = () => service.lookupPurchases([orderId], true);
+        for (const [context, code] of [
+          [fixtureSystem, 'FORBIDDEN'],
+          [{ ...fixtureReader, platformUserId: false }, 'FORBIDDEN'],
+          [{ ...fixtureReader, roles: ['DRIVER', 'AUDITOR'] }, 'FORBIDDEN'],
+          [{ ...fixtureReader, roles: ['SUPPLIER'] }, 'INSUFFICIENT_ROLE'],
+        ] as const) {
+          await expect(runWithContext(context, lookup)).rejects.toMatchObject({ code });
+        }
+        for (const ids of [[], [orderId, orderId], [grantId], tooMany]) {
+          await expect(
+            runWithContext(fixtureReader, () => service.lookupPurchases(ids)),
+          ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+        }
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+    });
 
     const reversalLookupPath = reversalsPath + '/lookup';
     const reversalId = 'SRV_' + '1'.repeat(26);

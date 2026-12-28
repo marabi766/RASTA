@@ -64,7 +64,10 @@ import {
   type PersonalIssuanceOutcomeItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
+  MAX_PURCHASE_LOOKUPS,
   type PurchaseLookup,
+  type PurchaseLookups,
+  purchaseLookupIdsSchema,
   type PurchaseReversalLookup,
   type PurchaseReversalLookups,
   type PurchaseReversals,
@@ -233,6 +236,8 @@ const purchasePointSchema = {
   required: Object.keys(purchasePointFields),
   properties: purchasePointFields,
 };
+const purchaseLookupsRequest = z.strictObject({ orderIds: purchaseLookupIdsSchema });
+const purchaseLookupQuery = myPurchaseQuerySchema.pick({ includeReservedPoints: true });
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 const reversalLookupsRequest = z.strictObject({ reversalIds: reversalLookupIdsSchema });
@@ -270,6 +275,43 @@ const purchaseReversalSchema = {
       type: 'boolean',
       description: 'An open or proposed case exists, including alongside an applied reversal.',
     },
+  },
+};
+
+const purchaseLookupOrderId = {
+  type: 'string',
+  description: 'ORD_ followed by a 26-character ULID',
+};
+const lookupReservedPoints = {
+  name: 'includeReservedPoints',
+  required: false,
+  enum: ['true'],
+  description: 'Include the verified unposted total before the first grant.',
+};
+const purchaseLookupFields = {
+  grantId: { type: 'string', nullable: true },
+  reversal: {
+    ...purchaseReversalSchema,
+    description:
+      'Verified settlement reversal for an owned grant or an applied reversal backed by a complete reservation before posting. Unposted points remain outside the balance. This read does not issue or deduct points.',
+  },
+  evaluation: {
+    type: 'string',
+    enum: ['NO_RULE', 'EVALUATED'],
+    description:
+      'Only for an owned evaluation with no posted grant. NO_RULE means no rule applied. EVALUATED does not imply earned points.',
+  },
+  outstandingRuleCount: {
+    type: 'integer',
+    minimum: 1,
+    description:
+      'Distinct frozen rules for EVALUATED purchases with no posted grant. Omitted if the frozen list is empty or invalid.',
+  },
+  outstandingPoints: {
+    type: 'integer',
+    minimum: 1,
+    description:
+      'Sum of frozen post-cap points, excluded from the balance. Only returned with includeReservedPoints=true for EVALUATED purchases with complete evidence and no posted grant.',
   },
 };
 
@@ -1120,12 +1162,7 @@ export class RewardController {
     description:
       'Read only. POST keeps the order reference out of URLs. Absent and foreign orders both return null grantId without an evaluation.',
   })
-  @ApiQuery({
-    name: 'includeReservedPoints',
-    required: false,
-    enum: ['true'],
-    description: 'Include the verified unposted total before the first grant.',
-  })
+  @ApiQuery(lookupReservedPoints)
   @ApiBody({
     schema: {
       oneOf: [
@@ -1134,7 +1171,7 @@ export class RewardController {
           additionalProperties: false,
           required: ['orderId'],
           properties: {
-            orderId: { type: 'string', description: 'ORD_ followed by a 26-character ULID' },
+            orderId: purchaseLookupOrderId,
           },
         },
         {
@@ -1160,30 +1197,7 @@ export class RewardController {
       properties: {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
-        grantId: { type: 'string', nullable: true },
-        reversal: {
-          ...purchaseReversalSchema,
-          description:
-            'Verified settlement reversal for an owned grant or an applied reversal backed by a complete reservation before posting. Unposted points remain outside the balance. This read does not issue or deduct points.',
-        },
-        evaluation: {
-          type: 'string',
-          enum: ['NO_RULE', 'EVALUATED'],
-          description:
-            'Only for an owned evaluation with no posted grant. NO_RULE means no rule applied. EVALUATED does not imply earned points.',
-        },
-        outstandingRuleCount: {
-          type: 'integer',
-          minimum: 1,
-          description:
-            'Distinct frozen rules for EVALUATED purchases with no posted grant. Omitted if the frozen list is empty or invalid.',
-        },
-        outstandingPoints: {
-          type: 'integer',
-          minimum: 1,
-          description:
-            'Sum of frozen post-cap points, excluded from the balance. Only returned with includeReservedPoints=true for EVALUATED purchases with complete evidence and no posted grant.',
-        },
+        ...purchaseLookupFields,
       },
     },
   })
@@ -1192,12 +1206,77 @@ export class RewardController {
   })
   async lookupPurchase(
     @Body(zodPipe(purchaseLookupSchema)) body: PurchaseLookupDto,
-    @Query(zodPipe(myPurchaseQuerySchema.pick({ includeReservedPoints: true })))
+    @Query(zodPipe(purchaseLookupQuery))
     query: Pick<MyPurchaseQuery, 'includeReservedPoints'>,
   ): Promise<PurchaseLookup> {
     this.assertAccess();
     const result = await this.rewards.lookupPurchase(
       'orderId' in body ? body.orderId : body,
+      query.includeReservedPoints === 'true',
+    );
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/lookups')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'Find my purchase grants or evaluations by exact order IDs',
+    description:
+      'Read only. One result per ID in request order from a single snapshot. IDs are not echoed. Absent and foreign orders both return only a null grantId.',
+  })
+  @ApiQuery(lookupReservedPoints)
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['orderIds'],
+      properties: {
+        orderIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_LOOKUPS,
+          uniqueItems: true,
+          items: purchaseLookupOrderId,
+        },
+      },
+    },
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_LOOKUPS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['grantId'],
+            properties: purchaseLookupFields,
+          },
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range order IDs or unexpected fields.',
+  })
+  async lookupPurchases(
+    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
+    @Query(zodPipe(purchaseLookupQuery)) query: z.infer<typeof purchaseLookupQuery>,
+  ): Promise<PurchaseLookups> {
+    this.assertAccess();
+    const result = await this.rewards.lookupPurchases(
+      body.orderIds,
       query.includeReservedPoints === 'true',
     );
     assertOwnRewardRows([result]);
