@@ -93,6 +93,8 @@ interface FileCandidate {
   readonly confirmation?: {
     readonly draft: ReadonlySet<ProvinceModule>;
     readonly mode: ImportMode;
+    // Null includes the entire file. An empty set deliberately adds nothing.
+    readonly choices: ReadonlySet<ProvinceModule> | null;
   };
 }
 interface StalePlanReview {
@@ -178,7 +180,7 @@ async function inspectPlan(
   if (parsed.data.source !== source) return { stage: 'stale', fileModules: selected };
   const plan = compare(options, selected);
   if (plan.valid && !plan.changed) return 'unchanged';
-  // Only offer the full closure. A missing catalog entry makes even a partial repair unsafe.
+  // Validate the entire closure before offering even a subset of this file.
   if (!plan.valid && !compare(options, plan.closure).valid) return 'incomplete';
   return {
     stage: plan.valid ? 'original' : 'missing',
@@ -581,6 +583,88 @@ function FileImpact({
   );
 }
 
+function FileAdditions({
+  available,
+  choices,
+  required,
+  onChange,
+}: {
+  available: readonly ModuleOption[];
+  choices: ReadonlySet<ProvinceModule> | null;
+  required: readonly ModuleOption[];
+  onChange: (choices: ReadonlySet<ProvinceModule> | null) => void;
+}): ReactElement {
+  const group = useId();
+  return (
+    <fieldset className="mb-3 min-w-0">
+      <legend className="font-semibold text-content">ماژول‌های جدید فایل</legend>
+      <div className="flex flex-wrap gap-x-5 text-sm text-content">
+        <label htmlFor={group + '-all'} className="flex min-h-11 cursor-pointer items-center gap-2">
+          <input
+            id={group + '-all'}
+            aria-labelledby={group + '-all-label'}
+            type="radio"
+            name={group}
+            className="size-5 accent-accent"
+            checked={choices === null}
+            onChange={() => onChange(null)}
+          />
+          <span id={group + '-all-label'}>افزودن همه</span>
+        </label>
+        <label
+          htmlFor={group + '-some'}
+          className="flex min-h-11 cursor-pointer items-center gap-2"
+        >
+          <input
+            id={group + '-some'}
+            aria-labelledby={group + '-some-label'}
+            type="radio"
+            name={group}
+            className="size-5 accent-accent"
+            checked={choices !== null}
+            onChange={() => onChange(new Set())}
+          />
+          <span id={group + '-some-label'}>انتخاب جداگانه</span>
+        </label>
+      </div>
+      {choices && (
+        <>
+          <p className="text-sm leading-6 text-content-muted">
+            پیش‌نیازهای ماژول‌های انتخابی به‌طور خودکار افزوده می‌شوند.
+          </p>
+          {available.map((item) => {
+            const automatic = required.some((dep) => dep.id === item.id);
+            return (
+              <label
+                key={item.id}
+                htmlFor={group + '-' + item.id}
+                className="flex min-h-11 items-center gap-2 border-t border-border text-sm text-content"
+              >
+                <input
+                  id={group + '-' + item.id}
+                  type="checkbox"
+                  className="size-5 shrink-0 accent-accent"
+                  aria-label={'افزودن ' + item.label + ' از فایل'}
+                  checked={automatic || choices.has(item.id)}
+                  disabled={automatic}
+                  onChange={(event) => {
+                    const next = new Set(choices);
+                    if (event.currentTarget.checked) next.add(item.id);
+                    else next.delete(item.id);
+                    onChange(next);
+                  }}
+                />
+                {item.label}
+                {automatic && <span className="text-xs text-content-muted">پیش‌نیاز</span>}
+              </label>
+            );
+          })}
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
@@ -615,11 +699,19 @@ export function ProvincePlanner({
     candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
   const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
   const draftDiff = incoming ? selectionChanges(options, selected, incoming.selected) : null;
-  const confirmation =
-    incoming?.confirmation?.draft === selected ? incoming.confirmation.mode : null;
+  const confirmation = incoming?.confirmation?.draft === selected ? incoming.confirmation : null;
+  const mode = confirmation?.mode;
+  // Close only the file choices. An unrelated gap in the draft still needs its own review.
+  const choices = confirmation?.choices ?? null;
+  const closure = choices ? dependencyClosure(options, choices) : null;
   const combined =
-    confirmation === 'add' && incoming ? new Set([...selected, ...incoming.selected]) : null;
+    mode === 'add' && incoming ? new Set([...selected, ...(closure ?? incoming.selected)]) : null;
   const combinedPlan = combined ? compare(options, combined) : null;
+  const additions = combined
+    ? modulesOnlyIn(options, combined, selected)
+    : (draftDiff?.added ?? []);
+  const required = choices ? additions.filter((item) => !choices.has(item.id)) : [];
+  const emptySelection = combined !== null && additions.length === 0;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
   const fileSummary = useRef<HTMLParagraphElement>(null);
@@ -659,9 +751,12 @@ export function ProvincePlanner({
   }, [removal]);
 
   useEffect(() => {
-    if (candidate?.confirmation) confirmationSummary.current?.focus();
-    else if (candidate?.stage === 'corrected') fileSummary.current?.focus();
-  }, [candidate]);
+    if (candidate?.stage === 'corrected') fileSummary.current?.focus();
+  }, [candidate?.stage]);
+
+  useEffect(() => {
+    if (mode) confirmationSummary.current?.focus();
+  }, [mode]);
 
   function clearReview(): void {
     readId.current++;
@@ -704,14 +799,14 @@ export function ProvincePlanner({
   function reviewFile(mode: ImportMode): void {
     if (!incoming || !draftDiff || (mode === 'add' && !draftDiff.added.length)) return;
     if (mode === 'add' || (changed && draftDiff.changed)) {
-      setReview({ ...incoming, confirmation: { mode, draft: selected } });
+      setReview({ ...incoming, confirmation: { mode, draft: selected, choices: null } });
       return;
     }
     applyFile(incoming.selected);
   }
 
   function applyFile(next: ReadonlySet<ProvinceModule>): void {
-    if (!draftDiff) return;
+    if (!draftDiff || emptySelection) return;
     if (draftDiff.changed) {
       updateDraft(next, 'import');
     } else if (moduleUndo) {
@@ -904,6 +999,16 @@ export function ProvincePlanner({
                   tabIndex={-1}
                   className="mt-3"
                 >
+                  {combined && draftDiff.added.length > 1 && (
+                    <FileAdditions
+                      available={draftDiff.added}
+                      choices={choices}
+                      required={required}
+                      onChange={(next) =>
+                        setReview({ ...incoming, confirmation: { ...confirmation, choices: next } })
+                      }
+                    />
+                  )}
                   <Alert
                     tone={combinedPlan?.valid ? 'info' : 'warning'}
                     title={
@@ -918,6 +1023,7 @@ export function ProvincePlanner({
                         </Button>
                         <Button
                           type="button"
+                          disabled={emptySelection}
                           onClick={() => applyFile(combined ?? incoming.selected)}
                         >
                           {combinedPlan ? 'افزودن ماژول‌ها به پیش‌نویس' : 'جایگزینی پیش‌نویس'}
@@ -933,9 +1039,16 @@ export function ProvincePlanner({
                         combinedPlan ? 'انتخاب‌های خارج از فایل که حفظ می‌شوند' : 'حذف از پیش‌نویس',
                         draftDiff.removed,
                       )}
-                      {changes('افزودن به پیش‌نویس', draftDiff.added)}
+                      {changes('افزودن به پیش‌نویس', additions)}
                     </dl>
-                    {combinedPlan && (
+                    {emptySelection && <p>برای افزودن، دست‌کم یک ماژول را انتخاب کنید.</p>}
+                    {closure && required.length > 0 && (
+                      <>
+                        <p className="font-semibold">پیش‌نیازهایی که خودکار افزوده می‌شوند</p>
+                        <PrerequisiteList options={options} selected={closure} missing={required} />
+                      </>
+                    )}
+                    {combinedPlan && !emptySelection && (
                       <>
                         <p className="font-semibold">تفاوت پیش‌نویس ترکیبی با وضعیت فعلی</p>
                         <FileImpact plan={combinedPlan} options={options} />
