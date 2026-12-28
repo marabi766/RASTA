@@ -591,6 +591,23 @@ const draftEvidence = (): HTMLElement =>
 const draftMatch = 'فهرست ماژول‌های پیش‌نویس با مقصد طرح یکسان است.';
 const missingFromDraft = 'ماژول‌های مقصد که در پیش‌نویس نیستند';
 const outsideTarget = 'ماژول‌های پیش‌نویس خارج از طرح';
+const backToEvidence = 'بازگشت به مقایسهٔ پیش‌نویس با مقصد طرح';
+
+function visitDifference(name: string): HTMLElement {
+  const control = screen.getByRole('checkbox', { name });
+  const link = within(draftEvidence()).getByRole('link', { name });
+  expect(link).toHaveAttribute('href', '#' + control.id);
+  fireEvent.click(link);
+  expect(control).toHaveFocus();
+  return control;
+}
+
+function returnToEvidence(): void {
+  const back = screen.getByRole('link', { name: backToEvidence });
+  expect(back).toHaveAttribute('href', '#' + draftEvidence().id);
+  fireEvent.click(back);
+  expect(draftEvidence()).toHaveFocus();
+}
 
 const inactiveInFile = 'ماژول‌های فایل که فعال نیستند';
 const activeOutsideFile = 'ماژول‌های فعال که در فایل نیستند';
@@ -896,12 +913,16 @@ it('clears a successful check when the province changes and rejects the same mod
   const { rerender, container } = boot(targetModules);
   pick(file(exportedEvidence));
   expect(await screen.findByText(matchTitle)).toBeInTheDocument();
+  toggle('مدیریت موجودی انبار');
+  visitDifference('مدیریت موجودی انبار');
+  expect(screen.getByRole('link', { name: backToEvidence })).toBeInTheDocument();
   const other = { provinceId: 'private-other-province', modules: targetModules };
   jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(other));
   rerender(<ProvinceConfiguration />);
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   expect(screen.queryByText(matchTitle)).toBeNull();
   expect(fileReview().queryByRole('region', { name: draftEvidenceTitle })).toBeNull();
+  expect(screen.queryByRole('link', { name: backToEvidence })).toBeNull();
   pick(file(exportedEvidence));
   expect(await fileReview().findByRole('alert')).toHaveTextContent('اثر انگشت مقصد متفاوت است');
   expect(fileReview().queryByRole('status')).toBeNull();
@@ -912,6 +933,9 @@ it('clears a successful check when the province changes and rejects the same mod
   }
   expect(preview()).toBeNull();
   expect(getPlan()).toBeNull();
+  toggle('مدیریت موجودی انبار');
+  expect(draftEvidence()).toHaveTextContent(outsideTarget);
+  expect(fileReview().queryByRole('link')).toBeNull();
 });
 
 it('flags a missing RFQ and an extra active module even when the draft matches the target', async () => {
@@ -931,6 +955,7 @@ it('flags a missing RFQ and an extra active module even when the draft matches t
   expect(draftEvidence()).toHaveTextContent(draftMatch);
   expect(draftEvidence()).not.toHaveTextContent(missingFromDraft);
   expect(draftEvidence()).not.toHaveTextContent(outsideTarget);
+  expect(fileReview().queryByRole('link')).toBeNull();
   expect(screen.queryByText(matchTitle)).toBeNull();
   expect(preview()).toBeNull();
   expectNoCorrection();
@@ -970,6 +995,119 @@ it('compares both directions against the live draft without applying target evid
   expect(screen.queryByText(matchTitle)).toBeNull();
 });
 
+it('visits each missing and extra draft control locally without changing an import or its undo', async () => {
+  boot(['insurance']);
+  const draft = JSON.stringify({ ...plan, modules: ['inventory'] });
+  await applyFile(draft);
+  const before = window.location.href;
+  await expectLocalOnly(async () => {
+    pick(file(exportedEvidence));
+    const warning = await fileReview().findByRole('alert');
+    expect(within(warning).queryByRole('link')).toBeNull();
+    const names = [
+      'سفارش مستقیم قطعات',
+      'تجمیع تقاضاها',
+      'استعلام محرمانهٔ قیمت',
+      'مدیریت موجودی انبار',
+    ];
+    expect(within(draftEvidence()).getAllByRole('link')).toHaveLength(names.length);
+    for (const name of names) {
+      visitDifference(name);
+      expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+      expect(download()).toBe(draft);
+      expect(undo()).toBeEnabled();
+      returnToEvidence();
+      expect(window.location.href).toBe(before);
+    }
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(checkedModules()).toEqual(['بیمه']);
+    expect(getPlan()).toBeNull();
+    expect(undo()).toBeNull();
+    expect(within(draftEvidence()).queryByRole('link', { name: 'مدیریت موجودی انبار' })).toBeNull();
+    expect(visitDifference('بیمه')).toBeChecked();
+  });
+});
+
+it('recomputes evidence links after manual RFQ correction, prerequisite completion and undo', async () => {
+  boot(targetModules);
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('تجمیع تقاضاها');
+  toggle('مدیریت موجودی انبار');
+  pick(file(exportedEvidence));
+  await fileReview().findByText(matchTitle);
+  const rfq = visitDifference('استعلام محرمانهٔ قیمت');
+  expect(rfq).not.toBeChecked();
+  fireEvent.click(rfq);
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(within(draftEvidence()).queryByRole('link')).toBeNull();
+  expect(getPlan()).toBeNull();
+  completeDraft();
+  returnToEvidence();
+  expect(draftEvidence()).not.toHaveTextContent(missingFromDraft);
+  expect(visitDifference('مدیریت موجودی انبار')).toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+  expect(within(draftEvidence()).queryByRole('link')).toBeNull();
+  expect(getPlan()).toBeNull();
+  toggle('تجمیع تقاضاها');
+  fireEvent.click(visitDifference('مدیریت موجودی انبار'));
+  returnToEvidence();
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(within(draftEvidence()).queryByRole('link')).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
+it('keeps the return path through removal confirmation and restores only current differences on undo', async () => {
+  const { container } = boot(targetModules);
+  toggle('مدیریت موجودی انبار');
+  toggle('حمل مرجوعی قطعات');
+  const draft = download();
+  pick(file(exportedEvidence));
+  await fileReview().findByText(matchTitle);
+  const inventory = visitDifference('مدیریت موجودی انبار');
+  expect(download()).toBe(draft);
+  expect(await axe(container)).toHaveNoViolations();
+  fireEvent.click(inventory);
+  expect(inventory).toBeChecked();
+  returnToEvidence();
+  expect(draftEvidence()).toHaveTextContent('حذف از پیش‌نویس را تأیید یا لغو کنید');
+  expect(within(draftEvidence()).queryByRole('link')).toBeNull();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+  expect(inventory).toHaveFocus();
+  expect(download()).toBe(draft);
+  fireEvent.click(inventory);
+  fireEvent.click(confirmRemoval());
+  returnToEvidence();
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(inventory).not.toBeChecked();
+  restoreRemoval();
+  expect(download()).toBe(draft);
+  expect(visitDifference('حمل مرجوعی قطعات')).toBeChecked();
+  reset();
+  restoreReset();
+  expect(download()).toBe(draft);
+  expect(screen.queryByRole('link', { name: backToEvidence })).toBeNull();
+  expect(fileReview().queryByRole('region', { name: draftEvidenceTitle })).toBeNull();
+});
+
+it('drops navigation immediately on a new read and cannot restore it from an obsolete result', async () => {
+  boot(targetModules);
+  toggle('بیمه');
+  const draft = download();
+  pick(file(exportedEvidence));
+  await fileReview().findByText(matchTitle);
+  visitDifference('بیمه');
+  const finish = pickPendingFile(exportedEvidence);
+  expect(screen.queryByRole('link', { name: backToEvidence })).toBeNull();
+  expect(fileReview().queryByRole('link')).toBeNull();
+  pick(file(JSON.stringify({ ...evidence, modules: ['rfq'] })));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  await act(finish);
+  expect(fileReview().queryByRole('link')).toBeNull();
+  expect(screen.queryByRole('link', { name: backToEvidence })).toBeNull();
+  expect(download()).toBe(draft);
+});
+
 it('withholds the draft comparison for empty or incomplete selections even across a pending read', async () => {
   boot(['parts']);
   const finish = pickPendingFile(exportedEvidence);
@@ -1004,6 +1142,8 @@ it('rejects a stale module list even with the active digest and ignores a late m
   expect(warning).toHaveTextContent('استعلام محرمانهٔ قیمت');
   await act(finish);
   expect(fileReview().getByRole('alert')).toBe(warning);
+  expect(draftEvidence()).toHaveTextContent(outsideTarget);
+  expect(fileReview().queryByRole('link')).toBeNull();
   expect(screen.queryByText(matchTitle)).toBeNull();
   expect(preview()).toBeNull();
   expect(getPlan()).toBeNull();
