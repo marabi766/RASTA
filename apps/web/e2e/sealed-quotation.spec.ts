@@ -136,6 +136,14 @@ async function openSealedReview(page: Page): Promise<void> {
   const review = page.getByRole('link', { name: 'مشاهده پیشنهادها', exact: true });
   await expect(review).toBeVisible();
   await review.click();
+  await expect(page).toHaveURL(
+    ({ pathname, searchParams }) =>
+      pathname === detail &&
+      searchParams.get('side') === 'BUYER' &&
+      searchParams.get('review') === '1' &&
+      !searchParams.has('assess'),
+    transitionTimeout,
+  );
   await expect(page.getByText('تعداد پیشنهادهای فعال: ۲')).toBeVisible();
 }
 
@@ -646,16 +654,41 @@ test('permission loss blocks revision and only the latest authorized terms reach
     await confirmer.goto(detail);
     await openSealedReview(confirmer);
     expectNotDisclosed(await confirmer.content(), [...sealedFields, code]);
-    await confirmOpening(confirmer, code);
-    await expect(confirmer).toHaveURL(
-      ({ pathname, searchParams }) =>
-        pathname === detail &&
-        searchParams.get('review') === '1' &&
-        searchParams.get('assess') === '1',
-      transitionTimeout,
-    );
+    const buyerContext = new URL(confirmer.url()).searchParams.get('ctx');
+    expect(buyerContext).toBeTruthy();
+    const evaluation = ({ origin, pathname, searchParams }: URL): boolean =>
+      origin === url &&
+      pathname === detail &&
+      searchParams.get('ctx') === buyerContext &&
+      searchParams.get('side') === 'BUYER' &&
+      searchParams.get('review') === '1' &&
+      searchParams.get('assess') === '1';
+    // Register both observations before the click. A successful write should
+    // cause exactly one separate evaluation document request, never a replay.
+    let confirmations = 0;
+    const countConfirmation = (req: Request): void => {
+      const target = new URL(req.url());
+      if (req.method() === 'POST' && target.origin === url && target.pathname === detail)
+        confirmations++;
+    };
+    confirmer.on('request', countConfirmation);
+    const [openedDocument] = await Promise.all([
+      confirmer.waitForResponse(
+        (response) =>
+          response.request().isNavigationRequest() &&
+          response.request().method() === 'GET' &&
+          evaluation(new URL(response.url())),
+        transitionTimeout,
+      ),
+      confirmOpening(confirmer, code),
+    ]);
+    expect(openedDocument.status()).toBe(200);
+    await expect(confirmer).toHaveURL(evaluation, transitionTimeout);
     const table = confirmer.getByRole('table', { name: 'مقایسه پیشنهادهای گشوده‌شده' });
     await expect(table).toBeVisible();
+    // A comparison alone can render when the evaluator's matrix failed.
+    const decisions = confirmer.getByRole('combobox', { name: /تصمیم ارزیاب/ });
+    await expect(decisions).toHaveCount(2);
     const discarded = [
       ...privateReceipts,
       code,
@@ -665,6 +698,9 @@ test('permission loss blocks revision and only the latest authorized terms reach
     expectNotDisclosed(await confirmer.content(), discarded);
     const opened = await confirmer.reload();
     await expect(table).toBeVisible();
+    await expect(decisions).toHaveCount(2);
+    confirmer.off('request', countConfirmation);
+    expect(confirmations).toBe(1);
     for (const body of [await opened?.text(), await confirmer.content()])
       expectNotDisclosed(body, discarded);
     expect(await inspect('opening')).toStrictEqual({

@@ -18,13 +18,41 @@ async function recheck(_previous: OpeningCheck | null, form: FormData): Promise<
   }
 }
 
+async function submitAndNavigate(
+  previous: Awaited<ReturnType<typeof submitOpening>> | null,
+  form: FormData,
+) {
+  const receipt = await submitOpening(previous, form, 'document');
+  if (receipt.kind === 'OPENED') {
+    // Load the audited evaluation in its own GET, never by repeating the POST.
+    // A status recheck has a separate action and always requires an explicit link.
+    try {
+      window.location.replace(receipt.evaluationHref);
+    } catch {
+      // If navigation is blocked, keep the confirmed receipt and its link.
+    }
+  }
+  return receipt;
+}
+
 export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): React.JSX.Element {
-  const [state, action, pending] = useActionState(submitOpening, null);
+  const [state, action, pending] = useActionState(submitAndNavigate, null);
   const [status, check, checking] = useActionState(recheck, null);
   const [choice, setChoice] = useState('');
   const [code, setCode] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
   const uncertain = retry && choice === confirm;
+
+  if (state?.kind === 'OPENED')
+    return (
+      <div dir="rtl" className="flex flex-col gap-3" role="status">
+        <p>پیشنهادها باز شدند. در حال انتقال به صفحهٔ ارزیابی هستید.</p>
+        <p>{ACCESS_NOTICE}</p>
+        <div>
+          <ButtonLink href={state.evaluationHref}>ادامهٔ ارزیابی</ButtonLink>
+        </div>
+      </div>
+    );
 
   if (state?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>;
