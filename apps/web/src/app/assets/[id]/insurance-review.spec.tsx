@@ -6648,6 +6648,7 @@ describe('saved new-sale simulation in policy history', () => {
   const show = { name: 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید' };
   const track = { name: 'پیگیری وضعیت شبیه‌سازی خرید بیمهٔ جدید' };
   const saleLimits = { name: 'مقایسهٔ رسید خرید بیمهٔ جدید با سقف‌ها' };
+  const freshSale = { name: 'مقایسهٔ تازهٔ پیشنهادهای خرید بیمهٔ جدید' };
   const earlierWindow = {
     ...coverageWindow,
     validFrom: '2027-01-10T00:00:00Z',
@@ -6658,12 +6659,13 @@ describe('saved new-sale simulation in policy history', () => {
     quotes: InsuranceQuoteRead = { ...outage, review: scope },
     context = 'org-a',
     assetId = scope.assetId,
+    requireSelection = true,
   ) => (
     <AssetRecords
       now={new Date('2027-01-10T08:00:00Z')}
       inspections={{ kind: 'OK', data: [] }}
       policies={{ kind: 'OK', data: [] }}
-      quoteLinks={{ assetId, context, requireSelection: true }}
+      quoteLinks={{ assetId, context, requireSelection }}
       quotes={quotes}
     />
   );
@@ -6729,6 +6731,7 @@ describe('saved new-sale simulation in policy history', () => {
       expect(screen.queryByText(/ریال|^رسید شبیه‌سازی|هیچ پرداختی انجام نشد|صادر شده/)).toBeNull();
       expect(screen.queryByRole('button', policyLookup)).toBeNull();
       expect(history().queryByRole('button', compare)).toBeNull();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(history().getByRole('button', lookup)).toBeEnabled();
     }
 
@@ -6773,6 +6776,117 @@ describe('saved new-sale simulation in policy history', () => {
         expect(document.body.innerHTML).not.toContain(missing);
         expect(localStorage).toHaveLength(0);
       }
+
+      function reopenComparison(quotes: InsuranceQuoteRead): React.ReactElement {
+        const link = history().getByRole<HTMLAnchorElement>('link', freshSale);
+        const follow = jest.fn();
+        document.addEventListener(
+          'click',
+          (event) => {
+            if (!event.defaultPrevented) follow();
+            event.preventDefault();
+          },
+          { once: true },
+        );
+        fireEvent.click(link);
+        expect(follow).toHaveBeenCalledTimes(1);
+        const url = new URL(link.href);
+        expect(url.pathname).toBe('/assets/' + scope.assetId);
+        expect(url.hash).toBe('#insurance-quotes');
+        const params = Object.fromEntries(url.searchParams);
+        expect(params).toEqual({ ctx: 'org-a', recompare: expect.any(String) });
+        const target = insuranceComparisonTarget(
+          { kind: 'valid', params },
+          { kind: 'OK', data: [] },
+        );
+        expect(target).toEqual({ renewal: undefined, requireSelection: true });
+        return page(quotes, params.ctx, scope.assetId, target?.requireSelection);
+      }
+
+      it('reopens a fresh sale comparison on the same asset with separate selection, review and confirmation', async () => {
+        statuses(receipt);
+        const view = render(page());
+        expect(history().queryByRole('link', freshSale)).toBeNull();
+        await recoverFirst();
+        const reopened = reopenComparison({
+          kind: 'OK',
+          data: currentOffers.quote,
+          review: { ...scope, tokens: currentOffers.tokens },
+        });
+        view.unmount();
+        render(reopened);
+        expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+        expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+        expectReads(missing);
+        fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        csrf.mockReturnValueOnce({ ok: true });
+        jest
+          .mocked(reviewInsuranceQuote)
+          .mockResolvedValueOnce({ ...freshSecond, offer: changedOffer });
+        fireEvent.click(screen.getByRole('button', reviewSecond));
+        expect(await screen.findByRole('button', confirm)).toBeEnabled();
+        expect([...reviewCall(1)[3]]).toEqual([
+          [CSRF_FIELD, scope.csrfToken],
+          [BASELINE_FIELD, currentOffers.tokens.sampleB],
+        ]);
+        expect(check).toHaveBeenCalledTimes(1);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it.each([{ ...outage, status: 401 }, { kind: 'FORBIDDEN' }] as const)(
+        'withholds the receipt and sale actions when access expires on reopening (%o)',
+        async (denied) => {
+          statuses(receipt);
+          const view = render(page());
+          await recoverFirst();
+          view.rerender(reopenComparison(denied));
+          expect(history().queryByRole('link', freshSale)).toBeNull();
+          expect(history().queryByRole('button', enter)).toBeNull();
+          expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+          expect(screen.queryByRole('radio')).toBeNull();
+          expectReads(missing);
+        },
+      );
+
+      it('blocks stale navigation on a pending sale and drops it across organizations', async () => {
+        statuses(receipt);
+        const view = render(page());
+        await recoverFirst();
+        const link = history().getByRole('link', freshSale);
+        sessionStorage.setItem(slot, pendingSale);
+        expect(fireEvent.click(link)).toBe(false);
+        view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+        expect(history().queryByRole('link', freshSale)).toBeNull();
+        expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
+        expectReads(missing);
+      });
+
+      it('keeps unavailable quotes read-only when reopening a recovered sale', async () => {
+        statuses(receipt);
+        const unavailable = { status: 'UNAVAILABLE' } as const;
+        const view = render(
+          page({
+            kind: 'OK',
+            data: {
+              ...currentOffers.quote,
+              offers: { sampleA: unavailable, sampleB: unavailable },
+            },
+            review: scope,
+          }),
+        );
+        await recoverFirst();
+        expect(history().queryByRole('button', compare)).toBeNull();
+        const reopened = reopenComparison({ ...outage, review: scope });
+        view.unmount();
+        render(reopened);
+        expect(history().queryByRole('link', freshSale)).toBeNull();
+        expect(screen.queryByRole('radio')).toBeNull();
+        expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+        expectReads(missing);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
 
       describe('two references outside saved history', () => {
         const second = 'opaque-other.sale';
@@ -7261,6 +7375,7 @@ describe('saved new-sale simulation in policy history', () => {
       ).toBeVisible();
       expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
       expect(history().getByRole('button', compare)).toBeEnabled();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(sessionStorage).toHaveLength(0);
       expectOnlyStatus(missing);
     });
@@ -7461,6 +7576,7 @@ describe('saved new-sale simulation in policy history', () => {
       expect(await history().findByRole('heading', heading)).toBeVisible();
       expect(history().getByText(/نتیجهٔ درخواست در انتظار هنوز مشخص نیست/)).toBeVisible();
       expect(history().queryByRole('button', compare)).toBeNull();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(history().getByRole('button', track)).toBeEnabled();
       expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
       expectOnlyStatus(pendingSale, missing);
@@ -7478,6 +7594,7 @@ describe('saved new-sale simulation in policy history', () => {
       expect(await history().findByRole('table', savedComparison)).toBeVisible();
       expect(history().getByText(/نتیجهٔ درخواست در انتظار هنوز مشخص نیست/)).toBeVisible();
       expect(history().queryAllByRole('button', { name: /مقایسهٔ انتخاب رسید/ })).toHaveLength(0);
+      expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(history().getByRole('button', track)).toBeEnabled();
       expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
       expectOnlyStatus(pendingSale, missing, missing, reference);
@@ -8290,6 +8407,7 @@ describe('saved new-sale simulation in policy history', () => {
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(history().getByRole('button', show));
     expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(history().getByRole('link', freshSale)).toBeVisible();
     expect(screen.queryByRole('group', renewalComparison)).toBeNull();
     expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
     expect(
@@ -8644,6 +8762,7 @@ describe('saved new-sale simulation in policy history', () => {
     fireEvent.click(screen.getByRole('button', reviewSecond));
     expect(history().queryByRole('button', recentChoice)).toBeNull();
     expect(history().queryByRole('button', olderChoice)).toBeNull();
+    expect(history().queryByRole('link', freshSale)).toBeNull();
     await act(async () => rejectReview(new Error('private-error')));
     const retry = await screen.findByRole('button', retrySecond);
     expect(history().getByRole('button', olderChoice)).toBeEnabled();
@@ -8680,6 +8799,7 @@ describe('saved new-sale simulation in policy history', () => {
     expect(await history().findByRole('table', savedComparison)).toBeVisible();
     expect(history().queryByRole('button', recentChoice)).toBeNull();
     expect(history().queryByRole('button', olderChoice)).toBeNull();
+    expect(history().getByRole('link', freshSale)).toBeVisible();
     expect(screen.queryByRole('button', confirm)).toBeNull();
     expect(refreshOffers).not.toHaveBeenCalled();
     expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
@@ -8782,6 +8902,7 @@ describe('saved new-sale simulation in policy history', () => {
     fireEvent.click(history().getByRole('button', olderChoice));
     expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
     expect(history().queryByRole('button', recentChoice)).toBeNull();
+    expect(history().queryByRole('link', freshSale)).toBeNull();
     expect(screen.queryByRole('region', previousComparison)).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
@@ -8827,9 +8948,11 @@ describe('saved new-sale simulation in policy history', () => {
     expect(action).toHaveBeenCalledTimes(2);
     expect(history().queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
     expect(history().getByText(/نتیجهٔ شبیه‌سازی خرید بیمهٔ جدید مشخص نیست/)).toBeVisible();
+    expect(history().queryByRole('link', freshSale)).toBeNull();
     expect(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }).innerHTML).not.toContain(reference);
     fireEvent.click(history().getByRole('button', track));
     expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(history().getByRole('link', freshSale)).toBeVisible();
     expect(screen.getAllByText(/^رسید شبیه‌سازی/)).toHaveLength(1);
     expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
     expect(
