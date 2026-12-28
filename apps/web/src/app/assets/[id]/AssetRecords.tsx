@@ -1285,11 +1285,11 @@ export function AssetRecords({
     ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
     : quotes?.kind === 'UNAVAILABLE' &&
       (quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status));
-  // A signed form can temporarily unregister while a request is in flight or
-  // after a refusal. Only offer navigation when this page has no signed sale.
+  // Apply the same policy and expiry checks to in-place sale refreshes. Only
+  // offer navigation when this page has no signed sale.
   const unsignedSale = historyRecovery && review && Object.keys(review.tokens).length === 0;
   const comparisonHref =
-    canCompareHistory && (retryableComparison || (unsignedSale && validComparison))
+    canCompareHistory && (retryableComparison || (historyRecovery && validComparison))
       ? comparisonRetryHref(quoteLinks, policies, renewal, now)
       : undefined;
   const retryHref = retryableComparison ? comparisonHref : undefined;
@@ -1505,6 +1505,7 @@ export function AssetRecords({
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
               canRecoverWithoutQuotes={!!recoveryPolicy}
+              canRefreshSale={!!(newSale && comparisonHref)}
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               reopenedSale={
