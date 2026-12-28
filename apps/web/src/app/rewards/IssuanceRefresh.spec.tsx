@@ -18,10 +18,13 @@ import {
   revoked,
 } from '@/test/reward-issuance';
 import {
+  absentRevocation,
   cappedCompensatedPageUrl,
   cappedRetainedPageUrl,
+  emptyStatement,
   issuancePageUrl,
   issuedBreakdown,
+  preAwardRevocation,
   retainedPageUrl,
   reversedBreakdown,
   stubReads,
@@ -620,7 +623,8 @@ it('looks up a missing reference, award and subsequent compensation while histor
   const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };
   gateway.mockClear();
   gateway
-    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }))
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json(absentRevocation))
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: award }))
     .mockResolvedValueOnce(json({}, { status: 503 }))
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }));
@@ -653,13 +657,13 @@ it('looks up a missing reference, award and subsequent compensation while histor
   );
   expect(window.location.href).not.toMatch(/private-revoked/i);
   expect(mockRefresh).not.toHaveBeenCalled();
-  expect(gateway).toHaveBeenCalledTimes(4);
+  expect(gateway).toHaveBeenCalledTimes(5);
   gateway.mock.calls.forEach(([url, init], index) => {
-    expect(String(url)).toBe(issuanceUrl + '/breakdown');
+    expect(String(url)).toBe(issuanceUrl + (index === 1 ? '/revocation' : '/breakdown'));
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
-      body: JSON.stringify({ issuanceId: index === 0 ? typo : revoked.issuanceId }),
+      body: JSON.stringify({ issuanceId: index < 2 ? typo : revoked.issuanceId }),
     });
     const headers = new Headers(init.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
@@ -674,6 +678,57 @@ it('looks up a missing reference, award and subsequent compensation while histor
 });
 
 const retryDetail = { name: 'دریافت دوبارهٔ جزئیات این صدور' };
+
+it('retries retained evidence privately and clears it on a fresh miss without changing points', async () => {
+  const view = render(await page(empty));
+  const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  const id = 'private-pre-award';
+  const recheck = { name: 'بررسی دوبارهٔ امتیاز همین صدور' };
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json(preAwardRevocation))
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json(absentRevocation));
+
+  fireEvent.change(input, { target: { value: id } });
+  fireEvent.click(lookup.getByRole('button'));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+  expect(input).toHaveValue(id);
+  expect(lookup.queryByRole('status')).toBeNull();
+  const link = lookup.getByRole('link', retryDetail);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link.getAttribute('href')).not.toContain(id);
+  fireEvent.click(lookup.getByRole('button', { name: 'تلاش دوباره' }));
+  const status = await lookup.findByRole('status');
+  expect(status).toHaveTextContent(/شبیه‌سازی.*پیش از ثبت امتیاز صدور.*هیچ امتیازی اضافه نشده است/);
+  expect(input).toHaveValue('');
+  expect(lookup.queryByRole('definition')).toBeNull();
+  expect(lookup.queryByRole('link', retryDetail)).toBeNull();
+  expect(view.container.innerHTML).not.toMatch(
+    /private-pre-award|REVOKED_BEFORE_AWARD|addedPoints|recheckRef/,
+  );
+  expect(window.location.href).not.toContain(id);
+
+  fireEvent.click(lookup.getByRole('button', recheck));
+  expect(lookup.queryByRole('status')).toBeNull();
+  expect(await lookup.findByRole('alert')).toHaveTextContent('پیدا نشد');
+  expect(lookup.queryByRole('button', recheck)).toBeNull();
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(gateway.mock.calls.map(([url, init]) => [String(url), init.body])).toEqual(
+    Array.from({ length: 3 }, () =>
+      ['/breakdown', '/revocation'].map((path) => [
+        issuanceUrl + path,
+        JSON.stringify({ issuanceId: id }),
+      ]),
+    ).flat(),
+  );
+});
 
 it.each(['denial', 'organization change'])(
   'opens a capped reversal and clears its receipt on %s',
@@ -750,7 +805,8 @@ it('clears a mismatched cap, rechecks the same receipt and drops all evidence on
       json({ source: 'FIXTURE', statement: { ...award, capReductionPoints: '2998' } }),
     )
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }))
-    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json(absentRevocation));
   fireEvent.change(input, { target: { value: revoked.issuanceId } });
   fireEvent.click(lookup.getByRole('button'));
   expect(await lookup.findByRole('status')).toHaveTextContent(/۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*۰.*۲٬۰۰۱/);
@@ -770,9 +826,9 @@ it('clears a mismatched cap, rechecks the same receipt and drops all evidence on
   expect(view.container.innerHTML).not.toMatch(
     /۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|آخرین بررسی موفق|private-revoked|recheckRef/,
   );
-  expect(gateway).toHaveBeenCalledTimes(4);
-  for (const [url, init] of gateway.mock.calls) {
-    expect(String(url)).toBe(issuanceUrl + '/breakdown');
+  expect(gateway).toHaveBeenCalledTimes(5);
+  for (const [index, [url, init]] of gateway.mock.calls.entries()) {
+    expect(String(url)).toBe(issuanceUrl + (index === 4 ? '/revocation' : '/breakdown'));
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -1005,7 +1061,7 @@ it('retries only the private statement without fetching history and clears it on
   }
 });
 
-it.each(['result', 'draft', 'missing', 'late result'])(
+it.each(['result', 'draft', 'missing', 'revocation', 'late result', 'late revocation'])(
   'drops the private lookup %s when switching organizations',
   async (state) => {
     const view = render(await page(fixture));
@@ -1020,15 +1076,28 @@ it.each(['result', 'draft', 'missing', 'late result'])(
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('امتیاز آزمایشی این صدور')).toBeVisible();
     } else if (state === 'missing') {
-      gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
+      gateway
+        .mockResolvedValueOnce(json(emptyStatement))
+        .mockResolvedValueOnce(json(absentRevocation));
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
       expect(screen.getByRole('textbox', field)).toHaveValue(reference);
-    } else if (state === 'late result') {
+    } else if (state === 'revocation') {
+      gateway
+        .mockResolvedValueOnce(json(emptyStatement))
+        .mockResolvedValueOnce(json(preAwardRevocation));
+      fireEvent.click(screen.getByRole('button', submit));
+      expect(await screen.findByText(/هیچ امتیازی اضافه نشده است/)).toBeVisible();
+    } else if (state === 'late result' || state === 'late revocation') {
+      if (state === 'late revocation') gateway.mockResolvedValueOnce(json(emptyStatement));
+      const evidence =
+        state === 'late revocation'
+          ? preAwardRevocation
+          : { source: 'FIXTURE', statement: issuedBreakdown };
       gateway.mockImplementationOnce(
         () =>
           new Promise<Response>((resolve) => {
-            finishLookup = () => resolve(json({ source: 'FIXTURE', statement: issuedBreakdown }));
+            finishLookup = () => resolve(json(evidence));
           }),
       );
       await act(async () => {
@@ -1039,11 +1108,14 @@ it.each(['result', 'draft', 'missing', 'late result'])(
     }
     view.rerender(await page(empty, member('ORG-B')));
     expect(screen.queryByText('امتیاز آزمایشی این صدور')).toBeNull();
+    expect(screen.queryByText(/هیچ امتیازی اضافه نشده است/)).toBeNull();
     expect(screen.queryByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeNull();
     const next = screen.getByRole('textbox', field);
     expect(next).toHaveValue('');
     fireEvent.change(next, { target: { value: issued.issuanceId } });
-    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
+    gateway
+      .mockResolvedValueOnce(json(emptyStatement))
+      .mockResolvedValueOnce(json(absentRevocation));
     fireEvent.click(screen.getByRole('button', submit));
     expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
     if (finishLookup) {
@@ -1056,6 +1128,7 @@ it.each(['result', 'draft', 'missing', 'late result'])(
       expect(screen.queryByRole('button', { name: /بررسی دوبارهٔ امتیاز همین صدور/ })).toBeNull();
     }
     expect(next).toHaveValue(issued.issuanceId);
+    expect(screen.queryByText(/هیچ امتیازی اضافه نشده است/)).toBeNull();
     expect(view.container.innerHTML).not.toMatch(/private-active|۱۵٬۰۰۰|۲٬۶۵۵|۱۲٬۳۴۵/);
   },
 );

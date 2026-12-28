@@ -3,7 +3,12 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
 import { issued, member, revoked } from '@/test/reward-issuance';
-import { issuedBreakdown, reversedBreakdown } from './__tests__/issuance-history.fixture';
+import {
+  absentRevocation,
+  emptyStatement,
+  issuedBreakdown,
+  reversedBreakdown,
+} from './__tests__/issuance-history.fixture';
 import { IssuanceLookup } from './IssuanceLookup';
 import { IssuanceRefresh } from './IssuanceRefresh';
 
@@ -28,7 +33,12 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
     .mockResolvedValueOnce({
       kind: 'CREATED',
       correlationId: 'test',
-      data: { source: 'FIXTURE', statement: null },
+      data: emptyStatement,
+    })
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: absentRevocation,
     })
     .mockResolvedValueOnce({
       kind: 'CREATED',
@@ -76,7 +86,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   ).toEqual(['۵٬۰۰۰', '−۲٬۹۹۹', '۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
   expect(input).toHaveValue('');
   expect(writeThroughGateway).toHaveBeenNthCalledWith(
-    2,
+    3,
     session,
     expect.objectContaining({
       method: 'POST',
@@ -95,7 +105,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   fireEvent.change(input, { target: { value: issued.issuanceId } });
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
-  expect(writeThroughGateway).toHaveBeenCalledTimes(2);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
   fireEvent.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(input).toHaveValue('');
@@ -103,7 +113,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(view.container.innerHTML).not.toMatch(
     /private-active|private-revoked|۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|۱۲٬۳۴۵/,
   );
-  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(4);
 });
 
 const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };

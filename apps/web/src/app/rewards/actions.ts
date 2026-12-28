@@ -79,15 +79,17 @@ export async function submitPurchaseReversalLookup(
   return lookupPurchaseReversal(session, form.get('reversalId'));
 }
 
-export async function submitIssuanceLookup(
-  form: FormData,
-): Promise<IssuanceLookupResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+export type IssuanceLookupActionResult =
+  IssuanceLookupResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+export async function submitIssuanceLookup(form: FormData): Promise<IssuanceLookupActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
   const references = form.getAll('issuanceReference');
   const rechecks = form.getAll('recheckRef');
   if (references.length + rechecks.length !== 1) return { kind: 'invalid' };
+  // The owner supplies both the award and any retained revocation. Forward only the target.
   return lookupIssuance(
     session,
     rechecks.length ? { recheckRef: rechecks[0] } : { reference: references[0] },

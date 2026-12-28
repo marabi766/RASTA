@@ -9,7 +9,7 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { IssuanceNavigation } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
-import { submitIssuanceLookup } from './actions';
+import { type IssuanceLookupActionResult, submitIssuanceLookup } from './actions';
 import { IssuancePoints } from './IssuancePoints';
 import { IssuanceRefreshButton, useIssuanceRefreshPending } from './IssuanceRefresh';
 
@@ -20,9 +20,16 @@ const messages = {
   unavailable: 'دریافت امتیاز صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
 };
 
-type Result =
-  Awaited<ReturnType<typeof submitIssuanceLookup>> | { kind: 'unavailable'; retryHref?: never };
-type RecheckTarget = { recheckRef: string; compensationPoints: string };
+type Result = IssuanceLookupActionResult | { kind: 'unavailable'; retryHref?: never };
+type RecheckTarget = { recheckRef: string; compensationPoints?: string };
+
+function recheckTarget(result: Result | undefined): RecheckTarget | null {
+  if (result?.kind === 'found') {
+    return { recheckRef: result.recheckRef, compensationPoints: result.points.compensationPoints };
+  }
+  // A pre-award revocation has no posted points to compare on the next read.
+  return result?.kind === 'revokedBeforeAward' ? { recheckRef: result.recheckRef } : null;
+}
 
 function recoveryLinks(
   result: Result | null,
@@ -37,7 +44,7 @@ function recoveryLinks(
   const detailRef =
     retry?.get(CONTEXT_PARAM) === navigation.context ? retry.get('issuanceRef') : null;
   const { context, issuance, issuancePage } = navigation;
-  const issuanceRef = result?.kind === 'found' ? result.recheckRef : detailRef;
+  const issuanceRef = result && 'recheckRef' in result ? result.recheckRef : detailRef;
   const href = (issuanceRetry?: string): string =>
     contextHref(context, '/rewards#issuance', {
       issuance,
@@ -84,13 +91,7 @@ export function IssuanceLookup({
   const busy = pending || refreshing;
   // The protected reference rotates on success. Keep its baseline local across retries.
   const [target, setTarget] = useState<RecheckTarget | null>(
-    row ??
-      (initialResult?.kind === 'found'
-        ? {
-            recheckRef: initialResult.recheckRef,
-            compensationPoints: initialResult.points.compensationPoints,
-          }
-        : null),
+    () => row ?? recheckTarget(initialResult),
   );
 
   async function lookup(form?: HTMLFormElement): Promise<void> {
@@ -106,18 +107,15 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
-      if (response.kind === 'found') {
-        const { compensationPoints } = response.points;
-        setTarget({ recheckRef: response.recheckRef, compensationPoints });
-        setResult(
-          previous
-            ? { ...response, offsetChanged: previous.compensationPoints !== compensationPoints }
-            : response,
-        );
-      } else {
-        if (!canRetry(response)) setTarget(null);
-        setResult(response);
-      }
+      if (!canRetry(response)) setTarget(recheckTarget(response));
+      setResult(
+        response.kind === 'found' && previous?.compensationPoints !== undefined
+          ? {
+              ...response,
+              offsetChanged: previous.compensationPoints !== response.points.compensationPoints,
+            }
+          : response,
+      );
       if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
         form?.reset();
       }
@@ -149,6 +147,11 @@ export function IssuanceLookup({
           </p>
         )}
       </div>
+    ) : result?.kind === 'revokedBeforeAward' ? (
+      <p role="status" className="rounded-lg bg-surface-sunken p-3">
+        در این شبیه‌سازی، ابطال بیمه‌نامه پیش از ثبت امتیاز صدور تأیید شده است. هیچ امتیازی اضافه
+        نشده است.
+      </p>
     ) : result ? (
       <>
         <p role="alert">

@@ -26,13 +26,16 @@ import {
   member,
 } from '@/test/reward-issuance';
 import {
+  absentRevocation,
   cappedCompensatedPageUrl,
   cappedPageUrl,
   cappedRetainedPageUrl,
   compensatedPageUrl,
+  emptyStatement,
   issuancePageUrl,
   issuanceResponse,
   issuedBreakdown,
+  preAwardRevocation,
   retainedPageUrl,
   reversedBreakdown,
   stubReads,
@@ -121,7 +124,7 @@ function lookupForm(reference = issued.issuanceId, session = member()): FormData
   return form;
 }
 
-type IssuanceResponses = { statement?: Response; prefix?: Response };
+type IssuanceResponses = { statement?: Response; revocation?: Response; prefix?: Response };
 
 async function render(
   session: WebSession,
@@ -138,6 +141,7 @@ async function render(
     gateway.mockImplementation(async (...args) => {
       const url = String(args[0]);
       if (responses.statement && url === issuanceUrl + '/breakdown') return responses.statement;
+      if (responses.revocation && url === issuanceUrl + '/revocation') return responses.revocation;
       if (responses.prefix && url === issuancePageUrl) return responses.prefix;
       return read(...args);
     });
@@ -764,16 +768,18 @@ it('rejects a previously valid form after the session loses its tenant grant', a
 
 function expectStatements(
   session: WebSession,
-  references: string[],
+  references: (string | { revocation: string })[],
   calls = gateway.mock.calls,
 ): void {
   expect(calls).toHaveLength(references.length);
-  calls.forEach(([url, init], index) => {
-    expect(String(url)).toBe(issuanceUrl + '/breakdown');
+  references.forEach((reference, index) => {
+    const [url, init] = calls[index]!;
+    const award = typeof reference === 'string';
+    expect(String(url)).toBe(issuanceUrl + (award ? '/breakdown' : '/revocation'));
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
-      body: JSON.stringify({ issuanceId: references[index] }),
+      body: JSON.stringify({ issuanceId: award ? reference : reference.revocation }),
     });
     const headers = new Headers(init.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
@@ -836,6 +842,78 @@ async function awardReference(session = member()): Promise<string> {
   return result.recheckRef;
 }
 
+it('returns only a session-bound recheck for a retained pre-award revocation', async () => {
+  const session = member();
+  const id = 'private-pre-award';
+  jest.mocked(currentSession).mockResolvedValue(session);
+  gateway
+    .mockResolvedValueOnce(Response.json(emptyStatement))
+    .mockResolvedValueOnce(Response.json(preAwardRevocation));
+  const result = await submitIssuanceLookup(lookupForm(id, session));
+  expect(result).toStrictEqual({ kind: 'revokedBeforeAward', recheckRef: expect.any(String) });
+  if (result.kind !== 'revokedBeforeAward') throw new Error('Expected retained revocation');
+  const envelope = Buffer.from(result.recheckRef.split('.')[0]!, 'base64url').toString();
+  expectNotDisclosed(envelope, [id, 'ORG-A', 'USR-TEST', 'REVOKED_BEFORE_AWARD', 'addedPoints']);
+  const other = member('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  expect(await submitIssuanceLookup(recheckForm(result.recheckRef, other))).toStrictEqual({
+    kind: 'forbidden',
+  });
+  expectStatements(session, [id, { revocation: id }]);
+});
+
+it('restarts with the award on a private page retry after a revocation outage', async () => {
+  const session = member();
+  const id = 'private-pre-award';
+  jest.mocked(currentSession).mockResolvedValue(session);
+  gateway
+    .mockResolvedValueOnce(Response.json(emptyStatement))
+    .mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  const retry = await submitIssuanceLookup(lookupForm(id, session));
+  expect(retry).toStrictEqual(unavailableDetail);
+  expectStatements(session, [id, { revocation: id }]);
+  if (retry.kind !== 'unavailable') throw new Error('Expected a sealed retry');
+  expectNotDisclosed(retry.retryHref, [id, 'ORG-A', 'USR-TEST']);
+  const query = Object.fromEntries(new URL(retry.retryHref, 'https://portal.test').searchParams);
+  gateway.mockClear();
+  const html = await render(session, empty, 200, query, {
+    statement: Response.json(emptyStatement),
+    revocation: Response.json(preAwardRevocation),
+  });
+  const section = issuanceSection(html);
+  expect(section).toContain('پیش از ثبت امتیاز صدور');
+  expect(section).toContain('هیچ امتیازی اضافه نشده است');
+  expect(section).not.toContain('امتیاز آزمایشی این صدور');
+  expectNotDisclosed(html, [id, 'REVOKED_BEFORE_AWARD', 'addedPoints']);
+  expectStatements(
+    session,
+    [id, { revocation: id }],
+    gateway.mock.calls.filter(([, init]) => init.method === 'POST'),
+  );
+});
+
+it.each([
+  { ...preAwardRevocation, source: 'LIVE' },
+  { ...preAwardRevocation, userId: 'private-other' },
+  emptyStatement,
+  {
+    source: 'FIXTURE',
+    revocation: { ...preAwardRevocation.revocation, issuanceId: 'private-other' },
+  },
+  { source: 'FIXTURE', revocation: { status: 'REVOKED', addedPoints: '0' } },
+  { source: 'FIXTURE', revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: 0 } },
+  { source: 'FIXTURE', revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '1' } },
+  { source: 'FIXTURE', revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '00' } },
+])('withholds malformed or unexpected revocation evidence (case %#)', async (evidence) => {
+  const session = member();
+  jest.mocked(currentSession).mockResolvedValue(session);
+  gateway
+    .mockResolvedValueOnce(Response.json(emptyStatement))
+    .mockResolvedValueOnce(Response.json(evidence));
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual(unavailableDetail);
+  expectStatements(session, [issued.issuanceId, { revocation: issued.issuanceId }]);
+});
+
 it('reads the same personal award on every replay and never substitutes stale points', async () => {
   const form = recheckForm(await awardReference());
   const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
@@ -853,7 +931,8 @@ it('reads the same personal award on every replay and never substitutes stale po
       Response.json({ source: 'FIXTURE', statement: { ...reversal, remainingPoints: '1' } }),
     )
     .mockResolvedValueOnce(Response.json({}, { status: 503 }))
-    .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: null }))
+    .mockResolvedValueOnce(Response.json(emptyStatement))
+    .mockResolvedValueOnce(Response.json(absentRevocation))
     .mockResolvedValueOnce(
       Response.json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }),
     );
@@ -866,7 +945,11 @@ it('reads the same personal award on every replay and never substitutes stale po
   ]) {
     expect(await submitIssuanceLookup(form)).toStrictEqual(expected);
   }
-  expectStatements(member(), Array<string>(9).fill(issued.issuanceId));
+  expectStatements(member(), [
+    ...Array<string>(8).fill(issued.issuanceId),
+    { revocation: issued.issuanceId },
+    issued.issuanceId,
+  ]);
 });
 
 it('rejects a recheck with fresh form proofs for another actor, tenant, login or denied role', async () => {
@@ -937,13 +1020,20 @@ it('rejects stale forms and treats foreign and absent references identically in 
     issued.issuanceId.slice(0, -1),
   ];
   for (const reference of references) {
-    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: null }));
+    gateway
+      .mockResolvedValueOnce(Response.json(emptyStatement))
+      .mockResolvedValueOnce(Response.json(absentRevocation));
     const form = lookupForm(reference, other);
     form.set('organizationId', 'ORG-A');
     form.set('beneficiaryUserId', 'other');
+    form.set('status', preAwardRevocation.revocation.status);
+    form.set('addedPoints', '0');
     expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'missing' });
   }
-  expectStatements(other, references);
+  expectStatements(
+    other,
+    references.flatMap((id) => [id, { revocation: id }]),
+  );
 });
 
 it.each([
@@ -1020,6 +1110,15 @@ it.each([
   jest.mocked(currentSession).mockResolvedValue(member());
   gateway.mockResolvedValueOnce(Response.json({ code, message: 'denied' }, { status }));
   expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
+  gateway
+    .mockResolvedValueOnce(Response.json(emptyStatement))
+    .mockResolvedValueOnce(Response.json({ code, message: 'denied' }, { status }));
+  expect(await submitIssuanceLookup(lookupForm())).toStrictEqual({ kind: 'forbidden' });
+  expectStatements(member(), [
+    issued.issuanceId,
+    issued.issuanceId,
+    { revocation: issued.issuanceId },
+  ]);
 });
 
 describe('personal issuance pages', () => {
