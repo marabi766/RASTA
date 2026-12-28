@@ -8,32 +8,45 @@ import {
 
 export const issuedBreakdown = {
   ...issuedStatement,
+  status: 'POSTED' as const,
   grantPoints: '15000',
   capReductionPoints: '2655',
 };
+export const issuedAfterCompensation = {
+  ...issuedBreakdown,
+  status: 'COMPENSATED' as const,
+  compensationPoints: '-12345',
+  remainingPoints: '0',
+};
 export const reversedBreakdown = {
   ...reversedStatement,
+  status: 'COMPENSATED' as const,
   grantPoints: '5000',
   capReductionPoints: '2999',
 };
-export const emptyStatement = { source: 'FIXTURE', statement: null };
-export const absentRevocation = { source: 'FIXTURE', revocation: null };
+export const beforeReversal = {
+  ...reversedBreakdown,
+  status: 'POSTED' as const,
+  compensationPoints: '0',
+  remainingPoints: '2001',
+};
+export const absentOutcome = { source: 'FIXTURE', outcome: null };
 export const preAwardRevocation = {
   source: 'FIXTURE',
-  revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
+  outcome: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
 };
 export const revocationsUrl = issuanceUrl + '/revocations?limit=25';
 export const firstRevocations = {
   source: 'FIXTURE',
   revocations: Array.from({ length: 25 }, (_, index) => ({
     issuanceId: 'private-pre-award-' + (index + 1),
-    ...preAwardRevocation.revocation,
+    ...preAwardRevocation.outcome,
   })),
   nextCursor: 'private-pre-award-25',
 };
 export const lastRevocations = {
   source: 'FIXTURE',
-  revocations: [{ issuanceId: 'private-pre-award-26', ...preAwardRevocation.revocation }],
+  revocations: [{ issuanceId: 'private-pre-award-26', ...preAwardRevocation.outcome }],
 };
 
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';

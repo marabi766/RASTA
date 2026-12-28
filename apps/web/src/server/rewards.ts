@@ -348,6 +348,7 @@ const positiveIssuancePoints = z
   .regex(/^[1-9][0-9]*$/, { abort: true });
 const issuanceBreakdown = z
   .strictObject({
+    status: z.enum(['POSTED', 'COMPENSATED']),
     grantPoints: positiveIssuancePoints,
     capReductionPoints: z.string(),
     originalPoints: positiveIssuancePoints,
@@ -355,14 +356,21 @@ const issuanceBreakdown = z
     remainingPoints: z.string(),
   })
   .refine(
-    ({ grantPoints, capReductionPoints, originalPoints, compensationPoints, remainingPoints }) => {
+    ({
+      status,
+      grantPoints,
+      capReductionPoints,
+      originalPoints,
+      compensationPoints,
+      remainingPoints,
+    }) => {
       const grant = BigInt(grantPoints);
       const posted = BigInt(originalPoints);
       if (grant > BigInt(maxGrantPoints) || posted > grant) return false;
       if (capReductionPoints !== String(grant - posted)) return false;
       // Only the posted amount can be revoked. The cap was already applied at issuance.
-      return compensationPoints === '0'
-        ? remainingPoints === originalPoints
+      return status === 'POSTED'
+        ? compensationPoints === '0' && remainingPoints === originalPoints
         : compensationPoints === '-' + originalPoints && remainingPoints === '0';
     },
   );
@@ -373,9 +381,9 @@ const preAwardRevocation = z.strictObject({
   status: z.literal('REVOKED_BEFORE_AWARD'),
   addedPoints: z.literal('0'),
 });
-const issuanceRevocation = z.strictObject({
+const issuanceOutcome = z.strictObject({
   source: z.literal('FIXTURE'),
-  revocation: preAwardRevocation.nullable(),
+  outcome: z.discriminatedUnion('status', [issuanceBreakdown, preAwardRevocation]).nullable(),
 });
 
 const originalPosting = z.strictObject({
@@ -845,36 +853,14 @@ export async function lookupIssuance(
     issuanceId = parsed.data;
   }
   // Read-only POST keeps the reference out of URLs. Both owner keys come from the session.
-  const read = {
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/outcome',
     method: 'POST',
     idempotency: 'NONE',
     body: { issuanceId },
     mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
-  } as const;
-  const award = await writeThroughGateway(session, {
-    ...read,
-    path: issuancePath + '/breakdown',
-    schema: z.strictObject({
-      source: z.literal('FIXTURE'),
-      statement: issuanceBreakdown.nullable(),
-    }),
+    schema: issuanceOutcome,
   });
-  if (award.kind === 'CREATED' && award.data.statement !== null) {
-    return {
-      kind: 'found',
-      points: award.data.statement,
-      recheckRef: issuanceRecheckRef(session, actor, issuanceId),
-    };
-  }
-  // Only a validated empty statement warrants checking for retained pre-award evidence.
-  const result =
-    award.kind === 'CREATED'
-      ? await writeThroughGateway(session, {
-          ...read,
-          path: issuancePath + '/revocation',
-          schema: issuanceRevocation,
-        })
-      : award;
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') {
     // Reseal on each outage so another click navigates even from a failed retry.
@@ -885,11 +871,12 @@ export async function lookupIssuance(
       }),
     };
   }
-  if (!result.data.revocation) return { kind: 'missing' };
-  return {
-    kind: 'revokedBeforeAward',
-    recheckRef: issuanceRecheckRef(session, actor, issuanceId),
-  };
+  const { outcome } = result.data;
+  if (outcome === null) return { kind: 'missing' };
+  const recheckRef = issuanceRecheckRef(session, actor, issuanceId);
+  return outcome.status === 'REVOKED_BEFORE_AWARD'
+    ? { kind: 'revokedBeforeAward', recheckRef }
+    : { kind: 'found', points: outcome, recheckRef };
 }
 
 function isIssuanceFilter(value: PageParams['issuance']): value is keyof typeof issuanceQueries {
