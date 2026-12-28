@@ -10,6 +10,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactElement,
+  type Ref,
 } from 'react';
 import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -1868,14 +1869,15 @@ type ReceiptLookup =
 async function compareReceipts(
   selection: ReceiptPair | 'RETRY_MISSING',
   previous: ReceiptLookup | null,
-  read: (reference: string) => Promise<LocalState | null>,
+  read: (reference: string, pair: ReceiptPair) => Promise<LocalState | null>,
 ): Promise<ReceiptLookup | null> {
   const retained = selection === 'RETRY_MISSING' && previous?.kind === 'PARTIAL' ? previous : null;
   const references = selection === 'RETRY_MISSING' ? retained?.references : selection;
   if (!references || references[0] === references[1]) return null;
   let partial: Extract<ReceiptLookup, { kind: 'PARTIAL' }> | undefined;
   for (const reference of references) {
-    const result = retained?.verified === reference ? retained.receipt : await read(reference);
+    const result =
+      retained?.verified === reference ? retained.receipt : await read(reference, references);
     if (!result) return null;
     if (result.kind === 'RECEIPT_RETRY') {
       // An unverified response cannot establish which side is safe to retain.
@@ -2086,8 +2088,12 @@ function ReceiptPairResult({
   check: (selection: ReceiptSelection) => void;
 }): ReactElement {
   const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
-  const receiptLabel = (ref: string): string =>
-    ref === recoveredReference ? 'رسید بازیابی‌شده' : 'رسید شمارهٔ ' + number(ref);
+  const [first, second] = comparison.references;
+  function receiptLabel(ref: string): string {
+    if (first === recoveredReference && !references.includes(second))
+      return ref === first ? 'رسید بازیابی‌شدهٔ اول' : 'رسید بازیابی‌شدهٔ دوم';
+    return ref === recoveredReference ? 'رسید بازیابی‌شده' : 'رسید شمارهٔ ' + number(ref);
+  }
   if (comparison.kind === 'PAIR_RETRY') {
     const pairLabel = recoveredReference
       ? comparison.references.map(receiptLabel).join(' با ')
@@ -2124,7 +2130,6 @@ function ReceiptPairResult({
     />
   );
   if (comparison.kind === 'PARTIAL') {
-    const [first, second] = comparison.references;
     const missing = comparison.verified === first ? second : first;
     return (
       <>
@@ -2267,6 +2272,36 @@ function EarlierReceiptOptions(props: EarlierReceiptListProps): ReactElement {
   );
 }
 
+function ReceiptReferenceField({
+  label,
+  input,
+  onChange,
+  disabled = false,
+}: {
+  label: string;
+  input: Ref<HTMLInputElement>;
+  onChange: () => void;
+  disabled?: boolean;
+}): ReactElement {
+  return (
+    <Field label={label}>
+      {(control) => (
+        <input
+          {...control}
+          ref={input}
+          className={controlClassName}
+          type="password"
+          onChange={onChange}
+          autoComplete="off"
+          spellCheck={false}
+          dir="ltr"
+          disabled={disabled}
+        />
+      )}
+    </Field>
+  );
+}
+
 function ReadOnlyReceiptList({
   review,
   refresh,
@@ -2285,15 +2320,31 @@ function ReadOnlyReceiptList({
   // The checked sale is a comparison candidate only for this view. The storage
   // snapshot must still match the original saved list and pending request exactly.
   const recoveredReference = renewal ? undefined : recovered?.reference;
+  const secondInput = useRef<HTMLInputElement>(null);
+  const [secondError, setSecondError] = useState('');
+  function secondReferenceError(reference: string): string {
+    if (!isReference(reference)) return 'شناسهٔ پیگیری رسید دوم معتبر نیست.';
+    if (reference === recoveredReference) return 'شناسهٔ رسید دوم باید با رسید اول متفاوت باشد.';
+    if (reference === pendingReference || references.includes(reference))
+      return 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
+    return '';
+  }
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
     async (previous, selection) => {
       if (!selection) return null;
       const current = (): boolean =>
         isActive() && matchesReceiptList(slot, references, pendingReference);
       // Reading an older receipt must never finish recovery or modify saved references.
-      async function read(reference: string): Promise<LocalState | null> {
-        if ((reference !== recoveredReference && !references.includes(reference)) || !current())
+      async function read(reference: string, pair?: ReceiptPair): Promise<LocalState | null> {
+        // A second manual reference is valid only in this recovered sale's pair.
+        const secondSale =
+          recoveredReference &&
+          pair?.[0] === recoveredReference &&
+          pair[1] === reference &&
+          !secondReferenceError(reference);
+        if (!secondSale && reference !== recoveredReference && !references.includes(reference))
           return null;
+        if (!current()) return null;
         const result = await readReceiptStatus(review, reference);
         if (!current()) return null;
         if (!result || canRetryReceipt(result, reference))
@@ -2331,6 +2382,33 @@ function ReadOnlyReceiptList({
             ? 'این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.'
             : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
         </p>
+      )}
+      {recoveredReference && opened === recoveredReference && (
+        <form
+          className="flex flex-col items-start gap-2"
+          aria-label="مقایسهٔ دو رسید بازیابی‌شده"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const second = secondInput.current?.value ?? '';
+            const error = secondReferenceError(second);
+            setSecondError(error);
+            if (!error) startTransition(() => check([recoveredReference, second]));
+          }}
+        >
+          <p className="text-sm text-content-muted">
+            برای مقایسه، شناسهٔ خرید قبلی دیگری برای همین دارایی را وارد کنید. فقط وضعیت هر دو رسید
+            بررسی می‌شود. شناسه‌ها ذخیره نمی‌شوند و درخواست خرید یا پرداخت ارسال نمی‌شود.
+          </p>
+          <ReceiptReferenceField
+            label="شناسهٔ پیگیری رسید دوم خرید بیمهٔ جدید"
+            input={secondInput}
+            onChange={() => setSecondError('')}
+          />
+          {secondError && <Alert tone="info">{secondError}</Alert>}
+          <Button type="submit" tone="secondary">
+            مقایسه با رسید دوم
+          </Button>
+        </form>
       )}
       {recovered && candidates.length > 0 && (
         <p className="text-sm">
@@ -2644,21 +2722,12 @@ function KnownReceipt({
               ? 'شناسهٔ درخواست قبلی همین بیمه‌نامه را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست تازه‌ای برای تمدید، صدور یا پرداخت ارسال نمی‌شود.'
               : 'شناسهٔ درخواست قبلی خرید بیمه برای همین دارایی را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست تازه‌ای برای خرید، صدور یا پرداخت ارسال نمی‌شود.'}
           </p>
-          <Field label={fieldLabel}>
-            {(control) => (
-              <input
-                {...control}
-                ref={input}
-                className={controlClassName}
-                type="password"
-                onChange={() => setEdited(true)}
-                autoComplete="off"
-                spellCheck={false}
-                dir="ltr"
-                disabled={pending}
-              />
-            )}
-          </Field>
+          <ReceiptReferenceField
+            label={fieldLabel}
+            input={input}
+            onChange={() => setEdited(true)}
+            disabled={pending}
+          />
           {!pending && !edited && result && (
             <>
               <Alert tone="info">
