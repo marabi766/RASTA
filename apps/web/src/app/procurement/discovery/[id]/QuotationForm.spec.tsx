@@ -210,11 +210,18 @@ it('holds the original request in memory after transport loss, then clears the d
   expect(screen.queryByRole('button')).toBeNull();
 });
 
-function sendPrivateDraft(): void {
-  show();
+function confirmPrivateDraft(name: string): void {
   fireEvent.change(screen.getByLabelText(/قیمت واحد/), { target: { value: '۳۲' } });
   fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
-  fireEvent.click(reviewDraft().getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }));
+  fireEvent.change(screen.getByLabelText(/یادداشت اختیاری/), {
+    target: { value: 'synthetic-note' },
+  });
+  fireEvent.click(reviewDraft().getByRole('button', { name }));
+}
+
+function sendPrivateDraft(): void {
+  show();
+  confirmPrivateDraft('تأیید و ارسال پیشنهاد محرمانه');
 }
 
 function expectPrivateDraftHidden(): void {
@@ -229,15 +236,95 @@ it.each([
   ['NO_ORGANIZATION', /همان سازمان تأمین‌کننده/],
   ['SESSION_UNAVAILABLE', /بررسی نشست شما موقتاً/],
   ['STALE_FORM', /اعتبار فرم پایان یافته/],
-  ['STALE_RECEIPT', /نسخه یا وضعیت پیشنهاد تغییر کرده است/],
-  ['WINDOW_CLOSED', /مهلت ارسال این درخواست پایان یافته/],
 ] as const)('protects the sealed draft on first refusal %s', async (reason, message) => {
   submit.mockResolvedValueOnce({ kind: 'REFUSED', reason });
   sendPrivateDraft();
   expect(await screen.findByText(message)).toBeVisible();
   expectPrivateDraftHidden();
   expect(screen.queryByRole('button')).toBeNull();
+  expect(check).not.toHaveBeenCalled();
   expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('reads the latest receipt on demand after a stale amendment without replaying it', async () => {
+  const next = { ...fields, csrfToken: 'next-csrf', baseline: 'next-token' };
+  const latest = {
+    ...receipt,
+    revision: 2,
+    receipt: 'c'.repeat(64),
+    contentCommitment: 'd'.repeat(64),
+  };
+  submit
+    .mockResolvedValueOnce({ kind: 'CONFIRMED', receipt, next })
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'STALE_RECEIPT' });
+  check.mockResolvedValueOnce({ kind: 'UPDATED', receipt: latest });
+  sendPrivateDraft();
+  await screen.findByText(receipt.receipt);
+  confirmPrivateDraft('تأیید و ثبت نسخه جدید');
+  await screen.findByText(/نسخه یا وضعیت پیشنهاد تغییر کرده است/);
+  expect(screen.queryByText(receipt.receipt)).toBeNull();
+  expectPrivateDraftHidden();
+  expect(check).not.toHaveBeenCalled();
+  const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  expect(inspect).toHaveAttribute('type', 'button');
+  expect(inspect.closest('form')).toBeNull();
+  fireEvent.click(inspect);
+  expect(inspect).toBeDisabled();
+  fireEvent.click(inspect);
+  expect(await screen.findByText(latest.receipt)).toBeVisible();
+  expect(screen.getByText(latest.contentCommitment)).toBeVisible();
+  expect(screen.getByText(/این رسید نتیجه درخواست شما را تأیید نمی‌کند/)).toBeVisible();
+  expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
+  expect(screen.getAllByRole('button')).toEqual([inspect]);
+  expect(check.mock.calls).toEqual([[{ csrfToken: next.csrfToken, baseline: next.baseline }]]);
+  expect(submit).toHaveBeenCalledTimes(2);
+  expectPrivateDraftHidden();
+});
+
+it('allows only receipt checks after closing, including unavailable and absent results', async () => {
+  submit.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'WINDOW_CLOSED' });
+  check
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockRejectedValueOnce(new Error('synthetic transport detail'))
+    .mockResolvedValueOnce({ kind: 'ABSENT' });
+  sendPrivateDraft();
+  await screen.findByText(/مهلت ارسال این درخواست پایان یافته/);
+  expect(check).not.toHaveBeenCalled();
+  const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  for (const attempt of [1, 2]) {
+    fireEvent.click(inspect);
+    expect(await screen.findByText(/بررسی رسید ممکن نشد/)).toBeVisible();
+    expect(check).toHaveBeenCalledTimes(attempt);
+    expect(screen.queryByText(/پیش‌نویس|هنوز رسیدی دیده نشد/)).toBeNull();
+    expect(inspect).toBeEnabled();
+    expectPrivateDraftHidden();
+  }
+  fireEvent.click(inspect);
+  expect(await screen.findByText(/هنوز رسیدی دیده نشد/)).toBeVisible();
+  expect(screen.queryByText(/بررسی رسید ممکن نشد|نتیجه ارسال همچنان نامشخص/)).toBeNull();
+  expect(screen.getAllByRole('button')).toEqual([inspect]);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expectPrivateDraftHidden();
+});
+
+it('removes the previous check and stops reading when supplier access is revoked', async () => {
+  submit.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'STALE_RECEIPT' });
+  check
+    .mockResolvedValueOnce({ kind: 'UPDATED', receipt })
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'STALE_FORM' });
+  sendPrivateDraft();
+  const inspect = await screen.findByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  fireEvent.click(inspect);
+  await screen.findByText(receipt.receipt);
+  fireEvent.click(inspect);
+  expect(screen.queryByText(receipt.receipt)).toBeNull();
+  expect(await screen.findByText(/دسترسی شما تغییر کرده/)).toBeVisible();
+  expect(screen.queryByText(receipt.quotationId)).toBeNull();
+  expect(screen.queryByText(receipt.contentCommitment)).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expectPrivateDraftHidden();
 });
 
 it('does not revive a stale amendment after checking an uncertain receipt', async () => {
@@ -252,9 +339,7 @@ it('does not revive a stale amendment after checking an uncertain receipt', asyn
       criteria={[{ code: 'QUALITY', label: 'کیفیت' }]}
     />,
   );
-  fireEvent.change(screen.getByLabelText(/قیمت واحد/), { target: { value: '۳۲' } });
-  fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
-  fireEvent.click(reviewDraft().getByRole('button', { name: 'تأیید و ثبت نسخه جدید' }));
+  confirmPrivateDraft('تأیید و ثبت نسخه جدید');
   const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
   fireEvent.click(retry);
   await screen.findByText(/نسخه یا وضعیت پیشنهاد تغییر کرده است/);
