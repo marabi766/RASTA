@@ -1889,12 +1889,12 @@ async function compareReceipts(
 
 function SavedReceiptComparison({
   pair,
-  references,
+  receiptLabel,
   samples,
   review,
 }: {
   pair: Extract<ReceiptLookup, { kind: 'PAIR' }>;
-  references: string[];
+  receiptLabel: (reference: string) => string;
   samples: Labels;
   review: ReceiptScope;
 }): ReactElement {
@@ -1903,8 +1903,6 @@ function SavedReceiptComparison({
   const comparable =
     first.window.coverage === second.window.coverage &&
     coverageDateChange(first.window, second.window) === null;
-  const receiptLabel = (reference: string): string =>
-    'رسید شمارهٔ ' + toPersianDigits(String(references.indexOf(reference) + 1));
   function difference(label: string, field: 'premiumMinor' | 'deductibleMinor'): string {
     const delta = BigInt(second.offer[field]) - BigInt(first.offer[field]);
     if (delta === 0n) return `${label} دو رسید برابر است.`;
@@ -2070,6 +2068,7 @@ function ReceiptPairResult({
   comparison,
   saleContext,
   references,
+  recoveredReference,
   samples,
   review,
   refresh,
@@ -2080,11 +2079,17 @@ function ReceiptPairResult({
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
   saleContext?: SaleContext | undefined;
   references: string[];
+  recoveredReference?: string | undefined;
   policyLabel: string;
   check: (selection: ReceiptSelection) => void;
 }): ReactElement {
   const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
+  const receiptLabel = (ref: string): string =>
+    ref === recoveredReference ? 'رسید بازیابی‌شده' : 'رسید شمارهٔ ' + number(ref);
   if (comparison.kind === 'PAIR_RETRY') {
+    const pairLabel = recoveredReference
+      ? comparison.references.map(receiptLabel).join(' با ')
+      : 'رسیدهای شمارهٔ ' + comparison.references.map(number).join(' و ');
     return (
       <>
         <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
@@ -2093,7 +2098,7 @@ function ReceiptPairResult({
           tone="secondary"
           onClick={() => startTransition(() => check(comparison.references))}
         >
-          تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ {comparison.references.map(number).join(' و ')}
+          تلاش دوباره برای مقایسهٔ {pairLabel}
           {policyLabel}
         </Button>
       </>
@@ -2101,7 +2106,7 @@ function ReceiptPairResult({
   }
   const numbered = (receipt: SavedReceipt, reference: string): ReceiptChoice => ({
     receipt,
-    label: `انتخاب رسید شمارهٔ ${number(reference)}`,
+    label: 'انتخاب ' + receiptLabel(reference),
   });
   const saleActions = saleContext && (
     <SaleComparisonActions
@@ -2122,15 +2127,15 @@ function ReceiptPairResult({
     return (
       <>
         <Alert tone="info">
-          فقط رسید شمارهٔ {number(comparison.verified)} تأیید شد. برای مقایسهٔ دو رسید، رسید شمارهٔ{' '}
-          {number(missing)} را دوباره بررسی کنید.
+          فقط {receiptLabel(comparison.verified)} تأیید شد. برای مقایسهٔ دو رسید،{' '}
+          {receiptLabel(missing)} را دوباره بررسی کنید.
         </Alert>
         <Button
           type="button"
           tone="secondary"
           onClick={() => startTransition(() => check('RETRY_MISSING'))}
         >
-          تلاش دوباره برای بررسی رسید شمارهٔ {number(missing)}
+          تلاش دوباره برای بررسی {receiptLabel(missing)}
           {policyLabel}
         </Button>
         <ReadOnlyReceipt
@@ -2147,7 +2152,7 @@ function ReceiptPairResult({
     <>
       <SavedReceiptComparison
         pair={comparison}
-        references={references}
+        receiptLabel={receiptLabel}
         samples={samples}
         review={review}
       />
@@ -2167,6 +2172,7 @@ type EarlierReceiptsProps = ReceiptViewProps & {
 };
 
 type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
+type RecoveredReceipt = { reference: string; receipt: SavedReceipt };
 
 const POLICY_ANCHOR_PREFIX = 'policy-';
 
@@ -2224,7 +2230,7 @@ function SingleEarlierSale(props: EarlierReceiptListProps): ReactElement {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className="cursor-pointer font-medium">رسید قبلی خرید بیمهٔ جدید</summary>
-      {open && <EarlierReceiptList {...props} />}
+      {open && <ReadOnlyReceiptList {...props} />}
     </details>
   );
 }
@@ -2239,7 +2245,7 @@ function EarlierReceiptOptions(props: EarlierReceiptListProps): ReactElement {
         (props.review.renewalPolicyId === null && references.length === 1 ? (
           <SingleEarlierSale {...props} />
         ) : (
-          <EarlierReceiptList {...props} />
+          <ReadOnlyReceiptList {...props} />
         ))}
       <details
         dir="rtl"
@@ -2259,7 +2265,7 @@ function EarlierReceiptOptions(props: EarlierReceiptListProps): ReactElement {
   );
 }
 
-function EarlierReceiptList({
+function ReadOnlyReceiptList({
   review,
   refresh,
   samples,
@@ -2268,8 +2274,15 @@ function EarlierReceiptList({
   pendingReference,
   policyLabel = '',
   references,
-}: EarlierReceiptListProps): ReactElement {
+  recovered,
+}: EarlierReceiptListProps & {
+  recovered?: RecoveredReceipt & { onBack: () => void; saleContext?: SaleContext | undefined };
+}): ReactElement {
   const isActive = useReceiptScopeActive();
+  const renewal = review.renewalPolicyId !== null;
+  // The checked sale is a comparison candidate only for this view. The storage
+  // snapshot must still match the original saved list and pending request exactly.
+  const recoveredReference = renewal ? undefined : recovered?.reference;
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
     async (previous, selection) => {
       if (!selection) return null;
@@ -2277,7 +2290,8 @@ function EarlierReceiptList({
         isActive() && matchesReceiptList(slot, references, pendingReference);
       // Reading an older receipt must never finish recovery or modify saved references.
       async function read(reference: string): Promise<LocalState | null> {
-        if (!references.includes(reference) || !current()) return null;
+        if ((reference !== recoveredReference && !references.includes(reference)) || !current())
+          return null;
         const result = await readReceiptStatus(review, reference);
         if (!current()) return null;
         if (!result || canRetryReceipt(result, reference))
@@ -2292,37 +2306,52 @@ function EarlierReceiptList({
       const result = await read(reference);
       return result && { kind: 'SINGLE', reference, result };
     },
-    null,
+    recovered
+      ? { kind: 'SINGLE', reference: recovered.reference, result: recovered.receipt }
+      : null,
   );
   const single = !busy && lookup?.kind === 'SINGLE' ? lookup : null;
   const result = single?.result;
   const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
-  const renewal = review.renewalPolicyId !== null;
+  const candidates = !recovered || (opened && !renewal) ? references : [];
   const titlePrefix = renewal
     ? 'مشاهدهٔ رسید قبلی تمدید شمارهٔ '
     : 'مشاهدهٔ رسید قبلی خرید بیمهٔ جدید شمارهٔ ';
   return (
-    <div dir="rtl" aria-live="polite" className="mt-3 flex flex-col items-start gap-2">
-      <p className="text-sm">
-        {renewal
-          ? 'این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.'
-          : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
-      </p>
-      {references.map((reference, index) => {
+    <div
+      dir="rtl"
+      aria-live={recovered ? undefined : 'polite'}
+      className="mt-3 flex min-w-0 max-w-full flex-col items-start gap-2"
+    >
+      {!recovered && (
+        <p className="text-sm">
+          {renewal
+            ? 'این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.'
+            : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
+        </p>
+      )}
+      {recovered && candidates.length > 0 && (
+        <p className="text-sm">
+          برای مقایسه با رسید بازیابی‌شده، یک رسید ذخیره‌شده را انتخاب کنید.
+        </p>
+      )}
+      {candidates.map((reference, index) => {
         const number = toPersianDigits(String(index + 1));
         const title = titlePrefix + number;
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex flex-col items-start gap-2">
-            <Button
-              type="button"
-              tone="secondary"
-              disabled={busy}
-              aria-label={title + policyLabel}
-              onClick={() => startTransition(() => check([reference]))}
-            >
-              {title}
-            </Button>
+            {!recovered && (
+              <Button
+                type="button"
+                tone="secondary"
+                disabled={busy}
+                aria-label={title + policyLabel}
+                onClick={() => startTransition(() => check([reference]))}
+              >
+                {title}
+              </Button>
+            )}
             {opened && opened !== reference && (
               <Button
                 type="button"
@@ -2336,26 +2365,42 @@ function EarlierReceiptList({
           </div>
         );
       })}
-      {busy && <p>در حال بررسی رسید قبلی…</p>}
+      {busy && <p>{recovered ? 'در حال بررسی رسیدها…' : 'در حال بررسی رسید قبلی…'}</p>}
       {!busy && lookup && lookup.kind !== 'SINGLE' && (
         <ReceiptPairResult
           comparison={lookup}
           references={references}
+          recoveredReference={recoveredReference}
           review={review}
           refresh={refresh}
           samples={samples}
           renewalHref={renewalHref}
-          check={check}
+          check={(selection) => {
+            if (recovered && !selection) recovered.onBack();
+            else check(selection);
+          }}
           policyLabel={policyLabel}
         />
       )}
       {result?.kind === 'SIMULATED' ? (
-        <ReadOnlyReceipt
-          receipt={result}
-          samples={samples}
-          review={review}
-          renewalHref={renewalHref}
-        />
+        <>
+          <ReadOnlyReceipt
+            receipt={result}
+            samples={samples}
+            review={review}
+            refresh={recovered ? refresh : undefined}
+            renewalHref={renewalHref}
+          />
+          {recovered?.saleContext && !pendingReference && (
+            <SaleComparisonActions
+              review={review}
+              saleContext={recovered.saleContext}
+              references={references}
+              samples={samples}
+              choices={[{ receipt: result, label: 'انتخاب رسید بازیابی‌شده' }]}
+            />
+          )}
+        </>
       ) : result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
@@ -2510,7 +2555,7 @@ function KnownReceipt({
   const isActive = useReceiptScopeActive();
   const renewal = review.renewalPolicyId !== null;
   const fieldLabel = renewal ? 'شناسهٔ پیگیری تمدید' : 'شناسهٔ پیگیری خرید بیمهٔ جدید';
-  const [result, check, pending] = useActionState<SavedReceipt | string | null, string>(
+  const [result, check, pending] = useActionState<RecoveredReceipt | string | null, string>(
     async (_, reference) => {
       if (!isReference(reference)) return fieldLabel + ' معتبر نیست.';
       if (
@@ -2526,7 +2571,7 @@ function KnownReceipt({
       if ((renewal && !review.renewalPolicyId) || !current()) return null;
       const status = await readReceiptStatus(review, reference);
       if (!current()) return null;
-      if (status?.kind === 'SIMULATED') return status;
+      if (status?.kind === 'SIMULATED') return { reference, receipt: status };
       if (status?.kind === 'REFUSED' || status?.kind === 'STATUS_TERMS_CHANGED')
         return reviewMessage(status);
       if (!renewal && status?.kind === 'UNVERIFIED')
@@ -2550,24 +2595,17 @@ function KnownReceipt({
         </p>
       )}
       {result && typeof result !== 'string' ? (
-        <>
-          <ReadOnlyReceipt
-            receipt={result}
-            samples={samples}
-            review={review}
-            refresh={refresh}
-            renewalHref={renewalHref}
-          />
-          {saleContext && !pending && !pendingReference && (
-            <SaleComparisonActions
-              review={review}
-              saleContext={saleContext}
-              references={references}
-              samples={samples}
-              choices={[{ receipt: result, label: 'انتخاب رسید بازیابی‌شده' }]}
-            />
-          )}
-        </>
+        <ReadOnlyReceiptList
+          review={review}
+          samples={samples}
+          refresh={refresh}
+          renewalHref={renewalHref}
+          slot={slot}
+          references={references}
+          pendingReference={pendingReference}
+          policyLabel={policyLabel}
+          recovered={{ ...result, onBack, saleContext: pending ? undefined : saleContext }}
+        />
       ) : (
         <form
           className="flex flex-col items-start gap-2"
