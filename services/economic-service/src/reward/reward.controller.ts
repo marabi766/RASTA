@@ -59,6 +59,7 @@ import {
   assertVisibleRewardRules,
   type OutstandingPurchase,
   type OutstandingSummary,
+  type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   type PurchaseLookup,
   type PurchaseReversalLookup,
@@ -188,6 +189,14 @@ function issuanceDetailResponse(
   };
 }
 
+const MAX_PURCHASE_STATEMENTS = 5;
+const purchaseStatementsRequest = z.strictObject({
+  orderIds: z
+    .array(purchaseStatementRequest.shape.orderId)
+    .min(1)
+    .max(MAX_PURCHASE_STATEMENTS)
+    .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct'),
+});
 const purchaseStatementBody = {
   type: 'object',
   additionalProperties: false,
@@ -859,6 +868,67 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
     return { source: 'FIXTURE', statement: this.rewards.myPurchaseStatement(body.orderId) };
+  }
+
+  @Post('me/purchase/statements')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated purchase points for a batch of orders',
+    description:
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in order, with a null statement for missing, foreign or unseeded postings. Signed point offsets confer no spendable credit.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['orderIds'],
+      properties: {
+        orderIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_STATEMENTS,
+          uniqueItems: true,
+          items: purchaseStatementBody.properties.orderId,
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_STATEMENTS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['orderId', 'statement'],
+            properties: {
+              orderId: purchaseStatementBody.properties.orderId,
+              statement: { ...purchasePointSchema, nullable: true },
+            },
+          },
+        },
+      },
+    },
+  })
+  myPurchaseStatements(
+    @Body(zodPipe(purchaseStatementsRequest)) body: z.infer<typeof purchaseStatementsRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalPurchaseStatementItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myPurchaseStatements(body.orderIds) };
   }
 
   @Post('me/purchase/breakdown')
