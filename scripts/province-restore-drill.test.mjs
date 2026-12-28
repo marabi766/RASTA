@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -2179,9 +2180,14 @@ child.spawnSync = (command, args, options) => {
     fs.writeFileSync(path, JSON.stringify(data));
   }
   const damage = ['change-quote', 'change-po-quantity', 'change-po-price'].find((name) => fs.existsSync(name));
-  if (slot === 'candidate' && damage) {
+  const swapRestoredQuotes = restored && fs.existsSync('swap-restored-quotes');
+  if ((slot === 'candidate' && damage) || swapRestoredQuotes) {
     const path = join('db', 'rasta_procurement');
     const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    if (swapRestoredQuotes) {
+      const [a, b] = data.records;
+      [a[3].amountRial, b[3].amountRial] = [b[3].amountRial, a[3].amountRial];
+    }
     if (damage === 'change-quote') data.records[0][3].amountRial = data.records[1][3].amountRial;
     if (damage === 'change-po-quantity') data.records[1][5].quantity++;
     if (damage === 'change-po-price') {
@@ -2191,6 +2197,10 @@ child.spawnSync = (command, args, options) => {
     fs.writeFileSync(path, JSON.stringify(data));
   }
   const responses = JSON.parse(result.stdout);
+  if (slot === 'candidate' && fs.existsSync('unhealthy-candidate')) {
+    responses[0][1] = 503;
+    result.stdout = JSON.stringify(responses);
+  }
   const [[, status]] = responses;
   if (options.env.DRILL_CANDIDATE === 'exposed') {
     const marker = responses.find(([path]) => path === '/v1/orders')[2];
@@ -2439,38 +2449,47 @@ function verifyExposureProbes(root, damage) {
   ]);
 }
 
-/** @param {import('node:test').TestContext} t @param {import('./province-rollback-drill.mjs').ProvinceFault} [fault] */
-function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', true)) {
+/** @param {import('./province-restore-drill.mjs').RestoreAction} [action] @returns {string[]} */
+function provinceOptions(action) {
+  if (action === undefined) return [];
+  return action === 'planned-rollback'
+    ? ['--province-planned-rollback']
+    : ['--province-fault', action];
+}
+
+/** @param {import('node:test').TestContext} t @param {import('./province-restore-drill.mjs').RestoreAction} [action] */
+function verifySnapshotRollback(t, action, attempt = guardedFixture(t, 'clean', true)) {
   const { execute, bundle, root } = attempt;
-  const { report, operations, status, stderr } = execute(
-    undefined,
-    fault === undefined ? [] : ['--province-fault', fault],
-  );
+  const { report, operations, status, stderr } = execute(undefined, provinceOptions(action));
   assert.equal(status, 0, stderr);
+  assert.equal(report.version, 5);
   assert.equal(report.passed, true);
   assert.equal(report.provinceFailure, undefined);
   assert.equal(report.provinceCheck, undefined);
   const { recovery, disabled } = report.province;
+  const planned = action === 'planned-rollback';
+  const candidate = planned ? recovery.replaced : recovery.rejected;
+  assert.ok(!Object.hasOwn(recovery, planned ? 'rejected' : 'replaced'));
   assert.deepEqual(report.province.restartRecommendation, {
     scope: 'isolated-rehearsal',
     slot: 'previous',
     requiredRestores,
   });
   assert.equal(recovery.revision, revision);
-  assert.equal(recovery.rejected.revision, revision);
+  assert.equal(candidate.revision, revision);
   assert.equal(recovery.profileDigest, JSON.parse(bundle.dumpManifest).profileDigest);
-  assert.notEqual(recovery.rejected.profileDigest, recovery.profileDigest);
+  assert.notEqual(candidate.profileDigest, recovery.profileDigest);
   assert.equal(
-    recovery.rejected.profileDigest,
+    candidate.profileDigest,
     digestProfile({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] }),
   );
   assert.match(recovery.pin, /^[a-f0-9]{64}$/);
-  assert.match(recovery.rejected.pin, /^[a-f0-9]{64}$/);
-  assert.notEqual(recovery.rejected.pin, recovery.pin);
-  const candidateStatus = fault === '503' ? 503 : 200;
+  assert.match(candidate.pin, /^[a-f0-9]{64}$/);
+  assert.notEqual(candidate.pin, recovery.pin);
+  const candidateStatus = action === '503' ? 503 : 200;
   assert.deepEqual(readFileSync(join(root, 'boots'), 'utf8').trim().split('\n'), [
     `previous ${recovery.pin} 200`,
-    `candidate ${recovery.rejected.pin} ${candidateStatus}`,
+    `candidate ${candidate.pin} ${candidateStatus}`,
     `previous ${recovery.pin} 200`,
   ]);
   assert.equal(recovery.dumpManifestSha256, JSON.parse(bundle.restoreManifest).dumpManifestSha256);
@@ -2479,8 +2498,8 @@ function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', t
   assert.deepEqual(recovery.databases, databases);
   assert.equal(report.province.restored, 'previous');
   assert.equal(report.province.candidateStatus, candidateStatus);
-  if (fault === '503') assert.ok(!Object.hasOwn(report.province, 'failedRoute'));
-  else if (fault === 'exposed') {
+  if (action === '503' || planned) assert.ok(!Object.hasOwn(report.province, 'failedRoute'));
+  else if (action === 'exposed') {
     assert.equal(report.province.failedRoute, '/v1/warehouses');
     verifyExposureProbes(root);
   } else assert.equal(report.province.failedRoute, '/v1/rewards/me');
@@ -2493,12 +2512,12 @@ function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', t
     '/v1/rfqs/R1/quotations/mine',
   ]);
   assert.deepEqual(operations.slice(0, created.length + 1), ['up', ...created]);
-  verifyReadbacks(operations, 2);
+  verifyReadbacks(operations, planned ? 3 : 2);
   t.diagnostic(JSON.stringify(recovery));
   return report;
 }
 
-/** @param {string[]} operations @param {1 | 2} passes */
+/** @param {string[]} operations @param {1 | 2 | 3} passes */
 function verifyReadbacks(operations, passes) {
   assert.deepEqual(
     operations.filter((op) => op.startsWith('restore ')),
@@ -2545,6 +2564,117 @@ function verifySnapshotFailure({ report, status, stdout }, phase, database) {
 test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
   verifySnapshotRollback(t);
 });
+
+/** @returns {Promise<typeof import('../apps/web/src/app/platform/province-drill.js').inspectDrillDetails>} */
+async function platformValidator() {
+  // Resolve the web bundler's extensionless import only for this reader.
+  const reader = new URL('../apps/web/src/app/platform/province-drill.ts', import.meta.url);
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === reader.href && specifier === './province-backup')
+        return next('./province-backup.ts', context);
+      return next(specifier, context);
+    },
+  });
+  try {
+    return (await import(reader.href)).inspectDrillDetails;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+test('guarded planned rollback binds the saved report to the platform manifest and both selections', async (t) => {
+  const attempt = guardedFixture(t, 'clean', true);
+  const report = verifySnapshotRollback(t, 'planned-rollback', attempt);
+  const inspectDrillDetails = await platformValidator();
+  const manifestHash = createHash('sha256').update(attempt.bundle.dumpManifest).digest('hex');
+  const source = digestProfile({ provinceId: 'آزمایش', modules });
+  const services = requiredRestores.map(({ service }) => ({ service, label: service }));
+  const inspect = (/** @type {string} */ raw) =>
+    inspectDrillDetails(raw, manifestHash, source, services);
+  const verdict = inspect(readFileSync(join(attempt.root, 'report.json'), 'utf8'));
+  assert.equal(verdict.kind, 'planned');
+  const { province } = report;
+  const { recovery, restartRecommendation } = province;
+  const { replaced } = recovery;
+  assert.equal(verdict.comparePreviousPin(recovery.pin), 'match');
+  assert.equal(verdict.comparePreviousPin(replaced.pin), 'mismatch');
+
+  // Mutate one piece of the writer's actual evidence at a time.
+  const checkProvince = (/** @type {object} */ changes) =>
+    inspect(JSON.stringify({ ...report, province: { ...province, ...changes } })).kind;
+  const checkRecovery = (/** @type {object} */ changes) =>
+    checkProvince({ recovery: { ...recovery, ...changes } });
+  assert.equal(checkRecovery({ replaced: undefined }), 'unverified');
+  assert.equal(checkRecovery({ rejected: replaced }), 'unverified');
+  assert.equal(checkProvince({ restored: 'candidate' }), 'unverified');
+  assert.equal(checkProvince({ failedRoute: '/v1/rewards/me' }), 'unverified');
+  assert.equal(checkProvince({ restartRecommendation: undefined }), 'unverified');
+  assert.equal(inspect(JSON.stringify({ ...report, cleanup: undefined })).kind, 'unverified');
+  assert.equal(checkRecovery({ databases: databases.slice(1) }), 'incomplete');
+  assert.equal(checkRecovery({ dumpManifestSha256: '0'.repeat(64) }), 'mismatch');
+  assert.equal(checkRecovery({ profileDigest: replaced.profileDigest }), 'mismatch');
+  assert.equal(checkRecovery({ replaced: { ...replaced, pin: recovery.pin } }), 'mismatch');
+  assert.equal(checkRecovery({ replaced: { ...replaced, revision: '0'.repeat(40) } }), 'mismatch');
+  const swapped = structuredClone(restartRecommendation);
+  swapped.requiredRestores[0].service = swapped.requiredRestores[1].service;
+  assert.equal(checkProvince({ restartRecommendation: swapped }), 'mismatch');
+});
+
+for (const damage of ['missing tenant', 'wrong revision']) {
+  test(`guarded planned rollback refuses ${damage} before destination setup`, (t) => {
+    const { root, bundle, trusted, execute } = guardedFixture(t, 'clean', true);
+    const snapshot = JSON.parse(bundle.restoreManifest);
+    if (damage === 'missing tenant') snapshot.transactions.rasta_procurement.pop();
+    else snapshot.revision = '0'.repeat(40);
+    writeFileSync(join(trusted, 'restore-manifest.json'), JSON.stringify(snapshot));
+    const result = execute(undefined, provinceOptions('planned-rollback'));
+    verifySnapshotFailure(result, 'preflight');
+    assert.deepEqual(result.operations, []);
+    assert.equal(existsSync(join(root, 'boots')), false);
+  });
+}
+
+for (const damage of [
+  'unhealthy-candidate',
+  'change-quote',
+  'change-po-quantity',
+  'change-restored-build',
+  'swap-restored-quotes',
+]) {
+  test(`guarded planned rollback withholds evidence after ${damage}`, (t) => {
+    const { root, execute } = guardedFixture(t, 'clean', true);
+    writeFileSync(join(root, damage), '');
+    const result = execute(undefined, provinceOptions('planned-rollback'));
+    const selections = readFileSync(join(root, 'boots'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => line.split(' ')[0]);
+    assert.equal(result.report.cleanup.passed, true);
+    if (damage === 'swap-restored-quotes') {
+      assert.deepEqual(selections, ['previous', 'candidate', 'previous']);
+      const read = 'transactions rasta_procurement';
+      assert.equal(result.operations.filter((op) => op === read).length, 3);
+      assert.equal(result.operations.at(-1), read);
+      verifySnapshotFailure(result, 'transaction check', 'rasta_procurement');
+      return;
+    }
+    if (damage === 'change-restored-build') {
+      assert.deepEqual(selections, ['previous', 'candidate', 'previous']);
+      verifyReadbacks(result.operations, 3);
+      verifySnapshotFailure(result, 'recovery verification');
+      return;
+    }
+    assert.deepEqual(selections, ['previous', 'candidate']);
+    if (damage === 'unhealthy-candidate') {
+      verifyReadbacks(result.operations, 1);
+      verifySnapshotFailure(result, 'rollback verification');
+    } else {
+      verifySnapshotFailure(result, 'transaction check', 'rasta_procurement');
+      assert.equal(result.operations.at(-1), 'transactions rasta_procurement');
+    }
+  });
+}
 
 test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', (t) => {
   const interrupted = guardedFixture(t, 'clean', true);
@@ -2707,10 +2837,10 @@ for (const damage of EXPOSURE_DAMAGE) {
   });
 }
 
-for (const fault of ['503', 'exposed']) {
-  test(`guarded CLI refuses explicit ${fault} on unversioned fixtures before setup`, (t) => {
+for (const action of /** @type {const} */ (['503', 'exposed', 'planned-rollback'])) {
+  test(`guarded CLI refuses explicit ${action} on unversioned fixtures before setup`, (t) => {
     const { execute } = guardedFixture(t);
-    const { report, operations, status } = execute(undefined, ['--province-fault', fault]);
+    const { report, operations, status } = execute(undefined, provinceOptions(action));
     assert.equal(status, 1);
     assert.equal(report.passed, false);
     assert.equal(report.province, undefined);
@@ -2725,6 +2855,11 @@ test('guarded CLI rejects malformed fault options without writing a report', (t)
     ['--province-fault', 'good'],
     ['--province-fault', 'private synthetic'],
     ['--province-fault', '503', '--province-fault', 'misrouted'],
+    ['--province-fault', 'planned-rollback'],
+    ['--province-planned-rollback', 'private synthetic'],
+    ['--province-planned-rollback', '--province-planned-rollback'],
+    ['--province-planned-rollback', '--province-fault', 'misrouted'],
+    ['--province-fault', '503', '--province-planned-rollback'],
   ]) {
     const result = invoke(extra);
     assert.ifError(result.error);
@@ -2870,11 +3005,11 @@ test('guarded provincial CLI never regenerates a trusted digest for changed arch
   assert.deepEqual(operations, []);
 });
 
-for (const fault of [undefined, 'exposed']) {
-  test(`guarded snapshot CLI withholds restart on failed cleanup after verified ${fault ?? 'default'} rollback`, (t) => {
+for (const action of /** @type {const} */ ([undefined, 'exposed', 'planned-rollback'])) {
+  test(`guarded snapshot CLI withholds restart on failed cleanup after verified ${action ?? 'default'} rollback`, (t) => {
     const { root, execute } = guardedFixture(t, 'clean', true);
     writeFileSync(join(root, 'leftover'), '');
-    const { report, status } = execute(undefined, fault ? ['--province-fault', fault] : []);
+    const { report, status } = execute(undefined, provinceOptions(action));
     assert.equal(status, 1);
     assert.equal(report.passed, false);
     assert.deepEqual(report.cleanup.leftovers, ['volume']);
@@ -2885,7 +3020,7 @@ for (const fault of [undefined, 'exposed']) {
     );
     assert.deepEqual(report.province.recovery.databases, databases);
     assert.equal(report.province.restartRecommendation, undefined);
-    if (fault === 'exposed') verifyExposureProbes(root);
+    if (action === 'exposed') verifyExposureProbes(root);
   });
 }
 
