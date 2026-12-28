@@ -399,6 +399,57 @@ it('shows purchase points alongside activity grants and keeps the exact cumulati
   ]);
 });
 
+describe('default reward history after a purchase reversal', () => {
+  const purchase = { ...purchaseGrant, points: 10 };
+  const zeroBalance = { ...balance, totalPoints: 0 };
+
+  it('keeps the original ten-point grant visible at a zero balance', async () => {
+    answer({ balance: zeroBalance, rewards: [purchase] });
+    const html = await render();
+    expect(html).toContain('موجودی فعلی امتیازهای من');
+    expect(html).toContain('>۰</dd>');
+    expect(html).toContain('امتیازهای اخیر');
+    expect(html).toContain('امتیاز خرید');
+    expect(html).toContain('>۱۰ امتیاز</strong>');
+    expectNotDisclosed(html, [purchase.id, 'private-', 'ORDER_COMPLETED', 'ORG-A', 'USR-A']);
+  });
+
+  it('shows mixed grants while keeping the remaining activity balance', async () => {
+    answer({ balance: { ...balance, totalPoints: grant.points }, rewards: [grant, purchase] });
+    const html = await render();
+    expect(html).toContain('>۱۵</dd>');
+    expect(html).toContain('ثبت کارکرد');
+    expect(html).toContain('>۱۵ امتیاز</strong>');
+    expect(html).toContain('امتیاز خرید');
+    expect(html).toContain('>۱۰ امتیاز</strong>');
+    expect(html).not.toContain('>۲۵</dd>');
+  });
+
+  it('keeps a reversed purchase beyond the first 25 grants when expanding history', async () => {
+    answer({
+      balance: { ...balance, totalPoints: recentWindow.length * grant.points },
+      rewards: [...recentWindow, { ...purchase, grantedAt: olderGrant.grantedAt }],
+    });
+    const html = await render({ ctx: pageContext(member()), limit: '100' });
+    expect(html).toContain('>۳۷۵</dd>');
+    expect(html.match(/ثبت کارکرد/g)).toHaveLength(recentWindow.length);
+    expect(html).toContain('>۱۰ امتیاز</strong>');
+  });
+
+  it('refreshes the balance and renders the same grant once on replay', async () => {
+    answer({ balance: { ...balance, totalPoints: purchase.points }, rewards: [purchase] });
+    expect(await render()).toContain('>۱۰</dd>');
+    answer({ balance: zeroBalance, rewards: [purchase] });
+    for (const html of [await render(), await render()]) {
+      expect(html).toContain('>۰</dd>');
+      expect(html.match(/>۱۰ امتیاز<\/strong>/g)).toHaveLength(1);
+    }
+    const reads = gateway.mock.calls.filter(([url]) => String(url) === rewardsUrl);
+    expect(reads).toHaveLength(3);
+    for (const [, init] of reads) expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+  });
+});
+
 it.each([
   'UNION_ADMIN',
   'ORGANIZATION_ADMIN',
@@ -503,7 +554,7 @@ it.each([
   { ...olderGrant, organizationId: 'ORG-B' },
   { ...olderGrant, userId: 'USR-B' },
   { ...olderGrant, id: recentWindow[0]?.id },
-  { ...olderGrant, points: balance.totalPoints },
+  { ...olderGrant, points: 0 },
 ])('withholds the entire expanded result when grant 26 is inconsistent (case %#)', async (row) => {
   answer({ balance, rewards: [...recentWindow, row] });
   const html = await render({ ctx: pageContext(member()), limit: '100' });
@@ -5713,9 +5764,9 @@ it('resets missing, stale, repeated or unsupported history choices in the active
 it.each([
   { balance, rewards: [grant, { ...purchaseGrant, userId: 'USR-B' }] },
   { balance, rewards: [grant, { ...purchaseGrant, organizationId: 'ORG-B' }] },
-  { balance: { ...balance, totalPoints: 1214 }, rewards: [grant, purchaseGrant] },
-  { balance: { ...balance, totalPoints: 5 }, rewards: [grant, secondGrant] },
-  { balance: { ...balance, totalPoints: 29 }, rewards: [grant, secondGrant] },
+  { balance: { ...balance, totalPoints: 0 }, rewards: [purchaseGrant, purchaseGrant] },
+  { balance: { ...balance, totalPoints: 0 }, rewards: [{ ...purchaseGrant, points: 0 }] },
+  { balance: { ...balance, totalPoints: 0.5 }, rewards: [purchaseGrant] },
   { balance, rewards: [grant, grant] },
   { balance, rewards: [grant, secondGrant, { ...grant, points: 1 }] },
   { balance, rewards: [{ ...grant, id: undefined }] },
@@ -5756,11 +5807,19 @@ it('uses the switched organization even when the token default still points to t
   expect(await render()).toContain('دریافت امتیازها ممکن نشد');
   const switchedBalance = { ...balance, organizationId: 'ORG-B', totalPoints: 30 };
   const switchedGrants = [grant, secondGrant].map((row) => ({ ...row, organizationId: 'ORG-B' }));
-  answer({ balance: { ...switchedBalance, totalPoints: 29 }, rewards: switchedGrants });
+  answer({ balance: switchedBalance, rewards: [...switchedGrants, purchaseGrant] });
   expect(await render()).toContain('دریافت امتیازها ممکن نشد');
-  answer({ balance: switchedBalance, rewards: switchedGrants }, 200, scored, 200, evaluated);
+  const switchedPurchase = { ...purchaseGrant, organizationId: 'ORG-B' };
+  answer(
+    { balance: switchedBalance, rewards: [...switchedGrants, switchedPurchase] },
+    200,
+    scored,
+    200,
+    evaluated,
+  );
   const switched = await render();
-  expect(switched).toContain('۳۰');
+  expect(switched).toContain('>۳۰</dd>');
+  expect(switched).toContain('امتیاز خرید');
   expect(switched).not.toContain('۱٬۲۳۴');
   expect(switched).toContain('دریافت شاخص مشارکت ممکن نشد');
   expect(switched).not.toContain('مجموع مشارکت');
