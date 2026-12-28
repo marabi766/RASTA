@@ -1,3 +1,4 @@
+import { organizationIdSchema } from '@rasta/contracts';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
@@ -10,7 +11,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { readOrderShipments } from '@/server/inventory';
-import { fetchOfferSuppliers } from '@/server/offer-suppliers';
+import { DIRECTORY_BATCH_SIZE, MAX_PAGES_PER_BATCH } from '@/server/offer-suppliers';
 import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder, type OrderDetail } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
@@ -20,6 +21,7 @@ import { mintReturnSubmission } from '@/server/return-replay';
 import { sellerOfferLinks } from '@/server/seller-offers';
 import {
   RETURNABLE_ORDER_STATUS,
+  RETURN_ORDER_ID_PATTERN,
   canRequestReturn,
   fetchReturnsOfOrder,
   returnCallerOf,
@@ -30,9 +32,11 @@ import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
+import { fetchSuppliers, type SupplierSummary } from '@/server/suppliers';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { canRetrySupplierRead } from '@/app/suppliers/[id]/supplier-read-retry';
 import { supplierOrderOrigin } from '@/app/suppliers/supplier-order-link';
 import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 
@@ -94,6 +98,7 @@ export default async function OrderPage({
   let isBuyer = false;
   let buyerOrder: OrderDetail | undefined;
   let purchaseRewardsHref: string | undefined;
+  let readHref: string | undefined;
   let queueHref = '/orders';
   let queueToken: string | undefined;
   if (result.kind === 'OK') {
@@ -131,6 +136,8 @@ export default async function OrderPage({
       const remainingKnown = available.every((line) => line.available !== null);
       const offerable = mayRequest && remainingKnown;
       const orderPath = `/orders/${encodeURIComponent(order.id)}`;
+      // A fresh GET carries only this party's queue, never a confirmation or submission.
+      readHref = pageHref(session, orderPath, { role: side, ...queue });
       returns = {
         requests,
         remainingUnknown: mayRequest && !remainingKnown,
@@ -163,8 +170,7 @@ export default async function OrderPage({
         binding: submissionBinding(session),
         sessionMaxAgeSeconds: webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
         pageHref: orderPath,
-        // A fresh GET carries only this party's queue, never a confirmation or submission.
-        readHref: pageHref(session, orderPath, { role: side, ...queue }),
+        readHref,
       };
     }
   }
@@ -176,7 +182,7 @@ export default async function OrderPage({
     result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
       : null,
-    buyerOrder ? resolveSupplierPerformance(session, buyerOrder) : undefined,
+    buyerOrder && readHref ? resolveSupplierPerformance(session, buyerOrder, readHref) : undefined,
   ]);
 
   return renderOrderPage(
@@ -214,6 +220,7 @@ const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
 async function resolveSupplierPerformance(
   session: WebSession,
   { id, supplierOrganizationId }: Pick<OrderDetail, 'id' | 'supplierOrganizationId'>,
+  readHref: string,
 ): Promise<OrderDetailScreenProps['supplierPerformance']> {
   const scope = supplierRecordScope(session);
   if (
@@ -224,20 +231,42 @@ async function resolveSupplierPerformance(
     return undefined;
   }
 
-  // Only resolve the seller. The record page checks access to measured performance separately.
-  const suppliers = await fetchOfferSuppliers(session, [supplierOrganizationId]).catch(() => null);
-  const supplier = suppliers?.get(supplierOrganizationId);
-  if (
-    !supplier ||
-    supplier.organizationId !== supplierOrganizationId ||
-    !supplier.displayName.trim() ||
-    !SUPPLIER_SEGMENT.test(supplier.id)
-  ) {
-    return null;
+  if (!organizationIdSchema.safeParse(supplierOrganizationId).success) return { kind: 'UNMATCHED' };
+
+  // The offers map intentionally drops failed batches. Here only a complete directory
+  // read can establish a match, and only the verified order supplies the filter.
+  let supplier: SupplierSummary | undefined;
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES_PER_BATCH; page += 1) {
+    const result = await fetchSuppliers(session, {
+      limit: DIRECTORY_BATCH_SIZE,
+      organizationIds: [supplierOrganizationId],
+      cursor,
+    }).catch(() => undefined);
+    if (result?.kind !== 'OK') {
+      return {
+        kind: 'UNAVAILABLE',
+        retryHref:
+          canRetrySupplierRead(result) && RETURN_ORDER_ID_PATTERN.test(id) ? readHref : undefined,
+      };
+    }
+    for (const entry of result.data.items) {
+      if (entry.organizationId !== supplierOrganizationId) continue;
+      if (supplier) return { kind: 'UNAVAILABLE' };
+      supplier = entry;
+    }
+    if (!result.data.hasMore) break;
+    if (!result.data.nextCursor || page + 1 === MAX_PAGES_PER_BATCH) return { kind: 'UNAVAILABLE' };
+    cursor = result.data.nextCursor;
+  }
+
+  if (!supplier?.displayName.trim() || !SUPPLIER_SEGMENT.test(supplier.id)) {
+    return { kind: 'UNMATCHED' };
   }
   const path = supplierRecordHref(scope, supplier);
-  if (!path) return null;
+  if (!path) return { kind: 'UNMATCHED' };
   return {
+    kind: 'MATCHED',
     name: supplier.displayName,
     href: contextHref(
       pageContext(session),

@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 
 import { formatMoney } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import type { OrderCommand, OrderListRole } from '@/lib/order-fields';
+import { ORDER_PLACED, type OrderCommand, type OrderListRole } from '@/lib/order-fields';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { offerStampField } from '@/lib/place-order-fields';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
@@ -942,6 +942,9 @@ describe('supplier performance from buyer orders', () => {
   const backName = { name: 'بازگشت به سفارش خرید' };
   const directoryName = { name: 'بازگشت به فهرست تأمین‌کنندگان' };
   const unavailable = 'پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.';
+  const lookupFailure = 'دریافت اطلاعات تأمین‌کنندهٔ سفارش ممکن نشد.';
+  const retryName = { name: 'تلاش دوباره برای دریافت اطلاعات تأمین‌کننده' };
+  const queue = { role: 'BUYER', status: 'CONFIRMED', cursor: 'ORD_PREV' };
   const directory = '/v1/suppliers?limit=200&organizationId=ORG-SELLER';
   const supplierPath = `/v1/suppliers/${seller.id}`;
   const orderPath = `/v1/orders/${ORDER_ID}`;
@@ -957,7 +960,7 @@ describe('supplier performance from buyer orders', () => {
   });
 
   async function openOrder(
-    result: readonly SupplierSummary[] | GatewayRequestError,
+    result: readonly SupplierSummary[] | Error | ((path: string) => unknown),
     viewer = buyer,
     current = order,
     target = new URL(
@@ -971,15 +974,19 @@ describe('supplier performance from buyer orders', () => {
   ): Promise<void> {
     jest.mocked(currentSession).mockResolvedValue(viewer);
     gateway.mockReset().mockImplementation(async ({ path }) => {
-      if (path === orderPath) return { data: current, correlationId: 'order' };
+      if (path === `/v1/orders/${encodeURIComponent(current.id)}`)
+        return { data: current, correlationId: 'order' };
       if (path.startsWith('/v1/returns?'))
         return { data: { items: [], nextCursor: null }, correlationId: 'returns' };
       if (path === '/v1/wallets/provider/disclosure')
         return { data: { simulated: true }, correlationId: 'disclosure' };
-      if (path === directory) {
-        if (result instanceof GatewayRequestError) throw result;
+      if (path === directory || path.startsWith(`${directory}&cursor=`)) {
+        if (result instanceof Error) throw result;
         return {
-          data: { items: result, nextCursor: null, hasMore: false },
+          data:
+            typeof result === 'function'
+              ? result(path)
+              : { items: result, nextCursor: null, hasMore: false },
           correlationId: 'directory',
         };
       }
@@ -992,6 +999,42 @@ describe('supplier performance from buyer orders', () => {
     render(<>{(page.props as { children: ReactNode }).children}</>);
     expect(gateway.mock.calls.every(([request]) => (request.method ?? 'GET') === 'GET')).toBe(true);
     expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(issueOrderCommand).not.toHaveBeenCalled();
+  }
+
+  async function supplierRetryTarget(): Promise<URL> {
+    const path = `/orders/${ORDER_ID}`;
+    const source = flashHref(buyer, path, ORDER_ID, ORDER_PLACED, {
+      ...queue,
+      [SUBMISSION_FIELD]: mintSubmissionId(buyer),
+      [CSRF_FIELD]: 'untrusted',
+      orderQueue: 'untrusted',
+      supplierId: foreign.id,
+      supplierOrganizationId: foreign.organizationId,
+      returnTo: '//foreign.test',
+    });
+    await openOrder(
+      new GatewayRequestError(503, 'directory-down'),
+      buyer,
+      order,
+      new URL(source, 'http://portal.test'),
+    );
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(document.body).toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).toHaveTextContent('حالت نمایشی');
+    expect(document.body).toHaveTextContent('سفارش ثبت شد.');
+    expect(screen.getByText(lookupFailure)).toBeVisible();
+    expect(screen.queryByText(unavailable)).toBeNull();
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(document.body).not.toHaveTextContent('directory-down');
+    const retry = screen.getByRole('link', retryName);
+    expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(retry.closest('form')).toBeNull();
+    expect(href(retry)).toBe(pageHref(buyer, path, queue));
+    const target = new URL(href(retry), 'http://portal.test');
+    cleanup();
+    return target;
   }
 
   async function performanceTarget(): Promise<URL> {
@@ -1038,8 +1081,15 @@ describe('supplier performance from buyer orders', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
 
-  it('returns to the verified buyer order even when measured performance is unavailable', async () => {
-    await openOrder([foreign, seller]);
+  it('retries the verified buyer order and links only its seller even without measured performance', async () => {
+    await openOrder([foreign, seller], buyer, order, await supplierRetryTarget());
+    expect(gateway.mock.calls[0][0].path).toBe(orderPath);
+    expect(backToQueue()).toBe(pageHref(buyer, '/orders', queue));
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+    expect(screen.queryByText(lookupFailure)).toBeNull();
+    expect(document.body).not.toHaveTextContent('سفارش ثبت شد.');
+    expect(document.body).toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).toHaveTextContent('حالت نمایشی');
     expect(supplierReads().map((request) => request.path)).toEqual([directory]);
     expect(credentialHeaders(supplierReads()[0].credential)).toEqual({
       authorization: `Bearer ${buyer.accessToken}`,
@@ -1150,17 +1200,104 @@ describe('supplier performance from buyer orders', () => {
     expect(screen.getByRole('link', directoryName)).toHaveAttribute('href', '/suppliers');
   });
 
+  it('does not link a foreign result or offer another retry after a complete read', async () => {
+    await openOrder([foreign], buyer, order, await supplierRetryTarget());
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(backToQueue()).toBe(pageHref(buyer, '/orders', queue));
+    expect(screen.getByText(unavailable)).toBeVisible();
+    expect(screen.queryByText(lookupFailure)).toBeNull();
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+  });
+
+  it('rechecks record access after the buyer loses its platform role', async () => {
+    await openOrder([seller], scopedBuyer, order, await supplierRetryTarget());
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(supplierReads()).toEqual([]);
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(screen.queryByText(lookupFailure)).toBeNull();
+    expect(screen.queryByText(unavailable)).toBeNull();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+  });
+
+  it('rejects a buyer retry in the seller organization before any read', async () => {
+    await openOrder([seller], sellerViewer, order, await supplierRetryTarget());
+    expect(gateway).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent(ORDER_ID);
+    expect(document.body).not.toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+  });
+
+  it('withholds partial results and permits a fresh order GET on rate limiting', async () => {
+    await openOrder((path) => {
+      if (path === directory) return { items: [seller], nextCursor: 'SUP_NEXT', hasMore: true };
+      throw new GatewayRequestError(429, 'rate-limit');
+    });
+    expect(supplierReads().map((request) => request.path)).toEqual([
+      directory,
+      `${directory}&cursor=SUP_NEXT`,
+    ]);
+    expect(screen.getByText(lookupFailure)).toBeVisible();
+    expect(screen.getByRole('link', retryName)).toHaveAttribute(
+      'href',
+      pageHref(buyer, `/orders/${ORDER_ID}`, { role: 'BUYER' }),
+    );
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+  });
+
+  it.each([
+    ['unauthenticated', new GatewayRequestError(401, 'private')],
+    ['forbidden', new GatewayRequestError(403, 'private')],
+    ['not found', new GatewayRequestError(404, 'private')],
+    ['unexpected error', new Error('private')],
+    ['malformed response', () => ({ items: [seller], nextCursor: null })],
+    ['missing continuation', () => ({ items: [seller], nextCursor: null, hasMore: true })],
+    ['exhausted page bound', () => ({ items: [foreign], nextCursor: 'SUP_NEXT', hasMore: true })],
+    ['ambiguous seller', [seller, { ...seller, id: 'SUP_10' }]],
+  ] as const)('fails closed without a retry on %s', async (_case, result) => {
+    await openOrder(result);
+    expect(supplierReads().length).toBeLessThanOrEqual(2);
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(screen.getByText(lookupFailure)).toBeVisible();
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(document.body).not.toHaveTextContent('private');
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+  });
+
+  it('never sends a malformed seller organization to the directory', async () => {
+    await openOrder([seller], buyer, { ...order, supplierOrganizationId: 'ORG-SELLER&limit=1' });
+    expect(supplierReads()).toEqual([]);
+    expect(screen.getByText(unavailable)).toBeVisible();
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+  });
+
+  it('does not create a retry URL for a noncanonical order ID', async () => {
+    const invalid = { ...order, id: 'ORD_INVALID' };
+    const target = new URL(
+      pageHref(buyer, `/orders/${invalid.id}`, { role: 'BUYER' }),
+      'http://portal.test',
+    );
+    await openOrder(new GatewayRequestError(503, 'directory-down'), buyer, invalid, target);
+    expect(screen.getByText(lookupFailure)).toBeVisible();
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+  });
+
   it.each([
     ['missing', []],
-    ['foreign organization', [foreign]],
     ['organization ID in place of a record ID', [{ ...seller, id: seller.organizationId }]],
     ['unsafe record path', [{ ...seller, id: 'SUP_9/../SUP_8' }]],
     ['empty name', [{ ...seller, displayName: ' ' }]],
-    ['lookup failure', new GatewayRequestError(503, 'directory-down')],
   ] as const)('keeps the order and disclosure available on %s', async (_case, result) => {
     await openOrder(result);
     expect(supplierReads().map((request) => request.path)).toEqual([directory]);
     expect(screen.getByText(unavailable)).toBeVisible();
+    expect(screen.queryByText(lookupFailure)).toBeNull();
+    expect(screen.queryByRole('link', retryName)).not.toBeInTheDocument();
     expect(screen.queryByRole('link', linkName)).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent(seller.displayName);
     expect(document.body).not.toHaveTextContent(foreign.displayName);

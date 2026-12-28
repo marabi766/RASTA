@@ -146,8 +146,11 @@ export interface OrderDetailScreenProps {
   };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
-  /** Omitted without record access, null when the directory could not resolve the seller. */
-  readonly supplierPerformance?: { readonly name: string; readonly href: string } | null;
+  /** Omitted when the buyer cannot access supplier records. */
+  readonly supplierPerformance?:
+    | { readonly kind: 'MATCHED'; readonly name: string; readonly href: string }
+    | { readonly kind: 'UNMATCHED' }
+    | { readonly kind: 'UNAVAILABLE'; readonly retryHref?: string };
   readonly purchaseRewardsHref?: string;
   readonly finance?: OrderFinance | null;
   readonly shipments?: OrderShipments | null;
@@ -617,7 +620,7 @@ export function OrderDetailScreen({
 
         {isBuyer && supplierPerformance !== undefined && (
           <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-            {supplierPerformance ? (
+            {supplierPerformance.kind === 'MATCHED' && (
               <>
                 <p className="min-w-0 wrap-anywhere">
                   تأمین‌کنندهٔ سفارش: <IsolatedText>{supplierPerformance.name}</IsolatedText>
@@ -630,8 +633,23 @@ export function OrderDetailScreen({
                   بخش عملکرد تأمین‌کننده
                 </ButtonLink>
               </>
-            ) : (
+            )}
+            {supplierPerformance.kind === 'UNMATCHED' && (
               <p className="text-content-muted">پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.</p>
+            )}
+            {supplierPerformance.kind === 'UNAVAILABLE' && (
+              <>
+                <p className="text-content-muted">دریافت اطلاعات تأمین‌کنندهٔ سفارش ممکن نشد.</p>
+                {supplierPerformance.retryHref && (
+                  <ButtonLink
+                    href={supplierPerformance.retryHref}
+                    tone="quiet"
+                    referrerPolicy="no-referrer"
+                  >
+                    تلاش دوباره برای دریافت اطلاعات تأمین‌کننده
+                  </ButtonLink>
+                )}
+              </>
             )}
           </div>
         )}
