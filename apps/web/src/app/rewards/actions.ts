@@ -7,10 +7,12 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
+  fetchMyIssuanceRevocations,
   readPurchaseHistory,
   type HistoryReadFailure,
   type PurchaseHistoryResult,
   type IssuanceLookupResult,
+  type IssuanceRevocationsResult,
   lookupHistoryPurchase,
   lookupIssuance,
   lookupPurchase,
@@ -77,6 +79,30 @@ export async function submitPurchaseReversalLookup(
   )
     return { kind: 'invalid' };
   return lookupPurchaseReversal(session, form.get('reversalId'));
+}
+
+export type IssuanceRevocationsActionResult =
+  IssuanceRevocationsResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const revocationFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'issuanceScope', 'revocationPage']);
+
+export async function submitIssuanceRevocations(
+  form: FormData,
+): Promise<IssuanceRevocationsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !boundLookupForm(session, form) ||
+    form.getAll('issuanceScope').length !== 1 ||
+    form.getAll('revocationPage').length > 1 ||
+    Array.from(form.keys()).some((field) => !revocationFields.has(field))
+  )
+    return { kind: 'forbidden' };
+  return fetchMyIssuanceRevocations(
+    session,
+    form.get('issuanceScope'),
+    form.get('revocationPage') ?? undefined,
+  );
 }
 
 export type IssuanceLookupActionResult =

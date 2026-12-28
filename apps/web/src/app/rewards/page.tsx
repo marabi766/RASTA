@@ -54,6 +54,7 @@ import {
   TopBar,
 } from '@/ui';
 import { IssuanceLookup } from './IssuanceLookup';
+import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
@@ -1725,6 +1726,13 @@ export default async function RewardsPage({
                 }))}
                 refreshHref={refreshHref}
               >
+                {lookupRead && (
+                  <IssuanceRevocations
+                    scope={lookupRead.scope}
+                    csrf={session.csrfToken}
+                    submission={mintSubmissionId(session)}
+                  />
+                )}
                 {lookupRead && (
                   <IssuanceLookup
                     key={lookupRead.readId}

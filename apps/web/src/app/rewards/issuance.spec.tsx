@@ -6,13 +6,13 @@ import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { fetchMyIssuance, type IssuanceHistory } from '@/server/rewards';
+import { fetchMyIssuance, type IssuanceHistory, issuanceRefresh } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
-import { submitIssuanceLookup } from './actions';
+import { submitIssuanceRevocations, submitIssuanceLookup } from './actions';
 import {
   rewardsUrl,
   issuanceUrl,
@@ -32,12 +32,15 @@ import {
   cappedRetainedPageUrl,
   compensatedPageUrl,
   emptyStatement,
+  firstRevocations,
   issuancePageUrl,
   issuanceResponse,
   issuedBreakdown,
+  lastRevocations,
   preAwardRevocation,
   retainedPageUrl,
   reversedBreakdown,
+  revocationsUrl,
   stubReads,
 } from './__tests__/issuance-history.fixture';
 import RewardsPage from './page';
@@ -430,6 +433,9 @@ it.each([400, 401, 403, 404, 408, 429, 502, 503, 504])(
         : 'دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد',
     );
     expect(html.includes('name="issuanceReference"')).toBe(
+      [408, 429, 502, 503, 504].includes(status),
+    );
+    expect(html.includes('نمایش ابطال‌ها بدون شناسهٔ صدور')).toBe(
       [408, 429, 502, 503, 504].includes(status),
     );
     expect(html).not.toMatch(/هنوز امتیازی برای صدور|جمع امتیازهای صدور|۱۴٬۳۴۶/);
@@ -841,6 +847,185 @@ async function awardReference(session = member()): Promise<string> {
   if (result.kind !== 'found') throw new Error('Expected issuance match');
   return result.recheckRef;
 }
+
+describe('personal pre-award revocation pages', () => {
+  const session = member();
+  const row = lastRevocations.revocations[0]!;
+  function formFor(reader = session, page?: string): FormData {
+    const binding = issuanceRefresh(reader, {
+      kind: 'UNAVAILABLE',
+      status: 503,
+      correlationId: 'test',
+    });
+    if (!binding) throw new Error('Missing issuance read binding');
+    const form = new FormData();
+    form.set(CSRF_FIELD, reader.csrfToken);
+    form.set(SUBMISSION_FIELD, mintSubmissionId(reader));
+    form.set('issuanceScope', binding.scope);
+    if (page !== undefined) form.set('revocationPage', page);
+    return form;
+  }
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+  });
+
+  async function firstPage(): Promise<{ nextPage: string; ref: string }> {
+    gateway.mockResolvedValueOnce(Response.json(firstRevocations));
+    const result = await submitIssuanceRevocations(formFor());
+    if (result.kind !== 'found' || !result.nextPage) throw new Error('Expected another page');
+    expect(result.revocations).toHaveLength(25);
+    return { nextPage: result.nextPage, ref: result.revocations[0]!.recheckRef };
+  }
+
+  it('uses the authorized owner cursor and exposes only sealed references, never credit or identity', async () => {
+    const { nextPage, ref } = await firstPage();
+    gateway.mockResolvedValueOnce(Response.json(lastRevocations));
+    const last = await submitIssuanceRevocations(formFor(session, nextPage));
+    expect(last).toStrictEqual({
+      kind: 'found',
+      revocations: [{ recheckRef: expect.any(String) }],
+    });
+    if (last.kind !== 'found') throw new Error('Expected last page');
+    const lastRef = last.revocations[0]!.recheckRef;
+    for (const token of [ref, nextPage, lastRef]) {
+      expectNotDisclosed(Buffer.from(token.split('.')[0]!, 'base64url').toString(), [
+        'private-pre-award',
+        'ORG-A',
+        'USR-TEST',
+        'REVOKED_BEFORE_AWARD',
+        'addedPoints',
+      ]);
+    }
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      revocationsUrl,
+      revocationsUrl + '&cursor=' + firstRevocations.nextCursor,
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    gateway.mockClear();
+    gateway
+      .mockResolvedValueOnce(Response.json(emptyStatement))
+      .mockResolvedValueOnce(Response.json(preAwardRevocation));
+    expect(await submitIssuanceLookup(recheckForm(lastRef))).toStrictEqual({
+      kind: 'revokedBeforeAward',
+      recheckRef: expect.any(String),
+    });
+    expectStatements(session, [row.issuanceId, { revocation: row.issuanceId }]);
+  });
+
+  it('refuses another tenant, actor or login even with valid new form credentials and identical subject', async () => {
+    const { nextPage, ref } = await firstPage();
+    const original = formFor();
+    gateway.mockClear();
+    for (const reader of [
+      member('ORG-B'),
+      { ...session, issuedAt: session.issuedAt + 1 },
+      {
+        ...session,
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+          sub: 'subject',
+          rasta_uid: 'USR-OTHER',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(reader);
+      expect(await submitIssuanceRevocations(original)).toStrictEqual({ kind: 'forbidden' });
+      expect(await submitIssuanceRevocations(formFor(reader, nextPage))).toStrictEqual({
+        kind: 'stale',
+      });
+      expect(await submitIssuanceLookup(recheckForm(ref, reader))).toStrictEqual({
+        kind: 'forbidden',
+      });
+    }
+    jest.mocked(currentSession).mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
+    expect(await submitIssuanceRevocations(original)).toStrictEqual({ kind: 'forbidden' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects duplicate inputs, unbound forms, client owners, raw cursors and cross-purpose tokens locally', async () => {
+    const { nextPage, ref } = await firstPage();
+    gateway.mockClear();
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD, 'issuanceScope', 'revocationPage']) {
+      const form = formFor(session, nextPage);
+      form.append(field, String(form.get(field)));
+      expect(await submitIssuanceRevocations(form)).toStrictEqual({ kind: 'forbidden' });
+    }
+    for (const field of [
+      CSRF_FIELD,
+      SUBMISSION_FIELD,
+      'issuanceScope',
+      'organizationId',
+      'userId',
+      'cursor',
+      'limit',
+    ]) {
+      const form = formFor();
+      form.set(field, 'other');
+      expect(await submitIssuanceRevocations(form)).toStrictEqual({ kind: 'forbidden' });
+    }
+    for (const page of [ref, firstRevocations.nextCursor, nextPage + 'x', '']) {
+      expect(await submitIssuanceRevocations(formFor(session, page))).toStrictEqual({
+        kind: 'stale',
+      });
+    }
+    expect(await submitIssuanceLookup(recheckForm(nextPage))).toStrictEqual({ kind: 'forbidden' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)(
+    'refuses %s without an owner read',
+    async (reason) => {
+      jest.mocked(currentSession).mockResolvedValue(null);
+      jest.mocked(missingSessionReason).mockResolvedValue(reason);
+      expect(await submitIssuanceRevocations(formFor())).toStrictEqual({ kind: 'REFUSED', reason });
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([401, 403, 404, 429, 503])(
+    'does not turn a %i response into an empty list',
+    async (status) => {
+      gateway.mockResolvedValueOnce(Response.json(lastRevocations, { status }));
+      expect(await submitIssuanceRevocations(formFor())).toStrictEqual({
+        kind: [401, 403, 404].includes(status) ? 'forbidden' : 'unavailable',
+      });
+    },
+  );
+
+  it.each([
+    { ...lastRevocations, source: 'LIVE' },
+    { ...lastRevocations, userId: 'other' },
+    { ...lastRevocations, summary },
+    { ...lastRevocations, revocations: [{ ...row, amountRial: '990001' }] },
+    { ...lastRevocations, revocations: [{ ...row, status: 'COMPENSATED' }] },
+    { ...lastRevocations, revocations: [{ ...row, addedPoints: '1' }] },
+    { ...lastRevocations, revocations: [{ ...row, addedPoints: 0 }] },
+    { ...lastRevocations, revocations: [{ ...row, issuanceId: 'invalid/id' }] },
+    { ...lastRevocations, revocations: [row, row] },
+    { ...lastRevocations, revocations: [...firstRevocations.revocations, row] },
+    { ...lastRevocations, nextCursor: row.issuanceId },
+    { ...firstRevocations, nextCursor: row.issuanceId },
+  ])('withholds malformed, nonzero or unrelated evidence (case %#)', async (data) => {
+    gateway.mockResolvedValueOnce(Response.json(data));
+    expect(await submitIssuanceRevocations(formFor())).toStrictEqual({ kind: 'malformed' });
+  });
+
+  it('rejects empty or repeated continuations instead of accepting a broken page boundary', async () => {
+    const { nextPage } = await firstPage();
+    for (const data of [firstRevocations, { source: 'FIXTURE', revocations: [] }]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      expect(await submitIssuanceRevocations(formFor(session, nextPage))).toStrictEqual({
+        kind: 'malformed',
+      });
+    }
+  });
+});
 
 it('returns only a session-bound recheck for a retained pre-award revocation', async () => {
   const session = member();

@@ -369,14 +369,13 @@ const issuanceBreakdown = z
 
 export type IssuanceBreakdown = z.infer<typeof issuanceBreakdown>;
 
+const preAwardRevocation = z.strictObject({
+  status: z.literal('REVOKED_BEFORE_AWARD'),
+  addedPoints: z.literal('0'),
+});
 const issuanceRevocation = z.strictObject({
   source: z.literal('FIXTURE'),
-  revocation: z
-    .strictObject({
-      status: z.literal('REVOKED_BEFORE_AWARD'),
-      addedPoints: z.literal('0'),
-    })
-    .nullable(),
+  revocation: preAwardRevocation.nullable(),
 });
 
 const originalPosting = z.strictObject({
@@ -385,6 +384,21 @@ const originalPosting = z.strictObject({
 });
 
 const issuanceLimit = 25;
+const issuanceRevocations = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    revocations: z
+      .array(preAwardRevocation.extend({ issuanceId: issuanceReference }))
+      .max(issuanceLimit),
+    nextCursor: issuanceReference.optional(),
+  })
+  .refine(({ revocations, nextCursor }) => {
+    const ids = revocations.map(({ issuanceId }) => issuanceId);
+    return (
+      new Set(ids).size === ids.length &&
+      (!nextCursor || (ids.length === issuanceLimit && nextCursor === ids.at(-1)))
+    );
+  });
 const issuanceOrder = 'desc';
 // An older link resumed in the opposite direction would revisit the same awards.
 const issuancePagePurpose = 'reward-personal-issuance-page-' + issuanceOrder;
@@ -739,6 +753,62 @@ function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: stri
     webServerEnv().WEB_SESSION_SECRET,
   );
   return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
+}
+
+export type IssuanceRevocationsResult =
+  | { kind: 'found'; revocations: { recheckRef: string }[]; nextPage?: string }
+  | { kind: 'forbidden' | 'stale' | 'unavailable' | 'malformed' };
+
+export async function fetchMyIssuanceRevocations(
+  session: WebSession,
+  scope: unknown,
+  page?: unknown,
+): Promise<IssuanceRevocationsResult> {
+  const owner = issuanceOwner(session);
+  // Even the first read must still belong to the actor and login that opened this view.
+  if (!owner || scope !== issuanceScope(session, owner)) return { kind: 'forbidden' };
+  const purpose = 'reward-personal-issuance-revocations-' + scope;
+  const secret = webServerEnv().WEB_SESSION_SECRET;
+  const query = new URLSearchParams({ limit: String(issuanceLimit) });
+  let cursor: string | undefined;
+  if (page !== undefined) {
+    const link = verifyPayload(session, purpose, page, comparisonReference);
+    const position =
+      link && open(link.sealed, secret, z.strictObject({ cursor: issuanceReference }));
+    if (!position) return { kind: 'stale' };
+    cursor = position.cursor;
+    query.set('cursor', cursor);
+  }
+
+  // The owner retains these in first-retention order, independently of grant filters and totals.
+  const result = await readFromGateway(
+    session,
+    issuancePath + '/revocations?' + query.toString(),
+    issuanceRevocations.refine(
+      ({ revocations }) =>
+        !cursor ||
+        (revocations.length > 0 && revocations.every(({ issuanceId }) => issuanceId !== cursor)),
+    ),
+  );
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind === 'UNAVAILABLE' && result.status === 400 && cursor) return { kind: 'stale' };
+  if (result.kind === 'MALFORMED') return { kind: 'malformed' };
+  if (result.kind !== 'OK') return { kind: 'unavailable' };
+  const { revocations, nextCursor } = result.data;
+  return {
+    kind: 'found',
+    revocations: revocations.map(({ issuanceId }) => ({
+      recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId),
+    })),
+    ...(nextCursor && {
+      nextPage: signPayload(
+        session,
+        purpose,
+        { sealed: seal({ cursor: nextCursor }, secret) },
+        issuanceRecheckSeconds,
+      ),
+    }),
+  };
 }
 
 export type IssuanceLookupResult =

@@ -22,6 +22,19 @@ export const preAwardRevocation = {
   source: 'FIXTURE',
   revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
 };
+export const revocationsUrl = issuanceUrl + '/revocations?limit=25';
+export const firstRevocations = {
+  source: 'FIXTURE',
+  revocations: Array.from({ length: 25 }, (_, index) => ({
+    issuanceId: 'private-pre-award-' + (index + 1),
+    ...preAwardRevocation.revocation,
+  })),
+  nextCursor: 'private-pre-award-25',
+};
+export const lastRevocations = {
+  source: 'FIXTURE',
+  revocations: [{ issuanceId: 'private-pre-award-26', ...preAwardRevocation.revocation }],
+};
 
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 

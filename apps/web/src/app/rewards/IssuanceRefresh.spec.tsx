@@ -22,11 +22,14 @@ import {
   cappedCompensatedPageUrl,
   cappedRetainedPageUrl,
   emptyStatement,
+  firstRevocations,
   issuancePageUrl,
   issuedBreakdown,
+  lastRevocations,
   preAwardRevocation,
   retainedPageUrl,
   reversedBreakdown,
+  revocationsUrl,
   stubReads,
 } from './__tests__/issuance-history.fixture';
 import { IssuanceRefresh } from './IssuanceRefresh';
@@ -100,6 +103,195 @@ async function page(
 function issuanceRegion(): HTMLElement {
   return screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
 }
+
+function revocationsRegion(): HTMLElement {
+  return screen.getByRole('region', { name: 'ابطال‌های پیش از ثبت امتیاز صدور' });
+}
+
+const openRevocations = { name: 'نمایش ابطال‌ها بدون شناسهٔ صدور' };
+const recheckFirst = { name: 'بررسی دوبارهٔ ابطال ۱' };
+
+it('discovers pre-award revocations without grants or a reference and privately retries both source reads', async () => {
+  const view = render(await page(empty));
+  const list = within(revocationsRegion());
+  expect(revocationsRegion()).toHaveAttribute('dir', 'rtl');
+  expect(gateway.mock.calls.some(([url]) => String(url).startsWith(revocationsUrl))).toBe(false);
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(lastRevocations))
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockResolvedValueOnce(json(emptyStatement))
+    .mockResolvedValueOnce(json(preAwardRevocation));
+  fireEvent.click(list.getByRole('button', openRevocations));
+  const row = await list.findByRole('listitem');
+  expect(row).toHaveTextContent('ابطال ۱ · امتیاز افزوده‌شده ۰');
+  expect(row).not.toHaveTextContent(/تأیید شده است|اصلاح بابت ابطال/);
+  fireEvent.click(list.getByRole('button', recheckFirst));
+  expect(await list.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+  expect(list.queryByRole('link')).toBeNull();
+  fireEvent.click(list.getByRole('button', recheckFirst));
+  expect(await within(row).findByRole('status')).toHaveTextContent(
+    /پیش از ثبت امتیاز صدور تأیید شده است.*هیچ امتیازی اضافه نشده است/,
+  );
+  expect(nonStandardSpelling(revocationsRegion().innerHTML)).toBeNull();
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    revocationsUrl,
+    issuanceUrl + '/breakdown',
+    issuanceUrl + '/revocation',
+    issuanceUrl + '/breakdown',
+    issuanceUrl + '/revocation',
+  ]);
+  for (const [, init] of gateway.mock.calls.slice(1)) {
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: lastRevocations.revocations[0]!.issuanceId }),
+    });
+  }
+  expect(view.container.innerHTML + window.location.href).not.toMatch(
+    /private-pre-award|recheckRef|revocationPage|REVOKED_BEFORE_AWARD|addedPoints/,
+  );
+  expect(mockReplace).not.toHaveBeenCalled();
+  expect(mockRefresh).not.toHaveBeenCalled();
+  gateway.mockResolvedValueOnce(json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }));
+  fireEvent.click(list.getByRole('button', recheckFirst));
+  expect(await list.findByRole('alert')).toHaveTextContent('دسترسی به فهرست ابطال‌ها تأیید نشد');
+  expect(list.queryByRole('list')).toBeNull();
+  expect(list.queryByRole('button')).toBeNull();
+  expect(revocationsRegion()).not.toHaveTextContent('هیچ امتیازی اضافه نشده است');
+});
+
+it('shows an authoritative compensated award separately when a listed revocation is rechecked', async () => {
+  render(await page(fixture, member(), 200, 'all'));
+  const list = within(revocationsRegion());
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(lastRevocations))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }));
+  fireEvent.click(list.getByRole('button', openRevocations));
+  const row = await list.findByRole('listitem');
+  fireEvent.click(list.getByRole('button', recheckFirst));
+  expect(await within(row).findByRole('status')).toHaveTextContent(
+    /بررسی تازهٔ ردیف ۱.*سابقهٔ ثبت امتیاز.*اصلاح بابت ابطال−۲٬۰۰۱/,
+  );
+  expect(row).not.toHaveTextContent(/امتیاز افزوده‌شده ۰|پیش از ثبت امتیاز صدور تأیید شده است/);
+  expect(issuanceRegion()).toHaveTextContent(/۱۴٬۳۴۶.*−۲٬۰۰۱.*۱۲٬۳۴۵.*صدور ۲ \(باطل‌شده\)/);
+  expect(changedAwards()).toBeNull();
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    revocationsUrl,
+    issuanceUrl + '/breakdown',
+  ]);
+});
+
+it('retries the same private page, rereads previous rows and preserves the grant and compensation totals', async () => {
+  render(await page(fixture, member(), 200, 'all'));
+  const list = within(revocationsRegion());
+  const totals = /۱۴٬۳۴۶.*−۲٬۰۰۱.*۱۲٬۳۴۵.*صدور ۲ \(باطل‌شده\)/;
+  expect(issuanceRegion()).toHaveTextContent(totals);
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(firstRevocations))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockResolvedValueOnce(json(lastRevocations))
+    .mockResolvedValueOnce(json(firstRevocations))
+    .mockResolvedValueOnce(json({}, { status: 400 }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', revocations: [] }));
+  fireEvent.click(list.getByRole('button', openRevocations));
+  const next = { name: 'صفحهٔ بعدی ابطال‌ها' };
+  fireEvent.click(await list.findByRole('button', next));
+  expect(await list.findByRole('alert')).toHaveTextContent('دریافت فهرست ابطال‌ها ممکن نشد');
+  expect(list.queryByRole('listitem')).toBeNull();
+  fireEvent.click(list.getByRole('button', { name: 'دریافت دوبارهٔ فهرست ابطال‌ها' }));
+  expect(await list.findByRole('button', { name: 'بررسی دوبارهٔ ابطال ۲۶' })).toBeVisible();
+  expect(list.getByRole('status')).toHaveTextContent('صفحهٔ ۲');
+  expect(list.queryByRole('button', next)).toBeNull();
+  fireEvent.click(list.getByRole('button', { name: 'صفحهٔ قبلی ابطال‌ها' }));
+  expect(await list.findByRole('button', recheckFirst)).toBeVisible();
+  expect(list.getAllByRole('listitem')).toHaveLength(25);
+  expect(revocationsRegion().innerHTML).not.toMatch(/private-pre-award|−۲٬۰۰۱|۱۲٬۳۴۵/);
+  fireEvent.click(list.getByRole('button', next));
+  expect(await list.findByRole('alert')).toHaveTextContent('دیگر معتبر نیست');
+  fireEvent.click(list.getByRole('button', { name: 'صفحهٔ اول ابطال‌ها' }));
+  expect(await list.findByText(/برای شما ابطالی پیش از ثبت امتیاز/)).toBeVisible();
+  expect(issuanceRegion()).toHaveTextContent(totals);
+  expect(changedAwards()).toBeNull();
+  const after = revocationsUrl + '&cursor=' + firstRevocations.nextCursor;
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    revocationsUrl,
+    after,
+    after,
+    revocationsUrl,
+    after,
+    revocationsUrl,
+  ]);
+  expect(window.location.href).not.toContain('private-pre-award');
+  fireEvent.click(list.getByRole('button', { name: 'بستن فهرست ابطال‌ها' }));
+  expect(list.getByRole('button', openRevocations)).toBeVisible();
+});
+
+it('keeps a fresh list when a recheck from the discarded page is refused late', async () => {
+  render(await page(empty));
+  const list = within(revocationsRegion());
+  let finish!: (response: Response) => void;
+  gateway
+    .mockResolvedValueOnce(json(lastRevocations))
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', revocations: [] }));
+  fireEvent.click(list.getByRole('button', openRevocations));
+  const row = await list.findByRole('button', recheckFirst);
+  await act(async () => {
+    fireEvent.click(row);
+  });
+  fireEvent.click(list.getByRole('button', { name: 'به‌روزرسانی فهرست ابطال‌ها' }));
+  const fresh = await list.findByText(/برای شما ابطالی پیش از ثبت امتیاز/);
+  await act(async () => {
+    finish(json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }));
+  });
+  expect(fresh).toBeVisible();
+  expect(list.queryByRole('alert')).toBeNull();
+});
+
+it.each(['list', 'recheck'])(
+  'discards the open list and a late %s result across accounts',
+  async (request) => {
+    const view = render(await page(empty));
+    const list = within(revocationsRegion());
+    gateway.mockResolvedValueOnce(json(lastRevocations));
+    fireEvent.click(list.getByRole('button', openRevocations));
+    const row = await list.findByRole('button', recheckFirst);
+    let finish!: (response: Response) => void;
+    if (request === 'recheck') gateway.mockResolvedValueOnce(json(emptyStatement));
+    gateway.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await act(async () => {
+      fireEvent.click(
+        request === 'list' ? list.getByRole('button', { name: 'به‌روزرسانی فهرست ابطال‌ها' }) : row,
+      );
+    });
+    view.rerender(await page(empty, member('ORG-B')));
+    const next = within(revocationsRegion());
+    expect(next.getByRole('button', openRevocations)).toBeEnabled();
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', revocations: [] }));
+    fireEvent.click(next.getByRole('button', openRevocations));
+    expect(await next.findByText(/برای شما ابطالی پیش از ثبت امتیاز/)).toBeVisible();
+    await act(async () => {
+      finish(json(request === 'list' ? firstRevocations : preAwardRevocation));
+    });
+    expect(next.queryByRole('list')).toBeNull();
+    expect(next.getByRole('status')).toHaveTextContent('برای شما ابطالی پیش از ثبت امتیاز');
+    expect(row).not.toBeInTheDocument();
+  },
+);
 
 function comparison(): HTMLElement {
   return within(issuanceRegion()).getByRole('status');
