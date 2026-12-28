@@ -15,8 +15,13 @@ import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
   databaseName,
   inspectFiles,
+  MAX_DUMP_BYTES,
   MAX_LIST_BYTES,
+  readExactBytes,
+  verifyDump,
   type BackupTarget,
+  type DumpCheck,
+  type DumpEntry,
   type InventoryPair,
 } from './province-backup';
 import {
@@ -228,6 +233,89 @@ function Findings({ result }: { result: Result }): ReactElement | null {
   }
 }
 
+const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one', string> = {
+  reading: 'در حال بررسی فایل پشتیبان…',
+  'choose-one': 'فقط یک فایل پشتیبان انتخاب کنید.',
+  match: 'اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس هم‌خوان است.',
+  'size-mismatch': 'اندازهٔ فایل با اندازهٔ ثبت‌شده برای این سرویس هم‌خوان نیست.',
+  'hash-mismatch': 'اندازهٔ فایل یکسان است، اما اثر انگشت آن با فهرست پشتیبان هم‌خوان نیست.',
+  unsupported:
+    'اندازهٔ فایل برای بررسی در مرورگر پشتیبانی نمی‌شود. فایل را در محیط جداگانه بررسی کنید.',
+  unreadable: 'خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد. فایل را دوباره انتخاب کنید.',
+};
+
+function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): ReactElement {
+  const picker = useId();
+  const hint = useId();
+  const [selected, setSelected] = useState('');
+  const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
+  const entry = selected ? entries[Number(selected)] : undefined;
+  const oversized = entry && entry.bytes > MAX_DUMP_BYTES;
+  const reading = status === 'reading';
+
+  async function check(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = event.currentTarget.files;
+    const file = files?.length === 1 ? files[0] : undefined;
+    event.currentTarget.value = '';
+    if (!entry || reading) return;
+    if (!file) return setStatus('choose-one');
+    setStatus('reading');
+    setStatus(await verifyDump(file, entry));
+  }
+
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <p className="font-semibold">تطبیق یک فایل پشتیبان با فهرست</p>
+      <p id={hint} className="text-content-muted">
+        سرویس و سپس فایل پشتیبان آن با پسوند <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر
+        انگشت <bdi dir="ltr">SHA-256</bdi> فایل تا {fa.format(MAX_DUMP_BYTES)} بایت فقط در همین
+        مرورگر بررسی می‌شود. فایل و نام آن ارسال نمی‌شوند. این تطبیق اصالت فهرست یا موفقیت بازیابی
+        را تأیید نمی‌کند.
+      </p>
+      <Field label="سرویس فایل پشتیبان">
+        {(control) => (
+          <select
+            {...control}
+            className={controlClassName}
+            value={selected}
+            disabled={reading}
+            onChange={(event) => {
+              setSelected(event.currentTarget.value);
+              setStatus(null);
+            }}
+          >
+            <option value="">سرویس را انتخاب کنید</option>
+            {entries.map(({ label }, index) => (
+              <option key={index} value={index}>
+                {label}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      {entry && !oversized && (
+        <label htmlFor={picker} className={pickerStyle}>
+          <Files size={17} aria-hidden />
+          <span id={`${picker}-label`}>انتخاب فایل پشتیبان</span>
+          <input
+            id={picker}
+            type="file"
+            accept=".dump"
+            aria-labelledby={`${picker}-label`}
+            aria-describedby={hint}
+            disabled={reading}
+            className="sr-only"
+            onChange={check}
+          />
+        </label>
+      )}
+      <p role="status" aria-atomic="true">
+        {oversized ? dumpMessages.unsupported : status && dumpMessages[status]}
+      </p>
+    </div>
+  );
+}
+
 interface Props {
   services: readonly BackupTarget[];
   source: string;
@@ -255,11 +343,16 @@ function BackupView({ services, source }: Props): ReactElement {
   const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
-  const [{ result, pair }, setSelection] = useState<{ result: Result; pair: InventoryPair }>({
+  const [{ result, pair, entries }, setSelection] = useState<{
+    result: Result;
+    pair: InventoryPair;
+    entries?: readonly DumpEntry[];
+  }>({
     result: null,
     pair: {},
   });
   const reportSource = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
+  const manifestSource = result?.kind === 'waiting' && pair.dumps ? result : reportSource;
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
@@ -324,9 +417,10 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <p id={hint} className="text-content-muted">
           برای مقایسه، فهرست‌های پشتیبان و بازیابی را جداگانه یا با هم انتخاب کنید. ترتیب انتخاب مهم
-          نیست. برای بررسی مستقل گزارش تمرین، از گزینهٔ «انتخاب دو فهرست» فقط فهرست پشتیبان را
-          انتخاب کنید. بررسی فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها به سرور
-          فرستاده نمی‌شوند. این بررسی داده‌ای را بازیابی نمی‌کند.
+          نیست. برای تطبیق یک فایل پشتیبان، ابتدا فهرست پشتیبان را انتخاب کنید. برای بررسی مستقل
+          گزارش تمرین، از گزینهٔ «انتخاب دو فهرست» فقط فهرست پشتیبان را انتخاب کنید. بررسی فایل‌های
+          JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها به سرور فرستاده نمی‌شوند. این بررسی
+          داده‌ای را بازیابی نمی‌کند.
         </p>
         <div className="flex flex-wrap items-center gap-3">
           {!pair.dumps && !pair.targets && (
@@ -409,13 +503,16 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
-          {reportSource && !reportSource.manifestHash && (
+          {manifestSource && !manifestSource.manifestHash && (
             <p>
-              محاسبهٔ اثر انگشت فهرست ممکن نشد. برای بررسی گزارش، فایل اصلی را در مرورگری با
-              پشتیبانی از محاسبهٔ هش و روی اتصال امن انتخاب کنید.
+              محاسبهٔ اثر انگشت فهرست ممکن نشد. برای تطبیق فایل یا بررسی گزارش، فایل اصلی را در
+              مرورگری با پشتیبانی از محاسبهٔ هش و روی اتصال امن انتخاب کنید.
             </p>
           )}
         </div>
+        {manifestSource?.manifestHash && entries && (
+          <DumpVerification key={manifestSource.manifestHash} entries={entries} />
+        )}
         {reportSource?.manifestHash && (
           <div className="space-y-2 border-t border-border pt-3">
             <p className="font-semibold">
@@ -669,15 +766,8 @@ const BUILD_DIGEST_FILE_BYTES = 64 + 1;
 
 async function compareBuildFile(file: File, field: ComparisonField): Promise<DigestComparison> {
   try {
-    if (file.size !== BUILD_DIGEST_FILE_BYTES) return 'invalid';
-    const part = file.slice(0, BUILD_DIGEST_FILE_BYTES + 1);
-    if (part.size !== BUILD_DIGEST_FILE_BYTES) return 'invalid';
-    const bytes = await new Promise<ArrayBuffer | null>((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
-      reader.readAsArrayBuffer(part);
-    });
-    if (bytes?.byteLength !== BUILD_DIGEST_FILE_BYTES) return 'invalid';
+    const bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
+    if (!bytes) return 'invalid';
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     return raw.endsWith('\n') ? compareDigest(field, raw.slice(0, -1)) : 'invalid';
   } catch {

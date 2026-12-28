@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
-import { inspectBackup, MAX_LIST_BYTES } from './province-backup';
+import { inspectBackup, MAX_DUMP_BYTES, MAX_LIST_BYTES } from './province-backup';
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
 
@@ -32,6 +32,8 @@ const chooseRestore = 'انتخاب فهرست بازیابی';
 const replaceRestore = 'جایگزینی فهرست بازیابی';
 const replaceBackup = 'جایگزینی فهرست پشتیبان';
 const reportPicker = 'انتخاب گزارش تمرین';
+const dumpService = 'سرویس فایل پشتیبان';
+const dumpPicker = 'انتخاب فایل پشتیبان';
 
 function replace(label: string, ...files: unknown[]): void {
   fireEvent.change(screen.getByLabelText(label), { target: { files } });
@@ -350,6 +352,167 @@ describe('restore evidence for the active province', () => {
     if (originalSubtle) Object.defineProperty(crypto, 'subtle', originalSubtle);
     else Reflect.deleteProperty(crypto, 'subtle');
     jest.restoreAllMocks();
+  });
+
+  describe('local integrity of one selected dump', () => {
+    const bytes = Uint8Array.of(0, 255, 13, 10, 128, 42);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const original = new File([bytes], 'never-render-private.dump');
+    const altered = new File([Uint8Array.of(0, 255, 13, 10, 128, 43)], original.name);
+    const verified = /اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس هم‌خوان است/;
+    const changed = /اندازهٔ فایل یکسان است، اما اثر انگشت آن/;
+    const unsupported = /اندازهٔ فایل برای بررسی در مرورگر پشتیبانی نمی‌شود/;
+    const unreadable = /خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد/;
+    const manifest = dumpManifest();
+    const originalFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const fetchRequest = jest.fn();
+    beforeEach(() => {
+      fetchRequest.mockClear();
+      Object.defineProperty(globalThis, 'fetch', { configurable: true, value: fetchRequest });
+    });
+    afterEach(() => {
+      if (originalFetch) Object.defineProperty(globalThis, 'fetch', originalFetch);
+      else Reflect.deleteProperty(globalThis, 'fetch');
+    });
+
+    function dumpManifest(size = bytes.length): string {
+      return JSON.stringify({
+        profileDigest: source,
+        dumps: dumps
+          .map(({ database, sha256 }) => ({
+            database,
+            bytes: size,
+            sha256: database === 'rasta_identity' ? digest : sha256,
+          }))
+          .reverse(),
+      });
+    }
+
+    async function chooseService(name = 'هویت'): Promise<void> {
+      const select = await screen.findByLabelText(dumpService);
+      const option = within(select).getByRole('option', { name }) as HTMLOptionElement;
+      fireEvent.change(select, { target: { value: option.value } });
+    }
+
+    it('checks binary bytes only against the chosen service, without uploading or asserting a restore', async () => {
+      const { container } = open();
+      const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+      const store = jest.spyOn(Storage.prototype, 'setItem');
+      replace(singlePicker, file(manifest));
+      await screen.findByLabelText(dumpService);
+      expect(screen.queryByLabelText(dumpPicker)).toBeNull();
+      await chooseService();
+      expect(screen.getByLabelText(dumpPicker)).not.toHaveAttribute('multiple');
+      replace(dumpPicker, original);
+      expect(await screen.findByText(verified)).toBeVisible();
+      expect(screen.getByText(/اصالت فهرست یا موفقیت بازیابی را تأیید نمی‌کند/)).toBeVisible();
+      expect(screen.queryByText(matched)).toBeNull();
+      expect(screen.queryByLabelText(reportPicker)).toBeNull();
+      expect(container.innerHTML).not.toMatch(/never-render|private-example|rasta_|[a-f0-9]{64}/);
+      expect(await axe(container)).toHaveNoViolations();
+
+      replace(dumpPicker, altered);
+      expect(screen.queryByText(verified)).toBeNull();
+      await screen.findByText(changed);
+      await chooseService('بازارگاه');
+      expect(screen.queryByText(changed)).toBeNull();
+      replace(dumpPicker, original);
+      await screen.findByText(changed);
+      expect(fetchRequest).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(store).not.toHaveBeenCalled();
+    });
+
+    it('never offers entries from an incomplete or unrecognized inventory', async () => {
+      const { select, container } = open();
+      select(file(restore), file(JSON.stringify({ profileDigest: source, dumps: dumps.slice(1) })));
+      await screen.findByText(/پوشش فهرست‌ها ناقص است/);
+      expect(screen.queryByLabelText(dumpService)).toBeNull();
+      replace(replaceBackup, file(manifest.replace('rasta_identity', 'forged-database')));
+      await screen.findByText(/دو فهرست معتبر/);
+      expect(screen.queryByLabelText(dumpService)).toBeNull();
+      expect(container.innerHTML).not.toContain('forged-database');
+    });
+
+    it('rejects unsupported, wrong-sized and multiple files before reading or hashing', async () => {
+      const { select } = open();
+      select(file(manifest));
+      await chooseService();
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      const hashFile = jest.spyOn(crypto.subtle, 'digest');
+      const slice = jest.fn();
+      for (const size of [0, -1, 1.5, NaN, MAX_DUMP_BYTES + 1, Number.MAX_SAFE_INTEGER + 1]) {
+        replace(dumpPicker, { size, slice });
+        await screen.findByText(unsupported);
+      }
+      replace(dumpPicker, { size: bytes.length + 1, slice });
+      await screen.findByText(/اندازهٔ فایل با اندازهٔ ثبت‌شده/);
+      replace(dumpPicker, original, altered);
+      expect(screen.getByText(/فقط یک فایل پشتیبان انتخاب کنید/)).toBeVisible();
+      expect(slice).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(hashFile).not.toHaveBeenCalled();
+      select(file(dumpManifest(MAX_DUMP_BYTES + 1)));
+      await chooseService();
+      expect(screen.getByText(unsupported)).toBeVisible();
+      expect(screen.queryByLabelText(dumpPicker)).toBeNull();
+    });
+
+    it('fails closed for short reads and unavailable hashing without disclosing diagnostics', async () => {
+      const { container, select } = open();
+      select(file(manifest));
+      await chooseService();
+      const hashFile = jest.spyOn(crypto.subtle, 'digest');
+      replace(dumpPicker, { size: bytes.length, slice: () => original.slice(1) });
+      await screen.findByText(unreadable);
+      expect(hashFile).not.toHaveBeenCalled();
+      hashFile.mockRejectedValueOnce(new Error('private-path'));
+      replace(dumpPicker, original);
+      await screen.findByText(unreadable);
+      expect(container.innerHTML).not.toMatch(/private-path|never-render/);
+      expect(screen.queryByText(verified)).toBeNull();
+      replace(dumpPicker, original);
+      await screen.findByText(verified);
+    });
+
+    it('clears the selection on manifest replacement and ignores an earlier pending digest', async () => {
+      const { select } = open();
+      select(file(restore), file(manifest));
+      await chooseService();
+      replace(dumpPicker, original);
+      await screen.findByText(verified);
+      const replacement = delayedFile(manifest.replace(digest, hash('different')));
+      replace(replaceBackup, replacement.input);
+      expect(screen.queryByText(verified)).toBeNull();
+      expect(screen.queryByLabelText(dumpService)).toBeNull();
+      await replacement.finish();
+      expect(await screen.findByLabelText(dumpService)).toHaveValue('');
+      await chooseService();
+      replace(dumpPicker, original);
+      await screen.findByText(changed);
+
+      let finish!: (value: ArrayBuffer) => void;
+      const pending = new Promise<ArrayBuffer>((resolve) => {
+        finish = resolve;
+      });
+      const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+      replace(dumpPicker, original);
+      await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+      expect(screen.getByLabelText(dumpPicker)).toBeDisabled();
+      replace(replaceBackup, file(manifest));
+      await chooseService();
+      replace(dumpPicker, original);
+      await screen.findByText(verified);
+      await act(async () =>
+        finish(Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer),
+      );
+      expect(screen.queryByText(changed)).toBeNull();
+      expect(screen.getByText(verified)).toBeVisible();
+      replace(replaceBackup, file(manifest.replace(source, hash('other province'))));
+      await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+      expect(screen.queryByText(verified)).toBeNull();
+      expect(screen.queryByLabelText(dumpService)).toBeNull();
+    });
   });
 
   function drillFiles(current = active) {
@@ -738,6 +901,7 @@ describe('restore evidence for the active province', () => {
     replace(replaceRestore, file(inventory));
     await screen.findByText(/محاسبهٔ اثر انگشت فهرست ممکن نشد/);
     expect(screen.queryByLabelText(reportPicker)).toBeNull();
+    expect(screen.queryByLabelText(dumpService)).toBeNull();
   });
 
   it('resets the comparison on either file change and rejects another build of the same revision', async () => {

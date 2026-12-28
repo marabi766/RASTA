@@ -1,7 +1,15 @@
-// This reads small CLI manifests, never a database archive. Keep validation
-// aligned with scripts/{province-bundle-plan,restore-targets}.mjs.
+// Keep manifest validation aligned with scripts/{province-bundle-plan,restore-targets}.mjs.
 const digest = /^[a-f0-9]{64}$/;
 export const MAX_LIST_BYTES = 64 * 1024;
+// SubtleCrypto.digest buffers the entire input. Bound each local check before reading.
+export const MAX_DUMP_BYTES = 32 * 1024 * 1024;
+export interface DumpEntry {
+  readonly label: string;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+export type DumpCheck = 'match' | 'size-mismatch' | 'hash-mismatch' | 'unsupported' | 'unreadable';
+
 export interface BackupTarget {
   service: string;
   label: string;
@@ -30,13 +38,14 @@ type Failure = { error: 'invalid' | 'mismatch' | 'unreadable' };
 type Inspection = {
   result: (Coverage | { kind: 'waiting' | 'unreadable' }) & { manifestHash?: string };
   pair: InventoryPair;
+  entries?: readonly DumpEntry[];
 };
 
 function inspectList(
   raw: string,
   source: string,
   expected: ReadonlyMap<string, string>,
-): { key: Role; missing: string[]; bytes: bigint } | Failure {
+): { key: Role; missing: string[]; entries: DumpEntry[] } | Failure {
   const invalid = { error: 'invalid' } as const;
   if (raw.length === 0 || raw.length > MAX_LIST_BYTES) return invalid;
   let parsed: unknown;
@@ -61,7 +70,7 @@ function inspectList(
   // before trusting JSON.parse, which otherwise discards duplicate keys.
   const fields = 2 + (key === 'dumps' ? list.length * 3 : 0);
   if (raw.match(/:/g)?.length !== fields) return invalid;
-  let bytes = 0n;
+  const entries: DumpEntry[] = [];
   const remaining = new Map(expected);
   for (const entry of list) {
     if (key === 'targets') {
@@ -71,7 +80,6 @@ function inspectList(
         !record(entry) ||
         !['database', 'bytes', 'sha256'].every((k) => Object.hasOwn(entry, k)) ||
         typeof entry.database !== 'string' ||
-        !remaining.delete(entry.database) ||
         typeof entry.bytes !== 'number' ||
         !Number.isSafeInteger(entry.bytes) ||
         entry.bytes <= 0 ||
@@ -79,10 +87,13 @@ function inspectList(
         !digest.test(entry.sha256)
       )
         return invalid;
-      bytes += BigInt(entry.bytes);
+      const label = remaining.get(entry.database);
+      if (label === undefined) return invalid;
+      remaining.delete(entry.database);
+      entries.push({ label, bytes: entry.bytes, sha256: entry.sha256 });
     }
   }
-  return { key, missing: [...remaining.values()], bytes };
+  return { key, missing: [...remaining.values()], entries };
 }
 
 // Classify each list independently so that a bad first file cannot hide a valid
@@ -103,7 +114,7 @@ function inspectSelection(
   const pair: InventoryPair = {};
   const missing = { targets: [] as string[], dumps: [] as string[] };
   let failure: Failure | undefined;
-  let bytes = 0n;
+  let entries: DumpEntry[] | undefined;
   for (const input of inputs) {
     if ('error' in input) {
       failure ??= input;
@@ -120,7 +131,7 @@ function inspectSelection(
       return { result: invalid, pair: retained ? pair : {} };
     pair[list.key] = input;
     missing[list.key] = list.missing;
-    if (list.key === 'dumps') bytes = list.bytes;
+    if (list.key === 'dumps') entries = list.entries;
   }
   if (failure) return { result: { kind: failure.error }, pair };
   // The one-shot parser requires a backup. Only the file flow can wait for one.
@@ -128,10 +139,16 @@ function inspectSelection(
   if (missing.targets.length || missing.dumps.length) {
     return { result: { kind: 'incomplete', restore: missing.targets, dumps: missing.dumps }, pair };
   }
-  // Only the combined picker also offers standalone manifest/report review.
-  if (!pair.dumps || (picker === 'individual' && !pair.targets))
-    return { result: { kind: 'waiting' }, pair };
-  return { result: { kind: pair.targets ? 'listed' : 'dump', count: expected.size, bytes }, pair };
+  if (!entries) return { result: { kind: 'waiting' }, pair };
+  // A complete backup alone can verify a dump even while waiting for the restore list.
+  if (picker === 'individual' && !pair.targets)
+    return { result: { kind: 'waiting' }, pair, entries };
+  const bytes = entries.reduce((sum, entry) => sum + BigInt(entry.bytes), 0n);
+  return {
+    result: { kind: pair.targets ? 'listed' : 'dump', count: expected.size, bytes },
+    pair,
+    entries,
+  };
 }
 
 export function inspectBackup(
@@ -169,21 +186,55 @@ export async function inspectFiles(
     files.length && files.length <= (retained || picker === 'individual' ? 1 : 2)
       ? await Promise.all(files.map(readInventory))
       : [{ error: 'invalid' } as const];
-  const selection = inspectSelection(contents, source, services, retained, picker);
-  const { result, pair } = selection;
-  if ((result.kind !== 'listed' && result.kind !== 'dump') || !pair.dumps) return selection;
+  const { result, pair, entries } = inspectSelection(contents, source, services, retained, picker);
+  const selection = { result, pair };
+  if (!entries || !pair.dumps) return selection;
 
   // File.text() strips a BOM. Never bind a report unless the original, validated
   // manifest text accounts for every byte, including after a restore-list edit.
   const bytes = new TextEncoder().encode(pair.dumps.raw);
   if (bytes.length !== pair.dumps.size || !globalThis.crypto?.subtle) return selection;
   try {
-    const hash = await crypto.subtle.digest('SHA-256', bytes);
-    const manifestHash = Array.from(new Uint8Array(hash), (byte) =>
-      byte.toString(16).padStart(2, '0'),
-    ).join('');
-    return { ...selection, result: { ...result, manifestHash } };
+    const manifestHash = await sha256(bytes);
+    return { pair, result: { ...result, manifestHash }, entries };
   } catch {
     return selection;
+  }
+}
+
+async function sha256(bytes: BufferSource): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function readExactBytes(file: File, expected: number): Promise<ArrayBuffer | null> {
+  if (file.size !== expected) return null;
+  const part = file.slice(0, expected + 1);
+  if (part.size !== expected) return null;
+  const bytes = await new Promise<ArrayBuffer | null>((resolve) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+    reader.readAsArrayBuffer(part);
+  });
+  return bytes?.byteLength === expected ? bytes : null;
+}
+
+export async function verifyDump(file: File, entry: DumpEntry): Promise<DumpCheck> {
+  try {
+    const { size } = file;
+    if (
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      size > MAX_DUMP_BYTES ||
+      entry.bytes > MAX_DUMP_BYTES
+    )
+      return 'unsupported';
+    if (size !== entry.bytes) return 'size-mismatch';
+    if (!globalThis.crypto?.subtle) return 'unreadable';
+    const bytes = await readExactBytes(file, entry.bytes);
+    if (!bytes) return 'unreadable';
+    return (await sha256(bytes)) === entry.sha256 ? 'match' : 'hash-mismatch';
+  } catch {
+    return 'unreadable';
   }
 }
