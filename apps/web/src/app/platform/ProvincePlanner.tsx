@@ -24,9 +24,14 @@ export interface ModuleOption {
   readonly services: readonly string[];
 }
 
+type DraftChange = 'import' | 'removal';
+
 interface Draft {
   readonly selected: ReadonlySet<ProvinceModule>;
-  readonly beforeImport?: ReadonlySet<ProvinceModule>;
+  readonly previous?: {
+    readonly change: DraftChange;
+    readonly selected: ReadonlySet<ProvinceModule>;
+  };
 }
 
 interface Removal {
@@ -208,7 +213,7 @@ export function ProvincePlanner({
   const [open, setOpen] = useState(false);
   const current = options.filter((item) => item.selected);
   // ProvinceConfiguration keys this draft by province and active modules.
-  const [{ selected, beforeImport }, setDraft] = useState<Draft>(() => ({
+  const [{ selected, previous }, setDraft] = useState<Draft>(() => ({
     selected: new Set(current.map((item) => item.id)),
   }));
   const [removal, setRemoval] = useState<Removal | null>(null);
@@ -241,15 +246,18 @@ export function ProvincePlanner({
     setReview(null);
   }
 
-  function updateDraft(next: ReadonlySet<ProvinceModule>): void {
+  function updateDraft(next: ReadonlySet<ProvinceModule>, change?: DraftChange): void {
     setRemoval(null);
-    setDraft({ selected: next });
+    // Keep only the selection before this action, never an older undo chain.
+    setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
   }
 
   function applyFile(next: ReadonlySet<ProvinceModule>): void {
-    // Capture the selection at the click, preserving undo if the file changes nothing.
     if (next.size !== selected.size || [...next].some((id) => !selected.has(id))) {
-      setDraft({ selected: next, beforeImport: selected });
+      updateDraft(next, 'import');
+    } else if (previous?.change === 'removal') {
+      // Reapplying the same file may retain import undo, but ends removal undo.
+      updateDraft(next);
     }
     clearReview();
     preview.current?.focus();
@@ -497,7 +505,7 @@ export function ProvincePlanner({
                 className="mt-2"
                 type="button"
                 tone="quiet"
-                disabled={!removal && !changed && review === null}
+                disabled={!removal && !previous && !changed && review === null}
                 onClick={() => {
                   clearReview();
                   updateDraft(new Set(current.map((item) => item.id)));
@@ -517,22 +525,26 @@ export function ProvincePlanner({
                 <Layers3 size={20} className="text-accent-on-surface" aria-hidden />
                 مقایسه با وضعیت فعلی
               </div>
-              {beforeImport && !removal && (
+              {previous && !removal && (
                 <div className="mb-3 space-y-2">
                   <p className="text-sm leading-7 text-content">
-                    پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.
+                    {previous.change === 'removal'
+                      ? 'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.'
+                      : 'پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.'}
                   </p>
                   <Button
                     type="button"
                     tone="secondary"
                     onClick={() => {
                       clearReview();
-                      updateDraft(beforeImport);
+                      updateDraft(previous.selected);
                       preview.current?.focus();
                     }}
                   >
                     <Undo2 size={16} className="-scale-x-100" aria-hidden />
-                    بازگرداندن پیش‌نویس قبلی
+                    {previous.change === 'removal'
+                      ? 'بازگرداندن ماژول‌های حذف‌شده'
+                      : 'بازگرداندن پیش‌نویس قبلی'}
                   </Button>
                 </div>
               )}
@@ -557,7 +569,7 @@ export function ProvincePlanner({
                         type="button"
                         disabled={!valid}
                         onClick={() => {
-                          if (valid) updateDraft(removal.remaining);
+                          if (valid) updateDraft(removal.remaining, 'removal');
                           preview.current?.focus();
                         }}
                       >

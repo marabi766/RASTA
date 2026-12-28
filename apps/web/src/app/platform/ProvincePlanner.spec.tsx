@@ -34,6 +34,12 @@ function expectNoCorrection(): void {
 }
 const undoName = 'بازگرداندن پیش‌نویس قبلی';
 const undo = (): HTMLElement | null => screen.queryByRole('button', { name: undoName });
+const undoRemovalName = 'بازگرداندن ماژول‌های حذف‌شده';
+const undoRemoval = (): HTMLElement | null =>
+  screen.queryByRole('button', { name: undoRemovalName });
+function restoreRemoval(): void {
+  fireEvent.click(screen.getByRole('button', { name: undoRemovalName }));
+}
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
 const confirmRemoval = (): HTMLElement =>
   screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
@@ -137,6 +143,39 @@ it('previews RFQ removal, restores the exact draft on cancel and exports only af
   expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).not.toHaveTextContent('غیرفعال');
 });
 
+it('undoes a confirmed removal locally with unrelated edits and the exact export intact', async () => {
+  const { container } = boot(['parts', 'inventory', 'procurement', 'rfq']);
+  await expectLocalOnly(async () => {
+    toggle('بیمه');
+    toggle('مدیریت موجودی انبار');
+    const before = download();
+    expect(JSON.parse(before)).toMatchObject({
+      modules: ['insurance', 'parts', 'procurement', 'rfq'],
+    });
+    toggle('تجمیع تقاضاها');
+    expect(undoRemoval()).toBeNull();
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download())).toMatchObject({ modules: ['insurance', 'parts'] });
+    expect(undoRemoval()).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+
+    const finish = pickPendingFile(before);
+    restoreRemoval();
+    await act(finish);
+    expect(preview()).toBeNull();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(undoRemoval()).toBeNull();
+    expect(download()).toBe(before);
+    expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('بیمه').closest('li')).toHaveTextContent('غیرفعال');
+    expect(screen.getByText('مدیریت موجودی انبار').closest('li')).not.toHaveTextContent('غیرفعال');
+  });
+});
+
 it.each([
   ['سفارش مستقیم قطعات', 'inventory'],
   ['مدیریت موجودی انبار', 'parts'],
@@ -184,6 +223,26 @@ it('lists only selected transitive dependents once, regardless of registry order
   fireEvent.click(confirmRemoval());
   expect(screen.getByRole('checkbox', { name: 'پایانی' })).not.toBeChecked();
   expect(JSON.parse(download())).toMatchObject({ modules: ['insurance'] });
+  restoreRemoval();
+  for (const name of ['پایه', 'میانی', 'پایانی', 'مستقل']) {
+    expect(screen.getByRole('checkbox', { name })).toBeChecked();
+  }
+  expect(screen.getByRole('checkbox', { name: 'انتخاب‌نشده' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+});
+
+it('restores an incomplete draft without silently adding a missing prerequisite', () => {
+  boot(['insurance', 'parts']);
+  toggle('حمل مرجوعی قطعات');
+  toggle('سفارش مستقیم قطعات');
+  fireEvent.click(confirmRemoval());
+  expect(JSON.parse(download())).toMatchObject({ modules: ['insurance'] });
+  restoreRemoval();
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).not.toBeChecked();
+  expect(screen.getByRole('status')).toHaveTextContent('مدیریت موجودی انبار');
+  expect(getPlan()).toBeNull();
 });
 
 it('blocks empty and incomplete removals and drops the pending choice on edit or reset', () => {
@@ -418,10 +477,11 @@ it('keeps only the last distinct import reversible until the next edit', async (
   expect(undo()).toBeNull();
 });
 
-it('keeps undo on cancelled removal and discards it when the removal is confirmed', async () => {
+it('keeps import undo on cancellation and replaces it on confirmed removal', async () => {
   boot(['insurance']);
   toggle('مدیریت موجودی انبار');
-  await applyFile(JSON.stringify({ ...plan, modules: ['parts', 'procurement', 'rfq'] }));
+  const imported = JSON.stringify({ ...plan, modules: ['parts', 'procurement', 'rfq'] });
+  await applyFile(imported);
   toggle('تجمیع تقاضاها');
   expect(undo()).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
@@ -429,6 +489,53 @@ it('keeps undo on cancelled removal and discards it when the removal is confirme
   toggle('تجمیع تقاضاها');
   fireEvent.click(confirmRemoval());
   expect(download()).toBe(raw);
+  expect(undo()).toBeNull();
+  restoreRemoval();
+  expect(download()).toBe(imported);
+  expect(undo()).toBeNull();
+  expect(undoRemoval()).toBeNull();
+});
+
+function removeDraftDemands(): void {
+  toggle('تجمیع تقاضاها');
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('تجمیع تقاضاها');
+  fireEvent.click(confirmRemoval());
+  expect(undoRemoval()).toBeEnabled();
+}
+
+it('forgets a removal on edit even if the draft returns to the same selection', () => {
+  boot(['insurance']);
+  removeDraftDemands();
+  toggle('سفارش مستقیم قطعات');
+  expect(undoRemoval()).toBeNull();
+  toggle('سفارش مستقیم قطعات');
+  expect(undoRemoval()).toBeNull();
+});
+
+it('allows resetting removal undo even when the remaining modules match the live profile', () => {
+  boot(['insurance']);
+  removeDraftDemands();
+  expect(getPlan()).toBeNull();
+  reset();
+  expect(undoRemoval()).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
+});
+
+it('expires removal undo on import and only restores the post-removal draft', async () => {
+  boot(['insurance']);
+  toggle('سفارش مستقیم قطعات');
+  removeDraftDemands();
+  const remaining = download();
+  await applyFile(raw);
+  expect(undoRemoval()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(download()).toBe(remaining);
+  expect(undoRemoval()).toBeNull();
+  removeDraftDemands();
+  await applyFile(remaining);
+  expect(undoRemoval()).toBeNull();
   expect(undo()).toBeNull();
 });
 
