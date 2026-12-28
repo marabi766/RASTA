@@ -27,10 +27,12 @@ const replacements = [
   { keep: 'dumps', label: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', label: 'جایگزینی فهرست پشتیبان' },
 ] as const;
+const pinRoles = ['previous', 'candidate'] as const;
+type PinRole = (typeof pinRoles)[number];
 type ReportResult =
   | { kind: 'reading' }
   | Exclude<DrillInspection, MatchedDrill>
-  | (MatchedDrill & { selection: number; comparison: PinComparison | null });
+  | (MatchedDrill & { selection: number; comparisons: Record<PinRole, PinComparison | null> });
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
@@ -58,11 +60,13 @@ const messages: Record<Evidence | 'reading', string> = {
   '503': rejectionEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
 };
 
-const pinErrors = {
-  invalid: 'شناسه باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.',
-  mismatch:
-    'شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست. سوابق ساخت و گزارش تمرین را بررسی کنید.',
-};
+function pinError(label: string, comparison: PinComparison | null): string | undefined {
+  if (comparison === 'invalid')
+    return `شناسهٔ ${label} باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.`;
+  if (comparison === 'mismatch')
+    return `شناسهٔ مورد انتظار با شناسهٔ ${label} در گزارش هم‌خوان نیست. سوابق ساخت و گزارش تمرین را بررسی کنید.`;
+  return undefined;
+}
 
 const sectionLabels: Record<EvidenceSection, string> = {
   drill: 'فهرست پایگاه‌های دادهٔ تمرین',
@@ -187,14 +191,29 @@ function BackupView({ services, source }: Props): ReactElement {
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
-  const build = evidence && 'comparePreviousPin' in evidence ? evidence : null;
-  const comparison = build?.comparison;
-  const pinError = comparison && comparison !== 'match' ? pinErrors[comparison] : undefined;
+  const build = evidence && 'selection' in evidence ? evidence : null;
+  const pinLabels = {
+    previous: 'ساخت قبلی',
+    candidate: build?.kind === 'planned' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده',
+  };
+  const pins = build
+    ? pinRoles.map((role) => {
+        const label = pinLabels[role];
+        const comparison = build.comparisons[role];
+        return { role, label, comparison, error: pinError(label, comparison) };
+      })
+    : [];
+  const matches = pins.filter(({ comparison }) => comparison === 'match');
 
-  function comparePin(event: ChangeEvent<HTMLInputElement>): void {
+  function comparePin(role: PinRole, value: string): void {
     if (!build || build.selection !== ticket.current) return;
-    const { value } = event.currentTarget;
-    setEvidence({ ...build, comparison: value ? build.comparePreviousPin(value) : null });
+    const compare = role === 'previous' ? build.comparePreviousPin : build.compareCandidatePin;
+    const comparison = value ? compare(value) : null;
+    setEvidence((current) =>
+      current && 'selection' in current && current.selection === build.selection
+        ? { ...current, comparisons: { ...current.comparisons, [role]: comparison } }
+        : current,
+    );
   }
 
   function reset(): void {
@@ -238,7 +257,7 @@ function BackupView({ services, source }: Props): ReactElement {
       const inspection = inspectDrillDetails(raw, coverage.manifestHash, source, services);
       setEvidence(
         'comparePreviousPin' in inspection
-          ? { ...inspection, selection: current, comparison: null }
+          ? { ...inspection, selection: current, comparisons: { previous: null, candidate: null } }
           : inspection,
       );
     } catch {
@@ -306,7 +325,8 @@ function BackupView({ services, source }: Props): ReactElement {
               {!pair.targets && 'فهرست پشتیبان در این صفحه نگه داشته شد. '}
               {!pair.dumps && 'فهرست بازیابی در این صفحه نگه داشته شد. '}
               با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای
-              بررسی شواهد، گزارش تمرین و شناسهٔ ساخت قبلی را دوباره وارد کنید.
+              بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت را دوباره
+              بسنجید.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               {replacements.map(({ keep, label }) => {
@@ -364,39 +384,52 @@ function BackupView({ services, source }: Props): ReactElement {
               />
             </label>
             {build && (
-              <Field
-                key={build.selection}
-                label="شناسهٔ مورد انتظار ساخت قبلی"
-                hint="اثر انگشت ۶۴ کاراکتری ساخت قبلی را از گزارش معتبر همان ساخت وارد کنید. از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت."
-                error={pinError}
-              >
-                {(field) => (
-                  <input
-                    {...field}
-                    className={controlClassName}
-                    dir="ltr"
-                    autoComplete="off"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    onChange={comparePin}
-                  />
-                )}
-              </Field>
+              <div key={build.selection} className="space-y-3">
+                <p className="text-content-muted">
+                  شناسهٔ هر ساخت جداگانه و فقط در همین مرورگر بررسی می‌شود. از یک نسخهٔ کد می‌توان
+                  چند خروجی متفاوت ساخت.
+                </p>
+                {pins.map(({ role, label, error }) => (
+                  <Field
+                    key={role}
+                    label={`شناسهٔ مورد انتظار ${label}`}
+                    hint={`اثر انگشت ۶۴ کاراکتری ${label} را از گزارش معتبر همان ساخت وارد کنید.`}
+                    error={error}
+                  >
+                    {(field) => (
+                      <input
+                        {...field}
+                        className={`${controlClassName} [-webkit-text-security:disc]`}
+                        dir="ltr"
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        onChange={(event) => comparePin(role, event.currentTarget.value)}
+                      />
+                    )}
+                  </Field>
+                ))}
+              </div>
             )}
             <div role="status" aria-atomic="true" className="space-y-1 break-words">
-              {evidence && !pinError && (
+              {evidence && !pins.some(({ error }) => error) && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
                     ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
                     : messages[evidence.kind]}
                 </p>
               )}
-              {comparison === null && <p>شناسهٔ ساخت قبلی هنوز بررسی نشده است.</p>}
-              {comparison === 'match' && (
+              {pins.map(({ role, label, comparison }) =>
+                comparison === null ? <p key={role}>شناسهٔ {label} هنوز بررسی نشده است.</p> : null,
+              )}
+              {matches.length > 0 && (
                 <p>
-                  شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است. این تطبیق فقط به تمرین آفلاین
-                  مربوط است و بازیابی در محیط عملیاتی را تأیید نمی‌کند.
+                  {matches
+                    .map(({ label }) => `شناسهٔ ${label} با شناسهٔ مورد انتظار هم‌خوان است.`)
+                    .join(' ')}{' '}
+                  این تطبیق فقط به تمرین آفلاین مربوط است و بازیابی در محیط عملیاتی را تأیید
+                  نمی‌کند.
                 </p>
               )}
               {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
