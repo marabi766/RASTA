@@ -2346,56 +2346,56 @@
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 388,
+    "line": 389,
     "hash": "a9b70f6842c8fe973ffb5bad18cee9f2877d7b83b53956ae52bd960e7230c7af",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 415,
+    "line": 416,
     "hash": "8262cb77e3ca6ccf2451c5a71ef3d3cd168ce27076996da16dd4d9341f85795c",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 445,
+    "line": 446,
     "hash": "cc72898eff05a887be8e2fa5ef9a5703ac4323055be7e8086829825750039af4",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 747,
-    "hash": "6c24cc8bd3b9efed36d1aab84735d0cb37da6c5e2d4df410070893369fca0603",
+    "line": 809,
+    "hash": "32a7e01a6815e48ce1ece3f2d7b39f33ab82f57c3a82a0cea761dac98df705ac",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 787,
-    "hash": "d48ad528a2dfd0df92b51367d3f14c55238e40a111c8cc01ec1300e7b9ac4565",
+    "line": 883,
+    "hash": "f70ce684be5263a171e6be3df8ca479a78d93ecedad0dea935c6e1d2f1fdebc8",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 830,
-    "hash": "284b675f32ac0f7003109f3113b7c221b26b6a79dbe72fb6c2286117c5a9752d",
+    "line": 926,
+    "hash": "21dae0a036b902228225dfc20624ec7044db888ab338137bf8c8022c55c749a1",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 930,
+    "line": 1004,
     "hash": "32a7b47e3c3134a1d67535350c8fc2a88ce77468cee7b0de3e2414f5ac208c9d",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/purchase-reversal.ts",
-    "line": 959,
+    "line": 1033,
     "hash": "03ada5a1a72375355a3b68cfd8afd0c000351a63729552c9dea0b41157519239",
     "occurrence": 0,
     "decision": "has bound organization predicate"
@@ -2416,840 +2416,875 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2816,
+    "line": 2817,
     "hash": "eedec8600b150a514006c11953ec69401c34f04ca5f075604f6ab9c0ae43bb38",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock queues mixed ownership in recent participation facts. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2834,
+    "line": 2835,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock defaults recognition and participation lookups to empty results. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2836,
+    "line": 2837,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 1,
     "decision": "platform-wide: Jest mock supplies mixed ownership in participation counts. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2873,
+    "line": 2874,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 2,
     "decision": "platform-wide: Jest mock supplies scoped counts and private facts for recognition tests. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2893,
+    "line": 2894,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 3,
     "decision": "platform-wide: Jest mock checks the number of participation and recognition reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 2894,
+    "line": 2895,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 4,
     "decision": "platform-wide: Jest mock inspects recorded queries for private participation facts. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3048,
+    "line": 3049,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 5,
     "decision": "platform-wide: Jest mock checks owned grant lookup skips settlement reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3101,
+    "line": 3102,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 6,
     "decision": "platform-wide: Jest mock checks a count-only lookup skips reservation details. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3106,
+    "line": 3107,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 7,
     "decision": "platform-wide: Jest mock checks a posted grant skips reservation details. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3121,
+    "line": 3122,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 8,
     "decision": "platform-wide: Jest mock queues partial and complete reservation details for an owned purchase. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3126,
+    "line": 3127,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 9,
     "decision": "platform-wide: Jest mock checks parameters for the frozen rule detail lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3151,
+    "line": 3152,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 10,
     "decision": "platform-wide: Jest mock checks the number of reservation detail reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3262,
+    "line": 3263,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 11,
     "decision": "platform-wide: Jest mock returns the current owner's retained pre-award reversal. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3269,
+    "line": 3270,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 12,
     "decision": "platform-wide: Jest mock checks reservation inputs are scoped to the caller and order. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3272,
+    "line": 3273,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 13,
     "decision": "platform-wide: Jest mock queues the alternate coverage and pending case responses. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3291,
+    "line": 3292,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 14,
     "decision": "platform-wide: Jest mock supplies ambiguous or inconsistent pre-award evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3294,
+    "line": 3295,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 15,
     "decision": "platform-wide: Jest mock clears prior reservation reads before the refusal check. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3309,
+    "line": 3310,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 16,
     "decision": "platform-wide: Jest mock confirms the ineligible request cannot read reservations. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3318,
+    "line": 3319,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock queues the requested settlement and pre-award ownership cases. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3353,
+    "line": 3354,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 1,
     "decision": "platform-wide: Jest mock checks the explicit pre-award lookup count. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3354,
+    "line": 3355,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 2,
     "decision": "platform-wide: Jest mock checks the unposted reversal lookup parameters. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3385,
+    "line": 3386,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 3,
     "decision": "platform-wide: Jest mock returns incomplete or inconsistent reservation rows. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3398,
+    "line": 3399,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 4,
     "decision": "platform-wide: Jest mock supplies stored offset evidence for the owned reversal. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3424,
+    "line": 3425,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 5,
     "decision": "platform-wide: Jest mock confirms both replay reads use the stored evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3425,
+    "line": 3426,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 6,
     "decision": "platform-wide: Jest mock verifies bound reversal and user inputs on replay. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3446,
+    "line": 3447,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 7,
     "decision": "platform-wide: Jest mock returns another owner or incomplete posted evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3474,
+    "line": 3475,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 17,
     "decision": "platform-wide: Jest mock returns the current page and the unposted reservation used for lookahead. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3490,
+    "line": 3491,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 18,
     "decision": "platform-wide: Jest mock checks the owner, ordering and bound first page of unposted reversals. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3506,
+    "line": 3507,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 19,
     "decision": "platform-wide: Jest mock returns the remaining pre-award refund for a validated cursor. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3525,
+    "line": 3526,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 20,
     "decision": "platform-wide: Jest mock checks the continuation boundary of the refund list. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3542,
+    "line": 3543,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 21,
     "decision": "platform-wide: Jest mock checks the number of reads when replaying private refund pages. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3555,
+    "line": 3571,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 22,
+    "decision": "platform-wide: Jest mock returns the posted refund page including the lookahead grant set. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3586,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 23,
+    "decision": "platform-wide: Jest mock checks scope and complete sibling evidence for posted refunds. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3601,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 24,
+    "decision": "platform-wide: Jest mock returns the next posted refund during cursor replay. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3613,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 25,
+    "decision": "platform-wide: Jest mock checks the owner-bound posted page boundary and limit. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3636,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 26,
+    "decision": "platform-wide: Jest mock supplies malformed or duplicate grants on the posted lookahead row. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3652,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 27,
     "decision": "platform-wide: Jest mock returns mixed or foreign ownership in the refund lookahead row. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3583,
+    "line": 3683,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 23,
+    "occurrence": 28,
     "decision": "platform-wide: Jest mock supplies an empty page to a permitted purchase reader. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3589,
+    "line": 3689,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 24,
+    "occurrence": 29,
     "decision": "platform-wide: Jest mock checks the default refund page size includes a single lookahead. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3628,
+    "line": 3729,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 8,
     "decision": "platform-wide: Jest mock checks rejected request bodies cause no queries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3629,
+    "line": 3730,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 9,
     "decision": "platform-wide: Jest mock returns no eligible reversal to the permitted caller. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3661,
+    "line": 3762,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 25,
+    "occurrence": 30,
     "decision": "platform-wide: Jest mock resets recorded queries between reversal batches. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3669,
+    "line": 3770,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 26,
+    "occurrence": 31,
     "decision": "platform-wide: Jest mock supplies synthetic settlement evidence for each grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3691,
+    "line": 3792,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 27,
+    "occurrence": 32,
     "decision": "platform-wide: Jest mock checks one settlement read per grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3693,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 28,
-    "decision": "platform-wide: Jest mock verifies the recorded settlement bindings for each grant. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3734,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 29,
-    "decision": "platform-wide: Jest mock checks unavailable grant identifiers trigger no settlement lookup. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3739,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 30,
-    "decision": "platform-wide: Jest mock supplies partial settlement evidence for a grant. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3749,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 31,
-    "decision": "platform-wide: Jest mock checks the partial settlement lookup count. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3800,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 32,
-    "decision": "platform-wide: Jest mock checks lookup skips settlement reads without an eligible grant. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3804,
+    "line": 3794,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 33,
-    "decision": "platform-wide: Jest mock supplies reversal evidence for an owned frozen grant. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3807,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 34,
-    "decision": "platform-wide: Jest mock checks the recorded reversal lookup bindings. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3814,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 35,
-    "decision": "platform-wide: Jest mock supplies repeated reversal evidence for the same grant. No database access."
+    "decision": "platform-wide: Jest mock verifies the recorded settlement bindings for each grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
     "line": 3835,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 36,
-    "decision": "platform-wide: Jest check verifies no reversal query for a legacy grant without a matching evaluated rule. No database access."
+    "occurrence": 34,
+    "decision": "platform-wide: Jest mock checks unavailable grant identifiers trigger no settlement lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3849,
+    "line": 3840,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 35,
+    "decision": "platform-wide: Jest mock supplies partial settlement evidence for a grant. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3850,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 36,
+    "decision": "platform-wide: Jest mock checks the partial settlement lookup count. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3901,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 37,
-    "decision": "platform-wide: Jest mock supplies a complete reversal row for the matching frozen purchase grant. No database access."
+    "decision": "platform-wide: Jest mock checks lookup skips settlement reads without an eligible grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3855,
+    "line": 3905,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 38,
-    "decision": "platform-wide: Jest check verifies the reversal query was bound to the evaluated grant identifier. No database access."
+    "decision": "platform-wide: Jest mock supplies reversal evidence for an owned frozen grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3886,
+    "line": 3908,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 39,
-    "decision": "platform-wide: Jest mock queues missing and available evidence for settlement status replay. No database access."
+    "decision": "platform-wide: Jest mock checks the recorded reversal lookup bindings. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
     "line": 3915,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 40,
+    "decision": "platform-wide: Jest mock supplies repeated reversal evidence for the same grant. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3936,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 41,
+    "decision": "platform-wide: Jest check verifies no reversal query for a legacy grant without a matching evaluated rule. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3950,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 42,
+    "decision": "platform-wide: Jest mock supplies a complete reversal row for the matching frozen purchase grant. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3956,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 43,
+    "decision": "platform-wide: Jest check verifies the reversal query was bound to the evaluated grant identifier. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3987,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 44,
+    "decision": "platform-wide: Jest mock queues missing and available evidence for settlement status replay. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4016,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 45,
     "decision": "platform-wide: Jest mock defaults purchase snapshot queries to empty results. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3999,
+    "line": 4100,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 41,
+    "occurrence": 46,
     "decision": "platform-wide: Jest mock supplies posted, clipped and pending reservation rows. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4012,
+    "line": 4113,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 42,
+    "occurrence": 47,
     "decision": "platform-wide: Jest mock supplies an incomplete reservation snapshot. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4022,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 43,
-    "decision": "platform-wide: Jest mock supplies both frozen rules for an unmatched legacy grant. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4033,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 44,
-    "decision": "platform-wide: Jest mock supplies a reservation from another organization. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4035,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 45,
-    "decision": "platform-wide: Jest mock supplies a reservation from another member. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4055,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 46,
-    "decision": "platform-wide: Jest mock supplies per-rule shortfalls and excesses alongside pending points. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4080,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 47,
-    "decision": "platform-wide: Jest mock supplies pending and known reservations for legacy grant comparisons. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4125,
+    "line": 4123,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 48,
-    "decision": "platform-wide: Jest mock supplies a single frozen reservation for clipped point comparison. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4127,
-    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 49,
-    "decision": "platform-wide: Jest mock checks the recorded reservation lookup bindings. No database access."
+    "decision": "platform-wide: Jest mock supplies both frozen rules for an unmatched legacy grant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
     "line": 4134,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 49,
+    "decision": "platform-wide: Jest mock supplies a reservation from another organization. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4136,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 50,
+    "decision": "platform-wide: Jest mock supplies a reservation from another member. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4156,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 51,
+    "decision": "platform-wide: Jest mock supplies per-rule shortfalls and excesses alongside pending points. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4181,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 52,
+    "decision": "platform-wide: Jest mock supplies pending and known reservations for legacy grant comparisons. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4226,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 53,
+    "decision": "platform-wide: Jest mock supplies a single frozen reservation for clipped point comparison. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4228,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 54,
+    "decision": "platform-wide: Jest mock checks the recorded reservation lookup bindings. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 4235,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 55,
     "decision": "platform-wide: Jest mock varies reserved points for a posted rule. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4148,
+    "line": 4249,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 51,
+    "occurrence": 56,
     "decision": "platform-wide: Jest mock supplies a reservation for a repeated purchase read. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4161,
+    "line": 4262,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 52,
+    "occurrence": 57,
     "decision": "platform-wide: Jest mock supplies invalid reservation detail fixtures. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4198,
+    "line": 4299,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 53,
+    "occurrence": 58,
     "decision": "platform-wide: Jest mock checks unowned evaluations skip reservation reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4268,
+    "line": 4369,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 54,
+    "occurrence": 59,
     "decision": "platform-wide: Jest mock checks foreign grants trigger no reservation reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4361,
+    "line": 4462,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 55,
+    "occurrence": 60,
     "decision": "platform-wide: Jest mock queues purchase page heads and totals across tied timestamps. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4380,
+    "line": 4481,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 56,
+    "occurrence": 61,
     "decision": "platform-wide: Jest mock checks owner and trigger bindings for purchase totals. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4385,
+    "line": 4486,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 57,
+    "occurrence": 62,
     "decision": "platform-wide: Jest mock checks owner and limit bindings for outstanding purchases. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4413,
+    "line": 4514,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 58,
+    "occurrence": 63,
     "decision": "platform-wide: Jest mock inspects the recorded purchase cursor and page size. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4438,
+    "line": 4539,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 59,
+    "occurrence": 64,
     "decision": "platform-wide: Jest mock checks the paginated purchase snapshot query count. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4440,
+    "line": 4541,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 60,
+    "occurrence": 65,
     "decision": "platform-wide: Jest mock supplies an empty result for a rejected cursor. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4445,
+    "line": 4546,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 61,
+    "occurrence": 66,
     "decision": "platform-wide: Jest mock mixes another tenant or member into a purchase page. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4467,
+    "line": 4568,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 62,
+    "occurrence": 67,
     "decision": "platform-wide: Jest mock supplies opt-in outstanding purchase summaries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4482,
+    "line": 4583,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 63,
+    "occurrence": 68,
     "decision": "platform-wide: Jest mock checks reservation detail joins and owner bindings. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4533,
+    "line": 4634,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 64,
+    "occurrence": 69,
     "decision": "platform-wide: Jest mock supplies the first outstanding purchase page with lookahead. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4551,
+    "line": 4652,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 65,
+    "occurrence": 70,
     "decision": "platform-wide: Jest mock supplies the final outstanding purchase page. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4558,
+    "line": 4659,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 66,
+    "occurrence": 71,
     "decision": "platform-wide: Jest mock inspects recorded outstanding filters and cursor bindings. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4608,
+    "line": 4709,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 67,
+    "occurrence": 72,
     "decision": "platform-wide: Jest mock checks the query count across outstanding purchase pages. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4628,
+    "line": 4729,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 68,
+    "occurrence": 73,
     "decision": "platform-wide: Jest mock checks invalid outstanding filters trigger no reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4645,
+    "line": 4746,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 69,
+    "occurrence": 74,
     "decision": "platform-wide: Jest mock supplies an outstanding purchase before any grant posts. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4695,
+    "line": 4796,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 70,
+    "occurrence": 75,
     "decision": "platform-wide: Jest mock supplies both frozen rules for a repeated decision lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4731,
+    "line": 4832,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 71,
+    "occurrence": 76,
     "decision": "platform-wide: Jest mock queues partial and full evidence for the same purchase. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4765,
+    "line": 4866,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 72,
+    "occurrence": 77,
     "decision": "platform-wide: Jest mock supplies empty purchase groups with a pending reservation. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4789,
+    "line": 4890,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 73,
+    "occurrence": 78,
     "decision": "platform-wide: Jest mock supplies inconsistent pending purchase rows. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4822,
+    "line": 4923,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 74,
+    "occurrence": 79,
     "decision": "platform-wide: Jest mock supplies mismatched purchase aggregate groups. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4843,
+    "line": 4944,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 75,
+    "occurrence": 80,
     "decision": "platform-wide: Jest mock queues rule-filtered purchase heads and totals. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4873,
+    "line": 4974,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 76,
+    "occurrence": 81,
     "decision": "platform-wide: Jest mock checks the rule-filtered purchase query count. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4874,
+    "line": 4975,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 77,
+    "occurrence": 82,
     "decision": "platform-wide: Jest mock verifies both recorded queries bind the owner and grant rule. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4886,
+    "line": 4987,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 78,
+    "occurrence": 83,
     "decision": "platform-wide: Jest mock supplies a matching head for mixed-rule sibling rejection. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4889,
+    "line": 4990,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 79,
+    "occurrence": 84,
     "decision": "platform-wide: Jest mock supplies a purchase head for the wrong rule. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4920,
+    "line": 5021,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 80,
+    "occurrence": 85,
     "decision": "platform-wide: Jest mock checks invalid rule anchors trigger no purchase queries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4948,
+    "line": 5049,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 81,
+    "occurrence": 86,
     "decision": "platform-wide: Jest mock checks invalid discrepancy filters trigger no purchase queries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4957,
+    "line": 5058,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 82,
+    "occurrence": 87,
     "decision": "platform-wide: Jest mock supplies filtered purchase heads and totals. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4966,
+    "line": 5067,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 83,
+    "occurrence": 88,
     "decision": "platform-wide: Jest mock checks the filtered purchase query count. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4967,
+    "line": 5068,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 84,
+    "occurrence": 89,
     "decision": "platform-wide: Jest mock inspects recorded purchase discrepancy predicates. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 4995,
+    "line": 5096,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 85,
+    "occurrence": 90,
     "decision": "platform-wide: Jest mock supplies an empty result for a filtered cursor. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5028,
+    "line": 5129,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 86,
+    "occurrence": 91,
     "decision": "platform-wide: Jest mock checks rejected date cursors skip purchase queries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5036,
+    "line": 5137,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 87,
+    "occurrence": 92,
     "decision": "platform-wide: Jest mock queues date-filtered purchase heads and totals. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5052,
+    "line": 5153,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 88,
+    "occurrence": 93,
     "decision": "platform-wide: Jest mock verifies recorded owner and Tehran date bounds. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5055,
+    "line": 5156,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 89,
+    "occurrence": 94,
     "decision": "platform-wide: Jest mock supplies page heads for out-of-range sibling rejection. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5065,
+    "line": 5166,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 90,
+    "occurrence": 95,
     "decision": "platform-wide: Jest mock defaults open date range lookups to empty results. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5085,
+    "line": 5186,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 91,
+    "occurrence": 96,
     "decision": "platform-wide: Jest mock checks recorded open date bounds across the Tehran clock change. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5114,
+    "line": 5215,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 92,
+    "occurrence": 97,
     "decision": "platform-wide: Jest mock checks invalid date filters trigger no purchase queries. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5640,
+    "line": 5741,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 10,
     "decision": "platform-wide: Jest mock inspects the tenant-bound draft lock parameters. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 5885,
+    "line": 5986,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 11,
     "decision": "platform-wide: Jest mock supplies a synthetic rule identifier, owner and timestamp for PATCH. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 6105,
+    "line": 6206,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 12,
     "decision": "platform-wide: Jest mock simulates a missing rule for another tenant during PATCH. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 6111,
+    "line": 6212,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 13,
     "decision": "platform-wide: Jest mock checks the recorded PATCH rule and tenant bindings. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 6304,
+    "line": 6405,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 14,
     "decision": "platform-wide: Jest mock supplies changed rule evidence during PATCH authorization checks. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 277,
+    "line": 300,
     "hash": "6f99b0327b1fdba6e7978d1ab0764b9b811375eab47b615db2b36b9419708051",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 454,
+    "line": 505,
     "hash": "b7e7727c40c629430526083e0179b3390d7fad228ac9aaa692d5fb969994a23b",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 499,
+    "line": 550,
     "hash": "ddaa744b9eac695f0929e181eac40c2eed25e420f370352916b3ae49cbe97fa6",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 600,
+    "line": 649,
     "hash": "19752c28489b7fef6ed2407cdf17a6d0d89998661283b6a53d7c8a1cb71ea420",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 639,
+    "line": 688,
     "hash": "5f48855d4c25da3242c3bf60b69430aa257c3b223b7b04662f1a2fa4ef9f7a94",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 956,
+    "line": 1005,
     "hash": "6931e595369f9e3cc6417b071c031a400dcf2f3b82aa0abf2bd2afd8ebcf48cf",
     "occurrence": 0,
     "decision": "platform-wide: INSERT binds the verified organization, purchase trigger and order to each frozen rule and its negative points. The same key prevents duplicate compensation and a short batch aborts the transaction."
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1718,
+    "line": 1775,
     "hash": "749733bdaf9877fcfa64f44e766ab8f666a0fd20ea965d4749ffb7782f5c5432",
     "occurrence": 0,
     "decision": "platform-wide: creates the reward balance for the explicitly supplied organization and user; bound insert values and composite unique key prevent ambiguity"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1742,
+    "line": 1799,
     "hash": "63ca84ff1f56b762278000c15e352936ab077c20ed94c32a10b6b57a3a4ef1b9",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1773,
+    "line": 1830,
     "hash": "d02037f790ea3a082b3c6b5319b4ea0628c2a01a86b88e02056bc3afb5a35600",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 2066,
+    "line": 2123,
     "hash": "7eff152ccb06a43258cee35bfc47f91ffdfb95638929d48592eb347c2400b932",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 2096,
+    "line": 2153,
     "hash": "cbcec50989c75261ecaae6e7f7726b4d4164796180c8bd35342d75e07a3f24b5",
     "occurrence": 0,
     "decision": "platform-wide: obtains the database clock for rule changes; no domain rows accessed"
