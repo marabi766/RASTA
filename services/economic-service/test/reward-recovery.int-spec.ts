@@ -954,6 +954,21 @@ describe('issuance checkpoint recovery', () => {
                 ],
               };
         expect(balance()).toEqual(compensated);
+        const outcome = () => saved.myOutcome(issuanceId);
+        const expectedOutcome = compensated
+          ? {
+              status: 'COMPENSATED',
+              grantPoints: String(points),
+              capReductionPoints: '0',
+              originalPoints: String(points),
+              compensationPoints: String(-points),
+              remainingPoints: '0',
+            }
+          : { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' };
+        expect(runWithContext(owner, outcome)).toStrictEqual(expectedOutcome);
+        expect(runWithContext({ ...owner, userId: 'USR-OTHER' }, outcome)).toBeNull();
+        expect(runWithContext({ ...owner, organizationId: other }, outcome)).toBeNull();
+        expect(read).not.toHaveBeenCalled();
         if (paged) {
           const second = rows[1].award;
           expect(saved.reversal(second)?.balance(second)).toEqual({
@@ -975,6 +990,8 @@ describe('issuance checkpoint recovery', () => {
         });
         expect(resolve).not.toHaveBeenCalled();
         expect(balance()).toEqual(compensated);
+        expect(runWithContext(owner, outcome)).toStrictEqual(expectedOutcome);
+        expect(read).toHaveBeenCalledTimes(2);
       });
       runWithContext({ ...system, organizationId: other }, () => {
         expect(open().readIssuances(other)).toBe(untouched);
@@ -984,6 +1001,16 @@ describe('issuance checkpoint recovery', () => {
         expect(saved?.reversal(matching)?.balance(matching)).toEqual({
           netPoints: points,
           offsets: [],
+        });
+        expect(
+          runWithContext({ ...owner, organizationId: other }, () => saved?.myOutcome(issuanceId)),
+        ).toStrictEqual({
+          status: 'POSTED',
+          grantPoints: String(points),
+          capReductionPoints: '0',
+          originalPoints: String(points),
+          compensationPoints: '0',
+          remainingPoints: String(points),
         });
       });
     },

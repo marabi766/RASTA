@@ -174,6 +174,15 @@ export const preAwardRevocation = Object.freeze({
 } as const);
 export type PersonalIssuanceRevocation = typeof preAwardRevocation;
 
+export const issuanceAwardStatus = Object.freeze({
+  posted: 'POSTED',
+  compensated: 'COMPENSATED',
+} as const);
+type IssuanceAwardStatus = (typeof issuanceAwardStatus)[keyof typeof issuanceAwardStatus];
+export type PersonalIssuanceOutcome =
+  | (PersonalIssuanceBreakdown & { readonly status: IssuanceAwardStatus })
+  | PersonalIssuanceRevocation;
+
 export interface PersonalIssuanceRevocationPage {
   readonly revocations: readonly (PersonalIssuanceRevocation & { readonly issuanceId: string })[];
   readonly nextCursor?: string;
@@ -535,19 +544,37 @@ export class IssuancePostingFixtureStore {
   }
 
   /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
-  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
-    const scope = this.personalScope(issuanceId);
+  private postedFor(
+    scope: z.infer<typeof issuanceReversalScope>,
+  ): { status: IssuanceAwardStatus; breakdown: PersonalIssuanceBreakdown } | null {
     const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
     if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
     const points = frozenAwardPoints(award, scope);
     if (!points) throw RastaError.forbidden();
     return {
-      grantPoints: award.grant.points.toString(),
-      capReductionPoints: points.capReductionPoints.toString(),
-      originalPoints: award.frozenPoints.toString(),
-      compensationPoints: points.offset.toString(),
-      remainingPoints: (award.frozenPoints + points.offset).toString(),
+      status: points.offset === 0 ? issuanceAwardStatus.posted : issuanceAwardStatus.compensated,
+      breakdown: {
+        grantPoints: award.grant.points.toString(),
+        capReductionPoints: points.capReductionPoints.toString(),
+        originalPoints: award.frozenPoints.toString(),
+        compensationPoints: points.offset.toString(),
+        remainingPoints: (award.frozenPoints + points.offset).toString(),
+      },
     };
+  }
+
+  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
+    return this.postedFor(this.personalScope(issuanceId))?.breakdown ?? null;
+  }
+
+  /** Resolve both mutually exclusive outcomes from the same authorized snapshot. */
+  myOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
+    const scope = this.personalScope(issuanceId);
+    const posted = this.postedFor(scope);
+    const retained = this.retainedFor(scope, scope.issuanceId);
+    if (posted && retained) throw RastaError.forbidden();
+    if (posted) return { status: posted.status, ...posted.breakdown };
+    return retained ? preAwardRevocation : null;
   }
 
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
@@ -943,6 +970,10 @@ export class IssuancePostingSimulation {
 
   myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     return this.store.myBreakdown(issuanceId);
+  }
+
+  myOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
+    return this.store.myOutcome(issuanceId);
   }
 
   myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
