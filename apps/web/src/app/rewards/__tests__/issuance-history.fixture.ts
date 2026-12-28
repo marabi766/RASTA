@@ -6,6 +6,8 @@ import {
   stubReads as stubRewardReads,
 } from '@/test/reward-issuance';
 
+export { revocationsUrl } from '@/test/reward-issuance';
+
 export const issuedBreakdown = {
   ...issuedStatement,
   status: 'POSTED' as const,
@@ -35,7 +37,6 @@ export const preAwardRevocation = {
   source: 'FIXTURE',
   outcome: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
 };
-export const revocationsUrl = issuanceUrl + '/revocations?limit=25';
 export const firstRevocations = {
   source: 'FIXTURE',
   revocations: Array.from({ length: 25 }, (_, index) => ({

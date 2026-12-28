@@ -6,6 +6,7 @@ import { actingAccessToken } from '@/test/session-token';
 export const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
 export const issuanceUrl = rewardsUrl + '/issuance';
 export const issuancePageUrl = issuanceUrl + '?limit=25';
+export const revocationsUrl = issuanceUrl + '/revocations?limit=25';
 const userId = 'USR-TEST';
 export const issued = {
   issuanceId: 'private-active',
