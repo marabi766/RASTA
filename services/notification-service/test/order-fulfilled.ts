@@ -141,7 +141,7 @@ export const orderDisputes = [
   },
 ];
 
-export const orderFundsHolds = (['FUNDS_HELD', 'CANCELLING'] as const).map((status) => ({
+const orderHoldCase = (status: 'FUNDS_HELD' | 'CANCELLING') => ({
   scenario: 'funds hold ' + status,
   ruleKey: 'order.funds-held',
   status,
@@ -162,7 +162,11 @@ export const orderFundsHolds = (['FUNDS_HELD', 'CANCELLING'] as const).map((stat
       },
     };
   },
-}));
+});
+
+export const orderFundsHeld = orderHoldCase('FUNDS_HELD');
+export const orderHoldWhileCancelling = orderHoldCase('CANCELLING');
+export const orderFundsHolds = [orderFundsHeld, orderHoldWhileCancelling];
 
 export const disputeResolutions = (['SETTLE', 'REFUND'] as const).map((outcome) => ({
   scenario: 'dispute resolution ' + outcome,

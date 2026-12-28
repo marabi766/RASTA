@@ -201,6 +201,7 @@ describe('parts-only preferences', () => {
 
 const supplierOrders = [
   'order.created-supplier',
+  'order.funds-held-supplier',
   'order.cancelled-supplier',
   'order.disputed-supplier',
   'order.dispute-resolved-supplier',

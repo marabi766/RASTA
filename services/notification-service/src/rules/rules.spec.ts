@@ -37,6 +37,7 @@ import {
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
+  ORDER_FUNDS_HELD_SUPPLIER_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
@@ -141,6 +142,7 @@ const RULES = [
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
+  ORDER_FUNDS_HELD_SUPPLIER_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
@@ -208,6 +210,7 @@ describe('rule catalogue', () => {
     ORDER_CREATED_SUPPLIER_RULE,
     ORDER_DISPUTED_SUPPLIER_RULE,
     ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
+    ORDER_FUNDS_HELD_SUPPLIER_RULE,
     ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
@@ -573,6 +576,9 @@ describe('rule catalogue', () => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
     expect(rulesByKey(rules).has(ORDER_CREATED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(ORDER_FUNDS_HELD_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(

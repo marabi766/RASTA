@@ -1175,13 +1175,35 @@ export const ORDER_CREATED_RULE: NotificationRule<z.infer<typeof orderCreatedPay
   },
 };
 
-export const ORDER_FUNDS_HELD_RULE: NotificationRule<z.infer<typeof orderFundsHeldPayload>> = {
+const orderFundsHold = {
   ...buyerOrderRule,
-  ruleKey: 'order.funds-held',
   eventName: 'ORDER_FUNDS_HELD',
   eventVersion: 1,
   payloadSchema: orderFundsHeldPayload,
   dedupeBucket: () => 'funds-held',
+} as const;
+
+export const ORDER_FUNDS_HELD_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderFundsHeldPayload>
+> = {
+  ...orderFundsHold,
+  ...supplierReceipt,
+  ruleKey: 'order.funds-held-supplier',
+  matches: ({ status }) => status === 'FUNDS_HELD',
+  sourceIdentity: orderSourceIdentity,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...orderTemplate,
+    key: 'order.funds-held-supplier.in-app',
+    title: 'سفارش قطعات در انتظار تأیید شماست',
+    body: 'جزئیات سفارش را بررسی کنید و در صورت پذیرش، آن را تأیید کنید.',
+  },
+};
+
+export const ORDER_FUNDS_HELD_RULE: NotificationRule<z.infer<typeof orderFundsHeldPayload>> = {
+  ...orderFundsHold,
+  ruleKey: 'order.funds-held',
+  additionalRecipient: ORDER_FUNDS_HELD_SUPPLIER_RULE,
   contextAllowlist: ['orderId', 'status'],
   template: {
     ...orderTemplate,

@@ -23,7 +23,8 @@ import {
   orderDisputes,
   orderFailed,
   orderFulfilled,
-  orderFundsHolds,
+  orderFundsHeld,
+  orderHoldWhileCancelling,
 } from './order-fulfilled';
 import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
 import { returnDecisions } from './return-decisions';
@@ -95,6 +96,7 @@ describe('preferences decide who is told', () => {
 
   const dualReceipts = [
     { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
+    orderFundsHeld,
     {
       scenario: 'order cancellation',
       ruleKey: 'order.cancelled',
@@ -216,6 +218,7 @@ describe('preferences decide who is told', () => {
     expect(buyerRows.intents[0]?.sourceEventId).toBe(event.eventId);
     expect(buyerRows.intents[0]?.contextData).toEqual({
       ...orderContext,
+      ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
       ...(ruleKey === 'order.created'
         ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
         : {}),
@@ -244,6 +247,13 @@ describe('preferences decide who is told', () => {
         actionPath: '/orders/' + orderId,
       },
     ]);
+    if (event.eventName === 'ORDER_FUNDS_HELD') {
+      const financial = ['transactionId', 'totalAmountMinor', 'currency'].map((key) =>
+        String(event.payload[key]),
+      );
+      expectNotDisclosed(buyerRows.inApp, [supplier, ...financial], { input: event.payload });
+      expectNotDisclosed(supplierRows.inApp, [buyer, ...financial], { input: event.payload });
+    }
     if (event.eventName === 'ORDER_DISPUTED') {
       expectNotDisclosed(
         [...buyerRows.inApp, ...supplierRows.inApp],
@@ -280,7 +290,7 @@ describe('preferences decide who is told', () => {
   });
 
   const cases = [
-    ...orderFundsHolds,
+    orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     ...returnDecisions,
