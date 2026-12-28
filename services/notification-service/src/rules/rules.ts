@@ -1061,14 +1061,33 @@ export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
   },
 };
 
-export const RETURN_CANCELLED_RULE: NotificationRule<ReturnCancelledPayload> = {
+const returnCancellation = {
   ...buyerReturnRule,
-  ruleKey: 'return.cancelled',
   eventName: RETURN_REQUEST_EVENTS.RETURN_CANCELLED,
   payloadSchema: returnCancelledPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'cancelled',
+} as const;
+
+export const RETURN_CANCELLED_SUPPLIER_RULE: AdditionalRecipient<ReturnCancelledPayload> = {
+  ...returnCancellation,
+  ...supplierReceipt,
+  ruleKey: 'return.cancelled-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...returnTemplate,
+    key: 'return.cancelled-supplier.in-app',
+    title: 'درخواست مرجوعی لغو شد',
+    body: 'خریدار درخواست را لغو کرد. پردازش این مرجوعی را متوقف کنید.',
+  },
+};
+
+export const RETURN_CANCELLED_RULE: NotificationRule<ReturnCancelledPayload> = {
+  ...returnCancellation,
+  ruleKey: 'return.cancelled',
+  additionalRecipient: RETURN_CANCELLED_SUPPLIER_RULE,
   contextAllowlist: ['returnRequestId', 'cancelledFrom'],
   template: {
     ...returnTemplate,

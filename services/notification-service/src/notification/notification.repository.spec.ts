@@ -34,7 +34,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { returnInTransit } from '../../test/return-in-transit';
-import { returnReceipts } from '../../test/return-receipts';
+import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
@@ -684,12 +684,24 @@ describe('notification dedupe window', () => {
     'ORDER_SETTLEMENT_STARTED',
     'ORDER_SETTLEMENT_FAILED',
   ] as const;
-  it.each(recoveryEvents)('recovers a rolled-back supplier %s exactly once', async (name) => {
+  const recoveryCases = [
+    ...recoveryEvents.map((name) => ({ name })),
+    ...cancellationCases.map(({ cancelledFrom }) => ({
+      name: 'RETURN_CANCELLED' as const,
+      cancelledFrom,
+    })),
+  ];
+  it.each(recoveryCases)('recovers a rolled-back supplier %p exactly once', async (scenario) => {
     const db = new DatabaseSync(':memory:');
     try {
       const buyer = 'ORG_' + ulid();
       const supplier = 'ORG_' + ulid();
-      const event = supplierEvent(name, buyer, supplier);
+      const { name } = scenario;
+      const event =
+        name === 'RETURN_CANCELLED'
+          ? returnReceipts(buyer, supplier, scenario.cancelledFrom).cancelled
+          : supplierEvent(name, buyer, supplier);
+      const intents: Prisma.NotificationIntentCreateInput[] = [];
       const failure = new Error('Supplier write unavailable');
       let failOnce = true;
       const { repository } = dedupeRepository(
@@ -701,6 +713,7 @@ describe('notification dedupe window', () => {
             failOnce = false;
             throw failure;
           }
+          intents.push(row);
           return row;
         },
       );
@@ -739,6 +752,35 @@ describe('notification dedupe window', () => {
         }
         expect(getOrganizationId()).toBe(buyer);
       });
+      if (name === 'RETURN_CANCELLED') {
+        expect(intents).toHaveLength(2);
+        const { fixture, sellerFixture } = dispatchFixtures();
+        const purchaser = fixture();
+        purchaser.recipients[0]!.role = 'PROCUREMENT_USER';
+        const supplierRule = 'return.cancelled-supplier';
+        for (const [h, intent, organizationId, ruleKey] of [
+          [purchaser, intents[0], buyer, 'return.cancelled'],
+          [sellerFixture(supplierRule), intents[1], supplier, supplierRule],
+        ] as const) {
+          Object.assign(h.intent, intent);
+          await h.run();
+          expect(h.inbox).toHaveBeenCalledTimes(1);
+          expect(h.inbox).toHaveBeenCalledWith({
+            data: [
+              expect.objectContaining({
+                organizationId,
+                userId: 'one',
+                ruleKey,
+                subjectId: event.aggregateId,
+                actionPath: '/returns/' + event.aggregateId,
+              }),
+            ],
+          });
+          expect(h.commit).toHaveBeenCalledWith(
+            expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+          );
+        }
+      }
     } finally {
       db.close();
     }
@@ -830,6 +872,7 @@ describe('notification dedupe window', () => {
   const supplierReceipts = [
     ...supplierDecisions,
     ...supplierReturns,
+    'RETURN_CANCELLED',
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
@@ -847,6 +890,7 @@ describe('notification dedupe window', () => {
     supplier: string,
   ): EventEnvelope {
     if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
+    if (name === 'RETURN_CANCELLED') return returnReceipts(buyer, supplier, 'AUTHORIZED').cancelled;
     if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
@@ -911,7 +955,8 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const isReturn = name === 'RETURN_REQUESTED' || name === 'RETURN_IN_TRANSIT';
+      const isReturn =
+        name === 'RETURN_REQUESTED' || name === 'RETURN_CANCELLED' || name === 'RETURN_IN_TRANSIT';
       const dualReceipt =
         isReturn ||
         name === 'ORDER_CREATED' ||
@@ -951,6 +996,7 @@ describe('notification dedupe window', () => {
       if (dualReceipt) {
         const ruleKey = {
           RETURN_REQUESTED: 'return.requested',
+          RETURN_CANCELLED: 'return.cancelled',
           RETURN_IN_TRANSIT: 'return.in-transit',
           ORDER_CREATED: 'order.created',
           ORDER_FUNDS_HELD: 'order.funds-held',
@@ -2792,6 +2838,7 @@ describe('provincial notification claims', () => {
         'return.authorized',
         'return.rejected',
         'return.cancelled',
+        'return.cancelled-supplier',
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',
@@ -2842,6 +2889,7 @@ describe('provincial notification claims', () => {
         'return.authorized',
         'return.rejected',
         'return.cancelled',
+        'return.cancelled-supplier',
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',
