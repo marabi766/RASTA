@@ -422,7 +422,7 @@ function postingRecheck(
   ) {
     return {
       label: 'بررسی دوبارهٔ ثبت در دفتر کل',
-      note: 'این بررسی فقط وضعیت ثبت افزایش موجودی را نشان می‌دهد. پرداخت تازه‌ای انجام نمی‌شود.',
+      note: 'ثبت افزایش موجودی در دفتر کل دوباره بررسی می‌شود. پرداخت یا بازپرداخت تازه‌ای انجام نمی‌شود.',
     };
   }
   return undefined;
@@ -486,8 +486,12 @@ export function PaymentHistory({
             : walletReversalHref(context, selectedHistory, refreshSelection),
         }
       : undefined;
+  // An unverified credit withholds the selection but leaves a scoped transaction to recheck.
   const retryReversal =
-    refreshSelection && selection?.result.kind === 'UNAVAILABLE' && showReversal;
+    showReversal &&
+    refreshSelection &&
+    (selection?.result.kind === 'UNAVAILABLE' ||
+      (!selection && postingUnavailable && 'paymentTransactionId' in refreshSelection));
   const refreshForm = (
     <form method="get" action={HISTORY} dir="rtl">
       <ContextField context={context} />
