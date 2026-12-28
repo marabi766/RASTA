@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement, ReactNode } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
@@ -15,6 +16,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { supplierDirectoryHref } from '../supplier-directory';
+import { verifiedBuyerOrderHref } from '../supplier-order-link';
 import { supplierComparison, supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { actingScope } from '@/server/session-organization';
@@ -41,7 +43,7 @@ export default async function SupplierPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement<{ children: ReactNode }>> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
@@ -70,21 +72,25 @@ export default async function SupplierPage({
     result.kind !== 'FORBIDDEN' &&
     result.kind !== 'NOT_FOUND' &&
     !(result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED);
-  const performance = await fetchOwnPerformance(session, id, result);
   const context = pageContext(session);
   const canReturn = kind === 'valid' && result.kind === 'OK';
+  const [performance, orderHref] = await Promise.all([
+    fetchOwnPerformance(session, id, result),
+    canReturn ? verifiedBuyerOrderHref(session, query, result.data) : undefined,
+  ]);
   const { fromProduct, ...selection } = (canReturn ? supplierComparison(query) : undefined) ?? {};
   const comparisonHref = fromProduct
     ? contextHref(context, `/marketplace/${encodeURIComponent(fromProduct)}`, selection, {
         bindPath: true,
       })
     : undefined;
-  // A malformed catalogue cursor must not become a supplier directory cursor.
+  // Never reuse order or catalogue selections as supplier directory cursors.
   const directoryLink =
-    query.fromProduct === undefined ||
-    query.status !== undefined ||
-    query.capability !== undefined ||
-    query.history !== undefined;
+    query.fromOrder === undefined &&
+    (query.fromProduct === undefined ||
+      query.status !== undefined ||
+      query.capability !== undefined ||
+      query.history !== undefined);
   const directoryHref =
     canReturn && directoryLink ? supplierDirectoryHref(context, query) : '/suppliers';
 
@@ -100,7 +106,12 @@ export default async function SupplierPage({
       sidebar={<PortalSidebar session={session} currentHref="/suppliers" />}
     >
       <PageHeader title="پرونده‌ی تأمین‌کننده" description="صلاحیت‌ها، وضعیت و تاریخچه‌ی تعلیق." />
-      <div className="mt-2">
+      <div className="mt-2 flex flex-wrap gap-2">
+        {orderHref ? (
+          <ButtonLink href={orderHref} tone="quiet" referrerPolicy="no-referrer">
+            بازگشت به سفارش خرید
+          </ButtonLink>
+        ) : null}
         <ButtonLink
           href={comparisonHref ?? directoryHref}
           tone="quiet"
