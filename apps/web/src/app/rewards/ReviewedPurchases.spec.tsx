@@ -6,6 +6,7 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  lookupPurchaseEvaluations,
   lookupPurchaseReversal,
   lookupPurchaseReversals,
   readPendingRefund,
@@ -13,6 +14,7 @@ import {
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
+  type PurchaseEvaluationsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type ReversalReview,
@@ -37,6 +39,7 @@ jest.mock('@/server/rewards', () => ({
   fetchMyRewards: jest.fn(),
   fetchMyParticipation: jest.fn(),
   fetchMyRecognition: jest.fn(),
+  lookupPurchaseEvaluations: jest.fn(),
   lookupPurchaseReversal: jest.fn(),
   lookupPurchaseReversals: jest.fn(),
   readPendingRefund: jest.fn(),
@@ -80,11 +83,15 @@ const first: ReversalReview = {
   ],
 };
 
-async function page(review: ReversalReview, activeSession = session): Promise<React.JSX.Element> {
+function setupSession(activeSession: typeof session): void {
   jest.mocked(currentSession).mockResolvedValue(activeSession);
   jest.mocked(fetchMyIssuance).mockResolvedValue(null);
   jest.mocked(fetchMyParticipation).mockResolvedValue({ kind: 'NOT_FOUND' });
   jest.mocked(fetchMyRecognition).mockResolvedValue({ kind: 'NOT_FOUND' });
+}
+
+async function page(review: ReversalReview, activeSession = session): Promise<React.JSX.Element> {
+  setupSession(activeSession);
   jest.mocked(fetchMyRewards).mockResolvedValue({
     kind: 'OK',
     data: {
@@ -107,6 +114,180 @@ async function page(review: ReversalReview, activeSession = session): Promise<Re
     }),
   });
 }
+
+describe('selected purchase evaluations', () => {
+  const lookup = jest.mocked(lookupPurchaseEvaluations);
+  const submit = 'بررسی ارزیابی‌های انتخاب‌شده';
+  const retry = 'تلاش دوباره برای بررسی ارزیابی‌ها';
+  const posted = 'برای این خرید امتیاز ثبت شده است.';
+  const missing = 'نتیجه‌ای برای این ارزیابی پیدا نشد. وضعیت امتیاز مشخص نیست.';
+
+  beforeEach(() => {
+    lookup.mockReset();
+  });
+
+  async function evaluationPage(activeSession = session, count = 3): Promise<React.JSX.Element> {
+    setupSession(activeSession);
+    const row = { evaluatedAt: grant.grantedAt, outstandingRuleCount: 2 };
+    jest.mocked(fetchMyRewards).mockResolvedValue({
+      kind: 'OK',
+      data: {
+        balance: 1234,
+        rewards: [],
+        purchaseSummary: { grossPoints: 0, orderCount: 0, byRule: [] },
+        outstandingPurchases: [
+          ...Array.from({ length: count }, (_, index) => ({
+            ...row,
+            lookupRef: `opaque-${index}`,
+            recheckToken: `individual-${index}`,
+          })),
+          row,
+          { ...row, detailToken: 'partial' },
+        ],
+      },
+    });
+    return RewardsPage({
+      searchParams: Promise.resolve({ history: 'purchases', ctx: pageContext(activeSession) }),
+    });
+  }
+
+  function view(): ReturnType<typeof within> {
+    return within(document.getElementById('outstanding-purchases')!);
+  }
+
+  it('associates tied rows by page order and keeps missing evidence separate from reserved points', async () => {
+    lookup.mockResolvedValueOnce({
+      kind: 'batch',
+      items: [
+        { kind: 'posted', reversal: { status: 'APPLIED', hasPendingCase: true } },
+        { kind: 'missing' },
+        {
+          kind: 'evaluated',
+          notice: {
+            evaluation: 'EVALUATED',
+            outstandingRuleCount: 2,
+            outstandingPoints: 15,
+            reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: false },
+          },
+        },
+      ],
+    });
+    const { container } = render(await evaluationPage());
+    const boxes = view().getAllByRole('checkbox');
+    expect(boxes).toHaveLength(3);
+    expect(boxes[0]).toHaveAccessibleName('انتخاب ارزیابی ۱');
+    expect(container.innerHTML).not.toContain('opaque-');
+    expect(view().getAllByRole('button', { name: 'بررسی دوبارهٔ امتیاز این خرید' })).toHaveLength(
+      3,
+    );
+    expect(view().getByRole('link', { name: 'امتیازهای ثبت‌شدهٔ این خرید' })).toBeInTheDocument();
+    const button = view().getByRole('button', { name: submit });
+    expect(button).toBeDisabled();
+    for (const box of boxes.slice().reverse()) fireEvent.click(box);
+    fireEvent.click(button);
+    await view().findByText(missing);
+    expect(lookup).toHaveBeenCalledWith(session, ['opaque-0', 'opaque-1', 'opaque-2']);
+    const rows = view().getAllByRole('listitem');
+    expect(rows[0]).toHaveTextContent(posted);
+    expect(rows[0]).toHaveTextContent(
+      'برگشت کل مبلغ تسویه ثبت شده است. درخواست دیگری هم در دست بررسی است.',
+    );
+    expect(rows[1]).toHaveTextContent(missing);
+    expect(rows[1]).not.toHaveTextContent(/[۰-۹0-9]+ (امتیاز|قاعده)/);
+    expect(rows[2]).toHaveTextContent('۱۵ امتیاز رزرو شده و در موجودی شما لحاظ نشده است.');
+    expect(rows[2]).toHaveTextContent('برگشت بخشی از مبلغ تسویه ثبت شده است.');
+    fireEvent.click(boxes[1]!);
+    expect(view().queryByText(posted)).not.toBeInTheDocument();
+    expect(view().queryByText(missing)).not.toBeInTheDocument();
+  });
+
+  it('limits the selection, releases a slot on deselection and hides controls without signed rows', async () => {
+    const { rerender } = render(await evaluationPage(session, 6));
+    const boxes = view().getAllByRole('checkbox');
+    for (const box of boxes.slice(0, 5)) fireEvent.click(box);
+    expect(boxes[5]).toBeDisabled();
+    fireEvent.click(boxes[0]!);
+    expect(boxes[5]).toBeEnabled();
+    rerender(await evaluationPage(session, 0));
+    expect(view().queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(view().queryByRole('button', { name: submit })).not.toBeInTheDocument();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('retries the same selection after a network error and a partial response without leaking either', async () => {
+    lookup
+      .mockRejectedValueOnce(new Error('private-error'))
+      .mockResolvedValueOnce({ kind: 'batch', items: [{ kind: 'posted' }] })
+      .mockResolvedValueOnce({
+        kind: 'batch',
+        items: [{ kind: 'missing' }, { kind: 'evaluated', notice: { evaluation: 'NO_RULE' } }],
+      });
+    render(await evaluationPage());
+    const boxes = view().getAllByRole('checkbox');
+    fireEvent.click(boxes[0]!);
+    fireEvent.click(boxes[2]!);
+    fireEvent.click(view().getByRole('button', { name: submit }));
+    fireEvent.click(await view().findByRole('button', { name: retry }));
+    const again = await view().findByRole('button', { name: retry });
+    expect(view().queryByText(/private-error/)).not.toBeInTheDocument();
+    expect(view().queryByText(posted)).not.toBeInTheDocument();
+    fireEvent.click(again);
+    await view().findByText(missing);
+    expect(view().getByText('برای این خرید قاعدهٔ امتیازدهی اعمال نشده است.')).toBeInTheDocument();
+    expect(lookup).toHaveBeenCalledTimes(3);
+    for (const [, handles] of lookup.mock.calls) expect(handles).toEqual(['opaque-0', 'opaque-2']);
+  });
+
+  it('allows a retry on temporary session failure and clears the selection on sign-out', async () => {
+    render(await evaluationPage());
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest
+      .mocked(missingSessionReason)
+      .mockResolvedValueOnce('SESSION_UNAVAILABLE')
+      .mockResolvedValueOnce('NO_SESSION');
+    const box = view().getAllByRole('checkbox')[0]!;
+    fireEvent.click(box);
+    fireEvent.click(view().getByRole('button', { name: submit }));
+    const again = await view().findByRole('button', { name: retry });
+    expect(box).toBeChecked();
+    fireEvent.click(again);
+    expect(await view().findByRole('alert')).toBeInTheDocument();
+    expect(box).not.toBeChecked();
+    expect(box).toBeDisabled();
+    expect(view().queryByRole('button', { name: retry })).not.toBeInTheDocument();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('disables resubmission while pending and discards late results after an account switch', async () => {
+    let finish!: (response: PurchaseEvaluationsResult) => void;
+    lookup.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(await evaluationPage());
+    const box = view().getAllByRole('checkbox')[0]!;
+    fireEvent.click(box);
+    const button = view().getByRole('button', { name: submit });
+    fireEvent.click(button);
+    await view().findByText('در حال بررسی ارزیابی‌ها…');
+    expect(button).toBeDisabled();
+    expect(box).toBeDisabled();
+    rerender(
+      await evaluationPage({
+        ...session,
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-B' }),
+      }),
+    );
+    await act(async () => {
+      finish({ kind: 'batch', items: [{ kind: 'posted' }] });
+    });
+    expect(view().queryByText(posted)).not.toBeInTheDocument();
+    expect(view().getAllByRole('checkbox')[0]).not.toBeChecked();
+    expect(view().getByRole('button', { name: submit })).toBeDisabled();
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('pending refund history', () => {
   const read = jest.mocked(readPendingRefund);

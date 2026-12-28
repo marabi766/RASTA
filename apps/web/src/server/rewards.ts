@@ -93,6 +93,7 @@ function signReversal(
 }
 
 const maxOutstandingPurchases = 5;
+export const PURCHASE_EVALUATION_LIMIT = 5;
 const reviewBatchSize = 5;
 // A keyed digest binds a signed position to its ordered page without exposing grant IDs.
 const purchaseSnapshot = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -251,6 +252,7 @@ interface MyRewards {
     outstandingRuleCount: number;
     detailToken?: string;
     recheckToken?: string;
+    lookupRef?: string;
   }[];
   readonly purchaseSummary?: {
     grossPoints: number;
@@ -1382,6 +1384,74 @@ function refundLinks<T>(purpose: string, target: z.ZodType<T>) {
 }
 
 const unpostedLinks = refundLinks('reward-personal-unposted-refund', refundTarget);
+const evaluationLinks = refundLinks(
+  'reward-personal-evaluation-selection',
+  z.strictObject({ batchId: z.uuid(), ...evaluationLookup.shape }),
+);
+
+const evaluationItem = z.union([
+  z.strictObject({ grantId: grantCursor, reversal: purchaseReversal.optional() }),
+  z.strictObject({ grantId: z.null() }),
+  evaluationNotice.safeExtend({ grantId: z.null() }),
+]);
+
+export type PurchaseEvaluationItem =
+  | { kind: 'posted'; reversal?: z.infer<typeof purchaseReversal> }
+  | { kind: 'missing' }
+  | { kind: 'evaluated'; notice: z.infer<typeof evaluationNotice> };
+export type PurchaseEvaluationsResult =
+  | { kind: 'batch'; items: PurchaseEvaluationItem[] }
+  | { kind: 'invalid' | 'forbidden' | 'unavailable' };
+
+export async function lookupPurchaseEvaluations(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<PurchaseEvaluationsResult> {
+  const owner = personalPurchaseOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  if (!references.length || references.length > PURCHASE_EVALUATION_LIMIT)
+    return { kind: 'invalid' };
+  const evaluations: z.infer<typeof evaluationLookup>[] = [];
+  let batchId: string | undefined;
+  for (const reference of references) {
+    if (typeof reference !== 'string') return { kind: 'invalid' };
+    const link = evaluationLinks.read(session, owner.userId, reference);
+    if (!link || (batchId && link.target.batchId !== batchId)) return { kind: 'invalid' };
+    const { evaluatedAt, evaluationRef } = link.target;
+    if (evaluations.some((row) => row.evaluationRef === evaluationRef)) return { kind: 'invalid' };
+    batchId = link.target.batchId;
+    evaluations.push({ evaluationRef, evaluatedAt });
+  }
+
+  // This read-only POST returns an ordered snapshot. A missing item occupies its
+  // own position and must never be treated as a zero-point evaluation.
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/lookups?includeReservedPoints=true',
+    idempotency: 'NONE',
+    body: { evaluations },
+    schema: z.strictObject({
+      ...owner,
+      items: z.array(evaluationItem).length(evaluations.length),
+    }),
+    mapping: { paths: {}, fallback: 'بررسی امتیاز خرید انجام نشد.' },
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  return {
+    kind: 'batch',
+    items: reply.data.items.map((item): PurchaseEvaluationItem => {
+      if (item.grantId !== null)
+        return { kind: 'posted', ...(item.reversal && { reversal: item.reversal }) };
+      if (!('evaluation' in item)) return { kind: 'missing' };
+      const { evaluation, outstandingRuleCount, outstandingPoints, reversal } = item;
+      return {
+        kind: 'evaluated',
+        notice: { evaluation, outstandingRuleCount, outstandingPoints, reversal },
+      };
+    }),
+  };
+}
 
 async function readRefundEvaluation<
   T extends z.infer<typeof appliedReversal | typeof pendingReversal>,
@@ -3095,6 +3165,10 @@ export async function fetchMyRewards(
       };
     }
   }
+  const evaluationBatch =
+    outstandingPurchases?.some((row) => row.evaluationRef) && personalPurchaseOwner(session)
+      ? randomUUID()
+      : undefined;
   return {
     kind: 'OK',
     data: {
@@ -3125,6 +3199,15 @@ export async function fetchMyRewards(
                   matchedGrantId && purchaseToken(session, matchedGrantId, purpose);
                 return {
                   ...row,
+                  ...(evaluationBatch &&
+                    !matchedGrantId &&
+                    evaluationRef && {
+                      lookupRef: evaluationLinks.issue(session, owner.userId.value, {
+                        batchId: evaluationBatch,
+                        evaluationRef,
+                        evaluatedAt,
+                      }),
+                    }),
                   ...(matchedGrantId &&
                     detailToken && {
                       detailToken:
