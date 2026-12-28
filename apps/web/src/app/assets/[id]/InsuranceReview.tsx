@@ -3231,16 +3231,16 @@ type ReceiptHistoryProps = HistoryProps & {
   pendingReference: string | null;
 };
 
-type RenewalStatus = SavedReceipt | 'RETRY' | 'CHANGED' | 'UNAVAILABLE' | 'UNVERIFIED';
-type RenewalRefresh = {
+type SavedReceiptStatus = SavedReceipt | 'RETRY' | 'CHANGED' | 'UNAVAILABLE' | 'UNVERIFIED';
+type ReceiptStatusBatch = {
   historyKey: string;
-  statuses: ReadonlyMap<string, RenewalStatus>;
+  statuses: ReadonlyMap<string, SavedReceiptStatus>;
   pending: boolean;
   refused?: Extract<InsuranceReviewState, { kind: 'REFUSED' }>;
 };
 
-function confirmedRenewals(lookup: ReceiptLookup | null): Map<string, RenewalStatus> {
-  const statuses = new Map<string, RenewalStatus>();
+function confirmedReceipts(lookup: ReceiptLookup | null): Map<string, SavedReceiptStatus> {
+  const statuses = new Map<string, SavedReceiptStatus>();
   if (lookup?.kind === 'SINGLE' && lookup.result.kind === 'SIMULATED')
     statuses.set(lookup.reference, lookup.result);
   if (lookup?.kind === 'PARTIAL') statuses.set(lookup.verified, lookup.receipt);
@@ -3251,7 +3251,10 @@ function confirmedRenewals(lookup: ReceiptLookup | null): Map<string, RenewalSta
   return statuses;
 }
 
-function renewalStatus(result: InsuranceReviewState | undefined, reference: string): RenewalStatus {
+function savedReceiptStatus(
+  result: InsuranceReviewState | undefined,
+  reference: string,
+): SavedReceiptStatus {
   if (!result || canRetryReceipt(result, reference)) return 'RETRY';
   if (result.kind === 'SIMULATED') return result;
   if (result.kind === 'STATUS_TERMS_CHANGED' && result.confirmation === reference) return 'CHANGED';
@@ -3259,15 +3262,18 @@ function renewalStatus(result: InsuranceReviewState | undefined, reference: stri
   return 'UNVERIFIED';
 }
 
-function RenewalStatusSummary({
+function ReceiptStatusSummary({
   status,
   samples,
+  renewal,
 }: {
-  status: RenewalStatus;
+  status: SavedReceiptStatus;
   samples: Labels;
+  renewal: boolean;
 }): ReactElement {
   if (status === 'RETRY') return <p>{RECEIPT_RETRY_MESSAGE}</p>;
-  if (status === 'CHANGED') return <p>{RENEWAL_CHANGED_MESSAGE}</p>;
+  if (status === 'CHANGED')
+    return <p>{renewal ? RENEWAL_CHANGED_MESSAGE : STATUS_TERMS_CHANGED_MESSAGE}</p>;
   if (status === 'UNAVAILABLE') return <p>{RECEIPT_UNAVAILABLE_MESSAGE}</p>;
   if (status === 'UNVERIFIED') return <p>وضعیت این رسید تأیید نشد.</p>;
   return (
@@ -3330,7 +3336,8 @@ function ReceiptHistoryContent({
     setLimits({ premium: '', deductible: limits.deductible });
   }
   const renewal = review.renewalPolicyId !== null;
-  const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
+  const receiptKind = renewal ? 'تمدید' : 'خرید بیمهٔ جدید';
+  const label = 'نمایش رسید شبیه‌سازی ' + receiptKind;
   const isActive = useReceiptScopeActive();
   const historyVersion = useRef(0);
   const historyKey = JSON.stringify([pendingReference, references]);
@@ -3360,28 +3367,29 @@ function ReceiptHistoryContent({
     },
     null,
   );
-  // Keep reads outside React's shared transition queue so a slow previous policy
-  // cannot delay this policy's status results.
-  const [renewals, setRenewals] = useState<RenewalRefresh | null>(null);
-  if (renewals && renewals.historyKey !== historyKey) setRenewals(null);
-  const pending = checking || !!renewals?.pending;
+  // Keep reads outside React's shared transition queue so a slow previous asset
+  // or policy cannot delay the current history's status results.
+  const [batch, setBatch] = useState<ReceiptStatusBatch | null>(null);
+  if (batch && batch.historyKey !== historyKey) setBatch(null);
+  const pending = checking || !!batch?.pending;
   const statuses =
-    renewals?.statuses ?? confirmedRenewals(lookup?.historyKey === historyKey ? lookup : null);
+    batch?.statuses ?? confirmedReceipts(lookup?.historyKey === historyKey ? lookup : null);
   const outstanding = references.filter(
     (ref) => !statuses.has(ref) || statuses.get(ref) === 'RETRY',
   );
-  async function refreshRenewals(): Promise<void> {
+  async function refreshReceipts(): Promise<void> {
     if (
-      !renewal ||
       pending ||
       pendingReference ||
+      batch?.refused ||
+      !outstanding.length ||
       !isActive() ||
       !matchesReceiptList(slot, references)
     )
       return;
     const version = historyVersion.current;
     if (lookup) startTransition(() => check(null));
-    setRenewals({ historyKey, statuses, pending: true });
+    setBatch({ historyKey, statuses, pending: true });
     const next = new Map(statuses);
     // receiptReferences caps and deduplicates this list. Stop serial reads on
     // scope change or refusal, without ever mutating saved references.
@@ -3389,16 +3397,16 @@ function ReceiptHistoryContent({
       const result = await readReceiptStatus(review, reference);
       if (!isActive() || version !== historyVersion.current) return;
       if (!matchesReceiptList(slot, references)) {
-        setRenewals(null);
+        setBatch(null);
         return;
       }
       if (result?.kind === 'REFUSED') {
-        setRenewals({ historyKey, pending: false, statuses: new Map(), refused: result });
+        setBatch({ historyKey, pending: false, statuses: new Map(), refused: result });
         return;
       }
-      next.set(reference, renewalStatus(result, reference));
+      next.set(reference, savedReceiptStatus(result, reference));
     }
-    setRenewals({ historyKey, statuses: next, pending: false });
+    setBatch({ historyKey, statuses: next, pending: false });
   }
   const single = !pending && lookup?.kind === 'SINGLE' ? lookup : null;
   const opened =
@@ -3532,27 +3540,28 @@ function ReceiptHistoryContent({
         />
       )}
       {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
-      {renewal && references.length > 1 && outstanding.length > 0 && !renewals?.refused && (
+      {references.length > 1 && outstanding.length > 0 && !batch?.refused && (
         <Button
           type="button"
           tone="secondary"
           disabled={pending}
-          aria-busy={renewals?.pending}
-          onClick={() => void refreshRenewals()}
+          aria-busy={batch?.pending}
+          onClick={() => void refreshReceipts()}
         >
-          {renewals?.pending
-            ? 'در حال بررسی وضعیت رسیدهای تمدید…'
-            : renewals
-              ? 'بررسی دوبارهٔ رسیدهای ناموفق تمدید'
-              : 'بررسی وضعیت رسیدهای باقی‌ماندهٔ تمدید'}
+          {batch?.pending
+            ? 'در حال بررسی وضعیت رسیدهای ' + receiptKind + '…'
+            : batch
+              ? 'بررسی دوبارهٔ رسیدهای ناموفق ' + receiptKind
+              : 'بررسی وضعیت رسیدهای باقی‌ماندهٔ ' + receiptKind}
           {policyLabel} ({toPersianDigits(String(outstanding.length))})
         </Button>
       )}
-      {renewals?.refused && <Alert tone="info">{reviewMessage(renewals.refused)}</Alert>}
-      {renewals && !renewals.refused && (
+      {batch?.refused && <Alert tone="info">{reviewMessage(batch.refused)}</Alert>}
+      {batch && !batch.refused && (
         <Alert tone="info">
           این بررسی فقط برای نمایش وضعیت شبیه‌سازی است. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد
-          و پوششی ایجاد نشد. بیمه‌نامهٔ فعلی تمدید نشد.
+          و پوششی ایجاد نشد.
+          {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
         </Alert>
       )}
       {references.length > 1 && !opened && !pending && !comparison && (
@@ -3562,14 +3571,14 @@ function ReceiptHistoryContent({
         const number = toPersianDigits(String(index + 1));
         const title = references.length > 1 ? label + ' شمارهٔ ' + number : label;
         const result = single?.reference === reference ? single.result : undefined;
-        const status = renewals?.statuses.get(reference);
+        const status = batch?.statuses.get(reference);
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
             {status && (
               <div role="group" aria-label={'وضعیت رسید شمارهٔ ' + number + policyLabel}>
                 <p className="font-medium">وضعیت رسید شمارهٔ {number}</p>
-                <RenewalStatusSummary status={status} samples={samples} />
+                <ReceiptStatusSummary status={status} samples={samples} renewal={renewal} />
               </div>
             )}
             {result?.kind === 'SIMULATED' ? (
@@ -3601,7 +3610,7 @@ function ReceiptHistoryContent({
                   tone="secondary"
                   disabled={pending}
                   onClick={() => {
-                    setRenewals(null);
+                    setBatch(null);
                     startTransition(() => check([reference]));
                   }}
                   aria-label={title + policyLabel}
