@@ -35,6 +35,7 @@ import {
   TableScroll,
   TopBar,
 } from '@/ui';
+import { offerRowId } from '../offer-snapshot';
 import { OfferForm } from './OfferForm';
 import { mintStockFocus, mintStockResume, readStockFocus, readStockResume } from './stock-focus';
 
@@ -100,13 +101,15 @@ export function ProductLabel({
   );
 }
 
-function comparisonLink(context: string, productId: string): ReactElement {
+function comparisonLink(context: string, { id, productId }: SellerOffer): ReactElement | null {
+  const rowId = offerRowId(id);
+  if (!rowId) return null;
   // Keep the signed seller history and unsaved form state in the original tab.
   return (
     <a
       href={contextHref(
         context,
-        `/marketplace/${encodeURIComponent(productId)}`,
+        `/marketplace/${encodeURIComponent(productId)}#${rowId}`,
         {},
         { bindPath: true },
       )}
@@ -199,7 +202,7 @@ export function OffersTable({
                 offer.status === 'PUBLISHED' &&
                 productsById.has(offer.productId) &&
                 PRODUCT_SEGMENT.test(offer.productId)
-                  ? comparisonLink(comparisonContext, offer.productId)
+                  ? comparisonLink(comparisonContext, offer)
                   : null}
               </td>
               <td className="p-3">

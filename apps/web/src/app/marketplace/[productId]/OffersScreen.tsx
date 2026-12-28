@@ -41,7 +41,12 @@ import {
   SortQuantity,
   SupplierComparisonLink,
 } from './PlaceOrderForm';
-import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
+import {
+  hasPermittedQuantity,
+  minimumAmountIssue,
+  offerRowId,
+  validOfferSnapshot,
+} from '../offer-snapshot';
 import { catalogueParams, type CataloguePage } from '../MarketplaceScreen';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
@@ -224,8 +229,16 @@ function OfferRows({
             const state =
               productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
             return (
-              <tr key={offer.id} className="border-b border-border">
+              <tr
+                key={offer.id}
+                id={offerRowId(offer.id)}
+                tabIndex={-1}
+                className="group/offer scroll-mt-24 border-b border-border target:outline-2 target:-outline-offset-2 target:outline-focus"
+              >
                 <td className="p-3">
+                  <span className="hidden text-xs font-medium text-accent-on-surface group-target/offer:block">
+                    پیشنهاد مورد نظر
+                  </span>
                   <IsolatedText className="wrap-anywhere">
                     {supplierHref ? (
                       <SupplierComparisonLink

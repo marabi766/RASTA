@@ -5,6 +5,14 @@ import type { Offer } from '@/server/marketplace';
 // The signed version and the service's createOrderSchema both require an INT.
 const MAX_OFFER_VERSION = 2_147_483_647;
 const MAX_OFFER_ID_LENGTH = 64;
+const CATALOGUE_ID = /^[A-Za-z0-9_-]+$/;
+
+/** Match the seller catalogue's ID alphabet when building public fragment targets. */
+export function offerRowId(offerId: string): string | undefined {
+  return offerId.length <= MAX_OFFER_ID_LENGTH && CATALOGUE_ID.test(offerId)
+    ? `offer-${offerId}`
+    : undefined;
+}
 
 // Zero is valid money for comparison, but cannot fund a single-line order.
 function comparisonPrice({ unitPriceMinor: amountMinor, currency }: Offer): bigint | null {

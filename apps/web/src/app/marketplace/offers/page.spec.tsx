@@ -1728,7 +1728,12 @@ describe('seller links to the buyer comparison', () => {
   }
 
   async function openComparison(html: string, active: WebSession = session): Promise<string> {
-    const query = linkParams(html, label, `/marketplace/${published.productId}`, '');
+    const query = linkParams(
+      html,
+      label,
+      `/marketplace/${published.productId}`,
+      `#offer-${published.id}`,
+    );
     expect(query).toEqual({ ctx: pageContext(session) });
     jest.mocked(currentSession).mockResolvedValueOnce(active);
     const page = await ProductOffersPage({
@@ -1770,10 +1775,13 @@ describe('seller links to the buyer comparison', () => {
       expect(row).toContain(offer.id);
       if (offer !== published && offer !== other) {
         expect(row).not.toMatch(label);
+        expect(row).not.toContain('#offer-');
         continue;
       }
       const path = `/marketplace/${offer.productId}`;
-      expect(linkParams(row, label, path, '')).toEqual({ ctx: pageContext(session) });
+      expect(linkParams(row, label, path, `#offer-${offer.id}`)).toEqual({
+        ctx: pageContext(session),
+      });
       const anchor = row.match(/<a [^>]*href="\/marketplace\/PRD[^"]+"[^>]*>/)?.[0];
       expect(anchor).toContain('target="_blank"');
       expect(anchor).toContain('rel="noopener noreferrer"');
@@ -1782,6 +1790,46 @@ describe('seller links to the buyer comparison', () => {
     }
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it.each([true, false])(
+    'uses only the live comparison for the seller target (visible: %s)',
+    async (visible) => {
+      queueSellerPage(published);
+      const { html } = await renderPage();
+      const own = { ...published, supplierQualification: 'QUALIFIED' };
+      const rival = { ...own, id: 'OFR_PUBLIC_2', supplierOrganizationId: 'ORG_B' };
+      const calls = jest.mocked(fetch);
+      calls
+        .mockResolvedValueOnce(
+          response({
+            ...activeProduct,
+            category: 'ترمز',
+            unit: 'جفت',
+            kind: 'GOOD',
+            offers: [own],
+          }),
+        )
+        .mockResolvedValueOnce(response({ items: visible ? [rival, own] : [rival] }))
+        .mockResolvedValueOnce(response({ simulated: true }))
+        .mockResolvedValueOnce(response({ items: [], hasMore: false, nextCursor: null }));
+
+      const comparison = await openComparison(html);
+      const rows = comparison.match(/<tr [\s\S]*?<\/tr>/g) ?? [];
+      const target = rows.find((row) => row.includes(`id="offer-${own.id}"`));
+      if (visible) {
+        expect(target).toContain(own.supplierOrganizationId);
+        expect(target).toContain('ناموجود');
+      } else {
+        expect(target).toBeUndefined();
+      }
+      expect(comparison).toContain(`id="offer-${rival.id}"`);
+      expect(comparison).not.toContain('name="submission"');
+      for (const [url, init] of calls.mock.calls) {
+        expect(String(url)).not.toContain(own.id);
+        expect(init?.method).toBe('GET');
+      }
+    },
+  );
 
   it('keeps seller controls but omits comparison when the buyer page is disabled', async () => {
     queueSellerPage(published);
