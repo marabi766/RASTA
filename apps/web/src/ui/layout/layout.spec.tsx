@@ -80,6 +80,7 @@ describe('TopBar', () => {
     expect(theme.querySelector('svg')).toBeInTheDocument();
     expect(theme.textContent).toBe('');
     expect(screen.queryByRole('button', { name: 'خروج' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'تغییر حساب' })).not.toBeInTheDocument();
 
     rerender(
       <>
@@ -92,6 +93,10 @@ describe('TopBar', () => {
     const buttons = container.querySelectorAll('header button');
     expect(buttons[0]).toBe(screen.getByRole('button', { name: 'حالت تیره' }));
     expect(buttons[1]).toBe(screen.getByRole('button', { name: 'اعلان‌ها' }));
+    const changeAccount = screen.getByRole('link', { name: 'تغییر حساب' });
+    expect(changeAccount).toHaveAttribute('href', '/auth/login?prompt=login');
+    expect(changeAccount).not.toHaveAttribute('target');
+    expect(changeAccount.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
     const logout = screen.getByRole('button', { name: 'خروج' });
     expect(buttons[2]).toBe(logout);
     expect(logout.textContent).toBe('');

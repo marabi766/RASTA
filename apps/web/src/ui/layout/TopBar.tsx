@@ -1,8 +1,9 @@
 import { PortalGlobalSearch } from '@/app/PortalGlobalSearch';
-import { LogOut } from 'lucide-react';
+import { SWITCH_ACCOUNT_HREF } from '@/lib/switch-account';
+import { ArrowLeftRight, LogOut } from 'lucide-react';
 import type { ReactNode } from 'react';
 
-import { Button } from '../action/Button';
+import { Button, ButtonLink } from '../action/Button';
 import { cn } from '../cn';
 import { ThemeSwitch } from '../theme/ThemeSwitch';
 import { RastaMark } from './RastaMark';
@@ -59,6 +60,18 @@ export function TopBar({
       <div className="ms-auto flex flex-wrap items-center gap-2 md:shrink-0">
         {logoutCsrfToken !== undefined ? <PortalGlobalSearch /> : null}
         <ThemeSwitch iconOnly />
+        {logoutCsrfToken !== undefined ? (
+          <ButtonLink
+            href={SWITCH_ACCOUNT_HREF}
+            tone="secondary"
+            aria-label="تغییر حساب"
+            title="ورود با حساب دیگر"
+            className="min-h-11 min-w-11 shrink-0 rounded-xl px-0 text-accent-on-surface lg:px-3"
+          >
+            <ArrowLeftRight size={19} aria-hidden="true" />
+            <span className="hidden lg:inline">تغییر حساب</span>
+          </ButtonLink>
+        ) : null}
         {children}
         {logoutCsrfToken !== undefined ? (
           <form method="post" action="/auth/logout">
