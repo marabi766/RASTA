@@ -23,8 +23,10 @@ import {
   beforeReversal,
   cappedCompensatedPageUrl,
   cappedRetainedPageUrl,
+  firstIssuanceOutcomes,
   firstRevocations,
   firstRevokedOutcomes,
+  issuanceOutcomesUrl,
   issuancePageUrl,
   issuedAfterCompensation,
   issuedBreakdown,
@@ -333,6 +335,175 @@ const retryRevocations = { name: 'دریافت دوبارهٔ فهرست ابط�
 const recheckFirst = { name: 'بررسی دوبارهٔ ابطال ۱' };
 const openAll = { name: 'نمایش همهٔ ابطال‌های صدور' };
 const allRevocations = { name: 'همهٔ ابطال‌های صدور بیمه‌نامه' };
+
+describe('all personal issuance outcomes', () => {
+  const outcomes = { name: 'همهٔ نتایج صدور بیمه‌نامه' };
+  const open = { name: 'نمایش همهٔ نتایج صدور' };
+  const next = { name: 'صفحهٔ بعدی نتایج صدور' };
+  const previous = { name: 'صفحهٔ قبلی نتایج صدور' };
+  const retry = { name: 'دریافت دوبارهٔ فهرست نتایج صدور' };
+  const recheck = { name: 'بررسی دوبارهٔ نتیجهٔ صدور ۱' };
+  const continuation = issuanceOutcomesUrl + '&cursor=' + firstIssuanceOutcomes.nextCursor;
+
+  it('shows retained, compensated and zero awards together and retries the same private page', async () => {
+    const view = render(await page(empty));
+    const region = screen.getByRole('region', outcomes);
+    const list = within(region);
+    expect(region).toHaveAttribute('dir', 'rtl');
+    expect(region).toHaveTextContent('آزمایشی‌اند و قابل خرج یا تبدیل به اعتبار نیستند');
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceOutcomesUrl))).toBe(
+      false,
+    );
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes))
+      .mockResolvedValueOnce(json({}, { status: 503 }))
+      .mockResolvedValueOnce(json(lastRevokedOutcomes))
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes))
+      .mockResolvedValueOnce(json({}, { status: 400 }))
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [] }));
+    fireEvent.click(list.getByRole('button', open));
+    const more = await list.findByRole('button', next);
+    const rows = list.getAllByRole('listitem');
+    expect(rows).toHaveLength(25);
+    expect(rows[0]).toHaveTextContent(
+      /صدور ۱ · امتیاز آزمایشی ثبت شده و باقی مانده است.*۱۵٬۰۰۰.*−۲٬۶۵۵.*۱۲٬۳۴۵.*۰.*۱۲٬۳۴۵/,
+    );
+    expect(rows[1]).toHaveTextContent(
+      /صدور ۲ · امتیاز آزمایشی پس از ثبت به‌طور کامل کسر شد.*۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/,
+    );
+    expect(within(rows[1]!).getByText('−۲٬۰۰۱')).toHaveAttribute('dir', 'ltr');
+    expect(rows[2]).toHaveTextContent(
+      'صدور ۳ · ابطال پیش از ثبت امتیاز آزمایشی · امتیاز افزوده‌شده ۰',
+    );
+    expect(nonStandardSpelling(region.innerHTML)).toBeNull();
+    expect(view.container.innerHTML + window.location.href).not.toMatch(
+      /private-active|private-revoked|recheckRef|revocationPage|POSTED|COMPENSATED|REVOKED_BEFORE_AWARD|addedPoints/,
+    );
+    fireEvent.click(more);
+    expect(await list.findByRole('alert')).toHaveTextContent('دریافت فهرست نتایج صدور ممکن نشد');
+    expect(list.queryByRole('list', { hidden: true })).toBeNull();
+    fireEvent.click(list.getByRole('button', retry));
+    expect(await list.findByRole('listitem')).toHaveTextContent(/صدور ۲۶.*−۱۲٬۳۴۵.*۰/);
+    expect(list.queryByRole('button', next)).toBeNull();
+    fireEvent.click(list.getByRole('button', previous));
+    fireEvent.click(await list.findByRole('button', next));
+    expect(await list.findByRole('alert')).toHaveTextContent('از صفحهٔ اول شروع کنید');
+    expect(list.queryByRole('button', previous)).toBeNull();
+    expect(list.queryByRole('button', retry)).toBeNull();
+    fireEvent.click(list.getByRole('button', { name: 'صفحهٔ اول نتایج صدور' }));
+    expect(await list.findByText(/برای شما نتیجه‌ای از صدور بیمه‌نامه ثبت نشده است/)).toBeVisible();
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceOutcomesUrl,
+      continuation,
+      continuation,
+      issuanceOutcomesUrl,
+      continuation,
+      issuanceOutcomesUrl,
+    ]);
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(mockRefresh).not.toHaveBeenCalled();
+  });
+
+  it('replaces an active row after a late reversal and hides all amounts if its recheck fails', async () => {
+    render(await page(empty));
+    const region = screen.getByRole('region', outcomes);
+    const list = within(region);
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes))
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', outcome: issuedAfterCompensation }))
+      .mockResolvedValueOnce(json({}, { status: 503 }))
+      .mockResolvedValueOnce(json(lastRevokedOutcomes));
+    fireEvent.click(list.getByRole('button', open));
+    fireEvent.click(await list.findByRole('button', recheck));
+    const row = within(list.getAllByRole('listitem')[0]!);
+    const result = await row.findByRole('status');
+    expect(result).toHaveTextContent(
+      /نتیجهٔ بررسی دوبارهٔ صدور ۱.*به‌طور کامل کسر شده است.*−۱۲٬۳۴۵.*۰/,
+    );
+    expect(result).toHaveTextContent(
+      'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است',
+    );
+    expect(region).not.toHaveTextContent('ثبت شده و باقی مانده است');
+    expect(list.getByRole('button', button)).toBeEnabled();
+    fireEvent.click(row.getByRole('button', recheck));
+    expect(await list.findByRole('alert')).toHaveTextContent('دریافت فهرست نتایج صدور ممکن نشد');
+    expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱/);
+    expect(list.queryByRole('link')).toBeNull();
+    fireEvent.click(list.getByRole('button', retry));
+    expect(await list.findByRole('listitem')).toHaveTextContent(/صدور ۱.*−۱۲٬۳۴۵.*۰/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceOutcomesUrl,
+      issuanceUrl + '/outcome',
+      issuanceUrl + '/outcome',
+      issuanceOutcomesUrl,
+    ]);
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it('withholds duplicate evidence and drops rows, retry and navigation on lost access', async () => {
+    render(await page(empty));
+    const region = screen.getByRole('region', outcomes);
+    const list = within(region);
+    gateway
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes))
+      .mockResolvedValueOnce(
+        json({ source: 'FIXTURE', items: firstIssuanceOutcomes.items.slice(0, 1) }),
+      )
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes, { status: 403 }));
+    fireEvent.click(list.getByRole('button', open));
+    fireEvent.click(await list.findByRole('button', next));
+    expect(await list.findByRole('alert')).toHaveTextContent('پاسخ فهرست نتایج صدور معتبر نبود');
+    expect(list.queryByRole('list', { hidden: true })).toBeNull();
+    fireEvent.click(list.getByRole('button', retry));
+    expect(await list.findByRole('alert')).toHaveTextContent(
+      'دسترسی به فهرست نتایج صدور تأیید نشد',
+    );
+    expect(list.queryByRole('button')).toBeNull();
+    expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱/);
+  });
+
+  it.each(['page', 'recheck'])('ignores a late %s after changing tenants', async (request) => {
+    const view = render(await page(empty));
+    const list = within(screen.getByRole('region', outcomes));
+    gateway.mockResolvedValueOnce(json(firstIssuanceOutcomes));
+    fireEvent.click(list.getByRole('button', open));
+    const first = await list.findByRole('button', recheck);
+    let finish!: (response: Response) => void;
+    gateway.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await act(async () => {
+      fireEvent.click(request === 'page' ? list.getByRole('button', next) : first);
+    });
+    view.rerender(await page(empty, member('ORG-B')));
+    const other = within(screen.getByRole('region', outcomes));
+    expect(first).not.toBeInTheDocument();
+    expect(other.queryByRole('list', { hidden: true })).toBeNull();
+    gateway.mockClear().mockResolvedValueOnce(json({ source: 'FIXTURE', items: [] }));
+    fireEvent.click(other.getByRole('button', open));
+    const emptyResult = await other.findByText(/برای شما نتیجه‌ای از صدور بیمه‌نامه ثبت نشده است/);
+    await act(async () => {
+      finish(
+        json(
+          request === 'page'
+            ? lastRevokedOutcomes
+            : { source: 'FIXTURE', outcome: issuedAfterCompensation },
+        ),
+      );
+    });
+    expect(emptyResult).toBeVisible();
+    expect(other.queryByRole('list', { hidden: true })).toBeNull();
+    expect(other.queryByRole('button', previous)).toBeNull();
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([issuanceOutcomesUrl]);
+    expect(new Headers(gateway.mock.calls[0]![1].headers).get('x-organization-id')).toBe('ORG-B');
+  });
+});
 
 it('pages through both fixture outcomes with signed deductions, retry and a fresh start', async () => {
   const view = render(await page(empty));

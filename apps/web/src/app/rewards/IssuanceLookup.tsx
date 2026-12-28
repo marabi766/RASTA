@@ -6,7 +6,7 @@ import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
-import type { IssuanceNavigation, RevokedIssuanceOutcome } from '@/server/rewards';
+import type { IssuanceNavigation, ListedIssuanceOutcome } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { type IssuanceLookupActionResult, submitIssuanceLookup } from './actions';
@@ -81,8 +81,9 @@ export function IssuanceLookup({
   initialResult?: Result | undefined;
   row?: RecheckTarget & {
     number: string;
-    revocation?: {
-      outcome: RevokedIssuanceOutcome | undefined;
+    listing?: {
+      allIssuances: boolean;
+      outcome: ListedIssuanceOutcome | undefined;
       onFailure: (
         failure:
           { kind: 'forbidden' | 'unavailable' } | { kind: 'REFUSED'; reason: SessionRefusal },
@@ -116,8 +117,8 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
-      if (row?.revocation) {
-        const { outcome, onFailure } = row.revocation;
+      if (row?.listing) {
+        const { outcome, onFailure } = row.listing;
         if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
         if (response.kind === 'REFUSED' && (outcome || !canRetry(response)))
           return onFailure(response);
@@ -138,7 +139,7 @@ export function IssuanceLookup({
       }
     } catch (error) {
       unstable_rethrow(error);
-      if (row?.revocation?.outcome) return row.revocation.onFailure({ kind: 'unavailable' });
+      if (row?.listing?.outcome) return row.listing.onFailure({ kind: 'unavailable' });
       setResult({ kind: 'unavailable' });
     } finally {
       setPending(false);
@@ -150,7 +151,7 @@ export function IssuanceLookup({
     result?.kind === 'found' ? (
       <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
         <p>
-          {row?.revocation
+          {row?.listing && !row.listing.allIssuances
             ? `در بررسی تازهٔ ردیف ${row.number}، سابقهٔ ثبت امتیاز برای این صدور پیدا شد.`
             : row
               ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}`
@@ -188,15 +189,17 @@ export function IssuanceLookup({
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : messages[result.kind]}
         </p>
-        {links.detail && !row?.revocation && (
+        {links.detail && !row?.listing && (
           <ButtonLink href={links.detail} tone="quiet" referrerPolicy="no-referrer">
             دریافت دوبارهٔ جزئیات این صدور
           </ButtonLink>
         )}
       </>
     ) : null;
-  const rowAction = row?.revocation
-    ? 'بررسی دوبارهٔ ابطال'
+  const rowAction = row?.listing
+    ? row.listing.allIssuances
+      ? 'بررسی دوبارهٔ نتیجهٔ صدور'
+      : 'بررسی دوبارهٔ ابطال'
     : navigation?.cappedOnly
       ? 'جزئیات سقف و اصلاح صدور'
       : 'بررسی دوبارهٔ امتیاز صدور';
@@ -213,24 +216,31 @@ export function IssuanceLookup({
     <IssuanceRefreshButton />
   );
   if (row) {
-    const outcome = row.revocation?.outcome;
+    const outcome = row.listing?.outcome;
+    const label = row.listing?.allIssuances ? 'صدور' : 'ابطال';
     return (
       <div dir="rtl" className="space-y-2">
-        {row.revocation && !outcome && result?.kind !== 'found' && (
+        {row.listing && !outcome && result?.kind !== 'found' && (
           <p>ابطال {row.number} · امتیاز افزوده‌شده ۰</p>
         )}
         {outcome &&
           !result &&
           !busy &&
-          (outcome.status === 'COMPENSATED' ? (
+          (outcome.status === 'REVOKED_BEFORE_AWARD' ? (
+            <p>
+              {label} {row.number} · {row.listing?.allIssuances && 'ابطال '}پیش از ثبت امتیاز
+              آزمایشی · امتیاز افزوده‌شده ۰
+            </p>
+          ) : (
             <>
               <p className="font-semibold">
-                ابطال {row.number} · امتیاز آزمایشی پس از ثبت به‌طور کامل کسر شد
+                {label} {row.number} ·{' '}
+                {outcome.status === 'POSTED'
+                  ? 'امتیاز آزمایشی ثبت شده و باقی مانده است'
+                  : 'امتیاز آزمایشی پس از ثبت به‌طور کامل کسر شد'}
               </p>
               <IssuancePoints values={outcome} />
             </>
-          ) : (
-            <p>ابطال {row.number} · پیش از ثبت امتیاز آزمایشی · امتیاز افزوده‌شده ۰</p>
           ))}
         {recheck}
         {feedback}

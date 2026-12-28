@@ -64,6 +64,15 @@ export const lastRevokedOutcomes = {
   items: [{ issuanceId: 'private-revoked-26', outcome: issuedAfterCompensation }],
 };
 
+export const issuanceOutcomesUrl = issuanceUrl + '/outcomes?limit=25';
+export const firstIssuanceOutcomes = {
+  ...firstRevokedOutcomes,
+  items: [
+    { issuanceId: 'private-active-1', outcome: issuedBreakdown },
+    ...firstRevokedOutcomes.items.slice(1),
+  ],
+};
+
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
 export const compensatedPageUrl = issuancePageUrl + '&compensatedOnly=true';
