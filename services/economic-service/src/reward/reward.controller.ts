@@ -38,6 +38,7 @@ import {
   type PersonalIssuanceRevocation,
   type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
+  type PersonalRevokedIssuancePage,
   preAwardRevocation,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -173,6 +174,13 @@ const issuanceAwardFields = {
   ...issuanceBreakdownFields,
   status: { type: 'string', enum: Object.values(issuanceAwardStatus) },
 };
+const issuanceCompensationFields = {
+  ...issuanceBreakdownFields,
+  status: { type: 'string', enum: [issuanceAwardStatus.compensated] },
+  originalPoints: issuanceBreakdownFields.grantPoints,
+  compensationPoints: { type: 'string', pattern: '^-[1-9][0-9]*$' },
+  remainingPoints: { type: 'string', pattern: '^0$' },
+};
 
 const issuanceRevocationFields = {
   status: { type: 'string', enum: [preAwardRevocation.status] },
@@ -181,15 +189,19 @@ const issuanceRevocationFields = {
 
 type IssuanceFields = typeof issuancePointFields | typeof issuanceRevocationFields;
 const issuanceOutcomeVariants = [issuanceAwardFields, issuanceRevocationFields] as const;
-function issuanceDetailSchema(
-  ...variants: [IssuanceFields, ...IssuanceFields[]]
-): ApiResponseSchemaHost['schema'] {
-  const objects = variants.map((properties) => ({
+function issuanceVariants(...variants: IssuanceFields[]): ApiResponseSchemaHost['schema'][] {
+  return variants.map((properties) => ({
     type: 'object',
     additionalProperties: false,
     required: Object.keys(properties),
     properties,
   }));
+}
+
+function issuanceDetailSchema(
+  ...variants: [IssuanceFields, ...IssuanceFields[]]
+): ApiResponseSchemaHost['schema'] {
+  const objects = issuanceVariants(...variants);
   return objects.length === 1
     ? { ...objects[0], nullable: true }
     : { oneOf: [...objects, { type: 'object', nullable: true, enum: [null] }] };
@@ -779,6 +791,66 @@ export class RewardController {
   ): { source: 'FIXTURE' } & PersonalIssuanceRevocationPage {
     const { revocations, nextCursor } = this.rewards.myIssuanceRevocations(query);
     return { source: 'FIXTURE', revocations, ...(nextCursor ? { nextCursor } : {}) };
+  }
+
+  @Get('me/issuance/revoked-outcomes')
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s revoked issuance outcomes in the active organization',
+    description:
+      'Read-only fixture. Requires insurance and rewards. Interleaves first-retained refusals and posted grants by position, refusal first, skipping active grants. Refusals added zero points. Compensations offset the frozen award in full. No spendable credit.',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: {
+      type: 'integer',
+      minimum: 1,
+      maximum: issuanceHistoryMaxLimit,
+      default: issuanceHistoryDefaultLimit,
+    },
+  })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    schema: issuanceStatementBody.properties.issuanceId,
+    description: 'Pass nextCursor to resume after your last revoked outcome.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid query or cursor outside this list.' })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        nextCursor: issuanceStatementBody.properties.issuanceId,
+        items: {
+          type: 'array',
+          maxItems: issuanceHistoryMaxLimit,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['issuanceId', 'outcome'],
+            properties: {
+              ...issuanceStatementBody.properties,
+              outcome: {
+                oneOf: issuanceVariants(issuanceRevocationFields, issuanceCompensationFields),
+              },
+            },
+          },
+        },
+      },
+    },
+  })
+  myRevokedIssuanceOutcomes(
+    @Query(zodPipe(issuanceRevocationsQuery)) query: z.infer<typeof issuanceRevocationsQuery>,
+  ): { source: 'FIXTURE' } & PersonalRevokedIssuancePage {
+    const { items, nextCursor } = this.rewards.myRevokedIssuanceOutcomes(query);
+    return { source: 'FIXTURE', items, ...(nextCursor ? { nextCursor } : {}) };
   }
 
   @Get('me/issuance')
