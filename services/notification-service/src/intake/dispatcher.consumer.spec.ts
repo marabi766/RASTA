@@ -45,6 +45,7 @@ import {
   ORDER_CANCELLED_RULE,
   ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
+  ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
@@ -1073,6 +1074,7 @@ describe('DispatcherConsumer.handle', () => {
     it.each([
       { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
+      { record: completion, ruleKey: 'order.completed-supplier' },
     ])(
       'finishes a failed $ruleKey write on replay and restores buyer scope',
       async ({ record, ruleKey }) => {
@@ -1106,6 +1108,7 @@ describe('DispatcherConsumer.handle', () => {
     const dualReceipts = [
       orderCreated(buyer, supplier),
       receipt,
+      completion,
       orderCancelled(event),
       orderDisputes[0]!.makeEvent(buyer, supplier),
     ];
@@ -1514,55 +1517,84 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
-    it('deduplicates completion per buyer order independently of receipt and hides settlement data', async () => {
+    it('deduplicates completion per party and order separately from receipt and hides settlement data', async () => {
       const { consumer, ingest, logger } = setup();
-      await runWithContext(marketplaceContext, () => consumer.handle(receipt, marketplace));
-      await consumer.handle(completion, marketplace);
-      await consumer.handle(completion, retry);
-      await consumer.handle({ ...completion, eventId: ulid() }, retry);
-      await consumer.handle(orderCompleted(orderFulfilled(buyer, supplier)), marketplace);
-      const intent = ingest.mock.calls[2]![0];
-      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-      expect(keys.slice(2, 5)).toEqual(Array(3).fill(intent.dedupeKey));
-      expect(new Set(keys).size).toBe(4);
-      expect(intent).toMatchObject({
-        organizationId: buyer,
-        ruleKey: 'order.completed',
-        subjectType: 'Order',
-        subjectId: event.aggregateId,
-        sourceTopic: marketplace.topic,
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(receipt, marketplace);
+        await consumer.handle(completion, marketplace);
+        await consumer.handle(completion, retry);
+        await consumer.handle({ ...completion, eventId: ulid() }, retry);
+        await consumer.handle(orderCompleted(orderFulfilled(buyer, supplier)), marketplace);
       });
-      expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+      expect(ingest).toHaveBeenCalledTimes(10);
+      const buyerIntent = ingest.mock.calls[2]![0];
+      const supplierIntent = ingest.mock.calls[3]![0];
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(2, 8)).toEqual(
+        Array(3).fill([buyerIntent.dedupeKey, supplierIntent.dedupeKey]).flat(),
+      );
+      expect(new Set(keys).size).toBe(6);
+      expect(buyerIntent).toMatchObject({
+        organizationId: buyer,
+        sourceEventId: completion.eventId,
+        ruleKey: 'order.completed',
+      });
+      expect(supplierIntent).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: completion.eventId + ':order.completed-supplier',
+        ruleKey: 'order.completed-supplier',
+      });
       expect(ORDER_COMPLETED_RULE.recipientRoles).toEqual([
         'ORGANIZATION_ADMIN',
         'PROCUREMENT_USER',
       ]);
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ORDER_COMPLETED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject({
-        title: 'سفارش قطعات تکمیل شد',
-        body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
-        actionPath: '/orders/' + event.aggregateId,
-      });
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        [
-          supplier,
-          String(completion.payload.settlementId),
-          '918273645',
-          '12123456',
-          '906150189',
-          'IRR',
-        ],
-        { input: completion.payload },
-      );
+      for (const [intent, rule, otherParty] of [
+        [buyerIntent, ORDER_COMPLETED_RULE, supplier],
+        [supplierIntent, ORDER_COMPLETED_SUPPLIER_RULE, buyer],
+      ] as const) {
+        expect(intent).toMatchObject({
+          subjectType: 'Order',
+          subjectId: event.aggregateId,
+          sourceTopic: marketplace.topic,
+        });
+        expect(intent.contextData).toEqual({ orderId: event.aggregateId });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(rule.template, intent.contextData);
+        expect(notice).toEqual({
+          title: 'سفارش قطعات تکمیل شد',
+          body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+          actionPath: '/orders/' + event.aggregateId,
+        });
+        expectNotDisclosed(
+          [
+            { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+            notice,
+            logger.lines,
+          ],
+          [
+            otherParty,
+            String(completion.payload.settlementId),
+            '918273645',
+            '12123456',
+            '906150189',
+            'IRR',
+          ],
+          { input: completion.payload },
+        );
+      }
     });
 
     it('rejects misbound or malformed completions before creating an intent', async () => {
       const { consumer, ingest, logger } = setup();
       const { payload } = completion;
       for (const override of [
+        { eventId: completion.eventId + ':order.completed-supplier' },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
         { producer: 'economic-service' },
         { eventVersion: 2 },
         { aggregateType: 'Settlement' },
@@ -1570,16 +1602,22 @@ describe('DispatcherConsumer.handle', () => {
         { streamKey: 'ORD_' + ulid() },
         { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
         { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
+        { payload: { ...payload, supplierOrganizationId: undefined } },
         { payload: { ...payload, commissionAmountMinor: '1.50' } },
         { payload: { ...payload, netAmountMinor: '-1' } },
         { payload: { ...payload, settlementId: 'PRIVATE-INVALID' } },
         { payload: { ...payload, completedAt: null } },
       ]) {
         await expect(
-          consumer.handle({ ...completion, ...override }, marketplace),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...completion, ...override }, marketplace),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await expect(consumer.handle(completion, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(
+        runWithContext(marketplaceContext, () => consumer.handle(completion, delivery)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(
         logger.lines,
@@ -1694,10 +1732,11 @@ describe('DispatcherConsumer.handle', () => {
       const { consumer, ingest, logger } = setup();
       const completed = orderCompleted(settlement);
       await consumer.handle(settlement, marketplace);
-      await consumer.handle(completed, marketplace);
+      await runWithContext(marketplaceContext, () => consumer.handle(completed, marketplace));
       expect(ingest.mock.calls.map(([entry]) => entry.ruleKey)).toEqual([
         'order.settlement-failed',
         'order.completed',
+        'order.completed-supplier',
       ]);
       const [intent] = ingest.mock.calls[0]!;
       expect(intent.ruleKey).toBe('order.settlement-failed');

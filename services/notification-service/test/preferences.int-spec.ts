@@ -101,6 +101,12 @@ describe('preferences decide who is told', () => {
       makeEvent: (buyer: string, supplier: string) =>
         orderCancelled(orderFulfilled(buyer, supplier)),
     },
+    {
+      scenario: 'order completion',
+      ruleKey: 'order.completed',
+      makeEvent: (buyer: string, supplier: string) =>
+        orderCompleted(orderFulfilled(buyer, supplier)),
+    },
     ...orderDisputes,
     ...disputeResolutions,
   ];
@@ -277,12 +283,6 @@ describe('preferences decide who is told', () => {
     ...orderFundsHolds,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
-    {
-      scenario: 'order completion',
-      ruleKey: 'order.completed',
-      makeEvent: (buyer: string, supplier: string) =>
-        orderCompleted(orderFulfilled(buyer, supplier)),
-    },
     ...returnDecisions,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },

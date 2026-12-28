@@ -200,7 +200,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect(foreign.inApp).toHaveLength(0);
   });
 
-  it('delivers one receipt per party and keeps completion buyer-only across retries', async () => {
+  it('delivers receipt and completion once per party across retries', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -230,16 +230,16 @@ describe('semantic deduplication against PostgreSQL', () => {
       ),
     ).rejects.toBeInstanceOf(PoisonEventError);
     expect((await rowsFor(w.prisma, buyer)).intents).toHaveLength(0);
+    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
 
-    const supplierRuleKey = 'order.receipt-confirmed-supplier';
     const preference = await asUser(supplier, userId, () =>
       w.prisma.client.notificationPreference.create({
         data: {
           id: 'NPF_' + ulid(),
           organizationId: supplier,
           userId,
-          scope: 'RULE',
-          scopeKey: supplierRuleKey,
+          scope: 'CATEGORY',
+          scopeKey: 'SUPPLIERS',
           channel: 'IN_APP',
           enabled: true,
           updatedBy: userId,
@@ -269,15 +269,22 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     expect(rows.inApp).toHaveLength(3);
     const supplierRows = await rowsFor(w.prisma, supplier);
-    expect(supplierRows.intents).toMatchObject([
-      {
-        ruleKey: supplierRuleKey,
-        subjectId: receipt.aggregateId,
-        contextData: { orderId: receipt.aggregateId },
-      },
-    ]);
-    expect(supplierRows.inApp).toHaveLength(1);
-    expect(supplierRows.emailDeliveries).toMatchObject([{ status: 'SUPPRESSED', attemptCount: 0 }]);
+    const supplierNotices = [
+      { ruleKey: 'order.receipt-confirmed-supplier', subjectId: receipt.aggregateId },
+      { ruleKey: 'order.completed-supplier', subjectId: completed.aggregateId },
+      { ruleKey: 'order.completed-supplier', subjectId: other.aggregateId },
+    ];
+    expect(supplierRows.intents).toHaveLength(supplierNotices.length);
+    for (const notice of supplierNotices) {
+      expect(supplierRows.intents).toContainEqual(
+        expect.objectContaining({ ...notice, contextData: { orderId: notice.subjectId } }),
+      );
+    }
+    expect(supplierRows.inApp).toHaveLength(supplierNotices.length);
+    expect(supplierRows.emailDeliveries).toHaveLength(supplierNotices.length);
+    for (const delivery of supplierRows.emailDeliveries) {
+      expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
     const inbox = new InAppRepository(
       w.prisma,
       { enqueue: jest.fn() } as unknown as EventPublisher,
@@ -286,19 +293,23 @@ describe('semantic deduplication against PostgreSQL', () => {
     await asUser(supplier, userId, async () => {
       const seller = { organizationId: supplier, userId };
       const now = new Date();
-      const page = await inbox.listPage({ actor: seller, now, limit: 2 });
-      expect(page.rows).toMatchObject([
-        {
-          ruleKey: supplierRuleKey,
-          subjectId: receipt.aggregateId,
-          actionPath: '/orders/' + receipt.aggregateId,
-        },
-      ]);
-      expect(await inbox.findOwned(seller, rows.inApp[0]!.id, now)).toBeNull();
+      const page = await inbox.listPage({ actor: seller, now, limit: supplierNotices.length });
+      expect(page.hasMore).toBe(false);
+      expect(page.rows).toHaveLength(supplierNotices.length);
+      for (const notice of supplierNotices) {
+        expect(page.rows).toContainEqual(
+          expect.objectContaining({ ...notice, actionPath: '/orders/' + notice.subjectId }),
+        );
+      }
+      for (const { id } of rows.inApp) {
+        expect(await inbox.findOwned(seller, id, now)).toBeNull();
+      }
     });
     await asUser(buyer, userId, async () => {
       const now = new Date();
-      expect(await inbox.findOwned(actor, supplierRows.inApp[0]!.id, now)).toBeNull();
+      for (const { id } of supplierRows.inApp) {
+        expect(await inbox.findOwned(actor, id, now)).toBeNull();
+      }
       const page = await inbox.listPage({ actor, now, limit: 3 });
       expect(page.hasMore).toBe(false);
       expect(page.rows).toHaveLength(3);

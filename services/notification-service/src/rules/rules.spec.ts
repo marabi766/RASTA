@@ -26,6 +26,7 @@ import {
   ORDER_CANCELLED_RULE,
   ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
+  ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
@@ -129,6 +130,7 @@ const RULES = [
   ORDER_CANCELLED_RULE,
   ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
+  ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
@@ -202,6 +204,7 @@ const financeEvents = [
 describe('rule catalogue', () => {
   it.each([
     ORDER_CANCELLED_SUPPLIER_RULE,
+    ORDER_COMPLETED_SUPPLIER_RULE,
     ORDER_CREATED_SUPPLIER_RULE,
     ORDER_DISPUTED_SUPPLIER_RULE,
     ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
@@ -573,6 +576,9 @@ describe('rule catalogue', () => {
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(ORDER_COMPLETED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_DISPUTED_SUPPLIER_RULE.ruleKey)).toBe(

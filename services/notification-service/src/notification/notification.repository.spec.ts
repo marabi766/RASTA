@@ -21,6 +21,7 @@ import { policyWorker } from '../../test/policy-worker';
 import {
   disputeResolutions,
   orderCancelled,
+  orderCompleted,
   orderConfirmed,
   orderCreated,
   orderDisputes,
@@ -139,6 +140,11 @@ const orderNotifications = [
   { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
   { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
   { scenario: 'fulfilment', ruleKey: 'order.fulfilled', makeEvent: orderFulfilled },
+  {
+    scenario: 'order completion',
+    ruleKey: 'order.completed',
+    makeEvent: (buyer: string, supplier: string) => orderCompleted(orderFulfilled(buyer, supplier)),
+  },
   {
     scenario: 'cancellation',
     ruleKey: 'order.cancelled',
@@ -657,6 +663,53 @@ describe('notification dedupe window', () => {
     );
   }
 
+  it('recovers a rolled-back supplier completion without duplicating the buyer intent', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const buyer = 'ORG_' + ulid();
+      const supplier = 'ORG_' + ulid();
+      const event = orderCompleted(orderFulfilled(buyer, supplier));
+      const failure = new Error('Supplier write unavailable');
+      let failOnce = true;
+      const { repository } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          expect(getOrganizationId()).toBe(row.organizationId);
+          if (row.organizationId === supplier && failOnce) {
+            failOnce = false;
+            throw failure;
+          }
+          return row;
+        },
+      );
+      const consumer = partsConsumer(repository);
+      const context = createSystemContext({
+        organizationId: buyer,
+        callerService: event.producer,
+        correlationId: event.correlationId,
+      });
+      const source = { ...marketplaceSource, key: event.aggregateId };
+      const retry = { ...source, topic: source.topic + '.retry' };
+      const stored = db.prepare('SELECT id FROM notification_intent WHERE organization_id = ?');
+      await runWithContext(context, async () => {
+        await expect(consumer.handle(event, source)).rejects.toBe(failure);
+        const buyerRows = stored.all(buyer);
+        expect(buyerRows).toHaveLength(1);
+        expect(stored.all(supplier)).toHaveLength(0);
+        await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
+          'SKIPPED',
+        );
+        expect(stored.all(buyer)).toEqual(buyerRows);
+        expect(stored.all(supplier)).toHaveLength(1);
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   it.each([...orderDisputes, ...disputeResolutions])(
     'delivers once per party and dispute on replay for $scenario',
     async ({ makeEvent, ruleKey }) => {
@@ -746,6 +799,7 @@ describe('notification dedupe window', () => {
     'ORDER_CREATED',
     'ORDER_CANCELLED',
     'ORDER_RECEIPT_CONFIRMED',
+    'ORDER_COMPLETED',
   ] as const;
 
   function supplierEvent(
@@ -755,6 +809,7 @@ describe('notification dedupe window', () => {
   ): EventEnvelope {
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
+    if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
     if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
@@ -814,7 +869,8 @@ describe('notification dedupe window', () => {
       const isOrder =
         name === 'ORDER_CREATED' ||
         name === 'ORDER_CANCELLED' ||
-        name === 'ORDER_RECEIPT_CONFIRMED';
+        name === 'ORDER_RECEIPT_CONFIRMED' ||
+        name === 'ORDER_COMPLETED';
       const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
@@ -846,6 +902,7 @@ describe('notification dedupe window', () => {
           ORDER_CREATED: 'order.created',
           ORDER_CANCELLED: 'order.cancelled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
+          ORDER_COMPLETED: 'order.completed',
         }[name];
         expect(create.mock.calls[0]![0].data).toMatchObject({
           organizationId: buyer,
@@ -1879,6 +1936,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
     },
     {
+      ruleKey: 'order.completed-supplier',
+      envelope: (supplier: string) => orderCompleted(orderFulfilled('ORG-BUYER', supplier)),
+      title: 'سفارش قطعات تکمیل شد',
+      body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+    },
+    {
       ruleKey: 'offer.published',
       envelope: offerPublished,
       title: 'پیشنهاد فروش شما منتشر شد',
@@ -2627,6 +2690,7 @@ describe('provincial notification claims', () => {
         'order.cancelled',
         'order.cancelled-supplier',
         'order.completed',
+        'order.completed-supplier',
         'review.submitted',
         'order.failed',
         'order.settlement-started',
@@ -2670,6 +2734,7 @@ describe('provincial notification claims', () => {
         'order.cancelled',
         'order.cancelled-supplier',
         'order.completed',
+        'order.completed-supplier',
         'review.submitted',
         'order.failed',
         'order.settlement-started',
