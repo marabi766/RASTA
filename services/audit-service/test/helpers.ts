@@ -1,4 +1,5 @@
 import { readUrl, withUtcSession } from '@rasta/config';
+import { PURCHASE_COMPENSATION_AUDIT, purchaseCompensationEventSchema } from '@rasta/contracts';
 import { ulid } from 'ulid';
 import { PrismaService } from '../src/prisma/prisma.service';
 
@@ -96,7 +97,6 @@ export async function runConcurrently<T>(
     for (;;) {
       const index = next++;
       if (index >= tasks.length) return;
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       results[index] = await tasks[index]!();
     }
   };
@@ -112,6 +112,40 @@ export function newMigratorPrisma(): PrismaService {
 
 export function id(prefix: string): string {
   return `${prefix}_${RUN_TAG}_${ulid()}`;
+}
+
+/** The economic outbox wire shape shared by the storage and broker suites. */
+export function compensationEvent(): ReturnType<typeof purchaseCompensationEventSchema.parse> {
+  const evidence = PURCHASE_COMPENSATION_AUDIT;
+  const organizationId = `ORG-${RUN_TAG}-COMP`;
+  const resourceId = `SRV_${ulid()}`;
+  const actor = { type: 'SERVICE', id: evidence.producer };
+  return purchaseCompensationEventSchema.parse({
+    // Keep a valid ULID with the suite's cleanup marker in its entropy.
+    eventId: `${ulid().slice(0, -RUN_TAG.length - 1)}${RUN_TAG}0`,
+    eventName: evidence.eventName,
+    eventVersion: 1,
+    occurredAt: '2026-11-20T14:05:00.000Z',
+    tenantId: organizationId,
+    correlationId: id('COR'),
+    producer: evidence.producer,
+    producerVersion: '2.1.0',
+    actor,
+    aggregateType: evidence.resourceType,
+    aggregateId: resourceId,
+    streamSeq: 1,
+    streamKey: `${evidence.streamPrefix}${organizationId}:ORD_${ulid()}`,
+    payload: {
+      organizationId,
+      actor: { ...actor, roles: ['SYSTEM'] },
+      action: evidence.action,
+      resourceType: evidence.resourceType,
+      resourceId,
+      changes: [{ field: 'totalPoints', from: 10, to: 0 }],
+      occurrenceCount: 1,
+      outcome: 'SUCCESS',
+    },
+  });
 }
 
 /**

@@ -3,6 +3,7 @@ import {
   AUDIT_EVENT_RECORDED_VERSION,
   AUDIT_TRAIL_TOPIC,
   auditTrailPayloadSchemaV1,
+  claimsPurchaseCompensation,
   eventEnvelopeSchema,
   legacyParse,
   type AuditChange,
@@ -233,6 +234,9 @@ export function toAuditTrailRecord(
   const checked: EventEnvelope = { ...parsedEnvelope.data, payload: parsedEnvelope.data.payload };
 
   const unsupported = INGESTION_FAILURE_REASONS.TRAIL_UNSUPPORTED_EVENT;
+  if (claimsPurchaseCompensation(checked)) {
+    throw rejected(unsupported, 'reserved economic audit subject');
+  }
   if (checked.eventName !== AUDIT_EVENT_RECORDED) {
     throw rejected(unsupported, `eventName is not ${AUDIT_EVENT_RECORDED}`);
   }

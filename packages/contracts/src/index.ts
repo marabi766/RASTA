@@ -243,6 +243,13 @@ export type {
 } from './events/broker-acls';
 
 export {
+  PURCHASE_COMPENSATION_AUDIT,
+  claimsPurchaseCompensation,
+  purchaseCompensationOutboxSchema,
+  purchaseCompensationEventSchema,
+} from './events/purchase-compensation-audit';
+
+export {
   AUDIT_EVENT_RECORDED,
   AUDIT_EVENT_RECORDED_VERSION,
   AUDIT_OUTCOMES,
