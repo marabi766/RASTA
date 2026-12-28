@@ -2234,6 +2234,7 @@ it('retries disclosure by scoped GET and verifies the returned payment separatel
   providerResponse = unavailable;
   const down = await render({
     ...selected,
+    paymentView: 'unsupported',
     providerReference: payment.providerReference,
     amountMinor: '123',
     release: 'stale',
@@ -2243,7 +2244,9 @@ it('retries disclosure by scoped GET and verifies the returned payment separatel
   expect(down).not.toMatch(/حالت نمایشی|PRIVATE_CODE|private-reference/);
   const retry = historyRefreshFields(down);
   expect(retry).toEqual({ ...selected, paymentRefresh: 'true' });
-  const again = historyRefreshFields(await render(retry));
+  const again = historyRefreshFields(
+    await render({ ...retry, paymentView: ['reversal', 'reversal'] }),
+  );
   expect(again).toEqual(selected);
   expect(
     requests.slice(before).some(({ url }) => url.pathname.startsWith('/v1/payment-intents')),
@@ -2273,6 +2276,7 @@ it('withholds payment actions when disclosure is invalid or the retry crosses or
   const selected = {
     ctx: pageContext(session()),
     paymentId: payment.id,
+    paymentView: 'reversal',
     pendingRefund: 'true',
     paymentCursor: 'PAY-OLD',
   };
@@ -2284,6 +2288,7 @@ it('withholds payment actions when disclosure is invalid or the retry crosses or
   expect(unconfirmed).not.toContain(retryDisclosure);
   expect(unconfirmed).not.toMatch(paymentActions);
   expect(unconfirmed).not.toContain('حالت نمایشی');
+  expect(unconfirmed).not.toContain('id="payment-reversal"');
   expectReadOnlyRequests(requests.slice(before));
 
   const switchAt = requests.length;
@@ -2293,7 +2298,7 @@ it('withholds payment actions when disclosure is invalid or the retry crosses or
   expect(switched).toContain('کیف پول سازمان فعال');
   expect(switched).not.toMatch(paymentActions);
   expect(switched).not.toContain(retryDisclosure);
-  expect(switched).not.toMatch(/PAY-A|PAY-OLD/);
+  expect(switched).not.toMatch(/PAY-A|PAY-OLD|paymentView|id="payment-reversal"/);
   for (const { init, url } of requests.slice(switchAt)) {
     expect(init.method).toBe('GET');
     expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
@@ -3255,11 +3260,65 @@ it('keeps the previous page through provider retry and reversal inspection', asy
   providerResponse = simulatedProvider;
   const reversal = reversalTarget(await render(retry));
   expect(reversal).toEqual({ ...selected, paymentView: 'reversal' });
-  const receipt = await render(reversal);
+
+  providerResponse = unavailable;
+  const down = await render(reversal);
+  const recheck = historyRefreshFields(down, retryDisclosure);
+  expect(recheck).toEqual({ ...reversal, paymentRefresh: 'true' });
+  expect(down).not.toContain('id="payment-reversal"');
+  expect(down).not.toMatch(paymentActions);
+  expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+  expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+
+  providerResponse = simulatedProvider;
+  const receipt = await render(recheck);
   expect(receipt).toContain(reversalPosted);
+  const journal = receipt.split('id="payment-reversal"')[1]?.split('</section>')[0] ?? '';
+  expect(journal).toContain(formatJalaliDateTime(posted.refundJournalPostedAt));
+  expect(journal).toContain(formatMoney(payment.amountMinor));
+  expect(historyRefreshFields(receipt)).toEqual(reversal);
+  expect(historyTarget(receipt, 'بستن جزئیات سند برگشت')).toEqual(selected);
   expect(historyTarget(receipt, previousPayments)).toEqual(second);
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
   expectReadOnlyRequests(requests.slice(before));
 });
+
+it.each([
+  { refundJournal: 'UNVERIFIED' },
+  { refundJournal: 'UNSUPPORTED' },
+  { refundJournal: 'POSTED', refundJournalPostedAt: null },
+])(
+  'withholds the requested reversal when provider retry finds journal evidence %p',
+  async (evidence) => {
+    const before = await prepareHeldWallet();
+    const selected = {
+      ctx: pageContext(session()),
+      paymentId: payment.id,
+      paymentView: 'reversal',
+    };
+    const posted = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+    providerResponse = unavailable;
+    const down = await render({
+      ...selected,
+      refundJournal: 'POSTED',
+      refundJournalPostedAt: posted.refundJournalPostedAt,
+    });
+    const retry = historyRefreshFields(down, retryDisclosure);
+    expect(retry).toEqual({ ...selected, paymentRefresh: 'true' });
+
+    providerResponse = simulatedProvider;
+    items = [posted];
+    detailResponse = () => Response.json({ ...posted, ...evidence });
+    const recovered = await render(retry);
+    expect(recovered).toContain(reversalUnknown);
+    expect(recovered).not.toContain(reversalPosted);
+    expect(recovered).not.toMatch(/مشاهدهٔ سند برگشت|id="payment-reversal"|بازپرداخت تکمیل شد/);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    expectReadOnlyRequests(requests.slice(before));
+  },
+);
 
 it('drops altered, ambiguous, off-page and cross-organization return paths', async () => {
   const second = { ctx: pageContext(session()), unresolved: 'true', paymentCursor: 'PAY-OLD' };

@@ -189,6 +189,9 @@ export default async function WalletPage({
       : undefined;
 
   const selected = paymentId.safeParse(requestedId).data;
+  // A retry can carry the requested view. Only fresh posting evidence can open it.
+  const requestedView: PaymentContext['paymentView'] =
+    params.paymentView === REVERSAL_VIEW ? REVERSAL_VIEW : undefined;
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each recheck reads the wallet again.
   const paymentRefresh = params.paymentRefresh === 'true' ? undefined : 'true';
@@ -201,6 +204,7 @@ export default async function WalletPage({
     paymentCursor.success
       ? {
           paymentId: selected,
+          paymentView: requestedView,
           ...paymentHistoryNavigation(session, wallet.data, parsed.data, { cursor }, paymentTrail)
             .current,
           mode: parsed.data,
@@ -393,10 +397,7 @@ export default async function WalletPage({
   const paymentContext: PaymentContext = {
     ...paymentSelectionHistory(paymentHistoryParams(filter, navigation.current), source),
     ...source,
-    paymentView:
-      detail?.refundJournal === 'POSTED' && params.paymentView === REVERSAL_VIEW
-        ? REVERSAL_VIEW
-        : undefined,
+    paymentView: detail?.refundJournal === 'POSTED' ? requestedView : undefined,
   };
   const offPage =
     direct && caseRows && !caseRows.some(({ id }) => id === direct.id) ? direct : undefined;
@@ -437,7 +438,7 @@ export default async function WalletPage({
         context={context}
         mode={filter}
         paymentRefresh={paymentRefresh}
-        showReversal={params.paymentView === REVERSAL_VIEW}
+        showReversal={requestedView === REVERSAL_VIEW}
         restarted={filter !== 'all' && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
       />
     </>,
