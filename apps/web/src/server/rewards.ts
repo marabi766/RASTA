@@ -360,6 +360,16 @@ const issuanceBreakdown = z
 
 export type IssuanceBreakdown = z.infer<typeof issuanceBreakdown>;
 
+const issuanceRevocation = z.strictObject({
+  source: z.literal('FIXTURE'),
+  revocation: z
+    .strictObject({
+      status: z.literal('REVOKED_BEFORE_AWARD'),
+      addedPoints: z.literal('0'),
+    })
+    .nullable(),
+});
+
 const originalPosting = z.strictObject({
   issuanceId: issuanceReference,
   originalPoints: z.int().positive().max(maxGrantPoints),
@@ -724,6 +734,7 @@ function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: stri
 
 export type IssuanceLookupResult =
   | { kind: 'found'; points: IssuanceBreakdown; recheckRef: string }
+  | { kind: 'revokedBeforeAward'; recheckRef: string }
   | { kind: 'unavailable'; retryHref: string }
   | { kind: 'invalid' | 'missing' | 'forbidden' };
 
@@ -755,17 +766,36 @@ export async function lookupIssuance(
     issuanceId = parsed.data;
   }
   // Read-only POST keeps the reference out of URLs. Both owner keys come from the session.
-  const result = await writeThroughGateway(session, {
+  const read = {
     method: 'POST',
-    path: issuancePath + '/breakdown',
     idempotency: 'NONE',
     body: { issuanceId },
+    mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
+  } as const;
+  const award = await writeThroughGateway(session, {
+    ...read,
+    path: issuancePath + '/breakdown',
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
       statement: issuanceBreakdown.nullable(),
     }),
-    mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
   });
+  if (award.kind === 'CREATED' && award.data.statement !== null) {
+    return {
+      kind: 'found',
+      points: award.data.statement,
+      recheckRef: issuanceRecheckRef(session, actor, issuanceId),
+    };
+  }
+  // Only a validated empty statement warrants checking for retained pre-award evidence.
+  const result =
+    award.kind === 'CREATED'
+      ? await writeThroughGateway(session, {
+          ...read,
+          path: issuancePath + '/revocation',
+          schema: issuanceRevocation,
+        })
+      : award;
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') {
     // Reseal on each outage so another click navigates even from a failed retry.
@@ -776,11 +806,9 @@ export async function lookupIssuance(
       }),
     };
   }
-  const { statement } = result.data;
-  if (!statement) return { kind: 'missing' };
+  if (!result.data.revocation) return { kind: 'missing' };
   return {
-    kind: 'found',
-    points: statement,
+    kind: 'revokedBeforeAward',
     recheckRef: issuanceRecheckRef(session, actor, issuanceId),
   };
 }

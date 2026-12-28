@@ -1338,7 +1338,10 @@ export default async function RewardsPage({
       ? pageHref(session, '/rewards#issuance', {
           issuance: navigation.issuance,
           issuancePage: issuance.data.refreshPage,
-          issuanceRef: issuanceDetail?.kind === 'found' ? issuanceDetail.recheckRef : undefined,
+          issuanceRef:
+            issuanceDetail && 'recheckRef' in issuanceDetail
+              ? issuanceDetail.recheckRef
+              : undefined,
         })
       : undefined;
   const rule =

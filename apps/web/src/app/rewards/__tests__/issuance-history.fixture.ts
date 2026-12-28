@@ -16,6 +16,12 @@ export const reversedBreakdown = {
   grantPoints: '5000',
   capReductionPoints: '2999',
 };
+export const emptyStatement = { source: 'FIXTURE', statement: null };
+export const absentRevocation = { source: 'FIXTURE', revocation: null };
+export const preAwardRevocation = {
+  source: 'FIXTURE',
+  revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
+};
 
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
