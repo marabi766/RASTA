@@ -500,16 +500,40 @@ for (const width of [390, 1280]) {
         for (const [invalid, message] of [
           [{ ...plan, source: '0'.repeat(64) }, 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست'],
           [{ ...plan, modules: [...plan.modules, 'unknown-module'].sort() }, 'فایل طرح معتبر نیست'],
-          [
-            { ...plan, modules: [...plan.modules, 'return-shipments'].sort() },
-            'پیش‌نیازهای ماژول‌های این طرح کامل نیست',
-          ],
         ] as const) {
           await choose(invalid);
           await expect(review.getByRole('alert')).toContainText(message);
           await expect(preview).toHaveCount(0);
           await expectOriginal();
         }
+
+        // The return module needs inventory. A suggested correction must stay local,
+        // revoke the old preview and leave the draft alone, even after review.
+        await choose(plan);
+        await expect(preview).toBeEnabled();
+        await choose({ ...plan, modules: [...plan.modules, 'return-shipments'].sort() });
+        const warning = review.getByRole('alert');
+        await expect(warning).toContainText('پیش‌نیازهای ماژول‌ها در فایل کامل نیست.');
+        await expect(warning.getByRole('listitem')).toHaveText([
+          'مدیریت موجودی انبار برای حمل مرجوعی قطعات',
+        ]);
+        const correct = review.getByRole('button', { name: 'پیش‌نمایش طرح با پیش‌نیازها' });
+        const apply = review.getByRole('button', { name: 'اعمال طرح اصلاح‌شده در پیش‌نویس' });
+        await expect(correct).toBeEnabled();
+        await expect(apply).toHaveCount(0);
+        await expect(preview).toHaveCount(0);
+        await expectOriginal();
+        await expectRtlLayout(page, width);
+        await correct.click();
+        await expect(review.getByRole('status')).toHaveText(
+          'تغییرهای طرح اصلاح‌شده نسبت به وضعیت فعلی',
+        );
+        await expect(review).toContainText('ماژول‌های این طرح با وضعیت فعلی یکسان است.');
+        await expect(correct).toHaveCount(0);
+        await expect(apply).toHaveCount(0);
+        await expect(preview).toHaveCount(0);
+        await expectOriginal();
+        await expectRtlLayout(page, width);
 
         await choose(plan);
         await expect(review.getByRole('status')).toHaveText('تغییرهای فایل نسبت به وضعیت فعلی');
