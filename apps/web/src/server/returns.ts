@@ -114,12 +114,13 @@ const returnRequestSchema = z.object({
  */
 export type ReturnRequest = z.infer<typeof returnRequestSchema>;
 
+export const RETURN_ID_PATTERN = /^RET_[0-9A-HJKMNP-TV-Z]{26}$/;
 export const RETURN_ORDER_ID_PATTERN = /^ORD_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const returnPageSchema = z.object({
   items: z.array(
     returnRequestSchema.extend({
-      id: z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/),
+      id: z.string().regex(RETURN_ID_PATTERN),
       orderId: z.string().regex(RETURN_ORDER_ID_PATTERN),
       status: z.string().refine((value): boolean => isReturnStatus(value)),
     }),

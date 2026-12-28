@@ -1,16 +1,10 @@
 import { redirect } from 'next/navigation';
-import { z } from 'zod';
 
 import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { RETURN_LIST_SIDES, RETURN_STATUSES } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import { readReturnListRefunds } from '@/server/return-list-refunds';
-import {
-  fetchReturns,
-  returnCallerOf,
-  returnCommandsFor,
-  RETURN_ORDER_ID_PATTERN,
-} from '@/server/returns';
+import { returnListFilters, returnQueueTickets } from '@/server/return-queue';
+import { fetchReturns, returnCallerOf, returnCommandsFor } from '@/server/returns';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
@@ -31,13 +25,6 @@ import { pageContext, pageParamsWithContext } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-const listFilters = z.strictObject({
-  role: z.enum(RETURN_LIST_SIDES).prefault('BUYER'),
-  status: z.enum(RETURN_STATUSES).optional(),
-  orderId: z.string().trim().regex(RETURN_ORDER_ID_PATTERN).optional(),
-  cursor: z.string().trim().min(1).optional(),
-});
-
 export default async function ReturnsPage({
   searchParams,
 }: {
@@ -47,7 +34,7 @@ export default async function ReturnsPage({
   if (!session) redirect('/login?returnTo=/returns');
 
   const { kind, params } = await pageParamsWithContext(session, searchParams);
-  const filters = listFilters.safeParse(params);
+  const filters = returnListFilters.safeParse(params);
   const query =
     kind !== 'rejected' && filters.success
       ? {
@@ -63,6 +50,10 @@ export default async function ReturnsPage({
       ? await readReturnListRefunds(session, query.side, result.data.items)
       : undefined;
   const caller = returnCallerOf(session);
+  const queueTickets =
+    result?.kind === 'OK' && filters.success
+      ? returnQueueTickets(session, caller, filters.data, result.data.items)
+      : undefined;
   const actionable = new Set(
     result?.kind === 'OK'
       ? result.data.items
@@ -92,6 +83,7 @@ export default async function ReturnsPage({
             result={result}
             query={{ ...query, context: pageContext(session) }}
             actionable={actionable}
+            queueTickets={queueTickets}
             refunds={refunds}
           />
         ) : (

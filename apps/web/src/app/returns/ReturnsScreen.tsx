@@ -25,6 +25,7 @@ import type { ReadResult } from '@/server/assets';
 import type { ListRefund } from '@/server/return-list-refunds';
 import { ContextField } from '@/app/ContextField';
 import {
+  RETURN_ID_PATTERN,
   RETURN_ORDER_ID_PATTERN,
   type ReturnListQuery,
   type ReturnPage,
@@ -50,6 +51,7 @@ export interface ReturnsScreenProps {
   /** The requests on which this viewer has a command to issue now (`returnCommandsFor`). */
   readonly actionable: ReadonlySet<string>;
   readonly refunds?: ReadonlyMap<string, ListRefund>;
+  readonly queueTickets?: ReadonlyMap<string, string>;
 }
 
 function listParams(query: ReturnListQuery): URLSearchParams {
@@ -183,8 +185,9 @@ function units(request: ReturnRequest): number {
 }
 
 /** Both parties can read the same path. Keep the tag even without any filters. */
-export function returnDetailHref(id: string, context: string): string {
+export function returnDetailHref(id: string, context: string, queueTicket?: string): string {
   const query = new URLSearchParams({ [CONTEXT_PARAM]: context });
+  if (queueTicket) query.set('returnQueue', queueTicket);
   return `/returns/${encodeURIComponent(id)}?${query.toString()}`;
 }
 
@@ -264,12 +267,14 @@ function ReturnRow({
   actionable,
   refund,
   context,
+  queueTicket,
 }: InContext<{
   request: ReturnRequest;
   actionable: boolean;
   refund: ListRefund | undefined;
+  queueTicket: string | undefined;
 }>): React.JSX.Element {
-  const detailHref = returnDetailHref(request.id, context);
+  const detailHref = returnDetailHref(request.id, context, queueTicket);
   return (
     <li
       data-follow-up={needsFollowUp(refund) ? '' : undefined}
@@ -278,7 +283,7 @@ function ReturnRow({
       className="rounded-lg border border-border bg-surface-raised p-4"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link href={detailHref} className="font-medium underline">
+        <Link href={detailHref} referrerPolicy="no-referrer" className="font-medium underline">
           درخواست بازگشت <Identifier>{request.id}</Identifier>
         </Link>
         <StatusBadge status={request.status} label={returnStatusLabel(request.status)} />
@@ -319,6 +324,10 @@ export function ReturnsScreen({ query, result, ...props }: ReturnsScreenProps): 
   if (result.kind === 'NOT_FOUND') {
     return <EmptyState title="درخواستی یافت نشد" description="این نشست سازمان فعالی ندارد." />;
   }
+  const page = result.kind === 'OK' ? result.data : null;
+  const next = page?.nextCursor;
+  const invalidNext =
+    next && (!page?.items.length || next === query.cursor || !RETURN_ID_PATTERN.test(next));
   return (
     <div className="flex flex-col gap-4">
       <SideTabs query={query} />
@@ -337,6 +346,28 @@ export function ReturnsScreen({ query, result, ...props }: ReturnsScreenProps): 
           )}
         </div>
       )}
+      {invalidNext ? (
+        <Alert tone="warning">نشانی صفحهٔ بعد معتبر نیست.</Alert>
+      ) : next ? (
+        <div>
+          <ButtonLink
+            href={hrefWith(query, { cursor: next })}
+            tone="secondary"
+            referrerPolicy="no-referrer"
+          >
+            صفحهٔ بعد
+          </ButtonLink>
+        </div>
+      ) : null}
+      {query.cursor && (!page?.items.length || invalidNext) && (
+        <ButtonLink
+          href={hrefWith(query, { cursor: undefined })}
+          tone="secondary"
+          referrerPolicy="no-referrer"
+        >
+          صفحهٔ اول با همین فیلترها
+        </ButtonLink>
+      )}
     </div>
   );
 }
@@ -346,6 +377,7 @@ function ReturnsBody({
   query,
   actionable,
   refunds,
+  queueTickets,
 }: Omit<ReturnsScreenProps, 'result'> & { readonly page: ReturnPage }): React.JSX.Element {
   const rows = page.items.map((request) => ({
     request,
@@ -366,13 +398,15 @@ function ReturnsBody({
     <Section headingId="returns" title={RETURN_LIST_SIDE_LABELS[query.side]}>
       {page.items.length === 0 ? (
         <EmptyState
-          title="درخواست بازگشتی نیست"
+          title={query.cursor ? 'در این صفحه درخواستی نیست' : 'درخواست بازگشتی نیست'}
           description={
-            query.orderId || query.status
-              ? 'درخواستی با این فیلترها پیدا نشد.'
-              : query.side === 'SUPPLIER'
-                ? 'هنوز درخواست بازگشتی به این سازمان داده نشده است.'
-                : 'این سازمان هنوز درخواست بازگشتی ثبت نکرده است. بازگشت کالا از صفحهٔ سفارش تکمیل‌شده درخواست می‌شود.'
+            query.cursor
+              ? 'برای بررسی دوباره، صفحهٔ اول را با همین فیلترها ببینید.'
+              : query.orderId || query.status
+                ? 'درخواستی با این فیلترها پیدا نشد.'
+                : query.side === 'SUPPLIER'
+                  ? 'هنوز درخواست بازگشتی به این سازمان داده نشده است.'
+                  : 'این سازمان هنوز درخواست بازگشتی ثبت نکرده است. بازگشت کالا از صفحهٔ سفارش تکمیل‌شده درخواست می‌شود.'
           }
         />
       ) : (
@@ -425,18 +459,12 @@ function ReturnsBody({
                 actionable={actionable.has(request.id)}
                 refund={refund}
                 context={query.context}
+                queueTicket={queueTickets?.get(request.id)}
               />
             ))}
           </ul>
         </div>
       )}
-      {page.nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink href={hrefWith(query, { cursor: page.nextCursor })} tone="secondary">
-            صفحهٔ بعد
-          </ButtonLink>
-        </div>
-      ) : null}
     </Section>
   );
 }
