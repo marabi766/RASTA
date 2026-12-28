@@ -613,23 +613,41 @@ test('permission loss blocks revision and only the latest authorized terms reach
     });
 
     expect(await inspect('deadline')).toBe('deadline');
-    // Register before the submit. Next updates the router with a server-action
-    // redirect and need not fire a second document load in the current tab.
-    const [closeAction] = await Promise.all([
+    const closeContext = new URL(buyer.url()).searchParams.get('ctx');
+    expect(closeContext).toBeTruthy();
+    const closedView = ({ origin, pathname, searchParams }: URL): boolean =>
+      origin === url &&
+      pathname === detail &&
+      searchParams.get('side') === 'BUYER' &&
+      searchParams.get('ctx') === closeContext &&
+      !searchParams.has('review');
+    let closeWrites = 0;
+    const countClose = (req: Request): void => {
+      const target = new URL(req.url());
+      if (req.method() === 'POST' && target.origin === url && target.pathname === detail)
+        closeWrites++;
+    };
+    buyer.on('request', countClose);
+    const [closeAction, closeDocument] = await Promise.all([
       buyer.waitForRequest((action) => {
         const target = new URL(action.url());
         return action.method() === 'POST' && target.origin === url && target.pathname === detail;
       }, transitionTimeout),
+      buyer.waitForEvent('requestfinished', {
+        ...transitionTimeout,
+        predicate: (req) =>
+          req.isNavigationRequest() && req.method() === 'GET' && closedView(new URL(req.url())),
+      }),
       buyer.getByRole('button', { name: 'بستن استعلام' }).click(),
     ]);
     const close = await closeAction.response();
-    if (!close) throw new Error('Missing quotation close response');
-    expect(close.status()).toBe(303);
-    await expect(buyer).toHaveURL(
-      ({ pathname, searchParams }) =>
-        pathname === detail && searchParams.get('side') === 'BUYER' && !searchParams.has('review'),
-      transitionTimeout,
-    );
+    const closedResponse = await closeDocument.response();
+    if (!close || !closedResponse) throw new Error('Missing quotation close or document response');
+    expect(close.status()).toBe(200);
+    expect(closedResponse.status()).toBe(200);
+    await expect(buyer).toHaveURL(closedView, transitionTimeout);
+    buyer.off('request', countClose);
+    expect(closeWrites).toBe(1);
     await expect(fact(buyer, 'وضعیت')).toHaveText('بسته‌شده');
     await openSealedReview(buyer);
     expectNotDisclosed(await buyer.content(), sealedFields);
@@ -672,16 +690,16 @@ test('permission loss blocks revision and only the latest authorized terms reach
         confirmations++;
     };
     confirmer.on('request', countConfirmation);
-    const [openedDocument] = await Promise.all([
-      confirmer.waitForResponse(
-        (response) =>
-          response.request().isNavigationRequest() &&
-          response.request().method() === 'GET' &&
-          evaluation(new URL(response.url())),
-        transitionTimeout,
-      ),
+    const [documentRequest] = await Promise.all([
+      confirmer.waitForEvent('requestfinished', {
+        ...transitionTimeout,
+        predicate: (req) =>
+          req.isNavigationRequest() && req.method() === 'GET' && evaluation(new URL(req.url())),
+      }),
       confirmOpening(confirmer, code),
     ]);
+    const openedDocument = await documentRequest.response();
+    if (!openedDocument) throw new Error('Missing evaluation document response');
     expect(openedDocument.status()).toBe(200);
     await expect(confirmer).toHaveURL(evaluation, transitionTimeout);
     const table = confirmer.getByRole('table', { name: 'مقایسه پیشنهادهای گشوده‌شده' });

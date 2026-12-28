@@ -17,15 +17,22 @@ import { verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId } from '@/server/submission';
 import { isUnresolvedState } from '@/server/unconfirmed-retry';
 
+export type CloseReceipt = RfqCloseState | { kind: 'CLOSED'; detailHref: string };
+
 type PreviousClose =
-  RfqCloseState | { kind: 'UNKNOWN_OUTCOME' | 'IN_PROGRESS'; correlationId: string };
+  CloseReceipt | { kind: 'UNKNOWN_OUTCOME' | 'IN_PROGRESS'; correlationId: string };
 
 const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/;
 
 export async function submitRfqClose(
   previous: PreviousClose | null,
   form: FormData,
-): Promise<RfqCloseState> {
+  navigation: 'redirect' | 'document' = 'redirect',
+): Promise<CloseReceipt> {
+  // A queued action cannot resubmit a confirmed close or supply its own destination.
+  if (previous?.kind === 'CLOSED')
+    return { kind: 'RELOAD', message: 'برای بررسی وضعیت استعلام، صفحه را تازه کنید.' };
+
   // Only a fresh RFQ read reconciles a lost reply. A queued submit must never
   // post again or replace the first tracking ID, even after session loss.
   if (previous && (isUnresolvedState(previous) || previous.kind === 'UNKNOWN_OUTCOME')) {
@@ -41,7 +48,9 @@ export async function submitRfqClose(
 
   const result = await closeRfq(session, form);
   if (result.kind !== 'CLOSED') return result;
-  redirect(pageHref(session, `/procurement/discovery/${result.id}`, { side: 'BUYER' }));
+  const detailHref = pageHref(session, `/procurement/discovery/${result.id}`, { side: 'BUYER' });
+  if (navigation === 'document') return { kind: 'CLOSED', detailHref };
+  redirect(detailHref);
 }
 
 // Read the original mintRfqClose envelope. No client-supplied path, status or
