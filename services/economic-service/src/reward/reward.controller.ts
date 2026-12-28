@@ -18,6 +18,7 @@ import {
   ApiOperation,
   ApiQuery,
   type ApiResponseOptions,
+  type ApiResponseSchemaHost,
   ApiTags,
 } from '@nestjs/swagger';
 import { numberInput } from '@rasta/contracts';
@@ -59,6 +60,7 @@ import {
   assertVisibleRewardRules,
   type OutstandingPurchase,
   type OutstandingSummary,
+  type PersonalIssuanceOutcomeItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   type PurchaseLookup,
@@ -142,6 +144,14 @@ const issuanceStatementBody = {
     issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
   },
 };
+const MAX_ISSUANCE_OUTCOMES = 5;
+const issuanceOutcomesRequest = z.strictObject({
+  issuanceIds: z
+    .array(issuanceStatementRequest.shape.issuanceId)
+    .min(1)
+    .max(MAX_ISSUANCE_OUTCOMES)
+    .refine((ids) => new Set(ids).size === ids.length, 'Issuance IDs must be distinct'),
+});
 const issuancePointFields = {
   originalPoints: { type: 'string', pattern: '^[0-9]+$' },
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
@@ -163,16 +173,25 @@ const issuanceRevocationFields = {
 };
 
 type IssuanceFields = typeof issuancePointFields | typeof issuanceRevocationFields;
-function issuanceDetailResponse(
-  field: 'statement' | 'revocation' | 'outcome',
+const issuanceOutcomeVariants = [issuanceAwardFields, issuanceRevocationFields] as const;
+function issuanceDetailSchema(
   ...variants: [IssuanceFields, ...IssuanceFields[]]
-): ApiResponseOptions {
+): ApiResponseSchemaHost['schema'] {
   const objects = variants.map((properties) => ({
     type: 'object',
     additionalProperties: false,
     required: Object.keys(properties),
     properties,
   }));
+  return objects.length === 1
+    ? { ...objects[0], nullable: true }
+    : { oneOf: [...objects, { type: 'object', nullable: true, enum: [null] }] };
+}
+
+function issuanceDetailResponse(
+  field: 'statement' | 'revocation' | 'outcome',
+  ...variants: [IssuanceFields, ...IssuanceFields[]]
+): ApiResponseOptions {
   return {
     schema: {
       type: 'object',
@@ -180,10 +199,7 @@ function issuanceDetailResponse(
       required: ['source', field],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        [field]:
-          objects.length === 1
-            ? { ...objects[0], nullable: true }
-            : { oneOf: [...objects, { type: 'object', nullable: true, enum: [null] }] },
+        [field]: issuanceDetailSchema(...variants),
       },
     },
   };
@@ -478,12 +494,73 @@ export class RewardController {
     description: 'Expected only a valid issuanceId in the body and no query.',
   })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
-  @ApiOkResponse(issuanceDetailResponse('outcome', issuanceAwardFields, issuanceRevocationFields))
+  @ApiOkResponse(issuanceDetailResponse('outcome', ...issuanceOutcomeVariants))
   myIssuanceOutcome(
     @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; outcome: PersonalIssuanceOutcome | null } {
     return { source: 'FIXTURE', outcome: this.rewards.myIssuanceOutcome(body.issuanceId) };
+  }
+
+  @Post('me/issuance/outcomes')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated reward outcomes for a batch of insurance issuances',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in input order. Missing and unowned outcomes return null. Point values are decimal strings with no spendable credit.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['issuanceIds'],
+      properties: {
+        issuanceIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ISSUANCE_OUTCOMES,
+          uniqueItems: true,
+          items: issuanceStatementBody.properties.issuanceId,
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range issuance list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_ISSUANCE_OUTCOMES,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['issuanceId', 'outcome'],
+            properties: {
+              issuanceId: issuanceStatementBody.properties.issuanceId,
+              outcome: issuanceDetailSchema(...issuanceOutcomeVariants),
+            },
+          },
+        },
+      },
+    },
+  })
+  myIssuanceOutcomes(
+    @Body(zodPipe(issuanceOutcomesRequest)) body: z.infer<typeof issuanceOutcomesRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalIssuanceOutcomeItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myIssuanceOutcomes(body.issuanceIds) };
   }
 
   @Post('me/issuance/revocation')
