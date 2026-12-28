@@ -1503,20 +1503,43 @@ export const ORDER_SETTLEMENT_STARTED_RULE: NotificationRule<
   },
 };
 
-export const ORDER_SETTLEMENT_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
+const orderSettlementFailure = {
   ...buyerOrderRule,
-  ruleKey: 'order.settlement-failed',
   eventName: 'ORDER_SETTLEMENT_FAILED',
+  eventVersion: 1,
   payloadSchema: orderFailurePayload,
+  sourceIdentity: orderSourceIdentity,
+  dedupeBucket: ({ failedAt }: z.infer<typeof orderFailurePayload>, streamSeq?: number) =>
+    settlementAttemptBucket(failedAt, streamSeq),
+} as const;
+
+const orderSettlementFailureTemplate = {
+  ...orderTemplate,
+  // Settlement may have committed before the reply was lost, or a retry may already have succeeded.
+  title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
+  body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
+} as const;
+
+export const ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderFailurePayload>
+> = {
+  ...orderSettlementFailure,
+  ...supplierReceipt,
+  ruleKey: 'order.settlement-failed-supplier',
   severity: 'WARNING',
-  dedupeBucket: ({ failedAt }, streamSeq) => settlementAttemptBucket(failedAt, streamSeq),
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   template: {
-    ...orderTemplate,
-    key: 'order.settlement-failed.in-app',
-    // Settlement may have committed before the reply was lost, or a retry may already have succeeded.
-    title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
-    body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
+    ...orderSettlementFailureTemplate,
+    key: 'order.settlement-failed-supplier.in-app',
   },
+};
+
+export const ORDER_SETTLEMENT_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
+  ...orderSettlementFailure,
+  ruleKey: 'order.settlement-failed',
+  additionalRecipient: ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
+  severity: 'WARNING',
+  template: { ...orderSettlementFailureTemplate, key: 'order.settlement-failed.in-app' },
 };
 
 // Match the intent columns and exclude controls, whitespace and the dedupe separator.

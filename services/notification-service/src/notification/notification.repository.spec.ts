@@ -675,12 +675,13 @@ describe('notification dedupe window', () => {
     );
   }
 
-  it('recovers a rolled-back supplier completion without duplicating the buyer intent', async () => {
+  const recoveryEvents = ['ORDER_COMPLETED', 'ORDER_SETTLEMENT_FAILED'] as const;
+  it.each(recoveryEvents)('recovers a rolled-back supplier %s exactly once', async (name) => {
     const db = new DatabaseSync(':memory:');
     try {
       const buyer = 'ORG_' + ulid();
       const supplier = 'ORG_' + ulid();
-      const event = orderCompleted(orderFulfilled(buyer, supplier));
+      const event = supplierEvent(name, buyer, supplier);
       const failure = new Error('Supplier write unavailable');
       let failOnce = true;
       const { repository } = dedupeRepository(
@@ -706,6 +707,7 @@ describe('notification dedupe window', () => {
       const stored = db.prepare('SELECT id FROM notification_intent WHERE organization_id = ?');
       await runWithContext(context, async () => {
         await expect(consumer.handle(event, source)).rejects.toBe(failure);
+        expect(getOrganizationId()).toBe(buyer);
         const buyerRows = stored.all(buyer);
         expect(buyerRows).toHaveLength(1);
         expect(stored.all(supplier)).toHaveLength(0);
@@ -716,6 +718,18 @@ describe('notification dedupe window', () => {
         );
         expect(stored.all(buyer)).toEqual(buyerRows);
         expect(stored.all(supplier)).toHaveLength(1);
+        if (name === 'ORDER_SETTLEMENT_FAILED') {
+          // A new attempt can fail at the same timestamp on the same order stream.
+          const next = { ...event, eventId: ulid(), streamSeq: 3 };
+          await expect(consumer.handle(next, source)).resolves.toBeUndefined();
+          await expect(consumer.handle(next, retry)).resolves.toBe('SKIPPED');
+          await expect(consumer.handle({ ...next, eventId: ulid() }, retry)).resolves.toBe(
+            'SKIPPED',
+          );
+          expect(stored.all(buyer)).toHaveLength(2);
+          expect(stored.all(supplier)).toHaveLength(2);
+        }
+        expect(getOrganizationId()).toBe(buyer);
       });
     } finally {
       db.close();
@@ -813,6 +827,7 @@ describe('notification dedupe window', () => {
     'ORDER_CANCELLED',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
+    'ORDER_SETTLEMENT_FAILED',
   ] as const;
 
   function supplierEvent(
@@ -823,6 +838,7 @@ describe('notification dedupe window', () => {
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
+    if (name === 'ORDER_SETTLEMENT_FAILED') return orderSettlementFailed(buyer, supplier);
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
     if (name === 'ORDER_FUNDS_HELD') return orderFundsHeld.makeEvent(buyer, supplier);
@@ -885,7 +901,8 @@ describe('notification dedupe window', () => {
         name === 'ORDER_FUNDS_HELD' ||
         name === 'ORDER_CANCELLED' ||
         name === 'ORDER_RECEIPT_CONFIRMED' ||
-        name === 'ORDER_COMPLETED';
+        name === 'ORDER_COMPLETED' ||
+        name === 'ORDER_SETTLEMENT_FAILED';
       const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
@@ -919,6 +936,7 @@ describe('notification dedupe window', () => {
           ORDER_CANCELLED: 'order.cancelled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
           ORDER_COMPLETED: 'order.completed',
+          ORDER_SETTLEMENT_FAILED: 'order.settlement-failed',
         }[name];
         expect(create.mock.calls[0]![0].data).toMatchObject({
           organizationId: buyer,
@@ -1958,6 +1976,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
     },
     {
+      ruleKey: 'order.settlement-failed-supplier',
+      envelope: (supplier: string) => orderSettlementFailed('ORG-BUYER', supplier),
+      title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
+      body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
+    },
+    {
       ruleKey: 'order.completed-supplier',
       envelope: (supplier: string) => orderCompleted(orderFulfilled('ORG-BUYER', supplier)),
       title: 'سفارش قطعات تکمیل شد',
@@ -2718,6 +2742,7 @@ describe('provincial notification claims', () => {
         'order.failed',
         'order.settlement-started',
         'order.settlement-failed',
+        'order.settlement-failed-supplier',
         'order.disputed',
         'order.disputed-supplier',
         'order.dispute-resolved',
@@ -2763,6 +2788,7 @@ describe('provincial notification claims', () => {
         'order.failed',
         'order.settlement-started',
         'order.settlement-failed',
+        'order.settlement-failed-supplier',
         'order.disputed',
         'order.disputed-supplier',
         'order.dispute-resolved',

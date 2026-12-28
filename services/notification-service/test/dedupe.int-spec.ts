@@ -195,12 +195,21 @@ describe('semantic deduplication against PostgreSQL', () => {
         actionPath: '/orders/' + first.aggregateId,
       });
     }
-    const foreign = await rowsFor(w.prisma, supplier);
-    expect(foreign.intents).toHaveLength(0);
-    expect(foreign.inApp).toHaveLength(0);
+    const seller = await rowsFor(w.prisma, supplier);
+    const supplierAttempts = ruleKey === 'order.settlement-failed' ? 2 : 0;
+    expect(seller.dedupe).toHaveLength(supplierAttempts);
+    expect(seller.intents).toHaveLength(supplierAttempts);
+    for (const intent of seller.intents) {
+      expect(intent).toMatchObject({
+        ruleKey: 'order.settlement-failed-supplier',
+        contextData: { orderId: first.aggregateId },
+      });
+    }
+    // Supplier administrators also need scoped consent before delivery.
+    expect(seller.inApp).toHaveLength(0);
   });
 
-  it('delivers receipt and completion once per party across retries', async () => {
+  it('delivers receipt, completion and unconfirmed settlement once per party across retries', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -215,6 +224,8 @@ describe('semantic deduplication against PostgreSQL', () => {
     const receipt = orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     const completed = orderCompleted(receipt);
     const other = orderCompleted(orderFulfilled(buyer, supplier));
+    const failed = orderSettlementFailed(buyer, supplier);
+    const events = [receipt, completed, other, failed];
     const topic = SOURCE_TOPICS.marketplace;
     await expect(
       deliver(current, { ...completed, tenantId: supplier }, topic),
@@ -247,7 +258,7 @@ describe('semantic deduplication against PostgreSQL', () => {
       }),
     );
     try {
-      for (const event of [receipt, completed, other]) {
+      for (const event of events) {
         await deliver(current, event, topic);
         await current.worker.tick();
         for (const replay of [event, { ...event, eventId: ulid() }]) {
@@ -263,16 +274,17 @@ describe('semantic deduplication against PostgreSQL', () => {
       );
     }
     const rows = await rowsFor(w.prisma, buyer);
-    expect(rows.intents).toHaveLength(3);
+    expect(rows.intents).toHaveLength(events.length);
     for (const intent of rows.intents) {
       expect(intent.contextData).toEqual({ orderId: intent.subjectId });
     }
-    expect(rows.inApp).toHaveLength(3);
+    expect(rows.inApp).toHaveLength(events.length);
     const supplierRows = await rowsFor(w.prisma, supplier);
     const supplierNotices = [
       { ruleKey: 'order.receipt-confirmed-supplier', subjectId: receipt.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: completed.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: other.aggregateId },
+      { ruleKey: 'order.settlement-failed-supplier', subjectId: failed.aggregateId },
     ];
     expect(supplierRows.intents).toHaveLength(supplierNotices.length);
     for (const notice of supplierNotices) {
@@ -310,14 +322,18 @@ describe('semantic deduplication against PostgreSQL', () => {
       for (const { id } of supplierRows.inApp) {
         expect(await inbox.findOwned(actor, id, now)).toBeNull();
       }
-      const page = await inbox.listPage({ actor, now, limit: 3 });
+      const page = await inbox.listPage({ actor, now, limit: events.length });
       expect(page.hasMore).toBe(false);
-      expect(page.rows).toHaveLength(3);
+      expect(page.rows).toHaveLength(events.length);
       expect(page.rows).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             ruleKey: 'order.receipt-confirmed',
             subjectId: receipt.aggregateId,
+          }),
+          expect.objectContaining({
+            ruleKey: 'order.settlement-failed',
+            subjectId: failed.aggregateId,
           }),
           ...[completed, other].map(({ aggregateId }) =>
             expect.objectContaining({
@@ -330,7 +346,7 @@ describe('semantic deduplication against PostgreSQL', () => {
           ),
         ]),
       );
-      expect(await inbox.unreadCount(actor, 4, now)).toBe(3);
+      expect(await inbox.unreadCount(actor, events.length + 1, now)).toBe(events.length);
     });
   });
 
