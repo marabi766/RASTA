@@ -190,6 +190,7 @@ function expectReceiptRecord(renewalPolicyId: string | null): void {
   const link = screen.getByRole('link');
   expect(link).toHaveAccessibleName(renewalPolicyId ? renewalRecord.name : /test-overlap/);
   expect(link).toHaveAttribute('href', renewalPolicyId ? renewalHref : overlapHref);
+  expect(link).not.toHaveAttribute('target');
 }
 
 const review = {
@@ -1078,12 +1079,13 @@ function salePage(
   offers: SaleOffers,
   requireSelection: boolean,
   tokens: Partial<typeof review.tokens> = review.tokens,
+  policies: React.ComponentProps<typeof AssetRecords>['policies'] = { kind: 'OK', data: [] },
 ): React.ReactElement {
   return (
     <AssetRecords
       now={new Date('2027-01-10T08:00:00Z')}
       inspections={{ kind: 'OK', data: [] }}
-      policies={{ kind: 'OK', data: [] }}
+      policies={policies}
       quoteLinks={{ assetId: review.assetId, context: 'test-context', requireSelection }}
       renewal={undefined}
       quotes={{
@@ -1742,6 +1744,150 @@ describe('coverage before confirmation', () => {
     expect(overlap).toBeVisible();
     expect(overlap).toHaveTextContent(clipped);
   }
+
+  describe('new sale policy navigation', () => {
+    const existing = {
+      ...preview.current,
+      ...coverageWindow,
+      id: 'INS_01J00000000000000000000001',
+      status: 'ACTIVE' as const,
+      daysUntilExpiry: 366,
+      renewalEligible: false,
+      insurerName: policy.insurerName,
+      policyNumber: policy.policyNumber,
+    };
+    const linked = { ...existing, historyAnchor: `policy-${'A'.repeat(43)}` };
+    const authorized = { kind: 'OK' as const, data: [linked] };
+    const saleHref = `/assets/${review.assetId}?policyFocus=${linked.historyAnchor}&ctx=test-context#${linked.historyAnchor}`;
+
+    it('opens the authorized record separately and keeps the selected comparison intact', async () => {
+      const view = render(salePage(preview.offers, true, review.tokens, authorized));
+      await reviewSecondOffer();
+      fireEvent.click(screen.getByText(currentComparisonToggle));
+      const table = await screen.findByRole('table', {
+        name: 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش',
+      });
+      const link = within(screen.getByRole('list', overlaps)).getByRole('link', {
+        name: /test-overlap.*برگهٔ جدید/,
+      });
+      expect(link).toHaveAttribute('href', saleHref);
+      expect(document.getElementById(linked.historyAnchor)).toHaveTextContent(linked.policyNumber);
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      fireEvent.click(link);
+      expect(table).toBeVisible();
+      expect(table).toHaveTextContent('۵۰۰٬۰۰۰ ریال');
+      expect(table).toHaveTextContent('۵۱۰٬۰۰۰ ریال');
+      expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
+      expect(screen.getByRole('button', confirm)).toBeEnabled();
+      expect(sessionStorage).toHaveLength(0);
+
+      view.rerender(
+        salePage(preview.offers, true, review.tokens, { kind: 'OK', data: [existing] }),
+      );
+      const list = within(screen.getByRole('list', overlaps));
+      expect(list.getByText(existing.policyNumber)).toBeVisible();
+      expect(list.queryByRole('link')).toBeNull();
+      view.rerender(salePage(preview.offers, true, review.tokens, { kind: 'FORBIDDEN' }));
+      expect(screen.getByText(incomplete)).toBeVisible();
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.queryByText(existing.policyNumber)).toBeNull();
+      expect(table).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    });
+
+    it('leaves ambiguous, out-of-scope and renewal-only destinations as plain text', async () => {
+      function scopedPage(overlapCandidates: Policies): React.ReactElement {
+        return (
+          <InsuranceReview
+            {...choiceProps}
+            requireSelection
+            review={{ ...review, recoveryKey: 'buyer-org-a', renewalPolicyId: null }}
+            reopenedSale={{
+              context: 'org-a',
+              quote: { source: 'FIXTURE', ...choiceProps.newSale },
+            }}
+            overlapCandidates={overlapCandidates}
+          />
+        );
+      }
+
+      const view = render(scopedPage([policy]));
+      await reviewSecondOffer();
+      expect(within(screen.getByRole('list', overlaps)).getByRole('link')).toHaveAttribute(
+        'href',
+        overlapHref,
+      );
+      for (const candidates of [
+        [policy, { ...policy, policyNumber: 'test-duplicate' }],
+        [policy, { ...policy, policyNumber: 'test-mixed', renewalReviewHref: renewalHref }],
+        [{ ...policy, href: overlapHref.replace('org-a', 'org-b') }],
+        [{ ...policy, href: overlapHref.replace(review.assetId, 'AST-OTHER') }],
+        [{ ...policy, href: 'https://example.invalid' + overlapHref }],
+        [{ ...policy, href: overlapHref.replace('#policy-other', '#policy-source') }],
+        [{ ...policy, renewalReviewHref: renewalHref }],
+        [{ ...policy, href: undefined, renewalReviewHref: renewalHref }],
+      ]) {
+        view.rerender(scopedPage(candidates));
+        const list = within(screen.getByRole('list', overlaps));
+        expect(list.getByText(policy.policyNumber)).toBeVisible();
+        expect(list.queryByRole('link')).toBeNull();
+      }
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    });
+
+    it('retires the old confirmation if the selected offer is repriced during inspection', async () => {
+      const view = render(salePage(preview.offers, true, review.tokens, authorized));
+      await reviewSecondOffer();
+      fireEvent.click(within(screen.getByRole('list', overlaps)).getByRole('link'));
+
+      const offers = { ...preview.offers, sampleB: { ...offer, premiumMinor: '530000' } };
+      const tokens = { ...review.tokens, sampleB: 'repriced-b' };
+      view.rerender(salePage(offers, true, tokens, authorized));
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    });
+
+    it('rechecks direct sale terms on explicit confirmation after inspecting the record', async () => {
+      render(salePage(preview.offers, false, review.tokens, authorized));
+      await chooseFromComparison('sampleB');
+      action.mockResolvedValueOnce(freshSecond);
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      const link = within(await screen.findByRole('list', overlaps)).getByRole('link');
+      expect(link).toHaveAttribute('href', saleHref);
+      fireEvent.click(link);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      action.mockImplementationOnce(
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
+      );
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+      jest.mocked(confirmInsuranceSimulation).mockResolvedValueOnce({ kind: 'CHANGED' });
+      fireEvent.click(screen.getByRole('button', confirm));
+      expect(await screen.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeVisible();
+      expect([...reviewCall(1)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, freshSecond.confirmation],
+      ]);
+      expect(confirmInsuranceSimulation).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).toHaveBeenCalledWith(
+        {},
+        review.assetId,
+        null,
+        freshSecond.confirmation,
+        'CONFIRM',
+      );
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage).toHaveLength(0);
+    });
+  });
 
   describe('renewal', () => {
     const source = {
