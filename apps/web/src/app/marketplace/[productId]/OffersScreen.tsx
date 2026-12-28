@@ -1,4 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import { SELLER_OFFERS } from '@/app/nav';
 import {
   supplierComparison,
   supplierRecordHref,
@@ -31,6 +32,7 @@ import { formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
+import { SELLER_PREVIEW } from '../seller-preview';
 
 import {
   ChooseOffer,
@@ -84,6 +86,7 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly supplierScope?: SupplierRecordScope;
   readonly productId: string;
+  readonly sellerPreview?: boolean;
   readonly sort?: CataloguePage['sort'];
   readonly catalogue?: CataloguePage;
   /** The pilot only offers order placement on a confirmed simulated provider. */
@@ -379,6 +382,7 @@ export function OffersScreen({
   suppliers = NO_SUPPLIERS,
   supplierScope,
   productId,
+  sellerPreview,
   sort,
   catalogue = {},
   ordering,
@@ -395,6 +399,7 @@ export function OffersScreen({
     cursor && sort !== catalogue.sort ? { ...selection, offerSort: sort } : selection;
   const filters = (
     <>
+      {sellerPreview && <input type="hidden" name="from" value={SELLER_PREVIEW.from} />}
       {q && <input type="hidden" name="q" value={q} />}
       {category && <input type="hidden" name="category" value={category} />}
       {limit && <input type="hidden" name="limit" value={limit} />}
@@ -412,13 +417,14 @@ export function OffersScreen({
     </ButtonLink>
   );
   const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
+  const retryParams = sellerPreview
+    ? { ...comparison, ...SELLER_PREVIEW }
+    : q || category || limit || sort || quantity || cursor
+      ? comparison
+      : OFFERS_NAVIGATION;
   const retryLink = (label: string): React.JSX.Element => (
     <ButtonLink
-      href={contextHref(
-        context,
-        comparisonPath,
-        q || category || limit || sort || quantity || cursor ? comparison : OFFERS_NAVIGATION,
-      )}
+      href={contextHref(context, comparisonPath, retryParams)}
       tone="secondary"
       referrerPolicy="no-referrer"
     >
@@ -487,7 +493,19 @@ export function OffersScreen({
         }
       />
 
-      {backToResults}
+      {sellerPreview &&
+      product.kind === 'OK' &&
+      (offers.kind === 'OK' || offers.kind === 'NOT_FOUND') ? (
+        <ButtonLink
+          href={contextHref(context, `${SELLER_OFFERS}#seller-offers`, { productId })}
+          tone="quiet"
+          referrerPolicy="no-referrer"
+        >
+          بازگشت به مدیریت پیشنهادهای فروش این کالا یا خدمت
+        </ButtonLink>
+      ) : (
+        backToResults
+      )}
       <DemoModeNotice mode={demoMode} />
 
       {product.kind === 'NOT_FOUND' ? (

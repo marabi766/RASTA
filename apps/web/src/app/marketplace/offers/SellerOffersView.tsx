@@ -8,8 +8,6 @@ import { contextHref } from '@/lib/page-context';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import type { CatalogueChoice } from '@/server/marketplace';
 import { pageContext, pageHref, type PageParams } from '@/server/page-context';
-import { hasSellerRole } from '@/server/portal-nav';
-import { provincePageEnabled } from '@/server/province';
 import {
   findSavedOffer,
   readSavedOfferLink,
@@ -36,13 +34,12 @@ import {
   TopBar,
 } from '@/ui';
 import { offerRowId } from '../offer-snapshot';
+import { canPreviewAsSeller, PRODUCT_SEGMENT, SELLER_PREVIEW } from '../seller-preview';
 import { OfferForm } from './OfferForm';
 import { mintStockFocus, mintStockResume, readStockFocus, readStockResume } from './stock-focus';
 
 const CONTINUATION_PATH = '/marketplace/offers/continue';
 const HTTP_UNAUTHORIZED = 401;
-// Keep product links distinct from static marketplace routes such as /offers.
-const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
 
 export const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
@@ -110,8 +107,7 @@ function comparisonLink(context: string, { id, productId }: SellerOffer): ReactE
       href={contextHref(
         context,
         `/marketplace/${encodeURIComponent(productId)}#${rowId}`,
-        {},
-        { bindPath: true },
+        SELLER_PREVIEW,
       )}
       target="_blank"
       rel="noopener noreferrer"
@@ -163,12 +159,7 @@ export function OffersTable({
   // Sellers can read the catalogue. The comparison page checks ordering separately.
   const authority = sessionAuthority(session);
   const comparisonContext =
-    authority?.organizationId &&
-    hasSellerRole(authority.roles) &&
-    !authority.roles.includes('AUDITOR') &&
-    provincePageEnabled('/marketplace')
-      ? pageContext(session)
-      : null;
+    authority?.organizationId && canPreviewAsSeller(authority.roles) ? pageContext(session) : null;
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
