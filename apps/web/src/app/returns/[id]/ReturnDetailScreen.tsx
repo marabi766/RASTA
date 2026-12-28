@@ -38,6 +38,8 @@ import { ContextField } from '@/app/ContextField';
 
 import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
+const HTTP_UNAUTHORIZED = 401;
+
 /**
  * One return request (EXP-003, `/returns/[id]`): where it is, what it asks
  * for, what **this viewer** may do with it now, and — when inventory-service
@@ -53,6 +55,7 @@ export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
   readonly reversalLookupHref?: string | null;
   readonly walletRefund?: string;
+  readonly returnQueue?: string;
   readonly context: string;
   readonly settlementHref?: string | null;
   readonly orderLinks: { readonly order: string; readonly returns: string } | null;
@@ -299,14 +302,16 @@ function RefreshReturn({
   pageHref,
   context,
   walletRefund,
+  returnQueue,
   label,
-}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund'> & {
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund' | 'returnQueue'> & {
   label: string;
 }): React.JSX.Element {
   return (
     <form method="get" action={pageHref} rel="noreferrer">
       <ContextField context={context} />
       {walletRefund && <input type="hidden" name="walletRefund" value={walletRefund} />}
+      {returnQueue && <input type="hidden" name="returnQueue" value={returnQueue} />}
       <Button type="submit" tone="secondary">
         {label}
       </Button>
@@ -320,8 +325,9 @@ function RefundNotice({
   pageHref,
   context,
   walletRefund,
+  returnQueue,
   settlementHref,
-}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund'> & {
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund' | 'returnQueue'> & {
   refund: ReturnRefund;
   reversalLookupHref: string | null;
   settlementHref: string | null;
@@ -347,6 +353,7 @@ function RefundNotice({
               pageHref={pageHref}
               context={context}
               walletRefund={walletRefund}
+              returnQueue={returnQueue}
               label={
                 canRecheckTransaction
                   ? 'بررسی دوبارهٔ تراکنش بازپرداخت'
@@ -429,6 +436,7 @@ export function ReturnDetailScreen({
   refund,
   reversalLookupHref = null,
   walletRefund,
+  returnQueue,
   context,
   settlementHref = null,
   orderLinks,
@@ -455,6 +463,14 @@ export function ReturnDetailScreen({
   }
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="درخواست‌های بازگشت در اختیار نقش شما نیست." />;
+  }
+  if (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED) {
+    return (
+      <NoAccessState
+        description="برای دیدن درخواست بازگشت دوباره وارد شوید."
+        correlationId={result.correlationId}
+      />
+    );
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
@@ -518,6 +534,7 @@ export function ReturnDetailScreen({
             <RefreshReturn
               pageHref={pageHref}
               context={context}
+              returnQueue={returnQueue}
               label="بررسی دوبارهٔ وضعیت بازگشت کالا"
             />
           </div>
@@ -527,6 +544,7 @@ export function ReturnDetailScreen({
             refund={refund}
             reversalLookupHref={reversalLookupHref}
             walletRefund={walletRefund}
+            returnQueue={returnQueue}
             pageHref={pageHref}
             context={context}
             settlementHref={settlementHref}

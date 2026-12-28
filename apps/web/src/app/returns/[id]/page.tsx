@@ -9,6 +9,7 @@ import { readFlash } from '@/server/flash';
 import { fetchReturnOrder } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
+import { returnQueueOrigin } from '@/server/return-queue';
 import { readReturnRefundEvidence } from '@/server/return-refund';
 import { walletRefundOrigin } from '@/server/wallet-return';
 import { mintReturnSubmission } from '@/server/return-replay';
@@ -104,6 +105,10 @@ export default async function ReturnPage({
       : null;
   const role = verifiedOrder ? sideOf(caller, verifiedOrder) : null;
   const canNavigate = moduleEnabled('parts') && canReadReturns(caller.roles);
+  const queue =
+    canNavigate && result.kind === 'OK'
+      ? returnQueueOrigin(session, caller, result.data, query.params)
+      : undefined;
   const orderLinks =
     orderId && role && canNavigate
       ? {
@@ -178,7 +183,7 @@ export default async function ReturnPage({
         description="این درخواست کجاست، چه کالایی را بازمی‌گرداند و در این مرحله چه اقدامی از سوی شما لازم است."
       />
       <div className="mt-2">
-        <ButtonLink href="/returns" tone="quiet">
+        <ButtonLink href={queue?.href ?? '/returns'} tone="quiet" referrerPolicy="no-referrer">
           بازگشت به فهرست درخواست‌های بازگشت
         </ButtonLink>
       </div>
@@ -190,6 +195,7 @@ export default async function ReturnPage({
           refund={refund}
           reversalLookupHref={reversalLookupHref}
           walletRefund={walletRefund}
+          returnQueue={queue?.token}
           context={pageContext(session)}
           settlementHref={settlementHref}
           shipments={shipments}

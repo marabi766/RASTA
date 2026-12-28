@@ -83,6 +83,8 @@ const second = {
 };
 const gateway = jest.mocked(callGateway);
 const allForOrder = 'همهٔ درخواست‌های بازگشت این سفارش';
+const backToReturns = 'بازگشت به فهرست درخواست‌های بازگشت';
+const firstPage = 'صفحهٔ اول با همین فیلترها';
 
 async function visit(
   session: WebSession,
@@ -101,6 +103,7 @@ function show(page: React.JSX.Element): void {
 function link(name: string): Record<string, string> {
   const anchor = screen.getByRole<HTMLAnchorElement>('link', { name });
   const url = new URL(anchor.href);
+  expect(url.origin).toBe(window.location.origin);
   expect(url.pathname).toBe('/returns');
   return Object.fromEntries(url.searchParams);
 }
@@ -131,6 +134,7 @@ it.each([
     const next = link('صفحهٔ بعد');
     expect(next).toEqual({ ...query, cursor: RETURN_ID });
     await visit(session, next);
+    expect(link(firstPage)).toEqual(query);
     expect(link('پاک کردن فیلتر سفارش')).toEqual(base);
     expect(link('همه')).toEqual({ ctx: base.ctx, role, orderId: ORDER_ID });
     const other = role === 'BUYER' ? 'SUPPLIER' : 'BUYER';
@@ -177,6 +181,7 @@ it.each([
   { status: ['REQUESTED', 'AUTHORIZED'] },
   { status: 'INVALID' },
   { cursor: ['one', 'two'] },
+  { cursor: '//foreign.invalid/private-value' },
   { ctx: pageContext(supplier) },
 ])('does not broaden an invalid or foreign query %#', async (invalid) => {
   await visit(buyer, { ctx: pageContext(buyer), orderId: ORDER_ID, ...invalid });
@@ -377,7 +382,10 @@ describe('return detail links for the two parties to the same order', () => {
       const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
       const url = new URL(anchor.href);
       expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
-      expect([...url.searchParams]).toEqual([['ctx', pageContext(buyer)]]);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        ctx: pageContext(buyer),
+        ...(entry === 'list' ? { returnQueue: expect.any(String) } : {}),
+      });
       cleanup();
       await expectRejected(Object.fromEntries(url.searchParams));
     },
@@ -558,8 +566,42 @@ describe('resolved return to payer settlement', () => {
     expectScopedReads(payee, [path, path]);
   });
 
+  it('keeps the supplier’s applied second page when the return status changes during review', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    const base = {
+      ctx: pageContext(payee),
+      role: 'SUPPLIER',
+      status: 'REQUESTED',
+      orderId: ORDER_ID,
+    };
+    const path = `/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED&orderId=${ORDER_ID}`;
+    respond(
+      { items: [{ ...REQUESTED, id: second.id }], nextCursor: second.id },
+      { items: [REQUESTED] },
+      AUTHORIZED,
+      order,
+      { items: [] },
+      { items: [] },
+    );
+    await visit(payee, base);
+    await visit(payee, link('صفحهٔ بعد'));
+    const row = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
+    const url = new URL(row.href);
+    await detail(payee, url);
+    const back = link(backToReturns);
+    expect(back).toEqual({ ...base, cursor: second.id });
+    expect([...submitGet(refreshReturnName, `/returns/${RETURN_ID}`).searchParams]).toEqual([
+      ...url.searchParams,
+    ]);
+    await visit(payee, back);
+    expect(link(firstPage)).toEqual(base);
+    const page = `${path}&cursor=${second.id}`;
+    expectScopedReads(payee, [path, page, ...evidence.slice(0, 3), page]);
+  });
+
   describe('buyer return list', () => {
-    const listPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED&orderId=${ORDER_ID}&cursor=${second.id}`;
+    const firstPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED&orderId=${ORDER_ID}`;
+    const listPath = `${firstPath}&cursor=${second.id}`;
     const filters = {
       ctx: pageContext(payer),
       role: 'BUYER',
@@ -567,6 +609,137 @@ describe('resolved return to payer settlement', () => {
       orderId: ORDER_ID,
       cursor: second.id,
     };
+
+    async function openQueueLink(): Promise<URL> {
+      jest.mocked(callGatewayWrite).mockClear();
+      respond({ items: [request] }, order, shipments);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'refund-unavailable'));
+      await visit(payer, filters);
+      screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ سفارش' }).value =
+        second.orderId;
+      const row = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
+      const retry = screen.getByRole<HTMLAnchorElement>('link', { name: refreshName });
+      expect(row.href).toBe(retry.href);
+      expectScopedReads(payer, [listPath, ...evidence.slice(1)]);
+      gateway.mockClear();
+      const url = new URL(retry.href);
+      expect(url.searchParams.get('returnQueue')).toBeTruthy();
+      return url;
+    }
+
+    it('restores the second page after refund review and recovers an empty cursor with GETs', async () => {
+      const url = await openQueueLink();
+      respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+      await detail(payer, url);
+      expect(link(backToReturns)).toEqual(filters);
+      const refresh = submitGet(refreshName, `/returns/${RETURN_ID}`);
+      expect([...refresh.searchParams]).toEqual([...url.searchParams]);
+      await verifyRecovery(refresh, evidence);
+      const back = link(backToReturns);
+      expect(back).toEqual(filters);
+      respond({ items: [] });
+      await visit(payer, back);
+      const first = link(firstPage);
+      expect(first).toEqual({
+        ctx: filters.ctx,
+        role: 'BUYER',
+        status: 'RESOLVED',
+        orderId: ORDER_ID,
+      });
+      respond({ items: [] });
+      await visit(payer, first);
+      expect(screen.queryByRole('link', { name: firstPage })).toBeNull();
+      expectScopedReads(payer, [...evidence, ...detailReads, listPath, firstPath]);
+    });
+
+    it.each([second.id, '//foreign.invalid/private-value'])(
+      'offers the filtered first page instead of following a stuck or invalid cursor %s',
+      async (nextCursor) => {
+        jest.mocked(callGatewayWrite).mockClear();
+        const base = { ...filters, status: 'REQUESTED' };
+        respond({ items: [REQUESTED], nextCursor });
+        await visit(payer, base);
+        expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+        expect(link(firstPage)).toEqual({
+          ctx: base.ctx,
+          role: base.role,
+          status: base.status,
+          orderId: base.orderId,
+        });
+        expect(document.body.innerHTML).not.toContain('foreign.invalid');
+        expectScopedReads(payer, [listPath.replace('RESOLVED', 'REQUESTED')]);
+      },
+    );
+
+    it('drops the old queue when the same buyer loses the refund role', async () => {
+      const url = await openQueueLink();
+      respond(request, order, shipments);
+      await detail(buyer, url);
+      expect(link(backToReturns)).toEqual({});
+      expectNotDisclosed(document.body.innerHTML, [second.id, settlement.id, credit]);
+      expectScopedReads(buyer, evidence.slice(0, 3));
+    });
+
+    it('does not reuse a queue on a different return for the same order', async () => {
+      const url = await openQueueLink();
+      const sibling = resolvedRow(8).id;
+      url.pathname = `/returns/${sibling}`;
+      respond({ ...REQUESTED, id: sibling }, order, { items: [] });
+      await detail(payer, url);
+      expect(link(backToReturns)).toEqual({});
+      expect([...submitGet(refreshReturnName, url.pathname).searchParams]).toEqual([
+        ['ctx', pageContext(payer)],
+      ]);
+      expectScopedReads(
+        payer,
+        evidence.slice(0, 3).map((path) => path.replace(RETURN_ID, sibling)),
+      );
+    });
+
+    it('does not carry a queue into a new session for the same user and roles', async () => {
+      const url = await openQueueLink();
+      const renewed = { ...payer, csrfToken: 'new-test-session' };
+      url.searchParams.set('ctx', pageContext(renewed));
+      respond(AUTHORIZED, order, { items: [] });
+      await detail(renewed, url);
+      expect(link(backToReturns)).toEqual({});
+      expect([...submitGet(refreshReturnName, url.pathname).searchParams]).toEqual([
+        ['ctx', pageContext(renewed)],
+      ]);
+      expectScopedReads(renewed, evidence.slice(0, 3));
+    });
+
+    it.each([401, 403, 404])(
+      'discards the queue when the detail read returns %i',
+      async (status) => {
+        const url = await openQueueLink();
+        gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'detail-denied'));
+        await detail(payer, url);
+        expect(link(backToReturns)).toEqual({});
+        expect(screen.queryByRole('button', { name: retryName })).toBeNull();
+        if (status === 401) expect(screen.getByText(/دوباره وارد شوید/)).toBeVisible();
+        expectNotDisclosed(document.body.innerHTML, [
+          RETURN_ID,
+          ORDER_ID,
+          second.id,
+          settlement.id,
+          credit,
+          url.searchParams.get('returnQueue') ?? '',
+        ]);
+        expectScopedReads(payer, evidence.slice(0, 1));
+      },
+    );
+
+    it.each(['returnQueue', 'returnTo'])('rejects a foreign destination in %s', async (key) => {
+      const url = await openQueueLink();
+      url.searchParams.set(key, '//foreign.invalid/private-value');
+      respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+      await detail(payer, url);
+      expect(link(backToReturns)).toEqual({});
+      submitRefresh();
+      expectNotDisclosed(document.body.innerHTML, ['foreign.invalid', 'private-value', second.id]);
+      expectScopedReads(payer, evidence);
+    });
 
     function submitFilteredPage(label: string): Record<string, string> {
       // Changing the search draft must not change the page being retried.
@@ -604,8 +777,12 @@ describe('resolved return to payer settlement', () => {
       const url = new URL(anchor.href);
       expect(url.origin).toBe(window.location.origin);
       expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
-      expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        ctx: pageContext(payer),
+        returnQueue: expect.any(String),
+      });
       await verifyRecovery(url, [listPath, listPath, ...evidence.slice(1)]);
+      expect(link(backToReturns)).toEqual(filters);
     });
 
     it.each([
