@@ -7925,6 +7925,8 @@ describe('saved new-sale simulation in policy history', () => {
     offer: preview.offers.sampleB,
   } as const;
   const show = { name: 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید' };
+  const saveSale = { name: 'ذخیرهٔ شناسهٔ خرید بیمهٔ جدید در این زبانه' };
+  const savedSaleMessage = 'شناسهٔ خرید آزمایشی بیمهٔ جدید در این زبانه ذخیره شد.';
   const track = { name: 'پیگیری وضعیت شبیه‌سازی خرید بیمهٔ جدید' };
   const saleLimits = { name: 'مقایسهٔ رسید خرید بیمهٔ جدید با سقف‌ها' };
   const freshSale = { name: 'مقایسهٔ تازهٔ پیشنهادهای خرید بیمهٔ جدید' };
@@ -7988,6 +7990,7 @@ describe('saved new-sale simulation in policy history', () => {
     function expectNoReceipt(): void {
       expect(history().queryByRole('heading', heading)).toBeNull();
       expect(history().queryByText(/ریال/)).toBeNull();
+      expect(history().queryByRole('button', saveSale)).toBeNull();
       expect(history().queryByRole('button', policyLookup)).toBeNull();
       expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(screen.queryByRole('button', confirm)).toBeNull();
@@ -8036,6 +8039,7 @@ describe('saved new-sale simulation in policy history', () => {
         render(page());
         fireEvent.click(history().getByRole('button', lookup));
         expect(await history().findByRole('link', freshSale)).toBeVisible();
+        expect(history().queryByRole('button', saveSale)).toBeNull();
         fireEvent.click(history().getByRole('button', lookup));
         expectNoReceipt();
         expect(await history().findByText(message)).toBeVisible();
@@ -8127,6 +8131,7 @@ describe('saved new-sale simulation in policy history', () => {
 
     function expectUnverified(): void {
       expect(screen.queryByText(/ریال|^رسید شبیه‌سازی|هیچ پرداختی انجام نشد|صادر شده/)).toBeNull();
+      expect(history().queryByRole('button', saveSale)).toBeNull();
       expect(screen.queryByRole('button', policyLookup)).toBeNull();
       expect(history().queryByRole('button', compare)).toBeNull();
       expect(history().queryByRole('link', freshSale)).toBeNull();
@@ -8174,6 +8179,160 @@ describe('saved new-sale simulation in policy history', () => {
         expect(document.body.innerHTML).not.toContain(missing);
         expect(localStorage).toHaveLength(0);
       }
+
+      it('saves only the verified sale reference on request and rechecks both receipts after navigation', async () => {
+        statuses(receipt, receipt, recovered, stored);
+        const view = render(page());
+        await recoverFirst();
+        const save = history().getByRole('button', saveSale);
+        expect(save).toHaveAttribute('type', 'button');
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+        fireEvent.click(save);
+        expect(await history().findByText(savedSaleMessage)).toBeVisible();
+        expect(history().queryByRole('button', saveSale)).toBeNull();
+        const updated = { [saved]: JSON.stringify([missing, reference]) };
+        expect({ ...sessionStorage }).toEqual(updated);
+        expectReads(missing);
+
+        view.unmount();
+        render(page());
+        expect(history().queryByText(savedSaleMessage)).toBeNull();
+        expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expectReads(missing);
+        await compareSaved();
+        const table = within(await history().findByRole('table', savedComparison));
+        expect(table.getByText(formatMoney(recovered.offer.premiumMinor))).toBeVisible();
+        expect(table.getByText(formatMoney(stored.offer.premiumMinor))).toBeVisible();
+        expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
+        expect({ ...sessionStorage }).toEqual(updated);
+        expectReads(missing, missing, missing, reference);
+      });
+
+      it('starts empty history with one sale and rejects a duplicate without another lookup', async () => {
+        sessionStorage.removeItem(saved);
+        statuses(receipt);
+        render(page());
+        await recoverFirst();
+        fireEvent.click(history().getByRole('button', saveSale));
+        expect(await history().findByText(savedSaleMessage)).toBeVisible();
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        expect(await history().findByText(/شناسهٔ خرید دیگری را وارد کنید/)).toBeVisible();
+        expectUnverified();
+        expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify([missing]) });
+        expectReads(missing);
+      });
+
+      it('withdraws the verified sale and save control on a different asset', async () => {
+        statuses(receipt);
+        const view = render(page());
+        await recoverFirst();
+        const save = history().getByRole('button', saveSale);
+        view.rerender(page({ ...outage, review: scope }, 'org-a', 'AST-OTHER'));
+        expect(history().queryByRole('button', saveSale)).toBeNull();
+        expect(history().queryByRole('heading', heading)).toBeNull();
+        fireEvent.click(save);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+        expectReads(missing);
+      });
+
+      it('isolates a retained sale when switching organizations on the same asset', async () => {
+        sessionStorage.removeItem(saved);
+        statuses(receipt);
+        const view = render(page());
+        await recoverFirst();
+        fireEvent.click(history().getByRole('button', saveSale));
+        expect(await history().findByText(savedSaleMessage)).toBeVisible();
+        view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+        expect(history().queryByRole('button', show)).toBeNull();
+        expect(history().queryByRole('button', saveSale)).toBeNull();
+        expect(history().queryByText(savedSaleMessage)).toBeNull();
+        expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expect(history().getByRole('button', enter)).toBeEnabled();
+        view.rerender(page());
+        expect(history().getByRole('button', show)).toBeEnabled();
+        expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify([missing]) });
+        expectReads(missing);
+      });
+
+      it('never retains a signed sale confirmation accepted for a status check', async () => {
+        const confirmation = 'dispatch.' + 'x'.repeat(43);
+        statuses(receipt);
+        render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(confirmation);
+        expect(await history().findByRole('heading', heading)).toBeVisible();
+        expect(history().queryByRole('button', saveSale)).toBeNull();
+        expect(document.body.innerHTML).not.toContain(confirmation);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+        expectReads(confirmation);
+      });
+
+      it.each(['cannot read', 'throws', 'ignores write'])(
+        'allows a local retry when sale storage %s',
+        async (failure) => {
+          statuses(receipt);
+          render(page());
+          await recoverFirst();
+          const save = history().getByRole('button', saveSale);
+          const storage =
+            failure === 'cannot read'
+              ? jest.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+                  throw new Error('read error ' + missing);
+                })
+              : jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+                  if (failure === 'throws') throw new Error('storage error ' + missing);
+                });
+          try {
+            fireEvent.click(save);
+            expect(
+              history().getByText(/ذخیرهٔ شناسهٔ خرید بیمهٔ جدید در این زبانه تأیید نشد/),
+            ).toBeVisible();
+            expect(history().queryByText(savedSaleMessage)).toBeNull();
+            expect(history().getByRole('heading', heading)).toBeVisible();
+            expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+            expectReads(missing);
+          } finally {
+            storage.mockRestore();
+          }
+          fireEvent.click(save);
+          expect(await history().findByText(savedSaleMessage)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify([missing, reference]) });
+          expectReads(missing);
+        },
+      );
+
+      it.each([
+        [saved, JSON.stringify([missing, reference])],
+        [slot, 'pending-sale'],
+        [saved, JSON.stringify([reference, null])],
+      ] as const)(
+        'leaves duplicate, pending or malformed sale history intact (case %#)',
+        async (key, value) => {
+          statuses(receipt);
+          render(page());
+          await recoverFirst();
+          const save = history().getByRole('button', saveSale);
+          sessionStorage.setItem(key, value);
+          const original = { ...sessionStorage };
+          fireEvent.click(save);
+          expect(history().queryByText(savedSaleMessage)).toBeNull();
+          expect({ ...sessionStorage }).toEqual(original);
+          expectReads(missing);
+        },
+      );
+
+      it('never evicts a saved sale to retain a recovered one', async () => {
+        const full = JSON.stringify(Array.from({ length: 10 }, (_, index) => 'sale-' + index));
+        sessionStorage.setItem(saved, full);
+        statuses(receipt);
+        render(page());
+        await recoverFirst();
+        expect(history().getByText(/فهرست رسیدهای خرید بیمهٔ جدید این زبانه پر است/)).toBeVisible();
+        expect(history().queryByRole('button', saveSale)).toBeNull();
+        expect({ ...sessionStorage }).toEqual({ [saved]: full });
+        expectReads(missing);
+      });
 
       it('reopens a fresh sale comparison on the same asset with separate selection, review and confirmation', async () => {
         statuses(receipt);
@@ -8948,6 +9107,7 @@ describe('saved new-sale simulation in policy history', () => {
       expect(await history().findByRole('heading', heading)).toBeVisible();
       expect(history().getByText(/نتیجهٔ درخواست در انتظار هنوز مشخص نیست/)).toBeVisible();
       expect(history().queryByRole('button', compare)).toBeNull();
+      expect(history().queryByRole('button', saveSale)).toBeNull();
       expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(history().getByRole('button', track)).toBeEnabled();
       expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
