@@ -1991,6 +1991,7 @@ function ReadOnlyReceipt({
   receipt,
   samples,
   review,
+  refresh,
   renewalHref,
 }: ReceiptViewProps & { receipt: SavedReceipt }): ReactElement {
   return (
@@ -1999,7 +2000,7 @@ function ReadOnlyReceipt({
       eligibleSamples={SAMPLES}
       samples={samples}
       review={review}
-      refresh={undefined}
+      refresh={refresh}
       renewalHref={renewalHref}
       source={undefined}
       quote={undefined}
@@ -2139,7 +2140,10 @@ const POLICY_ANCHOR_PREFIX = 'policy-';
 
 // AssetRecords selects the authorized policy. Only carry its exact, context-bound
 // history link through recovery, never a URL derived from a receipt reference.
-function validatedRenewalHref({ review, renewalHref }: ReceiptViewProps): string | undefined {
+function validatedRenewalHref({
+  review,
+  renewalHref,
+}: Pick<ReceiptViewProps, 'review' | 'renewalHref'>): string | undefined {
   if (!review.renewalPolicyId || !renewalHref) return undefined;
   const [path, anchor] = renewalHref.split('#');
   if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return undefined;
@@ -2454,6 +2458,7 @@ function knownReceiptLabel(review: ReceiptScope): string {
 function KnownReceipt({
   review,
   samples,
+  refresh,
   renewalHref,
   slot,
   references,
@@ -2515,6 +2520,7 @@ function KnownReceipt({
           receipt={result}
           samples={samples}
           review={review}
+          refresh={refresh}
           renewalHref={renewalHref}
         />
       ) : (
@@ -2727,11 +2733,14 @@ function ReceiptHistory({
   const empty = !references.length && !unavailable;
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
-  if (canEnterReference && enterReference)
+  if (canEnterReference && enterReference) {
+    const href = validatedRenewalHref({ review, renewalHref });
     return (
       <KnownReceipt
-        key={historyKey}
+        key={JSON.stringify([historyKey, href])}
         review={review}
+        refresh={refresh}
+        renewalHref={href}
         samples={samples}
         slot={slot}
         references={references}
@@ -2739,6 +2748,7 @@ function ReceiptHistory({
         onBack={() => setEnterReference(false)}
       />
     );
+  }
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {empty && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}

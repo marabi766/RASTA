@@ -4565,10 +4565,24 @@ describe('saved renewal simulation against its source policy', () => {
       expect(sessionStorage.getItem(slot)).toBe(saved);
     }
 
-    async function openPendingLookup(history: boolean): Promise<ReturnType<typeof render>> {
+    function withVerification(
+      history: boolean,
+      refresh?: typeof policyRefresh,
+    ): React.ReactElement {
+      return (
+        <VerificationProvider>
+          {recoveryView(history, 'renewal', renewalHref, refresh)}
+        </VerificationProvider>
+      );
+    }
+
+    async function openPendingLookup(
+      history: boolean,
+      element = recoveryView(history),
+    ): Promise<ReturnType<typeof render>> {
       sessionStorage.setItem(pendingSlot, pending);
       action.mockRejectedValueOnce(new Error('pending status interrupted'));
-      const view = render(recoveryView(history));
+      const view = render(element);
       expect(screen.queryByText(disclosure)).toBeNull();
       fireEvent.click(screen.getByRole('button', history ? historyStatus : status));
       const summary = await screen.findByText(disclosure);
@@ -4583,7 +4597,10 @@ describe('saved renewal simulation against its source policy', () => {
     it.each([false, true])(
       'reads a missing renewal offline and keeps the original retry status-only (history %s)',
       async (history) => {
-        const { container } = await openPendingLookup(history);
+        const { container } = await openPendingLookup(
+          history,
+          withVerification(history, sourceRefresh),
+        );
         const retry = history ? historyStatus : status;
         const original = { ...sessionStorage };
         action.mockImplementationOnce(
@@ -4597,6 +4614,8 @@ describe('saved renewal simulation against its source policy', () => {
         submitReference(missing);
         expect(await screen.findByRole('heading', heading)).toBeVisible();
         expectReceiptRecord(source.id);
+        expect(screen.getByRole('button', checkPolicy)).toBeEnabled();
+        expect(verifyPolicy).not.toHaveBeenCalled();
         expect(container).toHaveTextContent('پوششی ایجاد نشد.');
         expect(csrf).toHaveBeenCalledTimes(1);
         expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
@@ -4618,6 +4637,7 @@ describe('saved renewal simulation against its source policy', () => {
         fireEvent.click(screen.getByRole('button', retry));
         expect(await screen.findByRole('button', earlier)).toBeVisible();
         expect(screen.queryByRole('heading', heading)).toBeNull();
+        expect(screen.queryByRole('group', policyStatus)).toBeNull();
         expect(screen.queryByRole('link', renewalRecord)).toBeNull();
         expect({ ...sessionStorage }).toEqual(original);
         expectOnlyStatus(pending, missing, pending);
@@ -4685,6 +4705,8 @@ describe('saved renewal simulation against its source policy', () => {
       const { container } = render(page(source.validTo, null, true));
       findReceipt(missing);
       expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(screen.getByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
+      expect(screen.queryByRole('group', policyStatus)).toBeNull();
       expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
       expect(container).toHaveTextContent(
         /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
@@ -4697,8 +4719,108 @@ describe('saved renewal simulation against its source policy', () => {
         2,
       );
       expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       expectOnlyStatus(missing);
       expect(sessionStorage).toHaveLength(1);
+    });
+
+    it.each(invalidRenewalHrefs)(
+      'withholds a missing or mismatched history link on a manual receipt (case %#)',
+      async (href) => {
+        action.mockResolvedValueOnce(receipt);
+        render(recoveryView(true, 'renewal', href));
+        findReceipt(missing);
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('link')).toBeNull();
+        expectOnlyStatus(missing);
+      },
+    );
+
+    it.each([false, true])(
+      'drops a manual receipt across a change and restoration of its policy anchor (in flight %s)',
+      async (inFlight) => {
+        const finish = delayReceipt();
+        const { rerender, container } = render(recoveryView(true));
+        findReceipt(missing);
+        expect(await screen.findByRole('button', { name: 'در حال بررسی وضعیت…' })).toBeDisabled();
+        if (!inFlight) {
+          await act(async () => finish());
+          expectReceiptRecord(source.id);
+        }
+        rerender(recoveryView(true, 'renewal', overlapHref));
+        expect(screen.queryByRole('link')).toBeNull();
+        rerender(recoveryView(true));
+        if (inFlight) await act(async () => finish());
+        expect(screen.getByLabelText(field)).toHaveValue('');
+        expect(screen.queryByRole('heading', heading)).toBeNull();
+        expect(screen.queryByRole('link')).toBeNull();
+        expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+        expectOnlyStatus(missing);
+      },
+    );
+
+    it('retries source verification separately from the manual simulation and clears issuance on access loss', async () => {
+      action.mockResolvedValueOnce(receipt);
+      verifyPolicy
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ ...match, issuance: 'ISSUED' })
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' });
+      const { container } = render(page(source.validTo, null, true, 'renewal', sourceRefresh));
+      findReceipt(missing);
+      const status = within(await screen.findByRole('group', policyStatus));
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect(status.queryByText(issued)).toBeNull();
+      fireEvent.click(status.getByRole('button', checkPolicy));
+      expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+      expect(status.getByText(unavailableIssuance)).toBeVisible();
+      fireEvent.click(status.getByRole('button', checkPolicy));
+      expect(await status.findByText(issued)).toBeVisible();
+      expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+      expect(container).toHaveTextContent(
+        /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+      );
+      fireEvent.click(screen.getByRole('button', retryPolicy));
+      expect(status.queryByText(issued)).toBeNull();
+      expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+      expect(status.getByText(unavailableIssuance)).toBeVisible();
+      expect(status.queryByRole('button')).toBeNull();
+      expect(screen.queryByRole('button', retryPolicy)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(3);
+      for (const [asset, policy, token, form] of verifyPolicy.mock.calls) {
+        expect([asset, policy, token, ...form.entries()]).toEqual([
+          review.assetId,
+          source.id,
+          sourceRefresh.token,
+          [CSRF_FIELD, review.csrfToken],
+        ]);
+      }
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(container.innerHTML).not.toContain(missing);
+      expectOnlyStatus(missing);
+    });
+
+    it('withdraws manual receipt verification when its permission is missing or mismatched', async () => {
+      action.mockResolvedValueOnce(receipt);
+      verifyPolicy.mockResolvedValueOnce({ ...match, issuance: 'ISSUED' });
+      const { rerender } = render(withVerification(true, sourceRefresh));
+      findReceipt(missing);
+      fireEvent.click(await screen.findByRole('button', checkPolicy));
+      expect(await screen.findByText(issued)).toBeVisible();
+      for (const refresh of [
+        { ...sourceRefresh, assetId: 'AST-OTHER' },
+        { ...sourceRefresh, policyId: 'INS-OTHER' },
+        { ...sourceRefresh, csrfToken: 'another-session' },
+        { ...sourceRefresh, token: '' },
+        undefined,
+      ]) {
+        rerender(withVerification(true, refresh));
+        expect(screen.queryByRole('group', policyStatus)).toBeNull();
+        expect(screen.queryByRole('button', retryPolicy)).toBeNull();
+        expect(screen.queryByText(issued)).toBeNull();
+        expectReceiptRecord(source.id);
+      }
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+      expectOnlyStatus(missing);
     });
 
     it('retries the same status after an unavailable lookup without exposing the reference', async () => {
@@ -4706,11 +4828,13 @@ describe('saved renewal simulation against its source policy', () => {
       const { container } = render(recoveryView(true));
       findReceipt(missing);
       expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
       expect(container.innerHTML).not.toContain(missing);
       expectOnlyStatus(missing);
       fireEvent.click(screen.getByRole('button', lookup));
       expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expectReceiptRecord(source.id);
       expectOnlyStatus(missing, missing);
     });
 
