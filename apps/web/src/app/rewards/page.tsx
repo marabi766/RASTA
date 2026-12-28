@@ -62,7 +62,12 @@ import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction, IssuanceSelection } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
-import { PendingRefunds, PostedRefunds, UnpostedRefunds } from './UnpostedRefunds';
+import {
+  PendingRefunds,
+  PostedRefunds,
+  PurchaseReversalLookups,
+  UnpostedRefunds,
+} from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -1534,6 +1539,11 @@ export default async function RewardsPage({
     <>
       <PurchaseReversalLookup
         key={'reversal-' + lookupSubmission}
+        csrf={session.csrfToken}
+        submission={lookupSubmission}
+      />
+      <PurchaseReversalLookups
+        key={'reversals-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
       />

@@ -7,12 +7,14 @@ import {
   fetchMyRecognition,
   fetchMyRewards,
   lookupPurchaseReversal,
+  lookupPurchaseReversals,
   readPendingRefund,
   readPostedRefund,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
   type PurchaseReversalResult,
+  type PurchaseReversalsResult,
   type ReversalReview,
   type UnpostedRefundResult,
 } from '@/server/rewards';
@@ -36,6 +38,7 @@ jest.mock('@/server/rewards', () => ({
   fetchMyParticipation: jest.fn(),
   fetchMyRecognition: jest.fn(),
   lookupPurchaseReversal: jest.fn(),
+  lookupPurchaseReversals: jest.fn(),
   readPendingRefund: jest.fn(),
   readPostedRefund: jest.fn(),
   readUnpostedRefund: jest.fn(),
@@ -588,8 +591,10 @@ describe('unposted refund history', () => {
 
 describe('private reversal investigation', () => {
   const lookup = jest.mocked(lookupPurchaseReversal);
+  const batch = jest.mocked(lookupPurchaseReversals);
   beforeEach(() => {
     lookup.mockReset();
+    batch.mockReset();
   });
   const reference = 'SRV_' + '1'.repeat(26);
   const sibling = 'SRV_' + '2'.repeat(26);
@@ -606,6 +611,164 @@ describe('private reversal investigation', () => {
       { originalPoints: '11', compensationPoints: '-2', netPoints: '9' },
     ],
   };
+
+  function groupForm(): {
+    form: HTMLFormElement;
+    input: HTMLTextAreaElement;
+    view: ReturnType<typeof within>;
+  } {
+    fireEvent.click(screen.getByText('بررسی گروهی برگشت‌ها'));
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox', {
+      name: 'شناسه‌های برگشت تسویه',
+    });
+    const { form } = input;
+    if (!form) throw new Error('Missing group lookup form');
+    return { form, input, view: within(form) };
+  }
+
+  function expectPrivateBatch(form: HTMLFormElement, ids: string, references: string[]): void {
+    for (const value of [...ids.split('\n'), ...references]) {
+      expect(form.innerHTML).not.toContain(value);
+      expect(window.location.href).not.toContain(value);
+    }
+  }
+
+  it('keeps mixed results in entry order and retries only checked positions with opaque selections', async () => {
+    const ids = [reference, sibling, 'SRV_' + '3'.repeat(26), 'SRV_' + '4'.repeat(26)].join('\n');
+    const references = ['sealed-first', 'sealed-second', 'sealed-third', 'sealed-fourth'];
+    batch
+      .mockResolvedValueOnce({
+        kind: 'batch',
+        references,
+        items: [{ kind: 'pending', hasGrant: true }, snapshot, { kind: 'missing' }, unposted],
+      })
+      .mockRejectedValueOnce(new Error(reference))
+      .mockResolvedValueOnce({
+        kind: 'batch',
+        items: [unposted, { kind: 'pending', hasGrant: false }],
+      });
+    render(await page(first));
+    const { form, input, view } = groupForm();
+    expect(form).toHaveAttribute('method', 'post');
+    expect(input).toHaveAttribute('dir', 'ltr');
+    expect(input).toHaveAttribute('autocomplete', 'off');
+    fireEvent.change(input, { target: { value: ids } });
+    fireEvent.submit(form);
+    expect(await view.findByText('−۷')).toBeVisible();
+    expect(view.queryByRole('textbox')).toBeNull();
+    const results = (): (HTMLElement | null)[] =>
+      view
+        .getAllByRole('heading', { level: 3 })
+        .map((heading: HTMLElement) => heading.closest('li'));
+    const initial = results();
+    expect(view.getByRole('heading', { level: 4 })).toHaveTextContent('جمع امتیاز همین خرید');
+    expect(initial[0]).toHaveTextContent(/نتیجهٔ برگشت ۱.*در دست بررسی است.*امتیاز ثبت شده است/);
+    expect(initial[1]).toHaveTextContent(/نتیجهٔ برگشت ۲.*−۷/);
+    expect(initial[2]).toHaveTextContent(/نتیجهٔ برگشت ۳.*برگشت تأییدشده‌ای پیدا نشد/);
+    expect(initial[3]).toHaveTextContent(/نتیجهٔ برگشت ۴.*برگشت کل مبلغ تسویه/);
+    expectPrivateBatch(form, ids, references);
+    fireEvent.click(view.getByRole('checkbox', { name: 'برگشت ۲' }));
+    fireEvent.click(view.getByRole('checkbox', { name: 'برگشت ۳' }));
+    expect(view.queryByRole('heading')).toBeNull();
+    fireEvent.submit(form);
+    expect(await view.findByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    expectPrivateBatch(form, ids, references);
+    expect(form).not.toHaveTextContent('−۷');
+    fireEvent.click(view.getByRole('button', { name: 'تلاش دوباره برای بررسی گروهی' }));
+    await view.findByText('نتیجهٔ برگشت ۴');
+    const retry = results();
+    expect(retry).toHaveLength(2);
+    expect(retry[0]).toHaveTextContent(/نتیجهٔ برگشت ۱.*برگشت کل مبلغ تسویه/);
+    expect(retry[1]).toHaveTextContent(/نتیجهٔ برگشت ۴.*هنوز امتیازی برای آن ثبت نشده است/);
+    const selected = { references: ['sealed-first', 'sealed-fourth'] };
+    expect(batch.mock.calls).toEqual([
+      [session, { ids }],
+      [session, selected],
+      [session, selected],
+    ]);
+    expectPrivateBatch(form, ids, references);
+    expect(form).not.toHaveTextContent('−۷');
+  });
+
+  it('discards the entire prior snapshot and its selections on denied access', async () => {
+    batch
+      .mockResolvedValueOnce({ kind: 'batch', references: ['sealed-first'], items: [snapshot] })
+      .mockResolvedValueOnce({ kind: 'forbidden' });
+    render(await page(first));
+    const { input, form, view } = groupForm();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    expect(await view.findByText('−۷')).toBeVisible();
+    fireEvent.submit(form);
+    expect(view.queryByRole('status')).toBeNull();
+    expect(await view.findByRole('alert')).toHaveTextContent('دسترسی به سابقهٔ خرید تأیید نشد');
+    expect(view.queryByRole('checkbox')).toBeNull();
+    expectPrivateBatch(form, reference, ['sealed-first']);
+    expect(form).not.toHaveTextContent('−۷');
+    fireEvent.submit(form);
+    expect(batch).toHaveBeenCalledTimes(2);
+    fireEvent.click(view.getByRole('button', { name: 'پاک کردن شناسه‌ها و نتایج' }));
+    expect(view.getByRole('textbox')).toHaveValue('');
+    expect(view.queryByRole('alert')).toBeNull();
+  });
+
+  it('requires fresh input after a selection expires and forgets the previous result', async () => {
+    batch
+      .mockResolvedValueOnce({ kind: 'batch', references: ['sealed-first'], items: [snapshot] })
+      .mockResolvedValueOnce({ kind: 'invalid' });
+    render(await page(first));
+    const { input, form, view } = groupForm();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    expect(await view.findByText('−۷')).toBeVisible();
+    fireEvent.submit(form);
+    expect(await view.findByRole('alert')).toHaveTextContent('این انتخاب‌ها دیگر معتبر نیستند');
+    expect(view.getByRole('textbox')).toHaveValue('');
+    expect(view.queryByRole('checkbox')).toBeNull();
+    expect(form).not.toHaveTextContent('−۷');
+    expectPrivateBatch(form, reference, ['sealed-first']);
+  });
+
+  it('retires outstanding results on a selection change or reset, even after reselecting', async () => {
+    let finish!: (value: PurchaseReversalsResult) => void;
+    batch
+      .mockResolvedValueOnce({ kind: 'unavailable', references: ['sealed-first'] })
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    render(await page(first));
+    const { input, form, view } = groupForm();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    const checkbox = await view.findByRole('checkbox');
+    expect(view.queryByRole('textbox')).toBeNull();
+    expect(view.getByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    for (const change of ['selection', 'reset']) {
+      await act(async () => {
+        fireEvent.submit(form);
+      });
+      expect(form).toHaveAttribute('aria-busy', 'true');
+      if (change === 'selection') {
+        fireEvent.click(checkbox);
+        expect(view.getByRole('button', { name: 'بررسی دوبارهٔ انتخاب‌ها' })).toBeDisabled();
+        fireEvent.submit(form);
+        fireEvent.click(checkbox);
+      } else {
+        fireEvent.click(view.getByRole('button', { name: 'پاک کردن شناسه‌ها و نتایج' }));
+        expect(view.getByRole('textbox')).toHaveValue('');
+      }
+      await act(async () => {
+        finish({ kind: 'batch', items: [snapshot] });
+      });
+      expect(form).toHaveAttribute('aria-busy', 'false');
+      expect(view.queryByRole('status')).toBeNull();
+      expect(view.queryByRole('alert')).toBeNull();
+    }
+    expect(batch).toHaveBeenCalledTimes(3);
+  });
 
   function investigation(): {
     form: HTMLFormElement;
