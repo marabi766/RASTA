@@ -8,6 +8,7 @@ import { FLASH_PARAM } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { mintFlash } from '@/server/flash';
 import { pageContext } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
 import { submitSellerOffer } from './actions';
 import {
   listSellerOffers,
@@ -19,11 +20,16 @@ import type { WebSession } from '@/server/session';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
+import ProductOffersPage from '../[productId]/page';
 import ContinueOfferPage from './continue/page';
 import SellerOffersPage from './page';
 import { sellerForm } from './SellerOffersView';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/province', () => {
+  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...actual, provincePageEnabled: jest.fn(actual.provincePageEnabled) };
+});
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -1710,6 +1716,162 @@ const activeProduct = {
   name: 'عنوان خصوصی',
   sku: 'PRIVATE-SKU',
 };
+
+describe('seller links to the buyer comparison', () => {
+  const label = /مقایسهٔ پیشنهادهای منتشرشده/;
+
+  function queueSellerPage(offer: SellerOffer, nextCursor: string | null = null): void {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [offer], products: [activeProduct], nextCursor }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+
+  async function openComparison(html: string, active: WebSession = session): Promise<string> {
+    const query = linkParams(html, label, `/marketplace/${published.productId}`, '');
+    expect(query).toEqual({ ctx: pageContext(session) });
+    jest.mocked(currentSession).mockResolvedValueOnce(active);
+    const page = await ProductOffersPage({
+      params: Promise.resolve({ productId: published.productId }),
+      searchParams: Promise.resolve(query),
+    });
+    return renderToStaticMarkup((page.props as { children: ReactNode }).children);
+  }
+
+  it('links each published row to its own active product without exposing seller data', async () => {
+    const other = { ...published, id: 'OFR_OTHER', productId: 'PRD-B' };
+    const items = [
+      published,
+      other,
+      draft,
+      suspended,
+      { ...draft, id: 'OFR_WITHDRAWN', status: 'WITHDRAWN' },
+      { ...published, id: 'OFR_UNKNOWN', productId: 'PRD_UNKNOWN' },
+      { ...published, id: 'OFR_RESERVED', productId: 'offers' },
+    ];
+    const products = [
+      { ...activeProduct, id: other.productId, sku: 'OTHER' },
+      { ...activeProduct, id: 'offers' },
+      activeProduct,
+    ];
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items, products, nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+
+    const { html } = await renderPage();
+    const rows = html
+      .split('<tbody>')[1]!
+      .split('</tbody>')[0]!
+      .match(/<tr [\s\S]*?<\/tr>/g)!;
+    expect(rows).toHaveLength(items.length);
+    for (const [index, offer] of items.entries()) {
+      const row = rows[index]!;
+      expect(row).toContain(offer.id);
+      if (offer !== published && offer !== other) {
+        expect(row).not.toMatch(label);
+        continue;
+      }
+      const path = `/marketplace/${offer.productId}`;
+      expect(linkParams(row, label, path, '')).toEqual({ ctx: pageContext(session) });
+      const anchor = row.match(/<a [^>]*href="\/marketplace\/PRD[^"]+"[^>]*>/)?.[0];
+      expect(anchor).toContain('target="_blank"');
+      expect(anchor).toContain('rel="noopener noreferrer"');
+      expect(anchor).toMatch(/referrerPolicy="no-referrer"/i);
+      expect(row).toContain('زبانهٔ جدید');
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps seller controls but omits comparison when the buyer page is disabled', async () => {
+    queueSellerPage(published);
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/marketplace',
+      async () => {
+        const { html } = await renderPage();
+        expect(provincePageEnabled).toHaveBeenCalledWith('/marketplace');
+        expect(html).toContain(published.id);
+        expect(html).toContain('name="baseline"');
+        expect(html).not.toMatch(label);
+        expect(html).not.toContain(`href="/marketplace/${published.productId}?`);
+        expect(fetch).toHaveBeenCalledTimes(2);
+      },
+    );
+  });
+
+  it('rejects a changed organization before reading and respects denied buyer access', async () => {
+    queueSellerPage(published);
+    const { html } = await renderPage();
+    const switched = await openComparison(html, { ...session, organizationId: 'ORG_B' });
+    expect(switched).toContain('این پیوند برای سازمان فعلی معتبر نیست');
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({}, 403))
+      .mockResolvedValueOnce(response({}, 403))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const denied = await openComparison(html);
+    expect(denied).toContain('دسترسی ندارید');
+    expect(denied + switched).not.toMatch(/PRIVATE-SKU|OFR_PUBLIC|۹٬۰۰۷|name="submission"/);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('keeps the filtered seller history in the original tab when the live comparison is empty', async () => {
+    const filters = {
+      status: published.status,
+      productId: published.productId,
+      offerQ: 'لنت & PAD',
+      returnQ: 'ترمز +',
+      returnLimit: '50',
+    };
+    const first = { ...published, id: 'OFR_FIRST' };
+    const second = { ...published, id: 'OFR_SECOND' };
+    queueSellerPage(first, first.id);
+    queueSellerPage(second, second.id);
+    queueSellerPage(published);
+    const start = await renderPage(session, boundQuery(session, filters));
+    const middleQuery = linkParams(start.html, 'صفحهٔ بعد');
+    const middle = await renderPage(session, middleQuery);
+    const last = await renderPage(session, linkParams(middle.html, 'صفحهٔ بعد'));
+    expect(last.html).toContain(published.id);
+
+    const calls = jest.mocked(fetch);
+    const before = calls.mock.calls.length;
+    calls
+      .mockResolvedValueOnce(
+        response({
+          ...activeProduct,
+          name: 'لنت تازه',
+          category: 'ترمز',
+          unit: 'جفت',
+          kind: 'PART',
+        }),
+      )
+      .mockResolvedValueOnce(response({ items: [] }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const comparison = await openComparison(last.html);
+    expect(comparison).toContain('لنت تازه');
+    expect(comparison).toContain('هیچ پیشنهادی منتشر نشده');
+    expect(comparison).not.toMatch(/OFR_PUBLIC|۹٬۰۰۷|name="submission"/);
+    expect(calls.mock.calls.slice(before).map(([url]) => String(url))).toEqual([
+      'http://gateway.test/v1/products/PRD_A',
+      'http://gateway.test/v1/products/PRD_A/offers',
+      'http://gateway.test/v1/wallets/provider/disclosure',
+    ]);
+
+    const previous = linkParams(last.html, 'صفحهٔ قبل');
+    expect(previous).toEqual(middleQuery);
+    queueSellerPage(second, second.id);
+    const restored = await renderPage(session, previous);
+    expect(restored.html).toContain(second.id);
+    expect(linkParams(restored.html, 'صفحهٔ قبل')).toEqual(boundQuery(session, filters));
+    for (const [, init] of calls.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+    }
+  });
+});
 
 it('opens only the signed editor for the full order-line offer ID within the stock filter', async () => {
   const target = { ...published, id: 'OFR_PART_1', revision: nextRevision, version: 2 };
