@@ -2156,13 +2156,21 @@ describe('seller writes', () => {
     },
   );
 
-  const reloadLabel = 'دریافت دوبارهٔ پیشنهادهای این کالا یا خدمت';
+  const reloadLabel = 'بررسی آخرین وضعیت همین پیشنهاد';
+  const conflictFilters = {
+    status: 'DRAFT',
+    offerQ: 'PRIVATE-SKU',
+    productId: draft.productId,
+  } as const;
+  const exactLookup = `http://gateway.test/v1/offers?q=${draft.id}&productId=${draft.productId}`;
+
+  function expectSealedReviewToken(token: string): void {
+    const body = Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8');
+    expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+  }
 
   async function submitEdit(result: Response): Promise<{ html: string; form: FormData }> {
-    const editor = sellerForm(session, draft, undefined, {
-      status: 'DRAFT',
-      offerQ: 'PRIVATE-SKU',
-    });
+    const editor = sellerForm(session, draft, undefined, conflictFilters);
     const initial = renderToStaticMarkup(editor);
     expect(initial).not.toContain(reloadLabel);
     const form = editorFields(initial);
@@ -2177,10 +2185,10 @@ describe('seller writes', () => {
     return { html, form };
   }
 
-  async function reviewAfterConflict(
-    items: SellerOffer[],
-    active = session,
-  ): Promise<{ html: string; previous: FormData }> {
+  async function conflictingEdit(): Promise<{
+    params: Record<string, string>;
+    previous: FormData;
+  }> {
     const conflict = response(
       {
         code: 'CONFLICT',
@@ -2193,24 +2201,12 @@ describe('seller writes', () => {
     expect(locked).toMatch(/<button [^>]*disabled[^>]*>ذخیره تغییرات/);
     expect(locked).not.toMatch(/href="[^"]*#/);
     const params = linkParams(locked, reloadLabel);
-    expect(params).toEqual(boundQuery(session, { productId: draft.productId }));
-    const calls = jest
-      .mocked(fetch)
-      .mockResolvedValueOnce(response({ items, nextCursor: null }))
-      .mockResolvedValueOnce(response({ simulated: true }));
-    const { html } = await renderPage(active, params);
-    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET', 'GET']);
-    const [url, init] = calls.mock.calls[1]!;
-    const query = active.organizationId === session.organizationId ? '?productId=PRD_A' : '';
-    expect(String(url)).toBe('http://gateway.test/v1/offers' + query);
-    expect(init?.cache).toBe('no-store');
-    expect(new Headers(init?.headers).get('x-organization-id')).toBe(active.organizationId);
-    expect(html).not.toContain(previous.get('submission'));
-    expect(html).not.toContain('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
-    return { html, previous };
+    expect(params).toEqual(boundQuery(session, { focus: expect.any(String) }));
+    expectSealedReviewToken(params.focus!);
+    return { params, previous };
   }
 
-  it('reviews fresh terms after a version conflict and submits only the new edit', async () => {
+  it('recovers the exact offer on a later page after a conflict and submits only the new edit', async () => {
     const current: SellerOffer = {
       ...draft,
       version: 2,
@@ -2220,25 +2216,62 @@ describe('seller writes', () => {
       availableQuantity: 17,
       leadTimeDays: 5,
     };
-    const { html, previous } = await reviewAfterConflict([current]);
+    const { params, previous } = await conflictingEdit();
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [published], nextCursor: published.id }))
+      .mockResolvedValueOnce(response({ items: [suspended, current], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(session, { ...params, offerQ: 'OTHER', cursor: 'OFR_OLD' });
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual([
+      'PATCH',
+      'GET',
+      'GET',
+      'GET',
+    ]);
+    const reads = calls.mock.calls.slice(1, 3);
+    expect(reads.map(([url]) => String(url))).toEqual([
+      exactLookup,
+      exactLookup + '&cursor=' + published.id,
+    ]);
+    for (const [, init] of reads) {
+      expect(init?.cache).toBe('no-store');
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+    }
+    expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(
+      boundQuery(session, conflictFilters),
+    );
+    expect(html).not.toMatch(/ذخیره‌شده|درخواست شما ثبت شد|۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵/);
+    expect(html).not.toContain(previous.get('submission'));
     const row = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+    expect(row).toContain(current.id);
+    expect(row).not.toMatch(/OFR_PUBLIC|OFR_2/);
     expect(row).toContain('منتشرشده');
     const reviewed = editorFields(row);
     expect(reviewed.get('unitPriceMinor')).toBe('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۷');
     expect(reviewed.get('availableQuantity')).toBe('۱۷');
     expect(reviewed.get('leadTimeDays')).toBe('۵');
     expect(reviewed.get('baseline')).not.toBe(previous.get('baseline'));
+    expect(reviewed.get('submission')).not.toBe(previous.get('submission'));
+    const schema = z.object({
+      submissionId: z.string(),
+      offer: z.unknown(),
+      worklist: z.unknown(),
+    });
+    expect(verifyPayload(session, 'seller-offer', reviewed.get('baseline'), schema)).toEqual({
+      submissionId: reviewed.get('submission'),
+      offer: current,
+      worklist: conflictFilters,
+    });
     await expect(submitSellerOffer(idle, reviewed)).resolves.toEqual({ kind: 'UNCHANGED' });
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(4);
     reviewed.set('leadTimeDays', '۶');
-    const calls = jest
-      .mocked(fetch)
-      .mockResolvedValueOnce(
-        response({ ...current, leadTimeDays: 6, version: 3, revision: '2026-10-20T12:00:00.002Z' }),
-      );
+    calls.mockResolvedValueOnce(
+      response({ ...current, leadTimeDays: 6, version: 3, revision: '2026-10-20T12:00:00.002Z' }),
+    );
     await expect(submitSellerOffer(idle, reviewed)).rejects.toThrow('NEXT_REDIRECT');
-    expect(calls).toHaveBeenCalledTimes(4);
-    const [url, init] = calls.mock.calls[3]!;
+    expect(calls).toHaveBeenCalledTimes(5);
+    const [url, init] = calls.mock.calls[4]!;
     expect(String(url)).toBe('http://gateway.test/v1/offers/' + current.id);
     expect(init?.method).toBe('PATCH');
     expect(new Headers(init?.headers).get('idempotency-key')).toBe(reviewed.get('submission'));
@@ -2249,10 +2282,133 @@ describe('seller writes', () => {
     });
   });
 
-  it('shows a newly suspended offer read-only when revisiting a conflicting draft', async () => {
-    const { html } = await reviewAfterConflict([
-      { ...draft, status: 'SUSPENDED', revision: nextRevision },
+  it('keeps only the applied list filters when retrying a stale edit lookup from a later page', async () => {
+    const filters = { status: 'DRAFT', offerQ: 'فیلتر روغن' };
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }))
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response({ items: [], nextCursor: null }));
+    jest.spyOn(React, 'useActionState').mockReturnValueOnce([{ kind: 'STALE' }, jest.fn(), false]);
+    const list = await renderPage(
+      session,
+      boundQuery(session, {
+        ...filters,
+        offerQ: '  ' + filters.offerQ + '  ',
+        cursor: published.id,
+      }),
+    );
+    const params = linkParams(list.html, reloadLabel);
+    const unavailable = await renderPage(session, params);
+    const retry = linkParams(unavailable.html, 'جست‌وجوی دوبارهٔ پیشنهاد انتخاب‌شده');
+    expect(retry).toEqual(params);
+    const missing = await renderPage(session, retry);
+    expect(missing.html).toContain('این پیشنهاد در نتایج فعلی پیدا نشد.');
+    expect(linkParams(missing.html, 'بازگشت به فهرست پیشنهادها')).toEqual(
+      boundQuery(session, filters),
+    );
+    expect(calls.mock.calls.slice(2).map(([url]) => String(url))).toEqual([
+      exactLookup,
+      exactLookup,
     ]);
+    expect(calls.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it('continues a stale edit lookup without exposing its cursor or claiming a save', async () => {
+    const { params } = await conflictingEdit();
+    const calls = jest.mocked(fetch);
+    for (const id of ['OFR_1', 'OFR_2', 'OFR_3']) {
+      calls.mockResolvedValueOnce(response({ items: [{ ...published, id }], nextCursor: id }));
+    }
+    const first = await renderPage(session, params);
+    expect(first.html).not.toMatch(/ذخیره‌شده|نیازی به ثبت دوباره|name="baseline"/);
+    const next = linkParams(
+      first.html,
+      'ادامهٔ جست‌وجوی پیشنهاد انتخاب‌شده',
+      '/marketplace/offers/continue',
+    );
+    expect(next).toEqual({ ...params, resume: expect.any(String) });
+    expectSealedReviewToken(next.resume!);
+    const invalid = await renderPage(session, { ...next, resume: params.focus }, ContinueOfferPage);
+    expect(invalid.html).toContain('دسترسی ندارید');
+    expect(calls).toHaveBeenCalledTimes(4);
+    calls.mockResolvedValueOnce(response({ items: [published], nextCursor: null }));
+    const { html } = await renderPage(session, next, ContinueOfferPage);
+    expect(String(calls.mock.calls.at(-1)![0])).toBe(exactLookup + '&cursor=OFR_3');
+    expect(html).toContain('این پیشنهاد در نتایج فعلی پیدا نشد.');
+    expect(html).not.toMatch(/OFR_|name="baseline"|۹٬۰۰۷|درخواست شما ثبت شد|ذخیره‌شده/);
+    expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(
+      boundQuery(session, conflictFilters),
+    );
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual([
+      'PATCH',
+      'GET',
+      'GET',
+      'GET',
+      'GET',
+    ]);
+  });
+
+  it.each([401, 403])(
+    'clears stale edit details and filters on denial (%i) without replay',
+    async (status) => {
+      const { params } = await conflictingEdit();
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(response({}, status));
+      const { html } = await renderPage(session, params);
+      expect(html).toContain('دسترسی ندارید');
+      expect(html).not.toMatch(
+        /OFR_|PRD_|PRIVATE-SKU|offerQ|name="baseline"|۹٬۰۰۷|درخواست شما ثبت شد/,
+      );
+      expect(html).not.toContain(params.focus);
+      expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET']);
+      expect(String(calls.mock.calls[1]![0])).toBe(exactLookup);
+    },
+  );
+
+  it.each([
+    ['another product', [{ ...draft, productId: 'PRD_B' }]],
+    ['a mixed organization page', [draft, { ...published, supplierOrganizationId: 'ORG_B' }]],
+  ] as const)(
+    'rejects stale edit results for %s without showing even a partial match',
+    async (_, items) => {
+      const { params } = await conflictingEdit();
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(response({ items, nextCursor: null }));
+      const { html } = await renderPage(session, params);
+      expect(html).toContain('CONTRACT_MISMATCH');
+      expect(html).not.toMatch(/OFR_|PRD_B|name="baseline"|۹٬۰۰۷|درخواست شما ثبت شد/);
+      expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET']);
+    },
+  );
+
+  it('rejects a tampered, rebound or unauthorized stale edit link before reading any offers', async () => {
+    const { params } = await conflictingEdit();
+    for (const [active, focus] of [
+      [session, params.focus + 'x'],
+      [{ ...session, subject: 'USR_2' }, params.focus],
+      [{ ...session, csrfToken: 'new-login' }, params.focus],
+      [{ ...session, organizationId: 'ORG_B' }, params.focus],
+      [
+        { ...session, accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']) },
+        params.focus,
+      ],
+    ] as const) {
+      const { html } = await renderPage(active, boundQuery(active, { focus }));
+      expect(html).toContain('دسترسی ندارید');
+      expect(html).not.toMatch(/OFR_|PRD_|PRIVATE-SKU|name="baseline"/);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a newly suspended offer read-only when revisiting a conflicting draft', async () => {
+    const { params } = await conflictingEdit();
+    const current = { ...draft, status: 'SUSPENDED', revision: nextRevision };
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [current], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(session, params);
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET', 'GET']);
     const row = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
     expect(row).toContain(draft.id);
     expect(row).toContain('فقط برای مشاهده');
@@ -2270,7 +2426,16 @@ describe('seller writes', () => {
       availableQuantity: 4,
       leadTimeDays: 1,
     };
-    const { html, previous } = await reviewAfterConflict([other], switched);
+    const { params, previous } = await conflictingEdit();
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [other], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(switched, params);
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET', 'GET']);
+    const [url, init] = calls.mock.calls[1]!;
+    expect(String(url)).toBe('http://gateway.test/v1/offers');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(switched.organizationId);
     expect(html).toContain(other.id);
     expect(html).not.toMatch(/PRD_A|OFR_PRIVATE_A|PRIVATE-SKU|۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳|۹٬۰۰۷/);
     expect(html).not.toContain(pageContext(session));

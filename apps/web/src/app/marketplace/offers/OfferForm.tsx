@@ -342,7 +342,7 @@ export function OfferForm({
           actions={
             reviewHref && (
               <ButtonLink href={reviewHref} tone="secondary">
-                دریافت دوبارهٔ پیشنهادهای این کالا یا خدمت
+                بررسی آخرین وضعیت همین پیشنهاد
               </ButtonLink>
             )
           }

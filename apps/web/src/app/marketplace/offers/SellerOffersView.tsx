@@ -36,7 +36,16 @@ import {
 import { offerRowId } from '../offer-snapshot';
 import { canPreviewAsSeller, PRODUCT_SEGMENT, SELLER_PREVIEW } from '../seller-preview';
 import { OfferForm } from './OfferForm';
-import { mintStockFocus, mintStockResume, readStockFocus, readStockResume } from './stock-focus';
+import {
+  mintReviewFocus,
+  mintReviewResume,
+  mintStockFocus,
+  mintStockResume,
+  readReviewFocus,
+  readReviewResume,
+  readStockFocus,
+  readStockResume,
+} from './stock-focus';
 
 const CONTINUATION_PATH = '/marketplace/offers/continue';
 const HTTP_UNAUTHORIZED = 401;
@@ -56,9 +65,11 @@ export function sellerForm(
   filters?: SellerOfferFilters,
 ): ReactElement {
   const form = mintSellerForm(session, offer, filters);
-  // A fragment could scroll within an already filtered page without fetching fresh terms.
+  // A conflicting edit may have left the worklist. Locate the exact offer afresh.
   const reloadHref = offer
-    ? pageHref(session, '/marketplace/offers', { productId: offer.productId })
+    ? pageHref(session, '/marketplace/offers', {
+        focus: mintReviewFocus(session, offer, filters ?? {}),
+      })
     : undefined;
   return (
     <OfferForm
@@ -277,11 +288,17 @@ export async function focusedOffer(
   const token = fromStock ? stockFocus : focus;
   if (typeof token !== 'string' || (fromStock && focus !== undefined) || Array.isArray(resume))
     return sellerShell(session, null, <NoAccessState />);
-  const selected = fromStock ? readStockFocus(session, token) : readSavedOfferLink(session, token);
-  const cursor = fromStock && resume !== undefined ? readStockResume(session, resume) : resume;
-  if (!selected || cursor === null) return sellerShell(session, null, <NoAccessState />);
+  const saved = fromStock ? null : readSavedOfferLink(session, token);
+  const selected = fromStock
+    ? readStockFocus(session, token)
+    : (saved ?? readReviewFocus(session, token));
+  if (!selected) return sellerShell(session, null, <NoAccessState />);
+  const readResume = fromStock ? readStockResume : readReviewResume;
+  const mintResume = fromStock ? mintStockResume : mintReviewResume;
+  const cursor = saved || resume === undefined ? resume : readResume(session, resume);
+  if (cursor === null) return sellerShell(session, null, <NoAccessState />);
   const position = fromStock ? { stockFocus: token } : { focus: token };
-  const label = fromStock ? 'پیشنهاد انتخاب‌شده' : 'پیشنهاد ذخیره‌شده';
+  const label = saved ? 'پیشنهاد ذخیره‌شده' : 'پیشنهاد انتخاب‌شده';
   const result = await findSavedOffer(session, selected, cursor);
   if (
     result.kind === 'FORBIDDEN' ||
@@ -312,7 +329,7 @@ export async function focusedOffer(
             <ButtonLink
               href={pageHref(session, CONTINUATION_PATH, {
                 ...position,
-                resume: fromStock ? mintStockResume(session, result.resume) : result.resume,
+                resume: saved ? result.resume : mintResume(session, result.resume),
               })}
               rel="next"
               tone="secondary"
@@ -322,7 +339,7 @@ export async function focusedOffer(
           }
         >
           جست‌وجو را در صفحه‌های بعد ادامه دهید.
-          {!fromStock && ' نیازی به ثبت دوبارهٔ پیشنهاد نیست.'}
+          {saved && ' نیازی به ثبت دوبارهٔ پیشنهاد نیست.'}
         </Alert>
       ) : result.kind === 'INVALID_CURSOR' ? (
         <Alert tone="warning" title="ادامهٔ جست‌وجو ممکن نشد">
