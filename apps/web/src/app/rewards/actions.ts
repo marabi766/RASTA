@@ -23,9 +23,11 @@ import {
   lookupHistoryPurchase,
   lookupIssuance,
   lookupPurchase,
+  lookupPurchaseEvaluations,
   lookupPurchaseReversal,
   lookupPurchaseReversals,
   lookupPurchaseStatement,
+  type PurchaseEvaluationsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type PurchaseStatementIntent,
@@ -121,6 +123,22 @@ export async function submitPendingRefund(form: FormData): Promise<PendingRefund
 
 export async function submitPostedRefund(form: FormData): Promise<PostedRefundActionResult> {
   return submitRefund(form, readPostedRefund);
+}
+
+export type PurchaseEvaluationsActionResult =
+  PurchaseEvaluationsResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const evaluationFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'evaluationHandle']);
+
+export async function submitPurchaseEvaluations(
+  form: FormData,
+): Promise<PurchaseEvaluationsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  if (Array.from(form.keys()).some((field) => !evaluationFields.has(field)))
+    return { kind: 'invalid' };
+  return lookupPurchaseEvaluations(session, form.getAll('evaluationHandle'));
 }
 
 export type PurchaseReversalLookupActionResult =

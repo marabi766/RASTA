@@ -10,6 +10,7 @@ import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-cont
 import {
   EXPANDED_GRANT_LIMIT,
   ISSUANCE_OUTCOME_LIMIT,
+  PURCHASE_EVALUATION_LIMIT,
   PURCHASE_HISTORY,
   type IssuanceHistory,
   type IssuanceNavigation,
@@ -69,6 +70,7 @@ import {
   UnpostedRefunds,
 } from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
+import { PurchaseEvaluations } from './PurchaseEvaluations';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints, purchaseHistoryAction } from './actions';
@@ -1967,8 +1969,8 @@ export default async function RewardsPage({
                   >
                     <h3 className="font-semibold">ارزیابی‌های اخیر خرید با امتیاز ثبت‌نشده</h3>
                     <p className="mt-1 text-sm text-content-muted">
-                      برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده است. دریافت امتیاز قطعی
-                      نیست.
+                      هنگام باز شدن این صفحه، برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده
+                      بود. دریافت امتیاز قطعی نیست.
                     </p>
                     <nav
                       aria-label="وضعیت ثبت امتیاز خرید"
@@ -2035,55 +2037,65 @@ export default async function RewardsPage({
                           : 'خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.'}
                       </p>
                     )}
-                    <ol className="mt-2 divide-y divide-border">
-                      {outstanding.map(
+                    <PurchaseEvaluations
+                      key={lookupSubmission}
+                      csrf={session.csrfToken}
+                      submission={lookupSubmission}
+                      limit={PURCHASE_EVALUATION_LIMIT}
+                      rows={outstanding.map(
                         (
-                          { evaluatedAt, outstandingRuleCount, detailToken, recheckToken },
+                          {
+                            evaluatedAt,
+                            outstandingRuleCount,
+                            detailToken,
+                            recheckToken,
+                            lookupRef,
+                          },
                           index,
-                        ) => (
-                          <li
-                            key={index}
-                            className="flex flex-wrap items-center justify-between gap-2 py-2"
-                          >
-                            <time dateTime={evaluatedAt}>{formatJalaliDateTime(evaluatedAt)}</time>
-                            <strong>{`${points(outstandingRuleCount)} قاعده بدون امتیاز ثبت‌شده`}</strong>
-                            {detailToken ? (
-                              <ButtonLink
-                                tone="quiet"
-                                href={historyHref(expanded, returnCursor, detailToken)}
-                              >
-                                امتیازهای ثبت‌شدهٔ این خرید
-                              </ButtonLink>
-                            ) : (
-                              <span className="text-sm text-content-muted">
-                                برای این ارزیابی هنوز امتیازی ثبت نشده است.
-                              </span>
-                            )}
-                            {recheckToken && (
-                              <form
-                                id={
-                                  !detailToken && outstanding[index] === oldest
-                                    ? oldestRecheckFormId
-                                    : undefined
-                                }
-                                action={findPurchasePoints}
-                              >
-                                <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
-                                <input
-                                  type="hidden"
-                                  name={SUBMISSION_FIELD}
-                                  value={mintSubmissionId(session)}
-                                />
-                                <input type="hidden" name="recheck" value={recheckToken} />
-                                <Button type="submit" tone="quiet">
-                                  بررسی دوبارهٔ امتیاز این خرید
-                                </Button>
-                              </form>
-                            )}
-                          </li>
-                        ),
+                        ) => ({
+                          evaluatedAt,
+                          reference: lookupRef,
+                          summary: (
+                            <>
+                              <strong>{`${points(outstandingRuleCount)} قاعده بدون امتیاز ثبت‌شده`}</strong>
+                              {detailToken ? (
+                                <ButtonLink
+                                  tone="quiet"
+                                  href={historyHref(expanded, returnCursor, detailToken)}
+                                >
+                                  امتیازهای ثبت‌شدهٔ این خرید
+                                </ButtonLink>
+                              ) : (
+                                <span className="text-sm text-content-muted">
+                                  برای این ارزیابی هنوز امتیازی ثبت نشده است.
+                                </span>
+                              )}
+                            </>
+                          ),
+                          recheck: recheckToken && (
+                            <form
+                              id={
+                                !detailToken && outstanding[index] === oldest
+                                  ? oldestRecheckFormId
+                                  : undefined
+                              }
+                              action={findPurchasePoints}
+                            >
+                              <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+                              <input
+                                type="hidden"
+                                name={SUBMISSION_FIELD}
+                                value={mintSubmissionId(session)}
+                              />
+                              <input type="hidden" name="recheck" value={recheckToken} />
+                              <Button type="submit" tone="quiet">
+                                بررسی دوبارهٔ امتیاز این خرید
+                              </Button>
+                            </form>
+                          ),
+                        }),
                       )}
-                    </ol>
+                    />
                     <div className="flex flex-wrap gap-2">
                       {result.data.nextOutstandingCursor && (
                         <ButtonLink
