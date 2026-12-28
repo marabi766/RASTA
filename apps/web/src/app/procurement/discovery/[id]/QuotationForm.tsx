@@ -161,6 +161,12 @@ export function QuotationForm({
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
   const held = useRef<{ post: FormData; entries: [string, FormDataEntryValue][] } | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
+  const canCheckRefusal =
+    failure?.kind === 'REFUSED' &&
+    (failure.reason === 'STALE_RECEIPT' || failure.reason === 'WINDOW_CLOSED') &&
+    refusal === null &&
+    current !== null;
+
   function prepare(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     if (!ready || busy.current || !current || review) return;
@@ -185,16 +191,18 @@ export function QuotationForm({
   }
 
   async function inspectReceipt(): Promise<void> {
-    if (busy.current || !retry || !current || !held.current) return;
+    if (busy.current || !current) return;
+    const saved = retry && held.current ? new Map(held.current.entries) : null;
+    if (!saved && !canCheckRefusal) return;
     busy.current = true;
     setCheck('CHECKING');
     try {
-      const { entries } = held.current;
-      const fields = new Map(entries);
-      const result = await checkQuotationReceipt(failure, {
-        csrfToken: fields.get(CSRF_FIELD),
-        baseline: fields.get(BASELINE_FIELD),
-      });
+      const result = saved
+        ? await checkQuotationReceipt(failure, {
+            csrfToken: saved.get(CSRF_FIELD),
+            baseline: saved.get(BASELINE_FIELD),
+          })
+        : await checkQuotationReceipt({ csrfToken: current.csrfToken, baseline: current.baseline });
       const latest = result.kind === 'UNCONFIRMED' ? result.check : result;
       if (latest.kind === 'REFUSED') setRefusal(latest.reason);
       else if (latest.kind !== 'UNAVAILABLE') setRefusal(null);
@@ -243,7 +251,8 @@ export function QuotationForm({
         return;
       }
       held.current = result.kind === 'UNCONFIRMED' ? { post, entries } : null;
-      if (result.kind === 'CONFIRMED' || result.kind === 'UNCONFIRMED') setTotal(null);
+      if (result.kind === 'CONFIRMED' || result.kind === 'UNCONFIRMED' || result.kind === 'REFUSED')
+        setTotal(null);
       if (result.kind === 'CONFIRMED') {
         setReceipt(result.receipt);
         setCurrent(result.next);
@@ -261,12 +270,36 @@ export function QuotationForm({
     }
   }
 
+  const receiptCheck = (
+    <>
+      <Button type="button" disabled={pending || checking} onClick={inspectReceipt}>
+        {checking ? 'در حال بررسی رسید…' : 'بررسی آخرین رسید بدون ارسال دوباره'}
+      </Button>
+      <div aria-live="polite">
+        {check &&
+          !checking &&
+          check.kind !== 'REFUSED' &&
+          ('receipt' in check ? (
+            <Receipt value={check.receipt} checked={check.kind} />
+          ) : check.kind === 'ABSENT' ? (
+            <Alert tone="info">
+              هنوز رسیدی دیده نشد.{retry && ' نتیجه ارسال همچنان نامشخص است.'}
+            </Alert>
+          ) : (
+            <Alert tone="warning">
+              بررسی رسید ممکن نشد.{' '}
+              {retry ? 'پیش‌نویس همچنان در این صفحه است.' : 'کمی بعد دوباره تلاش کنید.'}
+            </Alert>
+          ))}
+      </div>
+    </>
+  );
+
   if (failure?.kind === 'REFUSED') {
     return (
-      <div dir="rtl">
-        <Alert tone="danger">
-          {refusalMessages[failure.reason]} صفحه را دوباره باز کنید و آخرین رسید را بررسی کنید.
-        </Alert>
+      <div dir="rtl" className="flex flex-col gap-4">
+        <Alert tone="danger">{refusalMessages[refusal ?? failure.reason]}</Alert>
+        {canCheckRefusal && receiptCheck}
       </div>
     );
   }
@@ -439,23 +472,7 @@ export function QuotationForm({
                   {refusalMessages[refusal]} با همان حساب و سازمان، آخرین رسید را بررسی کنید.
                 </Alert>
               )}
-              <Button type="button" disabled={pending || checking} onClick={inspectReceipt}>
-                {checking ? 'در حال بررسی رسید…' : 'بررسی آخرین رسید بدون ارسال دوباره'}
-              </Button>
-              <div aria-live="polite">
-                {check &&
-                  !checking &&
-                  check.kind !== 'REFUSED' &&
-                  ('receipt' in check ? (
-                    <Receipt value={check.receipt} checked={check.kind} />
-                  ) : check.kind === 'ABSENT' ? (
-                    <Alert tone="info">هنوز رسیدی دیده نشد. نتیجه ارسال همچنان نامشخص است.</Alert>
-                  ) : (
-                    <Alert tone="warning">
-                      بررسی رسید ممکن نشد. پیش‌نویس همچنان در این صفحه است.
-                    </Alert>
-                  ))}
-              </div>
+              {receiptCheck}
             </>
           )}
           {review ? (
