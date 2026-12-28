@@ -1,21 +1,25 @@
 'use client';
 
+import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
+import { controlClassName } from '@/ui/form/Field';
 import {
   submitPendingRefund,
   submitPostedRefund,
+  submitPurchaseReversalLookups,
   submitUnpostedRefund,
   type PendingRefundActionResult,
   type PostedRefundActionResult,
+  type PurchaseReversalsActionResult,
   type UnpostedRefundActionResult,
 } from './actions';
 import { points } from './PurchasePointsOverview';
-import { AppliedReversal, RefundPoints } from './ReviewedPurchases';
+import { AppliedReversal, RefundPoints, ReversalResult } from './ReviewedPurchases';
 
 type Position = { token: string; offset: number };
 type Request = {
@@ -84,6 +88,194 @@ type Props = {
   submission: string;
   start: string;
 };
+
+type BatchView = {
+  rows: { reference: string; number: number; checked: boolean }[];
+  result?: PurchaseReversalsActionResult | { kind: 'loading' | 'stale' };
+};
+
+const batchMessages = {
+  forbidden: messages.forbidden,
+  unavailable: messages.unavailable,
+  invalid: 'شناسه‌های کامل و متفاوت را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
+  stale: 'این انتخاب‌ها دیگر معتبر نیستند. شناسه‌ها را دوباره وارد کنید.',
+};
+
+export function PurchaseReversalLookups({
+  csrf,
+  submission,
+}: Pick<Props, 'csrf' | 'submission'>): React.JSX.Element {
+  const [view, setView] = useState<BatchView>({ rows: [] });
+  const { rows, result } = view;
+  const selected = rows.filter((row) => row.checked);
+  const loading = result?.kind === 'loading';
+  const retryable =
+    result?.kind === 'unavailable' ||
+    (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
+  const denied = result?.kind === 'forbidden' || (result?.kind === 'REFUSED' && !retryable);
+
+  async function lookup(form: HTMLFormElement): Promise<void> {
+    if (loading || denied || (rows.length && !selected.length)) return;
+    const data = new FormData(form);
+    for (const row of selected) data.append('reversalRef', row.reference);
+    const request: BatchView = { rows, result: { kind: 'loading' } };
+    setView(request);
+    let response: PurchaseReversalsActionResult;
+    try {
+      response = await submitPurchaseReversalLookups(data);
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    // An edit, new selection or reset retires the whole snapshot, including late replies.
+    setView((current) => {
+      if (current !== request) return current;
+      if (
+        response.kind === 'forbidden' ||
+        (response.kind === 'REFUSED' && response.reason !== 'SESSION_UNAVAILABLE')
+      )
+        return { rows: [], result: response };
+      if (response.kind === 'invalid' && rows.length)
+        return { rows: [], result: { kind: 'stale' } };
+      const next =
+        !rows.length && 'references' in response && response.references
+          ? response.references.map((reference, index) => ({
+              reference,
+              number: index + 1,
+              checked: true,
+            }))
+          : rows;
+      if (
+        response.kind === 'batch' &&
+        response.items.length !== (rows.length ? selected.length : next.length)
+      )
+        return { rows, result: { kind: 'unavailable' } };
+      return { rows: next, result: response };
+    });
+  }
+
+  return (
+    <details
+      dir="rtl"
+      className="mb-4 rounded-lg border border-border p-4 text-sm"
+      onToggle={(event) => {
+        if (!event.currentTarget.open) event.currentTarget.querySelector('form')?.reset();
+      }}
+    >
+      <summary className="cursor-pointer font-bold">بررسی گروهی برگشت‌ها</summary>
+      <p className="mt-2 text-content-muted">
+        این بررسی فقط وضعیت برگشت و امتیاز خرید را نشان می‌دهد و به معنی پرداخت یا تغییر موجودی
+        نیست.
+      </p>
+      <form
+        method="post"
+        aria-busy={loading}
+        className="mt-3 space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void lookup(event.currentTarget);
+        }}
+        onReset={() => setView({ rows: [] })}
+      >
+        <input type="hidden" name={CSRF_FIELD} value={csrf} />
+        <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
+        {!denied &&
+          (rows.length ? (
+            <fieldset>
+              <legend>برگشت‌ها را به ترتیب سطرهای ورودی برای بررسی دوباره انتخاب کنید.</legend>
+              <div className="flex flex-wrap gap-3">
+                {rows.map((row) => (
+                  <Label
+                    key={row.number}
+                    id={'reversal-label-' + row.number}
+                    htmlFor={'reversal-choice-' + row.number}
+                    className="flex items-center gap-2 py-2"
+                  >
+                    <input
+                      id={'reversal-choice-' + row.number}
+                      aria-labelledby={'reversal-label-' + row.number}
+                      type="checkbox"
+                      checked={row.checked}
+                      onChange={() =>
+                        setView({
+                          rows: rows.map((item) =>
+                            item === row ? { ...item, checked: !item.checked } : item,
+                          ),
+                        })
+                      }
+                    />
+                    برگشت {points(row.number)}
+                  </Label>
+                ))}
+              </div>
+            </fieldset>
+          ) : (
+            <>
+              <Label id="reversals-label" htmlFor="reversalIds">
+                شناسه‌های برگشت تسویه
+              </Label>
+              <p id="reversals-hint" className="text-content-muted">
+                تا ۵ شناسهٔ کامل و متفاوت، هر کدام را در یک سطر وارد کنید. شمارهٔ هر نتیجه همان
+                شمارهٔ سطر است.
+              </p>
+              <textarea
+                id="reversalIds"
+                name="reversalIds"
+                aria-labelledby="reversals-label"
+                aria-describedby="reversals-hint"
+                dir="ltr"
+                rows={5}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                required
+                className={controlClassName}
+                onChange={() => setView({ rows: [] })}
+              />
+            </>
+          ))}
+        <div className="flex flex-wrap gap-2">
+          {!denied && (
+            <Button type="submit" disabled={loading || (rows.length > 0 && !selected.length)}>
+              {loading
+                ? 'در حال بررسی برگشت‌ها…'
+                : retryable
+                  ? 'تلاش دوباره برای بررسی گروهی'
+                  : rows.length
+                    ? 'بررسی دوبارهٔ انتخاب‌ها'
+                    : 'بررسی شناسه‌ها'}
+            </Button>
+          )}
+          <Button type="reset" tone="quiet">
+            پاک کردن شناسه‌ها و نتایج
+          </Button>
+        </div>
+        {result?.kind === 'batch' ? (
+          <>
+            <p>چند برگشت ممکن است برای یک خرید باشند. امتیاز ردیف‌ها را با هم جمع نکنید.</p>
+            <ol className="space-y-3">
+              {result.items.map((item, index) => (
+                <li key={index}>
+                  <h3 className="font-bold">نتیجهٔ برگشت {points(selected[index]!.number)}</h3>
+                  <ReversalResult result={item} totalsHeading="h4" />
+                </li>
+              ))}
+            </ol>
+          </>
+        ) : (
+          result &&
+          result.kind !== 'loading' && (
+            <p role="alert">
+              {result.kind === 'REFUSED'
+                ? SESSION_REFUSAL_MESSAGES[result.reason]
+                : batchMessages[result.kind]}
+            </p>
+          )
+        )}
+      </form>
+    </details>
+  );
+}
 
 export function UnpostedRefunds(props: Props): React.JSX.Element {
   return <RefundHistory {...props} history="unposted" />;

@@ -74,7 +74,13 @@ export function RefundPoints({
   );
 }
 
-function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
+export function ReversalResult({
+  result,
+  totalsHeading: TotalsHeading = 'h3',
+}: {
+  result: Lookup;
+  totalsHeading?: 'h3' | 'h4';
+}): React.JSX.Element {
   if (result.kind !== 'found' && result.kind !== 'unposted' && result.kind !== 'pending') {
     return (
       <p role="alert">
@@ -93,7 +99,7 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
       )}
       {result.kind === 'found' ? (
         <>
-          <h3 className="font-bold">جمع امتیاز همین خرید</h3>
+          <TotalsHeading className="font-bold">جمع امتیاز همین خرید</TotalsHeading>
           <p>
             این جمع همهٔ برگشت‌های این خرید را پوشش می‌دهد. هر کسر ثبت‌شده فقط یک بار در آن حساب
             می‌شود.
