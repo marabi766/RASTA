@@ -4,15 +4,18 @@ import type { ReactElement } from 'react';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { isOrderCommand, ORDER_COMMANDS, ORDER_LIST_ROLES, ORDER_PLACED } from '@/lib/order-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
+import { contextHref } from '@/lib/page-context';
 import { readFlash } from '@/server/flash';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { readOrderShipments } from '@/server/inventory';
+import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { portalNavForSession } from '@/server/portal-nav';
+import { provincePageEnabled } from '@/server/province';
 import { mintReturnSubmission } from '@/server/return-replay';
 import { sellerOfferLinks } from '@/server/seller-offers';
 import {
@@ -30,6 +33,7 @@ import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 
 import { orderQueueParams } from '../OrdersScreen';
 import {
@@ -87,6 +91,7 @@ export default async function OrderPage({
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
   let isBuyer = false;
+  let supplierOrganizationId: string | undefined;
   let purchaseRewardsHref: string | undefined;
   let queueHref = '/orders';
   let queueToken: string | undefined;
@@ -95,15 +100,14 @@ export default async function OrderPage({
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
     isBuyer = side === 'BUYER';
-    if (
-      isBuyer &&
-      order.status === 'COMPLETED' &&
-      order.buyerOrganizationId !== order.supplierOrganizationId
-    ) {
-      // Reuse the session's gated purchase history link. Keep the order ID on this page.
-      purchaseRewardsHref = portalNavForSession(session).find(
-        (item) => item.destination === PURCHASE_REWARDS,
-      )?.href;
+    if (isBuyer && order.buyerOrganizationId !== order.supplierOrganizationId) {
+      supplierOrganizationId = order.supplierOrganizationId;
+      if (order.status === 'COMPLETED') {
+        // Reuse the session's gated purchase history link. Keep the order ID on this page.
+        purchaseRewardsHref = portalNavForSession(session).find(
+          (item) => item.destination === PURCHASE_REWARDS,
+        )?.href;
+      }
     }
     if (side !== null) {
       const queue = orderQueueParams(query, side);
@@ -164,13 +168,16 @@ export default async function OrderPage({
     }
   }
 
-  const [demoMode, finance, shipments] = await Promise.all([
+  const [demoMode, finance, shipments, supplierPerformance] = await Promise.all([
     fetchDemoMode(session),
     isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
     // Inventory checks the acting party and its own read permissions independently.
     result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
       : null,
+    supplierOrganizationId
+      ? resolveSupplierPerformance(session, supplierOrganizationId)
+      : undefined,
   ]);
 
   return renderOrderPage(
@@ -179,6 +186,7 @@ export default async function OrderPage({
       result={result}
       retry={retry}
       isBuyer={isBuyer}
+      supplierPerformance={supplierPerformance}
       purchaseRewardsHref={purchaseRewardsHref}
       finance={finance}
       shipments={shipments}
@@ -199,6 +207,41 @@ export default async function OrderPage({
     />,
     queueHref,
   );
+}
+
+// The directory returns strings. Never turn an organization ID into a record path.
+const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
+
+async function resolveSupplierPerformance(
+  session: WebSession,
+  supplierOrganizationId: string,
+): Promise<OrderDetailScreenProps['supplierPerformance']> {
+  const scope = supplierRecordScope(session);
+  if (
+    !scope ||
+    (scope.kind === 'ORGANIZATION' && scope.organizationId !== supplierOrganizationId) ||
+    !provincePageEnabled('/suppliers')
+  ) {
+    return undefined;
+  }
+
+  // Only resolve the seller. The record page checks access to measured performance separately.
+  const suppliers = await fetchOfferSuppliers(session, [supplierOrganizationId]).catch(() => null);
+  const supplier = suppliers?.get(supplierOrganizationId);
+  if (
+    !supplier ||
+    supplier.organizationId !== supplierOrganizationId ||
+    !supplier.displayName.trim() ||
+    !SUPPLIER_SEGMENT.test(supplier.id)
+  ) {
+    return null;
+  }
+  const path = supplierRecordHref(scope, supplier);
+  if (!path) return null;
+  return {
+    name: supplier.displayName,
+    href: contextHref(pageContext(session), `${path}#supplier-performance`, {}, { bindPath: true }),
+  };
 }
 
 function renderOrderPage(

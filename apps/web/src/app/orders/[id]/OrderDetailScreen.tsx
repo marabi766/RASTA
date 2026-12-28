@@ -146,6 +146,8 @@ export interface OrderDetailScreenProps {
   };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
+  /** Omitted without record access, null when the directory could not resolve the seller. */
+  readonly supplierPerformance?: { readonly name: string; readonly href: string } | null;
   readonly purchaseRewardsHref?: string;
   readonly finance?: OrderFinance | null;
   readonly shipments?: OrderShipments | null;
@@ -503,6 +505,7 @@ export function OrderDetailScreen({
   result,
   retry,
   isBuyer = false,
+  supplierPerformance,
   purchaseRewardsHref,
   finance,
   shipments,
@@ -612,6 +615,26 @@ export function OrderDetailScreen({
           <StatusBadge status={order.status} label={orderStatusLabel(order.status)} />
         </div>
 
+        {isBuyer && supplierPerformance !== undefined && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+            {supplierPerformance ? (
+              <>
+                <p className="min-w-0 wrap-anywhere">
+                  تأمین‌کنندهٔ سفارش: <IsolatedText>{supplierPerformance.name}</IsolatedText>
+                </p>
+                <ButtonLink
+                  href={supplierPerformance.href}
+                  tone="quiet"
+                  referrerPolicy="no-referrer"
+                >
+                  بخش عملکرد تأمین‌کننده
+                </ButtonLink>
+              </>
+            ) : (
+              <p className="text-content-muted">پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.</p>
+            )}
+          </div>
+        )}
         {branch ? (
           <Alert tone="warning" className="mt-3">
             {branch}

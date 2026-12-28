@@ -20,6 +20,7 @@ import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
+import type { SupplierSummary } from '@/server/suppliers';
 import { landing as readLanding } from '@/test/landing';
 import { ORDER_ID } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
@@ -27,6 +28,7 @@ import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { submitSellerOffer } from '../marketplace/offers/actions';
 import SellerOffersPage from '../marketplace/offers/page';
+import SupplierPage from '../suppliers/[id]/page';
 import OrdersPage from './page';
 import { submitOrderCommand } from './[id]/actions';
 import { IDLE_ORDER_COMMAND_FORM } from './[id]/form-state';
@@ -46,6 +48,9 @@ jest.mock('@/server/orders', () => ({
   issueOrderCommand: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/unresolved-request', () => ({
+  readUnresolved: jest.fn().mockResolvedValue({ kind: 'NONE' }),
+}));
 jest.mock('@/server/rewards', () => {
   const actual = jest.requireActual<typeof import('@/server/rewards')>('@/server/rewards');
   return { ...actual, rewardsEnabled: jest.fn(actual.rewardsEnabled) };
@@ -889,6 +894,179 @@ describe('finding the supplier’s own offers from an order', () => {
       '/v1/wallets/provider/disclosure',
     ]);
   });
+});
+
+describe('supplier performance from buyer orders', () => {
+  const seller: SupplierSummary = {
+    id: 'SUP_9',
+    organizationId: 'ORG-SELLER',
+    displayName: 'تأمین‌کنندهٔ آزمایشی',
+    status: 'ACTIVE',
+    capabilities: ['GOODS_SUPPLY'],
+    qualifiedFor: ['GOODS_SUPPLY'],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+  };
+  const foreign = {
+    ...seller,
+    id: 'SUP_8',
+    organizationId: 'ORG-OTHER',
+    displayName: 'فروشندهٔ دیگر',
+  };
+  const order = {
+    ...row('BUYER', 'CONFIRMED'),
+    id: ORDER_ID,
+    buyerOrganizationId: 'ORG-BUYER',
+    supplierOrganizationId: seller.organizationId,
+    availableActions: [],
+  };
+  const buyer: WebSession = {
+    ...session,
+    organizationId: order.buyerOrganizationId,
+    accessToken: actingAccessToken(order.buyerOrganizationId, ['PROCUREMENT_USER', 'UNION_ADMIN']),
+  };
+  const scopedBuyer: WebSession = {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-OTHER', [], {
+      org_ids: ['ORG-BUYER', 'ORG-OTHER'],
+      org_roles: ['ORG-BUYER:PROCUREMENT_USER', 'ORG-OTHER:UNION_ADMIN'],
+    }),
+  };
+  const sellerViewer: WebSession = {
+    ...session,
+    organizationId: seller.organizationId,
+    accessToken: actingAccessToken(seller.organizationId, ['SUPPLIER', 'UNION_ADMIN']),
+  };
+  const gateway = jest.mocked(callGateway);
+  const linkName = { name: 'بخش عملکرد تأمین‌کننده' };
+  const unavailable = 'پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.';
+  const directory = '/v1/suppliers?limit=200&organizationId=ORG-SELLER';
+  const supplierReads = () =>
+    gateway.mock.calls.map(([r]) => r).filter((r) => r.path.startsWith('/v1/suppliers'));
+
+  beforeEach(() => {
+    jest.mocked(callGatewayWrite).mockClear();
+  });
+
+  afterEach(() => {
+    gateway.mockReset();
+  });
+
+  async function openOrder(
+    result: readonly SupplierSummary[] | GatewayRequestError,
+    viewer = buyer,
+    current = order,
+  ): Promise<void> {
+    jest.mocked(currentSession).mockResolvedValue(viewer);
+    gateway.mockReset().mockImplementation(async ({ path }) => {
+      if (path === `/v1/orders/${ORDER_ID}`) return { data: current, correlationId: 'order' };
+      if (path.startsWith('/v1/returns?'))
+        return { data: { items: [], nextCursor: null }, correlationId: 'returns' };
+      if (path === '/v1/wallets/provider/disclosure')
+        return { data: { simulated: true }, correlationId: 'disclosure' };
+      if (path === directory) {
+        if (result instanceof GatewayRequestError) throw result;
+        return {
+          data: { items: result, nextCursor: null, hasMore: false },
+          correlationId: 'directory',
+        };
+      }
+      throw new Error('Unexpected order read');
+    });
+    const page = await OrderPage({
+      params: Promise.resolve({ id: ORDER_ID }),
+      searchParams: Promise.resolve({
+        [CONTEXT_PARAM]: pageContext(viewer),
+        role: 'BUYER',
+        supplierId: foreign.id,
+        supplierOrganizationId: foreign.organizationId,
+      }),
+    });
+    render(<>{(page.props as { children: ReactNode }).children}</>);
+    expect(gateway.mock.calls.every(([request]) => (request.method ?? 'GET') === 'GET')).toBe(true);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  it('links only the matching record and leaves measured performance to the supplier page', async () => {
+    await openOrder([foreign, seller]);
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(credentialHeaders(supplierReads()[0].credential)).toEqual({
+      authorization: `Bearer ${buyer.accessToken}`,
+      'x-organization-id': buyer.organizationId,
+    });
+    expect(screen.getByText(seller.displayName).closest('bdi')).toHaveAttribute('dir', 'auto');
+    expect(screen.queryByText(foreign.displayName)).not.toBeInTheDocument();
+    const link = screen.getByRole('link', linkName);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(link.closest('form')).toBeNull();
+    expect(href(link)).toBe(
+      `/suppliers/${seller.id}?${CONTEXT_PARAM}=${pageContext(buyer)}#supplier-performance`,
+    );
+
+    const target = new URL(href(link), 'http://portal.test');
+    cleanup();
+    gateway.mockReset().mockResolvedValueOnce({
+      data: { ...seller, registeredBy: 'USR_TEST', qualifications: [], suspensions: [] },
+      correlationId: 'supplier',
+    });
+    const page = await SupplierPage({
+      params: Promise.resolve({ id: target.pathname.slice('/suppliers/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+    render(<>{(page.props as { children: ReactNode }).children}</>);
+    const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+    expect(panel).toContainElement(document.getElementById(target.hash.slice(1)));
+    expect(panel).toHaveTextContent('نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.');
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      `/v1/suppliers/${seller.id}`,
+    ]);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing', []],
+    ['foreign organization', [foreign]],
+    ['organization ID in place of a record ID', [{ ...seller, id: seller.organizationId }]],
+    ['unsafe record path', [{ ...seller, id: 'SUP_9/../SUP_8' }]],
+    ['empty name', [{ ...seller, displayName: ' ' }]],
+    ['lookup failure', new GatewayRequestError(503, 'directory-down')],
+  ] as const)('keeps the order and disclosure available on %s', async (_case, result) => {
+    await openOrder(result);
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(screen.getByText(unavailable)).toBeVisible();
+    expect(screen.queryByRole('link', linkName)).not.toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(document.body).toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).toHaveTextContent('حالت نمایشی');
+  });
+
+  it('rejects a foreign order before looking up its seller or disclosing the amount', async () => {
+    await openOrder([seller], scopedBuyer, { ...order, buyerOrganizationId: 'ORG-OTHER' });
+    expect(screen.getByText(/این سفارش خوانده نشد/)).toBeVisible();
+    expect(supplierReads()).toEqual([]);
+    expect(screen.queryByRole('link', linkName)).not.toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(ORDER_ID);
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(document.body).not.toHaveTextContent(formatMoney(order.totalAmountMinor));
+  });
+
+  it.each([
+    ['buyer with a platform role only in another organization', scopedBuyer, order],
+    ['seller', sellerViewer, order],
+    ['non-party platform reader', buyer, { ...order, buyerOrganizationId: 'ORG-OTHER' }],
+    ['dual party', buyer, { ...order, supplierOrganizationId: order.buyerOrganizationId }],
+  ] as const)(
+    'skips the directory for a %s despite buyer query hints',
+    async (_case, viewer, current) => {
+      await openOrder([seller], viewer, current);
+      expect(screen.getByText(ORDER_ID)).toBeVisible();
+      expect(supplierReads()).toEqual([]);
+      expect(screen.queryByRole('link', linkName)).not.toBeInTheDocument();
+      expect(screen.queryByText(unavailable)).not.toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent(seller.displayName);
+    },
+  );
 });
 
 describe('personal purchase reward lookup from order details', () => {
