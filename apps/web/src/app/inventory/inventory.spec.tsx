@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import { mintStockFocus } from '@/app/marketplace/offers/stock-focus';
 import {
   INVENTORY_NO_STOCK_FOR_ADJUSTMENT,
   INVENTORY_READ_ONLY_NOTE,
@@ -110,7 +111,7 @@ const ITEM: StockItemSummary = {
 const warehouses = (
   items: WarehouseSummary[],
   nextCursor: string | null = null,
-): ReadResult<WarehousePage> => ({
+): Extract<ReadResult<WarehousePage>, { kind: 'OK' }> => ({
   kind: 'OK',
   data: { items, nextCursor, hasMore: nextCursor !== null },
 });
@@ -370,7 +371,7 @@ describe('warehouse and movement history recovery', () => {
     );
   });
 
-  describe('stock and movement pagination', () => {
+  describe('warehouse, stock and movement pagination', () => {
     const secondCursor = 'SMV_01HZZZZZZZZZZZZZZZZZZZZZZY';
     const other = { ...WAREHOUSE, id: 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZY', name: 'انبار دوم' };
     const shared = {
@@ -395,10 +396,15 @@ describe('warehouse and movement history recovery', () => {
     };
     const previousStock = 'صفحهٔ قبل';
     const nextStock = 'صفحهٔ بعد';
+    const firstWarehouses = 'بازگشت به صفحهٔ اول انبارها';
+    const previousWarehouses = 'انبارهای قبلی';
+    const nextWarehouses = 'انبارهای بعدی';
+    const warehousePages = new Map<string | null, WarehousePage>();
     const gateway = jest.mocked(callGateway);
 
     beforeEach(() => {
       jest.clearAllMocks();
+      warehousePages.clear();
       jest.mocked(currentSession).mockResolvedValue(session);
       let failThird = true;
       gateway.mockImplementation(async ({ path }) => {
@@ -408,7 +414,11 @@ describe('warehouse and movement history recovery', () => {
         const warehouseId = searchParams.get('warehouseId');
         const cursor = searchParams.get('cursor');
         const list = [WAREHOUSE, other].map((row) => ({ ...row, organizationId }));
-        if (pathname === '/v1/warehouses') return { data: { items: list }, correlationId };
+        if (pathname === '/v1/warehouses') {
+          const page = warehousePages.get(cursor) ?? warehouses(list).data;
+          const items = page.items.map((row) => ({ ...row, organizationId }));
+          return { data: { ...page, items }, correlationId };
+        }
         const warehouse = list.find((row) => pathname === `/v1/warehouses/${row.id}`);
         if (warehouse) return { data: warehouse, correlationId };
         if (pathname === '/v1/stock') {
@@ -464,6 +474,117 @@ describe('warehouse and movement history recovery', () => {
       clickReadLink(link);
       return params;
     }
+
+    it('recovers from an empty continuation and selects an earlier warehouse for the same product', async () => {
+      const first = {
+        ctx: context,
+        warehouse: WAREHOUSE_ID,
+        productId,
+        mcursor: movementCursor,
+        mhistory: stockStart.mhistory,
+        side: shared.side,
+        scursor: shared.scursor,
+      };
+      const second = { ...first, wcursor: 'WHS_+/2=' };
+      const third = {
+        ...first,
+        wcursor: 'WHS_3',
+        whistory: JSON.stringify(['warehouses', second.wcursor]),
+      };
+      const empty = {
+        ...first,
+        wcursor: 'WHS_4',
+        whistory: JSON.stringify(['warehouses', second.wcursor, third.wcursor]),
+      };
+      const last = { ...WAREHOUSE, id: 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZX', name: 'انبار سوم' };
+      warehousePages.set(null, warehouses([WAREHOUSE], second.wcursor).data);
+      warehousePages.set(second.wcursor, warehouses([other], third.wcursor).data);
+      warehousePages.set(third.wcursor, warehouses([last], empty.wcursor).data);
+      warehousePages.set(empty.wcursor, warehouses([]).data);
+
+      await visit(first);
+      expect(screen.getByRole('navigation', { name: 'صفحه‌های انبارها' })).toHaveAttribute(
+        'dir',
+        'rtl',
+      );
+      expect(screen.queryByRole('link', { name: firstWarehouses })).toBeNull();
+      await visit(target(nextWarehouses, second));
+      expect(screen.getByRole('link', { name: other.name })).toBeInTheDocument();
+      await visit(target(nextWarehouses, third));
+      expect(screen.getByRole('link', { name: last.name })).toBeInTheDocument();
+      await visit(target(nextWarehouses, empty));
+      expect(screen.getByText('در این صفحه انباری پیدا نشد')).toBeInTheDocument();
+      expect(screen.queryByText('این سازمان هنوز انباری ثبت نکرده است.')).toBeNull();
+      expect(screen.queryByRole('link', { name: nextWarehouses })).toBeNull();
+      expect(screen.getByRole('cell', { name: productId })).toBeInTheDocument();
+      const back = target(previousWarehouses, third);
+      await visit(target(firstWarehouses, first));
+      expect(screen.getByRole('link', { name: WAREHOUSE.name })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+      await visit(back);
+      await visit(target(previousWarehouses, second));
+      await visit(
+        target(other.name, {
+          ...shared,
+          wcursor: second.wcursor,
+          warehouse: other.id,
+          productId,
+        }),
+      );
+      expect(screen.getByRole('link', { name: other.name })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+      expect(reads('/v1/stock').at(-1)?.get('warehouseId')).toBe(other.id);
+      expect(reads('/v1/stock').at(-1)?.get('productId')).toBe(productId);
+      expect(reads('/v1/warehouses').map((params) => params.get('cursor'))).toEqual([
+        null,
+        second.wcursor,
+        third.wcursor,
+        empty.wcursor,
+        null,
+        third.wcursor,
+        second.wcursor,
+        second.wcursor,
+      ]);
+    });
+
+    it('rejects repeated or malformed discovery cursors without losing independent stock positions', async () => {
+      const { wcursor, ...first } = terminal;
+      const current = { ...terminal, whistory: JSON.stringify(['warehouses', 'w2']) };
+      for (const loop of ['w2', wcursor, 'bad cursor']) {
+        warehousePages.set(current.wcursor, warehouses([WAREHOUSE], loop).data);
+        await visit(current);
+        expect(screen.queryByRole('link', { name: nextWarehouses })).toBeNull();
+        target(previousWarehouses, { ...terminal, wcursor: 'w2' });
+        target(firstWarehouses, first);
+      }
+
+      for (const change of [
+        { whistory: JSON.stringify(['warehouses', wcursor]) },
+        { whistory: JSON.stringify(['warehouses', 'w2', 'w2']) },
+        { whistory: JSON.stringify([WAREHOUSE_ID, 'w2']) },
+        { whistory: [current.whistory, current.whistory] },
+        { wcursor: [wcursor, 'w2'] },
+      ]) {
+        await visit({ ...current, ...change });
+        expect(reads('/v1/warehouses').at(-1)?.has('cursor')).toBe(false);
+        expect(reads('/v1/stock').at(-1)?.get('cursor')).toBe(terminal.cursor);
+        expect(screen.queryByRole('link', { name: firstWarehouses })).toBeNull();
+      }
+    });
+
+    it('binds even the bare first-page recovery link to the current organization', async () => {
+      warehousePages.set('w2', warehouses([]).data);
+      await visit({ ctx: context, wcursor: 'w2' });
+      const first = target(firstWarehouses, { ctx: context });
+      const beforeSwitch = gateway.mock.calls.length;
+      jest.mocked(currentSession).mockResolvedValueOnce(operator('ORG_B'));
+      await visit(first);
+      expect(gateway).toHaveBeenCalledTimes(beforeSwitch);
+    });
 
     it('walks back from an empty stock page through each visit, then starts another warehouse fresh', async () => {
       await visit(stockStart);
@@ -625,11 +746,16 @@ describe('warehouse and movement history recovery', () => {
         const url = inventoryHref(
           { ...later, productId: undefined, cursor: stockCursor },
           {
+            warehouseCursor: shared.wcursor,
+            warehouseHistory: history,
             stockHistory: history,
             movementHistory: history,
           },
         );
         const params = new URL(url, 'http://portal.test').searchParams;
+        expect(
+          warehousePosition('warehouses', params.get('wcursor'), params.get('whistory')),
+        ).toEqual({ cursor: shared.wcursor, history: history.slice(1) });
         expect(
           warehousePosition(WAREHOUSE_ID, params.get('mcursor'), params.get('mhistory')),
         ).toEqual({
@@ -1258,6 +1384,67 @@ describe('seller offers from warehouse stock', () => {
   const retryHref = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&side=origin`;
   const changeHref = `/inventory?productId=${productId}&side=origin`;
 
+  it('keeps the signed seller selection opaque across warehouse navigation and selection', () => {
+    const reader = { ...seller, accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'OPERATOR']) };
+    const stockFocus = mintStockFocus(
+      reader,
+      {
+        version: 1,
+        revision: '2026-10-20T12:00:00.000Z',
+        id: 'OFR_PRIVATE_A',
+        productId,
+        supplierOrganizationId: 'ORG_A',
+        unitPriceMinor: '9007199254740993',
+        currency: 'IRR',
+        availableQuantity: 0,
+        minimumQuantity: 3,
+        leadTimeDays: 2,
+        status: 'PUBLISHED',
+      },
+      { status: 'LOW_STOCK', offerQ: 'قطعهٔ ویژه', productId },
+    );
+    if (!stockFocus) throw new Error('Expected a signed stock selection');
+    const query = {
+      context: pageContext(reader),
+      productId,
+      stockFocus,
+      warehouseCursor: 'w3',
+      warehouseHistory: ['w2'],
+    };
+    const choosing = { warehouses: warehouses([WAREHOUSE], 'w4'), selection: null, query };
+    const { rerender } = render(inventoryView(choosing, reader));
+    const links = [
+      ['بازگشت به صفحهٔ اول انبارها', {}],
+      ['انبارهای قبلی', { wcursor: 'w2' }],
+      ['انبارهای بعدی', { wcursor: 'w4', whistory: JSON.stringify(['warehouses', 'w2', 'w3']) }],
+      [
+        WAREHOUSE.name,
+        { warehouse: WAREHOUSE_ID, wcursor: 'w3', whistory: JSON.stringify(['warehouses', 'w2']) },
+      ],
+    ] as const;
+    for (const [name, position] of links) {
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+      const params = new URL(link.href).searchParams;
+      const expected = { ctx: query.context, productId, stockFocus, ...position };
+      expect(Object.fromEntries(params)).toEqual(expected);
+      expect([...params]).toHaveLength(Object.keys(expected).length);
+      clickReadLink(link);
+    }
+    expect(
+      screen.getByRole('link', { name: 'حذف فیلتر محصول' }).getAttribute('href'),
+    ).not.toContain('stockFocus');
+    const other = {
+      ...reader,
+      organizationId: 'ORG_B',
+      accessToken: actingAccessToken('ORG_B', ['SUPPLIER', 'OPERATOR']),
+    };
+    rerender(
+      inventoryView({ ...choosing, query: { ...query, context: pageContext(other) } }, other),
+    );
+    expect(screen.queryByRole('link', { name: WAREHOUSE.name })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'انبارهای قبلی' })).toBeNull();
+  });
+
   it('retries the selected balance and removes its quantities when a later read fails', () => {
     const { rerender } = render(
       inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
@@ -1549,7 +1736,7 @@ describe('the stock of the chosen warehouse', () => {
       'href',
       withContext(
         TEST_CONTEXT,
-        `/inventory?warehouse=${WAREHOUSE_ID}&productId=${ITEM.productId}&wcursor=w3`,
+        `/inventory?warehouse=${WAREHOUSE_ID}&productId=${ITEM.productId}&wcursor=w3&whistory=${encodeURIComponent(JSON.stringify(['warehouses', 'w2']))}`,
       ),
     );
   });
