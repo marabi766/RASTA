@@ -1180,7 +1180,9 @@ describe('the policies', () => {
         const selectedBatch = () =>
           selection.getByRole('button', { name: /بررسی گروهی مدرک صدور و نمونه/ });
         fireEvent.click(selection.getByRole('checkbox', { name: /POL-0/ }));
-        expect(selection.getByRole('button', { name: /بررسی گروهی نمونه/ })).toHaveTextContent('(۱)');
+        expect(selection.getByRole('button', { name: /بررسی گروهی نمونه/ })).toHaveTextContent(
+          '(۱)',
+        );
         fireEvent.click(selection.getByRole('checkbox', { name: /مدرک صدور در دسترس نیست/ }));
         expect(selectedBatch()).toHaveTextContent('(۲)');
         await act(async () => {
@@ -5061,11 +5063,12 @@ describe('fixture comparison', () => {
   });
 
   describe('saved renewal receipts in policy history', () => {
-    const first = { ...renewal, renewalRecoveryKey: 'scope-a' };
+    const first = { ...renewal, historyAnchor: 'policy-renewal-a', renewalRecoveryKey: 'scope-a' };
     const second = {
       ...renewal,
       id: 'INS_01J00000000000000000000001',
       policyNumber: 'POL-1405-78',
+      historyAnchor: 'policy-renewal-b',
       renewalRecoveryKey: 'scope-b',
     };
     const review = {
@@ -5855,18 +5858,35 @@ describe('fixture comparison', () => {
     });
 
     it('keeps a changed receipt read-only without its current policy history link', async () => {
+      const unanchored = { ...second, historyAnchor: undefined };
       action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' });
-      render(<AssetRecords {...home} />);
-      open(second);
-      expect(await row(second).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
-      expect(row(second).queryByRole('link', compareAgain)).toBeNull();
+      render(<AssetRecords {...home} policies={ok([first, unanchored])} />);
+      open(unanchored);
+      expect(await row(unanchored).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(row(unanchored).queryByRole('button', { name: /تأیید شبیه‌سازی/ })).toBeNull();
       expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
       expect(action).toHaveBeenCalledTimes(1);
+      expect(action).toHaveBeenCalledWith(
+        review.assetId,
+        unanchored.id,
+        { kind: 'IDLE' },
+        expect.any(FormData),
+      );
+      expect(Array.from(action.mock.calls[0]![3])).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, 'opaque-b'],
+      ]);
     });
 
-    it('reopens each policy after reload with only its verified fixture terms and status field', async () => {
+    it.each([
+      { changed: second, other: first, confirmation: 'opaque-b', storageKey: otherSaved },
+      { changed: first, other: second, confirmation: 'opaque-a', storageKey: saved },
+    ])('reopens each policy after reload and links only $changed.policyNumber', async (pair) => {
+      const { changed, other, confirmation, storageKey } = pair;
       action
-        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' })
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation })
         .mockResolvedValueOnce({
           kind: 'SIMULATED',
           policyLookup: 'verified-lookup',
@@ -5881,43 +5901,50 @@ describe('fixture comparison', () => {
           window: comparison.window,
           offer: comparison.offers.sampleA,
         });
-      // The server pairs every eligible policy with its own history anchor.
-      const linkedSecond = { ...second, historyAnchor: 'policy-renewal-b' };
-      const linkedHome = { ...home, policies: ok([first, linkedSecond]) };
-      render(<AssetRecords {...linkedHome} />).unmount();
-      const page = render(<AssetRecords {...linkedHome} />);
+      render(<AssetRecords {...home} />).unmount();
+      const page = render(<AssetRecords {...home} />);
       expect(screen.getAllByRole('button', { name: receipt })).toHaveLength(2);
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
       expect(action).not.toHaveBeenCalled();
       expect(page.container.innerHTML).not.toContain('opaque-');
-      open(second);
-      expect(await row(second).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
-      const link = row(second).getByRole<HTMLAnchorElement>('link', compareAgain);
+      open(changed);
+      expect(await row(changed).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      const link = row(changed).getByRole<HTMLAnchorElement>('link', compareAgain);
+      expect(screen.getByRole('link', compareAgain)).toBe(link);
       const url = new URL(link.href);
       expect(url.pathname).toBe('/assets/' + review.assetId);
       expect(url.hash).toBe('#insurance-quotes');
       const params = Object.fromEntries(url.searchParams);
       expect(params).toEqual({
         ctx: quoteLinks.context,
-        renewalPolicyId: second.id,
+        renewalPolicyId: changed.id,
         recompare: expect.any(String),
       });
-      expect(insuranceComparisonTarget({ kind: 'valid', params }, linkedHome.policies)).toEqual({
-        renewal: linkedSecond,
+      expect(insuranceComparisonTarget({ kind: 'valid', params }, home.policies)).toEqual({
+        renewal: changed,
         requireSelection: true,
       });
-      expect(row(first).queryByRole('link', compareAgain)).toBeNull();
+      expect(row(other).queryByRole('link', compareAgain)).toBeNull();
       expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
-      expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+      expect(page.container.innerHTML).not.toContain('opaque-');
+      expect(sessionStorage.getItem(storageKey)).toBe(confirmation);
       open(second);
       expect(await row(second).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ ب')).toBeVisible();
       expect(row(second).queryByRole('link', compareAgain)).toBeNull();
       expect(row(first).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
       open(first);
       expect(await row(first).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ الف')).toBeVisible();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
       for (const [item, offer] of [
         [first, comparison.offers.sampleA],
         [second, bothAvailable.offers.sampleB],
       ] as const) {
+        expect(
+          row(item).getByRole('link', { name: 'مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی' }),
+        ).toHaveAttribute(
+          'href',
+          `/assets/${review.assetId}?policyFocus=${item.historyAnchor}&ctx=${quoteLinks.context}#${item.historyAnchor}`,
+        );
         expect(
           row(item).getByText(`حق بیمهٔ نمونه ${formatMoney(offer.premiumMinor)}`),
         ).toBeVisible();
@@ -5937,7 +5964,7 @@ describe('fixture comparison', () => {
           ...form.entries(),
         ]),
       ).toEqual(
-        [second, second, first].map((item) => [
+        [changed, second, first].map((item) => [
           review.assetId,
           item.id,
           { kind: 'IDLE' },
