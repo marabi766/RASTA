@@ -10,6 +10,7 @@ import {
   runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
+import { z } from 'zod';
 import { AppModule } from '../src/app.module';
 import { loadEconomicEnv, SERVICE_NAME } from '../src/config/env';
 import { Prisma, PrismaClient } from '../src/generated/prisma';
@@ -43,6 +44,13 @@ const issuedAt = '2026-03-31T23:59:59Z';
 const revokedAt = '2026-04-01T00:00:00Z';
 const asOf = new Date('2026-04-02T00:00:00Z');
 const kind = 'NEW_SALE';
+const compensatedBreakdown = {
+  grantPoints: '50',
+  capReductionPoints: '20',
+  originalPoints: '30',
+  compensationPoints: '-30',
+  remainingPoints: '0',
+};
 
 function system(tenant: string) {
   return createSystemContext({
@@ -57,7 +65,11 @@ function reader(
   tenant = organizationId,
   user = beneficiaryUserId,
   role = 'DRIVER',
-): { history: () => request.Test; statement: () => request.Test } {
+): {
+  history: () => request.Test;
+  statement: () => request.Test;
+  breakdowns: (issuanceIds: string[]) => request.Test;
+} {
   const token = bearer({
     sub: user,
     rastaUserId: user,
@@ -69,6 +81,8 @@ function reader(
   return {
     history: () => api.get(path).auth(token, { type: 'bearer' }),
     statement: () => api.post(statementPath).auth(token, { type: 'bearer' }).send({ issuanceId }),
+    breakdowns: (issuanceIds) =>
+      api.post(`${path}/breakdowns`).auth(token, { type: 'bearer' }).send({ issuanceIds }),
   };
 }
 
@@ -86,7 +100,7 @@ function testEnvironment(
   });
 }
 
-async function start() {
+async function start(saved?: { tenant: string; snapshot: unknown }) {
   const env = testEnvironment();
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
   const root = AppModule.forRoot(env);
@@ -113,10 +127,8 @@ async function start() {
       },
     }),
   );
-  const provider = issuancePostingFixtureProvider(
-    { profile: env.RASTA_PROVINCE_PROFILE, readIssuance },
-    resolveFixture,
-  );
+  const owner = { profile: env.RASTA_PROVINCE_PROFILE, readIssuance };
+  const provider = issuancePostingFixtureProvider(owner, resolveFixture);
   root.providers = [...(root.providers ?? []), provider];
 
   // Keep the application guards, context and controller. No DB, broker or live verifier.
@@ -147,6 +159,18 @@ async function start() {
       .overrideProvider(worker)
       .useValue({ start: jest.fn(), stop: jest.fn().mockResolvedValue(undefined) });
   }
+  if (saved) {
+    const restored = IssuancePostingFixtureStore.restore(
+      owner,
+      { organizationId: saved.tenant },
+      saved.snapshot,
+      asOf,
+    );
+    if (!restored) throw new Error('Invalid stored award breakdown');
+    builder
+      .overrideProvider(IssuancePostingSimulation)
+      .useValue(new IssuancePostingSimulation(restored));
+  }
   const moduleRef = await builder.compile();
   const ledger = moduleRef.get(LedgerService);
   jest.spyOn(ledger, 'ensurePlatformAccounts').mockResolvedValue(undefined);
@@ -161,6 +185,41 @@ async function start() {
   await app.init();
   const dispatcher = new LocalIssuanceDispatcher(app.get(IssuancePostingSimulation), env);
   return { app, dispatcher, readIssuance, resolveFixture, databaseAccess, enqueue };
+}
+
+async function checkRestoredBreakdowns(
+  tenant: string,
+  other: string,
+  snapshot: unknown,
+): Promise<void> {
+  const { app, readIssuance, resolveFixture, databaseAccess, enqueue } = await start({
+    tenant,
+    snapshot,
+  });
+  try {
+    const ids = ['test-absent', issuanceId];
+    const buyer = reader(app, tenant);
+    await buyer.breakdowns(ids).expect(200, {
+      source: 'FIXTURE',
+      items: [
+        { issuanceId: 'test-absent', statement: null },
+        { issuanceId, statement: compensatedBreakdown },
+      ],
+    });
+    await buyer.breakdowns([issuanceId, issuanceId]).expect(400);
+    for (const denied of [reader(app, other), reader(app, tenant, 'USR-PEER')]) {
+      await denied.breakdowns(ids).expect(200, {
+        source: 'FIXTURE',
+        items: ids.map((id) => ({ issuanceId: id, statement: null })),
+      });
+    }
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(resolveFixture).not.toHaveBeenCalled();
+    expect(databaseAccess).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
 }
 
 describe('provincial issuance reconciliation through AppModule', () => {
@@ -327,6 +386,10 @@ describe('provincial issuance reconciliation through AppModule', () => {
       await supplier.statement().expect(403);
       await otherTenant.history().set('X-Organization-Id', organizationId).expect(403);
       await otherTenant.statement().set('X-Organization-Id', organizationId).expect(403);
+      await otherTenant
+        .breakdowns([issuanceId])
+        .set('X-Organization-Id', organizationId)
+        .expect(403);
       await buyer.history().query({ organizationId: foreign }).expect(400);
       await buyer.statement().send({ organizationId: foreign }).expect(400);
       const checkPeer = async (): Promise<void> => {
@@ -409,7 +472,22 @@ describe('provincial issuance reconciliation through AppModule', () => {
       expect(result).toStrictEqual(winner === 'delivery' ? applied : swept);
 
       const summary = { originalPoints: '80', compensationPoints: '-30', remainingPoints: '50' };
+      const uncapped = { ...foreignAward.statement, grantPoints: '50', capReductionPoints: '0' };
       const checkBalances = async (): Promise<void> => {
+        await buyer.breakdowns([issuanceId, activeId]).expect(200, {
+          source: 'FIXTURE',
+          items: [
+            { issuanceId, statement: compensatedBreakdown },
+            { issuanceId: activeId, statement: uncapped },
+          ],
+        });
+        await otherTenant.breakdowns([issuanceId, activeId]).expect(200, {
+          source: 'FIXTURE',
+          items: [
+            { issuanceId, statement: uncapped },
+            { issuanceId: activeId, statement: null },
+          ],
+        });
         await buyer
           .statement()
           .expect('Cache-Control', 'private, no-store')
@@ -450,6 +528,11 @@ describe('provincial issuance reconciliation through AppModule', () => {
       await checkBalances();
       await checkPeer();
       expect(readIssuance.mock.calls).toStrictEqual(Array(6).fill([organizationId, issuanceId]));
+      await runWithContext(system(organizationId), () => {
+        const { provinceId } = testEnvironment().RASTA_PROVINCE_PROFILE;
+        const snapshot = simulation.checkpointTenant({ organizationId }, provinceId);
+        return checkRestoredBreakdowns(organizationId, foreign, snapshot);
+      });
     } finally {
       await app.close();
     }
@@ -642,12 +725,38 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
         readIssuance.mockResolvedValueOnce(issued);
         expect(await recover()).toStrictEqual(refused);
         expect(await db.reward.findMany({ where })).toStrictEqual(before);
-        expect(await offsets()).toStrictEqual([
+        const persisted = await offsets();
+        expect(persisted).toStrictEqual([
           {
             grantId,
             snapshot: { ...scope, ruleId: storedRuleId, revokedAt, points: -30 },
           },
         ]);
+        // The committed grant and linked offsets provide the point amounts.
+        // Only the frozen cap calculation comes from the original fixture.
+        const partition = { organizationId: tenant };
+        const grant = store.checkpoint(partition)?.awards[0]?.grant;
+        const row = before[0];
+        if (!grant || !row?.occurredAt) throw new Error('Missing fixture award');
+        const original = {
+          source: 'FIXTURE',
+          kind,
+          organizationId: row.organizationId,
+          issuanceId: row.sourceReference,
+          beneficiaryUserId: row.userId,
+          ruleId: row.ruleId,
+          frozenPoints: row.points,
+          issuedAt: row.occurredAt.toISOString(),
+        };
+        const linked = z.array(z.object({ snapshot: z.unknown() })).parse(persisted);
+        const evidence = { original, offsets: linked.map(({ snapshot }) => snapshot) };
+        await checkRestoredBreakdowns(tenant, other, {
+          ...partition,
+          retained: [],
+          awards: [{ grant: { ...grant, issuedAt: original.issuedAt }, evidence }],
+        });
+        expect(await db.reward.findMany({ where })).toStrictEqual(before);
+        expect(await offsets()).toStrictEqual(persisted);
       });
     } finally {
       await db.$transaction(async (tx) => {

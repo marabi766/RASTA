@@ -71,6 +71,7 @@ import {
   type IssuancePageRequest,
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
+  issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
@@ -187,6 +188,12 @@ export type PurchaseReversalLookup = RewardOwner & PurchaseReversalLookupItem;
 export interface PurchaseReversalLookups extends RewardOwner {
   items: PurchaseReversalLookupItem[];
 }
+export const MAX_ISSUANCE_LOOKUPS = 5;
+export const issuanceLookupIdsSchema = issuanceStatementRequest.shape.issuanceId
+  .array()
+  .min(1)
+  .max(MAX_ISSUANCE_LOOKUPS)
+  .refine((ids) => new Set(ids).size === ids.length, 'Issuance IDs must be distinct');
 export const MAX_PURCHASE_LOOKUPS = 5;
 export const purchaseLookupIdsSchema = prefixedIdSchema(ID_PREFIXES.order)
   .array()
@@ -897,6 +904,11 @@ export function assertVisibleRewardRules(
   }
 }
 
+export interface PersonalIssuanceBreakdownItem {
+  issuanceId: string;
+  statement: PersonalIssuanceBreakdown | null;
+}
+
 export interface PersonalIssuanceOutcomeItem {
   issuanceId: string;
   outcome: PersonalIssuanceOutcome | null;
@@ -1524,6 +1536,19 @@ export class RewardService {
 
   myIssuanceBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     return this.personalFixture('insurance').myBreakdown(issuanceId);
+  }
+
+  myIssuanceBreakdowns(issuanceIds: readonly string[]): PersonalIssuanceBreakdownItem[] {
+    const ids = issuanceLookupIdsSchema.safeParse(issuanceIds);
+    if (!ids.success) {
+      throw RastaError.validation([{ path: 'issuanceIds', message: 'Invalid issuance ID list' }]);
+    }
+    // Pin one authorized snapshot so the grant and its offsets cannot drift between items.
+    const issuances = this.personalFixture('insurance');
+    return ids.data.map((issuanceId) => ({
+      issuanceId,
+      statement: issuances.myBreakdown(issuanceId),
+    }));
   }
 
   myIssuanceOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
