@@ -610,6 +610,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const { input } = open();
     fireEvent.click(screen.getByText(summary));
     const independent = screen.getByLabelText(label);
+    expect(screen.queryByLabelText('انتخاب فایل تطبیق مقصد')).toBeNull();
     select(independent, file(plannedText));
     fireEvent.change(await screen.findByLabelText(standalonePin), {
       target: { value: previous.pin },
@@ -1168,4 +1169,46 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   expect(screen.queryByLabelText(expectedProfile)).toBeNull();
   expect(screen.queryByText(matching)).toBeNull();
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
+});
+
+it('replaces independent target evidence without changing the build pins', async () => {
+  const { input, container } = open();
+  const label = 'انتخاب فایل تطبیق مقصد';
+  expect(screen.queryByLabelText(label)).toBeNull();
+  select(input, file(manifest));
+  const report = await screen.findByLabelText(reportLabel);
+  select(report, file(raw));
+  const picker = await screen.findByLabelText(label);
+  const target = {
+    format: 'province-change-evidence-v1',
+    targetDigest,
+    modules: [...profile.modules, 'rewards'].sort(),
+  };
+  const load = (value: unknown): void =>
+    select(picker, new File([JSON.stringify(value)], 'private-target.json'));
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+  load(target);
+  expect(await screen.findByText(profileMatched)).toBeVisible();
+  expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
+  expect(screen.getByLabelText(rejectedPin)).toHaveValue('');
+  load({ ...target, targetDigest: hash('another') });
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(await screen.findByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  for (const invalid of [
+    { ...target, modules: ['rfq'] },
+    { ...target, modules: ['parts', 'parts'] },
+    { ...target, extra: true },
+    null,
+  ]) {
+    load(invalid);
+    expect(await screen.findByText(/فایل تطبیق مقصد معتبر نیست/)).toBeVisible();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+  }
+  load(target);
+  expect(await screen.findByText(profileMatched)).toBeVisible();
+  expect(screen.getByText(pinMatched)).toBeVisible();
+  expect(container.innerHTML).not.toContain(targetDigest);
+  expect(container.innerHTML).not.toContain('private-target');
+  select(report, file(raw));
+  expect(await screen.findByText(profilePending)).toBeVisible();
 });

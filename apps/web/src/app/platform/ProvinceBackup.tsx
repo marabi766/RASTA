@@ -19,6 +19,7 @@ import {
   type InventoryPair,
 } from './province-backup';
 import {
+  compareTargetFile,
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
@@ -386,7 +387,7 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
-            <ReportReview {...review}>
+            <ReportReview key={review.build?.selection} {...review}>
               {evidence && !('comparePreviousPin' in evidence) && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
@@ -573,7 +574,7 @@ function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonF
       key: 'compareCandidateProfileDigest',
       check: build.compareCandidateProfileDigest,
       label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
-      hint: 'مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
+      hint: 'فایل تطبیق مقصد را انتخاب کنید یا مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
       subject: 'اثر انگشت نمایهٔ مقصد',
       match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
       mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
@@ -587,9 +588,33 @@ function ReportReview({
   compare,
   children,
 }: ReviewProps & { children: ReactNode }): ReactElement {
+  const targetTicket = useRef(0);
+  const manualTarget = useRef<HTMLInputElement>(null);
+  const [fileResult, setFileResult] = useState<PinComparison | 'reading' | null>(null);
+  async function selectTarget(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    if (!build || !('compareCandidateProfileDigest' in build)) return;
+    const ticket = ++targetTicket.current;
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    if (manualTarget.current) manualTarget.current.value = '';
+    setFileResult('reading');
+    const result =
+      files.length === 1
+        ? await compareTargetFile(files[0], build.compareCandidateProfileDigest)
+        : 'invalid';
+    if (ticket === targetTicket.current) setFileResult(result);
+  }
   const standalone = build && !('compareCandidateProfileDigest' in build);
   const checks = build
     ? comparisonFields(build).map((field) => {
+        if (field.key === 'compareCandidateProfileDigest' && fileResult) {
+          const comparison = fileResult === 'reading' ? null : fileResult;
+          const error =
+            comparison === 'invalid'
+              ? 'فایل تطبیق مقصد معتبر نیست. فایل اصلی طرح تأییدشده را انتخاب کنید.'
+              : comparisonError(field, comparison);
+          return { ...field, comparison, error };
+        }
         const comparison = build.comparisons[field.key] ?? null;
         return { ...field, comparison, error: comparisonError(field, comparison) };
       })
@@ -605,6 +630,18 @@ function ReportReview({
               : 'شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند.'}{' '}
             از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت.
           </p>
+          {!standalone && (
+            <label className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              انتخاب فایل تطبیق مقصد
+              <input
+                className="sr-only"
+                type="file"
+                accept=".json,application/json"
+                onChange={selectTarget}
+              />
+            </label>
+          )}
           {checks.map((check) => (
             <Field
               key={check.key}
@@ -621,7 +658,14 @@ function ReportReview({
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  onChange={(event) => compare(check, event.currentTarget.value)}
+                  ref={check.key === 'compareCandidateProfileDigest' ? manualTarget : undefined}
+                  onChange={(event) => {
+                    if (check.key === 'compareCandidateProfileDigest') {
+                      targetTicket.current++;
+                      setFileResult(null);
+                    }
+                    compare(check, event.currentTarget.value);
+                  }}
                 />
               )}
             </Field>
@@ -630,7 +674,8 @@ function ReportReview({
       )}
       <div role="status" aria-atomic="true" className="space-y-1 break-words">
         {children}
-        {build && !checks.some(({ error }) => error) && (
+        {fileResult === 'reading' && <p>در حال بررسی فایل تطبیق مقصد…</p>}
+        {build && fileResult !== 'reading' && !checks.some(({ error }) => error) && (
           <p>{standalone ? standaloneMessages[build.kind] : messages[build.kind]}</p>
         )}
         {checks.map(({ key, subject, comparison }) =>
