@@ -97,6 +97,7 @@ describe('preferences decide who is told', () => {
   const dualReceipts = [
     { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
     orderFundsHeld,
+    { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     {
       scenario: 'order cancellation',
       ruleKey: 'order.cancelled',
@@ -126,6 +127,7 @@ describe('preferences decide who is told', () => {
     const admin = newUserId();
     const mutedBuyer = newUserId();
     const seller = newUserId();
+    const mutedSeller = newUserId();
     const globalOnly = newUserId();
     const unauthorized = newUserId();
     const otherTenantOnly = newUserId();
@@ -136,6 +138,7 @@ describe('preferences decide who is told', () => {
     ]);
     current.recipients.answers.set(supplier, [
       { userId: seller, role: 'SUPPLIER' },
+      { userId: mutedSeller, role: 'SUPPLIER' },
       { userId: globalOnly, role: 'ORGANIZATION_ADMIN' },
       { userId: unauthorized, role: 'PROCUREMENT_USER' },
       { userId: otherTenantOnly, role: 'SUPPLIER' },
@@ -157,6 +160,19 @@ describe('preferences decide who is told', () => {
       channel: 'EMAIL',
     });
     await storePreference({ ...consent, organizationId: foreign, userId: otherTenantOnly });
+    await storePreference({
+      organizationId: supplier,
+      userId: mutedSeller,
+      scope: 'CATEGORY',
+      scopeKey: 'SUPPLIERS',
+      enabled: true,
+    });
+    await storePreference({
+      ...consent,
+      organizationId: supplier,
+      userId: mutedSeller,
+      enabled: false,
+    });
     await storePreference({
       organizationId: supplier,
       userId: globalOnly,
@@ -186,7 +202,26 @@ describe('preferences decide who is told', () => {
     for (const org of [buyer, supplier]) {
       expect(await rowsFor(w.prisma, org)).toMatchObject({ intents: [], inApp: [] });
     }
-    await expect(dispatchOrder(event, topic)).resolves.toBeUndefined();
+    if (event.eventName === 'ORDER_FAILED') {
+      // Let the buyer commit and receive the notice before the failed supplier write is retried.
+      const ingest = current.repository.ingest.bind(current.repository);
+      const unavailable = new Error('Supplier write unavailable');
+      const writes = jest
+        .spyOn(current.repository, 'ingest')
+        .mockImplementationOnce(ingest)
+        .mockRejectedValueOnce(unavailable);
+      try {
+        await expect(dispatchOrder(event, topic)).rejects.toBe(unavailable);
+      } finally {
+        writes.mockRestore();
+      }
+      await current.worker.tick();
+      expect((await rowsFor(w.prisma, buyer)).inApp).toHaveLength(2);
+      expect(await rowsFor(w.prisma, supplier)).toMatchObject({ intents: [], inApp: [] });
+      await expect(dispatchOrder(event, topic + '.retry')).resolves.toBeUndefined();
+    } else {
+      await expect(dispatchOrder(event, topic)).resolves.toBeUndefined();
+    }
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
       await expect(dispatchOrder(replay, topic + '.retry')).resolves.toBe('SKIPPED');
@@ -247,10 +282,15 @@ describe('preferences decide who is told', () => {
         actionPath: '/orders/' + orderId,
       },
     ]);
-    if (event.eventName === 'ORDER_FUNDS_HELD') {
-      const financial = ['transactionId', 'totalAmountMinor', 'currency'].map((key) =>
-        String(event.payload[key]),
-      );
+    expect(supplierRows.deliveries.find(({ userId }) => userId === mutedSeller)).toMatchObject({
+      status: 'SUPPRESSED',
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+      attemptCount: 0,
+    });
+    if (event.eventName === 'ORDER_FUNDS_HELD' || event.eventName === 'ORDER_FAILED') {
+      const financial = [String(event.payload.totalAmountMinor), String(event.payload.currency)];
+      if (event.eventName === 'ORDER_FUNDS_HELD')
+        financial.push(String(event.payload.transactionId));
       expectNotDisclosed(buyerRows.inApp, [supplier, ...financial], { input: event.payload });
       expectNotDisclosed(supplierRows.inApp, [buyer, ...financial], { input: event.payload });
     }
@@ -271,11 +311,16 @@ describe('preferences decide who is told', () => {
       );
     }
     expect(supplierRows.resolutions.map(({ userId }) => userId).sort()).toEqual(
-      [seller, globalOnly, otherTenantOnly].sort(),
+      [seller, mutedSeller, globalOnly, otherTenantOnly].sort(),
     );
     for (const row of supplierRows.resolutions) expect(row.emailSnapshot).toBeNull();
     expect(buyerRows.emailDeliveries).toHaveLength(3);
-    expect(supplierRows.emailDeliveries).toHaveLength(3);
+    expect(supplierRows.emailDeliveries).toHaveLength(4);
+    for (const rows of [buyerRows, supplierRows]) {
+      expect(rows.attempts.map(({ deliveryId }) => deliveryId).sort()).toEqual(
+        rows.inApp.map(({ deliveryId }) => deliveryId).sort(),
+      );
+    }
     for (const email of buyerRows.emailDeliveries) {
       expect(email).toMatchObject({
         status: 'SUPPRESSED',
@@ -292,7 +337,6 @@ describe('preferences decide who is told', () => {
   const cases = [
     orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
-    { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     ...returnDecisions,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },

@@ -1466,13 +1466,35 @@ export const ORDER_DISPUTE_RESOLVED_RULE: NotificationRule<
   template: { ...orderDisputeResolvedTemplate, key: 'order.dispute-resolved.in-app' },
 };
 
-export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
+const orderFailure = {
   ...buyerOrderRule,
-  ruleKey: 'order.failed',
   eventName: 'ORDER_FAILED',
+  eventVersion: 1,
   payloadSchema: orderFailurePayload,
-  severity: 'WARNING',
+  sourceIdentity: orderSourceIdentity,
   dedupeBucket: () => 'failed',
+} as const;
+
+export const ORDER_FAILED_SUPPLIER_RULE: AdditionalRecipient<z.infer<typeof orderFailurePayload>> =
+  {
+    ...orderFailure,
+    ...supplierReceipt,
+    ruleKey: 'order.failed-supplier',
+    severity: 'WARNING',
+    recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+    template: {
+      ...orderTemplate,
+      key: 'order.failed-supplier.in-app',
+      title: 'ادامهٔ سفارش قطعات امکان‌پذیر نیست',
+      body: 'این سفارش را آماده یا ارسال نکنید. جزئیات را در صفحه سفارش ببینید.',
+    },
+  };
+
+export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
+  ...orderFailure,
+  ruleKey: 'order.failed',
+  additionalRecipient: ORDER_FAILED_SUPPLIER_RULE,
+  severity: 'WARNING',
   template: {
     ...orderTemplate,
     key: 'order.failed.in-app',
