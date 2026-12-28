@@ -19,9 +19,12 @@ const databases = services.map(({ service }) => 'rasta_' + service.replaceAll('-
 const dumps = databases.map((database) => ({ database, bytes: 42, sha256: hash(database) }));
 const manifest = JSON.stringify({ profileDigest: source, dumps }, null, 2) + '\n';
 const revision = 'f'.repeat(40);
+const targetDigest = hash(
+  JSON.stringify([profile.provinceId, [...profile.modules, 'rewards'].sort()]),
+);
 const candidate = {
   pin: hash('candidate'),
-  profileDigest: hash(JSON.stringify([profile.provinceId, [...profile.modules, 'rewards'].sort()])),
+  profileDigest: targetDigest,
   revision,
 };
 const previous = {
@@ -160,6 +163,10 @@ it.each([
   expect(result.compareCandidatePin(candidate.pin)).toBe('match');
   expect(result.compareCandidatePin(previous.pin)).toBe('mismatch');
   expect(result.compareCandidatePin(hash('same revision, different artifact'))).toBe('mismatch');
+  expect(result.compareCandidateProfileDigest(targetDigest)).toBe('match');
+  for (const other of [source, candidate.pin, previous.pin, hash('another target')]) {
+    expect(result.compareCandidateProfileDigest(other)).toBe('mismatch');
+  }
   for (const invalid of [
     revision,
     candidate.pin.toUpperCase(),
@@ -169,15 +176,17 @@ it.each([
     candidate.pin + '\n',
   ]) {
     expect(result.compareCandidatePin(invalid)).toBe('invalid');
+    expect(result.compareCandidateProfileDigest(invalid)).toBe('invalid');
   }
   expect(JSON.stringify(result)).not.toContain(recovery.pin);
   expect(JSON.stringify(result)).not.toContain(candidate.pin);
+  expect(JSON.stringify(result)).not.toContain(candidate.profileDigest);
 });
 
 it.each([
   { kind: 'rejection', evidence: province },
   { kind: 'planned rollback', evidence: planned },
-])('withholds both pin checks for a $kind until all evidence passes', ({ evidence }) => {
+])('withholds pin and profile checks for a $kind until all evidence passes', ({ evidence }) => {
   const text = writeReport(evidence);
   const inspect = (raw: string, digest = hash(manifest), profile = source) =>
     inspectDrillDetails(raw, digest, profile, services);
@@ -187,6 +196,8 @@ it.each([
     inspect(text.replace(previous.pin, revision)),
     inspect(text.replace(candidate.pin, candidate.pin.toUpperCase())),
     inspect(text.replace(candidate.pin, previous.pin)),
+    inspect(text.replace(candidate.profileDigest, source)),
+    inspect(text.replace(candidate.profileDigest, candidate.profileDigest.toUpperCase())),
     inspect(JSON.stringify({ ...report, province: evidence, cleanup: { passed: false } })),
     inspect(writeReport({ ...evidence, databases: [] })),
     inspect(writeReport({ ...evidence, recovery: { ...evidence.recovery, databases: [] } })),
@@ -199,6 +210,7 @@ it.each([
   ]) {
     expect(result).not.toHaveProperty('comparePreviousPin');
     expect(result).not.toHaveProperty('compareCandidatePin');
+    expect(result).not.toHaveProperty('compareCandidateProfileDigest');
   }
 });
 
@@ -418,6 +430,9 @@ const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
 const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
 const replacedPin = 'شناسهٔ مورد انتظار ساخت جایگزین‌شده';
 const rejectedPin = 'شناسهٔ مورد انتظار ساخت ردشده';
+const expectedProfile = 'اثر انگشت مورد انتظار نمایهٔ مقصد';
+const profilePending = /اثر انگشت نمایهٔ مقصد هنوز بررسی نشده است/;
+const profileMatched = /با اثر انگشت نمایهٔ مقصد هم‌خوان است/;
 const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
 const replacedMatched = /شناسهٔ ساخت جایگزین‌شده با شناسهٔ مورد انتظار هم‌خوان است/;
 const rejectedMatched = /شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/;
@@ -677,6 +692,96 @@ it.each([
   },
 );
 
+const candidateCases = [
+  {
+    evidence: planned,
+    slot: 'replaced',
+    label: replacedPin,
+    matched: replacedMatched,
+    outcome: plannedRollback,
+  },
+  {
+    evidence: province,
+    slot: 'rejected',
+    label: rejectedPin,
+    matched: rejectedMatched,
+    outcome: matching,
+  },
+];
+
+it.each(candidateCases)(
+  'checks the $slot profile independently even when both builds match',
+  async ({ evidence, slot, label, matched, outcome }) => {
+    const { input, container } = open();
+    select(input, file(manifest));
+    const picker = await screen.findByLabelText(reportLabel);
+    select(picker, file(writeReport(evidence)));
+    const target = await screen.findByRole('textbox', { name: expectedProfile });
+    expect(target).toHaveValue('');
+    expect(target).toHaveAttribute('dir', 'ltr');
+    expect(target).toHaveAttribute('autocomplete', 'off');
+    expect(target).toHaveAccessibleDescription(/targetDigest.*مستقل از گزارش تمرین/);
+    fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+    fireEvent.change(screen.getByLabelText(label), { target: { value: candidate.pin } });
+    expect(screen.getByText(profilePending)).toBeVisible();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+
+    fireEvent.change(target, { target: { value: targetDigest.toUpperCase() } });
+    expect(target).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /اثر انگشت نمایهٔ مقصد باید دقیقاً ۶۴ نویسه/,
+    );
+    expect(screen.queryByText(outcome)).toBeNull();
+    fireEvent.change(target, { target: { value: targetDigest } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(outcome)).toBeVisible();
+    expect(screen.getByText(profileMatched)).toHaveTextContent(
+      /تمرین آفلاین.*بازیابی در محیط عملیاتی را تأیید نمی‌کند/,
+    );
+    expect(screen.queryByText(profilePending)).toBeNull();
+    expect(container.innerHTML).not.toContain(targetDigest);
+
+    const other = hash('another candidate profile for the same build pins');
+    const changed = { ...previous, [slot]: { ...candidate, profileDigest: other } };
+    select(picker, file(writeReport({ ...evidence, recovery: changed })));
+    expect(screen.queryByText(profileMatched)).toBeNull();
+    const next = await screen.findByLabelText(expectedProfile);
+    expect(next).toHaveValue('');
+    expect(screen.getByText(profilePending)).toBeVisible();
+    fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+    fireEvent.change(screen.getByLabelText(label), { target: { value: candidate.pin } });
+    fireEvent.change(next, { target: { value: targetDigest } });
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /اثر انگشت نمایهٔ مقصد.*در گزارش هم‌خوان نیست/,
+    );
+    expect(screen.queryByText(outcome)).toBeNull();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+    expect(screen.getByText(pinMatched)).toBeVisible();
+    expect(screen.getByText(matched)).toBeVisible();
+    expect(container.innerHTML).not.toContain(targetDigest);
+    expect(container.innerHTML).not.toContain(other);
+    fireEvent.change(next, { target: { value: '' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(profilePending)).toBeVisible();
+  },
+);
+
+it.each(candidateCases)(
+  'withholds comparisons when the $slot profile is missing',
+  async ({ evidence, slot, label, outcome }) => {
+    const { input } = open();
+    select(input, file(manifest));
+    const picker = await screen.findByLabelText(reportLabel);
+    const missing = { ...previous, [slot]: { pin: candidate.pin, revision } };
+    select(picker, file(writeReport({ ...evidence, recovery: missing })));
+    expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+    expect(screen.queryByText(outcome)).toBeNull();
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByLabelText(label)).toBeNull();
+  },
+);
+
 it('clears both checks when another report rejects a different build of the same revision', async () => {
   const { input } = open();
   select(input, file(manifest));
@@ -790,6 +895,8 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
   expect(screen.getByText(pinMatched)).toBeVisible();
   expect(screen.getByText(rejectedMatched)).toBeVisible();
+  fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+  expect(screen.getByText(profileMatched)).toBeVisible();
   let resolve!: (value: string) => void;
   const slow = {
     size: raw.length,
@@ -804,12 +911,15 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
   expect(screen.queryByText(rejectedMatched)).toBeNull();
   expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(screen.queryByLabelText(expectedProfile)).toBeNull();
   select(picker, file(withProvince({ databases: [] })));
   await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
   await act(async () => resolve(raw));
   expect(screen.getByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeVisible();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
   expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+  expect(screen.queryByLabelText(expectedProfile)).toBeNull();
   select(picker, slow);
   fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
   await act(async () => resolve(raw));
@@ -823,11 +933,16 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
   expect(screen.getByText(pinMatched)).toBeVisible();
   expect(screen.getByText(rejectedMatched)).toBeVisible();
+  expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
+  fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+  expect(screen.getByText(profileMatched)).toBeVisible();
   rerender(<ProvinceBackup source={hash('new profile')} services={services} />);
   expect(screen.queryByText(pinMatched)).toBeNull();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
   expect(screen.queryByText(rejectedMatched)).toBeNull();
   expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(screen.queryByLabelText(expectedProfile)).toBeNull();
   expect(screen.queryByText(matching)).toBeNull();
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
 });

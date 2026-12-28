@@ -330,6 +330,8 @@ describe('restore evidence for the active province', () => {
   const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
   const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
   const pinMismatch = /شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/;
+  const expectedProfile = 'اثر انگشت مورد انتظار نمایهٔ مقصد';
+  const profileMatched = /اثر انگشت نمایهٔ ساخت ردشده با اثر انگشت نمایهٔ مقصد هم‌خوان است/;
 
   // jsdom supplies Crypto but may omit SubtleCrypto. Leave all other globals intact.
   const originalSubtle = Object.getOwnPropertyDescriptor(crypto, 'subtle');
@@ -466,6 +468,10 @@ describe('restore evidence for the active province', () => {
       target: { value: recovery.pin },
     });
     expect(screen.getByText(pinMatched)).toBeVisible();
+    fireEvent.change(screen.getByLabelText(expectedProfile), {
+      target: { value: recovery.rejected.profileDigest },
+    });
+    expect(screen.getByText(profileMatched)).toBeVisible();
 
     const changed = manifest + '\n';
     const next = delayedFile(changed);
@@ -474,12 +480,15 @@ describe('restore evidence for the active province', () => {
     expect(screen.queryByText(matched)).toBeNull();
     expect(screen.queryByText(pinMatched)).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
     expect(screen.queryByLabelText(reportPicker)).toBeNull();
     await next.finish();
     await screen.findByLabelText(reportPicker);
     importReport();
     await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/);
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
 
     const rebuilt = { ...recovery, dumpManifestSha256: hash(changed), pin: hash('new build') };
     importReport({ recovery: rebuilt });
@@ -489,10 +498,16 @@ describe('restore evidence for the active province', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(pinMismatch);
     fireEvent.change(field, { target: { value: rebuilt.pin } });
     expect(screen.getByText(pinMatched)).toBeVisible();
+    const target = screen.getByLabelText(expectedProfile);
+    expect(target).toHaveValue('');
+    fireEvent.change(target, { target: { value: rebuilt.rejected.profileDigest } });
+    expect(screen.getByText(profileMatched)).toBeVisible();
 
     replace(replaceRestore, file(inventory.replace(databases[0], 'another-service')));
     expect(screen.queryByText(pinMatched)).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
     await screen.findByText(/دو فهرست معتبر/);
     expect(screen.queryByLabelText(reportPicker)).toBeNull();
     replace(replaceRestore, file(inventory));
@@ -500,6 +515,8 @@ describe('restore evidence for the active province', () => {
     expect(screen.queryByText(matched)).toBeNull();
     importReport({ recovery: rebuilt });
     expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
+    expect(screen.queryByText(profileMatched)).toBeNull();
   });
 
   it('cannot restore a late report or bind a byte-mismatched backup after replacing the restore list', async () => {

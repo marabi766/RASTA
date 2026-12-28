@@ -137,11 +137,12 @@ const report = z.union([successful, checkpoint, failure]);
 
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
-type PinCheck = (expected: string) => PinComparison;
+type DigestCheck = (expected: string) => PinComparison;
 export type MatchedDrill = {
   kind: 'planned' | 'misrouted' | 'exposed' | '503';
-  comparePreviousPin: PinCheck;
-  compareCandidatePin: PinCheck;
+  comparePreviousPin: DigestCheck;
+  compareCandidatePin: DigestCheck;
+  compareCandidateProfileDigest: DigestCheck;
 };
 export type DrillInspection =
   | MatchedDrill
@@ -153,11 +154,11 @@ export type DrillInspection =
     };
 export type Evidence = DrillInspection['kind'];
 
-// Keep both report pins out of the view. A revision can identify several builds.
-function pinCheck(pin: string): PinCheck {
+// Expose comparisons only. Neither build pins nor the target digest should prefill the view.
+function digestCheck(digest: string): DigestCheck {
   return (expected) => {
     if (!sha256.safeParse(expected).success) return 'invalid';
-    return expected === pin ? 'match' : 'mismatch';
+    return expected === digest ? 'match' : 'mismatch';
   };
 }
 
@@ -237,8 +238,9 @@ export function inspectDrillDetails(
     if (missing.length || missingOwners.length)
       return { kind: 'incomplete', missing, missingOwners };
     const checks = {
-      comparePreviousPin: pinCheck(recovery.pin),
-      compareCandidatePin: pinCheck(candidate.pin),
+      comparePreviousPin: digestCheck(recovery.pin),
+      compareCandidatePin: digestCheck(candidate.pin),
+      compareCandidateProfileDigest: digestCheck(candidate.profileDigest),
     };
     if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', ...checks };
     if (!('failedRoute' in province)) return { kind: 'planned', ...checks };

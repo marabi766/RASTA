@@ -27,12 +27,22 @@ const replacements = [
   { keep: 'dumps', label: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', label: 'جایگزینی فهرست پشتیبان' },
 ] as const;
-const pinRoles = ['previous', 'candidate'] as const;
-type PinRole = (typeof pinRoles)[number];
+type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
+type ComparisonField = {
+  key: ComparisonKey;
+  label: string;
+  hint: string;
+  subject: string;
+  match: string;
+  mismatch: string;
+};
 type ReportResult =
   | { kind: 'reading' }
   | Exclude<DrillInspection, MatchedDrill>
-  | (MatchedDrill & { selection: number; comparisons: Record<PinRole, PinComparison | null> });
+  | (MatchedDrill & {
+      selection: number;
+      comparisons: Partial<Record<ComparisonKey, PinComparison | null>>;
+    });
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
@@ -61,11 +71,27 @@ const messages: Record<Evidence | 'reading', string> = {
   '503': rejectionEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
 };
 
-function pinError(label: string, comparison: PinComparison | null): string | undefined {
+function buildPinField(
+  key: 'comparePreviousPin' | 'compareCandidatePin',
+  label: string,
+): ComparisonField {
+  return {
+    key,
+    label: `شناسهٔ مورد انتظار ${label}`,
+    hint: `اثر انگشت ۶۴ کاراکتری ${label} را از گزارش معتبر همان ساخت وارد کنید.`,
+    subject: `شناسهٔ ${label}`,
+    match: `شناسهٔ ${label} با شناسهٔ مورد انتظار هم‌خوان است.`,
+    mismatch: `شناسهٔ مورد انتظار با شناسهٔ ${label} در گزارش هم‌خوان نیست. سوابق ساخت و گزارش تمرین را بررسی کنید.`,
+  };
+}
+
+function comparisonError(
+  field: ComparisonField,
+  comparison: PinComparison | null,
+): string | undefined {
   if (comparison === 'invalid')
-    return `شناسهٔ ${label} باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.`;
-  if (comparison === 'mismatch')
-    return `شناسهٔ مورد انتظار با شناسهٔ ${label} در گزارش هم‌خوان نیست. سوابق ساخت و گزارش تمرین را بررسی کنید.`;
+    return `${field.subject} باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.`;
+  if (comparison === 'mismatch') return field.mismatch;
   return undefined;
 }
 
@@ -193,26 +219,33 @@ function BackupView({ services, source }: Props): ReactElement {
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
   const build = evidence && 'selection' in evidence ? evidence : null;
-  const pinLabels = {
-    previous: 'ساخت قبلی',
-    candidate: build?.kind === 'planned' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده',
-  };
-  const pins = build
-    ? pinRoles.map((role) => {
-        const label = pinLabels[role];
-        const comparison = build.comparisons[role];
-        return { role, label, comparison, error: pinError(label, comparison) };
+  const candidateLabel = build?.kind === 'planned' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده';
+  const fields: ComparisonField[] = [
+    buildPinField('comparePreviousPin', 'ساخت قبلی'),
+    buildPinField('compareCandidatePin', candidateLabel),
+    {
+      key: 'compareCandidateProfileDigest',
+      label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
+      hint: 'مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصدِ طرح تأییدشده، مستقل از گزارش تمرین، وارد کنید.',
+      subject: 'اثر انگشت نمایهٔ مقصد',
+      match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
+      mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
+    },
+  ];
+  const checks = build
+    ? fields.map((field) => {
+        const comparison = build.comparisons[field.key] ?? null;
+        return { ...field, comparison, error: comparisonError(field, comparison) };
       })
     : [];
-  const matches = pins.filter(({ comparison }) => comparison === 'match');
+  const matches = checks.filter(({ comparison }) => comparison === 'match');
 
-  function comparePin(role: PinRole, value: string): void {
+  function compare(key: ComparisonKey, value: string): void {
     if (!build || build.selection !== ticket.current) return;
-    const compare = role === 'previous' ? build.comparePreviousPin : build.compareCandidatePin;
-    const comparison = value ? compare(value) : null;
+    const comparison = value ? build[key](value) : null;
     setEvidence((current) =>
       current && 'selection' in current && current.selection === build.selection
-        ? { ...current, comparisons: { ...current.comparisons, [role]: comparison } }
+        ? { ...current, comparisons: { ...current.comparisons, [key]: comparison } }
         : current,
     );
   }
@@ -258,7 +291,7 @@ function BackupView({ services, source }: Props): ReactElement {
       const inspection = inspectDrillDetails(raw, coverage.manifestHash, source, services);
       setEvidence(
         'comparePreviousPin' in inspection
-          ? { ...inspection, selection: current, comparisons: { previous: null, candidate: null } }
+          ? { ...inspection, selection: current, comparisons: {} }
           : inspection,
       );
     } catch {
@@ -326,8 +359,8 @@ function BackupView({ services, source }: Props): ReactElement {
               {!pair.targets && 'فهرست پشتیبان در این صفحه نگه داشته شد. '}
               {!pair.dumps && 'فهرست بازیابی در این صفحه نگه داشته شد. '}
               با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای
-              بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت را دوباره
-              بسنجید.
+              بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت و اثر انگشت
+              نمایهٔ مقصد را دوباره بسنجید.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               {replacements.map(({ keep, label }) => {
@@ -387,16 +420,11 @@ function BackupView({ services, source }: Props): ReactElement {
             {build && (
               <div key={build.selection} className="space-y-3">
                 <p className="text-content-muted">
-                  شناسهٔ هر ساخت جداگانه و فقط در همین مرورگر بررسی می‌شود. از یک نسخهٔ کد می‌توان
-                  چند خروجی متفاوت ساخت.
+                  شناسهٔ هر ساخت و اثر انگشت نمایهٔ مقصد جداگانه و فقط در همین مرورگر بررسی می‌شوند.
+                  از یک نسخهٔ کد می‌توان چند خروجی متفاوت ساخت.
                 </p>
-                {pins.map(({ role, label, error }) => (
-                  <Field
-                    key={role}
-                    label={`شناسهٔ مورد انتظار ${label}`}
-                    hint={`اثر انگشت ۶۴ کاراکتری ${label} را از گزارش معتبر همان ساخت وارد کنید.`}
-                    error={error}
-                  >
+                {checks.map(({ key, label, hint, error }) => (
+                  <Field key={key} label={label} hint={hint} error={error}>
                     {(field) => (
                       <input
                         {...field}
@@ -406,7 +434,7 @@ function BackupView({ services, source }: Props): ReactElement {
                         autoCapitalize="none"
                         autoCorrect="off"
                         spellCheck={false}
-                        onChange={(event) => comparePin(role, event.currentTarget.value)}
+                        onChange={(event) => compare(key, event.currentTarget.value)}
                       />
                     )}
                   </Field>
@@ -414,7 +442,7 @@ function BackupView({ services, source }: Props): ReactElement {
               </div>
             )}
             <div role="status" aria-atomic="true" className="space-y-1 break-words">
-              {evidence && !pins.some(({ error }) => error) && (
+              {evidence && !checks.some(({ error }) => error) && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
                     ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
@@ -439,16 +467,13 @@ function BackupView({ services, source }: Props): ReactElement {
                   <li>پس از موفقیت تمرین و پاک‌سازی، گزارش نهایی جدید را انتخاب کنید.</li>
                 </ol>
               )}
-              {pins.map(({ role, label, comparison }) =>
-                comparison === null ? <p key={role}>شناسهٔ {label} هنوز بررسی نشده است.</p> : null,
+              {checks.map(({ key, subject, comparison }) =>
+                comparison === null ? <p key={key}>{subject} هنوز بررسی نشده است.</p> : null,
               )}
               {matches.length > 0 && (
                 <p>
-                  {matches
-                    .map(({ label }) => `شناسهٔ ${label} با شناسهٔ مورد انتظار هم‌خوان است.`)
-                    .join(' ')}{' '}
-                  این تطبیق فقط به تمرین آفلاین مربوط است و بازیابی در محیط عملیاتی را تأیید
-                  نمی‌کند.
+                  {matches.map(({ match }) => match).join(' ')} این تطبیق فقط به تمرین آفلاین مربوط
+                  است و بازیابی در محیط عملیاتی را تأیید نمی‌کند.
                 </p>
               )}
               {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
