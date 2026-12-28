@@ -75,7 +75,8 @@ const reversalComparisonSeconds = 5 * 60;
 const comparisonReference = z.object({ sealed: z.string() });
 const reversalSnapshot = z.strictObject({ reversal: purchaseReversal, padding: z.string() });
 // A signed GET parameter is readable. Hide both the evidence and its variable length.
-const snapshotWidth = JSON.stringify({ status: 'PARTIALLY_APPLIED', hasPendingCase: false }).length;
+const longestReversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: false };
+const snapshotWidth = JSON.stringify(longestReversal).length;
 
 function signReversal(
   session: WebSession,
@@ -159,19 +160,27 @@ function validOutstandingPoints(count: number | undefined, points: number | unde
   );
 }
 
-const evaluationFields = z.strictObject({
-  evaluation: z.enum(['NO_RULE', 'EVALUATED']),
-  outstandingRuleCount: positiveCount.optional(),
-});
-const evaluationLink = evaluationFields.extend({ sealedPoints: z.string().optional() });
-const reservedTotal = positiveCount;
-const evaluationNotice = evaluationFields
-  .extend({ outstandingPoints: reservedTotal.optional() })
+const evaluationLink = z.strictObject({ sealed: z.string() });
+const evaluationNotice = z
+  .strictObject({
+    evaluation: z.enum(['NO_RULE', 'EVALUATED']),
+    outstandingRuleCount: positiveCount.optional(),
+    outstandingPoints: positiveCount.optional(),
+    reversal: appliedReversal.optional(),
+  })
   .refine(
-    ({ evaluation, outstandingRuleCount, outstandingPoints }) =>
+    ({ evaluation, outstandingRuleCount, outstandingPoints, reversal }) =>
       (evaluation === 'EVALUATED' || outstandingRuleCount === undefined) &&
+      (reversal === undefined || outstandingRuleCount !== undefined) &&
       validOutstandingPoints(outstandingRuleCount, outstandingPoints),
   );
+// Even the presence of a refund or reserved total must stay out of the redirect length.
+const evaluationWidth = JSON.stringify({
+  evaluation: 'EVALUATED',
+  outstandingRuleCount: Number.MAX_SAFE_INTEGER,
+  outstandingPoints: Number.MAX_SAFE_INTEGER,
+  reversal: longestReversal,
+}).length;
 
 function purchaseToken(session: WebSession, grantId: string, purpose: string): string {
   return signPayload(session, purpose, { grantId }, purchaseLinkSeconds);
@@ -998,15 +1007,15 @@ export function readPurchaseEvaluation(
   session: WebSession,
   token: unknown,
 ): z.infer<typeof evaluationNotice> | undefined {
-  if (!token || !rewardOwner(session)) return undefined;
+  const owner = rewardOwner(session);
+  if (!token || !owner) return undefined;
   const link = verifyPayload(session, evaluationPurpose, token, evaluationLink);
   if (!link) return undefined;
-  const { sealedPoints, ...notice } = link;
-  const outstandingPoints =
-    sealedPoints === undefined
-      ? undefined
-      : open(sealedPoints, webServerEnv().WEB_SESSION_SECRET, reservedTotal);
-  return evaluationNotice.safeParse({ ...notice, outstandingPoints }).data;
+  return open(
+    link.sealed,
+    webServerEnv().WEB_SESSION_SECRET,
+    z.strictObject({ actor: owner.userId, notice: evaluationNotice, padding: z.string() }),
+  )?.notice;
 }
 
 type PurchaseMatch = { detail: string } | { evaluation: string };
@@ -1468,7 +1477,7 @@ async function resolvePurchaseLookup(
     idempotency: 'NONE',
     body,
     schema: z.union([
-      // Validate reversal evidence only on a match. Detail re-reads it using the signed grant ID.
+      // Posted grants re-read the reversal in detail. A reservation has no grant to open.
       z.strictObject({ ...owner, grantId: grantCursor, reversal: purchaseReversal.optional() }),
       z.object({ ...owner, grantId: z.null() }).strict(),
       evaluationNotice.safeExtend({ ...owner, grantId: z.null() }),
@@ -1480,19 +1489,12 @@ async function resolvePurchaseLookup(
   if (reply.data.grantId !== null)
     return { detail: purchaseToken(session, reply.data.grantId, purpose) };
   if (!('evaluation' in reply.data)) return { kind: 'missing' };
-  // The redirect is signed but readable. Seal the total and omit all identifiers.
-  const { evaluation, outstandingRuleCount, outstandingPoints } = reply.data;
-  const sealedPoints =
-    outstandingPoints === undefined
-      ? undefined
-      : seal(outstandingPoints, webServerEnv().WEB_SESSION_SECRET);
+  const { evaluation, outstandingRuleCount, outstandingPoints, reversal, userId } = reply.data;
+  const notice = { evaluation, outstandingRuleCount, outstandingPoints, reversal };
+  const padding = ' '.repeat(evaluationWidth - JSON.stringify(notice).length);
+  const sealed = seal({ actor: userId, notice, padding }, webServerEnv().WEB_SESSION_SECRET);
   return {
-    evaluation: signPayload(
-      session,
-      evaluationPurpose,
-      { evaluation, outstandingRuleCount, sealedPoints },
-      evaluationSeconds,
-    ),
+    evaluation: signPayload(session, evaluationPurpose, { sealed }, evaluationSeconds),
   };
 }
 

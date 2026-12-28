@@ -6,7 +6,11 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
-import { purchaseStatementsEnabled, readPurchaseHistory } from '@/server/rewards';
+import {
+  purchaseStatementsEnabled,
+  readPurchaseEvaluation,
+  readPurchaseHistory,
+} from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
@@ -679,15 +683,36 @@ it('keeps the statement without inventing a grant on a private miss', async () =
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it('opens a pending evaluation without exposing reserved points or claiming an award', async () => {
+it('retries malformed reservation evidence and opens only the confirmed refund notice', async () => {
   await showFirst();
-  reply({
-    ...owner,
-    grantId: null,
+  const notice = {
     evaluation: 'EVALUATED',
     outstandingRuleCount: 2,
-    outstandingPoints: 20,
-  });
+    reversal: { status: 'APPLIED', hasPendingCase: false },
+  };
+  const reservation = { ...owner, grantId: null, ...notice };
+  reply({ ...reservation, reversal: { ...notice.reversal, reversalId: 'private-refund' } });
+  fireEvent.click(screen.getByText(awards));
+  const retry = await screen.findByText('تلاش دوباره برای جزئیات پاداش');
+  expect(mockPush).not.toHaveBeenCalled();
+  expect(document.body.innerHTML).not.toContain('private-refund');
+  reply(reservation);
+  fireEvent.click(retry);
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
+  expect(readPurchaseEvaluation(member(), url.searchParams.get('evaluation'))).toEqual(notice);
+  expect(url.searchParams.has('detail')).toBe(false);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  for (const [call] of gateway.mock.calls.slice(1)) {
+    expect(call).toMatchObject({ method: 'POST', path: lookupPath, body: { orderId } });
+    expect(call.idempotencyKey).toBeUndefined();
+  }
+});
+
+it('opens a pending evaluation without exposing reserved points or claiming an award', async () => {
+  await showFirst();
+  const notice = { evaluation: 'EVALUATED', outstandingRuleCount: 2, outstandingPoints: 20 };
+  reply({ ...owner, grantId: null, ...notice });
   fireEvent.click(screen.getByText(awards));
   await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
   const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
@@ -699,12 +724,8 @@ it('opens a pending evaluation without exposing reserved points or claiming an a
   });
   expect(
     JSON.parse(Buffer.from(params.evaluation!.split('.')[0]!, 'base64url').toString()),
-  ).toEqual({
-    evaluation: 'EVALUATED',
-    outstandingRuleCount: 2,
-    sealedPoints: expect.any(String),
-    exp: expect.any(Number),
-  });
+  ).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+  expect(readPurchaseEvaluation(member(), params.evaluation)).toEqual(notice);
   expect(gateway).toHaveBeenCalledTimes(2);
   expect(gateway.mock.calls[1]![0].path).toBe(lookupPath);
 });
