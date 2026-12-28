@@ -531,25 +531,87 @@ it('pages only owned refunded reservations and keeps the cursor when a grant pos
           });
         }
 
+        async function post(
+          sourceReference: string,
+          ruleId: string,
+          grantedAt = at,
+        ): Promise<string> {
+          const id = 'RWD_' + ulid();
+          await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
+          await tx.reward.create({
+            data: {
+              ...member,
+              id,
+              ruleId,
+              sourceReference,
+              triggerEvent,
+              points: 7,
+              periodKey: '2026-01',
+              occurredAt: at,
+              grantedAt,
+            },
+          });
+          await tx.rewardBalance.updateMany({
+            where: member,
+            data: { totalPoints: { increment: 7 } },
+          });
+          await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+          return id;
+        }
+
         // The first of two grants removes the whole purchase, even mid-page.
-        await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
-        await tx.reward.create({
-          data: {
-            ...member,
-            id: 'RWD_' + ulid(),
-            ruleId: ruleIds[0]!,
-            sourceReference: newer,
-            triggerEvent,
-            points: 7,
-            periodKey: '2026-01',
-            occurredAt: at,
-            grantedAt: at,
-          },
-        });
-        await tx.rewardBalance.updateMany({ where: member, data: { totalPoints: 7 } });
-        await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+        const posted = (cursor?: string) => history.listPostedPurchaseReversals(1, cursor);
+        expect(await posted()).toEqual({ ...member, items: [] });
+        const anchor = await post(newer, ruleIds[0]!);
         expect(await page(first.nextCursor)).toEqual(last);
         expect(await page()).toEqual(last);
+        const tail = await post(older, ruleIds[0]!);
+        expect(await page()).toEqual({ ...member, items: [] });
+
+        const item = (grantId: string, ...siblings: string[]) => ({
+          grantId,
+          reversal: summary.reversal,
+          grants: [grantId, ...siblings].map((id) => ({
+            grantId: id,
+            points: 7,
+            compensationPoints: null,
+          })),
+        });
+        // Both evaluations have the same timestamp. A later sibling changes
+        // the detail anchor, but must not duplicate or move its purchase.
+        const head = await posted();
+        expect(head).toStrictEqual({
+          ...member,
+          items: [item(anchor)],
+          nextCursor: expect.any(String),
+        });
+        expect(await posted()).toStrictEqual(head);
+        const sibling = await post(newer, ruleIds[1]!, new Date(at.getTime() + 1000));
+        const updated = await posted();
+        expect(updated).toStrictEqual({ ...head, items: [item(sibling, anchor)] });
+        const second = { ...member, items: [item(tail)] };
+        expect(await posted(head.nextCursor)).toStrictEqual(second);
+        expect(await posted(updated.nextCursor)).toStrictEqual(second);
+        const detail = await history.myPurchase(updated.items[0]!.grantId);
+        expect(detail).toMatchObject({ ...member, grossPoints: 14, reversal: summary.reversal });
+        expect(detail.grants.map(({ id }) => id)).toEqual([sibling, anchor]);
+        expect(await history.myPurchase(anchor)).toEqual(detail);
+        expect((await history.myPurchase(tail)).grants.map(({ id }) => id)).toEqual([tail]);
+
+        for (const other of [
+          { ...member, userId: fixtureId('USR') },
+          { ...member, organizationId: org.b },
+        ]) {
+          await asActor({ ...other, subject: fixtureId('SUB') }, async () => {
+            expect(await posted()).toStrictEqual({ ...other, items: [] });
+            await expect(posted(head.nextCursor)).rejects.toMatchObject({
+              code: 'VALIDATION_FAILED',
+            });
+            await expect(history.myPurchase(sibling)).rejects.toMatchObject({
+              code: 'VALIDATION_FAILED',
+            });
+          });
+        }
       }),
     );
   } finally {

@@ -2597,6 +2597,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/me'),
       await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
       await admin.get(root + '/me/purchase/reversals/unposted'),
+      await admin.get(root + '/me/purchase/reversals/posted'),
       await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
       await admin
         .post(root + '/me/purchase/reversals')
@@ -3544,50 +3545,150 @@ describe('reward module selection', () => {
       expect(run).not.toHaveBeenCalled();
     });
 
-    it('denies mixed owner evidence including a foreign lookahead row', async () => {
+    const postedPath = reversalsPath + '/posted';
+    const postedRow = { ...unpostedRow, grants: [reversedGrant] };
+
+    it('pages posted purchases with all sibling grants, including a partial refund without offsets', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue, run } = harness;
+      const grants = [
+        { grantId: rewardId(4), points: 6, compensationPoints: null },
+        { grantId: rewardId(3), points: 5, compensationPoints: null },
+      ];
+      const head = {
+        ...postedRow,
+        sourceReference: 'ORD_' + '2'.repeat(26),
+        fullyReversed: false,
+        hasPendingCase: true,
+        grants: grants.map((grant) => ({
+          ...grant,
+          reversalId,
+          grossMinor: credit,
+          reason: 'private',
+        })),
+      };
+      const read = () => api('driver').get(postedPath).query({ limit: 1 });
+      tx.$queryRaw.mockResolvedValue([head, postedRow]);
+      const first = await read().expect(200);
+      expect(first.headers['cache-control']).toBe('private, no-store');
+      expect(first.body).toStrictEqual({
+        ...owner,
+        items: [
+          {
+            grantId: rewardId(4),
+            grants,
+            reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+          },
+        ],
+        nextCursor: expect.stringMatching(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/),
+      });
+      await read().expect(200, first.body);
+      const sql = tx.$queryRaw.mock.calls[0]?.[0];
+      expect(sql.sql).toContain('ORDER BY e.evaluated_at DESC, e.source_reference DESC');
+      expect(sql.values).toEqual(expect.arrayContaining([owner.organizationId, owner.userId]));
+      expect(sql.values.at(-1)).toBe(2);
+      const cursor: string = first.body.nextCursor;
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue([
+        {
+          ...frozenSource,
+          sourceReference: head.sourceReference,
+          evaluatedAt: at,
+          ruleIds: head.ruleIds,
+        },
+      ]);
+      await api('driver').get(unpostedPath).query({ cursor }).expect(400);
+      await api('operator').get(postedPath).query({ cursor }).expect(400);
+      tx.$queryRaw.mockResolvedValue([postedRow]);
+      const tail = await read().query({ cursor }).expect(200);
+      expect(tail.body).toStrictEqual({
+        ...owner,
+        items: [
+          {
+            grantId,
+            grants: [{ grantId, points: 15, compensationPoints: -15 }],
+            reversal: { status: 'APPLIED', hasPendingCase: false },
+          },
+        ],
+      });
+      expect(tx.$queryRaw.mock.calls[2]?.[0].values.slice(-3)).toEqual([
+        at,
+        head.sourceReference,
+        2,
+      ]);
+      expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed or duplicate grant evidence even on the next posted purchase', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;
-      for (const rows of [
-        [{ ...unpostedRow, userId: 'USR_peer' }],
-        [unpostedRow, { ...unpostedRow, organizationId: tenantB }],
-        [{ ...unpostedRow, fullyReversed: null }],
+      for (const grants of [
+        [],
+        [reversedGrant, reversedGrant],
+        [{ ...reversedGrant, grantId: reversalId }],
+        [{ ...reversedGrant, points: 0 }],
+        [{ ...reversedGrant, compensationPoints: 0 }],
+        [{ ...reversedGrant, compensationPoints: -16 }],
       ]) {
-        tx.$queryRaw.mockResolvedValueOnce(rows);
-        await api('driver').get(unpostedPath).query({ limit: 1 }).expect(403);
+        tx.$queryRaw.mockResolvedValueOnce([postedRow, { ...postedRow, grants }]);
+        await api('driver').get(postedPath).query({ limit: 1 }).expect(403);
       }
     });
 
-    it('requires an enabled, identified purchase reader and bounded discovery parameters', async () => {
-      harness = await start(profile('rewards'));
-      const { api, app, tx, db } = harness;
-      await request(app.getHttpServer()).get(unpostedPath).expect(401);
-      for (const actor of ['auditor', 'supplier', 'no-id']) {
-        await api(actor).get(unpostedPath).expect(403);
-      }
-      await api('driver').get(unpostedPath).set('x-organization-id', tenantB).expect(403);
-      for (const query of [
-        { userId: owner.userId },
-        { organizationId: tenantB },
-        { orderId },
-        { reversalId },
-        { includeReservedPoints: 'true' },
-        { cursor: orderId },
-        { limit: '0' },
-        { limit: '6' },
-        { limit: '1.5' },
-        { limit: ['1', '2'] },
-      ]) {
-        await api('driver').get(unpostedPath).query(query).expect(400);
-      }
-      expect(db.$transaction).not.toHaveBeenCalled();
-      tx.$queryRaw.mockResolvedValue([]);
-      for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
-        const page = await api(actor).get(unpostedPath).expect(200);
-        expect(page.body.items).toStrictEqual([]);
-        expect(page.body).not.toHaveProperty('nextCursor');
-      }
-      expect(tx.$queryRaw.mock.calls[0]?.[0].values.at(-1)).toBe(6);
-    });
+    it.each([unpostedPath, postedPath])(
+      'denies mixed owner evidence including a foreign lookahead row on %s',
+      async (path) => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        const row = path === postedPath ? postedRow : unpostedRow;
+        for (const rows of [
+          [{ ...row, userId: 'USR_peer' }],
+          [row, { ...row, organizationId: tenantB }],
+          [{ ...row, fullyReversed: null }],
+        ]) {
+          tx.$queryRaw.mockResolvedValueOnce(rows);
+          await api('driver').get(path).query({ limit: 1 }).expect(403);
+        }
+      },
+    );
+
+    it.each([unpostedPath, postedPath])(
+      'requires an enabled, identified purchase reader and bounded discovery parameters on %s',
+      async (path) => {
+        harness = await start(profile('rewards'));
+        const { api, app, tx, db } = harness;
+        await request(app.getHttpServer()).get(path).expect(401);
+        for (const actor of ['auditor', 'supplier', 'no-id']) {
+          await api(actor).get(path).expect(403);
+        }
+        await api('driver').get(path).set('x-organization-id', tenantB).expect(403);
+        for (const query of [
+          { userId: owner.userId },
+          { organizationId: tenantB },
+          { orderId },
+          { reversalId },
+          { includeReservedPoints: 'true' },
+          { cursor: orderId },
+          { limit: '0' },
+          { limit: '6' },
+          { limit: '1.5' },
+          { limit: ['1', '2'] },
+        ]) {
+          await api('driver').get(path).query(query).expect(400);
+        }
+        expect(db.$transaction).not.toHaveBeenCalled();
+        tx.$queryRaw.mockResolvedValue([]);
+        for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+          const page = await api(actor).get(path).expect(200);
+          expect(page.body.items).toStrictEqual([]);
+          expect(page.body).not.toHaveProperty('nextCursor');
+        }
+        expect(tx.$queryRaw.mock.calls[0]?.[0].values.at(-1)).toBe(6);
+      },
+    );
 
     it('enforces purchase roles, tenant and an exact private reversal body before lookup', async () => {
       harness = await start(profile('rewards'));

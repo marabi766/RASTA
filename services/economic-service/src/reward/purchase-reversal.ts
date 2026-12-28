@@ -348,6 +348,7 @@ export async function readPurchaseReversalWorklist(
   return settlementPage(rows, limit);
 }
 
+const grantPattern = `^${ID_PREFIXES.reward}_${ulidSuffix}`;
 const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 const reversalPattern = `^SRV_${ulidSuffix}`;
@@ -697,21 +698,75 @@ function completeUnpostedReservation(organizationId: string): Prisma.Sql {
              AND d.source_reference = e.source_reference)`;
 }
 
+// Both the exact case lookup and the posted list must prove the same grant set.
+function postedPurchaseGrants(organizationId: string): Prisma.Sql {
+  return Prisma.sql`
+      SELECT g.id, g.rule_id, g.points, g.grant_count, g.granted_at, c.compensation_points
+      FROM (
+        -- Count all posted grants before the joins can hide a mismatched sibling.
+        SELECT r.*, count(*) OVER ()::int AS grant_count
+        FROM reward r
+        WHERE r.organization_id = ${organizationId} AND r.trigger_event = e.trigger_event
+          AND r.source_reference = t.source_reference
+      ) g
+      JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+      JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
+        AND d.period_key = g.period_key AND btrim(d.period_key) <> '' AND d.points = g.points
+      LEFT JOIN reward_purchase_reservation_compensation_detail c
+        ON c.organization_id = d.organization_id AND c.trigger_event = d.trigger_event
+        AND c.source_reference = d.source_reference AND c.rule_id = d.rule_id
+      WHERE ${purchaseGrant(organizationId)}
+        AND g.user_id = e.subject_user_id AND g.rule_id = ANY(e.rule_ids) AND g.occurred_at = e.occurred_at
+        AND (c.rule_id IS NULL OR (c.reserved_points = d.points AND c.compensation_points < 0))
+        AND (SELECT count(*) = cardinality(e.rule_ids)
+                    AND count(DISTINCT sibling.rule_id) = cardinality(e.rule_ids)
+                    AND bool_and((sibling.rule_id = ANY(e.rule_ids)) IS TRUE)
+             FROM reward_purchase_reservation_detail sibling
+             WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
+               AND sibling.source_reference = e.source_reference)
+  `;
+}
+
+// Collapse siblings before the page limit. An applied refund can have no
+// recorded point offset, so eligibility never requires a compensation row.
+function postedPurchaseEvidence(organizationId: string): Prisma.Sql {
+  return Prisma.sql`CROSS JOIN LATERAL (
+    SELECT jsonb_agg(jsonb_build_object(
+             'grantId', g.id, 'points', g.points, 'compensationPoints', g.compensation_points
+           ) ORDER BY g.granted_at DESC, g.id DESC) AS grants
+    FROM (${postedPurchaseGrants(organizationId)}) g
+    HAVING count(*) = max(g.grant_count)
+       AND count(DISTINCT g.rule_id) = count(*) AND count(DISTINCT g.id) = count(*)
+       AND bool_and((g.id COLLATE "C" ~ ${grantPattern} AND g.rule_id COLLATE "C" ~ ${frozenRulePattern}
+            AND g.points <= ${createRewardRuleSchema.shape.points.maxValue} AND g.granted_at IS NOT NULL
+            AND (g.compensation_points IS NULL OR g.compensation_points >= -g.points)) IS TRUE)
+  ) posted`;
+}
+
+type ReversalView = 'unposted' | 'posted';
+
 // Evaluate the same complete order evidence for detail and discovery. Each
 // source contributes at most one row, independent of rule and sibling counts.
-function ownedReservationReversals(organizationId: string, userId: string): Prisma.Sql {
+function ownedEvaluationReversals(
+  organizationId: string,
+  userId: string,
+  view: ReversalView,
+): Prisma.Sql {
   return Prisma.sql`
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            e.source_reference AS "sourceReference", e.evaluated_at AS "evaluatedAt",
            t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
+           ${view === 'posted' ? Prisma.sql`, posted.grants` : Prisma.empty}
     FROM reward_source_evaluation e
     CROSS JOIN LATERAL (
       ${verifiedPurchases(organizationId, { reservation: true, caseView: 'applied' })}
       SELECT * FROM verified WHERE ${appliedCoverage}
     ) t
+    ${view === 'posted' ? postedPurchaseEvidence(organizationId) : Prisma.empty}
     WHERE ${purchaseEvaluation(organizationId)} AND e.subject_user_id = ${userId}
       AND e.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}
-      AND ${noOtherSettlement(organizationId)} AND ${completeUnpostedReservation(organizationId)}
+      AND ${noOtherSettlement(organizationId)}
+      ${view === 'unposted' ? Prisma.sql`AND ${completeUnpostedReservation(organizationId)}` : Prisma.empty}
   `;
 }
 
@@ -720,17 +775,24 @@ const ownedReservationRow = ownedAppliedReversal.extend({
   evaluatedAt: z.date(),
 });
 
-export async function readOwnedReservationReversals(
+const ownedPostedRow = ownedReservationRow.extend({
+  grants: z
+    .array(ownedReversalGrant.pick({ grantId: true, points: true, compensationPoints: true }))
+    .nonempty()
+    .refine(
+      (grants) =>
+        new Set(grants.map((grant) => grant.grantId)).size === grants.length &&
+        grants.every((g) => g.compensationPoints === null || g.compensationPoints >= -g.points),
+    ),
+});
+
+async function readOwnedReversalRows<T extends z.infer<typeof ownedReservationRow>>(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   limit: number,
   boundary: Prisma.Sql,
-): Promise<
-  {
-    sourceReference: string;
-    evaluatedAt: Date;
-    reversal: OwnedReversedPurchase['reversal'];
-  }[]
-> {
+  view: ReversalView,
+  schema: z.ZodType<T>,
+): Promise<T[]> {
   const caller = tryGetContext();
   if (
     caller?.authType !== 'USER' ||
@@ -745,12 +807,12 @@ export async function readOwnedReservationReversals(
 
   const { organizationId, userId } = caller;
   const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
-    ${ownedReservationReversals(organizationId, userId)} ${boundary}
+    ${ownedEvaluationReversals(organizationId, userId, view)} ${boundary}
     ORDER BY e.evaluated_at DESC, e.source_reference DESC
     LIMIT ${limit + 1}
   `);
   const result = z
-    .array(ownedReservationRow)
+    .array(schema)
     .max(limit + 1)
     .safeParse(rows);
   if (
@@ -758,11 +820,45 @@ export async function readOwnedReservationReversals(
     result.data.some((row) => row.organizationId !== organizationId || row.userId !== userId)
   )
     throw RastaError.forbidden();
-  return result.data.map((row) => ({
+  return result.data;
+}
+
+export async function readOwnedReservationReversals(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  limit: number,
+  boundary: Prisma.Sql,
+): Promise<
+  {
+    sourceReference: string;
+    evaluatedAt: Date;
+    reversal: OwnedReversedPurchase['reversal'];
+  }[]
+> {
+  const rows = await readOwnedReversalRows(db, limit, boundary, 'unposted', ownedReservationRow);
+  return rows.map((row) => ({
     sourceReference: row.sourceReference,
     evaluatedAt: row.evaluatedAt,
     reversal: appliedReversal(row),
   }));
+}
+
+export async function readOwnedPostedReversals(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  limit: number,
+  boundary: Prisma.Sql,
+): Promise<(OwnedReversedPurchase & { sourceReference: string; evaluatedAt: Date })[]> {
+  const rows = await readOwnedReversalRows(db, limit, boundary, 'posted', ownedPostedRow);
+  return rows.map((row) => {
+    const newest = row.grants[0];
+    if (!newest) throw RastaError.forbidden();
+    return {
+      sourceReference: row.sourceReference,
+      evaluatedAt: row.evaluatedAt,
+      grantId: newest.grantId,
+      grants: row.grants,
+      reversal: appliedReversal(row),
+    };
+  });
 }
 
 /** Before posting, only a complete frozen reservation can establish ownership.
@@ -785,7 +881,7 @@ export async function readOwnedReservationReversal(
 
   const { organizationId, userId } = caller;
   const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
-    ${ownedReservationReversals(organizationId, userId)}
+    ${ownedEvaluationReversals(organizationId, userId, 'unposted')}
       AND e.source_reference = ${orderId} AND e.rule_ids = ${ruleIds}::text[]
   `);
   const result = ownedAppliedReversal.safeParse(rows.length === 1 ? rows[0] : null);
@@ -838,29 +934,7 @@ export async function readOwnedPurchaseByReversal(
     JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
       AND e.subject_user_id = ${userId}
     LEFT JOIN LATERAL (
-      SELECT g.id, g.rule_id, g.points, g.grant_count, g.granted_at, c.compensation_points
-      FROM (
-        -- Count all posted grants before the joins can hide a mismatched sibling.
-        SELECT r.*, count(*) OVER ()::int AS grant_count
-        FROM reward r
-        WHERE r.organization_id = ${organizationId} AND r.trigger_event = e.trigger_event
-          AND r.source_reference = t.source_reference
-      ) g
-      JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
-      JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
-        AND d.period_key = g.period_key AND btrim(d.period_key) <> '' AND d.points = g.points
-      LEFT JOIN reward_purchase_reservation_compensation_detail c
-        ON c.organization_id = d.organization_id AND c.trigger_event = d.trigger_event
-        AND c.source_reference = d.source_reference AND c.rule_id = d.rule_id
-      WHERE ${purchaseGrant(organizationId)}
-        AND g.user_id = e.subject_user_id AND g.rule_id = ANY(e.rule_ids) AND g.occurred_at = e.occurred_at
-        AND (c.rule_id IS NULL OR (c.reserved_points = d.points AND c.compensation_points < 0))
-        AND (SELECT count(*) = cardinality(e.rule_ids)
-                    AND count(DISTINCT sibling.rule_id) = cardinality(e.rule_ids)
-                    AND bool_and((sibling.rule_id = ANY(e.rule_ids)) IS TRUE)
-             FROM reward_purchase_reservation_detail sibling
-             WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
-               AND sibling.source_reference = e.source_reference)
+      ${postedPurchaseGrants(organizationId)}
     ) posted ON TRUE
     WHERE ${noOtherSettlement(organizationId)}
       AND (posted.id IS NOT NULL

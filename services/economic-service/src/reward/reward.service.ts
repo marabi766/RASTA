@@ -100,6 +100,7 @@ import { previewPurchasePointsBreakdown } from './purchase-preview';
 import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import {
+  readOwnedPostedReversals,
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
   readOwnedReservationReversal,
@@ -148,6 +149,10 @@ export interface OutstandingPurchase extends RewardOwner {
 }
 export interface PurchaseReversals extends RewardOwner {
   items: { grantId: string; reversal?: PurchaseReversal }[];
+}
+export interface PostedPurchaseReversals extends RewardOwner {
+  items: OwnedReversedPurchase[];
+  nextCursor?: string;
 }
 export interface UnpostedPurchaseReversals extends RewardOwner {
   items: (EvaluationKey & Extract<OwnedPurchaseByReversal, { grantId: null }>)[];
@@ -354,7 +359,9 @@ function postedReservationDifferences(
 
 type OutstandingStatus = MyRewardsQuery['outstandingStatus'];
 const UNPOSTED_REVERSALS = 'unpostedReversals';
-type EvaluationCursorScope = OutstandingStatus | typeof UNPOSTED_REVERSALS;
+const POSTED_REVERSALS = 'postedReversals';
+type ReversalCursorScope = typeof UNPOSTED_REVERSALS | typeof POSTED_REVERSALS;
+type EvaluationCursorScope = OutstandingStatus | ReversalCursorScope;
 
 // An opaque discriminator for simultaneous decisions, never an authorization credential.
 function evaluationReference(
@@ -446,10 +453,10 @@ async function evaluationBoundary(
   });
   const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data, cursorScope));
   if (!anchor) {
-    const reversals = cursorScope === UNPOSTED_REVERSALS;
+    const reversals = cursorScope === UNPOSTED_REVERSALS || cursorScope === POSTED_REVERSALS;
     const path = reversals ? 'cursor' : 'outstandingCursor';
     const message = reversals
-      ? 'Invalid unposted reversal cursor'
+      ? `Invalid ${cursorScope === POSTED_REVERSALS ? 'posted' : 'unposted'} reversal cursor`
       : 'Invalid outstanding purchase cursor';
     throw RastaError.validation([{ path, message }], message);
   }
@@ -2332,37 +2339,71 @@ export class RewardService {
     return scope;
   }
 
-  async listUnpostedPurchaseReversals(
+  private async purchaseReversalPage<
+    Row extends { evaluatedAt: Date; sourceReference: string },
+    Item,
+  >(
     limit: number,
-    cursor?: string,
-  ): Promise<UnpostedPurchaseReversals> {
+    cursor: string | undefined,
+    scope: ReversalCursorScope,
+    read: (
+      tx: Pick<Prisma.TransactionClient, '$queryRaw'>,
+      limit: number,
+      boundary: Prisma.Sql,
+    ) => Promise<Row[]>,
+    project: (row: Row, owner: RewardOwner) => Item,
+  ): Promise<RewardOwner & { items: Item[]; nextCursor?: string }> {
     const owner = this.purchaseReversalReader();
     return this.prisma.client.$transaction(
-      async (tx): Promise<UnpostedPurchaseReversals> => {
+      async (tx) => {
         const boundary =
-          cursor === undefined
-            ? Prisma.empty
-            : await evaluationBoundary(tx, owner, cursor, UNPOSTED_REVERSALS);
-        const rows = await readOwnedReservationReversals(tx, limit, boundary);
-        const items: UnpostedPurchaseReversals['items'] = rows
-          .slice(0, limit)
-          .map(({ evaluatedAt, sourceReference, reversal }) => ({
-            evaluatedAt: evaluatedAt.toISOString(),
-            evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
-            grantId: null,
-            evaluation: 'EVALUATED',
-            reversal,
-          }));
+          cursor === undefined ? Prisma.empty : await evaluationBoundary(tx, owner, cursor, scope);
+        const rows = await read(tx, limit, boundary);
         const last = rows[limit - 1];
         return {
           ...owner,
-          items,
+          items: rows.slice(0, limit).map((row) => project(row, owner)),
           ...(last && rows.length > limit
-            ? { nextCursor: evaluationCursor(owner, last, UNPOSTED_REVERSALS) }
+            ? { nextCursor: evaluationCursor(owner, last, scope) }
             : {}),
         };
       },
       { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async listUnpostedPurchaseReversals(
+    limit: number,
+    cursor?: string,
+  ): Promise<UnpostedPurchaseReversals> {
+    return this.purchaseReversalPage(
+      limit,
+      cursor,
+      UNPOSTED_REVERSALS,
+      readOwnedReservationReversals,
+      (
+        { evaluatedAt, sourceReference, reversal },
+        owner,
+      ): UnpostedPurchaseReversals['items'][number] => ({
+        evaluatedAt: evaluatedAt.toISOString(),
+        evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal,
+      }),
+    );
+  }
+
+  async listPostedPurchaseReversals(
+    limit: number,
+    cursor?: string,
+  ): Promise<PostedPurchaseReversals> {
+    return this.purchaseReversalPage(
+      limit,
+      cursor,
+      POSTED_REVERSALS,
+      readOwnedPostedReversals,
+      ({ grantId, reversal, grants }) => ({ grantId, reversal, grants }),
     );
   }
 
