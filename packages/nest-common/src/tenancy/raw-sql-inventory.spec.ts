@@ -18,6 +18,7 @@ interface ReviewedSite extends RawSite {
   decision: string;
 }
 const root = resolve(__dirname, '../../../..');
+const reversalFixture = 'services/economic-service/test/reward-purchase-reversal.int-spec.ts';
 const inventory = JSON.parse(
   readFileSync(join(__dirname, 'raw-sql-inventory.json'), 'utf8'),
 ) as ReviewedSite[];
@@ -366,15 +367,66 @@ describe('economic purchase rewards', () => {
     expect(unclassified(actual, reviewed)).toEqual([]);
   });
 
+  // An extracted member has the same site hash in a mock and in an indirect
+  // invocation. Check the surrounding Jest operation independently of the hash.
+  function controllerMockCount(source: string, file: string): number {
+    const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const methods = new Set([
+      'mockResolvedValue',
+      'mockResolvedValueOnce',
+      'mockClear',
+      'mockImplementation',
+    ]);
+    let count = 0;
+    function isMock(ref: ts.PropertyAccessExpression): boolean {
+      const use = ref.parent;
+      if (ts.isCallExpression(use)) {
+        return use.expression.getText(parsed) === 'expect' && use.arguments[0] === ref;
+      }
+      if (ts.isBinaryExpression(use)) {
+        return (
+          use.left === ref &&
+          use.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          use.right.getText(parsed) === 'jest.fn()'
+        );
+      }
+      if (!ts.isPropertyAccessExpression(use)) return false;
+      if (use.name.text === 'mock') {
+        return ts.isPropertyAccessExpression(use.parent) && use.parent.name.text === 'calls';
+      }
+      return (
+        methods.has(use.name.text) &&
+        ts.isCallExpression(use.parent) &&
+        use.parent.expression === use
+      );
+    }
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAccessExpression(node) && node.name.text === '$queryRaw' && isMock(node))
+        count++;
+      ts.forEachChild(node, visit);
+    }
+    visit(parsed);
+    return count;
+  }
+
   it('only treats the reviewed controller test references as Jest reads', () => {
     const file = reward + 'reward.controller.spec.ts';
     const source = readFileSync(join(root, file), 'utf8');
     const actual = sites(source, file);
     const reviewed = inventory.filter((row) => row.file === file);
-    expect(actual).toHaveLength(114);
+    expect(actual).toHaveLength(133);
     expect(reviewed.map(key)).toEqual(actual.map(key));
+    expect(controllerMockCount(source, file)).toBe(actual.length);
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(
+        /^platform-wide: Jest (?:mock|check) .+\. No database access\.$/,
+      );
+    }
     const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
     expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
+    const indirect = source.replace('tx.$queryRaw.mockClear()', 'tx.$queryRaw.call(tx, sql)');
+    expect(sites(indirect, file).map(key)).toEqual(actual.map(key));
+    expect(controllerMockCount(indirect, file)).toBe(actual.length - 1);
   });
 
   const allMockReferences = /\.\$(?:query|execute)Raw(?:Unsafe)?\b/g;
@@ -466,6 +518,21 @@ describe('economic purchase rewards', () => {
       ') posted ON TRUE',
     ],
     ['purchase-reversal.ts', 'includeUnposted ? Prisma.sql', 'true ? Prisma.sql'],
+    [
+      'purchase-reversal.ts',
+      'JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}\n      AND e.subject_user_id = ${userId}',
+      'JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}',
+    ],
+    [
+      'purchase-reversal.ts',
+      '${verifiedPurchases(organizationId, { reversalId })}\n    SELECT t.reversal_id',
+      '${verifiedPurchases(otherOrganizationId, { reversalId })}\n    SELECT t.reversal_id',
+    ],
+    [
+      'purchase-reversal.ts',
+      'FROM (SELECT * FROM verified WHERE ${coverage}) t',
+      'FROM verified t',
+    ],
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
@@ -541,6 +608,77 @@ describe('economic purchase rewards', () => {
     expect(unclassified(sites(duplicate, file), inventory)).toEqual([
       { file, hash: reviewed.hash, occurrence: 1 },
     ]);
+  });
+});
+
+// Integration tests are outside services/*/src. Review only the three writes in
+// this scenario, without authorizing any of them in the production inventory.
+describe('temporary reward reversal transition', () => {
+  const file = reversalFixture;
+  const source = readFileSync(join(root, file), 'utf8');
+  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  const title =
+    'recovers the exact proposal after application while its open sibling stays pending';
+  const scenarios: ts.CallExpression[] = [];
+  function visit(node: ts.Node): void {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'it'
+    ) {
+      const [name] = node.arguments;
+      if (name && ts.isStringLiteral(name) && name.text === title) scenarios.push(node);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(parsed);
+  const scenario = scenarios[0]?.getText(parsed) ?? '';
+  function transition(): string {
+    const run = scenarios[0]?.arguments[1];
+    if (!run || !ts.isArrowFunction(run) || !ts.isBlock(run.body)) return '';
+    const [statement] = run.body.statements;
+    if (
+      !statement ||
+      !ts.isExpressionStatement(statement) ||
+      !ts.isAwaitExpression(statement.expression)
+    )
+      return '';
+    const call = statement.expression.expression;
+    if (!ts.isCallExpression(call) || call.expression.getText(parsed) !== 'check') return '';
+    const [status, callback] = call.arguments;
+    if (!status || !ts.isStringLiteral(status) || status.text !== 'SETTLED') return '';
+    if (
+      !callback ||
+      !ts.isArrowFunction(callback) ||
+      callback.parameters[0]?.name.getText(parsed) !== 'tx'
+    )
+      return '';
+    return callback.body.getText(parsed);
+  }
+  const writes: [string, string][] = [
+    ['journal', 'c576735924fd33c48a09bfb7e2ee9da7234fd37719503c026b4eb166adc3d359'],
+    ['settlement_reversal', 'b3b98e48924f3c034b189445a2c7816c8a757e55e8e2bbf2b58274583bc2ed3b'],
+    ['"transaction"', '2b10d8ab4bc8a0ae04cddc1900d8c0d4a0490ac9c6812d2a299b558448c597b7'],
+  ];
+  const reviewed = writes.map(([, hash]) => hash);
+
+  it('only writes to temporary tables in the seeded transaction', () => {
+    expect(scenarios).toHaveLength(1);
+    expect(sites(transition(), file).map(({ hash }) => hash)).toEqual(reviewed);
+    expect(sites(scenario, file).map(({ hash }) => hash)).toEqual(reviewed);
+    expect(inventory.filter((row) => row.file === file)).toEqual([]);
+  });
+
+  it.each(writes)('rejects a persistent or unqualified target for %s', (table, hash) => {
+    expect(source).toContain(
+      'CREATE TEMP TABLE ' + table + ' ON COMMIT DROP AS TABLE public.' + table + ' WITH NO DATA',
+    );
+    for (const target of ['public.' + table, table]) {
+      const changed = scenario.replace('pg_temp.' + table, target);
+      const actual = sites(changed, file).map((site) => site.hash);
+      expect(actual).not.toContain(hash);
+      expect(actual.filter((entry) => !reviewed.includes(entry))).toHaveLength(1);
+    }
   });
 });
 
@@ -681,11 +819,24 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'postedPurchaseGrants()':
           '209303a4dbc38019a1a07cb313f6bd578d2da4bc150357d3a9f1606024e00c5b',
         'postedPurchaseEvidence()':
-          '4c13373af949e8781a07e76a9318bba8c9de340710f5510d170026a4f8337c60',
+          '2fab0b8b34e2bd31995c27702598752e6ac6a69cce63a4ed6694db5b41b5ff0d',
         'ownedEvaluationReversals()':
-          '361f8a5fc9e925a1754dc23c1d40101ad078ff8b66f390ecaa058e2d887db665',
+          '0b385beab5a1d7162a2909a1a4ebac59bcecba8b25b91c269cf4a88d7bf62bd2',
         'readOwnedReversalRows()':
           '1f69d640adb66ae10f53bbf537356556ca913f010fc48efd1405eccd440d6a90',
+        'readOwnedPurchaseByReversal()':
+          'c582b8eebb03c505d01400d1f2d1e43dbb933361a7d0d96398f8e03aa4603cda',
+        ownedAppliedReversal: 'db25f12e0d1054b28bd7238054b73687502fa5737593f2fb4e89615bff2198fe',
+        ownedReversalCase: '54f6d810abc09fbe227e104c8c0e738f26b0c5dd5822c9d5eed4b23cadae8087',
+        ownedReversalGrant: 'f64e4e9b4aaf6204a474ac74cc0021f0af9f831bab4585fdef366d57d1df7602',
+        ownedReversalReservation:
+          '9886282551709fd8dc4bfdbe325d3e1a262f60ea421058178d8214ceff2fe986',
+        'pendingPurchase()': '8658873fb465b28002e9b0e9812cb8135982effc0647af9ab9049dae44f0a0ec',
+        'appliedReversal()': '9bc1030a428e72e5619c013f5a686bfd84812e5193543f5dfd8e1dc87d3c501a',
+        ownedReservationRow: '27b8e9e27987647f7febdb347eb374b4fbf597f25da445d96e2ebf9f29a8318a',
+        ownedPendingRow: '63327a9db0cc1cacae11c181147c7c1a825493a78b81048daae23c332ff41b01',
+        'readOwnedPendingReversals()':
+          '48b72acfa0da9658051c3cd6f54aee0ecea853acdc37c3e86e52b32c4c3221ec',
         'readOwnedPostedReversals()':
           'd06cd67a075612d51fdf341d45aad39a0759d67848397abc2c97fa7485815c3d',
         'readOwnedReservationReversals()':
@@ -693,7 +844,13 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
         appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
         hasPendingSibling: '4ba16b8f55f938a7f4164904c1cf3e3107b918b2937ceb9c39169a0cf6fad6ea',
-        settledOrApplied: '191cbefff57dd5a886d55278c6c6349940adc650577b9bad8eed8ff338afe908',
+        settledWithoutApplication:
+          '251b8f4d8fba13f4fbf66ae70945aac3f8c3dffc19ce9c9f1525c5d9455dd520',
+        settledOrApplied: '56655a8cfd4538b4c81214623b8df8b263090c38cdd398d0d8c7d6654253779a',
+        pendingOnly: '402f9067ebb7d2b5eea3b0d18f465e5fffb9136be8f32cda17078526092d4844',
+        caseReference: '3aba41adcdec601d7af80da221af71273f201cb4bbbe578480f445d3277fdc95',
+        validCaseAmounts: '2a081fc6cdffe35eeaee90cfd1100ffdf7524fb6815123482ae2b8b56c91fadc',
+        coverage: 'dd2d82caea8261b2ac27314bdcf4af79b3c35941bb3bdcc0de9f032ae1eeca84',
         'purchaseEvaluation()': '2ab79b674c00d88dd398e941c63fc739dc1fcecc1b30630abf13ab30d097e76e',
         'frozenRule()': 'e3e962d93fd00fe3fcb3752a24a4f4982f38348fa56b9aff736391db6c0bf9ca',
         'purchaseGrant()': '1d29a40ea72d6c34e22ca6e78c9a829447ac0627f92fd94343dfc41e98a8ceae',
@@ -706,7 +863,16 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'verifiedFrozenRulePurchases()':
           'a52849ad58af7bbb19b2f7c05d9398d5495d9bc548b6d13c7bda576940a66fb5',
         'frozenRuleIssue()': '6064464cd29272b3cd96e0d07958073148f1d0f0b852eda29158dc58c9757357',
-        'verifiedPurchases()': 'f55a1f3a34385ede73ba3aea753b0853455c8d2d309c91ddfeffe22aa8c3277b',
+        'verifiedPurchases()': 'd85854dec29791ea86f5069c084fbfea3a73c3c5741e443ead281186407cca5d',
+      },
+    ],
+    [
+      reversalFixture,
+      {
+        // check() runs seed() and the transition together. The fixture uses
+        // transaction-local ON COMMIT DROP tables, even on a successful commit.
+        'check()': '758f4353b288011bc23f7bceb9f1f95e56cc11589578d574c8ef5d1ff0e2d8c3',
+        'seed()': 'e1381250385c681e2bf41e9dcc03cc3147a63d8436a0723afbfc63ed718a9591',
       },
     ],
     [
@@ -730,15 +896,23 @@ describe('interpolated SQL fragments and compensation guards', () => {
           '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         UNPOSTED_REVERSALS: '0affae247819de041f735c19a631f33449a21762286a10a27661a9f9c64ecaa2',
+        PENDING_REVERSALS: '31a1d36ad026c2af366e45f4ff5c01efe18d853deac85581ea4a717f67e3444a',
+        reversalViews: '87af7ef63acb69172a6e3b09c6c6b8be9af479cc1b6bf913d079408240928dd7',
         POSTED_REVERSALS: '5b575808bef20df5db58e87b1caf6d08570d75d7e19db4ebc7d894a2f69e070f',
         'evaluationReference()': '1a3f21100701fe4f3d87a8f3edf5abf03328f5e031308aa29ecbf7818a8f4ba7',
-        'evaluationBoundary()': 'dece536fb6b8ee6f9a469ed4113499807fc4439b0d5a6dbc5e687c595621e51e',
+        'evaluationBoundary()': '2ddc7dca72e9d1ba991cad892b4e63da2928dd70395b10d692a0498b52874d93',
         'evaluationCursor()': 'ef11e0ead246fa91e3008eac41db0efef3be47bda2ea8c823f901a7162922fc8',
         'findOwnedEvaluation()': '937b7dd3be582eb37600924d1c967328adaf28c2243bb44ce7264d7469e88fad',
-        'purchaseReversalReader()':
-          '6d4f8542d4c15da49a897207764ab443457c8f8536a21b7c0eedee9b8a6175d3',
+        'verifiedPurchaseReader()':
+          '30048bdfbc771e4ada77ec3c5a5be410b011d33440b505c4f16a0b43fd530a20',
         'purchaseReversalPage()':
-          'eb2ae7d9772e25460c442689a13a46c82f339f0989696907b04caebc8faa0c5c',
+          'cdc6364c13362ef80ec77d66d7dd352ac24658e31e4e6971a9885619d22aa621',
+        'listPendingPurchaseReversals()':
+          'eb1d876a450e209c4c2590396ed1303e9ff43469ea7324610be63e4101bdab8b',
+        'lookupPurchaseReversal()':
+          'da6f83ec67fa219b9f6f11af53dbf294faaab90c9f9369a76425f43f457311dd',
+        'lookupPurchaseReversals()':
+          '878eecaa3d8894d06c04347c026dc044dd126ea30f71cca88924b0f51cddc272',
         'listUnpostedPurchaseReversals()':
           '53cb9fc8704a1d34e1b68840ffb11f1aa2ffc34b5f41b855ab1377e58b1ce847',
         'listPostedPurchaseReversals()':
@@ -777,7 +951,9 @@ describe('interpolated SQL fragments and compensation guards', () => {
     const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
     const actual: Record<string, string> = {};
     function visit(node: ts.Node): void {
-      const callable = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node);
+      // Only the implementation of an overloaded reader contains executable guards.
+      const callable =
+        (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.body !== undefined;
       if ((callable || ts.isVariableDeclaration(node)) && node.name) {
         const label = node.name.getText(parsed) + (callable ? '()' : '');
         if (Object.hasOwn(reviewed, label)) {
@@ -801,13 +977,74 @@ describe('interpolated SQL fragments and compensation guards', () => {
     ['postedPurchaseGrants()', 'sibling.organization_id = e.organization_id', 'TRUE'],
     ['postedPurchaseGrants()', 'c.organization_id = d.organization_id', 'TRUE'],
     ['postedPurchaseEvidence()', 'count(*) = max(g.grant_count)', 'TRUE'],
+    [
+      'postedPurchaseEvidence()',
+      'count(*) = 0 AND ${completeUnpostedReservation(organizationId)}',
+      'count(*) = 0',
+    ],
+    ['purchaseEvaluation()', 'e.organization_id = ${organizationId}', 'TRUE'],
+    ['purchaseEvaluation()', 'e.source_reference = t.source_reference', 'TRUE'],
+    ['purchaseEvaluation()', "e.outcome = 'EVALUATED'", 'TRUE'],
     ['ownedEvaluationReversals()', 'e.subject_user_id = ${userId}', 'TRUE'],
+    [
+      'ownedEvaluationReversals()',
+      "view === 'pending' ? pendingOnly : appliedCoverage",
+      'appliedCoverage',
+    ],
+    [
+      'verifiedPurchases()',
+      'organization_id = ${organizationId} AND id = ${lookup.reversalId}',
+      'id = ${lookup.reversalId}',
+    ],
+    [
+      'verifiedPurchases()',
+      'r.transaction_id = t.id AND r.settlement_id = s.id',
+      'r.transaction_id = t.id',
+    ],
+    ['verifiedPurchases()', 's.payer_organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 't.organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 'r.organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 'r.matches = 1 AND ${validCaseAmounts}', '${validCaseAmounts}'],
+    ['verifiedPurchases()', 'r.matches = 1 AND ${validCaseAmounts}', 'r.matches = 1'],
+    ['verifiedPurchases()', "r.status = 'REJECTED' OR ${validCaseAmounts}", 'TRUE'],
+    ['verifiedPurchases()', 'OR ${validCaseAmounts}) IS TRUE', 'OR ${validCaseAmounts})'],
+    ['verifiedPurchases()', 'j.organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 'j.id IS NOT NULL AND r.gross_minor > 0', 'r.gross_minor > 0'],
+    ['verifiedPurchases()', 'evidence.gross <= t.gross_amount_minor', 'TRUE'],
+    ['verifiedPurchases()', 'evidence.net <= t.net_amount_minor', 'TRUE'],
+    ['verifiedPurchases()', 'evidence.commission <= t.commission_amount_minor', 'TRUE'],
+    ['validCaseAmounts', 'r.gross_minor IS NULL', 'TRUE'],
+    ['validCaseAmounts', 'r.commission_minor IS NULL AND r.net_minor IS NULL', 'TRUE'],
+    ['validCaseAmounts', 'r.gross_minor > 0', 'r.gross_minor >= 0'],
+    ['validCaseAmounts', 'r.commission_minor >= 0 AND r.net_minor >= 0', 'TRUE'],
+    ['validCaseAmounts', 'r.gross_minor = r.commission_minor::numeric + r.net_minor', 'TRUE'],
+    ['validCaseAmounts', 'r.commission_minor <= t.commission_amount_minor', 'TRUE'],
+    ['validCaseAmounts', 'r.net_minor <= t.net_amount_minor', 'TRUE'],
+    ['settledWithoutApplication', "status = 'SETTLED'", 'TRUE'],
+    ['settledWithoutApplication', "NOT ('APPLIED' = ANY(cases))", 'TRUE'],
+    ['hasPendingSibling', "'OPEN' = ANY(cases)", "'REJECTED' = ANY(cases)"],
+    ['hasPendingSibling', "'PROPOSED' = ANY(cases)", "'REJECTED' = ANY(cases)"],
+    [
+      'pendingOnly',
+      '${settledWithoutApplication} AND ${hasPendingSibling}',
+      '${hasPendingSibling}',
+    ],
+    ['appliedCoverage', "'APPLIED' = ANY(cases)", 'TRUE'],
+    ['appliedCoverage', 'status = \'REVERSED\' AND "fullyReversed"', "status = 'REVERSED'"],
+    ['appliedCoverage', 'NOT "fullyReversed"', 'TRUE'],
+    ['coverage', "case_status = 'APPLIED' AND ${appliedCoverage}", '${appliedCoverage}'],
+    ['readOwnedPurchaseByReversal()', 'row.userId !== userId', 'false'],
+    ['readOwnedPurchaseByReversal()', 'g.organizationId !== organizationId', 'false'],
+    ['readOwnedPurchaseByReversal()', 'g.userId !== userId', 'false'],
+    ['readOwnedPurchaseByReversal()', 'g.reversalId !== reversalId', 'false'],
+    ['readOwnedPurchaseByReversal()', "first.caseStatus !== 'APPLIED'", 'false'],
+    ['pendingPurchase()', '!includePending || !row.hasPendingCase', 'false'],
     [
       'readOwnedReversalRows()',
       'row.organizationId !== organizationId || row.userId !== userId',
       'false',
     ],
-  ])('detects a change in %s to %s', (label, guard, replacement) => {
+  ])('detects a change in %s from %s to %s', (label, guard, replacement) => {
     const file = reward + 'purchase-reversal.ts';
     const source = readFileSync(join(root, file), 'utf8');
     const reviewed = fragments.find(([path]) => path === file)![1];
