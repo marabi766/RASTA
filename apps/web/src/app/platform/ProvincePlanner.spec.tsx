@@ -594,6 +594,12 @@ const outsideTarget = 'ماژول‌های پیش‌نویس خارج از طر�
 
 const inactiveInFile = 'ماژول‌های فایل که فعال نیستند';
 const activeOutsideFile = 'ماژول‌های فعال که در فایل نیستند';
+const staleDraftTitle = 'مقایسهٔ پیش‌نویس با فایل ناسازگار';
+const staleDraft = (): HTMLElement => fileReview().getByRole('region', { name: staleDraftTitle });
+const missingFromStaleDraft = 'ماژول‌های فایل که در پیش‌نویس نیستند';
+const outsideStaleFile = 'ماژول‌های پیش‌نویس خارج از فایل و پیش‌نیازهای آن';
+const staleDraftMatch = 'پیش‌نویس با ماژول‌های فایل و پیش‌نیازهای فعلی آن‌ها یکسان است.';
+const rfqPrerequisite = 'تجمیع تقاضاها برای استعلام محرمانهٔ قیمت';
 
 function expectReadOnlyFile(): void {
   expect(fileReview().queryByRole('status')).toBeNull();
@@ -621,6 +627,9 @@ it('compares a stale file with active modules while preserving a different draft
     expect(warning.getByText(activeOutsideFile).nextElementSibling?.textContent).toBe(
       'مدیریت موجودی انبار',
     );
+    expect(
+      within(staleDraft()).getByText(missingFromStaleDraft).nextElementSibling?.textContent,
+    ).toBe('سفارش مستقیم قطعات، استعلام محرمانهٔ قیمت');
     expectReadOnlyFile();
     expect(container.innerHTML).not.toContain(plan.source);
     expect(container.innerHTML).not.toContain('private-file-name');
@@ -629,6 +638,10 @@ it('compares a stale file with active modules while preserving a different draft
     expect(await axe(container)).toHaveNoViolations();
     fireEvent.click(screen.getByRole('button', { name: undoName }));
     expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'مدیریت موجودی انبار']);
+    expect(
+      within(staleDraft()).getByText(missingFromStaleDraft).nextElementSibling?.textContent,
+    ).toBe('تجمیع تقاضاها، استعلام محرمانهٔ قیمت');
+    expectReadOnlyFile();
     expect(getPlan()).toBeNull();
   });
 });
@@ -640,6 +653,7 @@ it('keeps a stale file read-only even when its modules match the active selectio
   expect(warning).toHaveTextContent('نمایهٔ فعلی این استان');
   expect(warning).toHaveTextContent('ماژول‌های این طرح با وضعیت فعلی یکسان است');
   expect(within(warning).queryByRole('term')).toBeNull();
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
   expectReadOnlyFile();
   expect(getPlan()).toBeNull();
 });
@@ -659,7 +673,9 @@ it('allows manual RFQ selection with its active prerequisite without applying a 
   );
   expectReadOnlyFile();
   expect(getPlan()).toBeNull();
+  expect(staleDraft()).not.toHaveTextContent('تجمیع تقاضاها');
   toggle('استعلام محرمانهٔ قیمت');
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
   expect(JSON.parse(download())).toEqual({
     ...plan,
     source: createHash('sha256')
@@ -668,6 +684,97 @@ it('allows manual RFQ selection with its active prerequisite without applying a 
     modules: ['procurement', 'rfq'],
   });
   expectReadOnlyFile();
+});
+
+it('tracks manual edits against a late stale file and exports only a complete current draft', async () => {
+  boot(['inventory']);
+  await expectLocalOnly(async () => {
+    const finish = pickPendingFile(JSON.stringify({ ...plan, modules: ['parts', 'rfq'] }));
+    toggle('سفارش مستقیم قطعات');
+    await act(finish);
+    const live = within(staleDraft());
+    expect(live.getByText(missingFromStaleDraft).nextElementSibling?.textContent).toBe(
+      'استعلام محرمانهٔ قیمت',
+    );
+    expect(live.getByText(outsideStaleFile).nextElementSibling?.textContent).toBe(
+      'مدیریت موجودی انبار',
+    );
+    expect(live.getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+
+    toggle('مدیریت موجودی انبار');
+    toggle('سفارش مستقیم قطعات');
+    expect(getPlan()).toBeNull();
+    expect(live.queryByText(outsideStaleFile)).toBeNull();
+    expect(live.getByText(missingFromStaleDraft).nextElementSibling?.textContent).toBe(
+      'سفارش مستقیم قطعات، استعلام محرمانهٔ قیمت',
+    );
+    toggle('استعلام محرمانهٔ قیمت');
+    toggle('سفارش مستقیم قطعات');
+    expect(live.queryByRole('term')).toBeNull();
+    expect(live.getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+    expect(staleDraft()).not.toHaveTextContent(staleDraftMatch);
+    expectReadOnlyFile();
+    expectNoCorrection();
+    expect(getPlan()).toBeNull();
+
+    completeDraft();
+    expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+    expect(staleDraft()).toHaveTextContent('فایل همچنان قابل اعمال نیست');
+    expect(live.queryByRole('listitem')).toBeNull();
+    expect(fileReview().getByRole('alert')).toHaveTextContent(rfqPrerequisite);
+    expectReadOnlyFile();
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, ['inventory']]))
+        .digest('hex'),
+      modules: targetModules,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+    expect(within(staleDraft()).getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+    expect(getPlan()).toBeNull();
+    fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    expect(picker()).toHaveFocus();
+    expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
+    expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'استعلام محرمانهٔ قیمت']);
+    expect(getPlan()).toBeNull();
+    completeDraft();
+    expect(fileReview().queryByRole('alert')).toBeNull();
+    expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
+  });
+});
+
+it('compares checked modules until removal is confirmed and keeps the file through undo only until reset', async () => {
+  boot(['procurement', 'rfq']);
+  pick(file(JSON.stringify({ ...plan, modules: ['parts', 'rfq'] })));
+  await fileReview().findByRole('alert');
+  toggle('سفارش مستقیم قطعات');
+  const draft = download();
+  expect(JSON.parse(draft).modules).toEqual(targetModules);
+  toggle('تجمیع تقاضاها');
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+  expect(download()).toBe(draft);
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+
+  toggle('تجمیع تقاضاها');
+  fireEvent.click(confirmRemoval());
+  expect(
+    within(staleDraft()).getByText(missingFromStaleDraft).nextElementSibling?.textContent,
+  ).toBe('استعلام محرمانهٔ قیمت');
+  expect(within(staleDraft()).getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+  expect(JSON.parse(download()).modules).toEqual(['parts']);
+  restoreRemoval();
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+  expectReadOnlyFile();
+  expect(download()).toBe(draft);
+  reset();
+  expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
+  restoreReset();
+  expect(download()).toBe(draft);
+  expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
 });
 
 it('keeps new transitive prerequisites separate from the modules in a stale file', async () => {
@@ -687,6 +794,13 @@ it('keeps new transitive prerequisites separate from the modules in a stale file
   expectNoCorrection();
   expect(checkedModules()).toEqual(['مستقل']);
   expect(getPlan()).toBeNull();
+  toggle('پایه');
+  expect(within(staleDraft()).getByRole('listitem')).toHaveTextContent('میانی برای اول و دوم');
+  expect(staleDraft()).not.toHaveTextContent('پایه');
+  toggle('میانی');
+  expect(within(staleDraft()).queryByRole('listitem')).toBeNull();
+  expect(warning.getAllByRole('listitem')).toHaveLength(2);
+  expectReadOnlyFile();
 });
 
 it.each([
@@ -702,6 +816,7 @@ it.each([
   expect(await fileReview().findByText(inactiveInFile)).toBeInTheDocument();
   pick(file(contents));
   expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
   expect(fileReview().queryByRole('term')).toBeNull();
   expect(container.innerHTML).not.toContain('private');
   expect(container.innerHTML).not.toContain(plan.source);
@@ -712,6 +827,8 @@ it.each([
 it.each([
   ['visible', 'province'],
   ['pending', 'province'],
+  ['visible', 'modules'],
+  ['pending', 'modules'],
   ['visible', 'organization'],
   ['pending', 'organization'],
 ])('drops a %s stale comparison when the %s changes', async (state, boundary) => {
@@ -727,6 +844,9 @@ it.each([
   if (state === 'visible') {
     await act(finish);
     expect(fileReview().getByText(inactiveInFile)).toBeInTheDocument();
+    toggle('سفارش مستقیم قطعات');
+    expect(staleDraft()).toHaveTextContent(outsideStaleFile);
+    expect(staleDraft()).not.toHaveTextContent(missingFromStaleDraft);
   }
   if (boundary === 'province') {
     jest
@@ -734,6 +854,10 @@ it.each([
       .mockReturnValue(
         parseProvinceProfile({ provinceId: 'other-province', modules: ['inventory'] }),
       );
+  } else if (boundary === 'modules') {
+    jest
+      .mocked(provinceProfile)
+      .mockReturnValue(parseProvinceProfile({ provinceId, modules: ['parts'] }));
   }
   rerender(
     <ProvinceConfiguration key={boundary === 'organization' ? 'organization:ORG-TEST-B' : scope} />,
@@ -741,9 +865,11 @@ it.each([
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   if (state === 'pending') await act(finish);
   expect(fileReview().queryByRole('alert')).toBeNull();
+  expect(fileReview().queryByRole('region', { name: staleDraftTitle })).toBeNull();
   expect(fileReview().queryByRole('term')).toBeNull();
   expect(fileReview().queryByRole('button')).toBeNull();
-  expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+  if (boundary === 'modules') expect(checkedModules()).toEqual(['سفارش مستقیم قطعات']);
+  else expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
   expect(getPlan()).toBeNull();
 });
 
@@ -1463,6 +1589,13 @@ it('fails closed if a required module is missing from the available options', as
   expect(stale).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
   expect(within(stale).getByText(inactiveInFile).nextElementSibling?.textContent).toBe('وابسته');
   expectReadOnlyFile();
+  toggle('بیمه');
+  toggle('وابسته');
+  toggle('استعلام محرمانهٔ قیمت');
+  expect(staleDraft()).toHaveTextContent('مقایسه کامل نیست');
+  expect(staleDraft()).not.toHaveTextContent(staleDraftMatch);
+  expect(getPlan()).toBeNull();
+  reset();
   pick(file(JSON.stringify({ ...plan, modules: ['rfq'] })));
   expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
   expect(preview()).toBeNull();
