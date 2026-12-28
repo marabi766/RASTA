@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   ID_PREFIXES,
   organizationIdSchema,
@@ -36,6 +37,7 @@ export const purchaseFixtureGrant = z.strictObject({
 const savedOffsets = z.array(
   z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() }),
 );
+const compensationReferenceVersion = 'purchase-compensation-v1';
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
@@ -84,7 +86,8 @@ function authorized(scope: Scope): Scope | null {
 export class PurchaseReversalSimulation {
   // Applied partials accumulate in the settlement journals. Recovery rechecks
   // their coverage and can only offset the entire original posting once.
-  private compensated = false;
+  // Legacy checkpoints can contain exact offsets without a receipt.
+  private compensation: { receiptRef: string | null } | null = null;
 
   private constructor(
     private readonly db: ReversalReader,
@@ -124,17 +127,19 @@ export class PurchaseReversalSimulation {
     grants: readonly Grant[],
     offsets: unknown,
     reservations: readonly z.infer<typeof reservedRule>[] = grants,
+    compensationRef?: string,
   ): PurchaseReversalSimulation | null {
     const seed = this.seed(db, scope, grants, reservations);
     if (!seed) return null;
     const saved = savedOffsets.safeParse(offsets).data;
     if (!saved) return null;
-    if (!saved.length) return seed;
+    if (!saved.length) return compensationRef === undefined ? seed : null;
     if (saved.length !== seed.grants.length) return null;
     const byGrant = new Map(saved.map(({ grantId, points }) => [grantId, points]));
     if (seed.grants.some(({ id, points }) => byGrant.get(id) !== (-BigInt(points)).toString()))
       return null;
-    seed.compensated = true;
+    if (compensationRef !== undefined && compensationRef !== seed.receiptReference()) return null;
+    seed.compensation = { receiptRef: compensationRef ?? null };
     return seed;
   }
 
@@ -148,6 +153,34 @@ export class PurchaseReversalSimulation {
     );
   }
 
+  // Sibling case IDs are delivery triggers. The verified fact is the full
+  // settlement reversal against this buyer's exact set of posted grants.
+  private receiptReference(): string {
+    const { organizationId, userId, orderId, settlementId } = this.purchase;
+    const grants = this.grants
+      .map(
+        ({ id, ruleId, points }) =>
+          [id, ruleId, points.toString(), (-BigInt(points)).toString()] as const,
+      )
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          compensationReferenceVersion,
+          organizationId,
+          userId,
+          orderId,
+          settlementId,
+          grants,
+        ]),
+      )
+      .digest('hex');
+  }
+
+  compensationReference(scope: Scope): string | null {
+    return this.permits(scope) ? (this.compensation?.receiptRef ?? null) : null;
+  }
+
   /** Detached rows for the fixture's grant projection, including the original IDs. */
   postedGrants(scope: Scope): Grant[] | null {
     return this.permits(scope) ? this.grants.map((grant) => ({ ...grant })) : null;
@@ -159,7 +192,7 @@ export class PurchaseReversalSimulation {
     if (!this.permits(scope)) return null;
     const lines = this.grants.map(({ id: grantId, ruleId, points }) => {
       const awardedPoints = BigInt(points);
-      const compensationPoints = this.compensated ? -awardedPoints : 0n;
+      const compensationPoints = this.compensation ? -awardedPoints : 0n;
       return {
         grantId,
         ruleId,
@@ -234,7 +267,7 @@ export class PurchaseReversalSimulation {
   // Applied discovery also returns no rows for missing or unverified purchases.
   // Only a fresh settled order with no non-rejected cases proves clearance.
   private async confirmedClear(): Promise<boolean> {
-    if (this.compensated || !this.permits(this.purchase)) return false;
+    if (this.compensation || !this.permits(this.purchase)) return false;
     const { organizationId, orderId, settlementId } = this.purchase;
     const settlement = clearedSettlement.safeParse(
       await purchaseSettlementReader(this.db)(organizationId, orderId),
@@ -264,7 +297,7 @@ export class PurchaseReversalSimulation {
       if (!candidate) {
         const clear = await this.confirmedClear();
         if (!this.permits(this.purchase)) return null;
-        return clear && !this.compensated
+        return clear && !this.compensation
           ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
           : unresolved;
       }
@@ -289,8 +322,8 @@ export class PurchaseReversalSimulation {
     }
     // Applied siblings share the original grants. Publish the entire set in
     // one synchronous step after the last await, including on concurrent retries.
-    if (this.compensated) return 0;
-    this.compensated = true;
-    return this.grants.length;
+    const added = this.compensation ? 0 : this.grants.length;
+    if (!this.compensation?.receiptRef) this.compensation = { receiptRef: this.receiptReference() };
+    return added;
   }
 }

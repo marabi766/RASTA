@@ -544,6 +544,51 @@ describe('isolated purchase posting simulation', () => {
       expect(breakdown(restored)).toStrictEqual(breakdown(store));
     }));
 
+  it('binds a receipt to exact offsets and requires confirmed replay for a legacy checkpoint', () =>
+    runWithContext(principal, async () => {
+      const { handler, store, purchase, db, full, grant } = await postedSettlement();
+      const checkpoint = store.checkpoint(purchase);
+      if (!checkpoint) throw new Error('Missing fixture posting');
+      const restore = (saved: unknown) => PurchasePostingFixtureStore.restore(db, purchase, saved);
+      const receipt = (fixture: PurchasePostingFixtureStore) =>
+        runWithContext(buyer, () => fixture.myCompensationReceipt(purchase.orderId));
+      expect(await handler().compensate(organizationId, caseId)).toBe(1);
+      const saved = store.checkpoint(purchase);
+      if (!saved?.compensationRef) throw new Error('Missing compensation reference');
+      const original = receipt(store);
+      expect(original?.receiptRef).toBe(saved.compensationRef);
+      expect(restore({ ...checkpoint, compensationRef: saved.compensationRef })).toBeNull();
+      expect(restore({ ...saved, compensationRef: '0'.repeat(64) })).toBeNull();
+      const replacement = `RWD_${'5'.repeat(26)}`;
+      expect(
+        restore({
+          ...saved,
+          grants: [{ ...grant, id: replacement }],
+          offsets: [{ grantId: replacement, points: '-5' }],
+        }),
+      ).toBeNull();
+
+      const legacy = { ...checkpoint, offsets: saved.offsets };
+      const recovered = restore(legacy);
+      if (!recovered) throw new Error('Missing legacy posting');
+      const tenant = { organizationId };
+      const current = { ...tenant, postings: [saved] };
+      expect(recovered.checkpointTenant(tenant, current)).toBeNull();
+      expect(receipt(recovered)).toBeNull();
+      full.status = 'PARTIALLY_REVERSED';
+      full.fullyReversed = false;
+      const replay = () => recovered.reversal(purchase)?.simulate(purchase, caseId);
+      expect(await replay()).toBeNull();
+      expect(receipt(recovered)).toBeNull();
+      full.status = 'REVERSED';
+      full.fullyReversed = true;
+      expect(await replay()).toBe(0);
+      expect(receipt(recovered)).toStrictEqual(original);
+      expect(recovered.checkpointTenant(tenant, { ...tenant, postings: [legacy] })).toStrictEqual(
+        current,
+      );
+    }));
+
   it('recovers a missed case after restart and retains the exact offset before any retry', () =>
     runWithContext(principal, async () => {
       const { store, settled, purchase, grant, db, read, resolve, state } =
@@ -1597,6 +1642,8 @@ describe('isolated purchase posting simulation', () => {
       expect(await handler().simulate(first)).toBe(16);
       const personal = () => runWithContext(buyer, () => handler().myStatement(first.orderId));
       const awarded = { originalPoints: '16', compensationPoints: '0', netPoints: '16' };
+      const receipt = () =>
+        runWithContext(buyer, () => handler().myCompensationReceipt(first.orderId));
       expect(personal()).toStrictEqual(awarded);
       const opening = handler().statement(purchase);
       if (!opening) throw new Error('Expected seeded posting');
@@ -1651,10 +1698,23 @@ describe('isolated purchase posting simulation', () => {
       const compensated = () =>
         runWithContext(buyer, () => handler().myHistory({ compensatedOnly: true }));
       expect(compensated()).toStrictEqual({ items: [] });
+      expect(receipt()).toBeNull();
       snapshot = full;
       const results = await Promise.all([reversalId, sibling, reversalId].map(compensate));
       expect(results.sort()).toEqual([0, 0, 2]);
+      const verified = receipt();
+      expect(verified?.receiptRef).toMatch(/^[a-f0-9]{64}$/);
+      receipt()?.lines.pop();
       expect(await compensate(sibling)).toBe(0);
+      expect(receipt()).toStrictEqual(verified);
+      for (const caller of [
+        { ...buyer, userId: otherBuyer },
+        { ...buyer, organizationId: 'ORG-TEST-OTHER' },
+      ]) {
+        expect(
+          runWithContext(caller, () => handler().myCompensationReceipt(first.orderId)),
+        ).toBeNull();
+      }
       expect(personal()).toStrictEqual({ ...awarded, compensationPoints: '-16', netPoints: '0' });
       expect(compensated()).toStrictEqual({
         items: [{ orderId: first.orderId, ...awarded, compensationPoints: '-16', netPoints: '0' }],
@@ -1673,6 +1733,7 @@ describe('isolated purchase posting simulation', () => {
       snapshot = null;
       expect(await compensate(reversalId)).toBeNull();
       expect(handler().statement(purchase)).toEqual(closing);
+      expect(receipt()).toStrictEqual(verified);
       expect(read).toHaveBeenCalledTimes(1);
     }));
 
