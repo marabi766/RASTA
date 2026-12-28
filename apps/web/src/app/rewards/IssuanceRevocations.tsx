@@ -20,6 +20,14 @@ const messages = {
   malformed: 'پاسخ فهرست ابطال‌ها معتبر نبود. کمی بعد دوباره تلاش کنید.',
 };
 
+function canRetry(result: IssuanceRevocationsActionResult): boolean {
+  return (
+    result.kind === 'unavailable' ||
+    result.kind === 'malformed' ||
+    (result.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE')
+  );
+}
+
 export function IssuanceRevocations({
   csrf,
   submission,
@@ -56,11 +64,8 @@ export function IssuanceRevocations({
     setView({ pages: positions, result: { kind: 'loading' } });
     try {
       const response = await submitIssuanceRevocations(form);
-      const discard =
-        response.kind === 'forbidden' ||
-        response.kind === 'stale' ||
-        (response.kind === 'REFUSED' && response.reason !== 'SESSION_UNAVAILABLE');
-      setView({ pages: discard ? [] : positions, result: response });
+      const keepPositions = response.kind === 'found' || canRetry(response);
+      setView({ pages: keepPositions ? positions : [], result: response });
     } catch (error) {
       unstable_rethrow(error);
       setView({ pages: positions, result: { kind: 'unavailable' } });
@@ -73,10 +78,11 @@ export function IssuanceRevocations({
     result?.kind === 'found' && result.nextPage
       ? { token: result.nextPage, offset: offset + result.revocations.length }
       : null;
-  const retry =
-    result?.kind === 'unavailable' ||
-    result?.kind === 'malformed' ||
-    (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
+  const previous = pages.length > 0 && (
+    <Button type="button" tone="secondary" onClick={() => void load(pages.slice(0, -1))}>
+      صفحهٔ قبلی ابطال‌ها
+    </Button>
+  );
   return (
     <div
       role="region"
@@ -121,11 +127,7 @@ export function IssuanceRevocations({
             </ol>
           )}
           <div className="flex flex-wrap gap-2">
-            {pages.length > 0 && (
-              <Button type="button" tone="secondary" onClick={() => void load(pages.slice(0, -1))}>
-                صفحهٔ قبلی ابطال‌ها
-              </Button>
-            )}
+            {previous}
             {next && (
               <Button type="button" tone="secondary" onClick={() => void load([...pages, next])}>
                 صفحهٔ بعدی ابطال‌ها
@@ -146,9 +148,17 @@ export function IssuanceRevocations({
               ? SESSION_REFUSAL_MESSAGES[result.reason]
               : messages[result.kind]}
           </p>
-          {(retry || result.kind === 'stale') && (
-            <Button type="button" tone="secondary" onClick={() => void load(pages)}>
-              {retry ? 'دریافت دوبارهٔ فهرست ابطال‌ها' : 'صفحهٔ اول ابطال‌ها'}
+          {canRetry(result) && (
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" tone="secondary" onClick={() => void load(pages)}>
+                دریافت دوبارهٔ فهرست ابطال‌ها
+              </Button>
+              {previous}
+            </div>
+          )}
+          {result.kind === 'stale' && (
+            <Button type="button" tone="secondary" onClick={() => void load([])}>
+              صفحهٔ اول ابطال‌ها
             </Button>
           )}
         </>
