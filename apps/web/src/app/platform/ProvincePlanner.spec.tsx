@@ -58,6 +58,11 @@ async function previewAdditions(): Promise<HTMLElement> {
 function confirmAdditions(): void {
   fireEvent.click(fileReview().getByRole('button', { name: applyAdditionsName }));
 }
+async function selectAdditions(): Promise<HTMLElement> {
+  const region = await previewAdditions();
+  fireEvent.click(within(region).getByRole('radio', { name: 'انتخاب جداگانه' }));
+  return region;
+}
 const comparison = (): HTMLElement => screen.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
 function confirmReplacement(): void {
   fireEvent.click(within(comparison()).getByRole('button', { name: replaceName }));
@@ -1364,6 +1369,119 @@ it('previews disjoint file additions locally and restores the exact unsaved draf
     expect(undo()).toBeNull();
   });
 });
+
+it('adds only the chosen RFQ and its prerequisite, exports canonically and undoes without activation', async () => {
+  const { container } = boot(['insurance']);
+  toggle('مدیریت موجودی انبار');
+  const before = download();
+  await expectLocalOnly(async () => {
+    pick(file(JSON.stringify({ ...plan, modules: ['inventory', ...targetModules] })));
+    const region = await selectAdditions();
+    const diff = within(region);
+    const apply = diff.getByRole('button', { name: applyAdditionsName });
+    expect(apply).toBeDisabled();
+    fireEvent.click(apply);
+    expect(diff.getAllByRole('checkbox')).toHaveLength(3);
+    expect(diff.queryByRole('checkbox', { name: /مدیریت موجودی انبار/ })).toBeNull();
+    const rfq = diff.getByRole('checkbox', { name: 'افزودن استعلام محرمانهٔ قیمت از فایل' });
+    rfq.focus();
+    fireEvent.click(rfq);
+    expect(rfq).toHaveFocus();
+    expect(rfq).toBeChecked();
+    const dependency = diff.getByRole('checkbox', { name: 'افزودن تجمیع تقاضاها از فایل' });
+    expect(dependency).toBeChecked();
+    expect(dependency).toBeDisabled();
+    expect(region).toHaveTextContent(rfqPrerequisite);
+    expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+    );
+    expect(diff.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).not.toHaveTextContent(
+      'بازارگاه',
+    );
+    expect(apply).toBeEnabled();
+    expect(download()).toBe(before);
+    expect(undo()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+
+    confirmAdditions();
+    expect(download()).toBe(
+      JSON.stringify({ ...plan, modules: ['insurance', 'inventory', 'procurement', 'rfq'] }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('فعال').closest('li')).toContainElement(screen.getByText('بیمه'));
+    expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).toHaveTextContent('غیرفعال');
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(download()).toBe(before);
+    expect(checkedModules()).toEqual(['مدیریت موجودی انبار', 'بیمه']);
+    expect(undo()).toBeNull();
+  });
+});
+
+it('recomputes shared transitive prerequisites on a reviewed repair without changing the draft', async () => {
+  openTransitivePlanner();
+  pick(file(JSON.stringify({ ...plan, modules: ['inventory', 'rfq'] })));
+  const repair = await fileReview().findByRole('button', { name: reviewDependencies });
+  expectNoAdditions();
+  fireEvent.click(repair);
+  const diff = within(await selectAdditions());
+  const first = diff.getByRole('checkbox', { name: /اول/ });
+  const second = diff.getByRole('checkbox', { name: /دوم/ });
+  const base = diff.getByRole('checkbox', { name: /پایه/ });
+  fireEvent.click(first);
+  fireEvent.click(second);
+  expect(diff.getByText('پایه برای میانی')).toBeInTheDocument();
+  expect(diff.getByText('میانی برای اول و دوم')).toBeInTheDocument();
+  fireEvent.click(first);
+  expect(diff.getByText('میانی برای دوم')).toBeInTheDocument();
+  expect(base).toBeDisabled();
+  fireEvent.click(second);
+  expect(base).not.toBeChecked();
+  expect(base).toBeEnabled();
+  expect(diff.getByRole('button', { name: applyAdditionsName })).toBeDisabled();
+  fireEvent.click(base);
+  fireEvent.click(first);
+  fireEvent.click(first);
+  expect(base).toBeChecked();
+  expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(/^پایه$/);
+  fireEvent.click(diff.getByRole('radio', { name: 'افزودن همه' }));
+  expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+    /^پایه، میانی، اول، دوم$/,
+  );
+  expect(checkedModules()).toEqual(['مستقل']);
+  expect(getPlan()).toBeNull();
+  expect(undo()).toBeNull();
+});
+
+it.each([
+  ['stale', provinceId, ['inventory']],
+  ['foreign', 'another-province', ['insurance']],
+] as const)(
+  'rejects a %s plan in place of a pending selection and preserves undo',
+  async (_, id, active) => {
+    boot(['insurance']);
+    await applyFile(raw);
+    const source = createHash('sha256')
+      .update(JSON.stringify([id, active]))
+      .digest('hex');
+    await expectLocalOnly(async () => {
+      pick(file(JSON.stringify({ ...plan, modules: targetModules })));
+      const region = await selectAdditions();
+      fireEvent.click(within(region).getByRole('checkbox', { name: /استعلام محرمانه/ }));
+      pick(file(JSON.stringify({ ...plan, source, modules: targetModules })));
+      expect(region).not.toBeInTheDocument();
+      expect(await fileReview().findByRole('alert')).toHaveTextContent('قابل اعمال نیست');
+      expectReadOnlyFile();
+      expectNoAdditions();
+      expect(fileReview().queryByRole('radio')).toBeNull();
+      expect(fileReview().queryByRole('checkbox')).toBeNull();
+      expect(download()).toBe(raw);
+      fireEvent.click(screen.getByRole('button', { name: undoName }));
+      expect(checkedModules()).toEqual(['بیمه']);
+      expect(getPlan()).toBeNull();
+    });
+  },
+);
 
 it('invalidates an additions preview on edits or a new file and cancels without losing undo', async () => {
   boot(['insurance']);
