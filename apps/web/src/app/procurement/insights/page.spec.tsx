@@ -69,33 +69,81 @@ function linkHref(link: HTMLElement): string {
   return link.href;
 }
 
-beforeEach(() => {
-  jest.resetAllMocks();
-  jest.mocked(currentSession).mockResolvedValue(session);
-  jest.mocked(canPresent).mockReturnValue(true);
+function mockSampleGroups(...counts: number[]): void {
   jest.mocked(presentationView).mockResolvedValue({
     asOf: date,
     offices: [],
     agenda: [],
-    groups: [
-      {
-        id: 'sample-group',
-        product: 'sample-product',
-        title: sampleTitle,
-        submitted: date,
-        status: 'OPEN',
-        amount: 1,
-        needs: 1,
-        threshold: 1,
-        opened: date,
-        closes,
-        href: path,
-      },
-    ],
+    groups: counts.map((needs, index) => ({
+      id: `sample-group-${index}`,
+      product: `sample-product-${index}`,
+      title: sampleTitle,
+      submitted: date,
+      status: 'OPEN',
+      amount: 12,
+      needs,
+      threshold: 20,
+      opened: date,
+      closes,
+      href: path,
+    })),
   });
+}
+
+function registeredDemands(): string | null | undefined {
+  return screen.getByText('نیاز ثبت‌شده').previousElementSibling?.textContent;
+}
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(session);
+  jest.mocked(canPresent).mockReturnValue(true);
+  mockSampleGroups(5);
   jest
     .mocked(fetchDemands)
     .mockResolvedValue({ kind: 'UNAVAILABLE', status: 503, correlationId: 'test-read' });
+});
+
+it.each([
+  { counts: [5], expected: '۵' },
+  { counts: [5, 2], expected: '۷' },
+  { counts: [], expected: '۰' },
+])('totals registered needs across sample groups $counts', async ({ counts, expected }) => {
+  mockSampleGroups(...counts);
+  render(await navigate(path));
+
+  expect(registeredDemands()).toBe(expected);
+  expect(screen.queryAllByRole('article')).toHaveLength(counts.length);
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(fetchDemands).not.toHaveBeenCalled();
+});
+
+it('withholds an inaccurate sample total if the sum exceeds safe integer precision', async () => {
+  mockSampleGroups(Number.MAX_SAFE_INTEGER, 2);
+  render(await navigate(path));
+
+  expect(screen.getByRole('alert')).toHaveTextContent('اطلاعات خرید در دسترس نیست.');
+  expect(screen.queryByText('نیاز ثبت‌شده')).not.toBeInTheDocument();
+  expect(fetchDemands).not.toHaveBeenCalled();
+});
+
+it('keeps the company entry count and warning when its group cannot be loaded', async () => {
+  const screenView = render(await navigate(path));
+  const companyHref = linkHref(screen.getByRole('link', { name: 'خریدهای سازمان' }));
+  jest.mocked(fetchDemands).mockResolvedValue({
+    kind: 'OK',
+    data: { items: [demand, { ...demand, id: 'DMD_B' }], nextCursor: null },
+  });
+  jest
+    .mocked(fetchDemandAggregation)
+    .mockResolvedValue({ kind: 'UNAVAILABLE', status: 503, correlationId: 'test-group' });
+
+  screenView.rerender(await navigate(companyHref));
+
+  expect(registeredDemands()).toBe('۲');
+  expect(screen.getByRole('alert')).toHaveTextContent('بخشی از اطلاعات در گزارش نیست.');
+  expect(screen.queryByRole('article')).not.toBeInTheDocument();
+  expect(presentationView).toHaveBeenCalledTimes(1);
 });
 
 it.each([true, false])('retries company data with sample controls enabled = %s', async (shared) => {
@@ -150,6 +198,7 @@ it.each([true, false])('retries company data with sample controls enabled = %s',
   expect(fetchDemands).toHaveBeenLastCalledWith(session, { cursor: undefined });
   expect(presentationView).toHaveBeenCalledTimes(shared ? 1 : 0);
   expect(fetchDemandAggregation).toHaveBeenCalledWith(session, demand);
+  expect(registeredDemands()).toBe('۱');
   expect(screen.getByRole('heading', { name: companyTitle })).toBeVisible();
   expect(screen.queryByText(sampleTitle)).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: 'تلاش دوباره' })).not.toBeInTheDocument();
