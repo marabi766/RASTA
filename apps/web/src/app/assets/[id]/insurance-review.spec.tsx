@@ -7294,10 +7294,10 @@ describe('saved renewal simulation against its source policy', () => {
     const refresh = { name: /^بررسی وضعیت رسیدهای باقی‌ماندهٔ تمدید/ };
     const retry = { name: /^بررسی دوبارهٔ رسیدهای ناموفق تمدید/ };
     const otherSlot = 'rasta:insurance:other:receipt';
-    const history = (policy = source): React.ReactElement => (
+    const history = (policy = source, csrfToken: string = review.csrfToken): React.ReactElement => (
       <HistoryReceipt
         allowPending
-        review={{ ...review, renewalPolicyId: policy.id }}
+        review={{ ...review, csrfToken, renewalPolicyId: policy.id }}
         recoveryKey={policy.renewalRecoveryKey}
         policyNumber={policy.policyNumber}
         samples={samples}
@@ -7392,6 +7392,195 @@ describe('saved renewal simulation against its source policy', () => {
       expect(document.body).toHaveTextContent('بیمه‌نامهٔ فعلی تمدید نشد.');
       expect(document.body).not.toHaveTextContent(issued);
     });
+
+    const mixed = [reference, 'busy', otherReference, 'changed'];
+    const openFirst = { name: /نمایش رسید شبیه‌سازی تمدید شمارهٔ ۱ برای/ };
+
+    async function checkMixedHistory(): Promise<ReturnType<typeof render>> {
+      sessionStorage.setItem(slot, JSON.stringify(mixed));
+      const view = render(history());
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'busy' })
+        .mockResolvedValueOnce(otherReceipt)
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'changed' });
+      fireEvent.click(screen.getByRole('button', refresh));
+      expect(await screen.findByRole('button', retry)).toHaveTextContent('(۱)');
+      expect(screen.getByRole('group', row('۱'))).toHaveTextContent(
+        formatMoney(receipt.offer.premiumMinor),
+      );
+      return view;
+    }
+
+    it('keeps checked siblings when reopening a renewal and retries only the failed check', async () => {
+      await checkMixedHistory();
+      const fresh = { ...receipt, offer: { ...offer, premiumMinor: '9223372036854775805' } };
+      let finish!: (value: typeof fresh) => void;
+      action
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(otherReceipt);
+      fireEvent.click(screen.getByRole('button', openFirst));
+      expect(screen.getByRole('group', row('۳'))).toHaveTextContent(samples.sampleA);
+      expect(screen.getByRole('button', retry)).toBeDisabled();
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      await act(async () => finish(fresh));
+      expect(
+        screen.getByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+      ).toBeVisible();
+      expect(document.body).toHaveTextContent(formatMoney(fresh.offer.premiumMinor));
+      expect(document.body.innerHTML).not.toMatch(
+        /opaque-renewal|opaque-other-renewal|verified-lookup/,
+      );
+      expect(screen.getByRole('group', row('۲'))).toHaveTextContent('تأیید رسید فعلاً ممکن نیست');
+      expect(screen.getByRole('group', row('۳'))).toHaveTextContent(
+        formatMoney(offer.premiumMinor),
+      );
+      expect(screen.getByRole('group', row('۴'))).toHaveTextContent('شرایط تمدید تغییر کرده است');
+      const again = screen.getByRole('button', retry);
+      expect(again).toHaveTextContent('(۱)');
+      fireEvent.click(again);
+      await waitFor(() => expect(screen.queryByRole('button', retry)).toBeNull());
+      expect(screen.getByRole('group', row('۱'))).toHaveTextContent(
+        formatMoney(fresh.offer.premiumMinor),
+      );
+      expect(screen.getByRole('group', row('۲'))).toHaveTextContent(samples.sampleA);
+      expect(screen.getByRole('group', row('۳'))).toHaveTextContent(samples.sampleA);
+      expectStatusOnly([...mixed, reference, 'busy']);
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify(mixed));
+      expect(document.body.innerHTML).not.toMatch(
+        /opaque-renewal|opaque-other-renewal|verified-lookup/,
+      );
+      expect(document.body).toHaveTextContent(
+        'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.',
+      );
+      expect(document.body).toHaveTextContent('بیمه‌نامهٔ فعلی تمدید نشد.');
+      expect(document.body).not.toHaveTextContent(issued);
+    });
+
+    it('replaces stale terms on a failed read and never retries a confirmation', async () => {
+      await checkMixedHistory();
+      action
+        .mockRejectedValueOnce(new Error('private-error'))
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference, retryConfirmation: true })
+        .mockResolvedValueOnce(otherReceipt);
+      fireEvent.click(screen.getByRole('button', openFirst));
+      await waitFor(() => expect(screen.getByRole('button', openFirst)).toBeEnabled());
+      expect(screen.getByRole('button', retry)).toHaveTextContent('(۲)');
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(screen.getByRole('group', row('۳'))).toHaveTextContent(samples.sampleA);
+      fireEvent.click(screen.getByRole('button', openFirst));
+      await waitFor(() => expect(screen.getByRole('button', retry)).toBeEnabled());
+      expect(screen.getByRole('button', retry)).toHaveTextContent('(۱)');
+      fireEvent.click(screen.getByRole('button', retry));
+      await waitFor(() => expect(screen.queryByRole('button', retry)).toBeNull());
+      expect(screen.getByRole('group', row('۱'))).toHaveTextContent('وضعیت این رسید تأیید نشد');
+      expect(document.body.innerHTML).not.toMatch(/private-error|opaque-renewal/);
+      expectStatusOnly([...mixed, reference, reference, 'busy']);
+    });
+
+    it('drops checked summaries when an expired receipt changes the saved list', async () => {
+      await checkMixedHistory();
+      action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      fireEvent.click(screen.getByRole('button', openFirst));
+      expect(
+        await screen.findByText(/رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است/),
+      ).toBeVisible();
+      expect(screen.getByRole('button', refresh)).toHaveTextContent('(۳)');
+      expect(screen.queryByRole('group', { name: /^وضعیت رسید شمارهٔ/ })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify(mixed.slice(1)));
+      expectStatusOnly([...mixed, reference]);
+    });
+
+    it('clears every renewal status when fresh verification loses access', async () => {
+      await checkMixedHistory();
+      action.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+      fireEvent.click(screen.getByRole('button', openFirst));
+      expect(await screen.findByText(/نشست شما پایان یافته است/)).toBeVisible();
+      expect(screen.queryByRole('group', { name: /^وضعیت رسید شمارهٔ/ })).toBeNull();
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(offer.premiumMinor));
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expectStatusOnly([...mixed, reference]);
+    });
+
+    it('clears checked siblings when the subsequent comparison is refused', async () => {
+      await checkMixedHistory();
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      fireEvent.click(screen.getByRole('button', openFirst));
+      fireEvent.click(await screen.findByRole('button', { name: /مقایسه با رسید شمارهٔ ۳ برای/ }));
+      expect(await screen.findByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+      expect(screen.queryByRole('group', { name: /^وضعیت رسید شمارهٔ/ })).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(offer.premiumMinor));
+      expectStatusOnly([...mixed, reference, reference]);
+    });
+
+    it('does not restore checked siblings after a refused manual renewal lookup', async () => {
+      await checkMixedHistory();
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+      fireEvent.click(screen.getByRole('button', openFirst));
+      await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB });
+      fireEvent.click(screen.getByRole('button', { name: /^پیگیری رسید تمدید با شناسه/ }));
+      fireEvent.change(screen.getByLabelText('شناسهٔ پیگیری تمدید'), {
+        target: { value: 'manual' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت رسید' }));
+      expect(await screen.findByText(/نشست شما پایان یافته است/)).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: 'بازگشت به رسیدهای ذخیره‌شده' }));
+      expect(document.body).not.toHaveTextContent(formatMoney(offer.premiumMinor));
+      expect(screen.getByRole('button', refresh)).toHaveTextContent('(۴)');
+      expectStatusOnly([...mixed, reference, 'manual']);
+    });
+
+    it.each(['tenant recovery key', 'session token', 'pending request'])(
+      'discards late renewal details and sibling checks when the %s changes',
+      async (change) => {
+        sessionStorage.setItem(otherSlot, JSON.stringify(mixed));
+        const { rerender } = await checkMixedHistory();
+        let finish!: (value: typeof receipt) => void;
+        action.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        );
+        fireEvent.click(screen.getByRole('button', openFirst));
+        if (change === 'pending request') {
+          sessionStorage.setItem(pendingSlot, pending);
+          act(() => {
+            window.dispatchEvent(new Event('pageshow'));
+          });
+          expect(screen.queryByRole('button', refresh)).toBeNull();
+          sessionStorage.removeItem(pendingSlot);
+          act(() => {
+            window.dispatchEvent(new Event('pageshow'));
+          });
+        } else {
+          rerender(
+            change === 'session token'
+              ? history(source, 'changed-session')
+              : history({ ...source, renewalRecoveryKey: other.renewalRecoveryKey }),
+          );
+          expect(screen.getByRole('button', refresh)).toHaveTextContent('(۴)');
+        }
+        expect(screen.queryByRole('group', { name: /^وضعیت رسید شمارهٔ/ })).toBeNull();
+        await act(async () => finish(receipt));
+        expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(document.body).not.toHaveTextContent(formatMoney(offer.premiumMinor));
+        rerender(history());
+        expect(screen.getByRole('button', refresh)).toHaveTextContent('(۴)');
+        expect(screen.queryByRole('group', { name: /^وضعیت رسید شمارهٔ/ })).toBeNull();
+        expectStatusOnly([...mixed, reference]);
+      },
+    );
 
     it('checks at most ten distinct valid references including the already open receipt', async () => {
       const refs = Array.from({ length: 10 }, (_, index) => 'ref-' + index);
