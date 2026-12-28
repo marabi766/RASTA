@@ -1,3 +1,4 @@
+import { parse as parseQuery } from 'node:querystring';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
@@ -938,8 +939,12 @@ describe('supplier performance from buyer orders', () => {
   };
   const gateway = jest.mocked(callGateway);
   const linkName = { name: 'بخش عملکرد تأمین‌کننده' };
+  const backName = { name: 'بازگشت به سفارش خرید' };
+  const directoryName = { name: 'بازگشت به فهرست تأمین‌کنندگان' };
   const unavailable = 'پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.';
   const directory = '/v1/suppliers?limit=200&organizationId=ORG-SELLER';
+  const supplierPath = `/v1/suppliers/${seller.id}`;
+  const orderPath = `/v1/orders/${ORDER_ID}`;
   const supplierReads = () =>
     gateway.mock.calls.map(([r]) => r).filter((r) => r.path.startsWith('/v1/suppliers'));
 
@@ -955,10 +960,18 @@ describe('supplier performance from buyer orders', () => {
     result: readonly SupplierSummary[] | GatewayRequestError,
     viewer = buyer,
     current = order,
+    target = new URL(
+      pageHref(viewer, `/orders/${ORDER_ID}`, {
+        role: 'BUYER',
+        supplierId: foreign.id,
+        supplierOrganizationId: foreign.organizationId,
+      }),
+      'http://portal.test',
+    ),
   ): Promise<void> {
     jest.mocked(currentSession).mockResolvedValue(viewer);
     gateway.mockReset().mockImplementation(async ({ path }) => {
-      if (path === `/v1/orders/${ORDER_ID}`) return { data: current, correlationId: 'order' };
+      if (path === orderPath) return { data: current, correlationId: 'order' };
       if (path.startsWith('/v1/returns?'))
         return { data: { items: [], nextCursor: null }, correlationId: 'returns' };
       if (path === '/v1/wallets/provider/disclosure')
@@ -973,20 +986,59 @@ describe('supplier performance from buyer orders', () => {
       throw new Error('Unexpected order read');
     });
     const page = await OrderPage({
-      params: Promise.resolve({ id: ORDER_ID }),
-      searchParams: Promise.resolve({
-        [CONTEXT_PARAM]: pageContext(viewer),
-        role: 'BUYER',
-        supplierId: foreign.id,
-        supplierOrganizationId: foreign.organizationId,
-      }),
+      params: Promise.resolve({ id: target.pathname.slice('/orders/'.length) }),
+      searchParams: Promise.resolve(parseQuery(target.search.slice(1))),
     });
     render(<>{(page.props as { children: ReactNode }).children}</>);
     expect(gateway.mock.calls.every(([request]) => (request.method ?? 'GET') === 'GET')).toBe(true);
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
 
-  it('links only the matching record and leaves measured performance to the supplier page', async () => {
+  async function performanceTarget(): Promise<URL> {
+    await openOrder([seller]);
+    return new URL(href(screen.getByRole('link', linkName)), 'http://portal.test');
+  }
+
+  async function openSupplier(
+    target: URL,
+    {
+      viewer = buyer,
+      record = seller,
+      current = order,
+    }: {
+      viewer?: WebSession;
+      record?: SupplierSummary | GatewayRequestError;
+      current?: typeof order | Error;
+    } = {},
+  ): Promise<void> {
+    cleanup();
+    jest.mocked(currentSession).mockResolvedValue(viewer);
+    gateway.mockReset().mockImplementation(async ({ path }) => {
+      if (path === orderPath) {
+        if (current instanceof Error) throw current;
+        return { data: current, correlationId: 'order' };
+      }
+      if (path === `/v1${target.pathname}`) {
+        if (record instanceof GatewayRequestError) throw record;
+        return {
+          data: { ...record, registeredBy: 'USR_TEST', qualifications: [], suspensions: [] },
+          correlationId: 'supplier',
+        };
+      }
+      throw new Error('Unexpected supplier read');
+    });
+    const page = await SupplierPage({
+      params: Promise.resolve({ id: target.pathname.slice('/suppliers/'.length) }),
+      searchParams: Promise.resolve(parseQuery(target.search.slice(1))),
+    });
+    render(<>{page.props.children}</>);
+    expect(document.body).not.toHaveTextContent(ORDER_ID);
+    expect(document.body).not.toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(gateway.mock.calls.every(([request]) => (request.method ?? 'GET') === 'GET')).toBe(true);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  it('returns to the verified buyer order even when measured performance is unavailable', async () => {
     await openOrder([foreign, seller]);
     expect(supplierReads().map((request) => request.path)).toEqual([directory]);
     expect(credentialHeaders(supplierReads()[0].credential)).toEqual({
@@ -998,28 +1050,104 @@ describe('supplier performance from buyer orders', () => {
     const link = screen.getByRole('link', linkName);
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
     expect(link.closest('form')).toBeNull();
-    expect(href(link)).toBe(
-      `/suppliers/${seller.id}?${CONTEXT_PARAM}=${pageContext(buyer)}#supplier-performance`,
-    );
-
     const target = new URL(href(link), 'http://portal.test');
-    cleanup();
-    gateway.mockReset().mockResolvedValueOnce({
-      data: { ...seller, registeredBy: 'USR_TEST', qualifications: [], suspensions: [] },
-      correlationId: 'supplier',
+    expect(target.pathname).toBe(`/suppliers/${seller.id}`);
+    expect(target.hash).toBe('#supplier-performance');
+    expect([...target.searchParams.keys()]).toEqual(['fromOrder', CONTEXT_PARAM]);
+    expect(target.searchParams.get(CONTEXT_PARAM)).toBe(pageContext(buyer));
+    expect(target.href).not.toContain(ORDER_ID);
+    const [payload] = target.searchParams.get('fromOrder')!.split('.');
+    expect(JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))).toEqual({
+      orderId: ORDER_ID,
+      exp: expect.any(Number),
     });
-    const page = await SupplierPage({
-      params: Promise.resolve({ id: target.pathname.slice('/suppliers/'.length) }),
-      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
-    });
-    render(<>{(page.props as { children: ReactNode }).children}</>);
+    await openSupplier(target);
     const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
     expect(panel).toContainElement(document.getElementById(target.hash.slice(1)));
     expect(panel).toHaveTextContent('نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.');
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([supplierPath, orderPath]);
+    expect(credentialHeaders(gateway.mock.calls[1][0].credential)).toEqual({
+      authorization: `Bearer ${buyer.accessToken}`,
+      'x-organization-id': buyer.organizationId,
+    });
+    expect(screen.getByRole('link', directoryName)).toHaveAttribute('href', '/suppliers');
+    const back = screen.getByRole('link', backName);
+    expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(back.closest('form')).toBeNull();
+    expect(href(back)).toBe(pageHref(buyer, `/orders/${ORDER_ID}`, { role: 'BUYER' }));
+    const destination = new URL(href(back), target);
+    cleanup();
+    await openOrder([seller], buyer, order, destination);
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(document.body).toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).toHaveTextContent('حالت نمایشی');
+  });
+
+  it.each([
+    ['another seller', { ...order, supplierOrganizationId: foreign.organizationId }],
+    [
+      'another buyer visible to the platform reader',
+      { ...order, buyerOrganizationId: 'ORG-OTHER' },
+    ],
+    ['another order', { ...order, id: `${ORDER_ID.slice(0, -1)}B` }],
+    ['a refused read', new GatewayRequestError(403, 'denied')],
+    ['an unavailable order', new GatewayRequestError(503, 'unavailable')],
+    ['an interrupted read', new Error('connection lost')],
+  ] as const)('omits the order link after rechecking %s', async (_case, current) => {
+    await openSupplier(await performanceTarget(), { current });
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([supplierPath, orderPath]);
+    expect(screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeVisible();
+    expect(screen.queryByRole('link', backName)).toBeNull();
+    expect(screen.getByRole('link', directoryName)).toHaveAttribute('href', '/suppliers');
+  });
+
+  it('does not read either record after an organization switch', async () => {
+    await openSupplier(await performanceTarget(), { viewer: sellerViewer });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', backName)).toBeNull();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+  });
+
+  it('does not transplant the signed origin to another record of the same seller', async () => {
+    const target = await performanceTarget();
+    target.pathname = `/suppliers/${foreign.id}`;
+    await openSupplier(target, { record: { ...seller, id: foreign.id } });
     expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
-      `/v1/suppliers/${seller.id}`,
+      `/v1/suppliers/${foreign.id}`,
     ]);
-    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', backName)).toBeNull();
+  });
+
+  it.each([
+    ['a different login', { viewer: { ...buyer, csrfToken: 'other-login' } }],
+    ['a different user', { viewer: { ...buyer, subject: 'other-user' } }],
+    ['a reassigned record', { record: { ...seller, organizationId: foreign.organizationId } }],
+    ['a different record ID', { record: { ...seller, id: foreign.id } }],
+    ['a missing supplier', { record: new GatewayRequestError(404, 'missing') }],
+  ] as const)('skips the order read for %s', async (_case, options) => {
+    await openSupplier(await performanceTarget(), options);
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([supplierPath]);
+    expect(screen.queryByRole('link', backName)).toBeNull();
+  });
+
+  it.each([
+    ['missing context', (query: URLSearchParams) => query.delete(CONTEXT_PARAM)],
+    ['an unsigned order', (query: URLSearchParams) => query.set('fromOrder', ORDER_ID)],
+    ['a duplicate', (query: URLSearchParams) => query.append('fromOrder', ORDER_ID)],
+    ['a comparison', (query: URLSearchParams) => query.set('fromProduct', 'PRD_1')],
+    ['a directory cursor', (query: URLSearchParams) => query.set('cursor', 'SUP_prev')],
+    [
+      'an arbitrary destination',
+      (query: URLSearchParams) => query.set('returnTo', '//invalid.test'),
+    ],
+  ] as const)('ignores an origin with %s before reading the order', async (_case, change) => {
+    const target = await performanceTarget();
+    change(target.searchParams);
+    await openSupplier(target);
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([supplierPath]);
+    expect(screen.queryByRole('link', backName)).toBeNull();
+    expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
+    expect(screen.getByRole('link', directoryName)).toHaveAttribute('href', '/suppliers');
   });
 
   it.each([

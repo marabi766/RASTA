@@ -12,7 +12,7 @@ import { webServerEnv } from '@/server/env';
 import { readOrderShipments } from '@/server/inventory';
 import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { readOrderFinance } from '@/server/order-finance';
-import { fetchOrder } from '@/server/orders';
+import { fetchOrder, type OrderDetail } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
@@ -33,6 +33,7 @@ import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { supplierOrderOrigin } from '@/app/suppliers/supplier-order-link';
 import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 
 import { orderQueueParams } from '../OrdersScreen';
@@ -91,7 +92,7 @@ export default async function OrderPage({
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
   let isBuyer = false;
-  let supplierOrganizationId: string | undefined;
+  let buyerOrder: OrderDetail | undefined;
   let purchaseRewardsHref: string | undefined;
   let queueHref = '/orders';
   let queueToken: string | undefined;
@@ -101,7 +102,7 @@ export default async function OrderPage({
     const side = sideOf(caller, order);
     isBuyer = side === 'BUYER';
     if (isBuyer && order.buyerOrganizationId !== order.supplierOrganizationId) {
-      supplierOrganizationId = order.supplierOrganizationId;
+      buyerOrder = order;
       if (order.status === 'COMPLETED') {
         // Reuse the session's gated purchase history link. Keep the order ID on this page.
         purchaseRewardsHref = portalNavForSession(session).find(
@@ -175,9 +176,7 @@ export default async function OrderPage({
     result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
       : null,
-    supplierOrganizationId
-      ? resolveSupplierPerformance(session, supplierOrganizationId)
-      : undefined,
+    buyerOrder ? resolveSupplierPerformance(session, buyerOrder) : undefined,
   ]);
 
   return renderOrderPage(
@@ -214,7 +213,7 @@ const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
 
 async function resolveSupplierPerformance(
   session: WebSession,
-  supplierOrganizationId: string,
+  { id, supplierOrganizationId }: Pick<OrderDetail, 'id' | 'supplierOrganizationId'>,
 ): Promise<OrderDetailScreenProps['supplierPerformance']> {
   const scope = supplierRecordScope(session);
   if (
@@ -240,7 +239,12 @@ async function resolveSupplierPerformance(
   if (!path) return null;
   return {
     name: supplier.displayName,
-    href: contextHref(pageContext(session), `${path}#supplier-performance`, {}, { bindPath: true }),
+    href: contextHref(
+      pageContext(session),
+      `${path}#supplier-performance`,
+      { fromOrder: supplierOrderOrigin(session, id, supplier) },
+      { bindPath: true },
+    ),
   };
 }
 
