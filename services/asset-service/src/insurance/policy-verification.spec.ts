@@ -24,11 +24,12 @@ describe('fixture coverage periods', () => {
     validTo: '2027-03-01T00:00:00.000Z',
   };
   const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' };
+  const dated = { ...fixture, scope: 'IDENTITY_AND_PERIOD' };
 
   it('matches exact sale instants and sends only the ownership scope', async () => {
     const lookup = jest.fn().mockResolvedValue(evidence);
     await expect(verifyPolicy({ lookup }, sale)).resolves.toStrictEqual({
-      ...fixture,
+      ...dated,
       result: 'MATCH',
     });
     expect(lookup.mock.calls).toStrictEqual([[scope]]);
@@ -49,7 +50,7 @@ describe('fixture coverage periods', () => {
 
     await expect(pending).resolves.toStrictEqual({ ...fixture, result: 'UNAVAILABLE' });
     await expect(verifyPolicy({ lookup: () => evidence }, sale)).resolves.toStrictEqual({
-      ...fixture,
+      ...dated,
       result: 'MATCH',
     });
   });
@@ -57,7 +58,18 @@ describe('fixture coverage periods', () => {
   it('preserves comparisons for seed references without a period', async () => {
     await expect(verifyPolicy({ lookup: () => terms }, sale)).resolves.toStrictEqual({
       ...fixture,
+      scope: 'IDENTITY_ONLY',
       result: 'MATCH',
+    });
+  });
+
+  it('limits undated differences to identity without disclosing the reference', async () => {
+    const lookup = () => ({ ...terms, policyNumber: 'private-test-marker' });
+    await expect(verifyPolicy({ lookup }, sale)).resolves.toStrictEqual({
+      ...fixture,
+      scope: 'IDENTITY_ONLY',
+      result: 'MISMATCH',
+      mismatchedFields: ['policyNumber'],
     });
   });
 
@@ -79,7 +91,7 @@ describe('fixture coverage periods', () => {
       [field]: shifted,
     });
     await expect(verifyPolicy({ lookup }, renewal)).resolves.toStrictEqual({
-      ...fixture,
+      ...dated,
       result: 'MISMATCH',
       mismatchedFields: [field],
     });
@@ -93,7 +105,7 @@ describe('fixture coverage periods', () => {
       validTo: '2027-03-02T00:00:00Z',
     });
     await expect(verifyPolicy({ lookup }, sale)).resolves.toStrictEqual({
-      ...fixture,
+      ...dated,
       result: 'MISMATCH',
       mismatchedFields: ['policyNumber', 'validFrom', 'validTo'],
     });
@@ -110,6 +122,8 @@ describe('fixture coverage periods', () => {
   it.each([
     { ...terms, validFrom: evidence.validFrom },
     { ...terms, validTo: evidence.validTo },
+    { ...terms, scope: 'IDENTITY_AND_PERIOD' },
+    { ...evidence, premiumMinor: '9007199254740993' },
     { ...evidence, validFrom: '2026-02-29T00:00:00Z' },
     { ...evidence, validTo: 'private-test-marker' },
     { ...evidence, validTo: '2027-03-01T00:00:00' },

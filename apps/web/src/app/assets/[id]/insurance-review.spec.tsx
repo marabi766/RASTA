@@ -222,6 +222,12 @@ const match = {
   result: 'MATCH',
   message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
 } as const;
+const datedMatch = {
+  ...match,
+  scope: 'IDENTITY_AND_PERIOD',
+  message:
+    'شمارهٔ بیمه‌نامه، بیمه‌گر، نوع پوشش و تاریخ‌های شروع و پایان اعتبار با نمونه مطابقت دارند.',
+} as const;
 const verifyPolicy = jest.mocked(submitPolicyVerification);
 const verifyPolicies = jest.mocked(submitPolicyVerifications);
 const matchedPolicy = {
@@ -414,6 +420,9 @@ describe('new sale after losing the tab receipt', () => {
   });
 
   it('checks two receipt matches independently even when the second reply arrives first', async () => {
+    const undated = `${match.message} تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.`;
+    const mismatch =
+      'مغایرت با نمونه در تاریخ پایان اعتبار. تاریخ‌های شروع و پایان اعتبار نیز بررسی شده‌اند.';
     let finish!: (value: InsuranceActions.VerificationState) => void;
     verifyPolicy
       .mockReturnValueOnce(
@@ -421,12 +430,18 @@ describe('new sale after losing the tab receipt', () => {
           finish = resolve;
         }),
       )
-      .mockResolvedValueOnce({ ...match, issuance: 'REVOKED' });
+      .mockResolvedValueOnce({
+        ...datedMatch,
+        result: 'MISMATCH',
+        message: mismatch,
+        issuance: 'REVOKED',
+      });
     const secondRefresh = { ...policyRefresh, policyId: 'INS-OTHER', token: 'signed-second-view' };
     await openMatches([
-      matchedPolicy,
+      { ...matchedPolicy, comparison: datedMatch.message },
       {
         ...matchedPolicy,
+        comparison: undated,
         policyNumber: 'POL-16',
         href: '/assets/current#policy-def',
         period: {
@@ -445,7 +460,13 @@ describe('new sale after losing the tab receipt', () => {
     const first = screen.getByRole('button', checkMatch);
     const second = screen.getByRole('button', { name: 'بررسی دوبارهٔ صدور بیمه‌نامهٔ POL-16' });
     const revoked = 'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.';
+    expect(within(first.closest('li')!).getByText(datedMatch.message)).toBeVisible();
+    expect(within(second.closest('li')!).getByText(undated)).toBeVisible();
+    expect(
+      screen.getAllByText(/این مقایسه صدور بیمه‌نامه یا ارتباط آن با رسید را تأیید نمی‌کند/),
+    ).toHaveLength(2);
     fireEvent.click(first);
+    expect(screen.queryByText(datedMatch.message)).toBeNull();
     expect(first).toBeDisabled();
     fireEvent.click(first);
     expect(verifyPolicy).toHaveBeenCalledTimes(1);
@@ -455,6 +476,9 @@ describe('new sale after losing the tab receipt', () => {
     await act(async () => finish({ ...match, issuance: 'ISSUED' }));
     expect(within(first.closest('li')!).getByText(issued)).toBeVisible();
     expect(within(second.closest('li')!).getByText(revoked)).toBeVisible();
+    expect(within(second.closest('li')!).getByText(mismatch)).toBeVisible();
+    expect(within(first.closest('li')!).queryByText(mismatch)).toBeNull();
+    expect(screen.queryByText(undated)).toBeNull();
     expect(
       verifyPolicy.mock.calls.map(([asset, id, token, form]) => [
         asset,
@@ -481,7 +505,7 @@ describe('new sale after losing the tab receipt', () => {
     verifyPolicy
       .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
       .mockResolvedValueOnce({ ...match, issuance: 'ISSUED' })
-      .mockResolvedValueOnce(match)
+      .mockResolvedValueOnce(datedMatch)
       .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
     await openMatches([{ ...matchedPolicy, issuance: 'ISSUED' }]);
     const check = screen.getByRole('button', checkMatch);
@@ -494,11 +518,13 @@ describe('new sale after losing the tab receipt', () => {
     fireEvent.click(check);
     expect(await screen.findByText(unavailableIssuance)).toBeVisible();
     expect(screen.queryByText(issued)).toBeNull();
+    expect(screen.getByText(datedMatch.message)).toBeVisible();
     fireEvent.click(check);
     expect(
       await screen.findByText('بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید.'),
     ).toBeVisible();
     expect(screen.queryByRole('button', checkMatch)).toBeNull();
+    expect(screen.queryByText(datedMatch.message)).toBeNull();
     expect(screen.getByRole('heading', heading)).toBeVisible();
     expect(readPolicies).toHaveBeenCalledTimes(1);
     expect(action).not.toHaveBeenCalled();

@@ -34,17 +34,26 @@ export interface PolicyVerificationAdapter {
 }
 
 const FIXTURE_VERIFICATION_TIMEOUT_MS = 1_000;
-const comparedFields = ['policyNumber', 'insurerName', 'coverage'] as const;
-export const POLICY_COMPARISON_FIELDS = [...comparedFields, 'validFrom', 'validTo'] as const;
+export const POLICY_IDENTITY_FIELDS = ['policyNumber', 'insurerName', 'coverage'] as const;
+export const POLICY_COMPARISON_FIELDS = [
+  ...POLICY_IDENTITY_FIELDS,
+  'validFrom',
+  'validTo',
+] as const;
+export const POLICY_COMPARISON_SCOPES = ['IDENTITY_ONLY', 'IDENTITY_AND_PERIOD'] as const;
 type ComparedField = (typeof POLICY_COMPARISON_FIELDS)[number];
+
+type Comparison = {
+  readonly scope: (typeof POLICY_COMPARISON_SCOPES)[number];
+} & (
+  | { readonly result: 'MATCH' }
+  | { readonly result: 'MISMATCH'; readonly mismatchedFields: readonly ComparedField[] }
+);
 
 export type PolicyVerification = {
   readonly source: 'FIXTURE';
   readonly live: 'UNCONFIRMED';
-} & (
-  | { readonly result: 'MATCH' | 'UNAVAILABLE' }
-  | { readonly result: 'MISMATCH'; readonly mismatchedFields: readonly ComparedField[] }
-);
+} & ({ readonly result: 'UNAVAILABLE' } | Comparison);
 
 function sameScope(a: Scope, b: Scope): boolean {
   return (
@@ -98,7 +107,8 @@ export async function verifyPolicy(
   adapter: PolicyVerificationAdapter | undefined,
   row: Recorded,
 ): Promise<PolicyVerification> {
-  const unavailable = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' } as const;
+  const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
+  const unavailable = { ...fixture, result: 'UNAVAILABLE' } as const;
   // Keep the dossier contract and document-link checks independent of local evidence.
   if (!adapter) return unavailable;
   const { organizationId, assetId, id, ownershipGeneration } = row;
@@ -114,10 +124,11 @@ export async function verifyPolicy(
     if (performance.now() >= expiresAt) return unavailable;
     const { data } = evidenceSchema.safeParse(reply);
     if (!data || !sameScope(scope, data)) return unavailable;
-    const mismatchedFields: ComparedField[] = comparedFields.filter(
+    const mismatchedFields: ComparedField[] = POLICY_IDENTITY_FIELDS.filter(
       (field) => data[field] !== row[field],
     );
-    if ('validFrom' in data) {
+    const hasPeriod = 'validFrom' in data;
+    if (hasPeriod) {
       const start = row.validFrom.getTime();
       const end = row.validTo.getTime();
       const referenceStart = Date.parse(data.validFrom);
@@ -126,9 +137,13 @@ export async function verifyPolicy(
       if (referenceStart !== start) mismatchedFields.push('validFrom');
       if (referenceEnd !== end) mismatchedFields.push('validTo');
     }
+    const compared = {
+      ...fixture,
+      scope: hasPeriod ? 'IDENTITY_AND_PERIOD' : 'IDENTITY_ONLY',
+    } as const;
     return mismatchedFields.length
-      ? { ...unavailable, result: 'MISMATCH', mismatchedFields }
-      : { ...unavailable, result: 'MATCH' };
+      ? { ...compared, result: 'MISMATCH', mismatchedFields }
+      : { ...compared, result: 'MATCH' };
   } catch {
     // Neither provider failures nor raw evidence belong in the dossier or logs.
     return unavailable;

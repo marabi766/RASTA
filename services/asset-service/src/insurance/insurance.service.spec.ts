@@ -216,8 +216,8 @@ describe('InsuranceService', () => {
       insuredValueMinor: null,
     };
     const timeoutMs = 1_000;
-    const match = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED' };
-    const unavailable = { ...match, result: 'UNAVAILABLE' };
+    const unavailable = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
+    const match = { ...unavailable, result: 'MATCH', scope: 'IDENTITY_AND_PERIOD' };
     const delayedMatch = (): Promise<unknown> =>
       new Promise((resolve) =>
         setTimeout(() => resolve({ ...scope, id: row.id, ...terms }), timeoutMs - 1),
@@ -464,7 +464,7 @@ describe('InsuranceService', () => {
       expect(result.map(({ verification }) => verification)).toStrictEqual([
         undefined,
         unavailable,
-        match,
+        { ...match, scope: 'IDENTITY_ONLY' },
         unavailable,
       ]);
       expect(result[2]).toMatchObject({ status: 'CANCELLED', premiumMinor: '9007199254740993' });
