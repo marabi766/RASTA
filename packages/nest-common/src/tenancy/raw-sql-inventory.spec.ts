@@ -330,7 +330,7 @@ describe('economic purchase rewards', () => {
     ['purchase-reservation.ts', [insert, bound, bound]],
     ['purchase-reservation-evidence.ts', [bound]],
     ['purchase-reversal-impact.ts', [bound]],
-    ['purchase-reversal.ts', [bound, bound, bound, bound, bound, bound, bound]],
+    ['purchase-reversal.ts', [bound, bound, bound, bound, bound, bound, bound, bound, bound]],
     ['purchase-settlement.ts', [bound]],
     ['purchase-snapshot.ts', [bound]],
     [
@@ -361,6 +361,17 @@ describe('economic purchase rewards', () => {
       else expect(row.decision).toMatch(decision);
     });
     expect(unclassified(actual, reviewed)).toEqual([]);
+  });
+
+  it('only treats the reviewed controller test references as Jest reads', () => {
+    const file = reward + 'reward.controller.spec.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const actual = sites(source, file);
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(actual).toHaveLength(101);
+    expect(reviewed.map(key)).toEqual(actual.map(key));
+    const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
+    expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
   });
 
   const allMockReferences = /\.\$(?:query|execute)Raw(?:Unsafe)?\b/g;
@@ -429,6 +440,11 @@ describe('economic purchase rewards', () => {
     ['purchase-reservation.ts', 'FOR UPDATE OF t, s', ''],
     ['purchase-reservation.ts', 'AND user_id = ${userId}', ''],
     ['purchase-reversal.ts', 'AND g.user_id = ${userId}', ''],
+    ['purchase-reversal.ts', 'AND e.rule_ids = ${ruleIds}::text[]', ''],
+    ['purchase-reversal.ts', 'e.subject_user_id = ${userId} AND e.rule_ids', 'TRUE AND e.rule_ids'],
+    ['purchase-reversal.ts', 'g.user_id = e.subject_user_id AND g.rule_id', 'TRUE AND g.rule_id'],
+    ['purchase-reversal.ts', 'sibling.organization_id = e.organization_id', 'TRUE'],
+    ['purchase-reversal.ts', 'includeUnposted ? Prisma.sql', 'true ? Prisma.sql'],
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
@@ -636,6 +652,9 @@ describe('interpolated SQL fragments and compensation guards', () => {
     [
       reward + 'purchase-reversal.ts',
       {
+        'noOtherSettlement()': 'e0c2fb5ffc820ffbf477614a97c4a169e5d2a96b69c95f6bef1104218c806373',
+        'completeUnpostedReservation()':
+          '443ef5b211a57de6002ecd479470a747c3b160e255b23a87c0edf46013bc0523',
         'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
         appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
         hasPendingSibling: '4ba16b8f55f938a7f4164904c1cf3e3107b918b2937ceb9c39169a0cf6fad6ea',
