@@ -23,14 +23,15 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 import { MAX_CATALOGUE_CATEGORY } from '../MarketplaceScreen';
+import { readReviewFocus } from '../offers/stock-focus';
 import { canPreviewAsSeller, PRODUCT_SEGMENT, SELLER_PREVIEW } from '../seller-preview';
-import { OffersScreen } from './OffersScreen';
+import { OffersScreen, type OffersScreenProps } from './OffersScreen';
 import {
   actingOrganizationId,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext, type PageParams } from '@/server/page-context';
 
 /**
  * The `/marketplace/[productId]` route — مقایسه پیشنهادها (docs/16 §
@@ -55,6 +56,27 @@ function quantityOf(value: string | string[] | undefined): string | undefined {
     return undefined;
   }
   return canonicalQuantity(value) === value ? value : undefined;
+}
+
+function sellerPreviewFor(
+  session: WebSession,
+  productId: string,
+  { from, focus }: PageParams,
+  roles: readonly string[] | null,
+): OffersScreenProps['sellerPreview'] {
+  if (
+    from !== SELLER_PREVIEW.from ||
+    !PRODUCT_SEGMENT.test(productId) ||
+    !canPreviewAsSeller(roles)
+  ) {
+    return undefined;
+  }
+  // Older previews only identified the product. Never echo an unverified selection.
+  if (focus === undefined) return SELLER_PREVIEW;
+  if (typeof focus !== 'string' || readReviewFocus(session, focus)?.productId !== productId) {
+    return undefined;
+  }
+  return { ...SELLER_PREVIEW, focus };
 }
 
 export default async function ProductOffersPage({
@@ -132,11 +154,7 @@ export default async function ProductOffersPage({
       suppliers={suppliers}
       supplierScope={supplierRecordScope(session)}
       productId={productId}
-      sellerPreview={
-        search.from === SELLER_PREVIEW.from &&
-        PRODUCT_SEGMENT.test(productId) &&
-        canPreviewAsSeller(roles)
-      }
+      sellerPreview={sellerPreviewFor(session, productId, search, roles)}
       sort={sort}
       catalogue={catalogue}
       demoMode={demoMode}

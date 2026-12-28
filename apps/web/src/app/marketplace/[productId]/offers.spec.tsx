@@ -7,6 +7,7 @@ import { OffersScreen } from './OffersScreen';
 import { submitPlaceOrder } from './place-order-actions';
 import ProductOffersPage from './page';
 import MarketplacePage from '../page';
+import { mintReviewFocus } from '../offers/stock-focus';
 import SupplierPage from '@/app/suppliers/[id]/page';
 import { formatMoney } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -337,10 +338,26 @@ function resultsQuery(view: ReturnType<typeof render>): Record<string, string> {
 }
 
 function sellerOffersQuery(view: ReturnType<typeof render>): Record<string, string> {
-  const link = navigationLink(view, /بازگشت به مدیریت پیشنهادهای فروش/, '#seller-offers');
+  const link = navigationLink(view, /بازگشت به مدیریت پیشنهاد/, '#seller-offers');
   const url = new URL(link.href);
   expect(url.pathname).toBe('/marketplace/offers');
   return Object.fromEntries(url.searchParams);
+}
+
+function previewFocus(session: WebSession, productId = PRODUCT.id): string {
+  return mintReviewFocus(
+    session,
+    {
+      ...OFFER,
+      id: 'OFR_OWN',
+      productId,
+      supplierOrganizationId: 'ORG-BUYER',
+      currency: 'IRR',
+      status: 'PUBLISHED',
+      revision: '2026-10-20T12:00:00.000Z',
+    },
+    {},
+  );
 }
 
 function comparisonForm(view: ReturnType<typeof render>, name: string | RegExp): HTMLFormElement {
@@ -424,8 +441,13 @@ describe('reading the offers page', () => {
     { roles: ['SUPPLIER'], from: ['seller-offers', 'seller-offers'] },
   ])('keeps catalogue navigation for roles $roles and source $from', async ({ roles, from }) => {
     const viewer = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', roles) };
+    const focus = previewFocus({
+      ...viewer,
+      accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']),
+    });
     mockReads();
-    const view = await readPage(viewer, PRODUCT.id, boundQuery(viewer, { from }));
+    const view = await readPage(viewer, PRODUCT.id, boundQuery(viewer, { from, focus }));
+    expect(view.container.innerHTML).not.toContain(focus);
     expect(resultsQuery(view)).toEqual({});
     expect(view.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
     expect(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')).has('from')).toBe(false);
@@ -464,9 +486,13 @@ describe('reading the offers page', () => {
     },
   );
 
-  it('keeps the seller preview on retry and sort, returning only to the route product', async () => {
-    const seller = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) };
-    const origin = boundQuery(seller, { from: 'seller-offers' });
+  it('retains the exact seller selection on retry and sort without accepting a return URL', async () => {
+    const seller = {
+      ...buyerSession(),
+      accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER', 'PROCUREMENT_USER']),
+    };
+    const focus = previewFocus(seller);
+    const origin = boundQuery(seller, { from: 'seller-offers', focus });
     mockReads({ read: 'offers', status: 503 });
     const failed = await readPage(seller, PRODUCT.id, {
       ...origin,
@@ -485,7 +511,41 @@ describe('reading the offers page', () => {
       ...origin,
       sort,
     });
-    expect(sellerOffersQuery(view)).toEqual(boundQuery(seller, { productId: PRODUCT.id }));
+    expect(sellerOffersQuery(view)).toEqual(boundQuery(seller, { focus }));
+    const checkout = comparisonForm(view, 'ثبت سفارش');
+    expect(checkout.innerHTML).not.toContain(focus);
+    expect(within(checkout).getByRole('combobox')).toHaveValue('');
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('drops expired, mismatched, repeated and invalid selections instead of reflecting them', async () => {
+    const seller = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) };
+    const past = jest.spyOn(Date, 'now').mockReturnValue(Date.now() - 60 * 60 * 1000);
+    const expired = previewFocus(seller);
+    past.mockRestore();
+    const valid = previewFocus(seller);
+    const wrongProduct = previewFocus(seller, 'PRD_OTHER');
+    const wrongUser = previewFocus({ ...seller, subject: 'USR_OTHER' });
+    for (const focus of [
+      expired,
+      wrongProduct,
+      wrongUser,
+      [valid, valid],
+      'untrusted-edit-stamp',
+    ]) {
+      mockReads();
+      const view = await readPage(
+        seller,
+        PRODUCT.id,
+        boundQuery(seller, { from: 'seller-offers', focus }),
+      );
+      expect(resultsQuery(view)).toEqual({});
+      const sort = new FormData(comparisonForm(view, 'ترتیب پیشنهادها'));
+      expect(sort.has('focus')).toBe(false);
+      expect(sort.has('from')).toBe(false);
+      for (const value of [focus].flat()) expect(view.container.innerHTML).not.toContain(value);
+      view.unmount();
+    }
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 

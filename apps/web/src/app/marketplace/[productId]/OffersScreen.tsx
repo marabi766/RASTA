@@ -32,7 +32,7 @@ import { formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
-import { SELLER_PREVIEW } from '../seller-preview';
+import type { SELLER_PREVIEW } from '../seller-preview';
 
 import {
   ChooseOffer,
@@ -86,7 +86,7 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly supplierScope?: SupplierRecordScope;
   readonly productId: string;
-  readonly sellerPreview?: boolean;
+  readonly sellerPreview?: typeof SELLER_PREVIEW & { readonly focus?: string };
   readonly sort?: CataloguePage['sort'];
   readonly catalogue?: CataloguePage;
   /** The pilot only offers order placement on a confirmed simulated provider. */
@@ -399,7 +399,8 @@ export function OffersScreen({
     cursor && sort !== catalogue.sort ? { ...selection, offerSort: sort } : selection;
   const filters = (
     <>
-      {sellerPreview && <input type="hidden" name="from" value={SELLER_PREVIEW.from} />}
+      {sellerPreview && <input type="hidden" name="from" value={sellerPreview.from} />}
+      {sellerPreview?.focus && <input type="hidden" name="focus" value={sellerPreview.focus} />}
       {q && <input type="hidden" name="q" value={q} />}
       {category && <input type="hidden" name="category" value={category} />}
       {limit && <input type="hidden" name="limit" value={limit} />}
@@ -418,7 +419,7 @@ export function OffersScreen({
   );
   const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
   const retryParams = sellerPreview
-    ? { ...comparison, ...SELLER_PREVIEW }
+    ? { ...comparison, ...sellerPreview }
     : q || category || limit || sort || quantity || cursor
       ? comparison
       : OFFERS_NAVIGATION;
@@ -497,11 +498,17 @@ export function OffersScreen({
       product.kind === 'OK' &&
       (offers.kind === 'OK' || offers.kind === 'NOT_FOUND') ? (
         <ButtonLink
-          href={contextHref(context, `${SELLER_OFFERS}#seller-offers`, { productId })}
+          href={contextHref(
+            context,
+            `${SELLER_OFFERS}#seller-offers`,
+            sellerPreview.focus ? { focus: sellerPreview.focus } : { productId },
+          )}
           tone="quiet"
           referrerPolicy="no-referrer"
         >
-          بازگشت به مدیریت پیشنهادهای فروش این کالا یا خدمت
+          {sellerPreview.focus
+            ? 'بازگشت به مدیریت پیشنهاد فروش انتخاب‌شده'
+            : 'بازگشت به مدیریت پیشنهادهای فروش این کالا یا خدمت'}
         </ButtonLink>
       ) : (
         backToResults
