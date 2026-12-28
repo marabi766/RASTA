@@ -175,7 +175,9 @@ it.each([
     expect(hrefs('[aria-labelledby="organization-actions"] a')).toEqual([...actions].sort());
     const navigation = ['/', '/activity-center', '/calendar', '/my-forms', '/help', ...actions];
     expect(hrefs('nav a')).toEqual(navigation.sort());
-    const destinations = new Set(['#main', '/search', ...navigation]);
+    const changeAccount = '/auth/login?prompt=login';
+    expect(hrefs('header a[aria-label="تغییر حساب"]')).toEqual([changeAccount]);
+    const destinations = new Set(['#main', '/search', changeAccount, ...navigation]);
     if (links.includes('/orders')) {
       destinations.add(`/orders?role=BUYER&status=AWAITING_RECEIPT_CONFIRMATION&ctx=${context}`);
     }
