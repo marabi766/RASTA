@@ -4,11 +4,15 @@ export const MAX_LIST_BYTES = 64 * 1024;
 // SubtleCrypto.digest buffers the entire input. Bound each local check before reading.
 export const MAX_DUMP_BYTES = 32 * 1024 * 1024;
 export interface DumpEntry {
+  readonly database: string;
   readonly label: string;
   readonly bytes: number;
   readonly sha256: string;
 }
 export type DumpCheck = 'match' | 'size-mismatch' | 'hash-mismatch' | 'unsupported' | 'unreadable';
+export type DumpSetCheck =
+  | { kind: 'match' | 'count-mismatch' | 'duplicate' | 'name-mismatch' }
+  | { kind: Exclude<DumpCheck, 'match'>; label: string };
 
 export interface BackupTarget {
   service: string;
@@ -90,7 +94,7 @@ function inspectList(
       const label = remaining.get(entry.database);
       if (label === undefined) return invalid;
       remaining.delete(entry.database);
-      entries.push({ label, bytes: entry.bytes, sha256: entry.sha256 });
+      entries.push({ database: entry.database, label, bytes: entry.bytes, sha256: entry.sha256 });
     }
   }
   return { key, missing: [...remaining.values()], entries };
@@ -219,22 +223,64 @@ export async function readExactBytes(file: File, expected: number): Promise<Arra
   return bytes?.byteLength === expected ? bytes : null;
 }
 
-export async function verifyDump(file: File, entry: DumpEntry): Promise<DumpCheck> {
+function dumpSizeIssue(file: File, entry: DumpEntry): 'unsupported' | 'size-mismatch' | null {
+  const { size } = file;
+  if (
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > MAX_DUMP_BYTES ||
+    entry.bytes > MAX_DUMP_BYTES
+  )
+    return 'unsupported';
+  return size === entry.bytes ? null : 'size-mismatch';
+}
+
+export async function verifyDump(
+  file: File,
+  entry: DumpEntry,
+  isCurrent: () => boolean = () => true,
+): Promise<DumpCheck> {
   try {
-    const { size } = file;
-    if (
-      !Number.isSafeInteger(size) ||
-      size <= 0 ||
-      size > MAX_DUMP_BYTES ||
-      entry.bytes > MAX_DUMP_BYTES
-    )
-      return 'unsupported';
-    if (size !== entry.bytes) return 'size-mismatch';
+    const issue = dumpSizeIssue(file, entry);
+    if (issue) return issue;
     if (!globalThis.crypto?.subtle) return 'unreadable';
     const bytes = await readExactBytes(file, entry.bytes);
-    if (!bytes) return 'unreadable';
+    if (!bytes || !isCurrent()) return 'unreadable';
     return (await sha256(bytes)) === entry.sha256 ? 'match' : 'hash-mismatch';
   } catch {
     return 'unreadable';
   }
+}
+
+export async function verifyDumpSet(
+  files: readonly File[],
+  entries: readonly DumpEntry[],
+  isCurrent: () => boolean,
+  onProgress: (current: number) => void,
+): Promise<DumpSetCheck | null> {
+  // The validated inventory has exactly one entry per active service. Require
+  // the bundle's original filenames and check every size before reading bytes.
+  if (!entries.length || files.length !== entries.length) return { kind: 'count-mismatch' };
+  const remaining = new Map(files.map((file) => [file.name, file]));
+  if (remaining.size !== files.length) return { kind: 'duplicate' };
+  const plan: { file: File; entry: DumpEntry }[] = [];
+  for (const entry of entries) {
+    const name = `${entry.database}.dump`;
+    const file = remaining.get(name);
+    if (!file) return { kind: 'name-mismatch' };
+    remaining.delete(name);
+    const issue = dumpSizeIssue(file, entry);
+    if (issue) return { kind: issue, label: entry.label };
+    plan.push({ file, entry });
+  }
+
+  // SubtleCrypto buffers a whole dump. Finish it before starting the next one.
+  for (const [index, { file, entry }] of plan.entries()) {
+    if (!isCurrent()) return null;
+    onProgress(index + 1);
+    const kind = await verifyDump(file, entry, isCurrent);
+    if (!isCurrent()) return null;
+    if (kind !== 'match') return { kind, label: entry.label };
+  }
+  return { kind: 'match' };
 }

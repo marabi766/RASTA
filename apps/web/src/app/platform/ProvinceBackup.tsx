@@ -3,6 +3,7 @@
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import {
   Fragment,
+  useEffect,
   useId,
   useRef,
   useState,
@@ -19,9 +20,11 @@ import {
   MAX_LIST_BYTES,
   readExactBytes,
   verifyDump,
+  verifyDumpSet,
   type BackupTarget,
   type DumpCheck,
   type DumpEntry,
+  type DumpSetCheck,
   type InventoryPair,
 } from './province-backup';
 import {
@@ -244,20 +247,66 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one', string> = {
   unreadable: 'خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد. فایل را دوباره انتخاب کنید.',
 };
 
+type DumpSetStatus = DumpSetCheck | { kind: 'reading'; current: number };
+
+function dumpSetMessage(status: DumpSetStatus, count: number): string {
+  if ('label' in status) return `${status.label} — ${dumpMessages[status.kind]}`;
+  switch (status.kind) {
+    case 'reading':
+      return `در حال بررسی فایل ${fa.format(status.current)} از ${fa.format(count)}…`;
+    case 'count-mismatch':
+      return `دقیقاً ${fa.format(count)} فایل پشتیبان را با هم انتخاب کنید.`;
+    case 'duplicate':
+      return 'نام فایل تکراری است. برای هر سرویس فقط یک فایل انتخاب کنید.';
+    case 'name-mismatch':
+      return 'نام فایل‌ها با فهرست پشتیبان هم‌خوان نیست. فایل‌ها را با نام اصلی انتخاب کنید.';
+    case 'match':
+      return `یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد. اندازه و اثر انگشت هر ${fa.format(count)} فایل هم‌خوان است.`;
+  }
+}
+
 function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): ReactElement {
   const picker = useId();
   const hint = useId();
+  const setPicker = useId();
+  const ticket = useRef(0);
   const [selected, setSelected] = useState('');
   const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
+  const [batch, setBatch] = useState<DumpSetStatus | null>(null);
   const entry = selected ? entries[Number(selected)] : undefined;
   const oversized = entry && entry.bytes > MAX_DUMP_BYTES;
-  const reading = status === 'reading';
+  const reading = status === 'reading' || batch?.kind === 'reading';
+
+  // Replacing either inventory unmounts this verifier, even for an identical manifest.
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
+
+  async function checkSet(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const input = event.currentTarget;
+    const files = input.files?.length === entries.length ? Array.from(input.files) : [];
+    input.value = '';
+    if (reading) return;
+    setSelected('');
+    setStatus(null);
+    setBatch(null);
+    const run = ++ticket.current;
+    const isCurrent = (): boolean => run === ticket.current;
+    const result = await verifyDumpSet(files, entries, isCurrent, (current) =>
+      setBatch({ kind: 'reading', current }),
+    );
+    if (isCurrent()) setBatch(result);
+  }
 
   async function check(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const files = event.currentTarget.files;
     const file = files?.length === 1 ? files[0] : undefined;
     event.currentTarget.value = '';
     if (!entry || reading) return;
+    setBatch(null);
     if (!file) return setStatus('choose-one');
     setStatus('reading');
     setStatus(await verifyDump(file, entry));
@@ -265,6 +314,31 @@ function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): React
 
   return (
     <div className="space-y-2 border-t border-border pt-3">
+      <p className="font-semibold">بررسی یکپارچگی مجموعهٔ پشتیبان</p>
+      <p id={`${setPicker}-hint`} className="text-content-muted">
+        هر {fa.format(entries.length)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی
+        انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین مرورگر
+        بررسی می‌شود. سقف هر فایل {fa.format(MAX_DUMP_BYTES)} بایت است. این بررسی اصالت فهرست را
+        ثابت نمی‌کند و جایگزین آزمایش بازیابی نیست.
+      </p>
+      <label htmlFor={setPicker} className={pickerStyle}>
+        <Files size={17} aria-hidden />
+        <span id={`${setPicker}-label`}>انتخاب مجموعهٔ پشتیبان</span>
+        <input
+          id={setPicker}
+          type="file"
+          multiple
+          accept=".dump"
+          aria-labelledby={`${setPicker}-label`}
+          aria-describedby={`${setPicker}-hint`}
+          disabled={reading}
+          className="sr-only"
+          onChange={checkSet}
+        />
+      </label>
+      <p role="status" aria-atomic="true">
+        {batch && dumpSetMessage(batch, entries.length)}
+      </p>
       <p className="font-semibold">تطبیق یک فایل پشتیبان با فهرست</p>
       <p id={hint} className="text-content-muted">
         سرویس و سپس فایل پشتیبان آن با پسوند <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر
@@ -282,6 +356,7 @@ function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): React
             onChange={(event) => {
               setSelected(event.currentTarget.value);
               setStatus(null);
+              setBatch(null);
             }}
           >
             <option value="">سرویس را انتخاب کنید</option>
@@ -417,10 +492,10 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <p id={hint} className="text-content-muted">
           برای مقایسه، فهرست‌های پشتیبان و بازیابی را جداگانه یا با هم انتخاب کنید. ترتیب انتخاب مهم
-          نیست. برای تطبیق یک فایل پشتیبان، ابتدا فهرست پشتیبان را انتخاب کنید. برای بررسی مستقل
-          گزارش تمرین، از گزینهٔ «انتخاب دو فهرست» فقط فهرست پشتیبان را انتخاب کنید. بررسی فایل‌های
-          JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها به سرور فرستاده نمی‌شوند. این بررسی
-          داده‌ای را بازیابی نمی‌کند.
+          نیست. برای تطبیق یک فایل یا کل مجموعه، ابتدا فهرست پشتیبان را انتخاب کنید. برای بررسی
+          مستقل گزارش تمرین، از گزینهٔ «انتخاب دو فهرست» فقط فهرست پشتیبان را انتخاب کنید. بررسی
+          فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها به سرور فرستاده نمی‌شوند.
+          این بررسی داده‌ای را بازیابی نمی‌کند.
         </p>
         <div className="flex flex-wrap items-center gap-3">
           {!pair.dumps && !pair.targets && (
