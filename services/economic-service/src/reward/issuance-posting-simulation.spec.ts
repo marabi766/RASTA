@@ -509,6 +509,7 @@ describe('SYSTEM issuance store recovery', () => {
       });
       const items = expected.map(({ issuanceId, ...outcome }) => ({ issuanceId, outcome }));
       const outcomes = runWithContext(reader, () => simulation.myRevokedOutcomes({}));
+      expect(runWithContext(reader, () => simulation.myOutcomeHistory({}))).toStrictEqual(outcomes);
       expect(outcomes).toStrictEqual({
         items: items.slice(0, issuanceHistoryDefaultLimit),
         nextCursor: page.nextCursor,
@@ -528,6 +529,9 @@ describe('SYSTEM issuance store recovery', () => {
           revocations: expected.slice(issuanceHistoryDefaultLimit),
         });
         expect(recovered.myRevokedOutcomes({})).toStrictEqual(outcomes);
+        expect(recovered.myOutcomeHistory({ cursor: outcomes.nextCursor })).toStrictEqual({
+          items: items.slice(issuanceHistoryDefaultLimit),
+        });
         expect(recovered.myRevokedOutcomes({ cursor: outcomes.nextCursor })).toStrictEqual({
           items: items.slice(issuanceHistoryDefaultLimit),
         });
@@ -578,14 +582,17 @@ describe('SYSTEM issuance store recovery', () => {
       const outcome = () => recovered.myOutcome(issuanceId);
       const list = () => recovered.myRevocations({});
       const revokedOutcomes = () => recovered.myRevokedOutcomes({});
+      const history = () => recovered.myOutcomeHistory({});
       readIssuance.mockClear();
       expect(read).toThrow();
       expect(list).toThrow();
       expect(revokedOutcomes).toThrow();
+      expect(history).toThrow();
       for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
         expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
         expect(() => runWithContext({ ...reader, ...change }, list)).toThrow();
         expect(() => runWithContext({ ...reader, ...change }, revokedOutcomes)).toThrow();
+        expect(() => runWithContext({ ...reader, ...change }, history)).toThrow();
       }
       for (const query of [
         { beneficiaryUserId: otherUser },
@@ -594,6 +601,7 @@ describe('SYSTEM issuance store recovery', () => {
       ]) {
         expect(() => runWithContext(reader, () => recovered.myRevocations(query))).toThrow();
         expect(() => runWithContext(reader, () => recovered.myRevokedOutcomes(query))).toThrow();
+        expect(() => runWithContext(reader, () => recovered.myOutcomeHistory(query))).toThrow();
       }
       expect(runWithContext(reader, read)).toStrictEqual({
         status: 'REVOKED_BEFORE_AWARD',
@@ -618,6 +626,10 @@ describe('SYSTEM issuance store recovery', () => {
         other.store['awardsByOrganization'].get(organizationId)!,
       );
       expect(() => runWithContext(reader, outcome)).toThrow();
+      expect(() => runWithContext(reader, history)).toThrow();
+      expect(runWithContext({ ...reader, userId: otherUser }, history)).toStrictEqual({
+        items: [],
+      });
       expect(runWithContext({ ...reader, userId: otherUser }, outcome)).toBeNull();
       expect(readIssuance).not.toHaveBeenCalled();
     }));
@@ -2265,6 +2277,41 @@ describe('isolated issuance awards', () => {
         expect(() => store.myOutcome(nextIssuance.issuanceId)).toThrow();
       }
     });
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+
+  it('checks just the owner cursor, requested grants and one row of lookahead', async () => {
+    const { store, simulation, simulate, readIssuance } = setup();
+    const terms = { ...fixture, rule: { ...rule, points: 1 } };
+    const ids = ['z', 'b', 'c', 'a', 'd'];
+    for (const id of ids) {
+      await expect(simulate({ ...request, issuanceId: id }, terms)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: 1,
+        frozenPoints: 1,
+      });
+    }
+    const probes = ids.map((id) => {
+      const reversal = runWithContext(principal(), () =>
+        store.reversal({ ...request, issuanceId: id }),
+      );
+      if (!reversal) throw new Error('Missing fixture award');
+      return jest.spyOn(reversal, 'compensationPoints');
+    });
+    const reader = {
+      ...principal(),
+      authType: 'USER' as const,
+      roles: ['DRIVER'],
+      userId: beneficiaryUserId,
+      platformUserId: true,
+    };
+    readIssuance.mockClear();
+    const page = runWithContext(reader, () =>
+      simulation.myOutcomeHistory({ limit: 1, cursor: 'b' }),
+    );
+    expect(page.items.map(({ issuanceId: id }) => id)).toStrictEqual(['c']);
+    expect(page.nextCursor).toBe('c');
+    expect(probes.map((probe) => probe.mock.calls.length)).toStrictEqual([0, 1, 1, 1, 0]);
     expect(readIssuance).not.toHaveBeenCalled();
   });
 

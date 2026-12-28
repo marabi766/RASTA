@@ -74,6 +74,7 @@ import {
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
+  type PersonalIssuanceOutcomePage,
   type PersonalIssuanceRevocation,
   type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
@@ -923,6 +924,7 @@ type StatementFixtures = {
     | 'myOutcome'
     | 'myRevocation'
     | 'myRevocations'
+    | 'myOutcomeHistory'
     | 'myRevokedOutcomes'
     | 'historyPage'
   > | null;
@@ -1543,6 +1545,10 @@ export class RewardService {
 
   myIssuanceRevocations(request: IssuancePageRequest): PersonalIssuanceRevocationPage {
     return this.personalFixture('insurance').myRevocations(request);
+  }
+
+  myIssuanceOutcomeHistory(request: IssuancePageRequest): PersonalIssuanceOutcomePage {
+    return this.personalFixture('insurance').myOutcomeHistory(request);
   }
 
   myRevokedIssuanceOutcomes(request: IssuancePageRequest): PersonalRevokedIssuancePage {
