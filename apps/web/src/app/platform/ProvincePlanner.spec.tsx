@@ -45,6 +45,11 @@ const undoRemoval = (): HTMLElement | null =>
 function restoreRemoval(): void {
   fireEvent.click(screen.getByRole('button', { name: undoRemovalName }));
 }
+const undoResetName = 'لغو بازنشانی';
+const undoReset = (): HTMLElement | null => screen.queryByRole('button', { name: undoResetName });
+function restoreReset(): void {
+  fireEvent.click(screen.getByRole('button', { name: undoResetName }));
+}
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
 const confirmRemoval = (): HTMLElement =>
   screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
@@ -100,11 +105,126 @@ it('keeps the original selection, prevents an empty plan and makes removal impac
   fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
   expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
   expect(getPlan()).toBeNull();
+  expect(undoReset()).toBeEnabled();
   toggle('پاداش‌ها');
+  expect(undoReset()).toBeNull();
   expect(getPlan()).toBeInTheDocument();
   expect(screen.queryByText('سرویس‌های موردنیاز جدید')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
   expect(screen.getByText('پاداش‌ها').closest('li')).toHaveTextContent('غیرفعال');
+  expect(getPlan()).toBeNull();
+});
+
+it('undoes a draft reset locally and invalidates replacement review and late file reads', async () => {
+  const { container } = boot(['insurance']);
+  await expectLocalOnly(async () => {
+    toggle('بیمه');
+    toggle('سفارش مستقیم قطعات');
+    toggle('تجمیع تقاضاها');
+    toggle('استعلام محرمانهٔ قیمت');
+    const before = download();
+    expect(JSON.parse(before)).toEqual({ ...plan, modules: targetModules });
+    pick(file(raw));
+    fireEvent.click(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+    expect(comparison()).toHaveFocus();
+
+    reset();
+    expect(undoReset()).toBeEnabled();
+    expect(screen.getByRole('button', { name: /بازنشانی انتخاب‌ها/ })).toBeDisabled();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+    expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+    expect(preview()).toBeNull();
+    expect(getPlan()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+
+    const finish = pickPendingFile(incomplete);
+    restoreReset();
+    await act(finish);
+    expectNoCorrection();
+    expect(preview()).toBeNull();
+    expect(undoReset()).toBeNull();
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(download()).toBe(before);
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).toHaveTextContent('غیرفعال');
+    expect(screen.getByText('بیمه').closest('li')).not.toHaveTextContent('غیرفعال');
+  });
+});
+
+it('restores dependency warnings on reset undo until the draft is explicitly repaired', () => {
+  boot(['insurance']);
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('حمل مرجوعی قطعات');
+  const warning = screen.getByRole('status').textContent;
+  expect(warning).toContain('تجمیع تقاضاها');
+  expect(warning).toContain('مدیریت موجودی انبار');
+  reset();
+  expect(screen.queryByText('نیازمند تجمیع تقاضاها')).toBeNull();
+  restoreReset();
+  expect(screen.getByRole('status').textContent).toBe(warning);
+  expect(screen.getByText('نیازمند تجمیع تقاضاها')).toBeInTheDocument();
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن پیش‌نیازها' }));
+  expect(undoReset()).toBeNull();
+  expect(JSON.parse(download())).toEqual({
+    ...plan,
+    modules: ['insurance', 'inventory', 'parts', 'procurement', 'return-shipments', 'rfq'],
+  });
+});
+
+it('remembers only checked edits on reset, never an unconfirmed removal preview', () => {
+  boot(['insurance']);
+  toggle('تجمیع تقاضاها');
+  toggle('استعلام محرمانهٔ قیمت');
+  const before = download();
+  expect(JSON.parse(before)).toEqual({ ...plan, modules: ['insurance', 'procurement', 'rfq'] });
+  toggle('تجمیع تقاضاها');
+  expect(confirmRemoval()).toBeInTheDocument();
+  reset();
+  expect(screen.queryByRole('alert')).toBeNull();
+  restoreReset();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(download()).toBe(before);
+  expect(undoRemoval()).toBeNull();
+});
+
+it('dismisses a removal preview without creating or replacing reset history', () => {
+  boot(['parts', 'procurement', 'rfq']);
+  toggle('تجمیع تقاضاها');
+  reset();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(undoReset()).toBeNull();
+
+  toggle('بیمه');
+  const before = download();
+  reset();
+  toggle('تجمیع تقاضاها');
+  reset();
+  restoreReset();
+  expect(download()).toBe(before);
+  expect(undoReset()).toBeNull();
+});
+
+it('can restore an empty draft but never chains reset undo through another import', async () => {
+  boot(['insurance']);
+  toggle('بیمه');
+  const finish = pickPendingFile();
+  reset();
+  await act(finish);
+  expect(preview()).toBeNull();
+  restoreReset();
+  expect(screen.getByRole('checkbox', { name: 'بیمه' })).not.toBeChecked();
+  expect(screen.getByRole('status')).toHaveTextContent('دست‌کم یک ماژول');
+  expect(getPlan()).toBeNull();
+  reset();
+  await applyFile(raw);
+  expect(undoReset()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+  expect(undoReset()).toBeNull();
   expect(getPlan()).toBeNull();
 });
 
@@ -144,6 +264,8 @@ it('previews RFQ removal, restores the exact draft on cancel and exports only af
   const exported = download();
   expect(JSON.parse(exported)).toMatchObject({ modules: ['insurance', 'parts'] });
   reset();
+  expect(undoRemoval()).toBeNull();
+  expect(undoReset()).toBeEnabled();
   pick(file(exported));
   expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
   fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
@@ -377,6 +499,9 @@ it('reviews the actual download locally before replacing a draft, then resets to
     expect(undo()).toBeNull();
     expect(getPlan()).toBeNull();
     expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).toBeChecked();
+    restoreReset();
+    expect(download()).toBe(exported);
+    expect(undo()).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
     expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).toHaveTextContent('غیرفعال');
   });
@@ -697,6 +822,7 @@ it('allows resetting removal undo even when the remaining modules match the live
   expect(getPlan()).toBeNull();
   reset();
   expect(undoRemoval()).toBeNull();
+  expect(undoReset()).toBeNull();
   expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
 });
@@ -937,6 +1063,7 @@ it('rejects unchanged plans and clears an earlier review even when the new file 
   expect(preview()).toBeNull();
   reset();
   expect(screen.queryByRole('alert')).toBeNull();
+  expect(undoReset()).toBeNull();
   expect(getPlan()).toBeNull();
 });
 
@@ -979,6 +1106,7 @@ it('shows shared services unchanged for an RFQ and drops the open review on a pr
   toggle('استعلام محرمانهٔ قیمت');
   const exported = download();
   reset();
+  expect(undoReset()).toBeEnabled();
   pick(file(exported));
   const review = within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
   expect(await review.findByText('سرویس‌های موردنیاز تغییری نمی‌کنند.')).toBeInTheDocument();
@@ -990,6 +1118,7 @@ it('shows shared services unchanged for an RFQ and drops the open review on a pr
   rerender(<ProvinceConfiguration />);
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   expect(preview()).toBeNull();
+  expect(undoReset()).toBeNull();
   expect(getPlan()).toBeNull();
 });
 
