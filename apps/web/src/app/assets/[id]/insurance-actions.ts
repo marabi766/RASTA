@@ -9,6 +9,7 @@ import {
   comparisonMessage,
   fetchReceiptPolicies,
   refreshPolicyVerifications,
+  type PolicyComparisonResult,
   type PolicyIssuanceStatus,
   type ReceiptPolicies,
   type VerificationTarget,
@@ -33,7 +34,7 @@ export type VerificationState =
   | { kind: 'UNAVAILABLE' }
   | {
       kind: 'CHECKED';
-      result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE';
+      result: PolicyComparisonResult;
       message: string;
       issuance?: PolicyIssuanceStatus;
     };

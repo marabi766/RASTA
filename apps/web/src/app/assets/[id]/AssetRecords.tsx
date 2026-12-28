@@ -503,7 +503,11 @@ function receiptRefresh(
   if (!refresh || !policy.issuance) return refresh;
   return {
     ...refresh,
-    evidence: { issuance: policy.issuance, comparison: comparisonMessage(policy.verification) },
+    evidence: {
+      issuance: policy.issuance,
+      comparisonResult: policy.verification.result,
+      comparison: comparisonMessage(policy.verification),
+    },
   };
 }
 

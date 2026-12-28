@@ -19,7 +19,7 @@ import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } fro
 import { policyCoverageLabel } from '@/lib/labels';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { InsurancePolicySummary, InsuranceReviewForm } from '@/server/asset-records';
+import type { InsuranceReviewForm } from '@/server/asset-records';
 import {
   Alert,
   Button,
@@ -33,6 +33,7 @@ import {
   MatchedPolicyVerification,
   RenewalPolicyVerification,
   VerificationProvider,
+  type ReceiptRefresh,
   type ReceiptScope,
 } from './InsuranceVerification';
 import {
@@ -373,7 +374,7 @@ type ActivePolicy = {
 type ReviewProps = {
   canRecoverWithoutQuotes?: boolean;
   comparisonRetryHref?: string | undefined;
-  refresh?: InsurancePolicySummary['verificationRefresh'];
+  refresh?: ReceiptRefresh | undefined;
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
   renewalHref?: string | undefined;
@@ -2772,7 +2773,7 @@ function KnownReceipt({
 type HistoryProps = {
   allowPending: boolean;
   emptyMessage?: string;
-  refresh?: InsurancePolicySummary['verificationRefresh'];
+  refresh?: ReceiptRefresh | undefined;
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
