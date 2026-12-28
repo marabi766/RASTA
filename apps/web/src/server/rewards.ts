@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { EnvValidationError } from '@rasta/config';
 import { ID_PREFIXES, prefixedIdSchema, ULID_REGEX } from '@rasta/contracts';
@@ -95,6 +96,8 @@ function signReversal(
 const maxOutstandingPurchases = 5;
 export const PURCHASE_EVALUATION_LIMIT = 5;
 const reviewBatchSize = 5;
+// Both grant batch reads use the same limit in the economic service.
+export const PURCHASE_DETAIL_LIMIT = reviewBatchSize;
 // A keyed digest binds a signed position to its ordered page without exposing grant IDs.
 const purchaseSnapshot = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const reviewLink = z.object({ start: z.int().nonnegative(), snapshot: purchaseSnapshot });
@@ -218,6 +221,7 @@ export interface PurchaseGroup {
     points: number;
     grantedAt: string;
     ruleToken?: string;
+    inspectionRef?: string;
     matchesEvaluation?: boolean;
     matchesReservationPoints?: boolean;
     reservedPoints?: number;
@@ -272,22 +276,40 @@ function groupPurchases(
   session: WebSession,
   purpose: string,
   rows: readonly { id: string; sourceReference: unknown; points: number; grantedAt: string }[],
+  inspectionOwner: string | undefined,
 ): PurchaseGroup[] {
-  const groups = new Map<unknown, PurchaseGroup>();
+  const batchId = randomUUID();
+  const positions = new Map<unknown, number>();
+  const groups: PurchaseGroup[] = [];
   for (const { id, sourceReference, points, grantedAt } of rows) {
-    let group = groups.get(sourceReference);
+    const index = positions.get(sourceReference) ?? groups.length;
+    let group = groups[index];
     if (!group) {
       group = {
         subtotal: 0,
         grants: [],
         detailToken: purchaseToken(session, id, purpose),
       };
-      groups.set(sourceReference, group);
+      positions.set(sourceReference, index);
+      groups.push(group);
     }
     group.subtotal += points;
-    group.grants.push({ points, grantedAt });
+    group.grants.push({
+      points,
+      grantedAt,
+      ...(inspectionOwner && {
+        inspectionRef: purchaseDetailLinks.issue(session, inspectionOwner, {
+          batchId,
+          purchaseNumber: index + 1,
+          grantNumber: group.grants.length + 1,
+          grantId: id,
+          points,
+          grantedAt,
+        }),
+      }),
+    });
   }
-  return [...groups.values()];
+  return groups;
 }
 
 // GET /me defaults to the latest 25 grants or 25 distinct purchases. Never derive the total from this window.
@@ -1388,6 +1410,15 @@ const evaluationLinks = refundLinks(
   'reward-personal-evaluation-selection',
   z.strictObject({ batchId: z.uuid(), ...evaluationLookup.shape }),
 );
+const purchaseDetailTarget = z.strictObject({
+  batchId: z.uuid(),
+  purchaseNumber: positiveCount,
+  grantNumber: positiveCount,
+  grantId: grantCursor,
+  points: grant.shape.points,
+  grantedAt: utcInstant,
+});
+const purchaseDetailLinks = refundLinks('reward-personal-purchase-details', purchaseDetailTarget);
 
 const evaluationItem = z.union([
   z.strictObject({ grantId: grantCursor, reversal: purchaseReversal.optional() }),
@@ -2494,12 +2525,8 @@ type HistoryRead =
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
   | { kind: 'INVALID_RANGE' };
 
-function readGrantPurchase(
-  session: WebSession,
-  owner: NonNullable<ReturnType<typeof rewardOwner>>,
-  link: z.infer<typeof purchaseLink>,
-) {
-  const detailSchema = z
+function purchaseDetailSchema(owner: NonNullable<ReturnType<typeof rewardOwner>>) {
+  return z
     .object({
       ...owner,
       totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
@@ -2523,10 +2550,8 @@ function readGrantPurchase(
       ),
     })
     .strict()
-    .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints, reversal }) => {
+    .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints }) => {
       if (!validOutstandingPoints(outstandingRuleCount, outstandingPoints)) return false;
-      if (reversal && !grants.some((row) => row.id === link.grantId && row.matchesEvaluation))
-        return false;
       if (
         grants.some(
           ({ matchesEvaluation, matchesReservationPoints, reservedPoints, points }) =>
@@ -2548,7 +2573,6 @@ function readGrantPurchase(
       }
       const ids = new Set(grants.map((row) => row.id));
       return (
-        ids.has(link.grantId) &&
         ids.size === grants.length &&
         grants.reduce((sum, row) => sum + row.points, 0) === grossPoints
       );
@@ -2575,11 +2599,140 @@ function readGrantPurchase(
         matched && shortfall === reservationShortfallPoints && excess === reservationExcessPoints
       );
     });
+}
+
+type PurchaseDetail = z.infer<ReturnType<typeof purchaseDetailSchema>>;
+
+function anchoredGrant(
+  detail: PurchaseDetail,
+  grantId: string,
+): PurchaseDetail['grants'][number] | undefined {
+  return detail.grants.find(
+    (row) => row.id === grantId && (!detail.reversal || row.matchesEvaluation),
+  );
+}
+
+function readGrantPurchase(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof rewardOwner>>,
+  link: z.infer<typeof purchaseLink>,
+) {
+  const detailSchema = purchaseDetailSchema(owner).refine(
+    (detail) => !!anchoredGrant(detail, link.grantId),
+  );
   return readFromGateway(
     session,
     '/v1/rewards/me/purchase?' + new URLSearchParams({ ...link, includeReservedPoints: 'true' }),
     detailSchema,
   );
+}
+
+type SelectedGrant = Pick<
+  PurchaseGroup['grants'][number],
+  'points' | 'grantedAt' | 'matchesEvaluation' | 'matchesReservationPoints' | 'reservedPoints'
+> & { purchaseNumber: number; grantNumber: number };
+
+export type PurchaseDetailsResult =
+  | {
+      kind: 'batch';
+      balance: number;
+      purchases: { purchaseNumber: number; grossPoints: number; outstandingPoints?: number }[];
+      items: SelectedGrant[];
+    }
+  | { kind: 'invalid' | 'forbidden' | 'unavailable' };
+
+export async function lookupPurchaseDetails(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<PurchaseDetailsResult> {
+  const owner = personalPurchaseOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  if (!references.length || references.length > PURCHASE_DETAIL_LIMIT) return { kind: 'invalid' };
+  const targets: z.infer<typeof purchaseDetailTarget>[] = [];
+  for (const reference of references) {
+    if (typeof reference !== 'string') return { kind: 'invalid' };
+    const link = purchaseDetailLinks.read(session, owner.userId, reference);
+    if (
+      !link ||
+      (targets.length && targets[0]?.batchId !== link.target.batchId) ||
+      targets.some((row) => row.grantId === link.target.grantId)
+    )
+      return { kind: 'invalid' };
+    targets.push(link.target);
+  }
+
+  const grantIds = targets.map((target) => target.grantId);
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/details?includeReservedPoints=true',
+    idempotency: 'NONE',
+    body: { grantIds },
+    schema: z.strictObject({
+      ...owner,
+      items: z
+        .array(z.strictObject({ grantId: grantCursor, detail: purchaseDetailSchema(owner) }))
+        .length(grantIds.length),
+    }),
+    mapping: { paths: {}, fallback: 'بررسی پاداش‌های خرید انجام نشد.' },
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind === 'INVALID') return { kind: 'invalid' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+
+  const balance = reply.data.items[0]?.detail.totalPoints;
+  if (balance === undefined) return { kind: 'unavailable' };
+  const purchases = new Map<number, PurchaseDetail>();
+  const seen = new Set<string>();
+  const items: SelectedGrant[] = [];
+  for (const [index, { grantId, detail }] of reply.data.items.entries()) {
+    const target = targets[index];
+    const grant = anchoredGrant(detail, grantId);
+    if (
+      !target ||
+      target.grantId !== grantId ||
+      !grant ||
+      grant.points !== target.points ||
+      grant.grantedAt !== target.grantedAt ||
+      detail.totalPoints !== balance
+    )
+      return { kind: 'unavailable' };
+    const { purchaseNumber, grantNumber } = target;
+    const previous = purchases.get(purchaseNumber);
+    if (previous) {
+      // Siblings share the purchase snapshot. Only the selected grant's reversal may differ.
+      if (
+        !isDeepStrictEqual({ ...previous, reversal: undefined }, { ...detail, reversal: undefined })
+      )
+        return { kind: 'unavailable' };
+    } else {
+      for (const row of detail.grants) {
+        if (seen.has(row.id)) return { kind: 'unavailable' };
+        seen.add(row.id);
+      }
+      purchases.set(purchaseNumber, detail);
+    }
+    const { points, grantedAt, matchesEvaluation, matchesReservationPoints, reservedPoints } =
+      grant;
+    items.push({
+      purchaseNumber,
+      grantNumber,
+      points,
+      grantedAt,
+      matchesEvaluation,
+      matchesReservationPoints,
+      reservedPoints,
+    });
+  }
+  return {
+    kind: 'batch',
+    balance,
+    purchases: Array.from(purchases, ([purchaseNumber, { grossPoints, outstandingPoints }]) => ({
+      purchaseNumber,
+      grossPoints,
+      outstandingPoints,
+    })),
+    items,
+  };
 }
 
 export async function fetchMyRewards(
@@ -3073,7 +3226,16 @@ export async function fetchMyRewards(
   const requestedSnapshot = selection?.snapshot ?? first?.snapshot;
   if (requestedSnapshot !== undefined && requestedSnapshot !== snapshot)
     return { kind: 'INVALID_HISTORY' };
-  const purchaseGroups = purchaseSummary ? groupPurchases(session, detailScope, rewards) : [];
+  const purchaseGroups = purchaseSummary
+    ? groupPurchases(
+        session,
+        detailScope,
+        rewards,
+        review === undefined && detail === undefined
+          ? personalPurchaseOwner(session)?.userId.value
+          : undefined,
+      )
+    : [];
   if (selection && selection.start >= purchaseGroups.length) return { kind: 'INVALID_HISTORY' };
   if (detail !== undefined && requestedLink) {
     // Outstanding purchases may be outside the visible history window.

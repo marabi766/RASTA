@@ -20,6 +20,7 @@ import {
   findPurchasePoints,
   submitPendingRefund,
   submitPostedRefund,
+  submitPurchaseDetails,
   submitPurchaseEvaluations,
   submitPurchaseReversalLookup,
   submitPurchaseReversalLookups,
@@ -2059,5 +2060,323 @@ describe('personal purchase reversal lookup', () => {
     await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
       kind: 'unavailable',
     });
+  });
+});
+
+describe('personal purchase grant details', () => {
+  const grantedAt = '2026-04-04T10:00:00.000Z';
+  const base = { ...owner, triggerEvent: 'ORDER_COMPLETED', grantedAt };
+  const evaluated = { ...base, matchesEvaluation: true, matchesReservationPoints: false };
+  const first = { ...evaluated, id: 'RWD_' + '3'.repeat(26), points: 12, reservedPoints: 10 };
+  const sibling = { ...evaluated, id: 'RWD_' + '1'.repeat(26), points: 5, reservedPoints: 7 };
+  const other = { ...base, id: 'RWD_' + '2'.repeat(26), points: 9 };
+  const shared = {
+    ...owner,
+    totalPoints: 7,
+    grossPoints: 17,
+    outstandingRuleCount: 1,
+    outstandingPoints: 4,
+    reservationShortfallPoints: 2,
+    reservationExcessPoints: 2,
+    grants: [first, sibling],
+  };
+  const separate = { ...owner, totalPoints: 7, grossPoints: 9, grants: [other] };
+  const firstItem = { grantId: first.id, detail: shared };
+  const siblingItem = {
+    grantId: sibling.id,
+    detail: { ...shared, reversal: { status: 'PENDING', hasPendingCase: true } },
+  };
+  const otherItem = { grantId: other.id, detail: separate };
+  const batch = { ...owner, items: [siblingItem, otherItem, firstItem] };
+  const history = {
+    balance: { ...owner, totalPoints: 7, lifetimeCreditMinor: '990001' },
+    rewards: [
+      {
+        ...base,
+        id: first.id,
+        points: 12,
+        sourceReference: 'private-one',
+        ruleId: 'private-rule-a',
+      },
+      { ...other, sourceReference: 'private-two', ruleId: 'private-rule-a' },
+      {
+        ...base,
+        id: sibling.id,
+        points: 5,
+        sourceReference: 'private-one',
+        ruleId: 'private-rule-b',
+      },
+    ],
+    purchaseSummary: {
+      ...owner,
+      triggerEvent: 'ORDER_COMPLETED',
+      grossPoints: 26,
+      orderCount: 2,
+      byRule: [
+        { ruleGrantId: other.id, grossPoints: 21, grantCount: 2 },
+        { ruleGrantId: sibling.id, grossPoints: 5, grantCount: 1 },
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+  });
+
+  async function choices(): Promise<[string, string, string]> {
+    gateway.mockResolvedValueOnce(Response.json(history));
+    const page = await fetchMyRewards(member(), undefined, undefined, 'purchases');
+    if (page.kind !== 'OK') throw new Error(page.kind);
+    const [a, b, c] =
+      page.data.purchaseGroups?.flatMap((purchase) =>
+        purchase.grants.map(({ inspectionRef }) => inspectionRef),
+      ) ?? [];
+    if (!a || !b || !c) throw new Error('Missing inspection reference');
+    gateway.mockClear();
+    return [b, c, a];
+  }
+
+  function detailForm(handles: string[], session = member()): FormData {
+    const form = submission(session);
+    form.delete('orderId');
+    for (const handle of handles) form.append('grantHandle', handle);
+    return form;
+  }
+
+  it('renders personal choices without exposing purchase and grant IDs or prefetching details', async () => {
+    gateway.mockImplementation(async (url) =>
+      String(url).includes('?triggerEvent=ORDER_COMPLETED')
+        ? Response.json(history)
+        : Response.json({}, { status: 403 }),
+    );
+    const html = renderToStaticMarkup(
+      await RewardsPage({
+        searchParams: Promise.resolve({ ctx: pageContext(member()), history: 'purchases' }),
+      }),
+    );
+    expect(html).toContain('بررسی پاداش‌های انتخاب‌شده');
+    expect(html.match(/aria-label="انتخاب پاداش /g)).toHaveLength(3);
+    for (const id of [
+      first.id,
+      sibling.id,
+      other.id,
+      'private-one',
+      'private-two',
+      'private-rule-',
+    ]) {
+      expect(html).not.toContain(id);
+    }
+    expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase/details'))).toBe(
+      false,
+    );
+  });
+
+  it('issues no choices and refuses earlier selections with the parts module disabled', async () => {
+    const selection = await choices();
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['rewards'],
+    });
+    await jest.isolateModulesAsync(async () => {
+      const rewards = await import('@/server/rewards');
+      const read = jest.mocked((await import('@/server/credential-fetch')).credentialFetch);
+      read.mockResolvedValueOnce(Response.json(history));
+      const page = await rewards.fetchMyRewards(member(), undefined, undefined, 'purchases');
+      if (page.kind !== 'OK') throw new Error(page.kind);
+      expect(
+        page.data.purchaseGroups?.flatMap((purchase) =>
+          purchase.grants.map(({ inspectionRef }) => inspectionRef),
+        ),
+      ).toEqual([undefined, undefined, undefined]);
+      read.mockClear();
+      await expect(rewards.lookupPurchaseDetails(member(), selection)).resolves.toEqual({
+        kind: 'forbidden',
+      });
+      expect(read).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reads in selection order, coalescing shared totals but keeping grant-specific reservations after retry', async () => {
+    const form = detailForm(await choices());
+    gateway
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(batch));
+    await expect(submitPurchaseDetails(form)).resolves.toEqual({ kind: 'unavailable' });
+    await expect(submitPurchaseDetails(form)).resolves.toEqual({
+      kind: 'batch',
+      balance: 7,
+      purchases: [
+        { purchaseNumber: 1, grossPoints: 17, outstandingPoints: 4 },
+        { purchaseNumber: 2, grossPoints: 9 },
+      ],
+      items: [
+        {
+          purchaseNumber: 1,
+          grantNumber: 2,
+          points: 5,
+          grantedAt,
+          matchesEvaluation: true,
+          matchesReservationPoints: false,
+          reservedPoints: 7,
+        },
+        { purchaseNumber: 2, grantNumber: 1, points: 9, grantedAt },
+        {
+          purchaseNumber: 1,
+          grantNumber: 1,
+          points: 12,
+          grantedAt,
+          matchesEvaluation: true,
+          matchesReservationPoints: false,
+          reservedPoints: 10,
+        },
+      ],
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe(
+        'http://gateway.test:3000/v1/rewards/me/purchase/details?includeReservedPoints=true',
+      );
+      expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+      expect(JSON.parse(String(init?.body))).toStrictEqual({
+        grantIds: [sibling.id, other.id, first.id],
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('refuses unknown or inaccessible selections in full without exposing the offending grant', async () => {
+    const form = detailForm(await choices());
+    for (const [status, code] of [
+      [400, 'VALIDATION_FAILED'],
+      [401, 'UNAUTHENTICATED'],
+      [403, 'FORBIDDEN'],
+      [404, 'NOT_FOUND'],
+    ] as const) {
+      gateway.mockResolvedValueOnce(Response.json({ code, message: other.id }, { status }));
+      await expect(submitPurchaseDetails(form)).resolves.toStrictEqual({
+        kind: status === 400 ? 'invalid' : 'forbidden',
+      });
+      gateway.mockResolvedValueOnce(Response.json({ grantId: other.id }, { status }));
+      await expect(submitPurchaseDetails(form)).resolves.toStrictEqual({ kind: 'unavailable' });
+    }
+  });
+
+  it('shows only the selected grant while preserving the full purchase total', async () => {
+    const [handle] = await choices();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, items: [siblingItem] }));
+    await expect(submitPurchaseDetails(detailForm([handle]))).resolves.toStrictEqual({
+      kind: 'batch',
+      balance: 7,
+      purchases: [{ purchaseNumber: 1, grossPoints: 17, outstandingPoints: 4 }],
+      items: [
+        {
+          purchaseNumber: 1,
+          grantNumber: 2,
+          points: 5,
+          grantedAt,
+          matchesEvaluation: true,
+          matchesReservationPoints: false,
+          reservedPoints: 7,
+        },
+      ],
+    });
+  });
+
+  it('discards the entire response on a wrong owner, missing anchor, duplicate, inconsistent total, or extra money field', async () => {
+    const form = detailForm(await choices());
+    const changed = (detail: object): typeof batch => ({
+      ...batch,
+      items: [siblingItem, otherItem, { ...firstItem, detail: { ...shared, ...detail } }],
+    });
+    const changedOther = (detail: object): typeof batch => ({
+      ...batch,
+      items: [siblingItem, { ...otherItem, detail: { ...separate, ...detail } }, firstItem],
+    });
+    for (const reply of [
+      { ...batch, organizationId: 'ORG-B' },
+      { ...batch, userId: 'USR-B' },
+      changed({ organizationId: 'ORG-B' }),
+      changed({ grants: [first, { ...sibling, userId: 'USR-B' }] }),
+      { ...owner, items: [firstItem, otherItem, siblingItem] },
+      { ...owner, items: [siblingItem, otherItem] },
+      { ...owner, items: [siblingItem, otherItem, siblingItem] },
+      { ...owner, items: [siblingItem, otherItem, { grantId: first.id, detail: separate }] },
+      changedOther({
+        grants: [{ ...other, matchesEvaluation: true }, first],
+        grossPoints: 21,
+        outstandingRuleCount: 0,
+      }),
+      changedOther({ totalPoints: 8 }),
+      changedOther({ grants: [{ ...other, grantedAt: '2026-04-04T10:01:00.000Z' }] }),
+      changedOther({ grants: [{ ...other, points: 10 }], grossPoints: 10 }),
+      changedOther({ grants: [{ ...other, id: 'RWD_' + '4'.repeat(26) }] }),
+      changedOther({ grants: [other, other], grossPoints: 18 }),
+      changedOther({ reversal: siblingItem.detail.reversal }),
+      changed({ outstandingPoints: 6 }),
+      changed({ reservationShortfallPoints: 0, reservationExcessPoints: 0 }),
+      changed({ lifetimeCreditMinor: '990001' }),
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(reply));
+      await expect(submitPurchaseDetails(form)).resolves.toStrictEqual({ kind: 'unavailable' });
+    }
+  });
+
+  it('checks page, uniqueness, count, signed identity, allowed fields, CSRF and submission before any read', async () => {
+    const [a, b, c] = await choices();
+    const [another] = await choices();
+    for (const handles of [[], [a, a], [a, b, c, a, b, c], [another, b], [other.id], [a + 'x']]) {
+      await expect(submitPurchaseDetails(detailForm(handles))).resolves.toEqual({
+        kind: 'invalid',
+      });
+    }
+    const extra = detailForm([a]);
+    extra.set('organizationId', 'ORG-B');
+    await expect(submitPurchaseDetails(extra)).resolves.toEqual({ kind: 'invalid' });
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+      const bad = detailForm([a]);
+      bad.set(field, 'wrong');
+      await expect(submitPurchaseDetails(bad)).resolves.toEqual({ kind: 'forbidden' });
+      const duplicate = detailForm([a]);
+      duplicate.append(field, String(duplicate.get(field)));
+      await expect(submitPurchaseDetails(duplicate)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('never sends stale selections after organization, actor, login, permission or session changes', async () => {
+    const selection = await choices();
+    const switched = member('ORG-B');
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    await expect(submitPurchaseDetails(detailForm(selection))).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    for (const session of [
+      switched,
+      { ...member(), issuedAt: member().issuedAt + 1 },
+      {
+        ...member(),
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-B' }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      await expect(submitPurchaseDetails(detailForm(selection, session))).resolves.toEqual({
+        kind: 'invalid',
+      });
+    }
+    const auditor = member('ORG-A', ['AUDITOR', 'DRIVER']);
+    jest.mocked(currentSession).mockResolvedValue(auditor);
+    await expect(submitPurchaseDetails(detailForm(selection, auditor))).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    jest.mocked(currentSession).mockResolvedValue(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_ORGANIZATION');
+    await expect(submitPurchaseDetails(detailForm(selection))).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_ORGANIZATION',
+    });
+    expect(gateway).not.toHaveBeenCalled();
   });
 });
