@@ -10,6 +10,8 @@ import {
 } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { disputeResolutions } from '../../test/order-fulfilled';
+import { returnInTransit } from '../../test/return-in-transit';
+import { returnReceipts } from '../../test/return-receipts';
 import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
@@ -104,6 +106,117 @@ describe('policy recording intake', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
     expect(decideIntake(event, delivery, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
+
+describe('supplier return intake', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
+  const buyer = 'ORG_' + ulid();
+  const supplier = 'ORG_' + ulid();
+  const { requested } = returnReceipts(buyer, supplier, 'REQUESTED');
+  const { returnRequestId, orderId, lines } = requested.payload;
+  const transit = returnInTransit(buyer, supplier, orderId);
+  const inTransitAt = '2026-09-23T06:00:00.000Z';
+  const source = { topic: SOURCE_TOPICS.marketplace, partition: 0, key: returnRequestId };
+  const cases = [
+    {
+      event: requested,
+      ruleKey: 'return.requested',
+      title: 'درخواست مرجوعی جدید دریافت شد',
+      body: 'برای بررسی درخواست خریدار، جزئیات مرجوعی را ببینید.',
+    },
+    {
+      event: {
+        ...transit,
+        aggregateId: returnRequestId,
+        streamKey: returnRequestId,
+        occurredAt: inTransitAt,
+        payload: { ...transit.payload, returnRequestId, lines, inTransitAt },
+      },
+      ruleKey: 'return.in-transit',
+      title: 'مرسولهٔ مرجوعی در راه است',
+      body: 'برای پیگیری مرسولهٔ ارسالی خریدار، جزئیات مرجوعی را ببینید.',
+    },
+  ];
+
+  it.each(cases)(
+    'routes $ruleKey with only the private return link',
+    ({ event, ruleKey, title, body }) => {
+      const result = decideIntake(event, source, rules);
+      if (result.kind !== 'INTENT' || !result.additional) throw new Error('Expected both parties');
+      const supplierKey = ruleKey + '-supplier';
+      expect(result.intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey,
+        sourceEventId: event.eventId,
+      });
+      const { intent, rule } = result.additional;
+      expect(intent).toMatchObject({
+        organizationId: supplier,
+        ruleKey: supplierKey,
+        templateKey: supplierKey + '.in-app',
+        sourceEventId: event.eventId + ':' + supplierKey,
+        subjectType: 'ReturnRequest',
+        subjectId: returnRequestId,
+        sourcePartitionKey: returnRequestId,
+      });
+      expect(result.intent.contextData).toStrictEqual({ returnRequestId });
+      expect(intent.contextData).toStrictEqual({ returnRequestId });
+      expect(renderInApp(rule.template, intent.contextData)).toEqual({
+        title,
+        body,
+        actionPath: '/returns/' + returnRequestId,
+      });
+    },
+  );
+
+  it('keeps each party and step distinct across partial retries and republished events', () => {
+    const keys = new Set<string>();
+    for (const { event } of cases) {
+      const first = decideIntake(event, source, rules);
+      if (first.kind !== 'INTENT' || !first.additional) throw new Error('Expected both parties');
+      const retry = { ...source, topic: source.topic + '.retry' };
+      for (const eventId of [event.eventId, ulid()]) {
+        const replay = decideIntake({ ...event, eventId }, retry, rules);
+        if (replay.kind !== 'INTENT' || !replay.additional)
+          throw new Error('Expected both parties');
+        expect(replay.intent.dedupeKey).toBe(first.intent.dedupeKey);
+        expect(replay.additional.intent).toMatchObject({
+          dedupeKey: first.additional.intent.dedupeKey,
+          sourceEventId: eventId + ':' + first.additional.intent.ruleKey,
+          sourceTopic: source.topic,
+        });
+      }
+      keys.add(first.intent.dedupeKey);
+      keys.add(first.additional.intent.dedupeKey);
+    }
+    expect(keys.size).toBe(4);
+  });
+
+  it.each(cases)('rejects misbound or redirected $ruleKey before routing', ({ event }) => {
+    const { payload } = event;
+    for (const override of [
+      { tenantId: supplier },
+      { tenantId: 'ORG-FOREIGN' },
+      { payload: { ...payload, supplierOrganizationId: buyer } },
+      { payload: { ...payload, recipientOrganizationId: 'ORG-FOREIGN' } },
+      { producer: 'inventory-service' },
+      { eventId: 'invalid' },
+      { eventVersion: 2 },
+      { aggregateType: 'Order' },
+      { aggregateId: orderId },
+      { streamKey: orderId },
+      { streamKey: undefined },
+      { streamSeq: undefined },
+      { streamSeq: 0 },
+    ]) {
+      expect(() => decideIntake({ ...event, ...override }, source, rules)).toThrow(
+        PoisonEventError,
+      );
+    }
+    expect(() => decideIntake(event, { ...source, key: orderId }, rules)).toThrow(PoisonEventError);
   });
 });
 

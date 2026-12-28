@@ -34,6 +34,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { returnInTransit } from '../../test/return-in-transit';
+import { returnReceipts } from '../../test/return-receipts';
 import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
@@ -675,7 +676,9 @@ describe('notification dedupe window', () => {
     );
   }
 
+  const supplierReturns = ['RETURN_REQUESTED', 'RETURN_IN_TRANSIT'] as const;
   const recoveryEvents = [
+    ...supplierReturns,
     'ORDER_COMPLETED',
     'ORDER_FAILED',
     'ORDER_SETTLEMENT_STARTED',
@@ -826,6 +829,7 @@ describe('notification dedupe window', () => {
 
   const supplierReceipts = [
     ...supplierDecisions,
+    ...supplierReturns,
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
@@ -842,6 +846,8 @@ describe('notification dedupe window', () => {
     buyer: string,
     supplier: string,
   ): EventEnvelope {
+    if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
+    if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
@@ -905,7 +911,9 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const isOrder =
+      const isReturn = name === 'RETURN_REQUESTED' || name === 'RETURN_IN_TRANSIT';
+      const dualReceipt =
+        isReturn ||
         name === 'ORDER_CREATED' ||
         name === 'ORDER_FUNDS_HELD' ||
         name === 'ORDER_CANCELLED' ||
@@ -914,7 +922,7 @@ describe('notification dedupe window', () => {
         name === 'ORDER_FAILED' ||
         name === 'ORDER_SETTLEMENT_STARTED' ||
         name === 'ORDER_SETTLEMENT_FAILED';
-      const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
+      const marketplace = dualReceipt || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
       for (const source of [topic, retry]) {
@@ -939,9 +947,11 @@ describe('notification dedupe window', () => {
           pause: () => () => undefined,
         });
       }
-      expect(create).toHaveBeenCalledTimes(isOrder ? 2 : 1);
-      if (isOrder) {
+      expect(create).toHaveBeenCalledTimes(dualReceipt ? 2 : 1);
+      if (dualReceipt) {
         const ruleKey = {
+          RETURN_REQUESTED: 'return.requested',
+          RETURN_IN_TRANSIT: 'return.in-transit',
           ORDER_CREATED: 'order.created',
           ORDER_FUNDS_HELD: 'order.funds-held',
           ORDER_CANCELLED: 'order.cancelled',
@@ -980,6 +990,7 @@ describe('notification dedupe window', () => {
               userId: 'one',
               ruleKey: supplierRule,
               subjectId: event.aggregateId,
+              actionPath: (isReturn ? '/returns/' : '/orders/') + event.streamKey,
             }),
           ],
         });
@@ -998,12 +1009,14 @@ describe('notification dedupe window', () => {
           ]),
         });
       }
-      expect(create.mock.calls[isOrder ? 1 : 0]![0].data).toMatchObject({
+      expect(create.mock.calls[dualReceipt ? 1 : 0]![0].data).toMatchObject({
         organizationId,
         sourceTopic: topic,
         sourcePartitionKey: event.streamKey,
         subjectId: event.aggregateId,
-        contextData: marketplace ? { orderId: event.streamKey } : { supplierId: event.streamKey },
+        contextData: marketplace
+          ? { [isReturn ? 'returnRequestId' : 'orderId']: event.streamKey }
+          : { supplierId: event.streamKey },
       });
       expect(
         db
@@ -2775,10 +2788,12 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'order.dispute-resolved-supplier',
         'return.requested',
+        'return.requested-supplier',
         'return.authorized',
         'return.rejected',
         'return.cancelled',
         'return.in-transit',
+        'return.in-transit-supplier',
         'return.received',
         'return.inspected',
         'return.resolved',
@@ -2823,10 +2838,12 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'order.dispute-resolved-supplier',
         'return.requested',
+        'return.requested-supplier',
         'return.authorized',
         'return.rejected',
         'return.cancelled',
         'return.in-transit',
+        'return.in-transit-supplier',
         'return.received',
         'return.inspected',
         'return.resolved',

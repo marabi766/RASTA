@@ -29,6 +29,7 @@ import {
 import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
 import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
+import { returnReceipts } from './return-receipts';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
 import { expectPrivateSettlementNotice, settlementNotices } from './settlement-completed';
@@ -112,6 +113,13 @@ describe('preferences decide who is told', () => {
     },
     ...orderDisputes,
     ...disputeResolutions,
+    {
+      scenario: 'return filing',
+      ruleKey: 'return.requested',
+      makeEvent: (buyer: string, supplier: string) =>
+        returnReceipts(buyer, supplier, 'REQUESTED').requested,
+    },
+    { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   ];
   it.each(dualReceipts)('delivers $scenario once to each authorized inbox', async (receipt) => {
     const { ruleKey, makeEvent } = receipt;
@@ -181,13 +189,14 @@ describe('preferences decide who is told', () => {
       enabled: true,
     });
 
-    const event = makeEvent(buyer, supplier);
+    const event: EventEnvelope<Record<string, unknown>> = makeEvent(buyer, supplier);
+    const isReturn = event.aggregateType === 'ReturnRequest';
     const source = createSystemContext({
       organizationId: buyer,
       callerService: event.producer,
       correlationId: event.correlationId,
     });
-    const dispatchOrder = (record: EventEnvelope, topic: string) =>
+    const dispatch = (record: EventEnvelope, topic: string) =>
       runWithContext(source, () =>
         current.consumer.handle(record, {
           topic,
@@ -196,13 +205,13 @@ describe('preferences decide who is told', () => {
         }),
       );
     const topic = SOURCE_TOPICS.marketplace;
-    await expect(dispatchOrder({ ...event, tenantId: supplier }, topic)).rejects.toMatchObject({
+    await expect(dispatch({ ...event, tenantId: supplier }, topic)).rejects.toMatchObject({
       reason: 'TENANT_MISMATCH',
     });
     for (const org of [buyer, supplier]) {
       expect(await rowsFor(w.prisma, org)).toMatchObject({ intents: [], inApp: [] });
     }
-    if (event.eventName === 'ORDER_FAILED') {
+    if (event.eventName === 'ORDER_FAILED' || isReturn) {
       // Let the buyer commit and receive the notice before the failed supplier write is retried.
       const ingest = current.repository.ingest.bind(current.repository);
       const unavailable = new Error('Supplier write unavailable');
@@ -211,20 +220,20 @@ describe('preferences decide who is told', () => {
         .mockImplementationOnce(ingest)
         .mockRejectedValueOnce(unavailable);
       try {
-        await expect(dispatchOrder(event, topic)).rejects.toBe(unavailable);
+        await expect(dispatch(event, topic)).rejects.toBe(unavailable);
       } finally {
         writes.mockRestore();
       }
       await current.worker.tick();
       expect((await rowsFor(w.prisma, buyer)).inApp).toHaveLength(2);
       expect(await rowsFor(w.prisma, supplier)).toMatchObject({ intents: [], inApp: [] });
-      await expect(dispatchOrder(event, topic + '.retry')).resolves.toBeUndefined();
+      await expect(dispatch(event, topic + '.retry')).resolves.toBeUndefined();
     } else {
-      await expect(dispatchOrder(event, topic)).resolves.toBeUndefined();
+      await expect(dispatch(event, topic)).resolves.toBeUndefined();
     }
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
-      await expect(dispatchOrder(replay, topic + '.retry')).resolves.toBe('SKIPPED');
+      await expect(dispatch(replay, topic + '.retry')).resolves.toBe('SKIPPED');
     }
     await current.worker.tick();
 
@@ -242,9 +251,10 @@ describe('preferences decide who is told', () => {
         }),
       ]),
     );
-    const orderId = event.aggregateId;
-    const orderContext = {
-      orderId,
+    const subjectId = event.aggregateId;
+    const actionPath = (isReturn ? '/returns/' : '/orders/') + subjectId;
+    const context = {
+      [isReturn ? 'returnRequestId' : 'orderId']: subjectId,
       ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
     };
     const buyerRows = await rowsFor(w.prisma, buyer);
@@ -252,7 +262,7 @@ describe('preferences decide who is told', () => {
     expect(buyerRows.intents).toHaveLength(1);
     expect(buyerRows.intents[0]?.sourceEventId).toBe(event.eventId);
     expect(buyerRows.intents[0]?.contextData).toEqual({
-      ...orderContext,
+      ...context,
       ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
       ...(ruleKey === 'order.created'
         ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
@@ -262,8 +272,8 @@ describe('preferences decide who is told', () => {
     for (const notice of buyerRows.inApp) {
       expect(notice).toMatchObject({
         ruleKey,
-        subjectId: orderId,
-        actionPath: '/orders/' + orderId,
+        subjectId,
+        actionPath,
       });
     }
     expect(buyerRows.deliveries.find(({ userId }) => userId === mutedBuyer)).toMatchObject({
@@ -273,13 +283,13 @@ describe('preferences decide who is told', () => {
     });
     expect(supplierRows.intents).toHaveLength(1);
     expect(supplierRows.intents[0]?.sourceEventId).toBe(event.eventId + ':' + consent.scopeKey);
-    expect(supplierRows.intents[0]?.contextData).toEqual(orderContext);
+    expect(supplierRows.intents[0]?.contextData).toEqual(context);
     expect(supplierRows.inApp).toMatchObject([
       {
         userId: seller,
         ruleKey: consent.scopeKey,
-        subjectId: orderId,
-        actionPath: '/orders/' + orderId,
+        subjectId,
+        actionPath,
       },
     ]);
     expect(supplierRows.deliveries.find(({ userId }) => userId === mutedSeller)).toMatchObject({
@@ -287,6 +297,16 @@ describe('preferences decide who is told', () => {
       suppressionReason: 'PREFERENCE_OPT_OUT',
       attemptCount: 0,
     });
+    if (isReturn) {
+      const privateFacts = [
+        String(event.payload.orderId),
+        String(event.payload.requestedBy ?? event.payload.returnShipmentId),
+        'PRIVATE-PRODUCT',
+        event.eventName === 'RETURN_REQUESTED' ? 'PRIVATE-LINE' : 'PRIVATE-RETURN-LINE',
+      ];
+      expectNotDisclosed(buyerRows.inApp, [supplier, ...privateFacts], { input: event.payload });
+      expectNotDisclosed(supplierRows.inApp, [buyer, ...privateFacts], { input: event.payload });
+    }
     if (event.eventName === 'ORDER_FUNDS_HELD' || event.eventName === 'ORDER_FAILED') {
       const financial = [String(event.payload.totalAmountMinor), String(event.payload.currency)];
       if (event.eventName === 'ORDER_FUNDS_HELD')
@@ -338,7 +358,6 @@ describe('preferences decide who is told', () => {
     orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     ...returnDecisions,
-    { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     {
       scenario: 'physical return resolution',

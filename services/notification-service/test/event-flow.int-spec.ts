@@ -335,8 +335,20 @@ describeWithKafka('event flow over Kafka', () => {
   async function expectPrivateReturns(
     { buyer, supplier, foreign, userId, muted, driver }: Awaited<ReturnType<typeof returnAudience>>,
     notices: readonly { id: string }[],
+    supplierFilingId?: string,
   ): Promise<void> {
-    for (const tenant of [supplier, foreign]) {
+    if (supplierFilingId) {
+      const rows = await rowsFor(w.prisma, supplier);
+      expect(rows.intents).toMatchObject([
+        { sourceEventId: supplierFilingId, ruleKey: 'return.requested-supplier' },
+      ]);
+      expect(rows.deliveries).toMatchObject([
+        { userId, status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT', attemptCount: 0 },
+      ]);
+      expect(rows.emailDeliveries).toMatchObject([{ status: 'SUPPRESSED', attemptCount: 0 }]);
+      expect(rows.inApp).toEqual([]);
+    }
+    for (const tenant of supplierFilingId ? [foreign] : [supplier, foreign]) {
       expect(await rowsFor(w.prisma, tenant)).toMatchObject({
         intents: [],
         deliveries: [],
@@ -368,10 +380,19 @@ describeWithKafka('event flow over Kafka', () => {
       const audience = await returnAudience();
       const { buyer, supplier, userId, muted } = audience;
       const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
+      const supplierFilingId = requested.eventId + ':return.requested-supplier';
       const topic = SOURCE_TOPICS.marketplace;
       for (const event of [requested, cancelled]) {
         await publish(topic, event);
         await waitFor(event.eventName, intentFor(event.eventId, buyer), DELIVERY_TIMEOUT_MS, 250);
+        if (event === requested) {
+          await waitFor(
+            'supplier filing',
+            intentFor(supplierFilingId, supplier),
+            DELIVERY_TIMEOUT_MS,
+            250,
+          );
+        }
         await w.worker.tick();
         await replayAndWait(topic, buyer, event);
         await w.worker.tick();
@@ -432,9 +453,9 @@ describeWithKafka('event flow over Kafka', () => {
         ],
         { input: [requested.payload, cancelled.payload] },
       );
-      await expectPrivateReturns(audience, rows.inApp);
+      await expectPrivateReturns(audience, rows.inApp, supplierFilingId);
     },
-    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+    5 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   it(

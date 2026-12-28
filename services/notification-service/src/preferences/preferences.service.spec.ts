@@ -199,7 +199,7 @@ describe('parts-only preferences', () => {
   );
 });
 
-const supplierOrders = [
+const supplierReceipts = [
   'order.created-supplier',
   'order.funds-held-supplier',
   'order.failed-supplier',
@@ -210,8 +210,10 @@ const supplierOrders = [
   'order.completed-supplier',
   'order.settlement-started-supplier',
   'order.settlement-failed-supplier',
+  'return.requested-supplier',
+  'return.in-transit-supplier',
 ];
-it.each(supplierOrders)('keeps %s consent separate and in-app only', async (ruleKey) => {
+it.each(supplierReceipts)('keeps %s consent separate and in-app only', async (ruleKey) => {
   const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
   const service = new PreferencesService(
     repository as unknown as PreferencesRepository,

@@ -58,9 +58,11 @@ import {
   RETURN_CANCELLED_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
+  RETURN_IN_TRANSIT_SUPPLIER_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
   RETURN_REQUESTED_RULE,
+  RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
   REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
@@ -166,9 +168,11 @@ const RULES = [
   RETURN_CANCELLED_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
+  RETURN_IN_TRANSIT_SUPPLIER_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
   RETURN_REQUESTED_RULE,
+  RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
   REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
@@ -221,6 +225,8 @@ describe('rule catalogue', () => {
     ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
     ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
     ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
+    RETURN_REQUESTED_SUPPLIER_RULE,
+    RETURN_IN_TRANSIT_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
@@ -301,6 +307,29 @@ describe('rule catalogue', () => {
     });
   });
 
+  it.each([RETURN_REQUESTED_RULE, RETURN_IN_TRANSIT_RULE])(
+    'keeps $ruleKey supplier consent separate from the buyer and excludes auditors',
+    (buyerRule) => {
+      const rule = buyerRule.additionalRecipient;
+      if (!rule) throw new Error('Expected a supplier receipt');
+      expect(rule).toMatchObject({
+        ruleKey: buyerRule.ruleKey + '-supplier',
+        category: 'SUPPLIERS',
+        recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+        excludedRoles: ['AUDITOR'],
+        requiresScopedOptIn: true,
+        mandatoryChannels: [],
+      });
+      const buyerOptIn = {
+        scope: 'RULE',
+        scopeKey: buyerRule.ruleKey,
+        channel: 'IN_APP',
+        enabled: true,
+      } as const;
+      expect(resolvePreference([buyerOptIn], rule, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(false);
+    },
+  );
+
   describe('buyer return receipts', () => {
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
@@ -334,6 +363,7 @@ describe('rule catalogue', () => {
           const decision = decideIntake(event, delivery, rules);
           if (decision.kind !== 'INTENT') throw new Error('Expected a buyer return receipt');
           const { rule, intent } = decision;
+          if (event === cancelled) expect(decision.additional).toBeUndefined();
           expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
           expect(emailTemplateForRule(ruleKey)).toBeUndefined();
           expect(intent).toMatchObject({
@@ -584,6 +614,12 @@ describe('rule catalogue', () => {
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
+    expect(rulesByKey(rules).has(RETURN_REQUESTED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(RETURN_IN_TRANSIT_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
     expect(rulesByKey(rules).has(ORDER_CREATED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );

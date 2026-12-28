@@ -30,6 +30,7 @@ import {
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
+import { returnReceipts } from '../../test/return-receipts';
 import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
 import {
@@ -762,32 +763,39 @@ describe('DispatcherConsumer.handle', () => {
       },
     );
 
-    it('links only the buyer’s return in transit and keeps its receipt distinct', async () => {
+    it('links both parties to transit and keeps the later receipt buyer-only', async () => {
       const { consumer, ingest, logger } = setup();
       const transit = returnInTransit(buyer, supplier);
       const { payload } = transit;
       const { returnRequestId, orderId, returnShipmentId, lines } = payload;
       const received = returnReceived(buyer, supplier, orderId);
-      await consumer.handle(transit, marketplace);
-      await consumer.handle({ ...transit, eventId: ulid() }, retry);
-      await consumer.handle(
-        {
-          ...received,
-          aggregateId: returnRequestId,
-          streamKey: returnRequestId,
-          payload: { ...received.payload, returnRequestId, returnShipmentId, lines },
-        },
-        marketplace,
-      );
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(transit, marketplace);
+        await consumer.handle({ ...transit, eventId: ulid() }, retry);
+        await consumer.handle(
+          {
+            ...received,
+            aggregateId: returnRequestId,
+            streamKey: returnRequestId,
+            payload: { ...received.payload, returnRequestId, returnShipmentId, lines },
+          },
+          marketplace,
+        );
+      });
       const intents = ingest.mock.calls.map(([intent]) => intent);
       expect(intents.map(({ ruleKey }) => ruleKey)).toEqual([
         'return.in-transit',
+        'return.in-transit-supplier',
         'return.in-transit',
+        'return.in-transit-supplier',
         'return.received',
       ]);
       const intent = intents[0]!;
-      expect(intents[1]!.dedupeKey).toBe(intent.dedupeKey);
-      expect(intents[2]!.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(intents[1]!.organizationId).toBe(supplier);
+      expect(intents[2]!.dedupeKey).toBe(intent.dedupeKey);
+      expect(intents[3]!.dedupeKey).toBe(intents[1]!.dedupeKey);
+      expect(intents[4]!.organizationId).toBe(buyer);
+      expect(intents[4]!.dedupeKey).not.toBe(intent.dedupeKey);
       expect(intent).toMatchObject({
         organizationId: buyer,
         subjectType: 'ReturnRequest',
@@ -828,9 +836,11 @@ describe('DispatcherConsumer.handle', () => {
         { payload: { ...payload, trackingCode: 'PRIVATE-TRACKING' } },
         { payload: { ...payload, refund: 'PRIVATE-REFUND' } },
       ]) {
-        await expect(consumer.handle({ ...transit, ...override }, retry)).rejects.toBeInstanceOf(
-          PoisonEventError,
-        );
+        await expect(
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...transit, ...override }, retry),
+          ),
+        ).rejects.toBeInstanceOf(PoisonEventError);
       }
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(
@@ -1124,6 +1134,13 @@ describe('DispatcherConsumer.handle', () => {
       expect(replay.dedupeKey).toBe(legacy.dedupeKey);
     });
 
+    const supplierReturns = [
+      {
+        record: returnReceipts(buyer, supplier, 'REQUESTED').requested,
+        ruleKey: 'return.requested-supplier',
+      },
+      { record: returnInTransit(buyer, supplier), ruleKey: 'return.in-transit-supplier' },
+    ];
     const failureAndSettlementReceipts = [
       { record: failure, ruleKey: 'order.failed-supplier' },
       { record: started, ruleKey: 'order.settlement-started-supplier' },
@@ -1136,6 +1153,7 @@ describe('DispatcherConsumer.handle', () => {
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
       ...failureAndSettlementReceipts,
+      ...supplierReturns,
     ])(
       'finishes a failed $ruleKey write on replay and restores buyer scope',
       async ({ record, ruleKey }) => {
@@ -1168,6 +1186,7 @@ describe('DispatcherConsumer.handle', () => {
 
     const dualReceipts = [
       orderCreated(buyer, supplier),
+      ...supplierReturns.map(({ record }) => record),
       awaitingConfirmation,
       failure,
       receipt,
