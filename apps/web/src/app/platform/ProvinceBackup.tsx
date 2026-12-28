@@ -3,7 +3,13 @@
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
-import { databaseName, inspectFiles, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
+import {
+  databaseName,
+  inspectFiles,
+  MAX_LIST_BYTES,
+  type BackupTarget,
+  type InventoryPair,
+} from './province-backup';
 import {
   inspectDrillDetails,
   missingTransactionOwners,
@@ -16,7 +22,11 @@ import {
 } from './province-drill';
 
 const fa = new Intl.NumberFormat('fa-IR');
-type Result = Awaited<ReturnType<typeof inspectFiles>> | { kind: 'reading' | 'unreadable' } | null;
+type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
+const replacements = [
+  { keep: 'dumps', label: 'جایگزینی فهرست بازیابی' },
+  { keep: 'targets', label: 'جایگزینی فهرست پشتیبان' },
+] as const;
 type ReportResult =
   | { kind: 'reading' }
   | Exclude<DrillInspection, MatchedDrill>
@@ -163,12 +173,16 @@ function BackupView({ services, source }: Props): ReactElement {
   const ownerHint = useId();
   const picker = useId();
   const label = useId();
+  const replacementHint = useId();
   const reportHint = useId();
   const reportPicker = useId();
   const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
-  const [result, setResult] = useState<Result>(null);
+  const [{ result, pair }, setSelection] = useState<{ result: Result; pair: InventoryPair }>({
+    result: null,
+    pair: {},
+  });
   const [evidence, setEvidence] = useState<ReportResult | null>(null);
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const missingOwners = missingTransactionOwners(services);
@@ -185,20 +199,26 @@ function BackupView({ services, source }: Props): ReactElement {
 
   function reset(): void {
     ticket.current++;
-    setResult(null);
+    setSelection({ result: null, pair: {} });
     setEvidence(null);
   }
-  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  async function select(
+    event: ChangeEvent<HTMLInputElement>,
+    keep?: keyof InventoryPair,
+  ): Promise<void> {
     const current = ++ticket.current;
     const files = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = '';
+    const retained = keep && pair[keep];
+    const pending = keep ? { [keep]: retained } : {};
     setEvidence(null);
-    setResult({ kind: 'reading' });
+    setSelection({ result: { kind: 'reading' }, pair: pending });
     try {
-      const next = await inspectFiles(files, source, services);
-      if (current === ticket.current) setResult(next);
+      const next = await inspectFiles(files, source, services, retained);
+      if (current === ticket.current) setSelection(next);
     } catch {
-      if (current === ticket.current) setResult({ kind: 'unreadable' });
+      if (current === ticket.current)
+        setSelection({ result: { kind: 'unreadable' }, pair: pending });
     }
   }
 
@@ -280,6 +300,39 @@ function BackupView({ services, source }: Props): ReactElement {
             </Button>
           )}
         </div>
+        {(pair.dumps || pair.targets) && (
+          <div className="space-y-2">
+            <p id={replacementHint} className="text-content-muted">
+              {!pair.targets && 'فهرست پشتیبان در این صفحه نگه داشته شد. '}
+              {!pair.dumps && 'فهرست بازیابی در این صفحه نگه داشته شد. '}
+              با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای
+              بررسی شواهد، گزارش تمرین و شناسهٔ ساخت قبلی را دوباره وارد کنید.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              {replacements.map(({ keep, label }) => {
+                if (!pair[keep]) return null;
+                const id = `${picker}-${keep}`;
+                return (
+                  <label key={keep} htmlFor={id} className={pickerStyle}>
+                    <Files size={17} aria-hidden />
+                    <span id={`${id}-label`}>{label}</span>
+                    <input
+                      id={id}
+                      type="file"
+                      accept=".json,application/json"
+                      aria-labelledby={`${id}-label`}
+                      aria-describedby={
+                        needsOwners ? `${ownerHint} ${replacementHint}` : replacementHint
+                      }
+                      className="sr-only"
+                      onChange={(event) => select(event, keep)}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
           {coverage && !coverage.manifestHash && (
