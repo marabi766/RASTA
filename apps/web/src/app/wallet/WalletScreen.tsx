@@ -92,6 +92,7 @@ export interface WalletScreenProps {
   readonly scopeRejected?: boolean;
   readonly providerRetry?: {
     paymentId: string;
+    paymentView?: PaymentContext['paymentView'];
     paymentCursor?: string;
     paymentTrail?: string;
     mode: PaymentHistoryFilter;
@@ -270,6 +271,7 @@ function ProviderRetry({
     paymentCursor: retry.paymentCursor,
     paymentTrail: retry.paymentTrail,
     paymentId: retry.paymentId,
+    paymentView: retry.paymentView,
     paymentRefresh: retry.paymentRefresh,
   };
   return (
