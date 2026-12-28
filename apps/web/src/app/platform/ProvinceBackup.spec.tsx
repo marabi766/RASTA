@@ -331,6 +331,11 @@ describe('restore evidence for the active province', () => {
   const configure = { name: 'بازگشت به پیکربندی استان' };
   const matched = /شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است/;
   const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
+  const expectedCandidatePin = 'شناسهٔ مورد انتظار ساخت ردشده';
+  const previousFile = 'انتخاب فایل چکیدهٔ ساخت قبلی';
+  const candidateFile = 'انتخاب فایل چکیدهٔ ساخت ردشده';
+  const digestFile = (pin: string): File => new File([pin, '\n'], 'never-render-build.sha256');
+  const reversedDigests = /چکیده‌های دو ساخت جابه‌جا شده‌اند/;
   const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
   const pinMismatch = /شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/;
   const expectedProfile = 'اثر انگشت مورد انتظار نمایهٔ مقصد';
@@ -551,6 +556,104 @@ describe('restore evidence for the active province', () => {
     fireEvent.change(input, { target: { value: '' } });
     expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('flags reversed build files without accepting them and clears the hint on replacement', async () => {
+    const { importReport, recovery, container } = await openDrill();
+    importReport();
+    const previous = await screen.findByLabelText(expectedPin);
+    const candidate = screen.getByLabelText(expectedCandidatePin);
+    replace(previousFile, digestFile(recovery.rejected.pin));
+    expect(await screen.findByText(pinMismatch)).toBeVisible();
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    replace(candidateFile, digestFile(recovery.pin));
+    const hint = await screen.findByText(reversedDigests);
+    expect(hint).toHaveTextContent(/دوباره انتخاب کنید یا شناسهٔ درست را دستی وارد کنید/);
+    expect(hint.closest('[role="status"]')).toHaveAttribute('aria-atomic', 'true');
+    expect(screen.getAllByRole('alert')).toHaveLength(2);
+    for (const input of [previous, candidate]) {
+      expect(input).toHaveValue('');
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+    }
+    expect(screen.queryByText(matched)).toBeNull();
+    expect(screen.queryByText(/با شناسهٔ مورد انتظار هم‌خوان است/)).toBeNull();
+    expect(container.innerHTML).not.toContain(recovery.pin);
+    expect(container.innerHTML).not.toContain(recovery.rejected.pin);
+    expect(container.innerHTML).not.toContain('never-render');
+    expect(await axe(container)).toHaveNoViolations();
+
+    replace(previousFile, digestFile(recovery.pin));
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    expect(await screen.findByText(pinMatched)).toBeVisible();
+    expect(candidate).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByText(matched)).toBeNull();
+    replace(candidateFile, digestFile(recovery.rejected.pin));
+    expect(
+      await screen.findByText(/شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/),
+    ).toHaveTextContent(/بازیابی در محیط عملیاتی را تأیید نمی‌کند/);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+  });
+
+  it('does not infer reversal from equal inputs, one opposite match or unrelated mismatches', async () => {
+    const { importReport, recovery } = await openDrill();
+    importReport();
+    const previous = await screen.findByLabelText(expectedPin);
+    const candidate = screen.getByLabelText(expectedCandidatePin);
+    for (const [left, right] of [
+      [recovery.pin, recovery.pin],
+      [recovery.rejected.pin, recovery.rejected.pin],
+      [recovery.rejected.pin, hash('unrelated')],
+      [hash('another'), recovery.pin],
+      [hash('another'), hash('unrelated')],
+    ]) {
+      fireEvent.change(previous, { target: { value: left } });
+      fireEvent.change(candidate, { target: { value: right } });
+      expect(screen.queryByText(reversedDigests)).toBeNull();
+      expect(screen.queryByText(matched)).toBeNull();
+      expect(screen.getAllByRole('alert')).toHaveLength(left === right ? 1 : 2);
+    }
+  });
+
+  it('rejects equal build pins in the report before offering a comparison', async () => {
+    const { importReport, recovery } = await openDrill();
+    importReport({
+      recovery: { ...recovery, rejected: { ...recovery.rejected, pin: recovery.pin } },
+    });
+    expect(await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/)).toBeVisible();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+  });
+
+  it('keeps reversed manual values in place and forgets both comparisons on report reset', async () => {
+    const { importReport, recovery } = await openDrill();
+    importReport();
+    const candidate = await screen.findByLabelText(expectedCandidatePin);
+    const previous = screen.getByLabelText(expectedPin);
+    fireEvent.change(candidate, { target: { value: recovery.pin } });
+    fireEvent.change(previous, { target: { value: recovery.rejected.pin } });
+    expect(screen.getByText(reversedDigests)).toBeVisible();
+    expect(candidate).toHaveValue(recovery.pin);
+    expect(previous).toHaveValue(recovery.rejected.pin);
+    fireEvent.change(previous, { target: { value: '' } });
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    fireEvent.change(previous, { target: { value: recovery.rejected.pin } });
+    expect(screen.getByText(reversedDigests)).toBeVisible();
+    importReport();
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(screen.getByLabelText(expectedCandidatePin)).toHaveValue('');
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.change(screen.getByLabelText(expectedCandidatePin), {
+      target: { value: recovery.pin },
+    });
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    replace(previousFile, digestFile(recovery.rejected.pin));
+    expect(await screen.findByText(reversedDigests)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
+    expect(screen.queryByText(reversedDigests)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByLabelText(expectedCandidatePin)).toBeNull();
   });
 
   it('immediately revokes evidence and checks a new report and build pin against the repaired pair', async () => {

@@ -39,10 +39,12 @@ const replacements = [
   { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
 ] as const;
 type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
-type Comparison = PinComparison | 'reading' | 'invalid-file' | null;
+type DigestComparison = PinComparison | 'matches-other-build';
+type Comparison = DigestComparison | 'reading' | 'invalid-file' | null;
 type ComparisonField = {
   key: ComparisonKey;
   check: MatchedDrill['comparePreviousPin'];
+  checkOtherBuild?: MatchedDrill['comparePreviousPin'];
   label: string;
   hint: string;
   subject: string;
@@ -101,6 +103,8 @@ function buildPinField(
   return {
     key,
     check: build[key],
+    checkOtherBuild:
+      key === 'comparePreviousPin' ? build.compareCandidatePin : build.comparePreviousPin,
     label: `شناسهٔ مورد انتظار ${label}`,
     hint: `اثر انگشت ۶۴ کاراکتری ${label} را از گزارش معتبر همان ساخت وارد کنید یا فایل چکیدهٔ آن را انتخاب کنید. از گزارش تمرین به‌عنوان منبع استفاده نکنید.`,
     subject: `شناسهٔ ${label}`,
@@ -110,6 +114,13 @@ function buildPinField(
   };
 }
 
+function compareDigest(field: ComparisonField, value: string): DigestComparison {
+  const result = field.check(value);
+  return result === 'mismatch' && field.checkOtherBuild?.(value) === 'match'
+    ? 'matches-other-build'
+    : result;
+}
+
 function comparisonError(field: ComparisonField, comparison: Comparison): string | undefined {
   if (comparison === 'invalid-file')
     return field.key === 'compareCandidateProfileDigest'
@@ -117,7 +128,7 @@ function comparisonError(field: ComparisonField, comparison: Comparison): string
       : `${field.fileSubject} معتبر نیست. خروجی اصلی ابزار محاسبهٔ چکیدهٔ همان ساخت را انتخاب کنید.`;
   if (comparison === 'invalid')
     return `${field.subject} باید دقیقاً ۶۴ نویسه از ارقام انگلیسی 0 تا 9 و حروف کوچک a تا f باشد.`;
-  if (comparison === 'mismatch') return field.mismatch;
+  if (comparison === 'mismatch' || comparison === 'matches-other-build') return field.mismatch;
   return undefined;
 }
 
@@ -656,10 +667,7 @@ function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonF
 // province-build-digest.mjs writes one SHA-256 hex digest and a final LF.
 const BUILD_DIGEST_FILE_BYTES = 64 + 1;
 
-async function compareBuildFile(
-  file: File,
-  check: ComparisonField['check'],
-): Promise<PinComparison> {
+async function compareBuildFile(file: File, field: ComparisonField): Promise<DigestComparison> {
   try {
     if (file.size !== BUILD_DIGEST_FILE_BYTES) return 'invalid';
     const part = file.slice(0, BUILD_DIGEST_FILE_BYTES + 1);
@@ -671,7 +679,7 @@ async function compareBuildFile(
     });
     if (bytes?.byteLength !== BUILD_DIGEST_FILE_BYTES) return 'invalid';
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    return raw.endsWith('\n') ? check(raw.slice(0, -1)) : 'invalid';
+    return raw.endsWith('\n') ? compareDigest(field, raw.slice(0, -1)) : 'invalid';
   } catch {
     return 'invalid';
   }
@@ -702,8 +710,9 @@ function ComparisonInput({
     if (manual.current) manual.current.value = '';
     if (!file) return compare(field.key, 'invalid-file');
     compare(field.key, 'reading');
-    const read = target ? compareTargetFile : compareBuildFile;
-    const result = await read(file, field.check);
+    const result = target
+      ? await compareTargetFile(file, field.check)
+      : await compareBuildFile(file, field);
     if (current === ticket.current)
       compare(field.key, result === 'invalid' ? 'invalid-file' : result);
   }
@@ -724,7 +733,7 @@ function ComparisonInput({
             onChange={(event) => {
               ticket.current++;
               const { value } = event.currentTarget;
-              compare(field.key, value ? field.check(value) : null);
+              compare(field.key, value ? compareDigest(field, value) : null);
             }}
           />
           <label htmlFor={control.id + '-file'} className={`${pickerStyle} self-start`}>
@@ -768,6 +777,9 @@ function ReportReview({
       })
     : [];
   const matches = checks.filter(({ comparison }) => comparison === 'match');
+  const reversed =
+    build?.comparisons.comparePreviousPin === 'matches-other-build' &&
+    build.comparisons.compareCandidatePin === 'matches-other-build';
   return (
     <>
       {build && (
@@ -793,6 +805,12 @@ function ReportReview({
       )}
       <div role="status" aria-atomic="true" className="space-y-1 break-words">
         {children}
+        {reversed && (
+          <p className="font-semibold">
+            به نظر می‌رسد چکیده‌های دو ساخت جابه‌جا شده‌اند. برای هر ساخت، فایل چکیدهٔ همان ساخت را
+            از سوابق محافظت‌شده دوباره انتخاب کنید یا شناسهٔ درست را دستی وارد کنید.
+          </p>
+        )}
         {checks.map(({ key, fileSubject, comparison }) =>
           comparison === 'reading' ? <p key={key}>در حال بررسی {fileSubject}…</p> : null,
         )}
