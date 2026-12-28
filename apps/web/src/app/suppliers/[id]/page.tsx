@@ -73,16 +73,20 @@ export default async function SupplierPage({
   const performance = await fetchOwnPerformance(session, id, result);
   const context = pageContext(session);
   const canReturn = kind === 'valid' && result.kind === 'OK';
-  const comparison = canReturn ? supplierComparison(query) : undefined;
-  const comparisonHref = comparison
-    ? contextHref(
-        context,
-        `/marketplace/${encodeURIComponent(comparison.fromProduct)}`,
-        { sort: comparison.sort, quantity: comparison.quantity },
-        { bindPath: true },
-      )
+  const { fromProduct, ...selection } = (canReturn ? supplierComparison(query) : undefined) ?? {};
+  const comparisonHref = fromProduct
+    ? contextHref(context, `/marketplace/${encodeURIComponent(fromProduct)}`, selection, {
+        bindPath: true,
+      })
     : undefined;
-  const directoryHref = canReturn ? supplierDirectoryHref(context, query) : '/suppliers';
+  // A malformed catalogue cursor must not become a supplier directory cursor.
+  const directoryLink =
+    query.fromProduct === undefined ||
+    query.status !== undefined ||
+    query.capability !== undefined ||
+    query.history !== undefined;
+  const directoryHref =
+    canReturn && directoryLink ? supplierDirectoryHref(context, query) : '/suppliers';
 
   return (
     <AppShell

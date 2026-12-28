@@ -560,11 +560,7 @@ export function OffersScreen({
           {offers.kind === 'OK' ? (
             <OfferRows
               context={context}
-              comparison={supplierComparison({
-                fromProduct: productId,
-                sort,
-                quantity: ordering?.initialQuantity,
-              })}
+              comparison={supplierComparison({ fromProduct: productId, ...comparison })}
               offers={offers.data}
               orderable={new Set(orderable)}
               productKind={product.data.kind}

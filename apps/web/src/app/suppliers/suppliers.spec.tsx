@@ -634,6 +634,8 @@ describe('supplier reads from the response to the page', () => {
     const returnLabel = 'بازگشت به فهرست تأمین‌کنندگان';
     const detailPath = '/v1/suppliers/SUP_1';
     const performancePath = `${detailPath}/performance`;
+    const catalogueCursor = `PRD_50.${'c'.repeat(64)}`;
+    const comparison = `fromProduct=PRD_1&q=filter&category=parts&limit=50&sort=PRICE_ASC&cursor=${catalogueCursor}&offerSort=LEAD_TIME_ASC&quantity=4`;
     const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
 
     beforeEach(() => {
@@ -719,6 +721,24 @@ describe('supplier reads from the response to the page', () => {
       `fromProduct=PRD_${'x'.repeat(61)}`,
       'fromProduct=PRD_1&fromProduct=PRD_2',
       'fromProduct=PRD_1&returnTo=//invalid.test',
+      'fromProduct=PRD_1&q=bolt&q=washer',
+      'fromProduct=PRD_1&q=bolt%0Awasher',
+      'fromProduct=PRD_1&q=bolt%E2%80%AEwasher',
+      `fromProduct=PRD_1&q=${'x'.repeat(201)}`,
+      'fromProduct=PRD_1&category=parts&category=parts',
+      'fromProduct=PRD_1&category=%20',
+      `fromProduct=PRD_1&category=${'x'.repeat(101)}`,
+      'fromProduct=PRD_1&limit=30',
+      'fromProduct=PRD_1&limit=25&limit=25',
+      'fromProduct=PRD_1&cursor=SUP_prev-1',
+      'fromProduct=PRD_1&cursor=',
+      `fromProduct=PRD_1&cursor=${catalogueCursor}&cursor=${catalogueCursor}`,
+      `fromProduct=PRD_1&cursor=${catalogueCursor}&q=%20bolt`,
+      'fromProduct=PRD_1&offerSort=PRICE_DESC',
+      `fromProduct=PRD_1&cursor=${catalogueCursor}&offerSort=UNKNOWN`,
+      `${comparison}&offerSort=PRICE_ASC`,
+      `${comparison}&offerId=OFR_1`,
+      `${comparison}&returnTo=//invalid.test`,
       'fromProduct=PRD_1&sort=UNKNOWN',
       'fromProduct=PRD_1&sort=PRICE_ASC&sort=PRICE_ASC',
       'fromProduct=PRD_1&quantity=4&quantity=5',
@@ -742,7 +762,7 @@ describe('supplier reads from the response to the page', () => {
 
     it('ignores a comparison without an organization tag', async () => {
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
-      render(await readPage('/suppliers/SUP_1?fromProduct=PRD_1&quantity=4', platform));
+      render(await readPage(`/suppliers/SUP_1?${comparison}`, platform));
       expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
       expectOwnerReads(detailPath);
     });
@@ -760,7 +780,7 @@ describe('supplier reads from the response to the page', () => {
     });
 
     it('rejects a comparison from another organization before reading a record or pending write', async () => {
-      const href = `/suppliers/SUP_1?fromProduct=PRD_1&quantity=4&ctx=${pageContext(platform)}`;
+      const href = `/suppliers/SUP_1?${comparison}&ctx=${pageContext(platform)}`;
       render(await readPage(href, switched));
       expectNoPrivateRecord();
       expectOwnerReads();
