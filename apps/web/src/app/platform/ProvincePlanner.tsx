@@ -24,7 +24,23 @@ export interface ModuleOption {
   readonly services: readonly string[];
 }
 
-type DraftChange = 'import' | 'removal';
+const undoMessages = {
+  import: {
+    description: 'پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.',
+    label: 'بازگرداندن پیش‌نویس قبلی',
+  },
+  removal: {
+    description:
+      'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.',
+    label: 'بازگرداندن ماژول‌های حذف‌شده',
+  },
+  reset: {
+    description: 'انتخاب‌ها بازنشانی شدند. تا ویرایش بعدی می‌توانید پیش‌نویس خود را بازگردانید.',
+    label: 'لغو بازنشانی',
+  },
+};
+
+type DraftChange = keyof typeof undoMessages;
 
 interface Draft {
   readonly selected: ReadonlySet<ProvinceModule>;
@@ -266,11 +282,9 @@ export function ProvincePlanner({
   children: ReactNode;
 }): ReactElement {
   const [open, setOpen] = useState(false);
-  const current = options.filter((item) => item.selected);
+  const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
-  const [{ selected, previous }, setDraft] = useState<Draft>(() => ({
-    selected: new Set(current.map((item) => item.id)),
-  }));
+  const [{ selected, previous }, setDraft] = useState<Draft>(() => ({ selected: active }));
   const [removal, setRemoval] = useState<Removal | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -291,6 +305,9 @@ export function ProvincePlanner({
   const proposed = removal?.remaining ?? selected;
   const plan = compare(options, proposed);
   const { missing, nextServices, changed, valid } = plan;
+  // An unconfirmed removal changes the preview, but reset must save the checked draft.
+  const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
+  const canResetDraft = draftChanged || previous?.change === 'removal';
   const proposal = !removal && valid && changed ? encodePlan(source, selected) : null;
 
   useEffect(() => {
@@ -316,6 +333,13 @@ export function ProvincePlanner({
     setRemoval(null);
     // Keep only the selection before this action, never an older undo chain.
     setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
+  }
+
+  function resetDraft(): void {
+    clearReview();
+    if (canResetDraft) updateDraft(active, draftChanged ? 'reset' : undefined);
+    else setRemoval(null);
+    preview.current?.focus();
   }
 
   function applyFile(): void {
@@ -388,7 +412,7 @@ export function ProvincePlanner({
       headingId="province-configuration"
       title="پیکربندی استان"
       className="min-w-0"
-      description={count(current.length) + ' از ' + count(options.length) + ' ماژول فعال است.'}
+      description={count(active.size) + ' از ' + count(options.length) + ' ماژول فعال است.'}
       actions={
         <Button
           type="button"
@@ -600,11 +624,8 @@ export function ProvincePlanner({
                 className="mt-2"
                 type="button"
                 tone="quiet"
-                disabled={!removal && !previous && !changed && review === null}
-                onClick={() => {
-                  clearReview();
-                  updateDraft(new Set(current.map((item) => item.id)));
-                }}
+                disabled={!removal && !canResetDraft && review === null}
+                onClick={resetDraft}
               >
                 <RotateCcw size={16} aria-hidden />
                 بازنشانی انتخاب‌ها
@@ -623,9 +644,7 @@ export function ProvincePlanner({
               {previous && !removal && (
                 <div className="mb-3 space-y-2">
                   <p className="text-sm leading-7 text-content">
-                    {previous.change === 'removal'
-                      ? 'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.'
-                      : 'پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.'}
+                    {undoMessages[previous.change].description}
                   </p>
                   <Button
                     type="button"
@@ -637,9 +656,7 @@ export function ProvincePlanner({
                     }}
                   >
                     <Undo2 size={16} className="-scale-x-100" aria-hidden />
-                    {previous.change === 'removal'
-                      ? 'بازگرداندن ماژول‌های حذف‌شده'
-                      : 'بازگرداندن پیش‌نویس قبلی'}
+                    {undoMessages[previous.change].label}
                   </Button>
                 </div>
               )}
