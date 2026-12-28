@@ -93,8 +93,24 @@ export const evaluationResultSchema = z.union([
 ]);
 export type EvaluationResult = z.infer<typeof evaluationResultSchema>;
 
+const disqualificationTagSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export const evaluationQuerySchema = z.strictObject({
+  disqualification: disqualificationTagSchema
+    .optional()
+    .describe(
+      'Check only your own disqualification. SHA-256 hex of JSON.stringify(["rfq-disqualification:v1", organizationId, actorId, rfqId, quotationId]). Omit reasons and submission keys.',
+    ),
+});
+export type EvaluationQuery = z.infer<typeof evaluationQuerySchema>;
+
 export const evaluationMatrixSchema = z.strictObject({
   rfqId: openingId,
+  ownDisqualification: disqualificationTagSchema
+    .nullable()
+    .optional()
+    .describe(
+      'Only during EVALUATING when requested. Echoes the tag for your verified disqualification, otherwise null.',
+    ),
   ready: z.boolean(),
   readinessBlockedBy: z
     .enum(['PENDING_QUALIFICATION', 'NO_QUALIFIED_QUOTATIONS', 'INCOMPLETE_SCORING'])

@@ -451,8 +451,21 @@ it('requires authentication and a valid RFQ id for the uncached matrix without a
   const { app, matrix } = await start(profile('procurement', 'rfq'));
   const server = app.getHttpServer();
   const path = detail + '/evaluation';
+  const disqualification = 'a'.repeat(64);
   try {
     await request(server).get(path).expect(401);
+    await request(server).get(path).query({ disqualification }).expect(401);
+    for (const query of [
+      { disqualification: 'invalid' },
+      { disqualification: [disqualification, disqualification] },
+      { disqualification, actorId: 'USR_OTHER' },
+    ]) {
+      await request(server)
+        .get(path)
+        .query(query)
+        .set('Authorization', 'Bearer ' + buyer)
+        .expect(400);
+    }
     await request(server)
       .get('/v1/rfqs/bad/evaluation')
       .set('Authorization', 'Bearer ' + buyer)
@@ -471,7 +484,16 @@ it('requires authentication and a valid RFQ id for the uncached matrix without a
       .set('Authorization', 'Bearer ' + buyer)
       .expect('Cache-Control', 'private, no-store')
       .expect(200, view);
-    expect(matrix).toHaveBeenCalledWith(rfqId);
+    expect(matrix).toHaveBeenCalledWith(rfqId, undefined);
+    const checked = { ...view, ownDisqualification: null };
+    matrix.mockResolvedValueOnce(checked);
+    await request(server)
+      .get(path)
+      .query({ disqualification })
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, checked);
+    expect(matrix).toHaveBeenLastCalledWith(rfqId, disqualification);
   } finally {
     await app.close();
   }
