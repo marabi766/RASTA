@@ -1098,8 +1098,13 @@ const statementTotals = z
     return BigInt(originalPoints) + BigInt(compensationPoints) === BigInt(netPoints);
   });
 
+const purchaseStatementLine = statementTotals.safeExtend({
+  lineRef: z.string().regex(/^[a-f0-9]{64}$/),
+});
+
 const purchaseBreakdown = statementTotals
-  .safeExtend({ lines: z.array(statementTotals).min(1) })
+  .safeExtend({ lines: z.array(purchaseStatementLine).min(1) })
+  .refine(({ lines }) => new Set(lines.map((line) => line.lineRef)).size === lines.length)
   .refine(({ lines, ...totals }) =>
     (['originalPoints', 'compensationPoints', 'netPoints'] as const).every(
       (field) =>
@@ -1123,7 +1128,8 @@ export type PurchaseStatementIntent = keyof typeof purchaseStatementReads;
 type StatementTotals = z.infer<typeof statementTotals>;
 export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 export type PurchaseStatementResult =
-  { kind: 'found'; totals: StatementTotals; lines?: StatementTotals[] } | HistoryReadFailure;
+  | { kind: 'found'; totals: StatementTotals; lines?: z.infer<typeof purchaseStatementLine>[] }
+  | HistoryReadFailure;
 
 function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   const owner = rewardOwner(session);
@@ -1690,7 +1696,10 @@ export async function lookupPurchaseStatement(
     method: 'POST',
     path: read.path,
     idempotency: 'NONE',
-    body: { orderId: parsed.data },
+    body:
+      intent === 'breakdown'
+        ? { orderId: parsed.data, includeLineRefs: true }
+        : { orderId: parsed.data },
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
       statement: read.schema.nullable(),
