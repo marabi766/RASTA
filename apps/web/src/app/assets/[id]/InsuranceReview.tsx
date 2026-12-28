@@ -2832,6 +2832,7 @@ type LostReceiptProps = {
   samples: Labels;
   refresh: ReviewProps['refresh'];
   renewalHref: string | undefined;
+  freshSaleComparison?: ReactElement | null;
   policyLabel?: string;
   compact?: boolean;
   onStart?: () => void;
@@ -2849,6 +2850,7 @@ function LostReceiptLookup({
   samples,
   refresh,
   renewalHref,
+  freshSaleComparison,
   policyLabel = '',
   compact = false,
   onStart,
@@ -2899,17 +2901,20 @@ function LostReceiptLookup({
         {pending ? 'در حال بررسی وضعیت…' : label}
       </Button>
       {!pending && result?.kind === 'SIMULATED' ? (
-        <OfferTerms
-          state={result}
-          eligibleSamples={SAMPLES}
-          samples={samples}
-          review={review}
-          refresh={refresh}
-          renewalHref={renewalHref}
-          source={undefined}
-          quote={undefined}
-          overlapCandidates={undefined}
-        />
+        <>
+          <OfferTerms
+            state={result}
+            eligibleSamples={SAMPLES}
+            samples={samples}
+            review={review}
+            refresh={refresh}
+            renewalHref={renewalHref}
+            source={undefined}
+            quote={undefined}
+            overlapCandidates={undefined}
+          />
+          {freshSaleComparison}
+        </>
       ) : !pending && result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
@@ -3332,6 +3337,13 @@ function ReceiptHistoryContent({
     );
     if (!offerBothLookups) return manualLookup;
   }
+  const freshSaleComparison = saleContext?.comparisonHref ? (
+    <FreshSaleComparison
+      href={saleContext.comparisonHref}
+      recoveryKey={recoveryKey}
+      references={references}
+    />
+  ) : null;
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {empty && !manualLookup && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
@@ -3341,6 +3353,7 @@ function ReceiptHistoryContent({
           samples={samples}
           refresh={refresh}
           renewalHref={renewalHref}
+          freshSaleComparison={freshSaleComparison}
           policyLabel={policyLabel}
         />
       )}
@@ -3391,13 +3404,7 @@ function ReceiptHistoryContent({
                   onChange={setLimits}
                   recordedPremium={source?.premiumMinor ?? null}
                 />
-                {saleContext?.comparisonHref && (
-                  <FreshSaleComparison
-                    href={saleContext.comparisonHref}
-                    recoveryKey={recoveryKey}
-                    references={references}
-                  />
-                )}
+                {freshSaleComparison}
               </>
             ) : (
               <>

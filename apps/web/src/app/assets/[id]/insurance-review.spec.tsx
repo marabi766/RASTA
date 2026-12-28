@@ -7387,6 +7387,125 @@ describe('saved new-sale simulation in policy history', () => {
     sessionStorage.setItem(saved, reference);
   });
 
+  function reopenComparison(quotes: InsuranceQuoteRead): React.ReactElement {
+    const link = history().getByRole<HTMLAnchorElement>('link', freshSale);
+    const follow = jest.fn();
+    document.addEventListener(
+      'click',
+      (event) => {
+        if (!event.defaultPrevented) follow();
+        event.preventDefault();
+      },
+      { once: true },
+    );
+    fireEvent.click(link);
+    expect(follow).toHaveBeenCalledTimes(1);
+    const url = new URL(link.href);
+    expect(url.pathname).toBe('/assets/' + scope.assetId);
+    expect(url.hash).toBe('#insurance-quotes');
+    const params = Object.fromEntries(url.searchParams);
+    expect(params).toEqual({ ctx: 'org-a', recompare: expect.any(String) });
+    const target = insuranceComparisonTarget({ kind: 'valid', params }, { kind: 'OK', data: [] });
+    expect(target).toEqual({ renewal: undefined, requireSelection: true });
+    return page(quotes, params.ctx, scope.assetId, target?.requireSelection);
+  }
+
+  describe('lost new-sale receipt with empty history', () => {
+    const lookup = { name: 'پیگیری خرید بیمهٔ جدید بدون رسید' };
+    const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+    const recovery = jest.mocked(submitNewSaleRecovery);
+
+    beforeEach(() => {
+      sessionStorage.removeItem(saved);
+    });
+
+    function expectNoReceipt(): void {
+      expect(history().queryByRole('heading', heading)).toBeNull();
+      expect(history().queryByText(/ریال/)).toBeNull();
+      expect(history().queryByRole('button', policyLookup)).toBeNull();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+    }
+
+    it('returns explicitly from a recovered simulation to an unselected fresh comparison', async () => {
+      recovery.mockResolvedValueOnce(receipt);
+      const view = render(page());
+      expect(history().queryByRole('button', show)).toBeNull();
+      expectNoReceipt();
+      fireEvent.click(history().getByRole('button', lookup));
+      expect(await history().findByRole('heading', heading)).toBeVisible();
+      expect(
+        history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage).toHaveLength(0);
+      const reopened = reopenComparison({
+        kind: 'OK',
+        data: currentOffers.quote,
+        review: { ...scope, tokens: currentOffers.tokens },
+      });
+      view.unmount();
+      render(reopened);
+      expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      expect(screen.getByRole('button', reviewSecond)).toBeEnabled();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(
+        recovery.mock.calls.map(([asset, key, form]) => [asset, key, ...form.entries()]),
+      ).toEqual([[scope.assetId, scope.recoveryKey, [CSRF_FIELD, scope.csrfToken]]]);
+      expect(action).not.toHaveBeenCalled();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    });
+
+    it.each([
+      [{ kind: 'REFUSED', reason: 'CSRF' }, /فرم معتبر نیست/],
+      [{ kind: 'UNVERIFIED' }, /درخواست یکتایی برای این دارایی تأیید نشد/],
+      [{ kind: 'UNAVAILABLE' }, /پیگیری فعلاً ممکن نیست/],
+    ] as const)(
+      'withdraws the recovered receipt and return link on retry ending in %j',
+      async (result, message) => {
+        recovery.mockResolvedValueOnce(receipt).mockResolvedValueOnce(result);
+        render(page());
+        fireEvent.click(history().getByRole('button', lookup));
+        expect(await history().findByRole('link', freshSale)).toBeVisible();
+        fireEvent.click(history().getByRole('button', lookup));
+        expectNoReceipt();
+        expect(await history().findByText(message)).toBeVisible();
+        expectNoReceipt();
+        expect(recovery).toHaveBeenCalledTimes(2);
+        expect(action).not.toHaveBeenCalled();
+        expect(refreshOffers).not.toHaveBeenCalled();
+        expect(sessionStorage).toHaveLength(0);
+      },
+    );
+
+    it('keeps recovery read-only without an eligible comparison or after a scope change', async () => {
+      recovery.mockResolvedValueOnce(receipt);
+      const view = render(page({ ...outage, status: 422, review: scope }));
+      fireEvent.click(history().getByRole('button', lookup));
+      expect(await history().findByRole('heading', heading)).toBeVisible();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
+      view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-owner' } }, 'org-b'));
+      expectNoReceipt();
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(action).not.toHaveBeenCalled();
+    });
+
+    it('blocks the return if a new sale becomes pending before the click', async () => {
+      recovery.mockResolvedValueOnce(receipt);
+      render(page());
+      fireEvent.click(history().getByRole('button', lookup));
+      const link = await history().findByRole('link', freshSale);
+      sessionStorage.setItem(slot, pendingSale);
+      expect(fireEvent.click(link)).toBe(false);
+      expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale });
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(action).not.toHaveBeenCalled();
+    });
+  });
+
   describe('known new-sale reference missing from history', () => {
     const missing = 'opaque-missing.sale';
     const enter = { name: 'پیگیری رسید خرید بیمهٔ جدید با شناسه' };
@@ -7488,32 +7607,6 @@ describe('saved new-sale simulation in policy history', () => {
         );
         expect(document.body.innerHTML).not.toContain(missing);
         expect(localStorage).toHaveLength(0);
-      }
-
-      function reopenComparison(quotes: InsuranceQuoteRead): React.ReactElement {
-        const link = history().getByRole<HTMLAnchorElement>('link', freshSale);
-        const follow = jest.fn();
-        document.addEventListener(
-          'click',
-          (event) => {
-            if (!event.defaultPrevented) follow();
-            event.preventDefault();
-          },
-          { once: true },
-        );
-        fireEvent.click(link);
-        expect(follow).toHaveBeenCalledTimes(1);
-        const url = new URL(link.href);
-        expect(url.pathname).toBe('/assets/' + scope.assetId);
-        expect(url.hash).toBe('#insurance-quotes');
-        const params = Object.fromEntries(url.searchParams);
-        expect(params).toEqual({ ctx: 'org-a', recompare: expect.any(String) });
-        const target = insuranceComparisonTarget(
-          { kind: 'valid', params },
-          { kind: 'OK', data: [] },
-        );
-        expect(target).toEqual({ renewal: undefined, requireSelection: true });
-        return page(quotes, params.ctx, scope.assetId, target?.requireSelection);
       }
 
       it('reopens a fresh sale comparison on the same asset with separate selection, review and confirmation', async () => {
