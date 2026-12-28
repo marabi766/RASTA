@@ -5,7 +5,7 @@ import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
-import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
 import type { IssuanceNavigation } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
@@ -79,7 +79,10 @@ export function IssuanceLookup({
   navigation?: IssuanceNavigation;
   historyRetry?: string | undefined;
   initialResult?: Result | undefined;
-  row?: RecheckTarget & { number: string };
+  row?: RecheckTarget & {
+    number: string;
+    revocation?: { onAccessLost: (reason?: SessionRefusal) => void };
+  };
 }): React.JSX.Element {
   const [lastResult, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
     initialResult ?? null,
@@ -107,6 +110,14 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
+      if (row?.revocation && response.kind === 'forbidden') {
+        row.revocation.onAccessLost();
+        return;
+      }
+      if (row?.revocation && response.kind === 'REFUSED' && !canRetry(response)) {
+        row.revocation.onAccessLost(response.reason);
+        return;
+      }
       if (!canRetry(response)) setTarget(recheckTarget(response));
       setResult(
         response.kind === 'found' && previous?.compensationPoints !== undefined
@@ -131,7 +142,13 @@ export function IssuanceLookup({
   const feedback =
     result?.kind === 'found' ? (
       <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
-        <p>{row ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}` : 'امتیاز آزمایشی این صدور'}</p>
+        <p>
+          {row?.revocation
+            ? `در بررسی تازهٔ ردیف ${row.number}، سابقهٔ ثبت امتیاز برای این صدور پیدا شد.`
+            : row
+              ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}`
+              : 'امتیاز آزمایشی این صدور'}
+        </p>
         <IssuancePoints values={result.points} />
         {result.offsetChanged !== undefined && (
           <p>
@@ -159,16 +176,18 @@ export function IssuanceLookup({
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : messages[result.kind]}
         </p>
-        {links.detail && (
+        {links.detail && !row?.revocation && (
           <ButtonLink href={links.detail} tone="quiet" referrerPolicy="no-referrer">
             دریافت دوبارهٔ جزئیات این صدور
           </ButtonLink>
         )}
       </>
     ) : null;
-  const rowAction = navigation?.cappedOnly
-    ? 'جزئیات سقف و اصلاح صدور'
-    : 'بررسی دوبارهٔ امتیاز صدور';
+  const rowAction = row?.revocation
+    ? 'بررسی دوبارهٔ ابطال'
+    : navigation?.cappedOnly
+      ? 'جزئیات سقف و اصلاح صدور'
+      : 'بررسی دوبارهٔ امتیاز صدور';
   const recheck = target && (
     <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup()}>
       {pending
@@ -184,6 +203,9 @@ export function IssuanceLookup({
   if (row) {
     return (
       <div dir="rtl" className="space-y-2">
+        {row.revocation && result?.kind !== 'found' && (
+          <p>ابطال {row.number} · امتیاز افزوده‌شده ۰</p>
+        )}
         {recheck}
         {feedback}
         {refreshHistory}
