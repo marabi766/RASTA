@@ -85,6 +85,65 @@ const check = (text: string) => inspectDrill(text, hash(manifest), source, servi
 const withProvince = (changes: Partial<typeof province>) =>
   writeReport({ ...province, ...changes });
 
+const checkpoint = {
+  ...report,
+  passed: false,
+  finishedAt: undefined,
+  interrupted: undefined,
+  cleanup: { passed: false },
+  province: undefined,
+  provinceCheck: { phase: 'archive restore', database: databases[0] },
+};
+const interrupted = {
+  ...report,
+  passed: false,
+  interrupted: true,
+  signals: [{ signal: 'SIGTERM', duringCleanup: true }],
+  province: { ...province, restartRecommendation: undefined },
+  provinceFailure: { phase: 'cleanup', steps: ['private instruction <b>restart now</b>'] },
+};
+
+it('recognizes checkpoints and unsuccessful finals without releasing recovery or build checks', () => {
+  for (const evidence of [
+    checkpoint,
+    interrupted,
+    { ...interrupted, province: undefined, cleanup: { passed: false } },
+    { ...interrupted, interrupted: false, signals: [], cleanup: { passed: false } },
+    { ...interrupted, province: { ...planned, restartRecommendation: undefined } },
+    { ...interrupted, province: { ...unhealthy, restartRecommendation: undefined } },
+  ]) {
+    expect(inspectDrillDetails(JSON.stringify(evidence), hash(manifest), source, services)).toEqual(
+      {
+        kind: 'unfinished',
+      },
+    );
+  }
+});
+
+it('keeps malformed and conflicting evidence distinct from unfinished drills', () => {
+  for (const evidence of [
+    { ...checkpoint, version: 4 },
+    { ...checkpoint, fixture: 'unrelated' },
+    { ...checkpoint, provinceCheck: undefined },
+    { ...checkpoint, provinceCheck: { phase: ' ' } },
+    { ...checkpoint, finishedAt: report.finishedAt },
+    { ...checkpoint, cleanup: { passed: true } },
+    { ...interrupted, provinceCheck: checkpoint.provinceCheck },
+    { ...interrupted, provinceFailure: { phase: 'cleanup', steps: [123] } },
+    { ...interrupted, interrupted: false },
+    { ...interrupted, finishedAt: '2025-12-30T00:00:00.000Z' },
+    { ...interrupted, province },
+    { ...interrupted, restartRecommendation },
+    { ...interrupted, recovery },
+    { ...interrupted, province: { recovery } },
+  ]) {
+    expect(check(JSON.stringify(evidence))).toBe('unverified');
+  }
+  expect(
+    check(JSON.stringify(checkpoint).replace('"passed":false', '"passed":true,"passed":false')),
+  ).toBe('unverified');
+});
+
 it.each([
   { kind: 'misrouted', evidence: province },
   { kind: 'exposed', evidence: exposed },
@@ -363,8 +422,8 @@ const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد ا
 const replacedMatched = /شناسهٔ ساخت جایگزین‌شده با شناسهٔ مورد انتظار هم‌خوان است/;
 const rejectedMatched = /شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/;
 
-function open() {
-  const view = render(<ProvinceBackup source={source} services={services} />);
+function open(targets = services) {
+  const view = render(<ProvinceBackup source={source} services={targets} />);
   fireEvent.click(screen.getByText('بررسی پوشش پشتیبان'));
   const input = screen.getByLabelText('انتخاب دو فهرست');
   return { ...view, input };
@@ -375,6 +434,103 @@ beforeEach(() => {
 });
 afterEach(() => {
   jest.restoreAllMocks();
+});
+
+const unfinished = /تمرین بازیابی ناتمام مانده/;
+const rerun = 'مراحل تکرار تمرین بازیابی';
+
+it('guides a fresh isolated rerun and accepts only a valid replacement for the selected dump', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(JSON.stringify(interrupted)));
+  expect(await screen.findByText(unfinished)).toHaveTextContent('بازیابی را تأیید نمی‌کند');
+  const steps = screen.getByRole('list', { name: rerun });
+  expect(steps).toHaveTextContent('توقف تمرین و پاک‌سازی کامل');
+  expect(steps).toHaveTextContent('فهرست پشتیبان انتخاب‌شده و بایگانی‌های اصلی آن');
+  expect(steps).toHaveTextContent('از ابتدا در محیطی جداگانه و خالی');
+  expect(steps).toHaveTextContent('گزارش نهایی جدید');
+  expect(screen.queryByText(matching)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(container.innerHTML).not.toMatch(
+    /private instruction|restart now|operator-directory|SIGTERM/,
+  );
+  for (const value of [source, recovery.pin, candidate.pin, hash(manifest)]) {
+    expect(container.innerHTML).not.toContain(value);
+  }
+  expect(await axe(container)).toHaveNoViolations();
+
+  select(picker, file(raw));
+  expect(await screen.findByText(matching)).toBeVisible();
+  expect(screen.queryByRole('list', { name: rerun })).toBeNull();
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
+  expect(screen.getByText(pinMatched)).toBeVisible();
+
+  select(picker, file(JSON.stringify(checkpoint)));
+  expect(await screen.findByText(unfinished)).toBeVisible();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  select(picker, file('{"passed":false}'));
+  expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+  expect(screen.queryByRole('list', { name: rerun })).toBeNull();
+});
+
+it('requires a new inventory before retrying without all transaction owners', async () => {
+  const { input } = open(services.filter(({ service }) => service !== 'procurement'));
+  const subset = dumps.filter(({ database }) => database !== 'rasta_procurement');
+  select(input, file(JSON.stringify({ profileDigest: source, dumps: subset })));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(JSON.stringify({ ...checkpoint, provinceCheck: { phase: 'preflight' } })));
+  const steps = await screen.findByRole('list', { name: rerun });
+  expect(steps).toHaveTextContent('پس از تکمیل نمایهٔ فعال، با فهرست پشتیبان تازه');
+  expect(steps).not.toHaveTextContent('فهرست پشتیبان انتخاب‌شده');
+});
+
+it('rejects a different inventory before or after rollback', async () => {
+  const { input, container } = open();
+  select(input, file(manifest.trimEnd()));
+  const picker = await screen.findByLabelText(reportLabel);
+  const foreign = {
+    ...checkpoint,
+    provinceCheck: { phase: 'private phase', database: 'private-db' },
+  };
+  for (const text of [JSON.stringify(foreign), JSON.stringify(interrupted), raw]) {
+    select(picker, file(text));
+    expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+    expect(container.innerHTML).not.toMatch(/private phase|private-db|private instruction/);
+    expect(screen.queryByText(unfinished)).toBeNull();
+    expect(screen.queryByText(matching)).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+  }
+});
+
+it('ignores superseded reads in both directions across a drill retry', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  const failed = JSON.stringify(interrupted);
+  let finish!: (value: string) => void;
+  const slow = {
+    size: failed.length,
+    text: () =>
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      }),
+  };
+  select(picker, slow);
+  select(picker, file(failed));
+  await screen.findByText(unfinished);
+  await act(async () => finish(raw));
+  expect(screen.getByText(unfinished)).toBeVisible();
+  expect(screen.queryByRole('textbox')).toBeNull();
+
+  select(picker, slow);
+  select(picker, file(raw));
+  await screen.findByText(matching);
+  await act(async () => finish(failed));
+  expect(screen.getByText(matching)).toBeVisible();
+  expect(screen.getByLabelText(expectedPin)).toBeVisible();
+  expect(screen.queryByText(unfinished)).toBeNull();
 });
 
 it.each([
