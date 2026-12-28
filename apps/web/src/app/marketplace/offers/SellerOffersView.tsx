@@ -4,9 +4,12 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import type { CatalogueChoice } from '@/server/marketplace';
-import { pageHref, type PageParams } from '@/server/page-context';
+import { pageContext, pageHref, type PageParams } from '@/server/page-context';
+import { hasSellerRole } from '@/server/portal-nav';
+import { provincePageEnabled } from '@/server/province';
 import {
   findSavedOffer,
   readSavedOfferLink,
@@ -17,7 +20,7 @@ import {
   type SellerProduct,
 } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, sessionAuthority } from '@/server/session-organization';
 import {
   Alert,
   AppShell,
@@ -37,6 +40,8 @@ import { mintStockFocus, mintStockResume, readStockFocus, readStockResume } from
 
 const CONTINUATION_PATH = '/marketplace/offers/continue';
 const HTTP_UNAUTHORIZED = 401;
+// Keep product links distinct from static marketplace routes such as /offers.
+const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
 
 export const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
@@ -95,6 +100,31 @@ export function ProductLabel({
   );
 }
 
+function comparisonLink(context: string, productId: string): ReactElement {
+  // Keep the signed seller history and unsaved form state in the original tab.
+  return (
+    <a
+      href={contextHref(
+        context,
+        `/marketplace/${encodeURIComponent(productId)}`,
+        {},
+        { bindPath: true },
+      )}
+      target="_blank"
+      rel="noopener noreferrer"
+      referrerPolicy="no-referrer"
+      className="mt-1 inline-block font-medium text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+    >
+      مقایسهٔ پیشنهادهای منتشرشده
+      <span className="sr-only">
+        {' '}
+        برای <Identifier>{productId}</Identifier>
+      </span>{' '}
+      <span className="text-xs">(زبانهٔ جدید)</span>
+    </a>
+  );
+}
+
 function stockCheckLink(
   session: WebSession,
   offer: SellerOffer,
@@ -127,6 +157,15 @@ export function OffersTable({
   filters: SellerOfferFilters;
 }): ReactElement {
   const productsById = new Map(products?.map((product) => [product.id, product]));
+  // Sellers can read the catalogue. The comparison page checks ordering separately.
+  const authority = sessionAuthority(session);
+  const comparisonContext =
+    authority?.organizationId &&
+    hasSellerRole(authority.roles) &&
+    !authority.roles.includes('AUDITOR') &&
+    provincePageEnabled('/marketplace')
+      ? pageContext(session)
+      : null;
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
@@ -155,6 +194,13 @@ export function OffersTable({
               </th>
               <td className="p-3">
                 <ProductLabel id={offer.productId} product={productsById.get(offer.productId)} />
+                {comparisonContext &&
+                offer.supplierOrganizationId === authority?.organizationId &&
+                offer.status === 'PUBLISHED' &&
+                productsById.has(offer.productId) &&
+                PRODUCT_SEGMENT.test(offer.productId)
+                  ? comparisonLink(comparisonContext, offer.productId)
+                  : null}
               </td>
               <td className="p-3">
                 <StatusBadge status={offer.status} label={STATUS_LABELS[offer.status]} />
