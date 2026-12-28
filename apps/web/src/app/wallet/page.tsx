@@ -1,8 +1,20 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
+import { z } from 'zod';
 import { contextHref } from '@/lib/page-context';
 import { Alert, AppShell, ButtonLink, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
+import {
+  pageContext,
+  pageParamsWithContext,
+  type PageParams,
+  type PageParamsResult,
+} from '@/server/page-context';
+import { tokenPerson } from '@/server/realm-roles';
+import type { WebSession } from '@/server/session';
+import { actingScope, sessionRoles } from '@/server/session-organization';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
+import { requestDigest } from '@/server/unresolved-request';
 import {
   fetchHolds,
   fetchPaymentProvider,
@@ -46,11 +58,11 @@ import {
   paymentHistoryParams,
   paymentSelectionHistory,
   REVERSAL_VIEW,
+  walletFilters,
+  walletListFields,
   type PaymentContext,
 } from './transaction-navigation';
-import { WalletScreen } from './WalletScreen';
-import { actingScope } from '@/server/session-organization';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { WalletScreen, type WalletScreenProps } from './WalletScreen';
 import {
   readWalletOrigin,
   restoreWalletPage,
@@ -72,6 +84,25 @@ export const dynamic = 'force-dynamic';
 const REQUEST_TIMEOUT = 408;
 const TOO_MANY_REQUESTS = 429;
 const SERVER_ERROR = 500;
+const WALLET_RETRY_TTL_SECONDS = 15 * 60;
+
+// The ordinary page tag follows the organization. A retry also belongs to
+// the same login, actor and roles. Only the expiry is visible in the seal.
+function walletRetryPurpose(session: WebSession, fields: PageParams): string {
+  return requestDigest(session, 'wallet-payment-retry/v1', {
+    actorId: tokenPerson(session.accessToken)?.actorId,
+    roles: [...(sessionRoles(session) ?? [])].sort(),
+    fields,
+  });
+}
+
+function readWalletRetry(session: WebSession, page: PageParamsResult): PageParamsResult {
+  const { walletRetry, ...fields } = page.params;
+  if (walletRetry === undefined) return page;
+  return verifyPayload(session, walletRetryPurpose(session, fields), walletRetry, z.object({}))
+    ? { kind: 'valid', params: fields }
+    : { kind: 'rejected', params: {} };
+}
 
 function retryableRead(status: number): boolean {
   return status >= SERVER_ERROR || status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
@@ -91,7 +122,8 @@ export default async function WalletPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet');
 
-  const request = readWalletOrigin(session, await pageParamsWithContext(session, searchParams));
+  const scoped = await pageParamsWithContext(session, searchParams);
+  const request = readWalletOrigin(session, readWalletRetry(session, scoped));
   const wallet = await fetchWallet(session);
   const page = restoreWalletPage(request, wallet.kind === 'OK' ? wallet.data.id : undefined);
   const { kind: scope, params } = page;
@@ -195,22 +227,38 @@ export default async function WalletPage({
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each recheck reads the wallet again.
   const paymentRefresh = params.paymentRefresh === 'true' ? undefined : 'true';
-  const providerRetry =
-    wallet.kind === 'OK' &&
-    provider.kind === 'UNAVAILABLE' &&
-    retryableRead(provider.status) &&
+  const retryWallet = wallet.kind === 'UNAVAILABLE' && retryableRead(wallet.status);
+  const retryProvider = provider.kind === 'UNAVAILABLE' && retryableRead(provider.status);
+  let paymentRetry: WalletScreenProps['paymentRetry'];
+  if (
     selected &&
     parsed.success &&
-    paymentCursor.success
-      ? {
-          paymentId: selected,
-          paymentView: requestedView,
-          ...paymentHistoryNavigation(session, wallet.data, parsed.data, { cursor }, paymentTrail)
-            .current,
-          mode: parsed.data,
-          paymentRefresh,
-        }
-      : undefined;
+    paymentCursor.success &&
+    ((retryWallet && (simulated || retryProvider)) || (wallet.kind === 'OK' && retryProvider))
+  ) {
+    // Neither history trail can be verified without the owner's wallet ID.
+    const position =
+      wallet.kind === 'OK'
+        ? paymentHistoryNavigation(session, wallet.data, parsed.data, { cursor }, paymentTrail)
+            .current
+        : { paymentCursor: cursor };
+    const fields = {
+      ...(wallet.kind === 'OK' ? walletListFields(query) : walletFilters(query)),
+      ...paymentHistoryParams(parsed.data, position),
+      paymentId: selected,
+      paymentView: requestedView,
+      paymentRefresh,
+    };
+    // Keep the binding if the wallet recovers before the provider does.
+    const walletRetry =
+      retryWallet || scoped.params.walletRetry !== undefined
+        ? signPayload(session, walletRetryPurpose(session, fields), {}, WALLET_RETRY_TTL_SECONDS)
+        : undefined;
+    paymentRetry = {
+      target: retryWallet ? 'wallet' : 'provider',
+      fields: { ...fields, walletRetry },
+    };
+  }
 
   const context = pageContext(session);
   const showReconciliation = mayReadRefundQueue(session);
@@ -231,7 +279,7 @@ export default async function WalletPage({
   ): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
-      providerRetry={providerRetry}
+      paymentRetry={paymentRetry}
       topUpRecheck={
         topUp
           ? {

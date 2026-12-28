@@ -24,7 +24,6 @@ import {
 } from '@/lib/labels';
 import { formatJalaliDateLong, formatMoney } from '@/lib/format';
 import { transactionScope } from '@/server/province';
-import type { PaymentHistoryFilter } from '@/server/payment-intents';
 import type {
   HoldsPage,
   PaymentProviderDisclosure,
@@ -90,13 +89,9 @@ export interface WalletScreenProps {
   readonly orderReviews?: ReadonlyMap<string, string>;
   readonly provider: ReadResult<PaymentProviderDisclosure>;
   readonly scopeRejected?: boolean;
-  readonly providerRetry?: {
-    paymentId: string;
-    paymentView?: PaymentContext['paymentView'];
-    paymentCursor?: string;
-    paymentTrail?: string;
-    mode: PaymentHistoryFilter;
-    paymentRefresh?: string;
+  readonly paymentRetry?: {
+    target: 'wallet' | 'provider';
+    fields: Readonly<Record<string, string | undefined>>;
   };
   readonly query: InContext<WalletTransactionQuery>;
   readonly csrfToken: string;
@@ -257,28 +252,20 @@ function CollectionUnavailable({
   );
 }
 
-function ProviderRetry({
+function PaymentReadRetry({
   query,
   retry,
 }: {
   query: InContext<WalletTransactionQuery>;
-  retry: NonNullable<WalletScreenProps['providerRetry']>;
+  retry: NonNullable<WalletScreenProps['paymentRetry']>;
 }): JSX.Element {
-  const fields = {
-    ...walletListFields(query),
-    unresolved: retry.mode === 'unresolved' ? 'true' : undefined,
-    pendingRefund: retry.mode === 'pendingRefund' ? 'true' : undefined,
-    paymentCursor: retry.paymentCursor,
-    paymentTrail: retry.paymentTrail,
-    paymentId: retry.paymentId,
-    paymentView: retry.paymentView,
-    paymentRefresh: retry.paymentRefresh,
-  };
+  const { fields, target } = retry;
   return (
     <div id="payment-history" dir="rtl" className="space-y-2">
       <Alert tone="warning">
-        اطلاعات روش پرداخت دریافت نشد. نتیجهٔ پرداخت هنوز مشخص نیست. بررسی دوباره، پرداخت را تکرار
-        نمی‌کند.
+        {target === 'wallet'
+          ? 'اطلاعات کیف پول دریافت نشد. نتیجهٔ پرداخت یا بازپرداخت هنوز مشخص نیست. بررسی دوباره، پرداخت یا بازپرداخت را تکرار نمی‌کند.'
+          : 'اطلاعات روش پرداخت دریافت نشد. نتیجهٔ پرداخت هنوز مشخص نیست. بررسی دوباره، پرداخت را تکرار نمی‌کند.'}
       </Alert>
       <form method="get" action="/wallet#payment-history">
         <ContextField context={query.context} />
@@ -286,7 +273,9 @@ function ProviderRetry({
           value ? <input key={name} type="hidden" name={name} value={value} /> : null,
         )}
         <Button type="submit" tone="secondary">
-          تلاش دوباره برای دریافت اطلاعات روش پرداخت
+          {target === 'wallet'
+            ? 'تلاش دوباره برای دریافت کیف پول'
+            : 'تلاش دوباره برای دریافت اطلاعات روش پرداخت'}
         </Button>
       </form>
     </div>
@@ -462,7 +451,7 @@ export function WalletScreen({
   paymentTransactions,
   orderReviews,
   provider,
-  providerRetry,
+  paymentRetry,
   scopeRejected,
   query,
   csrfToken,
@@ -502,7 +491,12 @@ export function WalletScreen({
 
       {wallet.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
       {wallet.kind === 'UNAVAILABLE' ? (
-        <ErrorState correlationId={wallet.correlationId} code={`UPSTREAM_${wallet.status}`} />
+        <>
+          <ErrorState correlationId={wallet.correlationId} code={`UPSTREAM_${wallet.status}`} />
+          {!scopeRejected && paymentRetry?.target === 'wallet' ? (
+            <PaymentReadRetry query={query} retry={paymentRetry} />
+          ) : null}
+        </>
       ) : null}
       {wallet.kind === 'MALFORMED' ? (
         <ErrorState correlationId={wallet.correlationId} code="CONTRACT_MISMATCH" />
@@ -566,8 +560,8 @@ export function WalletScreen({
                   recheck={topUpRecheck}
                 />
               </>
-            ) : provider.kind === 'UNAVAILABLE' && providerRetry ? (
-              <ProviderRetry query={query} retry={providerRetry} />
+            ) : provider.kind === 'UNAVAILABLE' && paymentRetry?.target === 'provider' ? (
+              <PaymentReadRetry query={query} retry={paymentRetry} />
             ) : (
               // Withheld rather than shown without its disclosure — an amount
               // field with nothing above it would look like an ordinary

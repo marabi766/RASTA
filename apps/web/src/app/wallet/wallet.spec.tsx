@@ -493,17 +493,286 @@ describe('wallet collection recovery after payment return', () => {
   const transactionsRetry = 'تلاش دوباره برای دریافت تراکنش‌ها';
   const holdsRetry = 'تلاش دوباره برای دریافت وجوه در وثیقه';
 
-  function retryFields(button: HTMLElement): Record<string, string> {
+  function retryFields(button: HTMLElement, action = '/wallet'): Record<string, string> {
     const form = button.closest('form')!;
     expect(button).toHaveAttribute('type', 'submit');
     expect((button as HTMLButtonElement).form).toBe(form);
     expect(form).toHaveAttribute('method', 'get');
-    expect(form).toHaveAttribute('action', '/wallet');
+    expect(form).toHaveAttribute('action', action);
     expect(button).not.toHaveAttribute('formaction');
     expect(button).not.toHaveAttribute('formmethod');
     const fields = new FormData(form, button);
     return Object.fromEntries(Array.from(fields, ([name, value]) => [name, String(value)]));
   }
+
+  describe('primary wallet read', () => {
+    type Query = Record<string, string | string[] | undefined>;
+    const buyer = buyerSession();
+    const walletRetry = 'تلاش دوباره برای دریافت کیف پول';
+    const providerRetry = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
+    const creditPosted = 'افزایش موجودی کیف پول بابت این پرداخت ثبت شد.';
+    const createdAt = '2026-10-10T09:00:00.000Z';
+    const payment = {
+      id: 'PAY-A',
+      walletId: 'WLT-A',
+      organizationId: BUYER,
+      amountMinor: '9007199254740993',
+      currency: 'IRR',
+      createdAt,
+      capturedAt: createdAt,
+      transactionId: 'TXN-A',
+      simulated: true,
+      provider: 'mock',
+      providerReference: 'private-reference',
+      status: 'CAPTURED',
+      refundedAt: null,
+    };
+    const selected = {
+      ctx: pageContext(buyer),
+      paymentId: payment.id,
+      paymentCursor: 'PAY-OLD',
+      status: 'SETTLED',
+      transactionType: 'WALLET_TOP_UP',
+      cursor: 'TXN-2',
+    };
+    const gateway = jest.mocked(callGateway);
+    let walletFailure: number | 'malformed' | undefined;
+    let providerFailure: number | 'malformed' | undefined;
+    let failureReason: string | null;
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      walletFailure = 503;
+      providerFailure = undefined;
+      failureReason = null;
+      gateway.mockImplementation(async ({ path, credential }) => {
+        const { pathname } = new URL(path, document.baseURI);
+        const organizationId = credentialHeaders(credential)['x-organization-id'];
+        const correlationId = 'test-read';
+        switch (pathname) {
+          case '/v1/wallets/me':
+            if (walletFailure === 'malformed') return { data: {}, correlationId };
+            if (walletFailure) throw new GatewayRequestError(walletFailure, 'COR_WALLET');
+            return { data: { ...WALLET, id: payment.walletId, organizationId }, correlationId };
+          case '/v1/wallets/provider':
+            if (providerFailure === 'malformed') return { data: {}, correlationId };
+            if (providerFailure) throw new GatewayRequestError(providerFailure, 'COR_PROVIDER');
+            return { data: PROVIDER, correlationId };
+          case '/v1/transactions':
+            return { data: { ...TRANSACTIONS, items: [] }, correlationId };
+          case '/v1/wallets/WLT-A/holds':
+          case '/v1/payment-intents':
+            return { data: { items: [] }, correlationId };
+          case '/v1/payment-intents/PAY-A':
+            return { data: { ...payment, failureReason }, correlationId };
+          case '/v1/transactions/TXN-A':
+            throw new GatewayRequestError(404, 'COR_POSTING');
+          default:
+            throw new Error('Unexpected wallet request');
+        }
+      });
+    });
+
+    afterEach(() => {
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(submitTopUp).not.toHaveBeenCalled();
+      expect(releaseUnresolvedTopUp).not.toHaveBeenCalled();
+    });
+
+    function scenario() {
+      const view = render(<></>);
+      async function open(query: Query, session = buyer): Promise<string[]> {
+        gateway.mockClear();
+        jest.mocked(currentSession).mockResolvedValue(session);
+        const page = await WalletPage({ searchParams: Promise.resolve(query) });
+        view.rerender(<>{(page.props as { children: ReactNode }).children}</>);
+        expect(gateway).toHaveBeenCalled();
+        return gateway.mock.calls.map(([{ method, credential, path }]) => {
+          expect(method ?? 'GET').toBe('GET');
+          expect(credentialHeaders(credential)['x-organization-id']).toBe(session.organizationId);
+          return path;
+        });
+      }
+      function retry(name = walletRetry): Record<string, string> {
+        const button = view.getByRole('button', { name });
+        expect(button.closest('#payment-history')).toHaveAttribute('dir', 'rtl');
+        return retryFields(button, '/wallet#payment-history');
+      }
+      return { view, open, retry };
+    }
+
+    it.each([
+      { mode: 'unresolved', reason: null, status: 408 },
+      { mode: 'pendingRefund', reason: 'REFUND_UNKNOWN', status: 429 },
+    ])(
+      'rechecks $mode after repeated outages without crediting a gateway capture',
+      async ({ mode, reason, status }) => {
+        const { view, open, retry } = scenario();
+        failureReason = reason;
+        const selection = {
+          ...selected,
+          [mode]: 'true',
+          ...(reason ? { paymentView: 'reversal' } : {}),
+        };
+        const down = await open({
+          paymentView: ['reversal', 'reversal'],
+          ...selection,
+          paymentTrail: 'unverified-trail',
+          callback: 'success',
+          amountMinor: payment.amountMinor,
+          providerReference: payment.providerReference,
+          redirect: '/private',
+        });
+        expect(down.join(' ')).not.toMatch(/payment-intents|transactions\/TXN-A|holds/);
+        expect(view.getByText('COR_WALLET')).toBeVisible();
+        expect(view.getByText(/نتیجهٔ پرداخت یا بازپرداخت هنوز مشخص نیست/)).toBeVisible();
+        expect(view.queryByRole('button', { name: /افزایش موجودی/ })).toBeNull();
+        expect(view.container.innerHTML).not.toMatch(
+          /private-reference|9007199254740993|unverified-trail/,
+        );
+        const first = retry();
+        expect(first).toEqual({
+          ...selection,
+          walletRetry: expect.any(String),
+          paymentRefresh: 'true',
+        });
+        walletFailure = status;
+        expect((await open(first)).join(' ')).not.toContain('payment-intents');
+        const second = retry();
+        expect(second).toEqual({ ...selection, walletRetry: expect.any(String) });
+
+        walletFailure = undefined;
+        const reads = await open(second);
+        expect(reads).toContain('/v1/payment-intents/PAY-A');
+        expect(reads).toContain('/v1/transactions/TXN-A');
+        const history = reads.find((path) => path.startsWith('/v1/payment-intents?'))!;
+        expect(Object.fromEntries(new URL(history, document.baseURI).searchParams)).toEqual({
+          limit: '11',
+          [mode]: 'true',
+          cursor: selected.paymentCursor,
+        });
+        expect(view.queryByRole('button', { name: walletRetry })).toBeNull();
+        expect(view.getByText('ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.')).toBeVisible();
+        expect(view.queryByText(creditPosted)).toBeNull();
+        expect(view.queryByText('سند برگشت این پرداخت در دفتر کل ثبت شد.')).toBeNull();
+        expect(view.container.querySelector('#payment-reversal')).toBeNull();
+        expect(view.container.innerHTML).not.toContain(payment.providerReference);
+        if (reason) expect(view.getByText('نتیجهٔ بازپرداخت هنوز مشخص نیست')).toBeVisible();
+      },
+    );
+
+    it('keeps a plain callback without carrying a rejected transaction position', async () => {
+      const { view, open, retry } = scenario();
+      const callback = { ctx: selected.ctx, paymentId: payment.id };
+      await open({
+        ...callback,
+        cursor: selected.cursor,
+        transactionTrail: 'unverified-trail',
+        status: 'invalid',
+        transactionType: ['WALLET_TOP_UP', 'WALLET_TOP_UP'],
+      });
+      const fields = retry();
+      expect(fields).toEqual({
+        ...callback,
+        paymentRefresh: 'true',
+        walletRetry: expect.any(String),
+      });
+      walletFailure = undefined;
+      const reads = await open(fields);
+      expect(reads).toContain('/v1/payment-intents/PAY-A');
+      expect(reads.join(' ')).not.toMatch(/cursor=|transactionType=|status=/);
+      expect(view.queryByText(creditPosted)).toBeNull();
+    });
+
+    it('expires the selection even when the same user and organization retry', async () => {
+      const { view, open, retry } = scenario();
+      await open(selected);
+      const fields = retry();
+      walletFailure = undefined;
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+      try {
+        const reads = await open(fields);
+        expect(reads.join(' ')).not.toMatch(/PAY-|TXN-|transactionType|cursor=/);
+        expect(view.getByRole('link', { name: 'کیف پول سازمان فعال' })).toBeVisible();
+        expect(view.container.innerHTML).not.toMatch(/PAY-A|PAY-OLD|walletRetry/);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('keeps the selection through a provider outage only for the same authority and fields', async () => {
+      const { view, open, retry } = scenario();
+      providerFailure = 503;
+      failureReason = 'REFUND_UNKNOWN';
+      await open({ ...selected, pendingRefund: 'true', paymentView: 'reversal' });
+      const fields = retry();
+      walletFailure = undefined;
+      await open(fields);
+      const followUp = retry(providerRetry);
+      expect(followUp).toMatchObject({ ...selected, walletRetry: expect.any(String) });
+      providerFailure = undefined;
+      expect(await open(followUp)).toContain('/v1/payment-intents/PAY-A');
+      expect(view.getByText('نتیجهٔ بازپرداخت هنوز مشخص نیست')).toBeVisible();
+      expect(view.queryByText(creditPosted)).toBeNull();
+      for (const [session, query] of [
+        [{ ...buyer, organizationId: SUPPLIER }, fields],
+        [{ ...buyer, subject: 'USR_OTHER' }, fields],
+        [{ ...buyer, csrfToken: 'new-login' }, followUp],
+        [
+          {
+            ...buyer,
+            accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], {
+              rasta_uid: 'USR_OTHER',
+            }),
+          },
+          fields,
+        ],
+        [
+          { ...buyer, accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN', 'OPERATOR']) },
+          fields,
+        ],
+        [buyer, { ...fields, paymentId: 'PAY-B' }],
+        [buyer, { ...fields, paymentCursor: 'PAY-OTHER' }],
+        [buyer, { ...fields, walletRetry: [fields.walletRetry!, fields.walletRetry!] }],
+      ] satisfies [WebSession, Query][]) {
+        const reads = await open(query, session);
+        expect(reads.join(' ')).not.toMatch(/PAY-|TXN-|pendingRefund|transactionType|cursor=/);
+        expect(view.getByRole('link', { name: 'کیف پول سازمان فعال' })).toBeVisible();
+        expect(view.container.innerHTML).not.toMatch(/PAY-A|PAY-OLD|paymentView|walletRetry/);
+        expect(view.queryByRole('button', { name: /افزایش موجودی/ })).toBeNull();
+      }
+    });
+
+    it('does not retry unscoped, ambiguous or invalid selections or permanent read failures', async () => {
+      const { view, open } = scenario();
+      for (const invalid of [
+        { ctx: undefined },
+        { ctx: pageContext({ ...buyer, organizationId: SUPPLIER }) },
+        { paymentId: undefined },
+        { paymentId: ' PAY-A' },
+        { paymentId: ['PAY-A', 'PAY-B'] },
+        { paymentTransactionId: 'TXN-A' },
+        { refundSelection: 'PAY-A' },
+        { refundCase: 'unverified' },
+        { paymentCursor: ['PAY-OLD', 'PAY-OTHER'] },
+        { paymentCursor: 'TXN-2' },
+        { pendingRefund: 'true', unresolved: 'true' },
+        { unresolved: ['true', 'false'] },
+      ]) {
+        await open({ ...selected, ...invalid });
+        expect(view.queryByRole('button', { name: walletRetry })).toBeNull();
+      }
+      for (walletFailure of [400, 401, 403, 404, 'malformed'] as const) {
+        await open(selected);
+        expect(view.queryByRole('button', { name: walletRetry })).toBeNull();
+      }
+      walletFailure = 503;
+      for (providerFailure of [403, 'malformed'] as const) {
+        await open(selected);
+        expect(view.queryByRole('button', { name: walletRetry })).toBeNull();
+      }
+    });
+  });
 
   it('re-reads each list, keeps failures explicit and never replays a payment or release', async () => {
     const buyer = buyerSession();
