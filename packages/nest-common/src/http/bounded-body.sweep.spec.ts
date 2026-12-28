@@ -135,8 +135,8 @@ const REVIEWED_READERS: Record<string, Record<string, string>> = {
       'single local file selected by the operator, checked against MAX_LIST_BYTES before reading',
   },
   'apps/web/src/app/platform/province-backup.ts': {
-    'const contents = await Promise.all(files.map((file) => file.text()));':
-      'one or two operator-selected local files, each checked against MAX_LIST_BYTES',
+    'return { raw: await file.text(), size };':
+      'readInventory checks a positive safe size up to MAX_LIST_BYTES before reading each local file (two on import, one on repair)',
   },
   'apps/web/src/app/auth/logout/route.ts': {
     'const form = await request.formData().catch(() => null);':
