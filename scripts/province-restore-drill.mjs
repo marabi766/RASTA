@@ -27,6 +27,7 @@ import { prepareBundle } from './province-bundle-plan.mjs';
  * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>, onCheck?: (check: RestoreCheck) => void}} Drill
  * @typedef {{pin: string, profileDigest: string, revision: string}} Binding
  * @typedef {{binding: Binding, requiredRestores: Target[]}} RecoveryPlan
+ * @typedef {import('./province-rollback-drill.mjs').ProvinceFault | 'planned-rollback'} RestoreAction
  * @typedef {Record<string, string[][]>} Transactions
  */
 
@@ -131,7 +132,7 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
           ]
         : []),
       'After confirmed cleanup, retry all databases on a fresh empty isolated target with a new private report.',
-      'For a CLI retry, keep the pinned revision and RASTA_PROVINCE_PROFILE. Replace the paths in `scripts/backup-restore-drill --report NEW_PRIVATE_REPORT --province-fixtures ORIGINAL_ARCHIVES --trusted-manifests ORIGINAL_TRUSTED_DIR`. Repeat the original --province-fault option if supplied.',
+      'For a CLI retry, keep the pinned revision and RASTA_PROVINCE_PROFILE. Replace the paths in `scripts/backup-restore-drill --report NEW_PRIVATE_REPORT --province-fixtures ORIGINAL_ARCHIVES --trusted-manifests ORIGINAL_TRUSTED_DIR`. Repeat the original --province-fault or --province-planned-rollback option if supplied.',
       'Require a fresh final report confirming both tenants in every database, all applicable transaction fingerprints, rollback, recovery verification and cleanup before considering any rehearsal restart.',
     ],
   };
@@ -707,17 +708,20 @@ export async function restoreRewardJournalDrill() {
  * Versioned snapshots append "/<full git revision>" to both markers.
  * @param {Bundle} bundle
  * @param {Drill} drill
- * @param {import('./province-rollback-drill.mjs').ProvinceFault} [fault] A requested fault requires versioned recovery evidence.
+ * @param {RestoreAction} [action] Explicit actions require a versioned snapshot.
  * @returns {Promise<{databases: string[]} & Partial<Awaited<ReturnType<typeof import('./province-rollback-drill.mjs').rollbackProvinceDrill>>>>}
  */
-export async function restoreProvinceDrill(bundle, drill, fault) {
+export async function restoreProvinceDrill(bundle, drill, action) {
   /** @type {RestoreCheck} */
   let current = { phase: 'preflight' };
   let versioned;
   try {
     if (Buffer.byteLength(bundle.restoreManifest) > MAX_MANIFEST_BYTES) throw new Error();
     versioned = Object.hasOwn(JSON.parse(bundle.restoreManifest), 'format');
-    if (fault !== undefined && (!versioned || !['misrouted', 'exposed', '503'].includes(fault)))
+    if (
+      action !== undefined &&
+      (!versioned || !['misrouted', 'exposed', '503', 'planned-rollback'].includes(action))
+    )
       throw new Error();
   } catch {
     throw restoreError(current);
@@ -735,13 +739,17 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
       },
     };
     try {
-      const report = await rollbackProvinceDrill(undefined, fault ?? 'misrouted', {
+      const report = await rollbackProvinceDrill(undefined, action ?? 'misrouted', {
         restore: (plan) => restoreProvinceFixtures(bundle, observed, plan),
       });
+      const planned = action === 'planned-rollback';
       if (
         current.phase !== RECOVERY_VERIFICATION ||
+        report.restored !== 'previous' ||
         !report.recovery ||
-        !report.restartRecommendation
+        !report.restartRecommendation ||
+        'replaced' in report.recovery !== planned ||
+        'rejected' in report.recovery === planned
       )
         throw new Error('Missing recovery evidence.');
       return { databases: report.recovery.databases, ...report };

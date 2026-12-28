@@ -316,6 +316,7 @@ export const CLI_CONTRACT = Object.freeze({
       '--province-fixtures': 'path',
       '--trusted-manifests': 'path',
       '--province-fault': 'enum',
+      '--province-planned-rollback': 'switch',
     },
     other: [
       '--concurrency',

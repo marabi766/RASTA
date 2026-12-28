@@ -88,9 +88,11 @@ const reporting = args[0] === '--report' && pathArgument(args[1]);
 // Explicit, separate fixture verdict. RASTA_PROVINCE_PROFILE alone never changes a full drill.
 // Supply a trusted operator directory containing restore-manifest.json and dump-manifest.json,
 // provisioned independently of the synthetic archive delivery. Never create either here.
+const plannedRollback = args.length === 7 && args[6] === '--province-planned-rollback';
 const province =
   reporting &&
   (args.length === 6 ||
+    plannedRollback ||
     (args.length === 8 &&
       args[6] === '--province-fault' &&
       ['misrouted', 'exposed', '503'].includes(args[7]))) &&
@@ -101,8 +103,8 @@ const province =
 if (!cleanupOnly && !province && (!reporting || args.length !== 2)) {
   console.error(
     'Usage: scripts/backup-restore-drill --report /path/to/new-report.json\n' +
-      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR [--province-fault misrouted|exposed|503] (requires RASTA_PROVINCE_PROFILE)\n' +
-      '       --province-fault requires a versioned snapshot and defaults to misrouted.\n' +
+      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR [--province-fault misrouted|exposed|503 | --province-planned-rollback] (requires RASTA_PROVINCE_PROFILE)\n' +
+      '       Both options require a versioned snapshot. Versioned snapshots default to --province-fault misrouted.\n' +
       '       scripts/backup-restore-drill --cleanup-from /path/to/that-report.json',
   );
   process.exit(2);
@@ -778,7 +780,7 @@ async function runProvince(YAML) {
         progress('restore provincial fixtures');
       },
     },
-    fault,
+    plannedRollback ? 'planned-rollback' : fault,
   );
   const { restartRecommendation, ...evidence } = result;
   pendingRestartRecommendation = restartRecommendation;
