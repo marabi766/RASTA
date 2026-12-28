@@ -107,6 +107,7 @@ import {
   readOwnedPurchaseReversal,
   readOwnedReservationReversal,
   readOwnedReservationReversals,
+  reversalIdSchema,
   type OwnedPurchaseByReversal,
   type OwnedReversedPurchase,
   type PendingPurchaseByReversal,
@@ -115,6 +116,7 @@ import {
 import type { ReversalReader } from './purchase-reversal-simulation';
 import {
   createRewardRuleSchema,
+  MAX_PURCHASE_REVERSALS,
   PURCHASE_TRIGGER,
   evaluationKeySchema,
   type CreateRewardRuleDto,
@@ -168,12 +170,19 @@ export interface PendingPurchaseReversals extends RewardOwner {
   )[];
   nextCursor?: string;
 }
-export type PurchaseReversalLookup = RewardOwner &
-  (
-    | OwnedPurchaseByReversal
-    | PendingPurchaseByReversal
-    | { grantId: null; evaluation?: never; reversal?: never }
-  );
+export const reversalLookupIdsSchema = reversalIdSchema
+  .array()
+  .min(1)
+  .max(MAX_PURCHASE_REVERSALS)
+  .refine((ids) => new Set(ids).size === ids.length, 'Reversal IDs must be distinct');
+type PurchaseReversalLookupItem =
+  | OwnedPurchaseByReversal
+  | PendingPurchaseByReversal
+  | { grantId: null; evaluation?: never; reversal?: never };
+export type PurchaseReversalLookup = RewardOwner & PurchaseReversalLookupItem;
+export interface PurchaseReversalLookups extends RewardOwner {
+  items: PurchaseReversalLookupItem[];
+}
 export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string; reversal?: PurchaseReversal }
@@ -2496,6 +2505,37 @@ export class RewardService {
       includePending,
     );
     return { ...scope, ...(purchase ?? { grantId: null }) };
+  }
+
+  async lookupPurchaseReversals(
+    reversalIds: readonly string[],
+    includeUnposted = false,
+    includePending = false,
+  ): Promise<PurchaseReversalLookups> {
+    const scope = this.purchaseReversalReader();
+    const ids = reversalLookupIdsSchema.safeParse(reversalIds);
+    if (!ids.success) {
+      const message = 'Invalid reversal ID list';
+      throw RastaError.validation([{ path: 'reversalIds', message }], message);
+    }
+
+    // Keep siblings on the same snapshot. Match by position without returning private references.
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const items: PurchaseReversalLookupItem[] = [];
+        for (const id of ids.data) {
+          const purchase = await readOwnedPurchaseByReversal(
+            tx,
+            id,
+            includeUnposted,
+            includePending,
+          );
+          items.push(purchase ?? { grantId: null });
+        }
+        return { ...scope, items };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 
   async myPurchaseReversals(grantIds: string[]): Promise<PurchaseReversals> {
