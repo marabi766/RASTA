@@ -4,6 +4,7 @@ import { axe } from 'jest-axe';
 
 import { formatMoney } from '@/lib/format';
 import type { Offer } from '@/server/marketplace';
+import { TEST_CONTEXT } from '@/test/page-context';
 
 import { PlaceOrderForm } from './PlaceOrderForm';
 import type { PlaceOrderFormState } from './place-order-form-state';
@@ -28,6 +29,7 @@ jest.mock('react', () => {
 
 const CSRF = 'csrf-token-for-this-session';
 const SUBMISSION = 'sub_AAAAAAAAAAAAAAAAAAAA';
+const BUYER_ORDERS = `/orders?role=BUYER&ctx=${TEST_CONTEXT}`;
 
 const OFFER: Offer = {
   id: 'OFR_1',
@@ -76,6 +78,7 @@ function renderForm(
       )}
       csrfToken={CSRF}
       submissionId={SUBMISSION}
+      context={TEST_CONTEXT}
       newOrderHref="/marketplace/PRD_1"
       productId="PRD_1"
       binding={bindingOf('owner-tag', 'session-tag')}
@@ -292,8 +295,8 @@ describe('PlaceOrderForm', () => {
     expect(getByRole('button')).toBeDisabled();
   });
 
-  it('keeps the person’s choice after a refusal — the select-reset pattern', () => {
-    const { container } = renderForm({
+  it('keeps the person’s choice and links to their buyer list after a refusal', () => {
+    const { container, getByRole } = renderForm({
       kind: 'INVALID',
       submissionId: SUBMISSION,
       values: { offerId: 'OFR_2', quantity: '5', offerStamp: 'stamp-OFR_2' },
@@ -302,6 +305,7 @@ describe('PlaceOrderForm', () => {
     });
     expect(container.querySelector('select[name="offerId"]')).toHaveValue('OFR_2');
     expect(container.querySelector('[name="quantity"]')).toHaveValue('5');
+    expect(getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', BUYER_ORDERS);
   });
 
   it('carries the new submission id of a refused attempt, not the page’s', () => {
@@ -380,7 +384,7 @@ describe('PlaceOrderForm', () => {
       expect(container.textContent).toMatch(/ممکن است سفارش ثبت شده باشد/);
       expect(container.textContent).not.toMatch(/سفارش ثبت نشد|سفارشی ثبت نشد/);
       expect(container.textContent).toContain('COR_3');
-      expect(getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', '/orders');
+      expect(getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', BUYER_ORDERS);
     });
 
     it('after a refused retry keeps the warning, the orders link and the submission id, and says the outcome is unknown', () => {
@@ -391,7 +395,7 @@ describe('PlaceOrderForm', () => {
       expect(container.textContent).toMatch(/ممکن است سفارش ثبت شده باشد/);
       expect(container.textContent).not.toMatch(/سفارش ثبت نشد|سفارشی ثبت نشد/);
       expect(container.textContent).toContain('COR_3');
-      expect(getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', '/orders');
+      expect(getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', BUYER_ORDERS);
       expect(container.querySelector('[name="submission"]')).toHaveValue(
         'sub_CCCCCCCCCCCCCCCCCCCC',
       );

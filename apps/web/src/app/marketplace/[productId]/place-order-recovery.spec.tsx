@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { refuseBeforeBody } from '@/server/request-gate';
 import { drawnOffer, stampOffer } from '@/server/offer-stamp';
 import { mintSubmissionId } from '@/server/submission';
+import { TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import { sealSession, type WebSession } from '@/server/session';
 import type { Offer } from '@/server/marketplace';
@@ -98,6 +99,7 @@ function pageProps(overrides: Partial<PlaceOrderFormProps> = {}): PlaceOrderForm
     csrfToken: SESSION.csrfToken,
     // A page load mints a new id every time: this is the id a reload would send.
     submissionId: PAGE_KEY,
+    context: TEST_CONTEXT,
     newOrderHref: '/marketplace/PRD_1',
     productId: 'PRD_1',
     binding: LOGIN_1,
@@ -633,6 +635,15 @@ describe('an unresolved order survives a navigation (F1)', () => {
     expect(stored()).toMatchObject({ submissionId: KEY, correlationId: 'COR_ORIGINAL' });
   });
 
+  it('keeps the unresolved warning without an unbound shortcut when the page tag is absent', async () => {
+    plant();
+    loadPage({ context: undefined });
+    expect(await screen.findByText(/ممکن است سفارش ثبت شده باشد/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: /فهرست سفارش/ })).toBeNull();
+    expect(stored()).toMatchObject({ submissionId: KEY });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it('after a re-login the stored id is shown but cannot be sent, and the orders list comes first', async () => {
     plant({}, LOGIN_1);
     const { container } = loadPage({ binding: LOGIN_2 });
@@ -641,7 +652,10 @@ describe('an unresolved order survives a navigation (F1)', () => {
       expect(screen.getByText(/در نشست پیشین فرستاده شده بود/)).toBeInTheDocument(),
     );
     expect(screen.getByText(/COR_ORIGINAL/)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute('href', '/orders');
+    expect(screen.getByRole('link', { name: /فهرست سفارش/ })).toHaveAttribute(
+      'href',
+      `/orders?role=BUYER&ctx=${TEST_CONTEXT}`,
+    );
     expect(screen.queryByRole('button')).toBeNull();
     // Still remembered: only «start a new order» or a successful order clears it.
     expect(stored()).not.toBeNull();

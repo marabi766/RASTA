@@ -309,6 +309,7 @@ function OfferRows({
 }
 
 function OrderSection({
+  context,
   orderable,
   ordering,
   productId,
@@ -316,6 +317,7 @@ function OrderSection({
   product,
   suppliers,
 }: {
+  context: string;
   product: Product;
   suppliers: ReadonlyMap<string, SupplierSummary>;
   orderable: readonly Offer[];
@@ -359,6 +361,7 @@ function OrderSection({
           )}
           csrfToken={ordering.csrfToken}
           submissionId={ordering.mintSubmissionId()}
+          context={context}
           newOrderHref={newOrderHref}
           productId={productId}
           binding={ordering.binding}
@@ -611,6 +614,7 @@ export function OffersScreen({
 
       {product.kind === 'OK' && offers.kind === 'OK' && ordering ? (
         <OrderSection
+          context={context}
           orderable={orderable}
           product={product.data}
           suppliers={suppliers}
