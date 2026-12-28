@@ -135,6 +135,19 @@ async function renderHome() {
 }
 
 describe('the roles list', () => {
+  it.each([
+    { realm: ['SYSTEM_ADMIN'], label: 'مدیر سامانه و سازمان' },
+    { realm: [], label: 'مدیر سازمان' },
+  ])('distinguishes the signed-in account beside the name ($label)', async ({ realm, label }) => {
+    mockToken.current = tokenFor(['ORGANIZATION_ADMIN'], { realm_access: { roles: realm } });
+    user = makeUser();
+    const { container } = await renderHome();
+    const role = container.querySelector('[data-portal-role]');
+    expect(role).toHaveTextContent(label);
+    expect(role?.parentElement).toHaveTextContent(user.firstName);
+    expect(role?.parentElement).toHaveTextContent(user.lastName);
+  });
+
   it('names every known role in Persian and shows no raw code', async () => {
     mockToken.current = tokenFor(Object.keys(ROLE_LABELS).filter(role => role !== 'SYSTEM_ADMIN'), {
       realm_access: { roles: ['SYSTEM_ADMIN'] },
