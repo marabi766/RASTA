@@ -20,6 +20,7 @@ import {
   type ApiResponseOptions,
   ApiTags,
 } from '@nestjs/swagger';
+import { numberInput } from '@rasta/contracts';
 import { RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
 import { z } from 'zod';
 import { PrismaService } from '../prisma/prisma.service';
@@ -60,6 +61,7 @@ import {
   type PurchaseLookup,
   type PurchaseReversalLookup,
   type PurchaseReversals,
+  type UnpostedPurchaseReversals,
   type PurchaseSummary,
   RewardService,
 } from './reward.service';
@@ -194,6 +196,12 @@ const purchasePointSchema = {
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 const reversalLookupQuery = z.strictObject({ includeUnposted: z.literal('true').optional() });
+const unpostedReversalsQuery = z.strictObject({
+  limit: numberInput(z.number().int().min(1).max(MAX_PURCHASE_REVERSALS)).prefault(
+    MAX_PURCHASE_REVERSALS,
+  ),
+  cursor: myRewardsQuerySchema.shape.outstandingCursor,
+});
 interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
@@ -218,6 +226,15 @@ const purchaseReversalSchema = {
       type: 'boolean',
       description: 'An open or proposed case exists, including alongside an applied reversal.',
     },
+  },
+};
+
+const appliedReversalSchema = {
+  ...purchaseReversalSchema,
+  description: 'Verified coverage across all cases for this purchase.',
+  properties: {
+    ...purchaseReversalSchema.properties,
+    status: { type: 'string', enum: ['APPLIED', 'PARTIALLY_APPLIED'] },
   },
 };
 
@@ -832,6 +849,72 @@ export class RewardController {
     return result;
   }
 
+  @Get('me/purchase/reversals/unposted')
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'List my applied purchase refunds before the first reward grant',
+    description:
+      'One entry per verified reservation, newest evaluation first. Send evaluatedAt and evaluationRef together to the purchase lookup for current detail. No points are awarded or deducted by this read.',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: {
+      type: 'integer',
+      minimum: 1,
+      maximum: MAX_PURCHASE_REVERSALS,
+      default: MAX_PURCHASE_REVERSALS,
+    },
+  })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    description: 'Opaque nextCursor from the previous page for this owner.',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          maxItems: MAX_PURCHASE_REVERSALS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['evaluatedAt', 'evaluationRef', 'grantId', 'evaluation', 'reversal'],
+            properties: {
+              evaluatedAt: { type: 'string', format: 'date-time' },
+              evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+              grantId: {
+                type: 'string',
+                nullable: true,
+                description: 'Always null before posting.',
+              },
+              evaluation: { type: 'string', enum: ['EVALUATED'] },
+              reversal: appliedReversalSchema,
+            },
+          },
+        },
+        nextCursor: { type: 'string' },
+      },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'Invalid limit, cursor or unexpected query fields.' })
+  async listUnpostedPurchaseReversals(
+    @Query(zodPipe(unpostedReversalsQuery)) query: z.infer<typeof unpostedReversalsQuery>,
+  ): Promise<UnpostedPurchaseReversals> {
+    this.assertAccess();
+    const result = await this.rewards.listUnpostedPurchaseReversals(query.limit, query.cursor);
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
   @Post('me/purchase/reversals/lookup')
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
@@ -873,14 +956,7 @@ export class RewardController {
           enum: ['EVALUATED'],
           description: 'Only for a verified unposted reservation with includeUnposted=true.',
         },
-        reversal: {
-          ...purchaseReversalSchema,
-          description: 'Verified coverage across all cases for this purchase.',
-          properties: {
-            ...purchaseReversalSchema.properties,
-            status: { type: 'string', enum: ['APPLIED', 'PARTIALLY_APPLIED'] },
-          },
-        },
+        reversal: appliedReversalSchema,
         grants: {
           type: 'array',
           minItems: 1,

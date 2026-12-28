@@ -11,6 +11,7 @@ import {
   readAppliedPurchaseReversals,
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
+  readOwnedReservationReversals,
   readPendingPurchaseReversalCases,
   readPurchaseReversal,
   readPurchaseReversalByGrant,
@@ -862,6 +863,43 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const ambiguous = await writes(tx);
       expect(await readWithReservation(first)).toBeNull();
       expect(await writes(tx)).toBe(ambiguous);
+    });
+  });
+
+  it('lists applied siblings once and withholds the purchase on incomplete or foreign evidence', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, transactionId, settlementId, last, readWithReservation } =
+        await seedReversalLookup(tx, { postGrants: false });
+      const evaluatedAt = new Date('2026-03-01T00:00:00Z');
+      // The temporary evaluation table has no timestamp default.
+      await tx.$executeRaw`UPDATE pg_temp.reward_source_evaluation SET evaluated_at = ${evaluatedAt}
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
+      await seedUnappliedCases(tx, transactionId, settlementId);
+      await applied(tx, 1n, 0n, { transactionId, settlementId, reversalId: last });
+      const read = (): ReturnType<typeof readOwnedReservationReversals> =>
+        asActor({ organizationId: buyer, userId: 'member-a', subject: 'buyer-subject' }, () =>
+          readOwnedReservationReversals(tx, 1, Prisma.empty),
+        );
+      const before = await writes(tx);
+      const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };
+      const expected = [{ sourceReference: orderId, evaluatedAt, reversal }];
+      expect(await read()).toStrictEqual(expected);
+      expect(await readWithReservation(last)).toStrictEqual({
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal,
+      });
+      expect(await read()).toStrictEqual(expected);
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`UPDATE pg_temp.reward_purchase_reservation_detail SET period_key = ''
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
+      expect(await read()).toStrictEqual([]);
+      await tx.$executeRaw`UPDATE pg_temp.reward_purchase_reservation_detail SET period_key = '2026-03'
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
+      expect(await read()).toStrictEqual(expected);
+      await applied(tx, 1n, 0n, { transactionId, settlementId, journalOwner: foreign });
+      expect(await read()).toStrictEqual([]);
     });
   });
 

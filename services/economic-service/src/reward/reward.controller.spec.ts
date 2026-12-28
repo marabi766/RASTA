@@ -2596,6 +2596,7 @@ describe('reward module selection', () => {
     const responses = [
       await admin.get(root + '/me'),
       await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
+      await admin.get(root + '/me/purchase/reversals/unposted'),
       await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
       await admin
         .post(root + '/me/purchase/reversals')
@@ -3449,6 +3450,143 @@ describe('reward module selection', () => {
           .expect(200);
         expect(response.body).toStrictEqual({ ...owner, grantId: null });
       }
+    });
+
+    const unpostedPath = reversalsPath + '/unposted';
+    const unpostedRow = {
+      ...reversedReservation,
+      sourceReference: orderId,
+      evaluatedAt: at,
+      grossMinor: credit,
+      reason: 'private',
+    };
+
+    it('pages and replays private purchase refunds using an owner-bound evaluation key', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue, run } = harness;
+      const head = {
+        ...unpostedRow,
+        sourceReference: 'ORD_' + '2'.repeat(26),
+        fullyReversed: false,
+        hasPendingCase: true,
+      };
+      const read = () => api('driver').get(unpostedPath).query({ limit: 1 });
+      tx.$queryRaw.mockResolvedValue([head, unpostedRow]);
+      const first = await read().expect(200);
+      expect(first.headers['cache-control']).toBe('private, no-store');
+      const item = {
+        evaluatedAt: at.toISOString(),
+        evaluationRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+      };
+      expect(first.body).toStrictEqual({
+        ...owner,
+        items: [item],
+        nextCursor: expect.stringMatching(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/),
+      });
+      await read().expect(200, first.body);
+      const sql = tx.$queryRaw.mock.calls[0]?.[0];
+      expect(sql.sql).toContain('ORDER BY e.evaluated_at DESC, e.source_reference DESC');
+      expect(sql.values).toEqual(expect.arrayContaining([owner.organizationId, owner.userId]));
+      expect(sql.values.at(-1)).toBe(2);
+      const cursor: string = first.body.nextCursor;
+      const decision = {
+        ...frozenSource,
+        sourceReference: head.sourceReference,
+        evaluatedAt: at,
+        ruleIds: head.ruleIds,
+      };
+      const ties = Array.from({ length: 64 }, (_, index) => ({
+        ...decision,
+        sourceReference: 'ORD_' + '3'.repeat(24) + String(99 - index),
+      }));
+      tx.rewardSourceEvaluation.findMany.mockResolvedValueOnce(ties).mockResolvedValue([decision]);
+      tx.$queryRaw.mockResolvedValue([unpostedRow]);
+      const tail = await read().query({ cursor }).expect(200);
+      expect(tx.rewardSourceEvaluation.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          take: ties.length,
+          orderBy: { sourceReference: 'desc' },
+          where: {
+            ...frozenSource,
+            evaluatedAt: at,
+            sourceReference: { lt: ties.at(-1)!.sourceReference },
+          },
+        }),
+      );
+      expect(tail.body).toStrictEqual({
+        ...owner,
+        items: [{ ...item, reversal: { status: 'APPLIED', hasPendingCase: false } }],
+      });
+      const evaluationRef: string = first.body.items[0].evaluationRef;
+      expect(tail.body.items[0].evaluationRef).not.toBe(evaluationRef);
+      expect(tx.$queryRaw.mock.calls[2]?.[0].values.slice(-3)).toEqual([
+        at,
+        head.sourceReference,
+        2,
+      ]);
+      expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      // A lookup key is not a paging cursor, even for the same owner.
+      await read()
+        .query({ cursor: cursor.slice(0, 32) + evaluationRef })
+        .expect(400);
+      await api('operator').get(unpostedPath).query({ cursor }).expect(400);
+      tx.rewardSourceEvaluation.findMany.mockResolvedValue([
+        { ...decision, organizationId: tenantB },
+      ]);
+      await read().query({ cursor }).expect(400);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('denies mixed owner evidence including a foreign lookahead row', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      for (const rows of [
+        [{ ...unpostedRow, userId: 'USR_peer' }],
+        [unpostedRow, { ...unpostedRow, organizationId: tenantB }],
+        [{ ...unpostedRow, fullyReversed: null }],
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce(rows);
+        await api('driver').get(unpostedPath).query({ limit: 1 }).expect(403);
+      }
+    });
+
+    it('requires an enabled, identified purchase reader and bounded discovery parameters', async () => {
+      harness = await start(profile('rewards'));
+      const { api, app, tx, db } = harness;
+      await request(app.getHttpServer()).get(unpostedPath).expect(401);
+      for (const actor of ['auditor', 'supplier', 'no-id']) {
+        await api(actor).get(unpostedPath).expect(403);
+      }
+      await api('driver').get(unpostedPath).set('x-organization-id', tenantB).expect(403);
+      for (const query of [
+        { userId: owner.userId },
+        { organizationId: tenantB },
+        { orderId },
+        { reversalId },
+        { includeReservedPoints: 'true' },
+        { cursor: orderId },
+        { limit: '0' },
+        { limit: '6' },
+        { limit: '1.5' },
+        { limit: ['1', '2'] },
+      ]) {
+        await api('driver').get(unpostedPath).query(query).expect(400);
+      }
+      expect(db.$transaction).not.toHaveBeenCalled();
+      tx.$queryRaw.mockResolvedValue([]);
+      for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+        const page = await api(actor).get(unpostedPath).expect(200);
+        expect(page.body.items).toStrictEqual([]);
+        expect(page.body).not.toHaveProperty('nextCursor');
+      }
+      expect(tx.$queryRaw.mock.calls[0]?.[0].values.at(-1)).toBe(6);
     });
 
     it('enforces purchase roles, tenant and an exact private reversal body before lookup', async () => {
