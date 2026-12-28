@@ -421,10 +421,15 @@ const file = (text: string) => ({
   text: async () => text,
   name: 'sensitive-filename.json',
 });
+const retryableFile = (text: string) => ({
+  ...file(text),
+  text: jest.fn(async () => text).mockRejectedValueOnce(new Error('private-read-error')),
+});
 const select = (input: HTMLElement, ...files: unknown[]): void => {
   fireEvent.change(input, { target: { files } });
 };
 const reportLabel = 'انتخاب گزارش تمرین';
+const retryDrill = { name: 'تلاش دوباره برای خواندن گزارش تمرین' };
 const targetLabel = 'انتخاب فایل تطبیق مقصد';
 const previousFileLabel = 'انتخاب فایل چکیدهٔ ساخت قبلی';
 const replacedFileLabel = 'انتخاب فایل چکیدهٔ ساخت جایگزین‌شده';
@@ -484,6 +489,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
   const rejectedText = JSON.stringify(rejection, null, 2) + '\n';
   const summary = 'بررسی گزارش مستقل بازگشت';
   const label = 'انتخاب گزارش مستقل بازگشت';
+  const retryStandalone = { name: 'تلاش دوباره برای خواندن گزارش مستقل بازگشت' };
   const standalonePin = expectedPin + ' در تمرین مستقل';
   const invalid = /گزارش مستقل قابل بررسی نیست/;
   const plannedResult = /طبق گزارش مستقل، بازگشت برنامه‌ریزی‌شده/;
@@ -674,6 +680,78 @@ describe('standalone province-rollback-drill.mjs output', () => {
     expect(screen.queryByText(pinMatched)).toBeNull();
   });
 
+  it('retries only the chosen standalone file and requires new independent build checks', async () => {
+    const { input, container } = open();
+    select(input, file(manifest));
+    const drill = retryableFile(raw);
+    select(await screen.findByLabelText(reportLabel), drill);
+    await screen.findByRole('button', retryDrill);
+    fireEvent.click(screen.getByText(summary));
+    const picker = screen.getByLabelText(label);
+    select(picker, file(plannedText));
+    fireEvent.change(await screen.findByLabelText(standalonePin), {
+      target: { value: previous.pin },
+    });
+    expect(screen.getByText(pinMatched)).toBeVisible();
+    const next = retryableFile(rejectedText);
+    select(picker, next);
+    const retry = await screen.findByRole('button', retryStandalone);
+    expect(screen.queryByText(plannedResult)).toBeNull();
+    expect(screen.queryByText(rejectedResult)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(container.innerHTML).not.toMatch(/sensitive-filename|private-read-error/);
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(retry);
+    expect(await screen.findByText(rejectedResult)).toBeVisible();
+    expect(picker).toHaveFocus();
+    expect(next.text).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
+    expect(screen.getByLabelText(standalonePin)).toHaveValue('');
+    expect(screen.getByLabelText(rejectedPin + ' در تمرین مستقل')).toHaveValue('');
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
+    expect(screen.queryByText(matching)).toBeNull();
+    const cleared = retryableFile(plannedText);
+    select(picker, cleared);
+    await screen.findByRole('button', retryStandalone);
+    fireEvent.click(screen.getByRole('button', { name: 'پاک کردن گزارش مستقل' }));
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
+    expect(screen.queryByText(invalid)).toBeNull();
+    expect(cleared.text).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', retryDrill)).toBeVisible();
+    expect(drill.text).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards malformed standalone retries and ignores late read errors after replacement', async () => {
+    const { container } = open();
+    fireEvent.click(screen.getByText(summary));
+    const picker = screen.getByLabelText(label);
+    select(picker, retryableFile(JSON.stringify({ ...rollback, recheckedTenants: 1 })));
+    fireEvent.click(await screen.findByRole('button', retryStandalone));
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByText(plannedResult)).toBeNull();
+
+    let reject!: (error: Error) => void;
+    const slow = retryableFile(plannedText);
+    slow.text.mockImplementation(
+      () =>
+        new Promise<string>((_, fail) => {
+          reject = fail;
+        }),
+    );
+    select(picker, slow);
+    fireEvent.click(await screen.findByRole('button', retryStandalone));
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
+    select(picker, file(rejectedText));
+    await screen.findByText(rejectedResult);
+    await act(async () => reject(new Error('private-late-error')));
+    expect(screen.getByText(rejectedResult)).toBeVisible();
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
+    expect(container.innerHTML).not.toContain('private-late-error');
+  });
+
   it('drops stale reads and private data on failure, replacement, clearing, collapse and profile change', async () => {
     const { container, rerender } = open();
     fireEvent.click(screen.getByText(summary));
@@ -683,9 +761,11 @@ describe('standalone province-rollback-drill.mjs output', () => {
     select(picker, { size: 10, text }, file(plannedText));
     expect(text).not.toHaveBeenCalled();
     expect(screen.getByText(invalid)).toBeVisible();
+    expect(screen.queryByRole('button', retryStandalone)).toBeNull();
     select(picker, { size: 10, text });
     expect(await screen.findByText(invalid)).toBeVisible();
     expect(container.innerHTML).not.toContain('private-error');
+    expect(screen.getByRole('button', retryStandalone)).toBeVisible();
     let resolve!: (value: string) => void;
     const slow = {
       size: plannedText.length,
@@ -1191,6 +1271,111 @@ it('preserves coverage without enabling evidence for changed encoding or unavail
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
 });
 
+it('retries the same drill file and binds all comparisons to the newly read builds', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(raw));
+  fireEvent.change(await screen.findByLabelText(expectedPin), { target: { value: previous.pin } });
+  fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+  expect(screen.getByText(pinMatched)).toHaveTextContent(profileMatched);
+  const finish = selectPendingFile(
+    screen.getByLabelText(rejectedFileLabel),
+    digestFile(candidate.pin),
+  );
+
+  const next = { ...candidate, pin: hash('next'), profileDigest: hash('next-profile') };
+  const restoredPin = hash('restored');
+  const reportFile = retryableFile(
+    writeReport({ ...planned, recovery: { ...previous, pin: restoredPin, replaced: next } }),
+  );
+  reportFile.text.mockRejectedValueOnce(new Error('private-second-error'));
+  select(picker, reportFile);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const retry = await screen.findByRole('button', retryDrill);
+    expect(screen.getByText(/شواهد تأیید نشد/)).toBeVisible();
+    expect(screen.queryByText(matching)).toBeNull();
+    expect(screen.queryByText(plannedRollback)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(container.innerHTML).not.toMatch(
+      /sensitive-filename|private-read-error|private-second-error/,
+    );
+    fireEvent.click(retry);
+    expect(picker).toHaveFocus();
+    expect(screen.queryByRole('button', retryDrill)).toBeNull();
+  }
+  expect(await screen.findByText(plannedRollback)).toBeVisible();
+  expect(reportFile.text).toHaveBeenCalledTimes(3);
+  await act(finish);
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.getByText(profilePending)).toBeVisible();
+  for (const [label, old, current] of [
+    [expectedPin, previous.pin, restoredPin],
+    [replacedPin, candidate.pin, next.pin],
+    [expectedProfile, targetDigest, next.profileDigest],
+  ] as const) {
+    const field = screen.getByLabelText(label);
+    expect(field).toHaveValue('');
+    fireEvent.change(field, { target: { value: old } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+    expect(screen.queryByText(plannedRollback)).toBeNull();
+    fireEvent.change(field, { target: { value: current } });
+  }
+  expect(screen.getByText(pinMatched)).toHaveTextContent(replacedMatched);
+  expect(screen.getByText(profileMatched)).toHaveTextContent(
+    /بازیابی در محیط عملیاتی را تأیید نمی‌کند/,
+  );
+});
+
+it('ends retry on a readable malformed drill without showing recovery or build checks', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, retryableFile(raw + '{'));
+  fireEvent.click(await screen.findByRole('button', retryDrill));
+  expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+  expect(screen.queryByRole('button', retryDrill)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByText(matching)).toBeNull();
+});
+
+it('drops failed and pending drill retries on inventory changes and rechecks the manifest', async () => {
+  const { input } = open();
+  const restore = file(JSON.stringify({ profileDigest: source, targets: databases }));
+  select(input, file(manifest));
+  const slow = retryableFile(raw);
+  let resolve!: (value: string) => void;
+  slow.text.mockImplementation(
+    () =>
+      new Promise<string>((done) => {
+        resolve = done;
+      }),
+  );
+  select(await screen.findByLabelText(reportLabel), slow);
+  fireEvent.click(await screen.findByRole('button', retryDrill));
+  expect(screen.getByText(/در حال بررسی گزارش تمرین/)).toBeVisible();
+  select(input, restore, file(manifest.trimEnd()));
+  const picker = await screen.findByLabelText(reportLabel);
+  await act(async () => resolve(raw));
+  expect(screen.queryByText(matching)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  select(picker, retryableFile(raw));
+  fireEvent.click(await screen.findByRole('button', retryDrill));
+  expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+  expect(screen.queryByRole('button', retryDrill)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+
+  const failed = retryableFile(raw);
+  select(picker, failed);
+  await screen.findByRole('button', retryDrill);
+  select(input, restore, file(manifest));
+  await screen.findByLabelText(reportLabel);
+  expect(screen.queryByRole('button', retryDrill)).toBeNull();
+  expect(screen.queryByText(matching)).toBeNull();
+  expect(failed.text).toHaveBeenCalledTimes(1);
+});
+
 it('rejects oversize reports before reading and suppresses reader errors', async () => {
   const { input, container } = open();
   select(input, file(manifest));
@@ -1199,6 +1384,7 @@ it('rejects oversize reports before reading and suppresses reader errors', async
   select(picker, { size: MAX_LIST_BYTES + 1, text });
   expect(text).not.toHaveBeenCalled();
   expect(screen.getByText(/شواهد تأیید نشد/)).toBeVisible();
+  expect(screen.queryByRole('button', retryDrill)).toBeNull();
   select(picker, { size: 12, text });
   expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
   expect(container.innerHTML).not.toContain('private-error');
