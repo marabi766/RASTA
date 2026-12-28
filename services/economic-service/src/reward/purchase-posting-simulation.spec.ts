@@ -258,15 +258,18 @@ describe('isolated purchase posting simulation', () => {
       const { event, marketplace, db, profile, tx } = reservationFixture(first, 20n);
       const reservation = { db, marketplace, profile };
       const readFrozen = jest.fn().mockResolvedValueOnce(null);
-      const provider = purchasePostingFixtureProvider(() => ({
-        reservation,
-        readDelivery: async () => ({ event, asOf: at }),
-        resolveSettlement: async () => route,
-        readFrozen,
-        readReversal: clear,
-        reversalDb: { $queryRaw: jest.fn() },
-      }));
-      const simulation = await provider.useFactory();
+      const reversalDb = { $queryRaw: jest.fn() };
+      const provider = (store?: PurchasePostingFixtureStore) =>
+        purchasePostingFixtureProvider(() => ({
+          ...(store && { store }),
+          reservation,
+          readDelivery: async () => ({ event, asOf: at }),
+          resolveSettlement: async () => route,
+          readFrozen,
+          readReversal: clear,
+          reversalDb,
+        })).useFactory();
+      const simulation = await provider();
       expect(await simulation.deliver(settled)).toBeNull();
       expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
       const source = { organizationId, triggerEvent, sourceReference: first.orderId };
@@ -310,7 +313,7 @@ describe('isolated purchase posting simulation', () => {
       };
       readFrozen.mockResolvedValue({ evaluation, details: [] });
       // Another app has no authenticated original, even if the rows look valid.
-      expect(await duplicate(await provider.useFactory())).toBeNull();
+      expect(await duplicate(await provider())).toBeNull();
       for (const mismatch of [
         { organizationId: supplier },
         { subjectUserId: 'USR-TEST-OTHER' },
@@ -331,8 +334,36 @@ describe('isolated purchase posting simulation', () => {
         details: [{ ruleId, points: 15, periodKey: '2026-03' }],
       });
       expect(await duplicate()).toBeNull();
+      const outcomes = (target: Pick<PurchasePostingSimulation, 'myOutcomeHistory'>) =>
+        runWithContext(buyer, () => target.myOutcomeHistory({}));
+      expect(outcomes(simulation)).toStrictEqual({ items: [] });
       expect(await duplicate()).toStrictEqual({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' });
       expect(simulation.reversal(purchase)).toBeNull();
+      const page = {
+        items: [
+          {
+            orderId: first.orderId,
+            outcome: { eligible: false, status: 'NO_ELIGIBLE_RULE', addedPoints: '0' },
+          },
+        ],
+      };
+      expect(outcomes(simulation)).toStrictEqual(page);
+      const tenantScope = { organizationId };
+      const saved = simulation.checkpointTenant(tenantScope);
+      expect(saved?.postings).toStrictEqual([]);
+      const restored = PurchasePostingFixtureStore.restoreTenant(
+        reversalDb,
+        tenantScope,
+        JSON.parse(JSON.stringify(saved)),
+      );
+      if (!restored) throw new Error('Missing no-rule checkpoint');
+      expect(outcomes(restored)).toStrictEqual(page);
+      expect(await duplicate(await provider(restored))).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'NO_ELIGIBLE_RULE',
+      });
+      expect(restored.checkpointTenant(tenantScope, saved)).toStrictEqual(saved);
+      expect(reversalDb.$queryRaw).not.toHaveBeenCalled();
     }));
 
   async function reopenProvider() {
@@ -480,6 +511,99 @@ describe('isolated purchase posting simulation', () => {
       discover,
     };
   }
+
+  it('pages frozen outcomes in buyer order through a late offset, duplicate and restart', () =>
+    runWithContext(principal, async () => {
+      const { store, db, handler } = await postedSettlement();
+      const excluded = settlementFor(second);
+      const last = settlementFor(third);
+      const simulation = new PurchasePostingSimulation(
+        (order) => reserve(order, 15n),
+        (purchase) => (purchase.orderId === second.orderId ? reversed(purchase) : clear(purchase)),
+        store,
+        async (_tenant, id) =>
+          [excluded, last].find((row) => row.purchase.settlementId === id)?.route ?? null,
+      );
+      expect(await simulation.deliver(excluded.settled)).toStrictEqual({ addedPoints: 0 });
+      expect(await simulation.deliver(last.settled)).toStrictEqual({ addedPoints: 5 });
+      const page = (target: PurchasePostingFixtureStore, cursor?: string) =>
+        runWithContext(buyer, () => target.myOutcomeHistory({ cursor, limit: 2 }));
+      const posted = {
+        eligible: true,
+        status: 'POSTED',
+        grantCount: 1,
+        originalPoints: '5',
+        compensationPoints: '0',
+        netPoints: '5',
+      };
+      const reversedBeforeAward = {
+        orderId: second.orderId,
+        outcome: { eligible: true, status: 'REVERSED_BEFORE_AWARD', addedPoints: '0' },
+      };
+      const firstPage = page(store);
+      expect(firstPage).toStrictEqual({
+        items: [{ orderId: first.orderId, outcome: posted }, reversedBeforeAward],
+        nextCursor: second.orderId,
+      });
+      db.$queryRaw.mockRejectedValueOnce(new Error('Fixture unavailable'));
+      expect(await handler().compensate(organizationId, caseId)).toBeNull();
+      expect(page(store)).toStrictEqual(firstPage);
+      expect(await handler().compensate(organizationId, caseId)).toBe(1);
+      expect(await handler().compensate(organizationId, caseId)).toBe(0);
+      const after = page(store);
+      expect(after).toStrictEqual({
+        items: [
+          {
+            orderId: first.orderId,
+            outcome: {
+              ...posted,
+              status: 'COMPENSATED',
+              compensationPoints: '-5',
+              netPoints: '0',
+              receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+            },
+          },
+          reversedBeforeAward,
+        ],
+        nextCursor: second.orderId,
+      });
+      const tenant = { organizationId };
+      const saved = store.checkpointTenant(tenant);
+      if (!saved?.excluded) throw new Error('Missing exclusion checkpoint');
+      const restore = (value: unknown) =>
+        PurchasePostingFixtureStore.restoreTenant(db, tenant, value);
+      const fresh = restore(JSON.parse(JSON.stringify(saved)));
+      if (!fresh) throw new Error('Missing purchase outcomes');
+      expect(page(fresh)).toStrictEqual(after);
+      expect(page(fresh, firstPage.nextCursor)).toStrictEqual({
+        items: [{ orderId: third.orderId, outcome: posted }],
+      });
+      expect(page(fresh, third.orderId)).toStrictEqual({ items: [] });
+      for (const other of [
+        { ...buyer, userId: 'USR-TEST-PEER' },
+        { ...buyer, organizationId: supplier },
+      ]) {
+        runWithContext(other, () => {
+          expect(fresh.myOutcomeHistory({})).toStrictEqual({ items: [] });
+          expect(() => fresh.myOutcomeHistory({ cursor: second.orderId })).toThrow();
+        });
+      }
+      const row = saved.excluded[0]!;
+      expect(
+        store.checkpointTenant(tenant, {
+          ...saved,
+          excluded: [{ ...row, afterPostings: 0 }],
+        }),
+      ).toBeNull();
+      for (const invalid of [
+        [row, row],
+        [{ ...row, afterPostings: saved.postings.length + 1 }],
+        [{ ...row, purchase: { ...row.purchase, userId: 'USR-TEST-PEER' } }],
+        [{ ...row, purchase: { ...row.purchase, organizationId: supplier } }],
+        [{ ...row, claim: saved.postings[0]?.claim }],
+      ])
+        expect(restore({ ...saved, excluded: invalid })).toBeNull();
+    }));
 
   it('recovers a missed reversal on settlement replay without another reservation', () =>
     runWithContext(principal, async () => {
@@ -1323,8 +1447,14 @@ describe('isolated purchase posting simulation', () => {
   it('blocks stale credit but keeps a refund unresolved until the posting is recovered', () =>
     runWithContext(principal, async () => {
       const frozen = await reserve(first, 15n);
+      const { route, settled } = settlementFor(first);
       const db = { $queryRaw: jest.fn() };
-      const handler = new PurchasePostingSimulation(async () => frozen, clear, db);
+      const handler = new PurchasePostingSimulation(
+        async () => frozen,
+        clear,
+        db,
+        async () => route,
+      );
       const snapshot = {
         ...beforePosting,
         grants: [{ id: `RWD_${'5'.repeat(26)}`, userId, ruleId, points: 5 }],
@@ -1335,6 +1465,10 @@ describe('isolated purchase posting simulation', () => {
         expect(await handler.compensate(organizationId, caseId)).toBeNull();
         expect(await handler.simulate(first)).toBe(0);
         expect(handler.postedPoints(first, ruleId)).toBeUndefined();
+        expect(await handler.deliver(settled)).toBeNull();
+        expect(runWithContext(buyer, () => handler.myOutcomeHistory({}))).toStrictEqual({
+          items: [],
+        });
       }
     }));
 
@@ -1825,6 +1959,17 @@ describe('isolated purchase posting simulation', () => {
       const snapshot = handler().statement(purchase);
       expect(snapshot).toEqual(opening);
       const breakdown = () => runWithContext(buyer, () => handler().myBreakdown(first.orderId));
+      const outcome = () =>
+        runWithContext(buyer, () => handler().myOutcomeHistory({}).items[0]?.outcome);
+      const original = {
+        eligible: true,
+        status: 'POSTED',
+        grantCount: 2,
+        originalPoints: '16',
+        compensationPoints: '0',
+        netPoints: '16',
+      };
+      expect(outcome()).toStrictEqual(original);
       const before = breakdown();
       expect(before).toStrictEqual({
         originalPoints: '16',
@@ -1870,6 +2015,7 @@ describe('isolated purchase posting simulation', () => {
       expect(await reversal.simulate(purchase, reversalId)).toBeNull();
       expect(handler().statement(purchase)).toEqual(opening);
       expect(breakdown()).toStrictEqual(before);
+      expect(outcome()).toStrictEqual(original);
 
       const closing = {
         ...base,
@@ -1883,6 +2029,13 @@ describe('isolated purchase posting simulation', () => {
       for (const added of [2, 0]) {
         db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
         expect(await handler().reversal(purchase)?.simulate(purchase, reversalId)).toBe(added);
+        expect(outcome()).toStrictEqual({
+          ...original,
+          status: 'COMPENSATED',
+          compensationPoints: '-16',
+          netPoints: '0',
+          receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
         expect(runWithContext(buyer, () => handler().myStatement(first.orderId))).toStrictEqual({
           originalPoints: '16',
           compensationPoints: '-16',

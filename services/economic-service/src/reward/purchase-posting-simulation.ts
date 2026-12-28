@@ -86,6 +86,20 @@ export type PersonalPurchaseHistory = {
   items: ({ orderId: string } & PersonalPurchaseStatement)[];
   nextCursor?: string;
 };
+export type PersonalPurchaseOutcomeRequest = z.input<typeof purchaseHistoryRequest>;
+export type PersonalPurchaseOutcome =
+  | { eligible: false; status: 'NO_ELIGIBLE_RULE'; addedPoints: '0' }
+  | { eligible: true; status: 'REVERSED_BEFORE_AWARD'; addedPoints: '0' }
+  | (PersonalPurchaseStatement & {
+      eligible: true;
+      grantCount: number;
+      status: 'POSTED' | 'COMPENSATED';
+      receiptRef?: string;
+    });
+export type PersonalPurchaseOutcomePage = {
+  items: { orderId: string; outcome: PersonalPurchaseOutcome }[];
+  nextCursor?: string;
+};
 const reconciliationPage = buyerSchema.extend(purchaseHistoryRequest.shape);
 const tenantPage = reconciliationPage.omit({ userId: true });
 type PostingPage = z.infer<typeof reconciliationPage> | z.infer<typeof tenantPage>;
@@ -216,20 +230,34 @@ const fixtureCheckpoint = z.strictObject({
     .optional(),
 });
 type FixtureCheckpoint = z.infer<typeof fixtureCheckpoint>;
+// Keep proof of a terminal non-award separate from the grant/offset stream.
+// The posting count preserves interleaving without changing posting cursors.
+const frozenEvidence = z.union([evidenceSchema, noRuleEvidence]);
+const exclusion = fixtureCheckpoint.pick({ purchase: true, claim: true }).extend({
+  afterPostings: z.number().int().nonnegative(),
+});
+const excludedCheckpoint = z.discriminatedUnion('status', [
+  exclusion.extend({ status: z.literal('NO_ELIGIBLE_RULE'), evidence: noRuleEvidence }),
+  exclusion.extend({ status: z.literal('REVERSED_BEFORE_AWARD'), evidence: evidenceSchema }),
+]);
+type ExcludedCheckpoint = z.infer<typeof excludedCheckpoint>;
 const tenant = buyerSchema.pick({ organizationId: true });
 const purchaseUsage = buyerSchema.extend({ ruleId, periodKey: detail.shape.periodKey });
-const tenantCheckpoint = tenant.extend({ postings: z.array(fixtureCheckpoint) });
+const tenantCheckpoint = tenant.extend({
+  postings: z.array(fixtureCheckpoint),
+  excluded: z.array(excludedCheckpoint).nonempty().optional(),
+});
 type TenantCheckpoint = z.infer<typeof tenantCheckpoint>;
 
 // These IDs have distinct domain prefixes. Buyers and rules may recur.
-function uniquePosting(row: FixtureCheckpoint, seen: Set<string>): boolean {
-  const { purchase, claim, grants } = row;
+function uniquePosting(row: FixtureCheckpoint | ExcludedCheckpoint, seen: Set<string>): boolean {
+  const { purchase, claim } = row;
   for (const id of [
     purchase.orderId,
     purchase.settlementId,
     claim.transactionId,
     claim.journalId,
-    ...grants.map((grant) => grant.id),
+    ...('grants' in row ? row.grants.map((grant) => grant.id) : []),
   ]) {
     if (seen.has(id)) return false;
     seen.add(id);
@@ -305,6 +333,35 @@ function postingState(purchase: Purchase, read: ReadReversal): 'CLEAR' | 'REVERS
 
 type Rules = ReadonlyMap<string, z.infer<typeof detail>>;
 
+function frozenRules(
+  { organizationId, userId, orderId, settlementId }: Purchase,
+  evidence: z.infer<typeof frozenEvidence>,
+): Rules | null {
+  const { decision, evaluation, details } = evidence;
+  if (
+    evidence.settlementId !== settlementId ||
+    evaluation.organizationId !== organizationId ||
+    evaluation.subjectUserId !== userId ||
+    evaluation.sourceReference !== orderId
+  )
+    return null;
+  if (!decision.eligible) return new Map();
+  const rules = new Map(details.map((row) => [row.ruleId, row]));
+  const frozen = new Set(evaluation.ruleIds);
+  if (
+    decision.source.organizationId !== organizationId ||
+    decision.userId !== userId ||
+    decision.source.sourceReference !== orderId ||
+    frozen.size !== evaluation.ruleIds.length ||
+    frozen.size !== rules.size ||
+    rules.size !== details.length ||
+    details.some((row) => !frozen.has(row.ruleId)) ||
+    !matches(rules, decision.candidates)
+  )
+    return null;
+  return rules;
+}
+
 function settlementKey(organizationId: string, orderId: string, settlementId: string): string {
   return JSON.stringify([organizationId, orderId, settlementId]);
 }
@@ -322,6 +379,7 @@ type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulatio
 
 type PurchaseProjection = {
   totals: PersonalPurchaseStatement;
+  status: 'POSTED' | 'COMPENSATED';
   receiptRef: string | null;
   lines: { points: PersonalPurchaseStatement; lineRef: string }[];
 };
@@ -366,6 +424,7 @@ function trackPosting(
     if (snapshot.compensationPoints < 0n) onCompensated();
     return {
       totals: personalPoints(snapshot),
+      status: snapshot.compensationPoints < 0n ? 'COMPENSATED' : 'POSTED',
       receiptRef: seed.compensationReference(purchase),
       lines: snapshot.lines.map((line) => ({
         points: personalPoints(line),
@@ -400,7 +459,7 @@ function trackPosting(
  * read-only evidence source together across handler replacements. */
 export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
-  private readonly reversedSettlements = new Set<string>();
+  private readonly reversedSettlements = new Map<string, 'BEFORE_AWARD' | 'MISSING_POSTING'>();
   // A verified settlement cannot be rerouted to another order on redelivery.
   private readonly completions = new Map<
     string,
@@ -408,6 +467,8 @@ export class PurchasePostingFixtureStore {
   >();
   private readonly postingsByBuyer = new Map<string, BuyerPostings>();
   private readonly postedIdsByTenant = new Map<string, string[]>();
+  private readonly outcomeIdsByBuyer = new Map<string, string[]>();
+  private readonly excludedByTenant = new Map<string, ExcludedCheckpoint[]>();
 
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
@@ -418,6 +479,7 @@ export class PurchasePostingFixtureStore {
       settlementId: string;
       rules: Rules;
       posted: boolean;
+      outcomePosition: number | undefined;
       position: PostingPosition | undefined;
       posting: ReturnType<typeof trackPosting> | null;
     }
@@ -505,6 +567,60 @@ export class PurchasePostingFixtureStore {
     return { items, ...continuation };
   }
 
+  /** One append-only buyer index. A later offset changes the totals, never the cursor.
+   * Absence, a failed owner read or a preview is not a decision about eligibility. */
+  myOutcomeHistory(input: unknown): PersonalPurchaseOutcomePage {
+    const { organizationId, userId } = personalBuyer();
+    const request = purchaseHistoryRequest.safeParse(input);
+    if (!request.success)
+      throw RastaError.validation([{ path: 'body', message: 'Invalid purchase outcomes request' }]);
+    const { cursor, limit } = request.data;
+    const ids = this.outcomeIdsByBuyer.get(buyerKey(organizationId, userId)) ?? [];
+    let start = 0;
+    if (cursor) {
+      const anchor = this.orders.get(JSON.stringify([organizationId, cursor]));
+      if (
+        anchor?.userId !== userId ||
+        anchor.outcomePosition === undefined ||
+        ids[anchor.outcomePosition] !== cursor
+      )
+        throw invalidCursor();
+      start = anchor.outcomePosition + 1;
+    }
+    const items = ids.slice(start, start + limit).map((orderId) => ({
+      orderId,
+      outcome: this.ownedOutcome(organizationId, userId, orderId),
+    }));
+    return {
+      items,
+      ...(start + limit < ids.length && { nextCursor: ids[start + limit - 1] }),
+    };
+  }
+
+  private ownedOutcome(
+    organizationId: string,
+    userId: string,
+    orderId: string,
+  ): PersonalPurchaseOutcome {
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    if (!order || order.userId !== userId) throw RastaError.forbidden();
+    if (!order.posted) {
+      // Only a verified NO_RULE evaluation can freeze an empty rule set.
+      return order.rules.size === 0
+        ? { eligible: false, status: 'NO_ELIGIBLE_RULE', addedPoints: '0' }
+        : { eligible: true, status: 'REVERSED_BEFORE_AWARD', addedPoints: '0' };
+    }
+    const points = order.posting?.points();
+    if (!points) throw RastaError.forbidden();
+    return {
+      eligible: true,
+      status: points.status,
+      grantCount: points.lines.length,
+      ...points.totals,
+      ...(points.receiptRef && { receiptRef: points.receiptRef }),
+    };
+  }
+
   /** All deliveries for a posting share its original compensation state. */
   reversal(scope: Purchase): Reversal | null {
     const parsed = purchaseSchema.safeParse(scope);
@@ -580,6 +696,30 @@ export class PurchasePostingFixtureStore {
     });
   }
 
+  /** SYSTEM replay still has to recheck the owner, event and frozen rows. */
+  originalEvaluation(
+    scope: Purchase,
+  ): Pick<FixtureCheckpoint, 'claim' | 'orderOrigin' | 'details'> | null {
+    const parsed = purchaseSchema.safeParse(scope).data;
+    if (!parsed || !canAccessPurchaseReservation(parsed.organizationId)) return null;
+    const { organizationId, userId, orderId, settlementId } = parsed;
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
+    if (
+      !order ||
+      order.userId !== userId ||
+      order.settlementId !== settlementId ||
+      completion?.orderId !== orderId ||
+      (order.posted && !order.posting)
+    )
+      return null;
+    return {
+      claim: { ...completion.claim },
+      ...(completion.orderOrigin && { orderOrigin: { ...completion.orderOrigin } }),
+      details: [...order.rules.values()].map((item) => ({ ...item })),
+    };
+  }
+
   /** Preserve posting order, including fully offset purchases. Never
    * acknowledge a grant without its verified settlement and original IDs. */
   checkpointTenant(scope: unknown, previous?: unknown): TenantCheckpoint | null {
@@ -597,11 +737,19 @@ export class PurchasePostingFixtureStore {
       if (!row || !uniquePosting(row, seen)) return null;
       postings.push(row);
     }
+    const excluded = z
+      .array(excludedCheckpoint)
+      .parse(this.excludedByTenant.get(organizationId) ?? []);
+    if (excluded.some((row) => !uniquePosting(row, seen))) return null;
     // A failed save can leave this instance ahead. Permit new postings and
     // newly verified offsets, never a missing or rewritten durable award.
     if (previous !== undefined) {
       const saved = tenantCheckpoint.safeParse(previous).data;
       if (!saved || saved.organizationId !== organizationId) return null;
+      const prior = saved.excluded ?? [];
+      if (!isDeepStrictEqual(prior, excluded.slice(0, prior.length))) return null;
+      const next = excluded[prior.length];
+      if (next && next.afterPostings < saved.postings.length) return null;
       for (const [index, original] of saved.postings.entries()) {
         const current = postings[index];
         if (!current) return null;
@@ -611,7 +759,7 @@ export class PurchasePostingFixtureStore {
         if (!isDeepStrictEqual(expected, current)) return null;
       }
     }
-    return { organizationId, postings };
+    return { organizationId, postings, ...(excluded.length && { excluded }) };
   }
 
   static restoreTenant(
@@ -625,13 +773,11 @@ export class PurchasePostingFixtureStore {
     if (
       !saved ||
       saved.organizationId !== target.organizationId ||
-      saved.postings.some(({ purchase }) => purchase.organizationId !== target.organizationId)
+      saved.postings.some(({ purchase }) => purchase.organizationId !== target.organizationId) ||
+      saved.excluded?.some(({ purchase }) => purchase.organizationId !== target.organizationId)
     )
       return null;
-    return this.restoreMany(
-      db,
-      saved.postings.map((checkpoint) => ({ scope: checkpoint.purchase, checkpoint })),
-    );
+    return this.restoreRows(db, saved.postings, saved.excluded);
   }
 
   /** Restart an isolated fixture from trusted storage, never from event data.
@@ -652,37 +798,65 @@ export class PurchasePostingFixtureStore {
   ): PurchasePostingFixtureStore | null {
     const batch = checkpointBatch.safeParse(entries).data;
     if (!batch) return null;
-    const store = new PurchasePostingFixtureStore(db);
-    const seen = new Set<string>();
+    const postings: FixtureCheckpoint[] = [];
     for (const { scope, checkpoint } of batch) {
-      const { organizationId, orderId, settlementId } = scope;
-      if (!canAccessPurchaseReservation(organizationId)) return null;
       const row = fixtureCheckpoint.safeParse(checkpoint).data;
       if (!row || !isDeepStrictEqual(scope, row.purchase)) return null;
-      const { claim, details, grants, offsets } = row;
-      const rules = new Map(details.map((item) => [item.ruleId, item]));
+      postings.push(row);
+    }
+    return this.restoreRows(db, postings);
+  }
+
+  private static restoreRows(
+    db: ReversalReader,
+    postings: FixtureCheckpoint[],
+    excluded: ExcludedCheckpoint[] = [],
+  ): PurchasePostingFixtureStore | null {
+    if (!postings.length && !excluded.length) return null;
+    const store = new PurchasePostingFixtureStore(db);
+    const seen = new Set<string>();
+    let posted = 0;
+    let skipped = 0;
+    while (posted < postings.length || skipped < excluded.length) {
+      const row =
+        excluded[skipped]?.afterPostings === posted ? excluded[skipped++] : postings[posted++];
+      // An exclusion cannot precede a posting already consumed or follow a missing one.
+      if (!row) return null;
+      const { purchase: scope, claim } = row;
+      const { organizationId, orderId, settlementId } = scope;
       if (
+        !canAccessPurchaseReservation(organizationId) ||
         claim.organizationId !== organizationId ||
         claim.payerOrganizationId !== organizationId ||
-        claim.settlementId !== settlementId
+        claim.settlementId !== settlementId ||
+        !uniquePosting(row, seen)
       )
         return null;
 
-      if (!uniquePosting(row, seen)) return null;
-      const seed = PurchaseReversalSimulation.restore(
-        db,
-        scope,
-        grants,
-        offsets,
-        details,
-        row.compensationRef,
-      );
-      if (!seed) return null;
-      store.retain(scope, rules, true, seed);
+      const origin = 'evidence' in row ? row.evidence.orderOrigin : row.orderOrigin;
+      if ('evidence' in row) {
+        const rules = frozenRules(scope, row.evidence);
+        if (!rules) return null;
+        store.retain(scope, rules, false, null);
+        store.rememberExclusion(row);
+      } else {
+        const { details, grants, offsets } = row;
+        const rules = new Map(details.map((item) => [item.ruleId, item]));
+        const seed = PurchaseReversalSimulation.restore(
+          db,
+          scope,
+          grants,
+          offsets,
+          details,
+          row.compensationRef,
+        );
+        if (!seed) return null;
+        store.retain(scope, rules, true, seed);
+      }
       store.completions.set(JSON.stringify([organizationId, settlementId]), {
         orderId,
         claim,
-        ...(row.orderOrigin && { orderOrigin: row.orderOrigin }),
+        ...(origin && { orderOrigin: origin }),
       });
     }
     return store;
@@ -802,10 +976,14 @@ export class PurchasePostingFixtureStore {
         order = this.orders.get(key);
         if (order && order.settlementId !== settlementId) return null;
         if (!order?.posted) {
-          this.reversedSettlements.add(settlementKey(organizationId, orderId, settlementId));
           // Block stale credit, but never acknowledge grants without their
           // original posting. Recovery must restore it before compensating.
-          return snapshot.grants.length === 0 ? 0 : null;
+          const purchaseKey = settlementKey(organizationId, orderId, settlementId);
+          const missing =
+            snapshot.grants.length > 0 ||
+            this.reversedSettlements.get(purchaseKey) === 'MISSING_POSTING';
+          this.reversedSettlements.set(purchaseKey, missing ? 'MISSING_POSTING' : 'BEFORE_AWARD');
+          return missing ? null : 0;
         }
       }
 
@@ -824,12 +1002,13 @@ export class PurchasePostingFixtureStore {
 
   async complete(
     scope: Scope,
-    claim: SettlementClaim,
+    inputClaim: SettlementClaim,
     readFixture: ReadFixture,
     readReversal: ReadReversal,
   ): Promise<number | typeof noRule | null> {
     const authorized = authorizedScope(scope);
-    if (!authorized) return null;
+    const claim = settlementClaim.safeParse(inputClaim).data;
+    if (!authorized || !claim) return null;
     const { organizationId, orderId, userId } = authorized;
     if (claim.organizationId !== organizationId || claim.payerOrganizationId !== organizationId)
       return null;
@@ -841,6 +1020,11 @@ export class PurchasePostingFixtureStore {
     // A fully reversed order can no longer pass reservation. Only a posting
     // verified against this exact completion may take the reconciliation path.
     const route = (): 'VERIFY' | Reversal | null => {
+      if (
+        this.reversedSettlements.get(settlementKey(organizationId, orderId, settlementId)) ===
+        'MISSING_POSTING'
+      )
+        return null;
       const original = this.completions.get(key);
       if (original && (original.orderId !== orderId || !isDeepStrictEqual(original.claim, claim)))
         return null;
@@ -862,30 +1046,29 @@ export class PurchasePostingFixtureStore {
       // Another delivery may have posted or reversed during the owner read.
       target = route();
       if (target === 'VERIFY') {
-        // Only a committed, empty evaluation can end replay without a posting.
-        // Conflicting evidence for an existing reservation must stay pending.
-        if (!evidence.decision.eligible) {
-          const evaluation = noRuleEvidence.safeParse(evidence).data?.evaluation;
-          if (
-            !evaluation ||
-            evaluation.organizationId !== organizationId ||
-            evaluation.subjectUserId !== userId ||
-            evaluation.sourceReference !== orderId ||
-            this.orders.has(orderKey) ||
-            this.completions.has(key)
-          )
-            return null;
-          return noRule;
-        }
+        const frozen = frozenEvidence.safeParse(evidence).data;
+        if (!frozen) return null;
         const original = this.completions.get(key);
-        if (original && !isDeepStrictEqual(original.orderOrigin, evidence.orderOrigin)) return null;
-        const added = this.record(authorized, evidence, readReversal);
-        if (added !== null && added > 0)
-          this.completions.set(key, {
-            orderId,
-            claim: { ...claim },
-            ...(evidence.orderOrigin && { orderOrigin: { ...evidence.orderOrigin } }),
+        if (original && !isDeepStrictEqual(original.orderOrigin, frozen.orderOrigin)) return null;
+        const added = this.recordFrozen(purchase, frozen, readReversal);
+        if (added === null || original) return added;
+        const order = this.orders.get(orderKey);
+        if (!order || (order.posted && added === 0)) return added;
+        this.completions.set(key, {
+          orderId,
+          claim: { ...claim },
+          ...(frozen.orderOrigin && { orderOrigin: frozen.orderOrigin }),
+        });
+        if (!order.posted) {
+          const row = excludedCheckpoint.parse({
+            purchase,
+            claim,
+            afterPostings: this.postedIdsByTenant.get(organizationId)?.length ?? 0,
+            status: frozen.decision.eligible ? 'REVERSED_BEFORE_AWARD' : 'NO_ELIGIBLE_RULE',
+            evidence: frozen,
           });
+          this.rememberExclusion(row);
+        }
         return added;
       }
     }
@@ -898,56 +1081,72 @@ export class PurchasePostingFixtureStore {
    * Validation, replay comparison and insertion form one synchronous step. */
   record(scope: Scope, evidence: unknown, readReversal: ReadReversal): number | null {
     const authorized = authorizedScope(scope);
-    if (!authorized) return null;
-    const { organizationId, userId, orderId } = authorized;
     const parsed = evidenceSchema.safeParse(evidence);
-    if (!parsed.success) return null;
-    const { decision, evaluation, details, settlementId } = parsed.data;
-    if (
-      evaluation.organizationId !== organizationId ||
-      evaluation.subjectUserId !== userId ||
-      evaluation.sourceReference !== orderId ||
-      decision.source.organizationId !== organizationId ||
-      decision.userId !== userId ||
-      decision.source.sourceReference !== orderId
-    )
-      return null;
+    if (!authorized || !parsed.success) return null;
+    const purchase = { ...authorized, settlementId: parsed.data.settlementId };
+    const added = this.recordFrozen(purchase, parsed.data, readReversal);
+    return typeof added === 'number' ? added : null;
+  }
 
-    const rules = new Map(details.map((row) => [row.ruleId, row]));
-    const frozen = new Set(evaluation.ruleIds);
-    if (
-      frozen.size !== evaluation.ruleIds.length ||
-      frozen.size !== rules.size ||
-      rules.size !== details.length ||
-      details.some((row) => !frozen.has(row.ruleId)) ||
-      !matches(rules, decision.candidates)
-    )
-      return null;
+  private rememberExclusion(row: ExcludedCheckpoint): void {
+    const { organizationId, userId, orderId } = row.purchase;
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    if (!order || order.posted || order.userId !== userId || order.outcomePosition !== undefined)
+      throw new Error('Invalid purchase exclusion');
+    // A standalone reversal check has no verified settlement claim. Only
+    // index a non-award once we can also preserve its place across restart.
+    order.outcomePosition = this.appendOutcome(buyerKey(organizationId, userId), orderId);
+    const excluded = this.excludedByTenant.get(organizationId) ?? [];
+    excluded.push(row);
+    this.excludedByTenant.set(organizationId, excluded);
+  }
 
-    const state = postingState({ ...authorized, settlementId }, readReversal);
-    if (!state) return null;
-    const posted =
-      state === 'CLEAR' &&
-      !this.reversedSettlements.has(settlementKey(organizationId, orderId, settlementId));
+  private appendOutcome(buyer: string, orderId: string): number {
+    const ids = this.outcomeIdsByBuyer.get(buyer) ?? [];
+    const position = ids.length;
+    ids.push(orderId);
+    this.outcomeIdsByBuyer.set(buyer, ids);
+    return position;
+  }
+
+  private recordFrozen(
+    purchase: Purchase,
+    evidence: z.infer<typeof frozenEvidence>,
+    readReversal: ReadReversal,
+  ): number | typeof noRule | null {
+    const { organizationId, orderId, settlementId, userId } = purchase;
+    const { decision, details } = evidence;
+    const rules = frozenRules(purchase, evidence);
+    if (!rules) return null;
     const key = JSON.stringify([organizationId, orderId]);
     const prior = this.orders.get(key);
-    if (prior) {
-      if (
-        prior.userId !== userId ||
+    if (
+      prior &&
+      (prior.userId !== userId ||
         prior.settlementId !== settlementId ||
-        !matches(prior.rules, details) ||
-        (!prior.posted && posted)
-      )
-        return null;
-      return 0;
+        !matches(prior.rules, details))
+    )
+      return null;
+    if (!decision.eligible) {
+      if (!prior) this.retain(purchase, rules, false, null);
+      return noRule;
     }
+
+    const state = postingState(purchase, readReversal);
+    if (!state) return null;
+    const retained = this.reversedSettlements.get(
+      settlementKey(organizationId, orderId, settlementId),
+    );
+    if (retained === 'MISSING_POSTING') return 0;
+    const posted = state === 'CLEAR' && !retained;
+    if (prior) return !prior.posted && posted ? null : 0;
     // Generate simulated identities once, from the validated frozen rows.
     // Never reconstruct the opening balance from a later reversal snapshot.
     let reversal: PurchaseReversalSimulation | null = null;
     if (posted && this.reversalDb) {
       reversal = PurchaseReversalSimulation.seed(
         this.reversalDb,
-        { ...authorized, settlementId },
+        purchase,
         details.map(({ ruleId, points }) => ({
           id: `${ID_PREFIXES.reward}_${ulid()}`,
           ruleId,
@@ -956,7 +1155,7 @@ export class PurchasePostingFixtureStore {
       );
       if (!reversal) return null;
     }
-    this.retain({ ...authorized, settlementId }, rules, posted, reversal);
+    this.retain(purchase, rules, posted, reversal);
     if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
   }
@@ -972,8 +1171,8 @@ export class PurchasePostingFixtureStore {
     // Remember reversal-first delivery so stale clearance cannot reopen it.
     let position: PostingPosition | undefined;
     let posting: ReturnType<typeof trackPosting> | null = null;
+    const buyer = buyerKey(organizationId, userId);
     if (reversal) {
-      const buyer = buyerKey(organizationId, userId);
       const postings = this.postingsByBuyer.get(buyer) ?? { ids: [], compensated: [] };
       const tenantIds = this.postedIdsByTenant.get(organizationId) ?? [];
       const buyerPosition = postings.ids.length;
@@ -988,7 +1187,15 @@ export class PurchasePostingFixtureStore {
         if (compensated[index] !== buyerPosition) compensated.splice(index, 0, buyerPosition);
       });
     }
-    this.orders.set(key, { userId, settlementId, rules, posted, posting, position });
+    this.orders.set(key, {
+      userId,
+      settlementId,
+      rules,
+      posted,
+      posting,
+      position,
+      outcomePosition: reversal ? this.appendOutcome(buyer, orderId) : undefined,
+    });
   }
 }
 
@@ -1039,6 +1246,10 @@ export class PurchasePostingSimulation {
 
   myHistory(input: unknown): PersonalPurchaseHistory {
     return this.store.myHistory(input);
+  }
+
+  myOutcomeHistory(input: unknown): PersonalPurchaseOutcomePage {
+    return this.store.myOutcomeHistory(input);
   }
 
   reversal(scope: Purchase): Reversal | null {
@@ -1186,7 +1397,7 @@ function reservationReader(
       return null;
     const key = JSON.stringify([organizationId, orderId]);
     const saved =
-      settlement && store.checkpoint({ ...scope, settlementId: settlement.settlementId });
+      settlement && store.originalEvaluation({ ...scope, settlementId: settlement.settlementId });
     // The verified settlement and scope bind every other field of the strict
     // order payload. Compare the original completion timestamp verbatim too.
     if (
@@ -1234,7 +1445,9 @@ function reservationReader(
         userId,
         eventId: saved.orderOrigin.eventId,
         payload: event.payload,
-        decision: { eligible: true, source: sourceKey, userId, candidates: saved.details } as const,
+        decision: saved.details.length
+          ? ({ eligible: true, source: sourceKey, userId, candidates: saved.details } as const)
+          : ({ eligible: false, reason: 'NO_ELIGIBLE_RULE' } as const),
       });
     if (
       !original ||
@@ -1253,10 +1466,7 @@ function reservationReader(
       return null;
     return {
       settlementId: event.payload.settlementId,
-      ...(settlement &&
-        original.decision.eligible && {
-          orderOrigin: { eventId, completedAt: event.payload.completedAt },
-        }),
+      ...(settlement && { orderOrigin: { eventId, completedAt: event.payload.completedAt } }),
       decision: original.decision,
       evaluation,
       details: frozen.details,

@@ -48,10 +48,12 @@ import {
   type PersonalPurchaseBreakdown,
   type PersonalPurchaseHistory,
   personalPurchaseHistoryRequest,
+  type PersonalPurchaseOutcomePage,
   type PersonalPurchaseStatement,
   purchaseBreakdownRequest,
   purchaseHistoryDefaultLimit,
   purchaseHistoryMaxLimit,
+  purchaseHistoryRequest,
   purchaseStatementRequest,
   purchaseStatementRoles,
 } from './purchase-posting-simulation';
@@ -341,6 +343,41 @@ const purchasePointSchema = {
   required: Object.keys(purchasePointFields),
   properties: purchasePointFields,
 };
+const purchasePageFields = {
+  cursor: { type: 'string', description: 'Last order ID from this buyer’s page (ORD_…)' },
+  limit: {
+    type: 'integer',
+    minimum: 1,
+    maximum: purchaseHistoryMaxLimit,
+    default: purchaseHistoryDefaultLimit,
+  },
+};
+const purchaseOutcomeVariants = [
+  ...(['NO_ELIGIBLE_RULE', 'REVERSED_BEFORE_AWARD'] as const).map((status) => ({
+    type: 'object',
+    additionalProperties: false,
+    required: ['status', 'eligible', 'addedPoints'],
+    properties: {
+      status: { type: 'string', enum: [status] },
+      eligible: { type: 'boolean', enum: [status === 'REVERSED_BEFORE_AWARD'] },
+      addedPoints: { type: 'string', enum: ['0'] },
+    },
+  })),
+  ...(['POSTED', 'COMPENSATED'] as const).map((status) => ({
+    type: 'object',
+    additionalProperties: false,
+    required: ['status', 'eligible', 'grantCount', ...Object.keys(purchasePointFields)],
+    properties: {
+      status: { type: 'string', enum: [status] },
+      eligible: { type: 'boolean', enum: [true] },
+      grantCount: { type: 'integer', minimum: 1 },
+      ...purchasePointFields,
+      ...(status === 'COMPENSATED' && {
+        receiptRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+      }),
+    },
+  })),
+];
 const purchaseLookupsRequest = z.strictObject({ orderIds: purchaseLookupIdsSchema });
 const purchaseLookupBatchRequest = z.union([
   purchaseLookupsRequest,
@@ -1344,6 +1381,54 @@ export class RewardController {
     };
   }
 
+  @Post('me/purchase/outcomes')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s purchase reward outcomes in first recorded order',
+    description:
+      'Read only. Requires parts, rewards and a fixture. Eligibility reflects the frozen source evaluation. Unconfirmed orders are absent and remain unknown. Confirmed offsets update the original row. No spendable credit. Pass nextCursor as cursor to resume after that order.',
+  })
+  @ApiBody({
+    schema: { type: 'object', additionalProperties: false, properties: purchasePageFields },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid body, unexpected query or cursor outside this history.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'items'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        nextCursor: purchaseStatementBody.properties.orderId,
+        items: {
+          type: 'array',
+          maxItems: purchaseHistoryMaxLimit,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['orderId', 'outcome'],
+            properties: {
+              ...purchaseStatementBody.properties,
+              outcome: { oneOf: purchaseOutcomeVariants },
+            },
+          },
+        },
+      },
+    },
+  })
+  myPurchaseOutcomeHistory(
+    @Body(zodPipe(purchaseHistoryRequest)) body: z.infer<typeof purchaseHistoryRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE' } & PersonalPurchaseOutcomePage {
+    return { source: 'FIXTURE', ...this.rewards.myPurchaseOutcomeHistory(body) };
+  }
+
   @Post('me/purchase/history')
   @HttpCode(200)
   @Roles(...purchaseStatementRoles)
@@ -1359,7 +1444,7 @@ export class RewardController {
       type: 'object',
       additionalProperties: false,
       properties: {
-        cursor: { type: 'string', description: 'Last order ID from this buyer’s page (ORD_…)' },
+        ...purchasePageFields,
         compensatedOnly: {
           type: 'boolean',
           default: false,
@@ -1372,12 +1457,6 @@ export class RewardController {
           default: 'asc',
           description:
             'Use desc for newest postings first. Keep the same direction when following nextCursor.',
-        },
-        limit: {
-          type: 'integer',
-          minimum: 1,
-          maximum: purchaseHistoryMaxLimit,
-          default: purchaseHistoryDefaultLimit,
         },
       },
     },
