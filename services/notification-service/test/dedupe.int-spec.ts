@@ -196,12 +196,11 @@ describe('semantic deduplication against PostgreSQL', () => {
       });
     }
     const seller = await rowsFor(w.prisma, supplier);
-    const supplierAttempts = ruleKey === 'order.settlement-failed' ? 2 : 0;
-    expect(seller.dedupe).toHaveLength(supplierAttempts);
-    expect(seller.intents).toHaveLength(supplierAttempts);
+    expect(seller.dedupe).toHaveLength(2);
+    expect(seller.intents).toHaveLength(2);
     for (const intent of seller.intents) {
       expect(intent).toMatchObject({
-        ruleKey: 'order.settlement-failed-supplier',
+        ruleKey: ruleKey + '-supplier',
         contextData: { orderId: first.aggregateId },
       });
     }
@@ -209,7 +208,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect(seller.inApp).toHaveLength(0);
   });
 
-  it('delivers receipt, completion and unconfirmed settlement once per party across retries', async () => {
+  it('delivers receipt, completion and settlement notices once per party across retries', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -224,8 +223,9 @@ describe('semantic deduplication against PostgreSQL', () => {
     const receipt = orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     const completed = orderCompleted(receipt);
     const other = orderCompleted(orderFulfilled(buyer, supplier));
+    const started = orderSettlementStarted(buyer, supplier);
     const failed = orderSettlementFailed(buyer, supplier);
-    const events = [receipt, completed, other, failed];
+    const events = [receipt, completed, other, started, failed];
     const topic = SOURCE_TOPICS.marketplace;
     await expect(
       deliver(current, { ...completed, tenantId: supplier }, topic),
@@ -284,6 +284,7 @@ describe('semantic deduplication against PostgreSQL', () => {
       { ruleKey: 'order.receipt-confirmed-supplier', subjectId: receipt.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: completed.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: other.aggregateId },
+      { ruleKey: 'order.settlement-started-supplier', subjectId: started.aggregateId },
       { ruleKey: 'order.settlement-failed-supplier', subjectId: failed.aggregateId },
     ];
     expect(supplierRows.intents).toHaveLength(supplierNotices.length);
@@ -330,6 +331,10 @@ describe('semantic deduplication against PostgreSQL', () => {
           expect.objectContaining({
             ruleKey: 'order.receipt-confirmed',
             subjectId: receipt.aggregateId,
+          }),
+          expect.objectContaining({
+            ruleKey: 'order.settlement-started',
+            subjectId: started.aggregateId,
           }),
           expect.objectContaining({
             ruleKey: 'order.settlement-failed',

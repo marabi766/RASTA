@@ -107,6 +107,7 @@ describe('in-app deployment scope', () => {
         'order.failed',
         'order.failed-supplier',
         'order.settlement-started',
+        'order.settlement-started-supplier',
         'order.settlement-failed',
         'order.settlement-failed-supplier',
         'order.disputed',
@@ -171,6 +172,8 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.fulfilled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-started' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-started' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-started-supplier' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-started-supplier' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-failed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-failed-supplier' },
@@ -183,6 +186,7 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved-supplier' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved-supplier' },
+      { ...actor, id: 'NTN_24', ruleKey: 'order.settlement-started-supplier' },
       { ...actor, id: 'NTN_23', ruleKey: 'order.settlement-failed-supplier' },
       { ...actor, id: 'NTN_22', ruleKey: 'order.funds-held-supplier' },
       { ...actor, id: 'NTN_21', ruleKey: 'order.completed-supplier' },
@@ -216,7 +220,7 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    const visibleCount = 23;
+    const visibleCount = 24;
     expect(await listPage({ actor, now, limit: visibleCount })).toEqual({
       rows: rows.slice(-visibleCount),
       hasMore: false,
@@ -278,6 +282,12 @@ describe('in-app deployment scope', () => {
       await listPage({ actor, now, limit: 1, ruleKey: 'order.settlement-failed-supplier' }),
     ).toEqual({
       rows: [{ ...actor, id: 'NTN_23', ruleKey: 'order.settlement-failed-supplier' }],
+      hasMore: false,
+    });
+    expect(
+      await listPage({ actor, now, limit: 1, ruleKey: 'order.settlement-started-supplier' }),
+    ).toEqual({
+      rows: [{ ...actor, id: 'NTN_24', ruleKey: 'order.settlement-started-supplier' }],
       hasMore: false,
     });
     expect(await unreadCount(actor, visibleCount + 1)).toBe(visibleCount);

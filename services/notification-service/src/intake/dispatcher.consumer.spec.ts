@@ -59,6 +59,7 @@ import {
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
+  ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
@@ -551,7 +552,12 @@ describe('DispatcherConsumer.handle', () => {
     const start = orderSettlementStarted(buyer, supplier);
     const started = {
       ...start,
-      payload: { ...start.payload, refusalReason: 'PRIVATE-REFUSAL' },
+      payload: {
+        ...start.payload,
+        refusalReason: 'PRIVATE-REFUSAL',
+        settlementId: 'PRIVATE-SETTLEMENT',
+        recipientOrganizationId: 'ORG-FOREIGN',
+      },
     };
     const settlement = {
       ...failure,
@@ -1118,8 +1124,9 @@ describe('DispatcherConsumer.handle', () => {
       expect(replay.dedupeKey).toBe(legacy.dedupeKey);
     });
 
-    const failedOrders = [
+    const failureAndSettlementReceipts = [
       { record: failure, ruleKey: 'order.failed-supplier' },
+      { record: started, ruleKey: 'order.settlement-started-supplier' },
       { record: settlement, ruleKey: 'order.settlement-failed-supplier' },
     ];
 
@@ -1128,7 +1135,7 @@ describe('DispatcherConsumer.handle', () => {
       { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
-      ...failedOrders,
+      ...failureAndSettlementReceipts,
     ])(
       'finishes a failed $ruleKey write on replay and restores buyer scope',
       async ({ record, ruleKey }) => {
@@ -1165,6 +1172,7 @@ describe('DispatcherConsumer.handle', () => {
       failure,
       receipt,
       completion,
+      started,
       settlement,
       orderCancelled(event),
       orderDisputes[0]!.makeEvent(buyer, supplier),
@@ -1175,6 +1183,7 @@ describe('DispatcherConsumer.handle', () => {
       for (const context of [
         { ...marketplaceContext, organizationId: supplier },
         { ...marketplaceContext, callerService: 'economic-service' },
+        { ...marketplaceContext, authType: 'USER' as const },
         { ...marketplaceContext, roles: [] },
       ]) {
         await expect(
@@ -1741,38 +1750,53 @@ describe('DispatcherConsumer.handle', () => {
       }
     });
 
-    it('announces only the start of an attempt with a private buyer order link', async () => {
+    it('announces only a settlement attempt to both parties with private order links', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(started, marketplace);
-      const intent = ingest.mock.calls[0]![0];
-      expect(intent).toMatchObject({
-        organizationId: buyer,
-        ruleKey: 'order.settlement-started',
-        subjectType: 'Order',
-        subjectId: started.aggregateId,
-        severity: 'INFO',
-      });
-      expect(intent.contextData).toEqual({ orderId: started.aggregateId });
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ORDER_SETTLEMENT_STARTED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject({
-        title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
-        body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
-        actionPath: '/orders/' + started.aggregateId,
-      });
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
-        { input: started.payload },
+      await runWithContext(marketplaceContext, () =>
+        consumer.handle(started, { ...marketplace, key: started.aggregateId }),
       );
-    });
-
-    it('refuses an unknown settlement start version', async () => {
-      const { consumer, ingest } = setup();
-      await expect(
-        consumer.handle({ ...started, eventVersion: 2 }, marketplace),
-      ).rejects.toBeInstanceOf(PoisonEventError);
-      expect(ingest).not.toHaveBeenCalled();
+      expect(ingest).toHaveBeenCalledTimes(2);
+      const [buyerIntent] = ingest.mock.calls[0]!;
+      const [supplierIntent] = ingest.mock.calls[1]!;
+      expect(buyerIntent).toMatchObject({
+        organizationId: buyer,
+        sourceEventId: started.eventId,
+        ruleKey: 'order.settlement-started',
+      });
+      expect(supplierIntent).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: started.eventId + ':order.settlement-started-supplier',
+        ruleKey: 'order.settlement-started-supplier',
+      });
+      for (const [intent, rule, otherParty] of [
+        [buyerIntent, ORDER_SETTLEMENT_STARTED_RULE, supplier],
+        [supplierIntent, ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE, buyer],
+      ] as const) {
+        expect(intent).toMatchObject({
+          subjectType: 'Order',
+          subjectId: started.aggregateId,
+          sourceTopic: marketplace.topic,
+          sourceStreamSeq: BigInt(started.streamSeq!),
+          severity: 'INFO',
+        });
+        expect(intent.contextData).toEqual({ orderId: started.aggregateId });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(rule.template, intent.contextData);
+        expect(notice).toEqual({
+          title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
+          body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
+          actionPath: '/orders/' + started.aggregateId,
+        });
+        expectNotDisclosed(
+          [
+            { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+            notice,
+            logger.lines,
+          ],
+          ['PRIVATE-REFUSAL', 'PRIVATE-SETTLEMENT', 'ORG-FOREIGN', otherParty, '918273645', 'IRR'],
+          { input: started.payload },
+        );
+      }
     });
 
     const settlementNotice = {
@@ -1857,26 +1881,20 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('deduplicates legacy settlement starts by startedAt', async () => {
+    it('keys both settlement starts by attempt even when timestamps repeat', async () => {
       const { consumer, ingest } = setup();
-      const { streamSeq: _seq, streamKey: _key, ...legacy } = started;
-      await consumer.handle(legacy, marketplace);
-      await consumer.handle({ ...legacy, eventId: ulid() }, retry);
-      await consumer.handle(
-        {
-          ...legacy,
-          eventId: ulid(),
-          payload: { ...legacy.payload, startedAt: '2026-09-17T06:01:00.000Z' },
-        },
-        marketplace,
-      );
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(started, marketplace);
+        await consumer.handle({ ...started, eventId: ulid() }, retry);
+        await consumer.handle({ ...started, eventId: ulid(), streamSeq: 3 }, marketplace);
+      });
       const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
-      expect(keys).toHaveLength(3);
-      expect(keys[1]).toBe(keys[0]);
-      expect(keys[2]).not.toBe(keys[0]);
+      expect(keys).toHaveLength(6);
+      expect(keys.slice(2, 4)).toEqual(keys.slice(0, 2));
+      expect(new Set(keys).size).toBe(4);
     });
 
-    it.each(failedOrders)(
+    it.each(failureAndSettlementReceipts)(
       'requires a verified order stream for $ruleKey before either write',
       async ({ record, ruleKey }) => {
         const { consumer, ingest } = setup();

@@ -208,6 +208,7 @@ const supplierOrders = [
   'order.dispute-resolved-supplier',
   'order.receipt-confirmed-supplier',
   'order.completed-supplier',
+  'order.settlement-started-supplier',
   'order.settlement-failed-supplier',
 ];
 it.each(supplierOrders)('keeps %s consent separate and in-app only', async (ruleKey) => {
