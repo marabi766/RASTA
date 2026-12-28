@@ -45,6 +45,7 @@ import { readShipmentOrder, shipmentOrderTag } from '@/app/orders/[id]/OrderDeta
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
 import {
   InventoryScreen,
+  WAREHOUSE_LIST_SCOPE,
   warehousePosition,
   type InventoryQuery,
   type InventorySelection,
@@ -374,6 +375,7 @@ async function inventoryOverview(
   // to earn a refusal the person cannot act on.
   // A malformed or repeated product must never open unrelated stock.
   const warehouse = !invalidProduct && isWarehouseId(chosen) ? chosen : undefined;
+  const discovery = warehousePosition(WAREHOUSE_LIST_SCOPE, params.wcursor, params.whistory);
   const stock =
     productId === undefined ? warehousePosition(warehouse, params.cursor, params.history) : {};
   const movements = warehousePosition(warehouse, params.mcursor, params.mhistory);
@@ -381,7 +383,8 @@ async function inventoryOverview(
     warehouse,
     productId: invalidProduct ? undefined : productId,
     stockFocus,
-    warehouseCursor: one(params.wcursor),
+    warehouseCursor: discovery.cursor,
+    warehouseHistory: discovery.history,
     cursor: stock.cursor,
     stockHistory: stock.history,
     movementCursor: movements.cursor,
