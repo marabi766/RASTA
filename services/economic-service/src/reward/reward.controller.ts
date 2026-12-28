@@ -61,6 +61,7 @@ import {
   type PurchaseLookup,
   type PurchaseReversalLookup,
   type PurchaseReversals,
+  type PostedPurchaseReversals,
   type UnpostedPurchaseReversals,
   type PurchaseSummary,
   RewardService,
@@ -196,7 +197,7 @@ const purchasePointSchema = {
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 const reversalLookupQuery = z.strictObject({ includeUnposted: z.literal('true').optional() });
-const unpostedReversalsQuery = z.strictObject({
+const reversalPageQuery = z.strictObject({
   limit: numberInput(z.number().int().min(1).max(MAX_PURCHASE_REVERSALS)).prefault(
     MAX_PURCHASE_REVERSALS,
   ),
@@ -237,6 +238,92 @@ const appliedReversalSchema = {
     status: { type: 'string', enum: ['APPLIED', 'PARTIALLY_APPLIED'] },
   },
 };
+
+const reversalGrantsSchema = {
+  type: 'array',
+  minItems: 1,
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['grantId', 'points', 'compensationPoints'],
+    properties: {
+      grantId: { type: 'string' },
+      points: { type: 'integer', minimum: 1 },
+      compensationPoints: {
+        type: 'integer',
+        maximum: -1,
+        nullable: true,
+        description: 'Stored signed points for this grant. Null if no offset is recorded.',
+      },
+    },
+  },
+};
+
+const reversalPageLimit = {
+  name: 'limit',
+  required: false,
+  schema: {
+    type: 'integer',
+    minimum: 1,
+    maximum: MAX_PURCHASE_REVERSALS,
+    default: MAX_PURCHASE_REVERSALS,
+  },
+};
+const reversalPageCursor = {
+  name: 'cursor',
+  required: false,
+  description: 'Opaque nextCursor from the previous page for this owner.',
+};
+
+function reversalPageResponse(view: 'posted' | 'unposted'): ApiResponseOptions {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          maxItems: MAX_PURCHASE_REVERSALS,
+          items:
+            view === 'posted'
+              ? {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['grantId', 'reversal', 'grants'],
+                  properties: {
+                    grantId: {
+                      type: 'string',
+                      description: 'Newest posted grant for purchase detail.',
+                    },
+                    reversal: appliedReversalSchema,
+                    grants: reversalGrantsSchema,
+                  },
+                }
+              : {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['evaluatedAt', 'evaluationRef', 'grantId', 'evaluation', 'reversal'],
+                  properties: {
+                    evaluatedAt: { type: 'string', format: 'date-time' },
+                    evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+                    grantId: {
+                      type: 'string',
+                      nullable: true,
+                      description: 'Always null before posting.',
+                    },
+                    evaluation: { type: 'string', enum: ['EVALUATED'] },
+                    reversal: appliedReversalSchema,
+                  },
+                },
+        },
+        nextCursor: { type: 'string' },
+      },
+    },
+  };
+}
 
 /**
  * The reward API (docs/06 § 6.10, docs/10 § 10.8).
@@ -858,59 +945,37 @@ export class RewardController {
     description:
       'One entry per verified reservation, newest evaluation first. Send evaluatedAt and evaluationRef together to the purchase lookup for current detail. No points are awarded or deducted by this read.',
   })
-  @ApiQuery({
-    name: 'limit',
-    required: false,
-    schema: {
-      type: 'integer',
-      minimum: 1,
-      maximum: MAX_PURCHASE_REVERSALS,
-      default: MAX_PURCHASE_REVERSALS,
-    },
-  })
-  @ApiQuery({
-    name: 'cursor',
-    required: false,
-    description: 'Opaque nextCursor from the previous page for this owner.',
-  })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['organizationId', 'userId', 'items'],
-      properties: {
-        organizationId: { type: 'string' },
-        userId: { type: 'string' },
-        items: {
-          type: 'array',
-          maxItems: MAX_PURCHASE_REVERSALS,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['evaluatedAt', 'evaluationRef', 'grantId', 'evaluation', 'reversal'],
-            properties: {
-              evaluatedAt: { type: 'string', format: 'date-time' },
-              evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-              grantId: {
-                type: 'string',
-                nullable: true,
-                description: 'Always null before posting.',
-              },
-              evaluation: { type: 'string', enum: ['EVALUATED'] },
-              reversal: appliedReversalSchema,
-            },
-          },
-        },
-        nextCursor: { type: 'string' },
-      },
-    },
-  })
+  @ApiQuery(reversalPageLimit)
+  @ApiQuery(reversalPageCursor)
+  @ApiOkResponse(reversalPageResponse('unposted'))
   @ApiBadRequestResponse({ description: 'Invalid limit, cursor or unexpected query fields.' })
   async listUnpostedPurchaseReversals(
-    @Query(zodPipe(unpostedReversalsQuery)) query: z.infer<typeof unpostedReversalsQuery>,
+    @Query(zodPipe(reversalPageQuery)) query: z.infer<typeof reversalPageQuery>,
   ): Promise<UnpostedPurchaseReversals> {
     this.assertAccess();
     const result = await this.rewards.listUnpostedPurchaseReversals(query.limit, query.cursor);
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Get('me/purchase/reversals/posted')
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'List my applied purchase refunds with posted reward grants',
+    description:
+      'One purchase per entry, newest evaluation first. Use grantId for purchase detail. Includes partial refunds without a points offset. This read never awards or deducts points.',
+  })
+  @ApiQuery(reversalPageLimit)
+  @ApiQuery(reversalPageCursor)
+  @ApiOkResponse(reversalPageResponse('posted'))
+  @ApiBadRequestResponse({ description: 'Invalid limit, cursor or unexpected query fields.' })
+  async listPostedPurchaseReversals(
+    @Query(zodPipe(reversalPageQuery)) query: z.infer<typeof reversalPageQuery>,
+  ): Promise<PostedPurchaseReversals> {
+    this.assertAccess();
+    const result = await this.rewards.listPostedPurchaseReversals(query.limit, query.cursor);
     assertOwnRewardRows([result]);
     return result;
   }
@@ -957,25 +1022,7 @@ export class RewardController {
           description: 'Only for a verified unposted reservation with includeUnposted=true.',
         },
         reversal: appliedReversalSchema,
-        grants: {
-          type: 'array',
-          minItems: 1,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['grantId', 'points', 'compensationPoints'],
-            properties: {
-              grantId: { type: 'string' },
-              points: { type: 'integer', minimum: 1 },
-              compensationPoints: {
-                type: 'integer',
-                maximum: -1,
-                nullable: true,
-                description: 'Stored signed points for this grant. Null if no offset is recorded.',
-              },
-            },
-          },
-        },
+        grants: reversalGrantsSchema,
       },
     },
   })

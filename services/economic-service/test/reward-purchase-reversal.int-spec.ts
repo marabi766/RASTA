@@ -11,6 +11,7 @@ import {
   readAppliedPurchaseReversals,
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
+  readOwnedPostedReversals,
   readOwnedReservationReversals,
   readPendingPurchaseReversalCases,
   readPurchaseReversal,
@@ -803,6 +804,10 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         organization_id, rule_id, trigger_event, source_reference, points, false, 0, 'IRR', 'member-a', ${at}, ${at}, period_key
       FROM pg_temp.reward_purchase_reservation_detail WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
     }
+    // The temporary evaluation table has no timestamp default.
+    await tx.$executeRaw`UPDATE pg_temp.reward_source_evaluation SET evaluated_at = ${at}
+      WHERE organization_id = ${buyer} AND source_reference = ${orderId}
+        AND trigger_event = 'ORDER_COMPLETED' AND subject_user_id = 'member-a'`;
     const lookup =
       (includeUnposted: boolean) =>
       (
@@ -820,6 +825,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       first,
       last,
       grants,
+      evaluatedAt: at,
+      page: (
+        userId = 'member-a',
+        organizationId = buyer,
+      ): ReturnType<typeof readOwnedPostedReversals> =>
+        asActor({ organizationId, userId, subject: 'buyer-subject' }, () =>
+          readOwnedPostedReversals(tx, 1, Prisma.empty),
+        ),
       read: lookup(false),
       readWithReservation: lookup(true),
     };
@@ -868,12 +881,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('lists applied siblings once and withholds the purchase on incomplete or foreign evidence', async () => {
     await check('SETTLED', async (tx) => {
-      const { orderId, transactionId, settlementId, last, readWithReservation } =
+      const { orderId, transactionId, settlementId, last, readWithReservation, evaluatedAt, page } =
         await seedReversalLookup(tx, { postGrants: false });
-      const evaluatedAt = new Date('2026-03-01T00:00:00Z');
-      // The temporary evaluation table has no timestamp default.
-      await tx.$executeRaw`UPDATE pg_temp.reward_source_evaluation SET evaluated_at = ${evaluatedAt}
-        WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
       await seedUnappliedCases(tx, transactionId, settlementId);
       await applied(tx, 1n, 0n, { transactionId, settlementId, reversalId: last });
       const read = (): ReturnType<typeof readOwnedReservationReversals> =>
@@ -884,6 +893,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };
       const expected = [{ sourceReference: orderId, evaluatedAt, reversal }];
       expect(await read()).toStrictEqual(expected);
+      expect(await page()).toStrictEqual([]);
       expect(await readWithReservation(last)).toStrictEqual({
         grantId: null,
         evaluation: 'EVALUATED',
@@ -939,7 +949,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('resolves only the buyer’s applied cases to the same purchase and offsets on replay without writes', async () => {
     await check('SETTLED', async (tx) => {
-      const { orderId, transactionId, settlementId, first, last, grants, read } =
+      const { orderId, transactionId, settlementId, first, last, grants, read, evaluatedAt, page } =
         await seedReversalLookup(tx);
       const { open, proposed, rejected } = await seedUnappliedCases(
         tx,
@@ -955,6 +965,11 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           { grantId: grants[0], points: 5, compensationPoints: null },
         ],
       });
+      const expected = [{ sourceReference: orderId, evaluatedAt, ...(await read(first)) }];
+      expect(await page()).toStrictEqual(expected);
+      expect(await page()).toStrictEqual(expected);
+      expect(await page('member-b')).toStrictEqual([]);
+      expect(await page('member-a', foreign)).toStrictEqual([]);
       for (const reference of [open, proposed, rejected, id('SRV')])
         expect(await read(reference)).toBeNull();
       expect(await read(first, 'member-b')).toBeNull();
@@ -985,6 +1000,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           ],
         });
       }
+      expect(await page()).toStrictEqual([
+        { sourceReference: orderId, evaluatedAt, ...(await read(last)) },
+      ]);
       expect(await read(last, 'member-b')).toBeNull();
       expect(await read(last, 'member-a', foreign)).toBeNull();
       expect(await read(id('SRV'))).toBeNull();
@@ -994,15 +1012,17 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('withholds both grants when one reservation period or a sibling journal is unverified', async () => {
     await check('SETTLED', async (tx) => {
-      const { transactionId, settlementId, first, grants, read, readWithReservation } =
+      const { transactionId, settlementId, first, grants, read, readWithReservation, page } =
         await seedReversalLookup(tx);
       await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-02'
         WHERE organization_id = ${buyer} AND id = ${grants[0]}`;
       expect(await read(first)).toBeNull();
       expect(await readWithReservation(first)).toBeNull();
+      expect(await page()).toStrictEqual([]);
       await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-02'
         WHERE organization_id = ${buyer} AND id = ${grants[1]}`;
       expect(await readWithReservation(first)).toBeNull();
+      expect(await page()).toStrictEqual([]);
       await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-03'
         WHERE organization_id = ${buyer} AND id IN (${grants[0]}, ${grants[1]})`;
       expect(await read(first)).not.toBeNull();
@@ -1010,13 +1030,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const before = await writes(tx);
       expect(await read(first)).toBeNull();
       expect(await readWithReservation(first)).toBeNull();
+      expect(await page()).toStrictEqual([]);
       expect(await writes(tx)).toBe(before);
     });
   });
 
   it('hides a mismatched compensation record even when the other grant is intact', async () => {
     await check('SETTLED', async (tx) => {
-      const { orderId, first, read } = await seedReversalLookup(tx);
+      const { orderId, first, read, page } = await seedReversalLookup(tx);
       await tx.$executeRaw`INSERT INTO pg_temp.reward_purchase_reservation_compensation_detail
         (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
         SELECT organization_id, trigger_event, source_reference, rule_id, points + 1, -points
@@ -1024,16 +1045,18 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
       const before = await writes(tx);
       expect(await read(first)).toBeNull();
+      expect(await page()).toStrictEqual([]);
       expect(await writes(tx)).toBe(before);
     });
   });
 
   it('cannot attribute order grants to one of two eligible settlements', async () => {
     await check('SETTLED', async (tx) => {
-      const { orderId, first, read } = await seedReversalLookup(tx);
+      const { orderId, first, read, page } = await seedReversalLookup(tx);
       await seedPurchase(tx, 'SETTLED', buyer, orderId, id('TXN'), id('STL'));
       const before = await writes(tx);
       expect(await read(first)).toBeNull();
+      expect(await page()).toStrictEqual([]);
       expect(await writes(tx)).toBe(before);
     });
   });
