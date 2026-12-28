@@ -179,9 +179,22 @@ export const issuanceAwardStatus = Object.freeze({
   compensated: 'COMPENSATED',
 } as const);
 type IssuanceAwardStatus = (typeof issuanceAwardStatus)[keyof typeof issuanceAwardStatus];
-export type PersonalIssuanceOutcome =
-  | (PersonalIssuanceBreakdown & { readonly status: IssuanceAwardStatus })
+type RevokedIssuanceOutcome =
+  | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.compensated })
   | PersonalIssuanceRevocation;
+export type PersonalIssuanceOutcome =
+  | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.posted })
+  | RevokedIssuanceOutcome;
+
+interface RevokedIssuanceItem {
+  readonly issuanceId: string;
+  readonly outcome: RevokedIssuanceOutcome;
+}
+
+export interface PersonalRevokedIssuancePage {
+  readonly items: readonly RevokedIssuanceItem[];
+  readonly nextCursor?: string;
+}
 
 export interface PersonalIssuanceRevocationPage {
   readonly revocations: readonly (PersonalIssuanceRevocation & { readonly issuanceId: string })[];
@@ -544,14 +557,17 @@ export class IssuancePostingFixtureStore {
   }
 
   /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
-  private postedFor(
-    scope: z.infer<typeof issuanceReversalScope>,
-  ): { status: IssuanceAwardStatus; breakdown: PersonalIssuanceBreakdown } | null {
+  private postedFor(scope: z.infer<typeof issuanceReversalScope>): {
+    beneficiaryPosition: number;
+    status: IssuanceAwardStatus;
+    breakdown: PersonalIssuanceBreakdown;
+  } | null {
     const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
     if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
     const points = frozenAwardPoints(award, scope);
     if (!points) throw RastaError.forbidden();
     return {
+      beneficiaryPosition: award.beneficiaryPosition,
       status: points.offset === 0 ? issuanceAwardStatus.posted : issuanceAwardStatus.compensated,
       breakdown: {
         grantPoints: award.grant.points.toString(),
@@ -568,13 +584,68 @@ export class IssuancePostingFixtureStore {
   }
 
   /** Resolve both mutually exclusive outcomes from the same authorized snapshot. */
-  myOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
-    const scope = this.personalScope(issuanceId);
+  private outcomeFor(
+    scope: z.infer<typeof issuanceReversalScope>,
+  ): { beneficiaryPosition: number; outcome: PersonalIssuanceOutcome } | null {
     const posted = this.postedFor(scope);
     const retained = this.retainedFor(scope, scope.issuanceId);
     if (posted && retained) throw RastaError.forbidden();
-    if (posted) return { status: posted.status, ...posted.breakdown };
-    return retained ? preAwardRevocation : null;
+    if (posted)
+      return {
+        beneficiaryPosition: posted.beneficiaryPosition,
+        outcome: { status: posted.status, ...posted.breakdown },
+      };
+    return retained
+      ? { beneficiaryPosition: retained.beneficiaryPosition, outcome: preAwardRevocation }
+      : null;
+  }
+
+  myOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
+    return this.outcomeFor(this.personalScope(issuanceId))?.outcome ?? null;
+  }
+
+  /** Checkpoints preserve two separate orders. Visit the refusal then the grant
+   * at each beneficiary position, skipping grants without a verified offset. */
+  myRevokedOutcomes(request: unknown): PersonalRevokedIssuancePage {
+    const scope = this.personalBeneficiary();
+    const page = issuanceHistoryRequest.safeParse(request).data;
+    if (!page) throw RastaError.forbidden();
+    const { cursor, limit = issuanceHistoryDefaultLimit } = page;
+    const key = beneficiaryKey(scope);
+    const refusals = this.revokedIdsByBeneficiary.get(key) ?? [];
+    const awards = this.issuanceIdsByBeneficiary.get(key) ?? [];
+    let start = 0;
+    if (cursor !== undefined) {
+      const anchor = this.outcomeFor({ ...scope, issuanceId: cursor });
+      if (!anchor || anchor.outcome.status === issuanceAwardStatus.posted) throw invalidCursor();
+      const retained = anchor.outcome.status === preAwardRevocation.status;
+      if ((retained ? refusals : awards)[anchor.beneficiaryPosition] !== cursor)
+        throw invalidCursor();
+      // A refusal can still have a grant at the same position.
+      start = retained ? anchor.beneficiaryPosition : anchor.beneficiaryPosition + 1;
+    }
+
+    const items: RevokedIssuanceItem[] = [];
+    const indexes = [refusals, awards];
+    const end = Math.max(refusals.length, awards.length);
+    for (let position = start; position < end; position += 1) {
+      for (const ids of indexes) {
+        const issuanceId = ids[position];
+        if (issuanceId === undefined || issuanceId === cursor) continue;
+        const row = this.outcomeFor({ ...scope, issuanceId });
+        if (
+          !row ||
+          row.beneficiaryPosition !== position ||
+          (ids === refusals) !== (row.outcome.status === preAwardRevocation.status)
+        )
+          throw RastaError.forbidden();
+        if (row.outcome.status === issuanceAwardStatus.posted) continue;
+        const last = items.at(-1);
+        if (last && items.length === limit) return { items, nextCursor: last.issuanceId };
+        items.push({ issuanceId, outcome: row.outcome });
+      }
+    }
+    return { items };
   }
 
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
@@ -982,6 +1053,10 @@ export class IssuancePostingSimulation {
 
   myRevocations(request: unknown): PersonalIssuanceRevocationPage {
     return this.store.myRevocations(request);
+  }
+
+  myRevokedOutcomes(request: unknown): PersonalRevokedIssuancePage {
+    return this.store.myRevokedOutcomes(request);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {

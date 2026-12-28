@@ -507,6 +507,12 @@ describe('SYSTEM issuance store recovery', () => {
         revocations: expected.slice(0, issuanceHistoryDefaultLimit),
         nextCursor: expected[issuanceHistoryDefaultLimit - 1]?.issuanceId,
       });
+      const items = expected.map(({ issuanceId, ...outcome }) => ({ issuanceId, outcome }));
+      const outcomes = runWithContext(reader, () => simulation.myRevokedOutcomes({}));
+      expect(outcomes).toStrictEqual({
+        items: items.slice(0, issuanceHistoryDefaultLimit),
+        nextCursor: page.nextCursor,
+      });
       const saved = store.checkpoint(tenant);
       const restored = IssuancePostingFixtureStore.restore(store.owner, tenant, saved, asOf);
       if (!restored) throw new Error('restore failed');
@@ -520,6 +526,10 @@ describe('SYSTEM issuance store recovery', () => {
         expect(recovered.myRevocations({})).toStrictEqual(page);
         expect(recovered.myRevocations({ cursor: page.nextCursor })).toStrictEqual({
           revocations: expected.slice(issuanceHistoryDefaultLimit),
+        });
+        expect(recovered.myRevokedOutcomes({})).toStrictEqual(outcomes);
+        expect(recovered.myRevokedOutcomes({ cursor: outcomes.nextCursor })).toStrictEqual({
+          items: items.slice(issuanceHistoryDefaultLimit),
         });
       });
       expect(readIssuance).not.toHaveBeenCalled();
@@ -567,12 +577,15 @@ describe('SYSTEM issuance store recovery', () => {
       const read = () => recovered.myRevocation(issuanceId);
       const outcome = () => recovered.myOutcome(issuanceId);
       const list = () => recovered.myRevocations({});
+      const revokedOutcomes = () => recovered.myRevokedOutcomes({});
       readIssuance.mockClear();
       expect(read).toThrow();
       expect(list).toThrow();
+      expect(revokedOutcomes).toThrow();
       for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
         expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
         expect(() => runWithContext({ ...reader, ...change }, list)).toThrow();
+        expect(() => runWithContext({ ...reader, ...change }, revokedOutcomes)).toThrow();
       }
       for (const query of [
         { beneficiaryUserId: otherUser },
@@ -580,6 +593,7 @@ describe('SYSTEM issuance store recovery', () => {
         { limit: 0 },
       ]) {
         expect(() => runWithContext(reader, () => recovered.myRevocations(query))).toThrow();
+        expect(() => runWithContext(reader, () => recovered.myRevokedOutcomes(query))).toThrow();
       }
       expect(runWithContext(reader, read)).toStrictEqual({
         status: 'REVOKED_BEFORE_AWARD',
