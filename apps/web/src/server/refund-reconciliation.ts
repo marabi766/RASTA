@@ -46,12 +46,100 @@ const decisionTicket = z.object({
 const reviewFlag = z.enum(['true', 'false']).optional();
 export const ALL_PROPOSALS = 'all';
 const historyView = z.literal(ALL_PROPOSALS).optional();
+const MAX_QUEUE_CURSOR_LENGTH = 4096;
 const refundPaymentFields = z.object({
   refundSelection: z.string(),
-  refundCursor: z.string().optional(),
+  refundCursor: z.string().max(MAX_QUEUE_CURSOR_LENGTH).optional(),
   refundKind: refundKind.optional(),
   refundReview: reviewFlag,
 });
+type QueuePaymentFields = z.infer<typeof refundPaymentFields>;
+
+// Carry original signed boundaries, never refreshed cursor credentials or case data.
+// An absent trail on a cursor is the existing first-to-second-page link.
+export const QUEUE_TRAIL_DEPTH = 6;
+const trailSchema = z.object({
+  previous: z.array(z.string()).max(QUEUE_TRAIL_DEPTH),
+  truncated: z.boolean(),
+});
+type QueueTrail = z.infer<typeof trailSchema>;
+
+function trailPurpose(cursor: string, origin: string | undefined): string {
+  return `refund-queue-trail:${cursor}:${origin ?? ''}`;
+}
+
+export function signQueueTrail(
+  session: WebSession,
+  cursor: string,
+  origin: string | undefined,
+  trail: QueueTrail,
+): string | undefined {
+  if (!trail.previous.length && !trail.truncated) return undefined;
+  return signPayload(session, trailPurpose(cursor, origin), trail, LINK_TTL_SECONDS);
+}
+
+export function readQueueTrail(
+  session: WebSession,
+  page: PageParamsResult,
+  origin: string | undefined,
+): QueueTrail | null {
+  const { cursor, queueTrail: token } = page.params;
+  if (token === undefined) return { previous: [], truncated: false };
+  return page.kind === 'valid' &&
+    typeof cursor === 'string' &&
+    cursor.length <= MAX_QUEUE_CURSOR_LENGTH
+    ? verifyPayload(session, trailPurpose(cursor, origin), token, trailSchema)
+    : null;
+}
+
+// Keep the return view indivisible through the wallet's existing selection and
+// retry forms. The original signed credentials still expire independently.
+const QUEUE_VIEW_PREFIX = 'q1~';
+// Two signed links (4 KiB each) and a sealed wallet origin (12 KiB), base64url encoded.
+const MAX_QUEUE_VIEW_LENGTH = 28 * 1024;
+const queueView = z.strictObject({
+  selection: z.string(),
+  queueTrail: z.string().optional(),
+  history: historyView,
+  origin: z.strictObject({ token: z.string(), expiresAt: z.number().int() }).optional(),
+});
+type QueueView = z.infer<typeof queueView>;
+
+function queueViewKey(session: WebSession, fields: QueuePaymentFields): string {
+  return requestDigest(session, 'wallet-refund-queue-view/v1', {
+    organizationId: actingOrganizationId(session),
+    actorId: tokenPerson(session.accessToken)?.actorId,
+    csrfToken: session.csrfToken,
+    cursor: fields.refundCursor,
+    kind: fields.refundKind,
+    review: fields.refundReview,
+  });
+}
+
+export function refundQueuePaymentFields(
+  session: WebSession,
+  fields: QueuePaymentFields,
+  view: Omit<QueueView, 'selection'>,
+): QueuePaymentFields {
+  if (!view.queueTrail && !view.history && !view.origin) return fields;
+  const value = { ...view, selection: fields.refundSelection };
+  return {
+    ...fields,
+    refundSelection: QUEUE_VIEW_PREFIX + seal(value, queueViewKey(session, fields)),
+  };
+}
+
+function readQueueView(session: WebSession, fields: QueuePaymentFields): QueueView | null {
+  const selection = fields.refundSelection;
+  if (!selection.startsWith(QUEUE_VIEW_PREFIX)) return { selection };
+  if (selection.length > MAX_QUEUE_VIEW_LENGTH) return null;
+  const token = selection.slice(QUEUE_VIEW_PREFIX.length);
+  if (Buffer.from(token, 'base64url').toString('base64url') !== token) return null;
+  const view = open(token, queueViewKey(session, fields), queueView);
+  if (!view || (view.origin && view.origin.expiresAt <= Date.now())) return null;
+  return view;
+}
+
 const selectionPayload = z.object({ snapshot: z.string() });
 const PAYMENT_CASE_PURPOSE = 'wallet-payment-refund-case';
 const paymentCaseQuery = z.strictObject({ refundCase: z.string() });
@@ -62,8 +150,7 @@ const walletCaseQuery = paymentCaseQuery.extend({
   paymentRefresh: z.literal('true').optional(),
   paymentView: z.string().optional(),
 });
-export type RefundPaymentFields =
-  z.infer<typeof refundPaymentFields> | z.infer<typeof paymentCaseQuery>;
+export type RefundPaymentFields = QueuePaymentFields | z.infer<typeof paymentCaseQuery>;
 const paymentCaseLink = z.object({ target: z.string() });
 const refundResolution = z.enum([
   'REFUNDED',
@@ -741,15 +828,22 @@ export async function fetchRefundPaymentTarget(
     };
   }
   const parsed = refundPaymentFields.safeParse(page.params);
-  if (!parsed.success) return null;
-  const {
-    refundSelection: selection,
-    refundCursor: cursor,
-    refundKind: kind,
-    refundReview: awaitingReview,
-  } = parsed.data;
-  const params = { selection, cursor, kind, awaitingReview };
-  const queue = await fetchRefundQueue(session, { kind: page.kind, params });
+  if (!parsed.success || !mayReadRefundQueue(session)) return null;
+  const { refundCursor: cursor, refundKind: kind, refundReview: awaitingReview } = parsed.data;
+  const view = readQueueView(session, parsed.data);
+  if (!view) return null;
+  const params = {
+    selection: view.selection,
+    cursor,
+    kind,
+    awaitingReview,
+    queueTrail: view.queueTrail,
+    history: view.history,
+    walletOrigin: view.origin?.token,
+  };
+  const queuePage = { kind: page.kind, params };
+  if (!readQueueTrail(session, queuePage, view.origin?.token)) return null;
+  const queue = await fetchRefundQueue(session, queuePage);
   if (queue.kind !== 'OK' || !queue.detail) return null;
   return {
     paymentId: queue.detail.paymentIntentId,

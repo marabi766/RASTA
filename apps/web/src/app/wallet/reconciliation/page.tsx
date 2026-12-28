@@ -1,8 +1,5 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
-import { z } from 'zod';
-import { signPayload, verifyPayload } from '@/server/signed-payload';
-import type { WebSession } from '@/server/session';
 import { ContextField } from '@/app/ContextField';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -15,11 +12,15 @@ import { pageContext, pageParamsWithContext, type PageParamsResult } from '@/ser
 import { readWalletOrigin } from './wallet-origin';
 import {
   ALL_PROPOSALS,
+  QUEUE_TRAIL_DEPTH,
   fetchPaymentRefundCase,
   fetchRefundQueue,
   proposalOffer,
+  readQueueTrail,
   reconciliationOffer,
   refundKind,
+  refundQueuePaymentFields,
+  signQueueTrail,
   type PaymentRefundCase,
   type RefundDetail,
   type RefundHistory,
@@ -44,29 +45,6 @@ import { walletReviewHref } from '../transaction-navigation';
 import { ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
-// Carry original signed boundaries, never refreshed cursor credentials or case data.
-// An absent trail on a cursor is the existing first-to-second-page link.
-const TRAIL_DEPTH = 6;
-const TRAIL_TTL_SECONDS = 15 * 60;
-const trailSchema = z.object({
-  previous: z.array(z.string()).max(TRAIL_DEPTH),
-  truncated: z.boolean(),
-});
-type QueueTrail = z.infer<typeof trailSchema>;
-
-function trailPurpose(cursor: string, origin: string | undefined): string {
-  return `refund-queue-trail:${cursor}:${origin ?? ''}`;
-}
-
-function signTrail(
-  session: WebSession,
-  cursor: string,
-  origin: string | undefined,
-  trail: QueueTrail,
-): string | undefined {
-  if (!trail.previous.length && !trail.truncated) return undefined;
-  return signPayload(session, trailPurpose(cursor, origin), trail, TRAIL_TTL_SECONDS);
-}
 
 const KIND_LABELS = {
   REFUND: 'بازپرداخت پس از واریز به کیف پول',
@@ -231,6 +209,7 @@ function Queue({
   queueTrail,
   cursor,
   selection,
+  paymentHref,
   kind,
   awaitingReview,
   showHistory,
@@ -242,6 +221,7 @@ function Queue({
   queueTrail: string | undefined;
   cursor: string | undefined;
   selection: string | undefined;
+  paymentHref: string | undefined;
   kind: keyof typeof KIND_LABELS | undefined;
   awaitingReview: boolean;
   showHistory: boolean;
@@ -300,16 +280,7 @@ function Queue({
                     })
                   : undefined
               }
-              paymentHref={
-                mode === 'SIMULATED' && selection
-                  ? walletReviewHref(context, {
-                      refundSelection: selection,
-                      refundCursor: cursor,
-                      refundKind: kind,
-                      refundReview: awaitingReview ? 'true' : undefined,
-                    })
-                  : undefined
-              }
+              paymentHref={paymentHref}
             />
           )}
           {result.detail && cursor && (
@@ -533,13 +504,8 @@ export default async function ReconciliationPage({
     return shell(<PaymentCase result={result} mode={mode} context={context} />, walletHref);
   }
 
-  const { queueTrail: token, cursor: boundary } = page.params;
-  const trail =
-    token === undefined
-      ? { previous: [], truncated: false }
-      : page.kind === 'valid' && typeof boundary === 'string' && boundary.length <= 4096
-        ? verifyPayload(session, trailPurpose(boundary, origin?.token), token, trailSchema)
-        : null;
+  const { queueTrail: token } = page.params;
+  const trail = readQueueTrail(session, page, origin?.token);
   const requested = await fetchRefundQueue(
     session,
     trail ? page : { kind: 'rejected', params: {} },
@@ -567,6 +533,26 @@ export default async function ReconciliationPage({
   const { cursor, selection } = queuePage.params;
   const walletOrigin = result.kind === 'FORBIDDEN' ? undefined : origin?.token;
   const queueTrail = !restart && trail && typeof token === 'string' ? token : undefined;
+  const paymentHref =
+    mode === 'SIMULATED' && result.kind === 'OK' && result.detail && typeof selection === 'string'
+      ? walletReviewHref(
+          context,
+          refundQueuePaymentFields(
+            session,
+            {
+              refundSelection: selection,
+              refundCursor: typeof cursor === 'string' ? cursor : undefined,
+              refundKind: kind,
+              refundReview: awaitingReview ? 'true' : undefined,
+            },
+            {
+              queueTrail,
+              history: showHistory ? ALL_PROPOSALS : undefined,
+              origin: origin && { token: origin.token, expiresAt: origin.expiresAt },
+            },
+          ),
+        )
+      : undefined;
   const prior = trail?.previous.at(-1);
   const previousHref =
     result.kind === 'OK' && typeof cursor === 'string' && trail && (prior || !trail.truncated)
@@ -576,7 +562,7 @@ export default async function ReconciliationPage({
           awaitingReview: awaitingReview ? 'true' : undefined,
           cursor: prior,
           queueTrail: prior
-            ? signTrail(session, prior, walletOrigin, {
+            ? signQueueTrail(session, prior, walletOrigin, {
                 ...trail,
                 previous: trail.previous.slice(0, -1),
               })
@@ -585,9 +571,9 @@ export default async function ReconciliationPage({
       : undefined;
   const nextTrail =
     result.kind === 'OK' && result.nextCursor && typeof cursor === 'string' && trail
-      ? signTrail(session, result.nextCursor, walletOrigin, {
-          previous: [...trail.previous, cursor].slice(-TRAIL_DEPTH),
-          truncated: trail.truncated || trail.previous.length >= TRAIL_DEPTH,
+      ? signQueueTrail(session, result.nextCursor, walletOrigin, {
+          previous: [...trail.previous, cursor].slice(-QUEUE_TRAIL_DEPTH),
+          truncated: trail.truncated || trail.previous.length >= QUEUE_TRAIL_DEPTH,
         })
       : undefined;
   const originField = walletOrigin && (
@@ -681,6 +667,7 @@ export default async function ReconciliationPage({
         context={context}
         walletOrigin={walletOrigin}
         queueTrail={queueTrail}
+        paymentHref={paymentHref}
         awaitingReview={awaitingReview}
         showHistory={showHistory}
         cursor={typeof cursor === 'string' ? cursor : undefined}

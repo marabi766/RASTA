@@ -262,9 +262,9 @@ afterEach(() => {
 
 // Check the sealed bytes separately so random ciphertext cannot be mistaken
 // for short private ID prefixes in rendered text or link parameters.
-function withoutSealedOrigin(html: string): string {
+function withoutSealedContext(html: string): string {
   return html.replace(
-    /(walletOrigin=|name="walletOrigin" value=")([\w-]+)(?=[&#"])/g,
+    /(walletOrigin=|name="walletOrigin" value="|refundSelection=q1(?:~|%7E))([\w-]+)(?=[&#"])/g,
     (_match, field: string, token: string): string => {
       const bytes = Buffer.from(token, 'base64url');
       expect(bytes.toString('base64url')).toBe(token);
@@ -288,7 +288,7 @@ async function render(
   // everywhere and inspect the readable selection payload for private fields.
   expect(html).not.toContain(pending.id);
   expect(html).not.toContain(requeue.id);
-  const readable = withoutSealedOrigin(html).replace(
+  const readable = withoutSealedContext(html).replace(
     /([?&]|&amp;)selection=([\w-]+)\.[\w-]{43}(?=[&#"])/g,
     (_token, separator: string, body: string): string => {
       const payload = Buffer.from(body, 'base64url').toString();
@@ -469,36 +469,41 @@ function follow(html: string, label: string, target: string): Record<string, str
   const link = html.match(/<a\b[^>]*>.*?<\/a>/gs)?.find((anchor) => anchor.includes(label));
   const href = link?.match(/href="([^"]+)"/)?.[1];
   if (!href) throw new Error('Missing link: ' + label);
-  expect(withoutSealedOrigin(href)).not.toMatch(/PAY-|PRT_|PRR_|PRQ_|private-|ticket|paymentId/);
+  expect(withoutSealedContext(href)).not.toMatch(/PAY-|PRT_|PRR_|PRQ_|private-|ticket|paymentId/);
   const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
   expect(url.pathname + url.hash).toBe(target);
   return Object.fromEntries(url.searchParams);
 }
 
+const middle = {
+  ...refundPage,
+  items: refundPage.items.map((row, i) => ({
+    ...row,
+    id: 'PRT_PAY-MID-' + i,
+    paymentIntentId: 'PAY-MID-' + i,
+  })),
+  nextCursor: 'PRT_PAY-MID-9',
+};
+
+async function traverse(walletOrigin?: string) {
+  const filters = {
+    ctx: pageContext(actor),
+    kind: 'REFUND',
+    awaitingReview: 'true',
+    ...(walletOrigin ? { walletOrigin } : {}),
+  };
+  reviewResponse = refundPage;
+  const start = await render(filters);
+  expect(start).not.toContain('صفحهٔ قبل');
+  const second = paging(start);
+  reviewResponse = middle;
+  const third = paging(await render(second));
+  reviewResponse = refundOnly;
+  return { filters, second, third };
+}
+
 describe('scoped previous refund pages', () => {
   const path = '/wallet/reconciliation';
-  const middle = {
-    ...refundPage,
-    items: refundPage.items.map((row, i) => ({
-      ...row,
-      id: 'PRT_PAY-MID-' + i,
-      paymentIntentId: 'PAY-MID-' + i,
-    })),
-    nextCursor: 'PRT_PAY-MID-9',
-  };
-
-  async function traverse() {
-    const filters = { ctx: pageContext(actor), kind: 'REFUND', awaitingReview: 'true' };
-    reviewResponse = refundPage;
-    const start = await render(filters);
-    expect(start).not.toContain('صفحهٔ قبل');
-    const second = paging(start);
-    reviewResponse = middle;
-    const third = paging(await render(second));
-    reviewResponse = refundOnly;
-    return { filters, second, third };
-  }
-
   it('walks three pages, returns from a case and steps back using only scoped GETs', async () => {
     const { filters, second, third } = await traverse();
     const last = await render(third);
@@ -1020,6 +1025,162 @@ describe('payment from a reconciliation case', () => {
       expect(Object.keys(target).sort()).toEqual(['ctx', 'walletOrigin']);
       return { ctx: target.ctx!, walletOrigin: target.walletOrigin! };
     }
+
+    async function initialWalletOrigin(): Promise<string> {
+      paymentRows = [];
+      return directQueue(await fullWallet({ ctx: pageContext(actor), paymentId: payment.id }))
+        .walletOrigin;
+    }
+
+    async function thirdPagePayment(walletOrigin?: string) {
+      detailResponse = pendingWithHistory;
+      paymentRows = [];
+      const { second, third } = await traverse(walletOrigin);
+      const current = selected(await render(third));
+      const history = follow(
+        await render(current, true),
+        'مشاهدهٔ همهٔ پیشنهادها',
+        '/wallet/reconciliation#refund-detail',
+      );
+      expect(history).toMatchObject({ queueTrail: expect.any(String), history: 'all' });
+      const html = await render(history, true);
+      const target = follow(html, 'مشاهدهٔ پرداخت در کیف پول', historyPath);
+      const submission = decisionForm(html).get('submission');
+      expect(submission).toBeTruthy();
+      return { second, history, target, submission };
+    }
+
+    it.each(['trail', 'history'])('preserves %s alone across a wallet recheck', async (view) => {
+      actor = asResolver();
+      detailResponse = pendingWithHistory;
+      paymentRows = [];
+      const current =
+        view === 'trail'
+          ? selected(await render((await traverse()).third))
+          : { ...(await offPageReview()), history: 'all' };
+      const target = follow(await render(current, true), 'مشاهدهٔ پرداخت در کیف پول', historyPath);
+      const checked = await wallet(refreshFields(await wallet(target)));
+      expect(back(checked)).toEqual(current);
+      const restored = await render(back(checked), true);
+      expect(restored.includes(earlierHeading)).toBe(view === 'history');
+      expect(restored.includes('صفحهٔ قبل')).toBe(true);
+    });
+
+    it('rechecks page three membership after returning from a verified posting', async () => {
+      actor = asResolver();
+      const { history, target } = await thirdPagePayment(await initialWalletOrigin());
+      await checkVerifiedReversal(history, target);
+    });
+
+    it('returns from an unknown refund and a failed recheck to the same history on page three, then page two', async () => {
+      actor = asResolver();
+      paymentResponse = () => Response.json(refund);
+      creditResponse = () => Response.json(originalCredit(refunded));
+      const walletOrigin = await initialWalletOrigin();
+      const { second, history, target, submission } = await thirdPagePayment(walletOrigin);
+      expect(history.walletOrigin).toBe(walletOrigin);
+      expect(Object.keys(target).sort()).toEqual([
+        'ctx',
+        'refundCursor',
+        'refundKind',
+        'refundReview',
+        'refundSelection',
+      ]);
+      for (const token of [history.selection, history.queueTrail, walletOrigin])
+        expect(target.refundSelection).not.toContain(token);
+      const start = walletReads.length;
+      const before = requests.length;
+      const unknown = await wallet(target);
+      expect(unknown).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+      expect(unknown).not.toContain('بازپرداخت تکمیل شد');
+      expect(back(unknown)).toEqual(history);
+      const refresh = refreshFields(unknown, 'به‌روزرسانی وضعیت');
+      expect(refresh).toEqual({ ...target, paymentRefresh: 'true' });
+
+      paymentResponse = () => Response.json({}, { status: 503 });
+      const failed = await wallet(refresh);
+      expect(failed).not.toContain('بازپرداخت تکمیل شد');
+      const retry = refreshFields(failed, 'تلاش دوباره برای دریافت وضعیت پرداخت');
+      expect(retry).toEqual(target);
+      paymentResponse = () => Response.json(payment);
+      creditResponse = () => Response.json({}, { status: 403 });
+      const checked = await wallet(retry);
+      expect(checked).toContain('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.');
+      expect(checked).not.toMatch(/بازپرداخت تکمیل شد|TXN-A|private-/);
+      expect(back(checked)).toEqual(history);
+      expect(
+        walletReads.slice(start).filter(({ url }) => url.pathname === paymentPath),
+      ).toHaveLength(3);
+
+      const restored = await render(back(checked), true);
+      expect(restored).toContain(earlierHeading);
+      expect(restored).toContain(payment.id);
+      expect(decisionForm(restored).getAll('submission')).toEqual([submission]);
+      const pageReads = requests.slice(before).filter(({ url }) => url.pathname === QUEUE);
+      expect(pageReads.map(({ url }) => url.search)).toEqual(
+        Array(4).fill('?limit=10&awaitingReview=true&kind=REFUND&cursor=' + middle.nextCursor),
+      );
+      const previous = follow(restored, 'صفحهٔ قبل', '/wallet/reconciliation');
+      expect(previous).toEqual(second);
+      reviewResponse = middle;
+      expect(await render(previous)).toContain('PAY-MID-0');
+    });
+
+    it.each([
+      'altered',
+      'duplicate',
+      'cursor',
+      'filter',
+      'actor',
+      'login',
+      'tenant',
+      'expired',
+      'origin',
+    ])('rejects %s queue context on recheck before any case or payment lookup', async (change) => {
+      actor = asResolver();
+      const now = Date.now();
+      const time = jest.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        let origin: string | undefined;
+        if (change === 'origin') {
+          time.mockReturnValue(now - 10 * 60_000);
+          origin = await initialWalletOrigin();
+          time.mockReturnValue(now);
+        }
+        const { target, second, history } = await thirdPagePayment(origin);
+        if (change === 'expired') time.mockReturnValue(now + 10 * 60_000);
+        const html = await wallet(target);
+        expect(back(html)).toEqual(history);
+        const fields: Record<string, string | string[]> = refreshFields(html);
+        if (change === 'altered') fields.refundSelection = target.refundSelection + 'x';
+        if (change === 'duplicate')
+          fields.refundSelection = [target.refundSelection!, target.refundSelection!];
+        if (change === 'cursor') fields.refundCursor = second.cursor;
+        if (change === 'filter') delete fields.refundReview;
+        if (change === 'actor') actor = asResolver('USR-OTHER');
+        if (change === 'login') actor = { ...actor, csrfToken: 'next-login' };
+        if (change === 'tenant') actor = asResolver('USR-SECOND', 'ORG-B');
+        if (change === 'expired') time.mockReturnValue(now + 16 * 60_000);
+        if (change === 'origin') time.mockReturnValue(now + 6 * 60_000);
+        fields.ctx = pageContext(actor);
+        const queueCount = requests.length;
+        const readCount = walletReads.length;
+        const refused = await wallet(fields);
+        expect(refused).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+        expect(refused).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده|refundSelection/);
+        expect(requests).toHaveLength(queueCount);
+        expect(
+          walletReads
+            .slice(readCount)
+            .some(
+              ({ url }) =>
+                url.pathname.startsWith('/v1/payment-intents') || url.pathname === creditPath,
+            ),
+        ).toBe(false);
+      } finally {
+        time.mockRestore();
+      }
+    });
 
     it('returns from an empty queue search and a failed retry to the selected off-page payment', async () => {
       const { third } = await laterCase();
@@ -2186,9 +2347,11 @@ describe('payment from a reconciliation case', () => {
     expect(await render(back(refreshed), true)).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
   });
 
-  it('keeps the review selection opaque when opening and closing a verified reversal', async () => {
+  async function checkVerifiedReversal(
+    origin: Record<string, string>,
+    target: Record<string, string>,
+  ): Promise<void> {
     creditResponse = () => Response.json(originalCredit(payment));
-    const { origin, target } = await openCase();
     const link = follow(await wallet(target), 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal');
     expect(link).toEqual({ ...target, paymentView: 'reversal' });
     const opened = await wallet(link);
@@ -2221,6 +2384,11 @@ describe('payment from a reconciliation case', () => {
     const stale = await wallet(returned);
     expect(stale).not.toMatch(/id="payment-reversal"|PAY-|TXN-A|بازپرداخت تکمیل شد/);
     expect(walletReads.slice(count).map(({ url }) => url.pathname)).not.toContain(paymentPath);
+  }
+
+  it('keeps the review selection opaque when opening and closing a verified reversal', async () => {
+    const { origin, target } = await openCase();
+    await checkVerifiedReversal(origin, target);
   });
 
   it('only offers the payment link on a detail with confirmed simulation disclosure', async () => {
