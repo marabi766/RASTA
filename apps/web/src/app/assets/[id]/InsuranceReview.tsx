@@ -2329,6 +2329,7 @@ function ReadOnlyReceiptList({
   // The checked receipt is a comparison candidate only for this view. The storage
   // snapshot must still match the original saved list and pending request exactly.
   const recoveredReference = recovered?.reference;
+  const canEnterSecond = !renewal || references.length === 0;
   const saleContext = pendingReference ? undefined : recovered?.saleContext;
   const secondInput = useRef<HTMLInputElement>(null);
   const [secondError, setSecondError] = useState('');
@@ -2336,7 +2337,9 @@ function ReadOnlyReceiptList({
     if (!isReference(reference)) return 'شناسهٔ پیگیری رسید دوم معتبر نیست.';
     if (reference === recoveredReference) return 'شناسهٔ رسید دوم باید با رسید اول متفاوت باشد.';
     if (reference === pendingReference || references.includes(reference))
-      return 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
+      return renewal
+        ? 'شناسهٔ رسید تمدید دیگری را وارد کنید که مربوط به درخواست در انتظار نیست.'
+        : 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
     return '';
   }
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
@@ -2346,14 +2349,14 @@ function ReadOnlyReceiptList({
         isActive() && matchesReceiptList(slot, references, pendingReference);
       // Reading an older receipt must never finish recovery or modify saved references.
       async function read(reference: string, pair?: ReceiptPair): Promise<LocalState | null> {
-        // A second manual reference is valid only in this recovered sale's pair.
-        const secondSale =
-          !renewal &&
+        // A second manual reference is valid only alongside the receipt already verified here.
+        const manualSecond =
+          canEnterSecond &&
           recoveredReference &&
           pair?.[0] === recoveredReference &&
           pair[1] === reference &&
           !secondReferenceError(reference);
-        if (!secondSale && reference !== recoveredReference && !references.includes(reference))
+        if (!manualSecond && reference !== recoveredReference && !references.includes(reference))
           return null;
         if (!current()) return null;
         const result = await readReceiptStatus(review, reference);
@@ -2403,7 +2406,7 @@ function ReadOnlyReceiptList({
             : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
         </p>
       )}
-      {!renewal && recoveredReference && opened === recoveredReference && (
+      {canEnterSecond && recoveredReference && opened === recoveredReference && (
         <form
           className="flex flex-col items-start gap-2"
           aria-label="مقایسهٔ دو رسید بازیابی‌شده"
@@ -2416,11 +2419,14 @@ function ReadOnlyReceiptList({
           }}
         >
           <p className="text-sm text-content-muted">
-            برای مقایسه، شناسهٔ خرید قبلی دیگری برای همین دارایی را وارد کنید. فقط وضعیت هر دو رسید
-            بررسی می‌شود. شناسه‌ها ذخیره نمی‌شوند و درخواست خرید یا پرداخت ارسال نمی‌شود.
+            {renewal
+              ? 'برای مقایسه، شناسهٔ رسید تمدید دیگری برای همین دارایی، بیمه‌نامه و دورهٔ پوشش را وارد کنید. فقط وضعیت هر دو رسید بررسی می‌شود. شناسه‌ها ذخیره نمی‌شوند و درخواست تمدید، صدور یا پرداخت ارسال نمی‌شود.'
+              : 'برای مقایسه، شناسهٔ خرید قبلی دیگری برای همین دارایی را وارد کنید. فقط وضعیت هر دو رسید بررسی می‌شود. شناسه‌ها ذخیره نمی‌شوند و درخواست خرید یا پرداخت ارسال نمی‌شود.'}
           </p>
           <ReceiptReferenceField
-            label="شناسهٔ پیگیری رسید دوم خرید بیمهٔ جدید"
+            label={
+              renewal ? 'شناسهٔ پیگیری رسید دوم تمدید' : 'شناسهٔ پیگیری رسید دوم خرید بیمهٔ جدید'
+            }
             input={secondInput}
             onChange={() => setSecondError('')}
           />
@@ -2766,7 +2772,11 @@ function KnownReceipt({
         </form>
       )}
       <Button type="button" tone="secondary" onClick={onBack}>
-        {pendingReference ? 'بازگشت به درخواست در انتظار' : 'بازگشت به رسیدهای ذخیره‌شده'}
+        {pendingReference
+          ? 'بازگشت به درخواست در انتظار'
+          : renewal && references.length === 0
+            ? 'بازگشت به پیگیری تمدید'
+            : 'بازگشت به رسیدهای ذخیره‌شده'}
       </Button>
     </div>
   );
@@ -2801,9 +2811,11 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
   const canFindReceipt =
     props.allowPending &&
     (renewalPolicyId !== null || (!props.newSale && isReference(props.recoveryKey)));
+  // An empty history allows manual recovery. A null snapshot can hide a pending request.
   const canEnterReference =
     isReference(props.recoveryKey) &&
-    (renewalPolicyId === null ? props.allowPending && references !== null : !!references?.length);
+    references !== null &&
+    (renewalPolicyId !== null || props.allowPending);
   if (!references && !pendingReference && !props.emptyMessage && !canFindReceipt) return null;
   return (
     <ReceiptHistory
@@ -2941,9 +2953,11 @@ function ReceiptHistory({
   const saleContext = !renewal && newSale ? { recoveryKey, quote: newSale } : undefined;
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
+  const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
+  let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
     const href = validatedRenewalHref({ review, renewalHref });
-    return (
+    manualLookup = (
       <KnownReceipt
         key={JSON.stringify([historyKey, href, renewalComparisonHref])}
         review={review}
@@ -2958,11 +2972,12 @@ function ReceiptHistory({
         onBack={() => setEnterReference(false)}
       />
     );
+    if (!offerBothLookups) return manualLookup;
   }
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
-      {empty && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
-      {empty && canFindReceipt && (
+      {empty && !manualLookup && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
+      {empty && !manualLookup && canFindReceipt && (
         <LostReceipt
           review={{ ...review, recoveryKey }}
           samples={samples}
@@ -3050,19 +3065,33 @@ function ReceiptHistory({
           </div>
         );
       })}
-      {canEnterReference && (
-        <Button
-          type="button"
-          tone="secondary"
-          disabled={pending}
-          aria-label={knownReceiptLabel(review) + policyLabel}
-          onClick={() => {
-            setEnterReference(true);
-            startTransition(() => check(null));
-          }}
+      {offerBothLookups ? (
+        <details
+          className="min-w-0 rounded-lg border border-border p-3 text-sm"
+          open={enterReference}
+          onToggle={(event) => setEnterReference(event.currentTarget.open)}
         >
-          {knownReceiptLabel(review)}
-        </Button>
+          <summary className="cursor-pointer font-medium">
+            {knownReceiptLabel(review)}
+            {policyLabel}
+          </summary>
+          {manualLookup}
+        </details>
+      ) : (
+        canEnterReference && (
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={pending}
+            aria-label={knownReceiptLabel(review) + policyLabel}
+            onClick={() => {
+              setEnterReference(true);
+              startTransition(() => check(null));
+            }}
+          >
+            {knownReceiptLabel(review)}
+          </Button>
+        )
       )}
       {pending && <p>در حال بررسی رسید…</p>}
     </div>
