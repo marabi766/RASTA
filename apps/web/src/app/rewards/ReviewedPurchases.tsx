@@ -29,6 +29,7 @@ function lookupLabel(result: LookupState): string {
       return 'در حال بررسی…';
     case 'unavailable':
       return 'تلاش دوباره برای بررسی برگشت';
+    case 'pending':
     case 'unposted':
     case 'found':
       return 'بررسی دوبارهٔ برگشت';
@@ -74,7 +75,7 @@ export function RefundPoints({
 }
 
 function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
-  if (result.kind !== 'found' && result.kind !== 'unposted') {
+  if (result.kind !== 'found' && result.kind !== 'unposted' && result.kind !== 'pending') {
     return (
       <p role="alert">
         {result.kind === 'REFUSED'
@@ -85,10 +86,12 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
   }
   return (
     <div role="status" className="space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
-      <AppliedReversal reversal={result.reversal} />
-      {result.kind === 'unposted' ? (
-        <p>این خرید ارزیابی شده است. هنوز امتیازی برای آن ثبت نشده است.</p>
+      {result.kind === 'pending' ? (
+        <p>درخواست برگشت با این شناسه در دست بررسی است.</p>
       ) : (
+        <AppliedReversal reversal={result.reversal} />
+      )}
+      {result.kind === 'found' ? (
         <>
           <h3 className="font-bold">جمع امتیاز همین خرید</h3>
           <p>
@@ -97,6 +100,12 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
           </p>
           <RefundPoints totals={result.totals} lines={result.lines} />
         </>
+      ) : (
+        <p>
+          {result.kind === 'pending' && result.hasGrant
+            ? 'برای این خرید امتیاز ثبت شده است.'
+            : 'این خرید ارزیابی شده است. هنوز امتیازی برای آن ثبت نشده است.'}
+        </p>
       )}
     </div>
   );

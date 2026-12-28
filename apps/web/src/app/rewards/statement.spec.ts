@@ -968,6 +968,9 @@ describe('personal purchase reversal lookup', () => {
   const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };
   const match = { ...owner, grantId: grant.grantId, reversal, grants: [grant, sibling] };
   const unposted = { ...owner, grantId: null, evaluation: 'EVALUATED', reversal };
+  const pending = { status: 'PENDING', hasPendingCase: true };
+  const pendingUnposted = { ...unposted, reversal: pending };
+  const pendingPosted = { ...owner, grantId: grant.grantId, reversal: pending };
 
   it('requires a current session and one valid CSRF and submission proof from this tenant', async () => {
     jest.mocked(currentSession).mockResolvedValueOnce(null);
@@ -1047,13 +1050,14 @@ describe('personal purchase reversal lookup', () => {
       'organizationId',
       'compensationPoints',
       'includeUnposted',
+      'includePending',
       'evaluation',
       'reversal',
       'grantId',
       'grants',
     ]) {
       const form = reversalForm();
-      form.append(field, field === 'includeUnposted' ? 'true' : reversalId);
+      form.append(field, field.startsWith('include') ? 'true' : reversalId);
       await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'invalid' });
     }
     const form = reversalForm();
@@ -1083,7 +1087,7 @@ describe('personal purchase reversal lookup', () => {
     const references = [reversalId, reversalId, otherReference];
     for (const [index, [url, init]] of gateway.mock.calls.entries()) {
       expect(String(url)).toBe(
-        'http://gateway.test:3000/v1/rewards/me/purchase/reversals/lookup?includeUnposted=true',
+        'http://gateway.test:3000/v1/rewards/me/purchase/reversals/lookup?includeUnposted=true&includePending=true',
       );
       expect(init?.method).toBe('POST');
       expect(init?.cache).toBe('no-store');
@@ -1093,6 +1097,60 @@ describe('personal purchase reversal lookup', () => {
       expect(headers.get('x-organization-id')).toBe(session.organizationId);
       expect(headers.has('idempotency-key')).toBe(false);
     }
+  });
+
+  it('keeps pending evidence separate from an applied sibling until this reference applies', async () => {
+    const form = reversalForm();
+    const other = reversalForm(member(), 'SRV_' + '5'.repeat(26));
+    const applied = { status: 'APPLIED', hasPendingCase: false };
+    gateway
+      .mockResolvedValueOnce(Response.json(pendingUnposted))
+      .mockResolvedValueOnce(Response.json(match))
+      .mockResolvedValueOnce(Response.json(pendingPosted))
+      .mockResolvedValueOnce(new Response('{"grantId":'))
+      .mockResolvedValueOnce(Response.json({ ...match, reversal: applied }));
+
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({
+      kind: 'pending',
+      hasGrant: false,
+    });
+    await expect(submitPurchaseReversalLookup(other)).resolves.toEqual({
+      kind: 'found',
+      reversal,
+      totals: breakdownTotals,
+      lines: [totals, partial],
+    });
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({
+      kind: 'pending',
+      hasGrant: true,
+    });
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'unavailable' });
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({
+      kind: 'found',
+      reversal: applied,
+      totals: breakdownTotals,
+      lines: [totals, partial],
+    });
+  });
+
+  it.each([
+    ...[pendingUnposted, pendingPosted].flatMap((response) => [
+      { ...response, organizationId: 'ORG-B' },
+      { ...response, userId: 'USR-B' },
+      { ...response, reversal: { ...pending, hasPendingCase: false } },
+      { ...response, reversal: { ...pending, compensationPoints: -2 } },
+      { ...response, grants: [grant] },
+      { ...response, points: 5 },
+      { ...response, reversalId },
+    ]),
+    { ...pendingPosted, evaluation: 'EVALUATED' },
+    { ...pendingPosted, grantId: 'wrong' },
+    { ...pendingPosted, reversal },
+  ])('withholds foreign, mixed or incomplete pending replies %#', async (response) => {
+    gateway.mockResolvedValueOnce(Response.json(response));
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'unavailable',
+    });
   });
 
   it('distinguishes unknown, evaluated and posted evidence on private rechecks of one reference', async () => {
@@ -1130,7 +1188,7 @@ describe('personal purchase reversal lookup', () => {
     { evaluation: undefined },
     { evaluation: 'NO_RULE' },
     { reversal: undefined },
-    { reversal: { status: 'PENDING', hasPendingCase: true } },
+    { reversal: pending, evaluation: undefined },
     { reversal: { status: 'REJECTED', hasPendingCase: false } },
     { reversal: { ...reversal, hasPendingCase: null } },
     { reversal: { ...reversal, reversalId } },

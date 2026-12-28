@@ -512,6 +512,73 @@ describe('private reversal investigation', () => {
     expect(view.queryByRole('status')).toBeNull();
   });
 
+  it('rechecks a pending reference before the first grant without inferring any deduction', async () => {
+    lookup
+      .mockResolvedValueOnce({ kind: 'pending', hasGrant: false })
+      .mockResolvedValueOnce(unposted);
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    const result = await view.findByRole('status');
+    expect(result).toHaveTextContent('درخواست برگشت با این شناسه در دست بررسی است');
+    expect(result).toHaveTextContent('هنوز امتیازی برای آن ثبت نشده است');
+    expect(result).not.toHaveTextContent(
+      /برگشت بخشی|برگشت کل|درخواست دیگری|جمع امتیاز|کسر|[۰-۹0-9]/,
+    );
+    expect(input).toHaveValue(reference);
+    fireEvent.click(view.getByRole('button', { name: 'بررسی دوبارهٔ برگشت' }));
+    expect(await view.findByRole('status')).toHaveTextContent('برگشت کل مبلغ تسویه');
+    expect(form).not.toHaveTextContent(/در دست بررسی|جمع امتیاز|کسر/);
+    expect(lookup.mock.calls).toEqual([
+      [session, reference],
+      [session, reference],
+    ]);
+  });
+
+  it('clears sibling amounts and rechecks the pending reference across an interrupted read', async () => {
+    lookup
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({ kind: 'pending', hasGrant: true })
+      .mockRejectedValueOnce(new Error(reference))
+      .mockResolvedValueOnce({
+        ...snapshot,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+      });
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: sibling } });
+    fireEvent.submit(form);
+    await view.findByText('−۷');
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    const result = await view.findByRole('status');
+    expect(result).toHaveTextContent('درخواست برگشت با این شناسه در دست بررسی است');
+    expect(result).toHaveTextContent('برای این خرید امتیاز ثبت شده است');
+    expect(result).not.toHaveTextContent(
+      /برگشت بخشی|برگشت کل|درخواست دیگری|هنوز امتیازی|جمع امتیاز|کسر|[۰-۹0-9]/,
+    );
+    expect(view.queryByRole('list')).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: 'بررسی دوبارهٔ برگشت' }));
+    expect(await view.findByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    expect(view.queryByRole('status')).toBeNull();
+    expect(input).toHaveValue(reference);
+    expect(form).not.toHaveTextContent(/جمع امتیاز|کسر|−۷|SRV_/);
+    fireEvent.click(view.getByRole('button', { name: 'تلاش دوباره برای بررسی برگشت' }));
+    expect(await view.findByRole('status')).toHaveTextContent('برگشت کل مبلغ تسویه');
+    expect(view.getByText('−۷')).toBeVisible();
+    expect(form).not.toHaveTextContent('در دست بررسی');
+    expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+    expect(document.body).not.toHaveTextContent(reference);
+    expect(window.location.href).not.toContain(reference);
+    expect(lookup.mock.calls).toEqual([
+      [session, sibling],
+      [session, reference],
+      [session, reference],
+      [session, reference],
+    ]);
+  });
+
   it('shows an evaluated reversal without point amounts and retries for newly posted grants', async () => {
     lookup
       .mockResolvedValueOnce({

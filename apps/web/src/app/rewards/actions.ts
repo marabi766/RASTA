@@ -104,7 +104,9 @@ export async function submitPostedRefund(form: FormData): Promise<PostedRefundAc
 export type PurchaseReversalLookupActionResult =
   PurchaseReversalResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
-const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'reversalId']);
+// Rechecks submit only the reference and proofs. Both inclusion flags belong to the server.
+const reversalReferenceField = 'reversalId';
+const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, reversalReferenceField]);
 
 export async function submitPurchaseReversalLookup(
   form: FormData,
@@ -112,7 +114,7 @@ export async function submitPurchaseReversalLookup(
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  const references = form.getAll('reversalId');
+  const references = form.getAll(reversalReferenceField);
   if (
     references.length !== 1 ||
     typeof references[0] !== 'string' ||
