@@ -69,6 +69,7 @@ import {
   MAX_PURCHASE_LOOKUPS,
   type PurchaseLookup,
   type PurchaseLookups,
+  purchaseLookupEvaluationsSchema,
   purchaseLookupIdsSchema,
   type PurchaseReversalLookup,
   type PurchaseReversalLookups,
@@ -242,6 +243,10 @@ const purchasePointSchema = {
   properties: purchasePointFields,
 };
 const purchaseLookupsRequest = z.strictObject({ orderIds: purchaseLookupIdsSchema });
+const purchaseLookupBatchRequest = z.union([
+  purchaseLookupsRequest,
+  z.strictObject({ evaluations: purchaseLookupEvaluationsSchema }),
+]);
 const purchaseBreakdownsRequest = purchaseLookupsRequest.extend({
   includeLineRefs: purchaseBreakdownRequest.shape.includeLineRefs,
 });
@@ -361,6 +366,19 @@ const purchaseReversalSchema = {
 const purchaseLookupOrderId = {
   type: 'string',
   description: 'ORD_ followed by a 26-character ULID',
+};
+const purchaseLookupEvaluation = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['evaluatedAt', 'evaluationRef'],
+  properties: {
+    evaluatedAt: {
+      type: 'string',
+      format: 'date-time',
+      description: 'Original UTC timestamp with milliseconds',
+    },
+    evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+  },
 };
 const lookupReservedPoints = {
   name: 'includeReservedPoints',
@@ -1278,19 +1296,7 @@ export class RewardController {
             orderId: purchaseLookupOrderId,
           },
         },
-        {
-          type: 'object',
-          additionalProperties: false,
-          required: ['evaluatedAt', 'evaluationRef'],
-          properties: {
-            evaluatedAt: {
-              type: 'string',
-              format: 'date-time',
-              description: 'Original UTC timestamp with milliseconds',
-            },
-            evaluationRef: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-          },
-        },
+        purchaseLookupEvaluation,
       ],
     },
   })
@@ -1328,25 +1334,30 @@ export class RewardController {
   @RequirePlatformUserId()
   @Roles(...purchaseStatementRoles)
   @ApiOperation({
-    summary: 'Find my purchase grants or evaluations by exact order IDs',
+    summary: 'Find my purchase grants or evaluations by order IDs or evaluation references',
     description:
-      'Read only. One result per ID in request order from a single snapshot. IDs are not echoed. Absent and foreign orders both return only a null grantId.',
+      'Read only. Supply either order IDs or evaluation pairs from outstanding purchases. One result per input in request order from a single snapshot. Inputs are never echoed. Absent and foreign purchases both return only a null grantId.',
   })
   @ApiQuery(lookupReservedPoints)
   @ApiBody({
     schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['orderIds'],
-      properties: {
-        orderIds: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_LOOKUPS,
-          uniqueItems: true,
-          items: purchaseLookupOrderId,
+      oneOf: [
+        purchaseBatchBody,
+        {
+          type: 'object',
+          additionalProperties: false,
+          required: ['evaluations'],
+          properties: {
+            evaluations: {
+              type: 'array',
+              minItems: 1,
+              maxItems: MAX_PURCHASE_LOOKUPS,
+              uniqueItems: true,
+              items: purchaseLookupEvaluation,
+            },
+          },
         },
-      },
+      ],
     },
   })
   @ApiOkResponse({
@@ -1372,15 +1383,15 @@ export class RewardController {
     },
   })
   @ApiBadRequestResponse({
-    description: 'Invalid, duplicate or out-of-range order IDs or unexpected fields.',
+    description: 'Invalid, duplicate or out-of-range purchase keys or unexpected fields.',
   })
   async lookupPurchases(
-    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
+    @Body(zodPipe(purchaseLookupBatchRequest)) body: z.infer<typeof purchaseLookupBatchRequest>,
     @Query(zodPipe(purchaseLookupQuery)) query: z.infer<typeof purchaseLookupQuery>,
   ): Promise<PurchaseLookups> {
     this.assertAccess();
     const result = await this.rewards.lookupPurchases(
-      body.orderIds,
+      'orderIds' in body ? body.orderIds : body.evaluations,
       query.includeReservedPoints === 'true',
     );
     assertOwnRewardRows([result]);

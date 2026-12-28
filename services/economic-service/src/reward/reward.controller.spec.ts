@@ -4111,6 +4111,125 @@ describe('reward module selection', () => {
       const miss = { grantId: null };
       const posted = { ...purchase, id: rewardId(4), sourceReference: postedId };
       const evaluated = { ...frozenSource, sourceReference: evaluatedId, ruleIds: [ruleId] };
+      const pair = { evaluatedAt: at.toISOString(), evaluationRef: 'a'.repeat(64) };
+      const tooManyEvaluations = tooMany.map((_, i) => ({
+        ...pair,
+        evaluationRef: String(i).repeat(64),
+      }));
+
+      it('resolves tied history references in input order after posting and compensation on retry', async () => {
+        harness = await start(profile('rewards'));
+        const { api, db, tx, queryRaw, enqueue, run } = harness;
+        const sources = [missingId, foreignId, evaluatedId, postedId, orderId];
+        const triggerEvent = purchase.triggerEvent;
+        const outstanding = sources.map((sourceReference) => ({
+          ...owner,
+          triggerEvent,
+          sourceReference,
+          evaluatedAt: at,
+          outcome: 'EVALUATED',
+          outstandingRuleCount: 1,
+          matchedGrantId: null,
+        }));
+        queryRaw
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce(outstanding);
+        const page = await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent })
+          .expect(200);
+        const rows: (typeof pair)[] = page.body.outstandingPurchases;
+        const evaluations = rows
+          .map(({ evaluatedAt, evaluationRef }) => ({ evaluatedAt, evaluationRef }))
+          .reverse();
+        const read = (optIn: boolean) =>
+          api('driver')
+            .post(path)
+            .query(optIn ? { includeReservedPoints: 'true' } : {})
+            .send({ evaluations });
+
+        // Even a matching opaque reference cannot override a foreign durable owner.
+        const decisions = sources.map((sourceReference) => ({
+          ...evaluated,
+          sourceReference,
+          evaluatedAt: at,
+          ...(sourceReference === foreignId && { organizationId: tenantB }),
+          ...(sourceReference === missingId && { subjectUserId: 'peer' }),
+        }));
+        tx.rewardSourceEvaluation.findMany
+          .mockResolvedValueOnce(decisions)
+          .mockRejectedValueOnce(new Error('failed lookup ' + evaluations[1]!.evaluationRef))
+          .mockResolvedValue(decisions);
+        tx.reward.findFirst.mockResolvedValueOnce({ ...pointsGrant, ruleId });
+        queryRaw.mockResolvedValueOnce([full]);
+        const failure = await read(true).expect(500);
+        expect(failure.body).not.toHaveProperty('items');
+        expectNotDisclosed(failure.body, [
+          owner.userId,
+          grantId,
+          orderId,
+          evaluations[1]!.evaluationRef,
+        ]);
+
+        for (const optIn of [false, true, true]) {
+          db.$transaction.mockClear();
+          tx.rewardSourceEvaluation.findMany.mockClear();
+          tx.reward.findFirst
+            .mockClear()
+            .mockResolvedValueOnce({ ...pointsGrant, ruleId })
+            .mockResolvedValueOnce({ ...posted, ruleId })
+            .mockResolvedValueOnce(null);
+          queryRaw
+            .mockClear()
+            .mockResolvedValueOnce([full])
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([]);
+          if (optIn) queryRaw.mockResolvedValueOnce([{ ...owner, ruleId, points: 7 }]);
+          const response = await read(optIn).expect(200);
+          expect(response.headers['cache-control']).toBe('private, no-store');
+          expect(response.body).toStrictEqual({
+            ...owner,
+            items: [
+              { grantId, reversal: { status: 'APPLIED', hasPendingCase: false } },
+              { grantId: posted.id },
+              {
+                ...miss,
+                evaluation: 'EVALUATED',
+                outstandingRuleCount: 1,
+                ...(optIn && { outstandingPoints: 7 }),
+              },
+              miss,
+              miss,
+            ],
+          });
+          expect(db.$transaction).toHaveBeenCalledTimes(1);
+          expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+            isolationLevel: 'RepeatableRead',
+          });
+          expect(tx.rewardSourceEvaluation.findMany).toHaveBeenCalledWith(
+            expect.objectContaining({
+              where: {
+                organizationId: owner.organizationId,
+                subjectUserId: owner.userId,
+                triggerEvent,
+                origin: 'EVENT',
+                outcome: 'EVALUATED',
+                evaluatedAt: at,
+              },
+            }),
+          );
+          expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
+          expect(tx.reward.findFirst).toHaveBeenCalledTimes(3);
+          expect(queryRaw).toHaveBeenCalledTimes(optIn ? 4 : 3);
+        }
+        expect(tx.reward.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.create).not.toHaveBeenCalled();
+        expect(tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+        expect(tx.idempotencyKey.create).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+      });
 
       it('keeps mixed results in request order on one owned snapshot per read or replay', async () => {
         harness = await start(profile('rewards'));
@@ -4288,6 +4407,55 @@ describe('reward module selection', () => {
         }
       });
 
+      it('requires a single bounded list of distinct, complete evaluation pairs before storage', async () => {
+        harness = await start(profile('rewards'));
+        const { api, app, storage } = harness;
+        const body = { evaluations: [pair] };
+        await request(app.getHttpServer()).post(path).send(body).expect(401);
+        for (const actor of ['auditor', 'supplier', 'no-id']) {
+          await api(actor).post(path).send(body).expect(403);
+        }
+        await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
+        for (const invalid of [
+          { evaluations: pair },
+          { evaluations: [] },
+          {
+            evaluations: [
+              pair,
+              { evaluationRef: pair.evaluationRef, evaluatedAt: pair.evaluatedAt },
+            ],
+          },
+          { evaluations: tooManyEvaluations },
+          { evaluations: [{ evaluatedAt: pair.evaluatedAt }] },
+          { evaluations: [{ evaluationRef: pair.evaluationRef }] },
+          { evaluations: [pair, { ...pair, evaluatedAt: '2026-02-30T00:00:00.000Z' }] },
+          { evaluations: [{ ...pair, evaluatedAt: '2026-01-01T00:00:00Z' }] },
+          { evaluations: [{ ...pair, evaluatedAt: '2026-01-01T00:00:00.000+00:00' }] },
+          { evaluations: [{ ...pair, evaluationRef: 'A'.repeat(64) }] },
+          { evaluations: [{ ...pair, evaluationRef: 'a'.repeat(63) }] },
+          { evaluations: [{ ...pair, ...owner }] },
+          { evaluations: [{ ...pair, orderId }] },
+          { evaluations: [pair, orderId] },
+          { orderIds: [pair] },
+          { ...body, orderIds: [orderId] },
+          { ...body, includeReservedPoints: true },
+        ]) {
+          const response = await api('driver').post(path).send(invalid).expect(400);
+          expectNotDisclosed(response.body, [pair.evaluationRef, orderId, owner.userId]);
+        }
+        for (const sibling of ['/statements', '/breakdowns']) {
+          await api('driver')
+            .post(purchasePath + sibling)
+            .send(body)
+            .expect(400);
+        }
+        expect(storage).not.toHaveBeenCalled();
+        for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
+          const absent = await api(actor).post(path).send(body).expect(200);
+          expect(absent.body.items).toStrictEqual([miss]);
+        }
+      });
+
       it('also rejects unverified, unauthorized or malformed direct service calls', async () => {
         harness = await start(profile('rewards'));
         const service = harness.app.get(RewardService);
@@ -4299,10 +4467,22 @@ describe('reward module selection', () => {
           [{ ...fixtureReader, roles: ['SUPPLIER'] }, 'INSUFFICIENT_ROLE'],
         ] as const) {
           await expect(runWithContext(context, lookup)).rejects.toMatchObject({ code });
+          await expect(
+            runWithContext(context, () => service.lookupPurchases([pair], true)),
+          ).rejects.toMatchObject({ code });
         }
         for (const ids of [[], [orderId, orderId], [grantId], tooMany]) {
           await expect(
             runWithContext(fixtureReader, () => service.lookupPurchases(ids)),
+          ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+        }
+        for (const keys of [
+          [pair, pair],
+          [{ ...pair, evaluationRef: 'invalid' }],
+          tooManyEvaluations,
+        ]) {
+          await expect(
+            runWithContext(fixtureReader, () => service.lookupPurchases(keys)),
           ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
         }
         expect(harness.storage).not.toHaveBeenCalled();

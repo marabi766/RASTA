@@ -191,6 +191,16 @@ export const purchaseLookupIdsSchema = prefixedIdSchema(ID_PREFIXES.order)
   .min(1)
   .max(MAX_PURCHASE_LOOKUPS)
   .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct');
+export const purchaseLookupEvaluationsSchema = evaluationKeySchema
+  .array()
+  .min(1)
+  .max(MAX_PURCHASE_LOOKUPS)
+  .refine(
+    (keys) =>
+      new Set(keys.map(({ evaluatedAt, evaluationRef }) => evaluatedAt + evaluationRef)).size ===
+      keys.length,
+    'Evaluation pairs must be distinct',
+  );
 type PurchaseLookupItem =
   | { grantId: string; reversal?: PurchaseReversal }
   | { grantId: null; evaluation?: 'NO_RULE' }
@@ -2363,22 +2373,25 @@ export class RewardService {
   }
 
   async lookupPurchases(
-    orderIds: readonly string[],
+    inputs: readonly string[] | readonly EvaluationKey[],
     includeReservedPoints = false,
   ): Promise<PurchaseLookups> {
     const scope = this.verifiedPurchaseReader();
-    const ids = purchaseLookupIdsSchema.safeParse(orderIds);
-    if (!ids.success) {
-      const message = 'Invalid order ID list';
-      throw RastaError.validation([{ path: 'orderIds', message }], message);
+    const byEvaluation = Array.isArray(inputs) && typeof inputs[0] === 'object';
+    const schema = byEvaluation ? purchaseLookupEvaluationsSchema : purchaseLookupIdsSchema;
+    const keys = schema.safeParse(inputs);
+    if (!keys.success) {
+      const path = byEvaluation ? 'evaluations' : 'orderIds';
+      const message = byEvaluation ? 'Invalid evaluation list' : 'Invalid order ID list';
+      throw RastaError.validation([{ path, message }], message);
     }
 
     // Posting or compensation can race a read. Keep every position on the same snapshot.
     return this.prisma.client.$transaction(
       async (tx) => {
         const items: PurchaseLookupItem[] = [];
-        for (const orderId of ids.data) {
-          items.push(await this.readPurchaseLookup(tx, scope, orderId, includeReservedPoints));
+        for (const key of keys.data) {
+          items.push(await this.readPurchaseLookup(tx, scope, key, includeReservedPoints));
         }
         return { ...scope, items };
       },
