@@ -22,6 +22,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 import { MAX_CATALOGUE_CATEGORY } from '../MarketplaceScreen';
+import { canPreviewAsSeller, PRODUCT_SEGMENT, SELLER_PREVIEW } from '../seller-preview';
 import { OffersScreen } from './OffersScreen';
 import {
   actingOrganizationId,
@@ -34,9 +35,8 @@ import { pageContext, pageParamsWithContext } from '@/server/page-context';
  * The `/marketplace/[productId]` route — مقایسه پیشنهادها (docs/16 §
  * ۱۶٫۶, role `PROCUREMENT_USER`).
  *
- * The id is whatever was in the URL and is treated as such, matching
- * `/assets/[id]`: encoded into the gateway path rather than interpolated,
- * and never used for a decision here.
+ * The route id is untrusted. Encode it for gateway reads and check its shape
+ * before using it as a seller filter. Only the session supplies roles.
  */
 export const dynamic = 'force-dynamic';
 
@@ -131,6 +131,11 @@ export default async function ProductOffersPage({
       suppliers={suppliers}
       supplierScope={supplierRecordScope(session)}
       productId={productId}
+      sellerPreview={
+        search.from === SELLER_PREVIEW.from &&
+        PRODUCT_SEGMENT.test(productId) &&
+        canPreviewAsSeller(roles)
+      }
       sort={sort}
       catalogue={catalogue}
       demoMode={demoMode}

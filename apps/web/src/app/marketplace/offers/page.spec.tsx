@@ -1719,6 +1719,13 @@ const activeProduct = {
 
 describe('seller links to the buyer comparison', () => {
   const label = /مقایسهٔ پیشنهادهای منتشرشده/;
+  const returnLabel = /بازگشت به مدیریت پیشنهادهای فروش/;
+
+  function managementQuery(comparison: string): Record<string, string> {
+    const query = linkParams(comparison, returnLabel, '/marketplace/offers', '#seller-offers');
+    expect(query).toEqual(boundQuery(session, { productId: published.productId }));
+    return query;
+  }
 
   function queueSellerPage(offer: SellerOffer, nextCursor: string | null = null): void {
     jest
@@ -1734,7 +1741,7 @@ describe('seller links to the buyer comparison', () => {
       `/marketplace/${published.productId}`,
       `#offer-${published.id}`,
     );
-    expect(query).toEqual({ ctx: pageContext(session) });
+    expect(query).toEqual(boundQuery(session, { from: 'seller-offers' }));
     jest.mocked(currentSession).mockResolvedValueOnce(active);
     const page = await ProductOffersPage({
       params: Promise.resolve({ productId: published.productId }),
@@ -1781,6 +1788,7 @@ describe('seller links to the buyer comparison', () => {
       const path = `/marketplace/${offer.productId}`;
       expect(linkParams(row, label, path, `#offer-${offer.id}`)).toEqual({
         ctx: pageContext(session),
+        from: 'seller-offers',
       });
       const anchor = row.match(/<a [^>]*href="\/marketplace\/PRD[^"]+"[^>]*>/)?.[0];
       expect(anchor).toContain('target="_blank"');
@@ -1792,12 +1800,12 @@ describe('seller links to the buyer comparison', () => {
   });
 
   it.each([true, false])(
-    'uses only the live comparison for the seller target (visible: %s)',
+    'returns to current seller offers for the previewed product (still published: %s)',
     async (visible) => {
       queueSellerPage(published);
       const { html } = await renderPage();
       const own = { ...published, supplierQualification: 'QUALIFIED' };
-      const rival = { ...own, id: 'OFR_PUBLIC_2', supplierOrganizationId: 'ORG_B' };
+      const rival = { ...own, id: 'OFR_PUBLIC_2', supplierOrganizationId: 'ORG-B' };
       const calls = jest.mocked(fetch);
       calls
         .mockResolvedValueOnce(
@@ -1824,9 +1832,27 @@ describe('seller links to the buyer comparison', () => {
       }
       expect(comparison).toContain(`id="offer-${rival.id}"`);
       expect(comparison).not.toContain('name="submission"');
+
+      const back = managementQuery(comparison);
+      const before = calls.mock.calls.length;
+      queueSellerPage(
+        visible
+          ? published
+          : { ...published, status: 'WITHDRAWN', revision: nextRevision, version: 2 },
+      );
+      const returned = await renderPage(session, back);
+      expect(String(calls.mock.calls[before]![0])).toBe(
+        'http://gateway.test/v1/offers?productId=PRD_A',
+      );
+      expect(returned.html).toContain('id="seller-offers"');
+      const table = returned.html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+      expect(table).toContain(published.id);
+      expect(table).toContain(visible ? 'منتشرشده' : 'پس‌گرفته‌شده');
+      if (!visible) expect(table).not.toMatch(label);
       for (const [url, init] of calls.mock.calls) {
         expect(String(url)).not.toContain(own.id);
         expect(init?.method).toBe('GET');
+        expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
       }
     },
   );
@@ -1847,6 +1873,26 @@ describe('seller links to the buyer comparison', () => {
     );
   });
 
+  it('falls back to catalogue navigation when seller management is disabled after opening', async () => {
+    queueSellerPage(published);
+    const { html } = await renderPage();
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(
+        response({ ...activeProduct, category: 'ترمز', unit: 'جفت', kind: 'GOOD' }),
+      )
+      .mockResolvedValueOnce(response({ items: [] }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/marketplace/offers',
+      async () => {
+        const comparison = await openComparison(html);
+        expect(comparison).not.toMatch(returnLabel);
+        expect(comparison).toContain('بازگشت به نتایج جست‌وجو');
+      },
+    );
+  });
+
   it('rejects a changed organization before reading and respects denied buyer access', async () => {
     queueSellerPage(published);
     const { html } = await renderPage();
@@ -1861,6 +1907,7 @@ describe('seller links to the buyer comparison', () => {
       .mockResolvedValueOnce(response({ simulated: true }));
     const denied = await openComparison(html);
     expect(denied).toContain('دسترسی ندارید');
+    expect(denied + switched).not.toMatch(returnLabel);
     expect(denied + switched).not.toMatch(/PRIVATE-SKU|OFR_PUBLIC|۹٬۰۰۷|name="submission"/);
     expect(fetch).toHaveBeenCalledTimes(5);
   });
@@ -1901,6 +1948,7 @@ describe('seller links to the buyer comparison', () => {
     const comparison = await openComparison(last.html);
     expect(comparison).toContain('لنت تازه');
     expect(comparison).toContain('هیچ پیشنهادی منتشر نشده');
+    managementQuery(comparison);
     expect(comparison).not.toMatch(/OFR_PUBLIC|۹٬۰۰۷|name="submission"/);
     expect(calls.mock.calls.slice(before).map(([url]) => String(url))).toEqual([
       'http://gateway.test/v1/products/PRD_A',

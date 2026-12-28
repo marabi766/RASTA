@@ -311,13 +311,17 @@ async function readSupplier(viewer: WebSession, url: URL): Promise<ReturnType<ty
   return render(<>{(page.props as { children: ReactNode }).children}</>);
 }
 
-function navigationLink(view: ReturnType<typeof render>, name: string | RegExp): HTMLAnchorElement {
+function navigationLink(
+  view: ReturnType<typeof render>,
+  name: string | RegExp,
+  hash = '',
+): HTMLAnchorElement {
   const link = view.getByRole('link', { name });
   if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected a navigation anchor');
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   const url = new URL(link.href);
   expect(url.origin).toBe(window.location.origin);
-  expect(url.hash).toBe('');
+  expect(url.hash).toBe(hash);
   expect([...url.searchParams]).toHaveLength(new Set(url.searchParams.keys()).size);
   return link;
 }
@@ -329,6 +333,13 @@ function retryUrl(view: ReturnType<typeof render>): URL {
 function resultsQuery(view: ReturnType<typeof render>): Record<string, string> {
   const url = new URL(navigationLink(view, /بازگشت به نتایج/).href);
   expect(url.pathname).toBe('/marketplace');
+  return Object.fromEntries(url.searchParams);
+}
+
+function sellerOffersQuery(view: ReturnType<typeof render>): Record<string, string> {
+  const link = navigationLink(view, /بازگشت به مدیریت پیشنهادهای فروش/, '#seller-offers');
+  const url = new URL(link.href);
+  expect(url.pathname).toBe('/marketplace/offers');
   return Object.fromEntries(url.searchParams);
 }
 
@@ -345,6 +356,7 @@ describe('reading the offers page', () => {
     jest.mocked(submitPlaceOrder).mockClear();
     jest.replaceProperty(process, 'env', {
       NODE_ENV: 'test',
+      RASTA_PROVINCE_PROFILE: process.env.RASTA_PROVINCE_PROFILE,
       API_GATEWAY_URL: 'http://gateway.test:3000',
       OIDC_ISSUER_URL: 'http://issuer.test/realms/rasta',
       OIDC_CLIENT_ID: 'rasta-web',
@@ -405,6 +417,78 @@ describe('reading the offers page', () => {
     },
   );
 
+  it.each([
+    { roles: ['PROCUREMENT_USER'], from: 'seller-offers' },
+    { roles: ['SUPPLIER', 'AUDITOR'], from: 'seller-offers' },
+    { roles: ['SUPPLIER', 'PROCUREMENT_USER'], from: undefined },
+    { roles: ['SUPPLIER'], from: ['seller-offers', 'seller-offers'] },
+  ])('keeps catalogue navigation for roles $roles and source $from', async ({ roles, from }) => {
+    const viewer = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', roles) };
+    mockReads();
+    const view = await readPage(viewer, PRODUCT.id, boundQuery(viewer, { from }));
+    expect(resultsQuery(view)).toEqual({});
+    expect(view.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    expect(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')).has('from')).toBe(false);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('ignores a seller hint without organization context', async () => {
+    const seller = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) };
+    mockReads();
+    const view = await readPage(seller, PRODUCT.id, { from: 'seller-offers' });
+    expect(resultsQuery(view)).toEqual({});
+    expect(view.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    expect(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')).has('from')).toBe(false);
+  });
+
+  it.each([404, 403])(
+    'distinguishes a missing list from denied offer access (%i)',
+    async (status) => {
+      const seller = {
+        ...buyerSession(),
+        accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']),
+      };
+      mockReads({ read: 'offers', status });
+      const view = await readPage(
+        seller,
+        PRODUCT.id,
+        boundQuery(seller, { from: 'seller-offers' }),
+      );
+      if (status === 404) {
+        expect(sellerOffersQuery(view)).toEqual(boundQuery(seller, { productId: PRODUCT.id }));
+      } else {
+        expect(resultsQuery(view)).toEqual({});
+        expect(view.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+      }
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the seller preview on retry and sort, returning only to the route product', async () => {
+    const seller = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) };
+    const origin = boundQuery(seller, { from: 'seller-offers' });
+    mockReads({ read: 'offers', status: 503 });
+    const failed = await readPage(seller, PRODUCT.id, {
+      ...origin,
+      returnTo: '//outside.test',
+      productId: 'PRD_OTHER',
+    });
+    const retry = retryUrl(failed);
+    expect(Object.fromEntries(retry.searchParams)).toEqual(origin);
+    failed.unmount();
+
+    mockReads();
+    const view = await readPage(seller, PRODUCT.id, Object.fromEntries(retry.searchParams));
+    const sort = 'PRICE_DESC';
+    fireEvent.change(view.getByRole('combobox', { name: 'ترتیب' }), { target: { value: sort } });
+    expect(Object.fromEntries(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')))).toEqual({
+      ...origin,
+      sort,
+    });
+    expect(sellerOffersQuery(view)).toEqual(boundQuery(seller, { productId: PRODUCT.id }));
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
   it('re-sorts offers and returns to the same catalogue search without changing order inputs', async () => {
     const buyer = buyerSession();
     const initial = boundQuery(buyer, { ...FILTERS, sort: 'PRICE_DESC', quantity: '3' });
@@ -418,6 +502,7 @@ describe('reading the offers page', () => {
       idempotencyKey: 'ignored',
     });
     expect(resultsQuery(view)).toEqual(initial);
+    expect(view.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
     const checkout = comparisonForm(view, 'ثبت سفارش');
     expect(within(checkout).getByRole('combobox')).toHaveValue('');
     fireEvent.click(view.getByRole('button', { name: /انتخاب پیشنهاد/ }));
