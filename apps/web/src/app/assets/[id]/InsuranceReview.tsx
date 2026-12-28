@@ -35,6 +35,7 @@ import {
   MatchedPolicyBatch,
   MatchedPolicyVerification,
   RenewalPolicyVerification,
+  useVerificationDossier,
   VerificationProvider,
   type ReceiptRefresh,
   type ReceiptScope,
@@ -1662,7 +1663,7 @@ function PolicyOverlaps({
       <p>اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد با بیمه‌نامه‌های فعال کافی نیست.</p>
     ) : null;
   if (!matches.length) return unavailable;
-  const saleReview = !renewal && !simulated;
+  const inspectSeparately = !renewal && (!simulated || saleHistoryLinks !== undefined);
   const label = simulated
     ? 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی'
     : 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده';
@@ -1699,7 +1700,7 @@ function PolicyOverlaps({
           ) => {
             const destination = renewal ? renewalReviewHref : historyHref;
             const href =
-              destination && (!saleReview || saleHistoryLinks?.has(destination))
+              destination && (!inspectSeparately || saleHistoryLinks?.has(destination))
                 ? destination
                 : undefined;
             const title = (
@@ -1713,12 +1714,12 @@ function PolicyOverlaps({
                 {href ? (
                   <a
                     href={href}
-                    target={saleReview ? '_blank' : undefined}
-                    rel={saleReview ? 'noopener noreferrer' : undefined}
+                    target={inspectSeparately ? '_blank' : undefined}
+                    rel={inspectSeparately ? 'noopener noreferrer' : undefined}
                     className="underline underline-offset-4"
                   >
                     {title}
-                    {saleReview && ' (مشاهدهٔ سابقه در برگهٔ جدید)'}
+                    {inspectSeparately && ' (مشاهدهٔ سابقه در برگهٔ جدید)'}
                   </a>
                 ) : (
                   title
@@ -3108,6 +3109,8 @@ type LostReceiptProps = {
   samples: Labels;
   refresh: ReviewProps['refresh'];
   renewalHref: string | undefined;
+  overlapCandidates: ReviewProps['overlapCandidates'];
+  pageContext?: string | undefined;
   freshSaleComparison?: ReactElement | null;
   policyLabel?: string;
   compact?: boolean;
@@ -3117,8 +3120,25 @@ type LostReceiptProps = {
 
 function LostReceipt(props: LostReceiptProps): ReactElement {
   const { renewalHref } = validatedRenewalLinks(props);
+  const dossier = useVerificationDossier();
+  const pageContext = dossier?.context ?? props.pageContext;
+  const sale = props.review.renewalPolicyId === null;
+  const scopedSale =
+    sale &&
+    !props.renewalHref &&
+    matchesReceiptScope(props.review, props.refresh) &&
+    (!dossier || dossier.assetId === props.review.assetId) &&
+    (!props.pageContext || props.pageContext === pageContext);
   // A completed or in-flight lookup belongs to its original policy and context.
-  return <LostReceiptLookup key={renewalHref} {...props} renewalHref={renewalHref} />;
+  return (
+    <LostReceiptLookup
+      key={sale ? JSON.stringify([dossier?.assetId, pageContext]) : renewalHref}
+      {...props}
+      renewalHref={renewalHref}
+      pageContext={pageContext}
+      overlapCandidates={scopedSale ? props.overlapCandidates : undefined}
+    />
+  );
 }
 
 function LostReceiptLookup({
@@ -3126,6 +3146,8 @@ function LostReceiptLookup({
   samples,
   refresh,
   renewalHref,
+  pageContext,
+  overlapCandidates,
   freshSaleComparison,
   policyLabel = '',
   compact = false,
@@ -3155,6 +3177,10 @@ function LostReceiptLookup({
   const unavailable = renewal
     ? 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'
     : 'پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست.';
+  const saleHistoryLinks =
+    !pending && result?.kind === 'SIMULATED' && pageContext && overlapCandidates
+      ? validatedSaleHistoryLinks(review.assetId, pageContext, overlapCandidates)
+      : undefined;
   const lookup = (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       <p className="text-sm text-content-muted">
@@ -3187,7 +3213,10 @@ function LostReceiptLookup({
             renewalHref={renewalHref}
             source={undefined}
             quote={undefined}
-            overlapCandidates={undefined}
+            overlapCandidates={overlapCandidates?.filter(
+              ({ href }) => href && saleHistoryLinks?.has(href),
+            )}
+            saleHistoryLinks={saleHistoryLinks}
           />
           {freshSaleComparison}
         </>
@@ -3780,6 +3809,7 @@ function ReceiptHistoryContent({
           samples={samples}
           refresh={refresh}
           renewalHref={renewalHref}
+          overlapCandidates={overlapCandidates}
           freshSaleComparison={freshSaleComparison}
           policyLabel={policyLabel}
         />
@@ -4256,6 +4286,8 @@ function OfferReview({
         samples={samples}
         refresh={refresh}
         renewalHref={renewalHref}
+        overlapCandidates={overlapCandidates}
+        pageContext={reopenedSale?.context}
         compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
         onStart={() => setRecovering(true)}
         {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
