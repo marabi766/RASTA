@@ -17,10 +17,13 @@ const transactionOwners = [
 ] as const satisfies readonly ProvinceService[];
 export type TransactionOwner = (typeof transactionOwners)[number];
 const HEALTH_UNAVAILABLE = 503;
+const HEALTH_OK = 200;
 const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
 
-// These routes are the readback of the previous build, common to all three faults.
+const recoveryEvidence = build.extend({ databases, dumpManifestSha256: sha256 });
+
+// Both planned rollbacks and rejected candidates require the same previous-build readback.
 const restored = z.strictObject({
   restored: z.literal('previous'),
   enabled: z.tuple([
@@ -36,13 +39,15 @@ const restored = z.strictObject({
     z.literal('/v1/insurance-policies'),
   ]),
   databases,
-  recovery: build.extend({ rejected: build, databases, dumpManifestSha256: sha256 }),
   // The writer releases this recommendation only after successful cleanup.
   restartRecommendation: z.strictObject({
     scope: z.literal('isolated-rehearsal'),
     slot: z.literal('previous'),
     requiredRestores: z.array(z.strictObject({ service: z.string(), database: z.string() })),
   }),
+});
+const rejection = restored.extend({
+  recovery: recoveryEvidence.extend({ rejected: build }),
 });
 
 // backup-restore-drill-main writes intermediate reports with passed=false.
@@ -71,11 +76,25 @@ const report = z.object({
   reportWriteFailures: z.never().optional(),
   provinceCheck: z.never().optional(),
   provinceFailure: z.never().optional(),
-  province: z.discriminatedUnion('candidateStatus', [
-    restored.extend({ candidateStatus: z.literal(HEALTH_UNAVAILABLE) }),
-    restored.extend({
-      candidateStatus: z.literal(200),
+  // Never strip a second, standalone rollback outcome alongside the versioned one.
+  mode: z.never().optional(),
+  scenario: z.never().optional(),
+  candidateStatus: z.never().optional(),
+  failedRoute: z.never().optional(),
+  failedCheck: z.never().optional(),
+  restored: z.never().optional(),
+  recovery: z.never().optional(),
+  restartRecommendation: z.never().optional(),
+  // A healthy response alone cannot distinguish a route failure from a planned rollback.
+  province: z.union([
+    rejection.extend({ candidateStatus: z.literal(HEALTH_UNAVAILABLE) }),
+    rejection.extend({
+      candidateStatus: z.literal(HEALTH_OK),
       failedRoute: z.enum([REWARDS, WAREHOUSES]),
+    }),
+    restored.extend({
+      candidateStatus: z.literal(HEALTH_OK),
+      recovery: recoveryEvidence.extend({ replaced: build }),
     }),
   ]),
 });
@@ -83,7 +102,7 @@ const report = z.object({
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
 export type MatchedDrill = {
-  kind: 'misrouted' | 'exposed' | '503';
+  kind: 'planned' | 'misrouted' | 'exposed' | '503';
   comparePreviousPin: (expected: string) => PinComparison;
 };
 export type DrillInspection =
@@ -134,13 +153,13 @@ export function inspectDrillDetails(
     const { province, startedAt, finishedAt } = parsed.data;
     if (Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;
     const { recovery } = province;
-    const { rejected } = recovery;
+    const candidate = 'replaced' in recovery ? recovery.replaced : recovery.rejected;
     if (
       recovery.dumpManifestSha256 !== manifestHash ||
       recovery.profileDigest !== source ||
-      rejected.profileDigest === source ||
-      rejected.pin === recovery.pin ||
-      rejected.revision !== recovery.revision
+      candidate.profileDigest === source ||
+      candidate.pin === recovery.pin ||
+      candidate.revision !== recovery.revision
     )
       return mismatch;
 
@@ -175,6 +194,7 @@ export function inspectDrillDetails(
       return { kind: 'incomplete', missing, missingOwners };
     const comparePreviousPin = previousPinCheck(recovery.pin);
     if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', comparePreviousPin };
+    if (!('failedRoute' in province)) return { kind: 'planned', comparePreviousPin };
     return {
       kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted',
       comparePreviousPin,
