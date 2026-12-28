@@ -890,6 +890,11 @@ export interface PersonalPurchaseStatementItem {
   statement: PersonalPurchaseStatement | null;
 }
 
+export interface PersonalPurchaseBreakdownItem {
+  orderId: string;
+  statement: PersonalPurchaseBreakdown | null;
+}
+
 type StatementFixtures = {
   readonly parts: Pick<
     PurchasePostingSimulation,
@@ -1467,6 +1472,22 @@ export class RewardService {
 
   myPurchaseBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
     return this.personalFixture('parts').myBreakdown(orderId, includeLineRefs);
+  }
+
+  myPurchaseBreakdowns(
+    orderIds: readonly string[],
+    includeLineRefs = false,
+  ): PersonalPurchaseBreakdownItem[] {
+    const ids = purchaseLookupIdsSchema.safeParse(orderIds);
+    if (!ids.success) {
+      throw RastaError.validation([{ path: 'orderIds', message: 'Invalid order ID list' }]);
+    }
+    // Pin one fixture snapshot for all orders, including their original lines and offsets.
+    const purchases = this.personalFixture('parts');
+    return ids.data.map((orderId) => ({
+      orderId,
+      statement: purchases.myBreakdown(orderId, includeLineRefs),
+    }));
   }
 
   myPurchaseHistory(request: PersonalPurchaseHistoryRequest): PersonalPurchaseHistory {
