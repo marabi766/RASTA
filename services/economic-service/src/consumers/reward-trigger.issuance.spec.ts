@@ -110,6 +110,7 @@ describe('reward trigger local insurance delivery', () => {
       f.cancelled.add(sibling.issuanceId);
       await f.interrupt(issued);
       const afterGrant = f.restored();
+      expect(runWithContext(owner, () => afterGrant.myCompensationReceipt(issuanceId))).toBeNull();
       expect(runWithContext(owner, () => afterGrant.myStatement(issuanceId))).toEqual({
         originalPoints: String(points),
         compensationPoints: '0',
@@ -119,6 +120,13 @@ describe('reward trigger local insurance delivery', () => {
 
       f.cancelled.add(issuanceId);
       await f.interrupt(revoked);
+      const afterOffset = f.restored();
+      const receipt = runWithContext(owner, () => afterOffset.myCompensationReceipt(issuanceId));
+      expect(receipt).toMatchObject({
+        ...compensated,
+        status: 'COMPENSATED',
+        receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
       const { consumer, store } = f.restart();
       const committed = store.readIssuances(organizationId);
       await expect(consumer.handleIssuance(revoked, asOf)).resolves.toBe('SKIPPED');
@@ -134,11 +142,16 @@ describe('reward trigger local insurance delivery', () => {
         [issuanceId, 1],
       ]);
       expect(runWithContext(owner, () => saved.myStatement(issuanceId))).toEqual(compensated);
+      expect(runWithContext(owner, () => saved.myCompensationReceipt(issuanceId))).toStrictEqual(
+        receipt,
+      );
       for (const stranger of [
         { ...owner, userId: 'USR-OTHER' },
         { ...owner, organizationId: otherTenant },
-      ])
+      ]) {
         expect(runWithContext(stranger, () => saved.myStatement(issuanceId))).toBeNull();
+        expect(runWithContext(stranger, () => saved.myCompensationReceipt(issuanceId))).toBeNull();
+      }
       expect(f.readIssuance.mock.calls).toEqual([
         [organizationId, sibling.issuanceId],
         ...Array.from({ length: 5 }, () => [organizationId, issuanceId]),
@@ -288,6 +301,7 @@ describe('reward trigger local insurance delivery', () => {
         retained: [{ issuanceId, status: 'REVOKED' }],
       });
       expect(runWithContext(owner, () => saved.myStatement(issuanceId))).toBeNull();
+      expect(runWithContext(owner, () => saved.myCompensationReceipt(issuanceId))).toBeNull();
     }));
 
   it('does not acknowledge or overwrite an intervening posting or pending recovery', () =>

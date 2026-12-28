@@ -1058,6 +1058,28 @@ describe('SYSTEM issuance revocation delivery', () => {
   const retained = { status: 'RETAINED', addedPoints: 0 };
   const duplicate = { status: 'REPLAY', addedPoints: 0 };
   const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+  const reader = {
+    ...principal(),
+    authType: 'USER' as const,
+    roles: ['DRIVER'],
+    userId: beneficiaryUserId,
+    platformUserId: true,
+  };
+
+  it('retains a cancellation without fabricating a receipt when award delivery is disabled', () =>
+    runWithContext(principal(), async () => {
+      const { simulation, readIssuance } = setup();
+      await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'DISABLED',
+      });
+      expect(readIssuance).not.toHaveBeenCalled();
+      readIssuance.mockResolvedValue(revoked);
+      await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual(retained);
+      await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual(duplicate);
+      expect(simulation.history(historyScope)).toStrictEqual([]);
+      expect(runWithContext(reader, () => simulation.myCompensationReceipt(issuanceId))).toBeNull();
+    }));
 
   it('dispatches one offset after an owner outage and rejects late issuance signals', () =>
     runWithContext(principal(), async () => {
@@ -1070,17 +1092,21 @@ describe('SYSTEM issuance revocation delivery', () => {
       const dispatch = (status: 'ISSUED' | 'REVOKED') =>
         dispatcher.dispatch({ ...key, status }, asOf);
       const balance = () => simulation.reversal(request)?.balance(request);
+      const read = () => runWithContext(reader, () => simulation.myCompensationReceipt(issuanceId));
 
       await expect(dispatch('ISSUED')).resolves.toStrictEqual(first);
       readIssuance.mockRejectedValueOnce(new Error('private owner outage'));
       await expect(dispatch('REVOKED')).resolves.toStrictEqual(unavailable);
       expect(balance()).toStrictEqual({ netPoints: 50, offsets: [] });
+      expect(read()).toBeNull();
 
       readIssuance.mockResolvedValue(revoked);
       await expect(dispatch('REVOKED')).resolves.toStrictEqual({
         status: 'SIMULATED',
         addedPoints: -50,
       });
+      const receipt = read();
+      expect(receipt).toMatchObject({ status: 'COMPENSATED', compensationPoints: '-50' });
       await expect(dispatch('REVOKED')).resolves.toStrictEqual(duplicate);
       const compensated = {
         netPoints: 0,
@@ -1092,6 +1118,7 @@ describe('SYSTEM issuance revocation delivery', () => {
       // Even a stale owner snapshot cannot revive the compensated award.
       readIssuance.mockResolvedValueOnce(issued);
       await expect(dispatch('ISSUED')).resolves.toStrictEqual(refused);
+      expect(read()).toStrictEqual(receipt);
       expect(balance()).toStrictEqual(compensated);
       expect(simulation.history(historyScope)).toStrictEqual([
         { issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 },
@@ -1174,6 +1201,7 @@ describe('SYSTEM issuance revocation delivery', () => {
       const { simulate, recreate, readIssuance } = setup();
       const deliver = () => recreate().deliverRevocation(key, asOf);
       const outage = () => readIssuance.mockRejectedValueOnce(new Error('private owner failure'));
+      const read = () => runWithContext(reader, () => recreate().myCompensationReceipt(issuanceId));
       outage();
       await expect(deliver()).resolves.toStrictEqual(unavailable);
       await expect(simulate()).resolves.toStrictEqual(first);
@@ -1186,6 +1214,7 @@ describe('SYSTEM issuance revocation delivery', () => {
       ]) {
         readIssuance.mockResolvedValueOnce({ ...revoked, ...change });
         await expect(deliver()).resolves.toStrictEqual(refused);
+        expect(read()).toBeNull();
       }
       expect(recreate().summary(historyScope)?.remainingPoints).toBe(50n);
       readIssuance.mockResolvedValue(revoked);
@@ -1193,9 +1222,38 @@ describe('SYSTEM issuance revocation delivery', () => {
         { status: 'SIMULATED', addedPoints: -50 },
         duplicate,
       ]);
+      const receipt = read();
+      expect(receipt).toMatchObject({ originalPoints: '50', remainingPoints: '0' });
       outage();
       await expect(deliver()).resolves.toStrictEqual(unavailable);
+      readIssuance.mockResolvedValueOnce({ ...revoked, revokedAt: '2026-04-01T00:01:00Z' });
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      expect(read()).toStrictEqual(receipt);
       expect(recreate().summary(historyScope)?.remainingPoints).toBe(0n);
+    }));
+
+  it('binds the reference to the confirmed instant and rejects a substituted grant', () =>
+    runWithContext(principal(), async () => {
+      const reference = async (revokedAt: string): Promise<string> => {
+        const { store, simulate, readIssuance } = setup();
+        await expect(simulate()).resolves.toStrictEqual(first);
+        readIssuance.mockResolvedValueOnce({ ...revoked, revokedAt });
+        await expect(store.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+          status: 'SIMULATED',
+          addedPoints: -50,
+        });
+        const read = () => runWithContext(reader, () => store.myCompensationReceipt(issuanceId));
+        const receipt = read();
+        if (!receipt) throw new Error('Expected a compensated fixture');
+        const awards = store['awardsByOrganization'].get(organizationId)!;
+        const award = awards.get(issuanceId)!;
+        awards.set(issuanceId, { ...award, grant: { ...award.grant, ruleId: 'other-rule' } });
+        expect(read).toThrow();
+        return receipt.receiptRef;
+      };
+      const original = await reference(revoked.revokedAt);
+      await expect(reference('2026-04-01T00:00:00.000Z')).resolves.toBe(original);
+      await expect(reference('2026-04-01T00:00:01Z')).resolves.not.toBe(original);
     }));
 
   it('rejects invalid owner evidence without suppressing a later award', () =>
@@ -2275,6 +2333,7 @@ describe('isolated issuance awards', () => {
         expect(store.historyPage(historyScope, { cappedOnly: true })).toBeNull();
         expect(() => store.myBreakdown(nextIssuance.issuanceId)).toThrow();
         expect(() => store.myOutcome(nextIssuance.issuanceId)).toThrow();
+        expect(() => store.myCompensationReceipt(nextIssuance.issuanceId)).toThrow();
       }
     });
     expect(readIssuance).not.toHaveBeenCalled();

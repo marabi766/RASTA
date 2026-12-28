@@ -148,6 +148,29 @@ describe('isolated issuance reversal', () => {
       expect(simulation.balance(scope)).toStrictEqual(closed);
     }));
 
+  it('requires the beneficiary context even when a caller knows the exact grant', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      const reader = {
+        ...principal,
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: scope.beneficiaryUserId,
+      };
+      const read = () => simulation.compensationReference(award);
+      expect(runWithContext(reader, read)).toBeNull();
+      await expect(simulation.simulate(revoke, asOf)).resolves.toStrictEqual(offset);
+      expect(runWithContext(reader, read)).toMatch(/^[a-f0-9]{64}$/);
+      for (const actor of [
+        { ...reader, organizationId: foreign.organizationId },
+        { ...reader, userId: reassigned.beneficiaryUserId },
+        { ...reader, platformUserId: false },
+      ])
+        expect(runWithContext(actor, read)).toBeNull();
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+    }));
+
   it('offsets only the frozen partial award once across races and retries', () =>
     runWithContext(principal, async () => {
       const row = { ...award };

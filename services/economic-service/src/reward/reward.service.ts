@@ -73,6 +73,7 @@ import {
   IssuancePostingSimulation,
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
+  type PersonalIssuanceCompensationReceipt,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
   type PersonalIssuanceOutcomePage,
@@ -978,6 +979,7 @@ type StatementFixtures = {
     | 'myStatement'
     | 'myBreakdown'
     | 'myOutcome'
+    | 'myCompensationReceipt'
     | 'myRevocation'
     | 'myRevocations'
     | 'myOutcomeHistory'
@@ -1597,6 +1599,10 @@ export class RewardService {
 
   myIssuanceOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
     return this.personalFixture('insurance').myOutcome(issuanceId);
+  }
+
+  myIssuanceCompensationReceipt(issuanceId: string): PersonalIssuanceCompensationReceipt | null {
+    return this.personalFixture('insurance').myCompensationReceipt(issuanceId);
   }
 
   myIssuanceOutcomes(issuanceIds: readonly string[]): PersonalIssuanceOutcomeItem[] {
