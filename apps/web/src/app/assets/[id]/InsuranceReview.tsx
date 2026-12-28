@@ -54,6 +54,7 @@ import {
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
 type Preview = NonNullable<InsuranceReviewForm['preview']>;
 type RenewalSource = Pick<Preview['current'], 'validTo' | 'premiumMinor'>;
+type CoverageWindow = Pick<Preview['current'], 'coverage' | 'validFrom' | 'validTo'>;
 type Quote = Pick<Preview, 'window' | 'offers'>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
@@ -242,6 +243,7 @@ type PreviousTerms = Pick<
 type OfferPair = Record<keyof Labels, OfferAmounts>;
 // Only display data survives a failed read. A snapshot can never authorize a review.
 type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
+type AlternativeRequest = { sample: keyof Labels; current: Preview['current'] | undefined };
 // A partial quote retry and a changed receipt both lack a reviewed selection,
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
@@ -250,7 +252,7 @@ type RefreshRequest =
       origin: 'REVIEW';
       previous: ComparisonSnapshot;
       savedChoice?: SavedChoice;
-      requestedAlternative?: keyof Labels;
+      requestedAlternative?: AlternativeRequest;
     };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
 type SavedChoice = { references: string[]; label: string };
@@ -823,6 +825,18 @@ function OfferSession({
     } catch {
       result = { kind: 'UNAVAILABLE' };
     }
+    // Keep retries bound to the policy and period that were repriced. Discard
+    // the whole response, including its tokens, if that comparison no longer applies.
+    if (
+      renewalPolicyId !== null &&
+      request.origin === 'REVIEW' &&
+      request.requestedAlternative &&
+      result.kind === 'COMPARISON' &&
+      (!sameRenewalSource(request.requestedAlternative.current, result.current) ||
+        result.quote.coverageOverlap ||
+        !sameCoverageWindow(request.previous.window, result.quote.window))
+    )
+      result = { kind: 'UNAVAILABLE' };
     const next =
       request.origin === 'REVIEW' && result.kind === 'COMPARISON'
         ? { ...request, previous: displayedTerms(request.previous) }
@@ -1232,8 +1246,8 @@ function RenewalReviewCoverage({
 }
 
 function coverageDateChange(
-  first: Quote['window'],
-  second: Quote['window'],
+  first: CoverageWindow,
+  second: CoverageWindow,
 ): 'start' | 'end' | 'both' | null {
   // Both windows are validated UTC midnights. Equivalent wire formats may differ.
   const start = Date.parse(first.validFrom) !== Date.parse(second.validFrom);
@@ -1241,6 +1255,23 @@ function coverageDateChange(
   if (start && end) return 'both';
   if (start) return 'start';
   return end ? 'end' : null;
+}
+
+function sameCoverageWindow(first: CoverageWindow, second: CoverageWindow): boolean {
+  return first.coverage === second.coverage && coverageDateChange(first, second) === null;
+}
+
+function sameRenewalSource(
+  first: Preview['current'] | undefined,
+  second: Preview['current'] | undefined,
+): boolean {
+  return (
+    !!first &&
+    !!second &&
+    sameCoverageWindow(first, second) &&
+    first.premiumMinor === second.premiumMinor &&
+    first.insuredValueMinor === second.insuredValueMinor
+  );
 }
 
 const DATE_CHANGE_LABEL = {
@@ -1257,12 +1288,7 @@ function sameAmounts(first: OfferAmounts, second: OfferAmounts): boolean {
 
 function comparableOffer(quote: Quote, terms: PreviousTerms): OfferAmounts | undefined {
   const selected = quote.offers[terms.sample];
-  if (
-    selected.status !== 'AVAILABLE' ||
-    quote.window.coverage !== terms.window.coverage ||
-    coverageDateChange(quote.window, terms.window) !== null
-  )
-    return;
+  if (selected.status !== 'AVAILABLE' || !sameCoverageWindow(quote.window, terms.window)) return;
   return selected;
 }
 
@@ -2491,6 +2517,45 @@ function validatedRenewalLinks({
   return comparison === renewalComparisonHref
     ? { renewalHref, renewalComparisonHref }
     : { renewalHref };
+}
+
+// The comparison link can corroborate the page scope, never supply a policy to the action.
+function matchesRenewalComparison(
+  {
+    review,
+    renewalHref,
+    refresh,
+    source,
+  }: Pick<ReviewProps, 'review' | 'renewalHref' | 'refresh' | 'source'>,
+  comparisonHref: string | undefined,
+): boolean {
+  const { renewalPolicyId, preview } = review;
+  if (!renewalPolicyId || !preview || !comparisonHref) return false;
+  if (
+    refresh &&
+    (refresh.policyId !== renewalPolicyId ||
+      refresh.assetId !== review.assetId ||
+      refresh.csrfToken !== review.csrfToken)
+  )
+    return false;
+  if (
+    source &&
+    (Date.parse(source.validTo) !== Date.parse(preview.current.validTo) ||
+      source.premiumMinor !== preview.current.premiumMinor)
+  )
+    return false;
+  if (renewalHref)
+    return !!validatedRenewalLinks({ review, renewalHref, renewalComparisonHref: comparisonHref })
+      .renewalComparisonHref;
+  const prefix = `/assets/${encodeURIComponent(review.assetId)}?`;
+  const anchor = '#insurance-quotes';
+  if (!comparisonHref.startsWith(prefix) || !comparisonHref.endsWith(anchor)) return false;
+  const params = new URLSearchParams(comparisonHref.slice(prefix.length, -anchor.length));
+  return (
+    params.getAll('renewalPolicyId').length === 1 &&
+    params.get('renewalPolicyId') === renewalPolicyId &&
+    !params.has('expiredPolicyId')
+  );
 }
 
 function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
@@ -3744,8 +3809,9 @@ function OfferReview({
   const restarted = state.kind === 'REVIEWED' && state.restarted;
   const showRadios = chooseOffer && (choices.length > 1 || explicit);
   const savedChoice = refreshed?.origin === 'REVIEW' ? refreshed.savedChoice : undefined;
-  const requestedAlternative =
+  const alternativeRequest =
     refreshed?.origin === 'REVIEW' ? refreshed.requestedAlternative : undefined;
+  const requestedAlternative = alternativeRequest?.sample;
   const focusOffer =
     focus === 'first' && !savedChoice ? (requestedAlternative ?? choices[0]) : focus;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
@@ -3823,10 +3889,22 @@ function OfferReview({
   // A changed scope without verified repricing must discard the previous terms.
   const needsFreshPage =
     expired?.kind === 'CHANGED' && expired.comparisonHref && !expired.repricing;
-  const repricedSale = !renewal && expired?.kind === 'CHANGED' ? expired.repricing : undefined;
+  const repricing = expired?.kind === 'CHANGED' ? expired.repricing : undefined;
+  const comparisonHref =
+    renewal &&
+    repricing &&
+    !matchesRenewalComparison({ review, renewalHref, refresh, source }, expired?.comparisonHref)
+      ? undefined
+      : expired?.comparisonHref;
   const otherSample =
-    repricedSale && previous?.sample === repricedSale.sample
-      ? SAMPLES.find((id) => id !== repricedSale.sample)
+    repricing &&
+    previous?.sample === repricing.sample &&
+    (!renewal ||
+      (comparisonHref &&
+        preview &&
+        sameCoverageWindow(preview.window, previous.window) &&
+        sameAmounts(repricing.original, previous.offer)))
+      ? SAMPLES.find((id) => id !== repricing.sample)
       : undefined;
   const previousSample = refreshed?.previous?.sample;
   // The request only identifies which fresh terms to highlight. It never selects an offer.
@@ -3840,7 +3918,7 @@ function OfferReview({
         )
       : undefined;
   const alternativeOffer = alternative && refreshedQuote?.offers[alternative];
-  function requestTerms(terms: ComparisonSnapshot, target?: keyof Labels): Promise<void> {
+  function requestTerms(terms: ComparisonSnapshot, target?: AlternativeRequest): Promise<void> {
     return refreshOffers({
       origin: 'REVIEW',
       previous: snapshot(terms),
@@ -3914,7 +3992,9 @@ function OfferReview({
           <Button
             type="button"
             tone="secondary"
-            onClick={() => requestTerms(previous, otherSample)}
+            onClick={() =>
+              requestTerms(previous, { sample: otherSample, current: preview?.current })
+            }
           >
             دریافت شرایط تازهٔ پیشنهاد جایگزین {samples[otherSample]}
           </Button>
@@ -3922,7 +4002,7 @@ function OfferReview({
         <Button
           type="button"
           tone="secondary"
-          onClick={() => requestTerms(previous, choosing ? requestedAlternative : undefined)}
+          onClick={() => requestTerms(previous, choosing ? alternativeRequest : undefined)}
         >
           دریافت پیشنهادهای تازه برای مقایسه
         </Button>
@@ -4137,8 +4217,8 @@ function OfferReview({
               ) : (
                 <p>مبالغ تازه با سقف‌های انتخابی شما سازگار نیست. به مقایسهٔ تازه بازگردید.</p>
               ))}
-            {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
-              <a className="text-sm underline underline-offset-4" href={state.comparisonHref}>
+            {comparisonHref && (
+              <a className="text-sm underline underline-offset-4" href={comparisonHref}>
                 {renewal ? 'بازگشت به مقایسهٔ تازهٔ تمدید' : 'بازگشت به مقایسهٔ تازهٔ بیمه'}
               </a>
             )}
