@@ -35,6 +35,7 @@ import {
   readPurchaseReturn,
   rewardsEnabled,
   signPurchaseReturn,
+  startPendingRefunds,
   startPostedRefunds,
   startUnpostedRefunds,
 } from '@/server/rewards';
@@ -59,7 +60,7 @@ import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
-import { PostedRefunds, UnpostedRefunds } from './UnpostedRefunds';
+import { PendingRefunds, PostedRefunds, UnpostedRefunds } from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -1523,15 +1524,24 @@ export default async function RewardsPage({
       }
     />
   );
+  const pendingStart = lookupSubmission && !lookupOnly && startPendingRefunds(session);
   const postedStart = lookupSubmission && !lookupOnly && startPostedRefunds(session);
   const unpostedStart = lookupSubmission && !lookupOnly && startUnpostedRefunds(session);
-  const reversalLookup = lookupSubmission && (postedStart || unpostedStart) && (
+  const reversalLookup = lookupSubmission && (pendingStart || postedStart || unpostedStart) && (
     <>
       <PurchaseReversalLookup
         key={'reversal-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
       />
+      {pendingStart && (
+        <PendingRefunds
+          key={pendingStart}
+          start={pendingStart}
+          csrf={session.csrfToken}
+          submission={lookupSubmission}
+        />
+      )}
       {postedStart && (
         <PostedRefunds
           key={postedStart}

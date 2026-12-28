@@ -1157,9 +1157,15 @@ const refundTarget = z.discriminatedUnion('kind', [
 ]);
 type RefundSummary = Omit<z.infer<typeof refundRow>, 'evaluationRef'>;
 type RefundFailure = { kind: 'forbidden' | 'stale' | 'malformed' | 'unavailable' | 'changed' };
+type EvaluationDetail = {
+  kind: 'detail';
+  evaluatedAt: string;
+  outstandingRuleCount: number;
+  outstandingPoints?: number;
+};
 export type UnpostedRefundResult =
   | { kind: 'page'; items: (RefundSummary & { lookupRef: string })[]; nextPage?: string }
-  | (RefundSummary & { kind: 'detail'; outstandingRuleCount: number; outstandingPoints?: number })
+  | (RefundSummary & EvaluationDetail)
   | RefundFailure;
 
 // Keep grant IDs, evaluation pairs and cursors private. Bind even the first
@@ -1189,6 +1195,39 @@ function refundLinks<T>(purpose: string, target: z.ZodType<T>) {
 
 const unpostedLinks = refundLinks('reward-personal-unposted-refund', refundTarget);
 
+async function readRefundEvaluation<
+  T extends z.infer<typeof appliedReversal | typeof pendingReversal>,
+>(
+  session: WebSession,
+  { evaluatedAt, evaluationRef }: z.infer<typeof evaluationLookup>,
+  reversal: T,
+): Promise<(EvaluationDetail & { reversal: T }) | RefundFailure> {
+  const match = await readPurchaseEvidence(session, { evaluatedAt, evaluationRef });
+  if (match.kind !== 'evaluated') {
+    return { kind: match.kind === 'posted' || match.kind === 'missing' ? 'changed' : match.kind };
+  }
+  // The lookup exposes only applied reversals. Pending evidence must come
+  // from a fresh pending page, and a newly applied reversal invalidates it.
+  const applied = reversal.status === 'PENDING' ? undefined : reversal;
+  const notice = match.notice;
+  if (
+    notice.evaluation !== 'EVALUATED' ||
+    !notice.outstandingRuleCount ||
+    notice.reversal?.status !== applied?.status ||
+    notice.reversal?.hasPendingCase !== applied?.hasPendingCase
+  )
+    return { kind: 'changed' };
+  return {
+    kind: 'detail',
+    evaluatedAt,
+    reversal,
+    outstandingRuleCount: notice.outstandingRuleCount,
+    ...(notice.outstandingPoints !== undefined && {
+      outstandingPoints: notice.outstandingPoints,
+    }),
+  };
+}
+
 export function startUnpostedRefunds(session: WebSession): string | undefined {
   const owner = personalPurchaseOwner(session);
   return owner ? unpostedLinks.issue(session, owner.userId.value, { kind: 'page' }) : undefined;
@@ -1203,31 +1242,7 @@ export async function readUnpostedRefund(
   const position = unpostedLinks.read(session, owner.userId, reference);
   if (!position) return { kind: 'stale' };
   const { target } = position;
-  if (target.kind === 'lookup') {
-    const { evaluatedAt, evaluationRef, reversal } = target;
-    const match = await readPurchaseEvidence(session, { evaluatedAt, evaluationRef });
-    if (match.kind !== 'evaluated') {
-      return { kind: match.kind === 'posted' || match.kind === 'missing' ? 'changed' : match.kind };
-    }
-    // A grant can post or a pending case can settle while the list is open.
-    const notice = match.notice;
-    if (
-      notice.evaluation !== 'EVALUATED' ||
-      !notice.outstandingRuleCount ||
-      notice.reversal?.status !== reversal.status ||
-      notice.reversal.hasPendingCase !== reversal.hasPendingCase
-    )
-      return { kind: 'changed' };
-    return {
-      kind: 'detail',
-      evaluatedAt,
-      reversal: notice.reversal,
-      outstandingRuleCount: notice.outstandingRuleCount,
-      ...(notice.outstandingPoints !== undefined && {
-        outstandingPoints: notice.outstandingPoints,
-      }),
-    };
-  }
+  if (target.kind === 'lookup') return readRefundEvaluation(session, target, target.reversal);
 
   const { after } = target;
   const query = new URLSearchParams({ limit: String(refundLimit) });
@@ -1375,13 +1390,14 @@ const postedLinks = refundLinks(
 );
 
 type PostedSummary = { reversal: z.infer<typeof appliedReversal> };
+type GrantDetail = { kind: 'detail'; grants: { points: number; grantedAt: string }[] };
 export type PostedRefundResult =
   | {
       kind: 'page';
       items: (PostedSummary & ReturnType<typeof refundPoints> & { lookupRef: string })[];
       nextPage?: string;
     }
-  | (PostedSummary & { kind: 'detail'; grants: { points: number; grantedAt: string }[] })
+  | (PostedSummary & GrantDetail)
   | RefundFailure;
 
 // Detail confirms the original grants, not their offsets. Never carry cached
@@ -1389,6 +1405,37 @@ export type PostedRefundResult =
 function grantSnapshot(grants: { grantId: string; points: number }[]): string {
   const keys = grants.map(({ grantId, points }) => grantId + ':' + points).sort();
   return createHash('sha256').update(JSON.stringify(keys)).digest('base64url');
+}
+
+async function readRefundGrants(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof personalPurchaseOwner>>,
+  target:
+    | { grantId: string; reversal: z.infer<typeof appliedReversal>; snapshot: string }
+    | { grantId: string; reversal: z.infer<typeof pendingReversal> },
+): Promise<GrantDetail | RefundFailure> {
+  const result = await readGrantPurchase(session, owner, { grantId: target.grantId });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind === 'UNAVAILABLE' && result.status === 400) return { kind: 'stale' };
+  if (result.kind === 'MALFORMED') return { kind: 'malformed' };
+  if (result.kind !== 'OK') return { kind: 'unavailable' };
+  const { grants, reversal } = result.data;
+  if (
+    reversal?.status !== target.reversal.status ||
+    reversal.hasPendingCase !== target.reversal.hasPendingCase ||
+    // Unlike general purchase detail, refunds require every grant to match.
+    grants.some(
+      (row) => row.matchesEvaluation !== true || row.matchesReservationPoints === false,
+    ) ||
+    // Only the applied history supplies original grant amounts for comparison.
+    ('snapshot' in target &&
+      grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points }))) !== target.snapshot)
+  )
+    return { kind: 'changed' };
+  return {
+    kind: 'detail',
+    grants: grants.map(({ points, grantedAt }) => ({ points, grantedAt })),
+  };
 }
 
 export function startPostedRefunds(session: WebSession): string | undefined {
@@ -1406,27 +1453,8 @@ export async function readPostedRefund(
   if (!position) return { kind: 'stale' };
   const { target } = position;
   if (target.kind === 'lookup') {
-    const result = await readGrantPurchase(session, owner, { grantId: target.grantId });
-    if (personalReadDenied(result)) return { kind: 'forbidden' };
-    if (result.kind === 'UNAVAILABLE' && result.status === 400) return { kind: 'stale' };
-    if (result.kind === 'MALFORMED') return { kind: 'malformed' };
-    if (result.kind !== 'OK') return { kind: 'unavailable' };
-    const { grants, reversal } = result.data;
-    if (
-      reversal?.status !== target.reversal.status ||
-      reversal.hasPendingCase !== target.reversal.hasPendingCase ||
-      // Unlike general purchase detail, posted refunds require every grant to match.
-      grants.some(
-        (row) => row.matchesEvaluation !== true || row.matchesReservationPoints === false,
-      ) ||
-      grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points }))) !== target.snapshot
-    )
-      return { kind: 'changed' };
-    return {
-      kind: 'detail',
-      reversal: target.reversal,
-      grants: grants.map(({ points, grantedAt }) => ({ points, grantedAt })),
-    };
+    const result = await readRefundGrants(session, owner, target);
+    return result.kind === 'detail' ? { ...result, reversal: target.reversal } : result;
   }
 
   const { after } = target;
@@ -1469,6 +1497,141 @@ export async function readPostedRefund(
       nextPage: postedLinks.issue(session, position.actor, {
         kind: 'page',
         after: { cursor: nextCursor, refs: items.map((item) => item.grantId) },
+      }),
+    }),
+  };
+}
+
+const pendingGrant = z.strictObject({ grantId: grantCursor, reversal: pendingReversal });
+const pendingRow = z.union([
+  pendingGrant,
+  z.strictObject({
+    grantId: z.null(),
+    evaluation: z.literal('EVALUATED'),
+    ...evaluationLookup.shape,
+    reversal: pendingReversal,
+  }),
+]);
+const pendingBoundary = z.strictObject({
+  cursor: outstandingCursorSchema,
+  refs: z.array(z.union([grantCursor, evaluationRef])).length(refundLimit),
+  evaluatedAt: evaluationLookup.shape.evaluatedAt.optional(),
+});
+const pendingLinks = refundLinks(
+  'reward-personal-pending-refund',
+  z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('page'), after: pendingBoundary.optional() }),
+    pendingGrant.extend({ kind: z.literal('grant') }),
+    z.strictObject({
+      kind: z.literal('evaluation'),
+      ...evaluationLookup.shape,
+      after: pendingBoundary.optional(),
+    }),
+  ]),
+);
+
+type PendingSummary = { reversal: z.infer<typeof pendingReversal> };
+export type PendingRefundResult =
+  | {
+      kind: 'page';
+      items: (PendingSummary & { lookupRef: string; evaluatedAt?: string })[];
+      nextPage?: string;
+    }
+  | (PendingSummary & (GrantDetail | EvaluationDetail))
+  | RefundFailure;
+
+export function startPendingRefunds(session: WebSession): string | undefined {
+  const owner = personalPurchaseOwner(session);
+  return owner ? pendingLinks.issue(session, owner.userId.value, { kind: 'page' }) : undefined;
+}
+
+export async function readPendingRefund(
+  session: WebSession,
+  reference: string,
+): Promise<PendingRefundResult> {
+  const owner = personalPurchaseOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const position = pendingLinks.read(session, owner.userId, reference);
+  if (!position) return { kind: 'stale' };
+  const { target } = position;
+  if (target.kind === 'grant') {
+    const result = await readRefundGrants(session, owner, target);
+    return result.kind === 'detail' ? { ...result, reversal: target.reversal } : result;
+  }
+
+  const { after } = target;
+  const query = new URLSearchParams({ limit: String(refundLimit) });
+  if (after) query.set('cursor', after.cursor);
+  const result = await readFromGateway(
+    session,
+    '/v1/rewards/me/purchase/reversals/pending?' + query.toString(),
+    z.strictObject({
+      ...owner,
+      items: z.array(pendingRow).max(refundLimit),
+      nextCursor: outstandingCursorSchema.optional(),
+    }),
+  );
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind === 'UNAVAILABLE' && result.status === 400 && after) return { kind: 'stale' };
+  if (result.kind === 'MALFORMED') return { kind: 'malformed' };
+  if (result.kind !== 'OK') return { kind: 'unavailable' };
+  const { items, nextCursor } = result.data;
+  if (nextCursor && (items.length !== refundLimit || nextCursor === after?.cursor))
+    return { kind: 'malformed' };
+
+  // Posted rows carry no evaluation time. Preserve the last visible time
+  // across intervening grants, even when a whole page consists of grants.
+  let evaluatedAt = after?.evaluatedAt;
+  const refs = new Set<string>();
+  for (const row of items) {
+    const ref = row.grantId === null ? row.evaluationRef : row.grantId;
+    if (refs.has(ref) || after?.refs.includes(ref)) return { kind: 'malformed' };
+    refs.add(ref);
+    if (row.grantId === null) {
+      if (evaluatedAt && row.evaluatedAt > evaluatedAt) return { kind: 'malformed' };
+      evaluatedAt = row.evaluatedAt;
+    }
+  }
+
+  if (target.kind === 'evaluation') {
+    const current = items.find(
+      (row) =>
+        row.grantId === null &&
+        row.evaluatedAt === target.evaluatedAt &&
+        row.evaluationRef === target.evaluationRef,
+    );
+    if (!current) return { kind: 'changed' };
+    return readRefundEvaluation(session, target, current.reversal);
+  }
+  return {
+    kind: 'page',
+    items: items.map((row) => {
+      const { grantId, reversal } = row;
+      if (grantId !== null) {
+        return {
+          reversal,
+          lookupRef: pendingLinks.issue(session, position.actor, {
+            kind: 'grant',
+            grantId,
+            reversal,
+          }),
+        };
+      }
+      return {
+        reversal,
+        evaluatedAt: row.evaluatedAt,
+        lookupRef: pendingLinks.issue(session, position.actor, {
+          kind: 'evaluation',
+          evaluatedAt: row.evaluatedAt,
+          evaluationRef: row.evaluationRef,
+          after,
+        }),
+      };
+    }),
+    ...(nextCursor && {
+      nextPage: pendingLinks.issue(session, position.actor, {
+        kind: 'page',
+        after: { cursor: nextCursor, refs: [...refs], evaluatedAt },
       }),
     }),
   };

@@ -7,8 +7,10 @@ import { formatJalaliDateTime } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
 import {
+  submitPendingRefund,
   submitPostedRefund,
   submitUnpostedRefund,
+  type PendingRefundActionResult,
   type PostedRefundActionResult,
   type UnpostedRefundActionResult,
 } from './actions';
@@ -21,7 +23,7 @@ type Request = {
   previous: Position[];
   selection?: { token: string; number: number };
 };
-type Result = PostedRefundActionResult | UnpostedRefundActionResult;
+type Result = PendingRefundActionResult | PostedRefundActionResult | UnpostedRefundActionResult;
 type View = { request: Request; result: Result | { kind: 'loading' } };
 
 const messages = {
@@ -40,6 +42,43 @@ function EvaluationTime({ value }: { value: string }): React.JSX.Element {
   );
 }
 
+function RefundStatus({
+  reversal,
+}: Pick<Extract<Result, { kind: 'detail' }>, 'reversal'>): React.JSX.Element {
+  return reversal.status === 'PENDING' ? (
+    <p>درخواست برگشت در دست بررسی است.</p>
+  ) : (
+    <AppliedReversal reversal={reversal} />
+  );
+}
+
+const histories = {
+  pending: {
+    submit: submitPendingRefund,
+    title: 'درخواست‌های برگشت در دست بررسی',
+    description:
+      'این فهرست خریدهایی را نشان می‌دهد که درخواست برگشت دارند و هنوز هیچ برگشتی برایشان ثبت نشده است. درخواست در دست بررسی به معنی کسر امتیاز نیست.',
+    open: 'نمایش درخواست‌های در دست بررسی',
+    empty: 'خریدی با درخواست در دست بررسی و بدون برگشت ثبت‌شده پیدا نشد.',
+  },
+  posted: {
+    submit: submitPostedRefund,
+    title: 'برگشت‌های خرید با امتیاز ثبت‌شده',
+    description:
+      'هر خرید با همهٔ برگشت‌هایش یک بار نمایش داده می‌شود. فقط کسرهای ثبت‌شده در امتیاز باقی‌مانده حساب می‌شوند.',
+    open: 'نمایش برگشت‌های خریدهای امتیازدار',
+    empty: 'برگشتی برای خریدهای دارای امتیاز ثبت‌شده پیدا نشد.',
+  },
+  unposted: {
+    submit: submitUnpostedRefund,
+    title: 'برگشت‌های خرید پیش از ثبت امتیاز',
+    description:
+      'این فهرست فقط خریدهایی را نشان می‌دهد که برگشت تسویه دارند و هنوز امتیازی برایشان ثبت نشده است. برگشت تسویه به معنی کسر امتیاز یا تغییر موجودی نیست.',
+    open: 'نمایش سابقهٔ برگشت‌ها',
+    empty: 'برگشتی برای خریدهای بدون امتیاز ثبت‌شده پیدا نشد.',
+  },
+};
+
 type Props = {
   csrf: string;
   submission: string;
@@ -47,21 +86,25 @@ type Props = {
 };
 
 export function UnpostedRefunds(props: Props): React.JSX.Element {
-  return <RefundHistory {...props} posted={false} />;
+  return <RefundHistory {...props} history="unposted" />;
 }
 
 export function PostedRefunds(props: Props): React.JSX.Element {
-  return <RefundHistory {...props} posted />;
+  return <RefundHistory {...props} history="posted" />;
+}
+
+export function PendingRefunds(props: Props): React.JSX.Element {
+  return <RefundHistory {...props} history="pending" />;
 }
 
 function RefundHistory({
   csrf,
   submission,
   start,
-  posted,
-}: Props & { posted: boolean }): React.JSX.Element {
-  const heading = posted ? 'posted-refunds' : 'unposted-refunds';
-  const submit = posted ? submitPostedRefund : submitUnpostedRefund;
+  history,
+}: Props & { history: keyof typeof histories }): React.JSX.Element {
+  const heading = history + '-refunds';
+  const { submit, title, description, open, empty } = histories[history];
   const [view, setView] = useState<View | null>(null);
   const first: Request = { page: { token: start, offset: 0 }, previous: [] };
   const { page, previous, selection } = view?.request ?? first;
@@ -104,29 +147,19 @@ function RefundHistory({
       className="mb-4 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm"
     >
       <h3 id={heading} className="font-bold">
-        {posted ? 'برگشت‌های خرید با امتیاز ثبت‌شده' : 'برگشت‌های خرید پیش از ثبت امتیاز'}
+        {title}
       </h3>
-      <p className="text-content-muted">
-        {posted
-          ? 'هر خرید با همهٔ برگشت‌هایش یک بار نمایش داده می‌شود. فقط کسرهای ثبت‌شده در امتیاز باقی‌مانده حساب می‌شوند.'
-          : 'این فهرست فقط خریدهایی را نشان می‌دهد که برگشت تسویه دارند و هنوز امتیازی برایشان ثبت نشده است. برگشت تسویه به معنی کسر امتیاز یا تغییر موجودی نیست.'}
-      </p>
+      <p className="text-content-muted">{description}</p>
       {!result ? (
         <Button type="button" tone="secondary" onClick={() => void load(first)}>
-          {posted ? 'نمایش برگشت‌های خریدهای امتیازدار' : 'نمایش سابقهٔ برگشت‌ها'}
+          {open}
         </Button>
       ) : result.kind === 'loading' ? (
         <p role="status">در حال بررسی برگشت‌ها…</p>
       ) : result.kind === 'page' ? (
         <>
           {result.items.length === 0 ? (
-            <p role="status">
-              {prior
-                ? 'در این صفحه برگشتی پیدا نشد.'
-                : posted
-                  ? 'برگشتی برای خریدهای دارای امتیاز ثبت‌شده پیدا نشد.'
-                  : 'برگشتی برای خریدهای بدون امتیاز ثبت‌شده پیدا نشد.'}
-            </p>
+            <p role="status">{prior ? 'در این صفحه برگشتی پیدا نشد.' : empty}</p>
           ) : (
             <>
               <p role="status">صفحهٔ {points(previous.length + 1)}، از تازه‌ترین ارزیابی</p>
@@ -134,14 +167,15 @@ function RefundHistory({
                 {result.items.map((item, index) => {
                   const { reversal, lookupRef } = item;
                   const number = page.offset + index + 1;
+                  const evaluatedAt = 'evaluatedAt' in item ? item.evaluatedAt : undefined;
                   return (
                     <li key={lookupRef} className="space-y-2 rounded-lg bg-surface-base p-3">
-                      {'evaluatedAt' in item ? (
-                        <EvaluationTime value={item.evaluatedAt} />
+                      {evaluatedAt ? (
+                        <EvaluationTime value={evaluatedAt} />
                       ) : (
                         <h4 className="font-bold">خرید {points(number)}</h4>
                       )}
-                      <AppliedReversal reversal={reversal} />
+                      <RefundStatus reversal={reversal} />
                       {'totals' in item && <RefundPoints totals={item.totals} lines={item.lines} />}
                       <Button
                         type="button"
@@ -154,7 +188,7 @@ function RefundHistory({
                           })
                         }
                       >
-                        {posted ? 'جزئیات پاداش‌های خرید ' : 'بررسی خرید '}
+                        {evaluatedAt ? 'بررسی خرید ' : 'جزئیات پاداش‌های خرید '}
                         {points(number)}
                       </Button>
                     </li>
@@ -191,7 +225,7 @@ function RefundHistory({
         <div role="status" className="space-y-2 rounded-lg bg-surface-base p-3">
           <h4 className="font-bold">بررسی خرید {selection && points(selection.number)}</h4>
           {'evaluatedAt' in result && <EvaluationTime value={result.evaluatedAt} />}
-          <AppliedReversal reversal={result.reversal} />
+          <RefundStatus reversal={result.reversal} />
           {'grants' in result ? (
             <>
               <p>امتیازهای اولیه در زمان ثبت پاداش، پیش از هرگونه کسر</p>
@@ -223,7 +257,9 @@ function RefundHistory({
         <p role="alert">
           {result.kind === 'REFUSED'
             ? SESSION_REFUSAL_MESSAGES[result.reason]
-            : messages[result.kind]}
+            : result.kind === 'changed' && history === 'pending'
+              ? 'وضعیت خرید تغییر کرده است. فهرست درخواست‌ها را تازه کنید. اگر برگشت ثبت شده باشد، آن را در سابقهٔ برگشت‌های خرید می‌بینید.'
+              : messages[result.kind]}
         </p>
       )}
       {view && (
