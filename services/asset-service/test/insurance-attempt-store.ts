@@ -86,15 +86,16 @@ export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
     }: {
       where: Scope;
       take: number;
-      select?: { createdAt?: boolean };
+      select?: { claimToken?: boolean; createdAt?: boolean };
       orderBy?: { key: 'asc' };
     }) {
       const page = scoped(where);
       if (orderBy?.key === 'asc') page.sort((a, b) => a.key.localeCompare(b.key));
       if (!select) return page.slice(0, take);
-      return page.slice(0, take).map(({ key, requestHash, createdAt }) => ({
+      return page.slice(0, take).map(({ key, requestHash, claimToken, createdAt }) => ({
         key,
         requestHash,
+        ...(select.claimToken && { claimToken }),
         ...(select.createdAt && { createdAt }),
       }));
     },

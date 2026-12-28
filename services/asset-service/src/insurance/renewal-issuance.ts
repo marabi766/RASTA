@@ -7,7 +7,12 @@ import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { InsuranceService } from './insurance.service';
-import { NewSaleAttemptStore, simulationSchema, type Simulation } from './new-sale-attempt-store';
+import {
+  NewSaleAttemptStore,
+  recoveryTag,
+  simulationSchema,
+  type Simulation,
+} from './new-sale-attempt-store';
 import {
   fixtureOffers,
   insuranceQuoteQuerySchema,
@@ -63,6 +68,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
         kind: 'renewal',
+        tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding, renewalPolicyId),
         matches: ({ key, requestHash }) =>
           reviews.filter((review) => renewalHash(key, userId, review) === requestHash),
       });
@@ -129,7 +135,20 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const recheckReceipt = (): Promise<void> => recheck('RECEIPT');
     await recheckReceipt();
     return {
-      request: { key: scope, requestHash, recheckRenewal: recheck },
+      request: {
+        key: scope,
+        requestHash,
+        ...('ownershipBinding' in review && {
+          recoveryTag: recoveryTag(
+            scope,
+            userId,
+            assetId,
+            review.ownershipBinding,
+            renewalPolicyId,
+          ),
+        }),
+        recheckRenewal: recheck,
+      },
       beforeDispatch: recheck,
       recheckReceipt,
     };
