@@ -2,17 +2,19 @@
 
 import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
 import { controlClassName } from '@/ui/form/Field';
-import { submitPurchaseReversalLookup } from './actions';
+import {
+  submitPurchaseReversalLookup,
+  type PurchaseReversalLookupActionResult as Lookup,
+} from './actions';
 import { PointTotals } from './PurchaseLookup';
 
-type Lookup = Awaited<ReturnType<typeof submitPurchaseReversalLookup>>;
 type LookupState = Lookup | { kind: 'loading' } | null;
 const lookupMessages = {
   invalid: 'شناسهٔ کامل برگشت تسویه را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
@@ -27,6 +29,7 @@ function lookupLabel(result: LookupState): string {
       return 'در حال بررسی…';
     case 'unavailable':
       return 'تلاش دوباره برای بررسی برگشت';
+    case 'unposted':
     case 'found':
       return 'بررسی دوبارهٔ برگشت';
     default:
@@ -35,7 +38,7 @@ function lookupLabel(result: LookupState): string {
 }
 
 function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
-  if (result.kind !== 'found') {
+  if (result.kind !== 'found' && result.kind !== 'unposted') {
     return (
       <p role="alert">
         {result.kind === 'REFUSED'
@@ -44,7 +47,7 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
       </p>
     );
   }
-  const { reversal, totals, lines } = result;
+  const { reversal } = result;
   return (
     <div role="status" className="space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
       <p>
@@ -53,20 +56,27 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
           : 'برگشت بخشی از مبلغ تسویه ثبت شده است.'}
         {reversal.hasPendingCase && ' درخواست دیگری هم در دست بررسی است.'}
       </p>
-      <h3 className="font-bold">جمع امتیاز همین خرید</h3>
-      <p>
-        این جمع همهٔ برگشت‌های این خرید را پوشش می‌دهد. هر کسر ثبت‌شده فقط یک بار در آن حساب می‌شود.
-      </p>
-      <PointTotals totals={totals} perGrant />
-      {lines.length > 1 && (
-        <ol className="space-y-3">
-          {lines.map((line, index) => (
-            <li key={index} className="space-y-1">
-              <strong>پاداش {toPersianDigits(String(index + 1))}</strong>
-              <PointTotals totals={line} perGrant />
-            </li>
-          ))}
-        </ol>
+      {result.kind === 'unposted' ? (
+        <p>این خرید ارزیابی شده است. هنوز امتیازی برای آن ثبت نشده است.</p>
+      ) : (
+        <>
+          <h3 className="font-bold">جمع امتیاز همین خرید</h3>
+          <p>
+            این جمع همهٔ برگشت‌های این خرید را پوشش می‌دهد. هر کسر ثبت‌شده فقط یک بار در آن حساب
+            می‌شود.
+          </p>
+          <PointTotals totals={result.totals} perGrant />
+          {result.lines.length > 1 && (
+            <ol className="space-y-3">
+              {result.lines.map((line, index) => (
+                <li key={index} className="space-y-1">
+                  <strong>پاداش {toPersianDigits(String(index + 1))}</strong>
+                  <PointTotals totals={line} perGrant />
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
       )}
     </div>
   );
@@ -80,7 +90,19 @@ export function PurchaseReversalLookup({
   submission: string;
 }): React.JSX.Element {
   const [result, setResult] = useState<LookupState>(null);
+  const reference = useRef<HTMLInputElement>(null);
   const busy = result?.kind === 'loading';
+
+  // The signed form can become stale in another tab before the page remounts.
+  useEffect(() => {
+    if (
+      reference.current &&
+      (result?.kind === 'forbidden' ||
+        (result?.kind === 'REFUSED' && result.reason !== 'SESSION_UNAVAILABLE'))
+    ) {
+      reference.current.value = '';
+    }
+  }, [result]);
 
   async function lookup(form: HTMLFormElement): Promise<void> {
     if (busy) return;
@@ -115,10 +137,12 @@ export function PurchaseReversalLookup({
         شناسهٔ برگشت تسویه
       </Label>
       <p className="text-sm text-content-muted" id="reversal-hint">
-        برای بررسی امتیازهای خرید و کسرهای ثبت‌شده، شناسهٔ کامل برگشت تسویه را وارد کنید.
+        شناسهٔ کامل برگشت تسویه را وارد کنید. وضعیت برگشت را حتی پیش از ثبت امتیاز خرید می‌توانید
+        بررسی کنید.
       </p>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input
+          ref={reference}
           id="reversalId"
           name="reversalId"
           aria-labelledby="reversal-label"
