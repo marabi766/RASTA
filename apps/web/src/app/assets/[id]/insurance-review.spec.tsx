@@ -5,6 +5,8 @@ import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import type * as AssetRecordsModule from '@/server/asset-records';
 import {
   confirmInsuranceSimulation,
+  freshInsuranceComparisonHref,
+  insuranceComparisonTarget,
   recoverInsuranceRenewal,
   reviewInsuranceQuote,
   type InsuranceQuoteRead,
@@ -4333,6 +4335,13 @@ describe('saved renewal simulation against its source policy', () => {
     renewalRecoveryKey: 'renewal',
   };
   const sourceRefresh = { ...policyRefresh, policyId: source.id };
+  const other = {
+    ...source,
+    id: 'INS_01J00000000000000000000002',
+    policyNumber: 'other',
+    historyAnchor: 'policy-other',
+    renewalRecoveryKey: 'other',
+  };
   const receipt = {
     kind: 'SIMULATED',
     policyLookup: 'verified-lookup',
@@ -4356,13 +4365,6 @@ describe('saved renewal simulation against its source policy', () => {
         verificationRefresh,
         verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' } as const,
       }),
-    };
-    const other = {
-      ...source,
-      id: 'INS_01J00000000000000000000002',
-      policyNumber: 'other',
-      historyAnchor: 'policy-other',
-      renewalRecoveryKey: 'other',
     };
     return (
       <AssetRecords
@@ -4445,6 +4447,7 @@ describe('saved renewal simulation against its source policy', () => {
     recoveryKey = 'renewal',
     href: string | null = renewalHref,
     refresh?: typeof policyRefresh,
+    renewalComparisonHref?: string,
   ) => {
     const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey, preview };
     return history ? (
@@ -4455,6 +4458,7 @@ describe('saved renewal simulation against its source policy', () => {
         recoveryKey={policyReview.recoveryKey}
         policyNumber={source.policyNumber}
         renewalHref={href ?? undefined}
+        renewalComparisonHref={renewalComparisonHref}
         samples={samples}
       />
     ) : (
@@ -4624,6 +4628,8 @@ describe('saved renewal simulation against its source policy', () => {
   describe('known renewal reference in history', () => {
     const saved = JSON.stringify([reference, otherReference]);
     const missing = 'opaque-missing.renewal';
+    const changed = { kind: 'STATUS_TERMS_CHANGED', confirmation: missing } as const;
+    const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
     const enter = { name: 'پیگیری رسید تمدید با شناسه برای بیمه‌نامهٔ ' + source.policyNumber };
     const lookup = { name: 'بررسی وضعیت رسید' };
     const field = 'شناسهٔ پیگیری تمدید';
@@ -4808,6 +4814,146 @@ describe('saved renewal simulation against its source policy', () => {
       expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
       expectOnlyStatus();
     });
+
+    it('opens a fresh, unselected comparison for the original policy only on explicit navigation', async () => {
+      action.mockImplementation(
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
+      );
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+      const check = jest
+        .mocked(confirmInsuranceSimulation)
+        .mockClear()
+        .mockResolvedValueOnce(changed);
+      const { container, rerender } = render(page(source.validTo, null, true));
+      findReceipt(missing);
+      const link = await screen.findByRole<HTMLAnchorElement>('link', compareAgain);
+      expect(screen.getByText(/شرایط پیشنهاد تغییر کرده است.*هنوز مشخص نیست/)).toBeVisible();
+      expect(container.innerHTML).not.toContain(missing);
+      expect(screen.getByRole('form', enter)).not.toHaveTextContent(/ریال/);
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByText(issued)).toBeNull();
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(check).toHaveBeenCalledWith({}, review.assetId, source.id, missing, 'RENEWAL_STATUS');
+      expectOnlyStatus(missing);
+
+      link.addEventListener('click', (event) => event.preventDefault(), { once: true });
+      fireEvent.click(link);
+      const url = new URL(link.href);
+      expect(url.pathname).toBe('/assets/' + review.assetId);
+      expect(url.hash).toBe('#insurance-quotes');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({
+        ctx: 'org-a',
+        renewalPolicyId: source.id,
+        recompare: expect.any(String),
+      });
+      const policies = { kind: 'OK' as const, data: [other, source] };
+      const target = insuranceComparisonTarget({ kind: 'valid', params }, policies);
+      expect(target).toEqual({ renewal: source, requireSelection: true });
+      rerender(
+        <AssetRecords
+          now={new Date('2027-01-10T08:00:00Z')}
+          inspections={{ kind: 'OK', data: [] }}
+          policies={policies}
+          renewal={target?.renewal}
+          quoteLinks={{ assetId: review.assetId, context: 'org-a', ...target }}
+          quotes={{
+            kind: 'OK',
+            data: { source: 'FIXTURE', ...choiceProps.newSale },
+            review: {
+              ...review,
+              renewalPolicyId: target?.renewal?.id ?? null,
+              recoveryKey: source.renewalRecoveryKey,
+              preview,
+            },
+          }}
+        />,
+      );
+      const quotes = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      expect(quotes.getByText(source.policyNumber)).toBeVisible();
+      expect(quotes.queryByText(other.policyNumber)).toBeNull();
+      const radios = quotes.getAllByRole('radio');
+      expect(radios).toHaveLength(2);
+      for (const radio of radios) expect(radio).not.toBeChecked();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByText(issued)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect(readPolicies).not.toHaveBeenCalled();
+      expectOnlyStatus(missing);
+    });
+
+    it('keeps a manual status read-only when history has no permission to compare', async () => {
+      const comparisonHref = freshInsuranceComparisonHref('org-a', review.assetId, other.id);
+      action.mockResolvedValueOnce({ ...changed, comparisonHref });
+      render(recoveryView(true));
+      findReceipt(missing);
+      expect(await screen.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeVisible();
+      expect(screen.queryByRole('link')).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expectOnlyStatus(missing);
+    });
+
+    it('never borrows another policy’s comparison when the original has expired', async () => {
+      action.mockResolvedValueOnce(changed);
+      render(page('2027-01-10T07:59:59Z', null, true));
+      findReceipt(missing);
+      expect(await screen.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeVisible();
+      const renewals = screen.getAllByRole<HTMLAnchorElement>('link', {
+        name: /^بررسی پیشنهادهای تمدید آزمایشی/,
+      });
+      for (const link of renewals)
+        expect(new URL(link.href).searchParams.get('renewalPolicyId')).toBe(other.id);
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expectOnlyStatus(missing);
+    });
+
+    it('clears the previous link on edit and withholds it for a refusal or a different response', async () => {
+      const next = 'opaque-next.renewal';
+      action
+        .mockResolvedValueOnce(changed)
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' })
+        .mockResolvedValueOnce({ ...changed, confirmation: otherReference });
+      const { container } = render(page(source.validTo, null, true));
+      findReceipt(missing);
+      expect(await screen.findByRole('link', compareAgain)).toBeVisible();
+      fireEvent.change(screen.getByLabelText(field), { target: { value: next } });
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      fireEvent.click(screen.getByRole('button', lookup));
+      expect(await screen.findByText(/برای این ورود هیچ سازمانی انتخاب نشده است/)).toBeVisible();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      submitReference(missing);
+      expect(await screen.findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      expect(container.innerHTML).not.toContain('opaque-');
+      expectOnlyStatus(missing, next, missing);
+    });
+
+    it.each([false, true])(
+      'discards changed terms across loss and restoration of comparison access (in flight %s)',
+      async (inFlight) => {
+        const href = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+        const allowed = recoveryView(true, 'renewal', renewalHref, undefined, href);
+        const finish = delayReceipt(changed);
+        const { rerender } = render(allowed);
+        findReceipt(missing);
+        expect(await screen.findByRole('button', { name: 'در حال بررسی وضعیت…' })).toBeDisabled();
+        if (!inFlight) {
+          await act(async () => finish());
+          expect(screen.getByRole('link', compareAgain)).toHaveAttribute('href', href);
+        }
+        rerender(recoveryView(true));
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+        rerender(allowed);
+        if (inFlight) await act(async () => finish());
+        expect(screen.getByLabelText(field)).toHaveValue('');
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+        expect(screen.queryByText(/شرایط پیشنهاد تغییر کرده است/)).toBeNull();
+        expectOnlyStatus(missing);
+      },
+    );
 
     it('recovers the absent receipt read-only and returns to the saved list', async () => {
       action.mockResolvedValueOnce(receipt);
@@ -4995,15 +5141,15 @@ describe('saved renewal simulation against its source policy', () => {
       },
     );
 
-    function delayReceipt(): () => void {
-      let finish!: (value: typeof receipt) => void;
+    function delayReceipt(result: InsuranceActions.InsuranceReviewState = receipt): () => void {
+      let finish!: (value: InsuranceActions.InsuranceReviewState) => void;
       action.mockImplementationOnce(
         () =>
           new Promise((resolve) => {
             finish = resolve;
           }),
       );
-      return () => finish(receipt);
+      return () => finish(result);
     }
 
     it('discards a late lookup when the pending reference changes with no saved receipts', async () => {

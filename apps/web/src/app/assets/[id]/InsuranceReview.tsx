@@ -304,6 +304,8 @@ type LocalState =
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
 
 type RefusalReason = Extract<InsuranceReviewState, { kind: 'REFUSED' }>['reason'];
+const STATUS_TERMS_CHANGED_MESSAGE =
+  'شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست. بعداً وضعیت همان درخواست را دوباره بررسی کنید.';
 const STATUS_GUIDANCE: Record<RefusalReason, string> = {
   CSRF: 'فرم معتبر نیست. صفحه را تازه کنید.',
   NO_SESSION: 'نشست شما پایان یافته است. دوباره وارد شوید.',
@@ -325,7 +327,7 @@ function reviewMessage(state: LocalState): string | null {
     case 'IN_PROGRESS':
       return 'نتیجهٔ شبیه‌سازی مشخص نیست. برای پیگیری همین درخواست صفحه را تازه کنید.';
     case 'STATUS_TERMS_CHANGED':
-      return 'شرایط پیشنهاد تغییر کرده است. نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست. بعداً وضعیت همان درخواست را دوباره بررسی کنید.';
+      return STATUS_TERMS_CHANGED_MESSAGE;
     case 'UNVERIFIED':
       return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
     case 'RETRY':
@@ -2532,11 +2534,23 @@ function knownReceiptLabel(review: ReceiptScope): string {
     : 'پیگیری رسید تمدید با شناسه';
 }
 
+function RenewalComparisonLink({ href }: { href: string | undefined }): ReactElement | null {
+  if (!href) return null;
+  return (
+    <a className="self-start font-medium underline underline-offset-4" href={href}>
+      مقایسهٔ تازهٔ پیشنهادهای تمدید
+    </a>
+  );
+}
+
+type KnownReceiptResult = RecoveredReceipt | { kind: 'RENEWAL_CHANGED' } | string | null;
+
 function KnownReceipt({
   review,
   samples,
   refresh,
   renewalHref,
+  renewalComparisonHref,
   saleContext,
   slot,
   references,
@@ -2544,6 +2558,7 @@ function KnownReceipt({
   policyLabel,
   onBack,
 }: ReceiptViewProps & {
+  renewalComparisonHref?: string | undefined;
   saleContext?: SaleContext | undefined;
   slot: string;
   references: string[];
@@ -2552,10 +2567,11 @@ function KnownReceipt({
   onBack: () => void;
 }): ReactElement {
   const input = useRef<HTMLInputElement>(null);
+  const [edited, setEdited] = useState(false);
   const isActive = useReceiptScopeActive();
   const renewal = review.renewalPolicyId !== null;
   const fieldLabel = renewal ? 'شناسهٔ پیگیری تمدید' : 'شناسهٔ پیگیری خرید بیمهٔ جدید';
-  const [result, check, pending] = useActionState<RecoveredReceipt | string | null, string>(
+  const [result, check, pending] = useActionState<KnownReceiptResult, string>(
     async (_, reference) => {
       if (!isReference(reference)) return fieldLabel + ' معتبر نیست.';
       if (
@@ -2572,8 +2588,13 @@ function KnownReceipt({
       const status = await readReceiptStatus(review, reference);
       if (!current()) return null;
       if (status?.kind === 'SIMULATED') return { reference, receipt: status };
-      if (status?.kind === 'REFUSED' || status?.kind === 'STATUS_TERMS_CHANGED')
-        return reviewMessage(status);
+      if (status?.kind === 'STATUS_TERMS_CHANGED') {
+        if (!renewal || pendingReference) return reviewMessage(status);
+        return status.confirmation === reference
+          ? { kind: 'RENEWAL_CHANGED' }
+          : RECEIPT_RETRY_MESSAGE;
+      }
+      if (status?.kind === 'REFUSED') return reviewMessage(status);
       if (!renewal && status?.kind === 'UNVERIFIED')
         return 'پاسخ شبیه‌ساز تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
       if (!renewal && status && isTransientStatus(status))
@@ -2594,7 +2615,7 @@ function KnownReceipt({
           نتیجهٔ درخواست در انتظار هنوز مشخص نیست.
         </p>
       )}
-      {result && typeof result !== 'string' ? (
+      {result && typeof result !== 'string' && 'receipt' in result ? (
         <ReadOnlyReceiptList
           review={review}
           samples={samples}
@@ -2613,7 +2634,9 @@ function KnownReceipt({
           onSubmit={(event) => {
             event.preventDefault();
             const reference = input.current?.value ?? '';
-            if (!pending) startTransition(() => check(reference));
+            if (pending) return;
+            setEdited(false);
+            startTransition(() => check(reference));
           }}
         >
           <p className="text-sm text-content-muted">
@@ -2628,6 +2651,7 @@ function KnownReceipt({
                 ref={input}
                 className={controlClassName}
                 type="password"
+                onChange={() => setEdited(true)}
                 autoComplete="off"
                 spellCheck={false}
                 dir="ltr"
@@ -2635,7 +2659,14 @@ function KnownReceipt({
               />
             )}
           </Field>
-          {!pending && result && <Alert tone="info">{result}</Alert>}
+          {!pending && !edited && result && (
+            <>
+              <Alert tone="info">
+                {typeof result === 'string' ? result : STATUS_TERMS_CHANGED_MESSAGE}
+              </Alert>
+              {typeof result !== 'string' && <RenewalComparisonLink href={renewalComparisonHref} />}
+            </>
+          )}
           <Button type="submit" tone="secondary" disabled={pending} aria-busy={pending}>
             {pending ? 'در حال بررسی وضعیت…' : 'بررسی وضعیت رسید'}
           </Button>
@@ -2821,11 +2852,12 @@ function ReceiptHistory({
     const href = validatedRenewalHref({ review, renewalHref });
     return (
       <KnownReceipt
-        key={JSON.stringify([historyKey, href])}
+        key={JSON.stringify([historyKey, href, renewalComparisonHref])}
         review={review}
         saleContext={saleContext}
         refresh={refresh}
         renewalHref={href}
+        renewalComparisonHref={renewalComparisonHref}
         samples={samples}
         slot={slot}
         references={references}
@@ -2918,14 +2950,7 @@ function ReceiptHistory({
             {result?.kind === 'RENEWAL_CHANGED' && (
               <>
                 <Alert tone="info">تأیید رسید فعلاً ممکن نیست. {RENEWAL_CHANGED_MESSAGE}</Alert>
-                {renewalComparisonHref && (
-                  <a
-                    className="self-start font-medium underline underline-offset-4"
-                    href={renewalComparisonHref}
-                  >
-                    مقایسهٔ تازهٔ پیشنهادهای تمدید
-                  </a>
-                )}
+                <RenewalComparisonLink href={renewalComparisonHref} />
               </>
             )}
             {result?.kind === 'REFUSED' && <Alert tone="info">{reviewMessage(result)}</Alert>}
