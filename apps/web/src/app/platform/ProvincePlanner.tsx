@@ -93,6 +93,7 @@ interface FileCandidate {
 }
 interface EvidenceReview {
   readonly stage: 'evidence';
+  readonly targetModules: ReadonlySet<ProvinceModule>;
   readonly digestMatches: boolean;
   readonly inactive: readonly string[];
   readonly unexpected: readonly string[];
@@ -148,11 +149,12 @@ async function inspectPlan(
     const { format, targetDigest } = parsed.data;
     const canonical = JSON.stringify({ format, targetDigest, modules: [...selected].sort() });
     if (raw.trim() !== canonical) return 'invalid';
-    // Evidence only compares with the active profile. Never repair it or offer it as a draft.
+    // Keep evidence read-only. Never repair it or offer it as a draft.
     const target = compare(options, selected);
     if (!target.valid) return 'invalid';
     return {
       stage: 'evidence',
+      targetModules: selected,
       digestMatches: targetDigest === source,
       inactive: target.added,
       unexpected: target.removed,
@@ -259,6 +261,41 @@ function selectionChanges(
   return { added, removed, changed: added.length + removed.length > 0 };
 }
 
+function DraftEvidenceResult({
+  difference,
+}: {
+  difference: ReturnType<typeof selectionChanges> | null;
+}): ReactElement {
+  const titleId = useId();
+  return (
+    <section
+      aria-labelledby={titleId}
+      className="mt-3 rounded-lg bg-surface-sunken p-4 text-sm leading-7 text-content"
+    >
+      <h3 id={titleId} className="font-semibold">
+        مقایسهٔ پیش‌نویس با مقصد طرح
+      </h3>
+      <div aria-live="polite" aria-atomic="true">
+        {!difference ? (
+          <p>برای مقایسه، دست‌کم یک ماژول را همراه با همهٔ پیش‌نیازهایش انتخاب کنید.</p>
+        ) : difference.changed ? (
+          <dl>
+            {changes('ماژول‌های مقصد که در پیش‌نویس نیستند', difference.added)}
+            {changes('ماژول‌های پیش‌نویس خارج از طرح', difference.removed)}
+          </dl>
+        ) : (
+          <>
+            <p>فهرست ماژول‌های پیش‌نویس با مقصد طرح یکسان است.</p>
+            <p className="text-content-muted">
+              یکسان بودن فهرست‌ها، اثر انگشت مقصد یا فعال شدن ماژول‌ها را تأیید نمی‌کند.
+            </p>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function compare(options: readonly ModuleOption[], selected: ReadonlySet<ProvinceModule>) {
   const current = options.filter((item) => item.selected);
   const proposed = options.filter((item) => selected.has(item.id));
@@ -343,7 +380,8 @@ export function ProvincePlanner({
   const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
   const moduleUndo = previous?.change === 'removal' || previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
-  const proposal = !removal && valid && changed ? encodePlan(source, selected) : null;
+  const validatedDraft = !removal && valid ? selected : null;
+  const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
 
   useEffect(() => {
     if (removal) preview.current?.focus();
@@ -500,7 +538,7 @@ export function ProvincePlanner({
                 <p id={panelId + '-file-help'} className="text-sm leading-6 text-content-muted">
                   فایل JSON طرح یا تطبیق مقصد (حداکثر {count(MAX_PLAN_BYTES)} بایت) فقط در این
                   مرورگر بررسی می‌شود و به سرور فرستاده نمی‌شود. فایل تطبیق مقصد را برای مقایسه با
-                  نمایهٔ فعال وب بدون تغییر پیش‌نویس انتخاب کنید.
+                  نمایهٔ فعال وب و ماژول‌های پیش‌نویس انتخاب کنید. پیش‌نویس تغییر نمی‌کند.
                 </p>
               </div>
               {typeof review === 'string' && (
@@ -511,7 +549,18 @@ export function ProvincePlanner({
                   {reviewMessages[review]}
                 </p>
               )}
-              {checkedFile?.stage === 'evidence' && <EvidenceResult review={checkedFile} />}
+              {checkedFile?.stage === 'evidence' && (
+                <>
+                  <EvidenceResult review={checkedFile} />
+                  <DraftEvidenceResult
+                    difference={
+                      validatedDraft
+                        ? selectionChanges(options, validatedDraft, checkedFile.targetModules)
+                        : null
+                    }
+                  />
+                </>
+              )}
               {candidate && candidate.missing.length > 0 && !replacement && (
                 <Alert
                   tone="warning"
