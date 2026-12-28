@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
@@ -152,6 +153,122 @@ async function propose(): Promise<string> {
   return result.code;
 }
 
+async function loseProposal(): Promise<{
+  fields: OpeningFields;
+  held: UnconfirmedWriteState;
+  original: Headers;
+}> {
+  const fields = mintOpening(buyer, closed)!;
+  gateway.mockRejectedValueOnce(new Error('private upstream failure after dispatch'));
+  const held = await submitOpening(null, form(fields, 'propose'), 'document');
+  expect(gateway).toHaveBeenCalledTimes(1);
+  const original = expectRequest(0, buyer, { expectedVersion: closed.version });
+  expect(held).toStrictEqual({
+    kind: 'UNCONFIRMED',
+    correlationId: original.get('x-correlation-id'),
+    submissionId: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  if (held.kind !== 'UNCONFIRMED') throw new Error('Expected an unresolved proposal');
+  gateway.mockClear();
+  return { fields, held, original };
+}
+
+describe('confidential RFQ opening after a lost proposal', () => {
+  it('reports only the observed RFQ state, even if another pair subsequently opened it', async () => {
+    const { fields, held } = await loseProposal();
+    const check = form(fields, 'propose');
+    answer(closed);
+    await expect(checkRfqOpening(check, held.submissionId)).resolves.toStrictEqual({
+      kind: 'CLOSED',
+    });
+    answer(evaluating);
+    await expect(checkRfqOpening(check, held.submissionId)).resolves.toStrictEqual({
+      kind: 'OPENED',
+      evaluationHref: evaluationHref(),
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expectRequest(0, buyer);
+    expectRequest(1, buyer);
+  });
+
+  it('keeps the original request for an explicit retry after an unavailable check', async () => {
+    const { fields, held, original } = await loseProposal();
+    const check = form(fields, 'propose');
+    gateway.mockRejectedValueOnce(new Error('private transport failure'));
+    await expect(checkRfqOpening(check, held.submissionId)).resolves.toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expectRequest(0, buyer);
+    answer(denied, 403);
+    await expect(submitOpening(held, check, 'document')).resolves.toStrictEqual(held);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const retry = expectRequest(1, buyer, { expectedVersion: closed.version });
+    expect(retry.get('idempotency-key')).toBe(original.get('idempotency-key'));
+    expect(retry.get('idempotency-replay-deadline')).toBe(
+      original.get('idempotency-replay-deadline'),
+    );
+  });
+
+  it.each([
+    ['revoked role', member(buyer.subject, organizationId, ['DRIVER'])],
+    ['conflicting role', member(buyer.subject, organizationId, [buyerRole, 'SUPPLIER'])],
+    ['changed organization', member(buyer.subject, 'ORG-B')],
+    ['changed buyer', { ...proposer, csrfToken: buyer.csrfToken }],
+    ['missing session', null],
+  ] as const)('blocks status and replay before any request with a %s', async (_, actor) => {
+    const { fields, held } = await loseProposal();
+    jest.mocked(currentSession).mockResolvedValue(actor);
+    const check = form(fields, 'propose');
+    await expect(checkRfqOpening(check, held.submissionId)).resolves.toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    await expect(submitOpening(held, check)).resolves.toStrictEqual(held);
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['live refusal', denied, 403],
+    ['proposal payload', proposal, 200],
+    ['different organization', { ...evaluating, organizationId: 'ORG-B' }, 200],
+    ['different RFQ', { ...evaluating, id: 'RFQ_01J00000000000000000000001' }, 200],
+    ['different close', { ...evaluating, closedAt: otherClose }, 200],
+    ['stale closed version', { ...closed, version: closed.version - 1 }, 200],
+    ['skipped opening version', { ...evaluating, version: evaluating.version + 1 }, 200],
+  ] as const)('discloses no details or link for a %s', async (_, detail, status) => {
+    const { fields, held } = await loseProposal();
+    answer(detail, status);
+    await expect(
+      checkRfqOpening(form(fields, 'propose'), held.submissionId),
+    ).resolves.toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expectRequest(0, buyer);
+  });
+
+  it('requires the original signed proposal, matching fingerprint and CSRF without a handoff', async () => {
+    const { fields, held } = await loseProposal();
+    const duplicate = form(fields, 'propose');
+    duplicate.append(BASELINE_FIELD, fields.propose);
+    for (const check of [
+      form(mintOpening(buyer, closed)!, 'propose'),
+      form(fields, 'confirm'),
+      form(fields, 'propose', 'private-code'),
+      form({ ...fields, csrfToken: 'rotated' }, 'propose'),
+      duplicate,
+    ]) {
+      await expect(checkRfqOpening(check, held.submissionId)).resolves.toStrictEqual({
+        kind: 'UNAVAILABLE',
+      });
+    }
+    await expect(checkRfqOpening(form(fields, 'propose'))).resolves.toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
+
 interface LostConfirmation {
   check: FormData;
   write: FormData;
@@ -265,7 +382,7 @@ describe('confidential RFQ opening after a lost confirmation', () => {
     expectRequest(0, buyer);
   });
 
-  it('refuses a proposal or a handoff as a status request and prevents self-confirmation', async () => {
+  it('refuses an unbound proposal or a handoff as a status request and prevents self-confirmation', async () => {
     const code = await propose();
     const fields = mintOpening(proposer, closed)!;
     await expect(checkRfqOpening(form(fields, 'propose'))).resolves.toStrictEqual({
