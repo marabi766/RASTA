@@ -32,7 +32,7 @@ export function OrderReference({ orderId }: { readonly orderId: string }): React
               value={orderId}
               autoComplete="off"
               spellCheck={false}
-              className={`${controlClassName} select-all font-mono`}
+              className={`${controlClassName} select-all tabular-nums`}
             />
           )}
         </Field>
