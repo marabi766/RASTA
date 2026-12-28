@@ -35,6 +35,10 @@ export type ReceiptRefresh = Refresh & {
 export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
 type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
+type CheckMode = 'full' | 'comparison';
+type CheckRequest = { scope: Refresh; mode: CheckMode };
+type PolicyState = { scope: Refresh; fixture: State; issuance: State | undefined };
+type PolicyStates = ReadonlyMap<string, PolicyState>;
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
 type Row = Lookup['history'][number] & {
   refresh: Refresh | undefined;
@@ -43,9 +47,44 @@ type Row = Lookup['history'][number] & {
 type Choice = { row: Row; refresh: Refresh; pending: boolean };
 const fa = (count: number): string => toPersianDigits(String(count));
 
+function sameScope(left: Refresh, right: Refresh): boolean {
+  return (
+    left.token === right.token &&
+    left.assetId === right.assetId &&
+    left.policyId === right.policyId &&
+    left.csrfToken === right.csrfToken
+  );
+}
+
+function policyState(states: PolicyStates | undefined, scope: Refresh): PolicyState | undefined {
+  const state = states?.get(scope.token);
+  return state && sameScope(state.scope, scope) ? state : undefined;
+}
+
 // Keep filters and selections stable during a read, without displaying the old verdicts.
 function lastCheck(state: State | undefined): VerificationState | undefined {
   return state?.kind === 'PENDING' ? state.previous : state;
+}
+
+function nextPolicyState(
+  scope: Refresh,
+  previous: PolicyState | undefined,
+  mode: CheckMode,
+  result: VerificationState | undefined,
+): PolicyState {
+  // A comparison can report revocation or loss of access. It cannot confer issuance
+  // or discard independent evidence just because the fixture is unreachable.
+  const updatesIssuance =
+    mode === 'full' ||
+    result?.kind === 'REFUSED' ||
+    (result?.kind === 'CHECKED' && result.issuance === 'REVOKED');
+  return {
+    scope,
+    fixture: result ?? { kind: 'PENDING', previous: lastCheck(previous?.fixture) },
+    issuance: updatesIssuance
+      ? (result ?? { kind: 'PENDING', previous: lastCheck(previous?.issuance) })
+      : previous?.issuance,
+  };
 }
 
 function fixtureResult(state: State | undefined): FixtureResult | undefined {
@@ -78,8 +117,8 @@ function fixtureMessage(state: State): string {
 }
 
 const Verification = createContext<{
-  states: ReadonlyMap<string, State>;
-  check: (targets: readonly Refresh[]) => Promise<void>;
+  states: PolicyStates;
+  check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
 
 function VerificationBatch({
@@ -196,27 +235,43 @@ function VerificationBatch({
 }
 
 // The history and renewal views render separate copies of the same card.
-// Index by the signed view token so a late reply cannot update another selection.
+// Share a read only within its signed policy view. A full check takes precedence
+// over an outstanding comparison, even if the comparison finishes last.
 export function VerificationProvider({ children }: { children: ReactNode }): ReactNode {
-  const [states, setStates] = useState<ReadonlyMap<string, State>>(new Map());
-  const pending = useRef(new Set<string>());
-  async function check(targets: readonly Refresh[]): Promise<void> {
+  const [states, setStates] = useState<PolicyStates>(new Map());
+  const pending = useRef(new Map<string, CheckRequest>());
+  async function check(targets: readonly Refresh[], mode: CheckMode = 'full'): Promise<void> {
     const first = targets[0];
     if (
       !first ||
       targets.length > MAX_VERIFICATION_SELECTIONS ||
-      targets.some(({ token }) => pending.current.has(token))
+      targets.some((scope) => {
+        const active = pending.current.get(scope.token);
+        return (
+          active &&
+          sameScope(active.scope, scope) &&
+          (active.mode === 'full' || mode === 'comparison')
+        );
+      })
     )
       return;
-    for (const { token } of targets) pending.current.add(token);
-    const update = (stateFor: (id: string, previous: State | undefined) => State): void =>
+    const requests = targets.map((scope) => ({ scope, mode }));
+    for (const request of requests) pending.current.set(request.scope.token, request);
+    const activeRequests = (): CheckRequest[] =>
+      requests.filter((request) => pending.current.get(request.scope.token) === request);
+    const update = (resultFor?: (id: string) => VerificationState): void => {
+      const active = activeRequests();
+      if (!active.length) return;
       setStates((previous) => {
         const next = new Map(previous);
-        for (const { token, policyId } of targets)
-          next.set(token, stateFor(policyId, previous.get(token)));
+        for (const { scope } of active) {
+          const current = policyState(previous, scope);
+          next.set(scope.token, nextPolicyState(scope, current, mode, resultFor?.(scope.policyId)));
+        }
         return next;
       });
-    update((_, previous) => ({ kind: 'PENDING', previous: lastCheck(previous) }));
+    };
+    update();
     try {
       const form = new FormData();
       form.set(CSRF_FIELD, first.csrfToken);
@@ -244,7 +299,7 @@ export function VerificationProvider({ children }: { children: ReactNode }): Rea
     } catch {
       update(() => ({ kind: 'UNAVAILABLE' }));
     } finally {
-      for (const { token } of targets) pending.current.delete(token);
+      for (const { scope } of activeRequests()) pending.current.delete(scope.token);
     }
   }
 
@@ -266,7 +321,7 @@ export function VerificationList({
   if (!context) return null;
   const { states, check } = context;
   const rows = history.map((row) => {
-    const state = row.refresh && states.get(row.refresh.token);
+    const state = row.refresh && policyState(states, row.refresh)?.fixture;
     if (!state) return row;
     const result = fixtureResult(state);
     return {
@@ -279,14 +334,18 @@ export function VerificationList({
   const eligible = new Map<string, Choice>();
   for (const row of rows) {
     if (!row.refresh) continue;
-    const state = states.get(row.refresh.token);
+    const state = policyState(states, row.refresh);
     // Fixture-only policies have no issuance verdict. For the others a fixture
     // match cannot confirm issuance, nor can a fixture outage undo a revocation.
     const unresolved = row.issuance
-      ? issuanceResult(row.issuance, state) === 'UNAVAILABLE'
+      ? issuanceResult(row.issuance, state?.issuance) === 'UNAVAILABLE'
       : row.unavailable;
-    if (unresolved && state?.kind !== 'REFUSED')
-      eligible.set(row.id, { row, refresh: row.refresh, pending: state?.kind === 'PENDING' });
+    if (unresolved && state?.fixture.kind !== 'REFUSED')
+      eligible.set(row.id, {
+        row,
+        refresh: row.refresh,
+        pending: state?.fixture.kind === 'PENDING',
+      });
   }
   const renderVerification: Lookup['renderVerification'] = (visible) => (
     <VerificationBatch
@@ -309,7 +368,7 @@ export function VerificationRow({
   ...props
 }: ComponentProps<'li'> & { token: string | undefined }): ReactNode {
   const context = useContext(Verification);
-  const result = token && fixtureResult(context?.states.get(token));
+  const result = token && fixtureResult(context?.states.get(token)?.fixture);
   if (!result) return <li {...props} />;
   return (
     <li
@@ -359,7 +418,7 @@ export function IssuanceStatus({
   refusalMessage?: string;
 }): ReactNode {
   const context = useContext(Verification);
-  const state = context?.states.get(refresh.token);
+  const state = policyState(context?.states, refresh)?.issuance;
   return (
     <span dir="rtl" className="flex flex-col items-start gap-2">
       <IssuanceEvidence initial={initial} state={state} />
@@ -414,6 +473,9 @@ export function MatchedPolicyVerification({
 }
 
 const receiptIssuanceLabel = 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی';
+// The initial receipt carries only the localized comparisonMessage. Subsequent
+// reads use the typed fixture result, independently of the displayed message.
+const fixtureUnavailableMessage = 'اطلاعات نمونه در دسترس نیست.';
 
 function ReceiptComparison({ children }: { children: ReactNode }): ReactNode {
   return (
@@ -463,7 +525,12 @@ export function RenewalPolicyVerification({
         />
         <div className="flex flex-col gap-2 border-t border-border pt-2">
           <ReceiptComparison>
-            <FixtureStatus refresh={refresh} initial={evidence.comparison} allowRetry={false} />
+            <FixtureStatus
+              refresh={refresh}
+              initial={evidence.comparison}
+              allowRetry={false}
+              receiptIssuance={evidence.issuance}
+            />
           </ReceiptComparison>
         </div>
       </div>
@@ -472,7 +539,7 @@ export function RenewalPolicyVerification({
   return (
     <FixtureStatus
       refresh={refresh}
-      initial={evidence?.comparison ?? 'اطلاعات نمونه در دسترس نیست.'}
+      initial={evidence?.comparison ?? fixtureUnavailableMessage}
       renewalReceipt={evidence ? 'issuance' : 'fixture'}
     />
   );
@@ -483,38 +550,60 @@ export function FixtureStatus({
   initial,
   allowRetry = true,
   renewalReceipt,
+  receiptIssuance,
 }: {
   allowRetry?: boolean;
   renewalReceipt?: 'fixture' | 'issuance';
+  receiptIssuance?: PolicyIssuanceStatus;
   refresh: Refresh;
   initial: string;
 }): ReactNode {
   const context = useContext(Verification);
-  const state = context?.states.get(refresh.token);
+  const policy = policyState(context?.states, refresh);
+  const state = policy?.fixture;
   const result = fixtureResult(state);
+  const issuance = issuanceResult(receiptIssuance ?? 'UNAVAILABLE', policy?.issuance);
+  const retryComparison =
+    issuance !== 'UNAVAILABLE' &&
+    (result ? result === 'UNAVAILABLE' : initial === fixtureUnavailableMessage);
   const checksIssuance = renewalReceipt === 'issuance';
+  const separateComparison = receiptIssuance !== undefined || checksIssuance;
   const resolved =
     (result === 'MATCH' || result === 'MISMATCH') &&
-    (!checksIssuance || issuanceResult('UNAVAILABLE', state) !== 'UNAVAILABLE');
+    (!checksIssuance || issuance !== 'UNAVAILABLE');
   const label = resolved ? 'بررسی دوبارهٔ وضعیت نمونه' : 'بررسی دوبارهٔ نمونه';
   const renewalLabel = checksIssuance
     ? receiptIssuanceLabel
     : resolved
       ? 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی'
       : 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی';
-  const action = allowRetry && context && state?.kind !== 'REFUSED' && (
-    <Button
-      type="button"
-      tone="secondary"
-      disabled={state?.kind === 'PENDING'}
-      onClick={() => void context.check([refresh])}
-    >
-      {renewalReceipt ? renewalLabel : label}
-    </Button>
-  );
+  const button = (text: string, mode: CheckMode): ReactNode => {
+    if (!context || state?.kind === 'REFUSED') return null;
+    const busy = (mode === 'full' && checksIssuance ? policy?.issuance : state)?.kind === 'PENDING';
+    return (
+      <Button
+        type="button"
+        tone="secondary"
+        disabled={busy}
+        aria-busy={busy}
+        onClick={() => void context.check([refresh], mode)}
+      >
+        {text}
+      </Button>
+    );
+  };
+  const action =
+    allowRetry &&
+    button(
+      renewalReceipt ? renewalLabel : label,
+      retryComparison && !separateComparison ? 'comparison' : 'full',
+    );
   const comparison = (
     <span dir="rtl" className="flex flex-wrap items-center gap-2">
       <span role="status">{state ? fixtureMessage(state) : initial}</span>
+      {retryComparison &&
+        separateComparison &&
+        button('تلاش دوباره برای مقایسهٔ بیمه‌نامهٔ فعلی با نمونه', 'comparison')}
       {(!renewalReceipt || !resolved) && action}
     </span>
   );
@@ -526,7 +615,7 @@ export function FixtureStatus({
         {(checksIssuance || state) && (
           <div className="flex flex-col gap-2 border-t border-border pt-2">
             <p className="font-medium">مدرک صدور بیمه‌نامهٔ فعلی</p>
-            <IssuanceEvidence initial="UNAVAILABLE" state={state} />
+            <IssuanceEvidence initial="UNAVAILABLE" state={policy?.issuance} />
           </div>
         )}
       </div>

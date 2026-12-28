@@ -5906,6 +5906,93 @@ describe('saved renewal simulation against its source policy', () => {
     expect(verifyPolicy).not.toHaveBeenCalled();
   });
 
+  it('retries only the missing comparison after the saved pair receives issuance evidence', async () => {
+    const saved = JSON.stringify([reference, otherReference]);
+    sessionStorage.setItem(slot, saved);
+    action.mockResolvedValue(receipt);
+    verifyPolicy
+      .mockResolvedValueOnce({
+        kind: 'CHECKED',
+        result: 'UNAVAILABLE',
+        message: 'اطلاعات نمونه در دسترس نیست.',
+        issuance: 'ISSUED',
+      })
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+      .mockResolvedValueOnce({ ...match, issuance: 'REVOKED' });
+    render(pairHistory(sourceRefresh));
+    await openRenewalPair();
+    const table = await screen.findByRole('table', savedComparison);
+    const status = within(screen.getByRole('group', policyStatus));
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(issued)).toBeVisible();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(status.getByText(issued)).toBeVisible();
+    expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+    expect(status.getByText(issued)).toBeVisible();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(match.message)).toBeVisible();
+    expect(status.getByText(/صدور این بیمه‌نامه لغو شده است/)).toBeVisible();
+    expect(screen.queryByText(issued)).toBeNull();
+    expect(status.queryByRole('button')).toBeNull();
+    expect(screen.getByRole('table', savedComparison)).toBe(table);
+    expect(sessionStorage.getItem(slot)).toBe(saved);
+    expect(verifyPolicy).toHaveBeenCalledTimes(3);
+    expect(readPolicies).not.toHaveBeenCalled();
+  });
+
+  it.each([{ assetId: 'AST-OTHER' }, { policyId: 'INS-OTHER' }, { csrfToken: 'another-session' }])(
+    'isolates a pending fixture retry and its issuance evidence when %o changes',
+    async (change) => {
+      sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+      action.mockResolvedValue(receipt);
+      let finish!: (value: InsuranceActions.VerificationState) => void;
+      verifyPolicy
+        .mockResolvedValueOnce({
+          kind: 'CHECKED',
+          result: 'UNAVAILABLE',
+          message: 'اطلاعات نمونه در دسترس نیست.',
+          issuance: 'ISSUED',
+        })
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        )
+        .mockResolvedValueOnce(match);
+      const view = render(pairHistory(sourceRefresh));
+      await openRenewalPair();
+      const status = within(await screen.findByRole('group', policyStatus));
+      fireEvent.click(status.getByRole('button', checkPolicy));
+      expect(await status.findByText(issued)).toBeVisible();
+      fireEvent.click(status.getByRole('button', checkPolicy));
+      expect(status.getByRole('button', checkPolicy)).toBeDisabled();
+      const next = { ...sourceRefresh, ...change };
+      view.rerender(pairHistory(next));
+      expect(screen.queryByRole('table', savedComparison)).toBeNull();
+      expect(screen.queryByText(issued)).toBeNull();
+      await openRenewalPair();
+      const reopened = within(await screen.findByRole('group', policyStatus));
+      expect(reopened.getByRole('button', checkPolicy)).toBeEnabled();
+      expect(reopened.queryByText(issued)).toBeNull();
+      fireEvent.click(reopened.getByRole('button', checkPolicy));
+      expect(await reopened.findByText(match.message)).toBeVisible();
+      await act(async () => finish({ ...match, issuance: 'REVOKED' }));
+      expect(reopened.getByText(match.message)).toBeVisible();
+      expect(reopened.queryByText(/صدور این بیمه‌نامه لغو شده است/)).toBeNull();
+      expect(reopened.getByText(unavailableIssuance)).toBeVisible();
+      expect(reopened.queryByText(issued)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(3);
+      const [asset, policy, token, form] = verifyPolicy.mock.calls[2]!;
+      expect([asset, policy, token, ...form.entries()]).toEqual([
+        next.assetId,
+        next.policyId,
+        next.token,
+        [CSRF_FIELD, next.csrfToken],
+      ]);
+      expect(readPolicies).not.toHaveBeenCalled();
+    },
+  );
+
   it('only shows issuance for the bound renewal pair even when fixture data is missing', async () => {
     sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
     action.mockResolvedValue(receipt);
