@@ -65,20 +65,25 @@ function boundLookupForm(session: WebSession, form: FormData): boolean {
   );
 }
 
+export type PurchaseReversalLookupActionResult =
+  PurchaseReversalResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
 const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'reversalId']);
 
 export async function submitPurchaseReversalLookup(
   form: FormData,
-): Promise<PurchaseReversalResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+): Promise<PurchaseReversalLookupActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const references = form.getAll('reversalId');
   if (
-    form.getAll('reversalId').length !== 1 ||
+    references.length !== 1 ||
+    typeof references[0] !== 'string' ||
     Array.from(form.keys()).some((field) => !reversalFields.has(field))
   )
     return { kind: 'invalid' };
-  return lookupPurchaseReversal(session, form.get('reversalId'));
+  return lookupPurchaseReversal(session, references[0]);
 }
 
 export type IssuanceRevocationsActionResult =

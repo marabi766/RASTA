@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import {
   fetchMyIssuance,
@@ -13,7 +13,10 @@ import {
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from './page';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/province', () => ({
   moduleEnabled: (name: string) => ['rewards', 'parts'].includes(name),
 }));
@@ -65,8 +68,8 @@ const first: ReversalReview = {
   ],
 };
 
-async function page(review: ReversalReview): Promise<React.JSX.Element> {
-  jest.mocked(currentSession).mockResolvedValue(session);
+async function page(review: ReversalReview, activeSession = session): Promise<React.JSX.Element> {
+  jest.mocked(currentSession).mockResolvedValue(activeSession);
   jest.mocked(fetchMyIssuance).mockResolvedValue(null);
   jest.mocked(fetchMyParticipation).mockResolvedValue({ kind: 'NOT_FOUND' });
   jest.mocked(fetchMyRecognition).mockResolvedValue({ kind: 'NOT_FOUND' });
@@ -87,7 +90,7 @@ async function page(review: ReversalReview): Promise<React.JSX.Element> {
   return RewardsPage({
     searchParams: Promise.resolve({
       history: 'purchases',
-      ctx: pageContext(session),
+      ctx: pageContext(activeSession),
       review: review.token,
     }),
   });
@@ -100,6 +103,10 @@ describe('private reversal investigation', () => {
   });
   const reference = 'SRV_' + '1'.repeat(26);
   const sibling = 'SRV_' + '2'.repeat(26);
+  const unposted: PurchaseReversalResult = {
+    kind: 'unposted',
+    reversal: { status: 'APPLIED', hasPendingCase: false },
+  };
   const snapshot: PurchaseReversalResult = {
     kind: 'found',
     reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
@@ -153,6 +160,40 @@ describe('private reversal investigation', () => {
     fireEvent.click(view.getByRole('button', { name: 'پاک کردن شناسه و نتیجه' }));
     expect(input).toHaveValue('');
     expect(view.queryByRole('status')).toBeNull();
+  });
+
+  it('shows an evaluated reversal without point amounts and retries for newly posted grants', async () => {
+    lookup
+      .mockResolvedValueOnce({
+        kind: 'unposted',
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+      })
+      .mockResolvedValueOnce({ kind: 'unavailable' })
+      .mockResolvedValueOnce(snapshot);
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    const result = await view.findByRole('status');
+    expect(result).toHaveTextContent('برگشت بخشی از مبلغ تسویه');
+    expect(result).toHaveTextContent('درخواست دیگری هم در دست بررسی است');
+    expect(result).toHaveTextContent('این خرید ارزیابی شده است');
+    expect(result).toHaveTextContent('هنوز امتیازی برای آن ثبت نشده است');
+    expect(result).not.toHaveTextContent(/جمع امتیاز|کسری ثبت نشده|امتیاز کسرشده|[۰-۹0-9]/);
+    expect(view.queryByRole('list')).toBeNull();
+    expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+    fireEvent.click(view.getByRole('button', { name: 'بررسی دوبارهٔ برگشت' }));
+    expect(await view.findByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    expect(view.queryByRole('status')).toBeNull();
+    expect(input).toHaveValue(reference);
+    fireEvent.click(view.getByRole('button', { name: 'تلاش دوباره برای بررسی برگشت' }));
+    expect(await view.findByRole('status')).toHaveTextContent('جمع امتیاز همین خرید');
+    expect(view.getByText('−۷')).toBeVisible();
+    expect(form).not.toHaveTextContent('هنوز امتیازی');
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(lookup).toHaveBeenLastCalledWith(session, reference);
+    expect(document.body).not.toHaveTextContent(reference);
+    expect(window.location.href).not.toContain(reference);
   });
 
   it('clears stale amounts on a failed refresh and retries without inferring an offset', async () => {
@@ -219,6 +260,78 @@ describe('private reversal investigation', () => {
     rerender(await page(first));
     expect(investigation().input).toHaveValue('');
     expect(investigation().view.queryByRole('status')).toBeNull();
+  });
+
+  it('keeps the input through a transient session failure but clears it at sign-out', async () => {
+    render(await page(first));
+    const { input, form, view } = investigation();
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest
+      .mocked(missingSessionReason)
+      .mockResolvedValueOnce('SESSION_UNAVAILABLE')
+      .mockResolvedValueOnce('NO_SESSION');
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    await view.findByText(/نشست شما همین حالا در دسترس نیست/);
+    expect(input).toHaveValue(reference);
+    fireEvent.submit(form);
+    await view.findByText(/نشست شما پایان یافته است/);
+    expect(input).toHaveValue('');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('clears the unposted result and private input when the session switches tenants', async () => {
+    lookup.mockResolvedValueOnce(unposted);
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    const result = await view.findByRole('status');
+    expect(result).toHaveTextContent('برگشت کل مبلغ تسویه');
+    expect(result).not.toHaveTextContent('در دست بررسی');
+    expect(result).toHaveTextContent('هنوز امتیازی برای آن ثبت نشده است');
+    jest.mocked(currentSession).mockResolvedValueOnce({
+      ...session,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-A' }),
+    });
+    fireEvent.submit(form);
+    expect(await view.findByRole('alert')).toHaveTextContent('دسترسی به سابقهٔ خرید تأیید نشد');
+    expect(view.queryByRole('status')).toBeNull();
+    expect(input).toHaveValue('');
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('retires an in-flight unposted result when the person changes within the tenant', async () => {
+    let finish!: (value: PurchaseReversalResult) => void;
+    lookup.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    await act(async () => {
+      fireEvent.submit(form);
+    });
+    expect(lookup).toHaveBeenCalledWith(session, reference);
+    expect(view.getByRole('button', { name: 'در حال بررسی…' })).toBeDisabled();
+    rerender(
+      await page(first, {
+        ...session,
+        subject: 'other',
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'other', rasta_uid: 'USR-B' }),
+      }),
+    );
+    await act(async () => {
+      finish(unposted);
+    });
+    const current = investigation();
+    expect(current.input).toHaveValue('');
+    expect(current.view.queryByRole('status')).toBeNull();
+    expect(current.view.queryByRole('alert')).toBeNull();
+    expect(current.form).toHaveAttribute('aria-busy', 'false');
   });
 });
 

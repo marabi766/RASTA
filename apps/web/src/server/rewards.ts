@@ -1169,6 +1169,7 @@ export type PurchasePoints = Omit<StatementTotals, 'compensationPoints'> & {
   compensationPoints: string | null;
 };
 export type PurchaseReversalResult =
+  | { kind: 'unposted'; reversal: z.infer<typeof appliedReversal> }
   | {
       kind: 'found';
       reversal: z.infer<typeof appliedReversal>;
@@ -1196,11 +1197,17 @@ export async function lookupPurchaseReversal(
   if (!parsed.success) return { kind: 'invalid' };
   const reply = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/purchase/reversals/lookup',
+    path: '/v1/rewards/me/purchase/reversals/lookup?includeUnposted=true',
     idempotency: 'NONE',
     body: { reversalId: parsed.data },
     schema: z.union([
       z.strictObject({ ...owner, grantId: z.null() }),
+      z.strictObject({
+        ...owner,
+        grantId: z.null(),
+        evaluation: z.literal('EVALUATED'),
+        reversal: appliedReversal,
+      }),
       z
         .strictObject({
           ...owner,
@@ -1218,6 +1225,8 @@ export async function lookupPurchaseReversal(
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  // An applied settlement reversal before the first grant proves no point amounts.
+  if ('evaluation' in reply.data) return { kind: 'unposted', reversal: reply.data.reversal };
   if (reply.data.grantId === null) return { kind: 'missing' };
 
   // Sibling reversals share this purchase's offsets. Count each verified grant once
