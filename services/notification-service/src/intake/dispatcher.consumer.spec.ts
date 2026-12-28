@@ -56,6 +56,7 @@ import {
   ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
+  ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
@@ -551,7 +552,15 @@ describe('DispatcherConsumer.handle', () => {
       ...start,
       payload: { ...start.payload, refusalReason: 'PRIVATE-REFUSAL' },
     };
-    const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
+    const settlement = {
+      ...failure,
+      eventName: 'ORDER_SETTLEMENT_FAILED',
+      payload: {
+        ...failure.payload,
+        settlementId: 'PRIVATE-SETTLEMENT',
+        recipientOrganizationId: 'ORG-FOREIGN',
+      },
+    };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
     const marketplaceContext = createSystemContext({
@@ -1113,6 +1122,7 @@ describe('DispatcherConsumer.handle', () => {
       { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
+      { record: settlement, ruleKey: 'order.settlement-failed-supplier' },
     ])(
       'finishes a failed $ruleKey write on replay and restores buyer scope',
       async ({ record, ruleKey }) => {
@@ -1148,6 +1158,7 @@ describe('DispatcherConsumer.handle', () => {
       awaitingConfirmation,
       receipt,
       completion,
+      settlement,
       orderCancelled(event),
       orderDisputes[0]!.makeEvent(buyer, supplier),
     ];
@@ -1740,49 +1751,70 @@ describe('DispatcherConsumer.handle', () => {
       actionPath: '/orders/' + settlement.aggregateId,
     };
 
-    it('reports an unconfirmed attempt when the settlement reply is lost', async () => {
+    it('reports only an unconfirmed attempt to both parties when the settlement reply is lost', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(settlement, marketplace);
-      const intent = ingest.mock.calls[0]![0];
-      expect(intent).toMatchObject({
+      await runWithContext(marketplaceContext, () => consumer.handle(settlement, marketplace));
+      expect(ingest).toHaveBeenCalledTimes(2);
+      const [buyerIntent] = ingest.mock.calls[0]!;
+      const [supplierIntent] = ingest.mock.calls[1]!;
+      expect(buyerIntent).toMatchObject({
         organizationId: buyer,
+        sourceEventId: settlement.eventId,
         ruleKey: 'order.settlement-failed',
-        subjectType: 'Order',
-        subjectId: settlement.aggregateId,
-        sourceTopic: marketplace.topic,
-        severity: 'WARNING',
       });
-      expect(intent.contextData).toEqual({ orderId: settlement.aggregateId });
+      expect(supplierIntent).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: settlement.eventId + ':order.settlement-failed-supplier',
+        ruleKey: 'order.settlement-failed-supplier',
+      });
       expect(ORDER_SETTLEMENT_FAILED_RULE.recipientRoles).toEqual([
         'ORGANIZATION_ADMIN',
         'PROCUREMENT_USER',
       ]);
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject(settlementNotice);
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
-        { input: settlement.payload },
-      );
+      for (const [intent, rule, otherParty] of [
+        [buyerIntent, ORDER_SETTLEMENT_FAILED_RULE, supplier],
+        [supplierIntent, ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE, buyer],
+      ] as const) {
+        expect(intent).toMatchObject({
+          subjectType: 'Order',
+          subjectId: settlement.aggregateId,
+          sourceTopic: marketplace.topic,
+          sourceStreamSeq: BigInt(settlement.streamSeq!),
+          severity: 'WARNING',
+        });
+        expect(intent.contextData).toEqual({ orderId: settlement.aggregateId });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(rule.template, intent.contextData);
+        expect(notice).toEqual(settlementNotice);
+        expectNotDisclosed(
+          [
+            { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+            notice,
+            logger.lines,
+          ],
+          ['PRIVATE-REFUSAL', 'PRIVATE-SETTLEMENT', 'ORG-FOREIGN', otherParty, '918273645', 'IRR'],
+          { input: settlement.payload },
+        );
+      }
     });
 
     it('keeps the warning about the earlier attempt when a retry completes before rendering', async () => {
       const { consumer, ingest, logger } = setup();
       const completed = orderCompleted(settlement);
-      await consumer.handle(settlement, marketplace);
+      await runWithContext(marketplaceContext, () => consumer.handle(settlement, marketplace));
       await runWithContext(marketplaceContext, () => consumer.handle(completed, marketplace));
       expect(ingest.mock.calls.map(([entry]) => entry.ruleKey)).toEqual([
         'order.settlement-failed',
+        'order.settlement-failed-supplier',
         'order.completed',
         'order.completed-supplier',
       ]);
-      const [intent] = ingest.mock.calls[0]!;
-      expect(intent.ruleKey).toBe('order.settlement-failed');
-      const notice = renderInApp(ORDER_SETTLEMENT_FAILED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject(settlementNotice);
+      const notices = [ORDER_SETTLEMENT_FAILED_RULE, ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE].map(
+        (rule, index) => renderInApp(rule.template, ingest.mock.calls[index]![0].contextData),
+      );
+      expect(notices).toEqual([settlementNotice, settlementNotice]);
       expectNotDisclosed(
-        [notice, logger.lines],
+        [notices, logger.lines],
         [
           supplier,
           String(completed.payload.settlementId),
@@ -1795,19 +1827,16 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it.each([
-      { candidate: started, timestamp: 'startedAt' },
-      { candidate: settlement, timestamp: 'failedAt' },
-    ])('deduplicates legacy attempts by $timestamp', async ({ candidate, timestamp }) => {
+    it('deduplicates legacy settlement starts by startedAt', async () => {
       const { consumer, ingest } = setup();
-      const { streamSeq: _seq, streamKey: _key, ...legacy } = candidate;
+      const { streamSeq: _seq, streamKey: _key, ...legacy } = started;
       await consumer.handle(legacy, marketplace);
       await consumer.handle({ ...legacy, eventId: ulid() }, retry);
       await consumer.handle(
         {
           ...legacy,
           eventId: ulid(),
-          payload: { ...legacy.payload, [timestamp]: '2026-09-17T06:01:00.000Z' },
+          payload: { ...legacy.payload, startedAt: '2026-09-17T06:01:00.000Z' },
         },
         marketplace,
       );
@@ -1815,6 +1844,31 @@ describe('DispatcherConsumer.handle', () => {
       expect(keys).toHaveLength(3);
       expect(keys[1]).toBe(keys[0]);
       expect(keys[2]).not.toBe(keys[0]);
+    });
+
+    it('requires a verified marketplace order stream for failed settlements before either write', async () => {
+      const { consumer, ingest } = setup();
+      const { payload } = settlement;
+      for (const override of [
+        { eventId: settlement.eventId + ':order.settlement-failed-supplier' },
+        { eventVersion: 2 },
+        { streamKey: undefined, streamSeq: undefined },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
+        { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
+        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
+        { payload: { ...payload, supplierOrganizationId: undefined } },
+      ]) {
+        await expect(
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...settlement, ...override }, marketplace),
+          ),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -1844,10 +1898,14 @@ describe('DispatcherConsumer.handle', () => {
           { payload: { ...candidate.payload, [timestamp]: null } },
         ]) {
           await expect(
-            consumer.handle({ ...candidate, ...override }, retry),
+            runWithContext(marketplaceContext, () =>
+              consumer.handle({ ...candidate, ...override }, retry),
+            ),
           ).rejects.toBeInstanceOf(PoisonEventError);
         }
-        await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        await expect(
+          runWithContext(marketplaceContext, () => consumer.handle(candidate, delivery)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
         expect(ingest).not.toHaveBeenCalled();
         expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'], {
           input: candidate.payload,
