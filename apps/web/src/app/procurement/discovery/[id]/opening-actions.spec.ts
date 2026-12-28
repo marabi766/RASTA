@@ -331,6 +331,26 @@ describe('confidential RFQ opening after a lost confirmation', () => {
     },
   );
 
+  it('returns only the signed-in buyer destination after an exact document-mode replay', async () => {
+    const { held, write, original } = await loseConfirmation();
+    const changed = form(mintOpening(buyer, closed)!, 'confirm', 'different-handoff');
+    await expect(submitOpening(held, changed, 'document')).resolves.toStrictEqual(held);
+    expect(gateway).not.toHaveBeenCalled();
+    answer(opened);
+    await expect(submitOpening(held, write, 'document')).resolves.toStrictEqual({
+      kind: 'OPENED',
+      evaluationHref: evaluationHref(),
+    });
+    expectReplay(original);
+  });
+
+  it('does not infer success from a lost document-mode reply', async () => {
+    const { held, write, original } = await loseConfirmation();
+    gateway.mockRejectedValueOnce(new Error('lost reply'));
+    await expect(submitOpening(held, write, 'document')).resolves.toStrictEqual(held);
+    expectReplay(original);
+  });
+
   it('redirects only when an explicit replay confirms the exact transition', async () => {
     const { write, held, original } = await loseConfirmation();
     answer(opened);

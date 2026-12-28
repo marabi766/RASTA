@@ -31,6 +31,29 @@ it('explains audited evaluation before confirmation and offers no access on refu
   expect(check).not.toHaveBeenCalled();
 });
 
+it('navigates once after confirmation and leaves a link instead of the consumed code', async () => {
+  const previous = window.location.href;
+  try {
+    submit.mockResolvedValueOnce({ kind: 'OPENED', evaluationHref: '#rfq-review' });
+    render(<RfqOpeningForm {...fields} />);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: fields.confirm } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'temporary-code' } });
+    fireEvent.click(screen.getByRole('button'));
+    expect(await screen.findByRole('link', { name: 'ادامهٔ ارزیابی' })).toHaveAttribute(
+      'href',
+      '#rfq-review',
+    );
+    expect(window.location.hash).toBe('#rfq-review');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0]?.[2]).toBe('document');
+    expect(check).not.toHaveBeenCalled();
+  } finally {
+    window.history.replaceState(null, '', previous);
+  }
+});
+
 it('rechecks a lost confirmation without resending the handoff and offers an explicit evaluation link', async () => {
   const evaluationHref = '/procurement/discovery/RFQ-1?side=BUYER&review=1&assess=1#rfq-review';
   submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'COR-ORIGINAL' });

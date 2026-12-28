@@ -132,7 +132,7 @@ async function storage(database, advanceClock) {
   const db = new PrismaService(database).client.$extends({
     query: {
       $allModels: {
-        async $allOperations({ model, operation, args: { where, data, orderBy, take } }) {
+        async $allOperations({ model, operation, args: { where, data, orderBy, take, select } }) {
           const table = rows[model];
           const selected = (row) => matches(row, where);
           if (model === 'Quotation' && operation === 'count') return table.filter(selected).length;
@@ -154,7 +154,16 @@ async function storage(database, advanceClock) {
                   if (a[key] === b[key]) return 0;
                   return (a[key] < b[key] ? -1 : 1) * (sort === 'asc' ? 1 : -1);
                 });
-            const result = found.slice(0, take).map((row) => ({ ...row }));
+            // The scoring contract parses a strict selection, while storage rows
+            // also hold the tenant, RFQ and criterion position.
+            const result = found.slice(0, take).map((row) => {
+              if (model !== 'RfqCriterion' || !select) return { ...row };
+              return Object.fromEntries(
+                Object.entries(select)
+                  .filter(([, include]) => include === true)
+                  .map(([field]) => [field, row[field]]),
+              );
+            });
             return operation === 'findFirst' ? (result[0] ?? null) : result;
           }
           if (
@@ -209,6 +218,16 @@ async function storage(database, advanceClock) {
       const [rfq] = rows.Rfq;
       const [organizationId, rfqId, supplierOrganizationId] = values;
       if (sql.includes('set_config')) return [];
+      // This quotation-only fixture has no pending purchase order approvals.
+      // Account for the buyer's inbox read without accepting arbitrary SQL.
+      if (
+        sql.includes('SELECT a.id AS "approvalId", a.current_step_order AS "currentStepOrder"') &&
+        sql.includes('FROM purchase_order_approval_request a') &&
+        sql.includes("WHERE a.status = 'PENDING'") &&
+        sql.includes("s.item->>'authorityOrganizationId' = ?") &&
+        sql.includes("s.item->>'role' = ANY(?::text[])")
+      )
+        return [];
       // The service locks the scoped rows before comparing them to the audit chain.
       if (sql.includes('WHERE organization_id=? AND rfq_id=? ORDER BY')) {
         const inRfq = (row) => matches(row, { organizationId, rfqId });
