@@ -27,10 +27,12 @@ import {
   type PurchaseReversalResult,
   type PurchaseStatementIntent,
   type PurchaseStatementResult,
+  type PurchaseStatementsResult,
   PURCHASE_HISTORY,
   readPurchaseReturn,
   recheckPurchase,
   refreshHistoryStatement,
+  refreshHistoryStatements,
   rewardsEnabled,
 } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
@@ -60,6 +62,14 @@ export async function submitPurchaseStatementRefresh(
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   return refreshHistoryStatement(session, form);
+}
+
+export async function submitPurchaseStatements(
+  form: FormData,
+): Promise<PurchaseStatementsResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return refreshHistoryStatements(session, form);
 }
 
 function boundLookupForm(session: WebSession, form: FormData): boolean {
