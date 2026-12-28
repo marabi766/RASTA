@@ -371,7 +371,7 @@ describe('economic purchase rewards', () => {
     const source = readFileSync(join(root, file), 'utf8');
     const actual = sites(source, file);
     const reviewed = inventory.filter((row) => row.file === file);
-    expect(actual).toHaveLength(109);
+    expect(actual).toHaveLength(114);
     expect(reviewed.map(key)).toEqual(actual.map(key));
     const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
     expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
@@ -451,7 +451,7 @@ describe('economic purchase rewards', () => {
     ],
     [
       'purchase-reversal.ts',
-      '${ownedReservationReversals(organizationId, userId)} ${boundary}',
+      '${ownedEvaluationReversals(organizationId, userId, view)} ${boundary}',
       '${boundary}',
     ],
     [
@@ -459,8 +459,12 @@ describe('economic purchase rewards', () => {
       'ORDER BY e.evaluated_at DESC, e.source_reference DESC',
       'ORDER BY e.evaluated_at DESC',
     ],
-    ['purchase-reversal.ts', 'g.user_id = e.subject_user_id AND g.rule_id', 'TRUE AND g.rule_id'],
-    ['purchase-reversal.ts', 'sibling.organization_id = e.organization_id', 'TRUE'],
+    ['purchase-reversal.ts', "${ownedEvaluationReversals(organizationId, userId, 'unposted')}", ''],
+    [
+      'purchase-reversal.ts',
+      '${postedPurchaseGrants(organizationId)}\n    ) posted ON TRUE',
+      ') posted ON TRUE',
+    ],
     ['purchase-reversal.ts', 'includeUnposted ? Prisma.sql', 'true ? Prisma.sql'],
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
@@ -583,7 +587,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
   const reward = 'services/economic-service/src/reward/';
   // Call hashes stop at interpolations. Compensation also relies on the caller's
   // tenant, the locked grant plan, replay checks and rollback on a short batch.
-  it.each<[string, Record<string, string>]>([
+  const fragments: [string, Record<string, string>][] = [
     // A retained read must preserve source verification, the lock order, cap accounting and the no-write boundary.
     [
       reward + 'purchase-points.ts',
@@ -673,8 +677,19 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'completeUnpostedReservation()':
           '5007250e3ce66e5000ee2e7f71374177476f2c08869dcb3272e554c63bcb1d9a',
         frozenRulePattern: 'f181d4b09a6d1af8b066aee76b1150c690e1b6fe08405207e2261f7503b8abca',
-        'ownedReservationReversals()':
-          'c2943dce486bdf75c82be66b82022b99dabb8a3d9a21bed7d24a85e651def85c',
+        grantPattern: 'a97617506f96eadb5476df8be0b2c9dbf0a5a7c9ab5f188eca6f343316f8915b',
+        'postedPurchaseGrants()':
+          '209303a4dbc38019a1a07cb313f6bd578d2da4bc150357d3a9f1606024e00c5b',
+        'postedPurchaseEvidence()':
+          '4c13373af949e8781a07e76a9318bba8c9de340710f5510d170026a4f8337c60',
+        'ownedEvaluationReversals()':
+          '361f8a5fc9e925a1754dc23c1d40101ad078ff8b66f390ecaa058e2d887db665',
+        'readOwnedReversalRows()':
+          '1f69d640adb66ae10f53bbf537356556ca913f010fc48efd1405eccd440d6a90',
+        'readOwnedPostedReversals()':
+          'd06cd67a075612d51fdf341d45aad39a0759d67848397abc2c97fa7485815c3d',
+        'readOwnedReservationReversals()':
+          '96b8376cd5188309c7b8fe27dc2d1d6b6dfb3e32ae04c41ea8d2028ba81de9b9',
         'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
         appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
         hasPendingSibling: '4ba16b8f55f938a7f4164904c1cf3e3107b918b2937ceb9c39169a0cf6fad6ea',
@@ -714,13 +729,20 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'auditPurchaseCompensation()':
           '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
-        'evaluationBoundary()': 'b5defbb89368fd5e1abe037725863e4ab447daadeab36cac303269e2c2aa7475',
+        UNPOSTED_REVERSALS: '0affae247819de041f735c19a631f33449a21762286a10a27661a9f9c64ecaa2',
+        POSTED_REVERSALS: '5b575808bef20df5db58e87b1caf6d08570d75d7e19db4ebc7d894a2f69e070f',
+        'evaluationReference()': '1a3f21100701fe4f3d87a8f3edf5abf03328f5e031308aa29ecbf7818a8f4ba7',
+        'evaluationBoundary()': 'dece536fb6b8ee6f9a469ed4113499807fc4439b0d5a6dbc5e687c595621e51e',
         'evaluationCursor()': 'ef11e0ead246fa91e3008eac41db0efef3be47bda2ea8c823f901a7162922fc8',
         'findOwnedEvaluation()': '937b7dd3be582eb37600924d1c967328adaf28c2243bb44ce7264d7469e88fad',
         'purchaseReversalReader()':
           '6d4f8542d4c15da49a897207764ab443457c8f8536a21b7c0eedee9b8a6175d3',
+        'purchaseReversalPage()':
+          'eb2ae7d9772e25460c442689a13a46c82f339f0989696907b04caebc8faa0c5c',
         'listUnpostedPurchaseReversals()':
-          '0ef40cba15031911a1c1e0788d89ca4e657fb401bbd02bb1aa8a57aba28fd8af',
+          '53cb9fc8704a1d34e1b68840ffb11f1aa2ffc34b5f41b855ab1377e58b1ce847',
+        'listPostedPurchaseReversals()':
+          '883a858138ba99330e398f51b84b1aabcf8fb78fc0217274bb01e98661ef48cb',
         'outstandingEvaluations()':
           'ab7834f972d41b1ee01424f019fa6befc07dc619aad9d3fe330c8a333cdcd5ae',
         posted: '5d07cb104b32f2f5b9b45ecf8243a4763305d2b3e329a9d93aa86689602b9359',
@@ -750,13 +772,9 @@ describe('interpolated SQL fragments and compensation guards', () => {
         visibility: '83a6d995fc4c791458b1cc913217056586398dc31710b1a486c1310640da4290',
       },
     ],
-  ])('keeps the reviewed SQL fragments and guards in %s', (file, reviewed) => {
-    const parsed = ts.createSourceFile(
-      file,
-      readFileSync(join(root, file), 'utf8'),
-      ts.ScriptTarget.Latest,
-      true,
-    );
+  ];
+  function digests(file: string, source: string, reviewed: Record<string, string>) {
+    const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
     const actual: Record<string, string> = {};
     function visit(node: ts.Node): void {
       const callable = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node);
@@ -770,7 +788,33 @@ describe('interpolated SQL fragments and compensation guards', () => {
       ts.forEachChild(node, visit);
     }
     visit(parsed);
-    expect(actual).toEqual(reviewed);
+    return actual;
+  }
+
+  it.each(fragments)('keeps the reviewed SQL fragments and guards in %s', (file, reviewed) => {
+    expect(digests(file, readFileSync(join(root, file), 'utf8'), reviewed)).toEqual(reviewed);
+  });
+
+  // These predicates now live in interpolated helpers, outside the direct call hash.
+  it.each([
+    ['postedPurchaseGrants()', 'g.user_id = e.subject_user_id AND g.rule_id', 'TRUE AND g.rule_id'],
+    ['postedPurchaseGrants()', 'sibling.organization_id = e.organization_id', 'TRUE'],
+    ['postedPurchaseGrants()', 'c.organization_id = d.organization_id', 'TRUE'],
+    ['postedPurchaseEvidence()', 'count(*) = max(g.grant_count)', 'TRUE'],
+    ['ownedEvaluationReversals()', 'e.subject_user_id = ${userId}', 'TRUE'],
+    [
+      'readOwnedReversalRows()',
+      'row.organizationId !== organizationId || row.userId !== userId',
+      'false',
+    ],
+  ])('detects a change in %s to %s', (label, guard, replacement) => {
+    const file = reward + 'purchase-reversal.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = fragments.find(([path]) => path === file)![1];
+    const changed = source.replaceAll(guard, replacement);
+    expect(changed).not.toBe(source);
+    expect(reviewed).toHaveProperty(label);
+    expect(digests(file, changed, reviewed)[label]).not.toBe(reviewed[label]);
   });
 });
 describe('audit, notification and economic SQL boundaries', () => {
