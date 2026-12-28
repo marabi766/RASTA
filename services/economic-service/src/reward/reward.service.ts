@@ -862,6 +862,11 @@ export function assertVisibleRewardRules(
   }
 }
 
+export interface PersonalIssuanceOutcomeItem {
+  issuanceId: string;
+  outcome: PersonalIssuanceOutcome | null;
+}
+
 export interface PersonalPurchaseStatementItem {
   orderId: string;
   statement: PersonalPurchaseStatement | null;
@@ -1460,6 +1465,15 @@ export class RewardService {
 
   myIssuanceOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
     return this.personalFixture('insurance').myOutcome(issuanceId);
+  }
+
+  myIssuanceOutcomes(issuanceIds: readonly string[]): PersonalIssuanceOutcomeItem[] {
+    // Restore once so every outcome uses the same authorized snapshot.
+    const issuances = this.personalFixture('insurance');
+    return issuanceIds.map((issuanceId) => ({
+      issuanceId,
+      outcome: issuances.myOutcome(issuanceId),
+    }));
   }
 
   myIssuanceRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
