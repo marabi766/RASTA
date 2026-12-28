@@ -185,10 +185,13 @@ test.describe('the theme (visitor)', () => {
 
   test('is operated from the keyboard, after the way in', async ({ page }) => {
     await page.goto('/login');
+    // ThemeSwitch renders only after hydration and owner registration. Keep both
+    // real Tab presses, starting from the document with the full controls present.
+    const toggle = page.getByRole('button', SWITCH);
+    await expect(toggle).toBeVisible();
     await page.keyboard.press('Tab');
     await expect(page.getByRole('link', { name: /ورود با حساب سازمانی/ })).toBeFocused();
     await page.keyboard.press('Tab');
-    const toggle = page.getByRole('button', SWITCH);
     await expect(toggle).toBeFocused();
 
     await page.keyboard.press('Enter');

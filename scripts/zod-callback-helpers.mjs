@@ -102,6 +102,9 @@ const pins = {
   'packages/contracts/src/common/text.ts':
     '34eafe5378f3a41f3aaa19510f970df9d520119a90a000fd2a67b7d4b510fbe7',
   'packages/contracts/src/index.ts': [
+    // 64ae85bc adds four purchase-compensation audit exports. The string and ISO helpers
+    // still bind directly to common/text and common/iso-datetime, with unchanged sources.
+    '29f63c22bfe4b00f713da8eb81a7e37b61e6a5939a2e0a12cebc53bac8d54c41',
     // Provincial receipts, issuance evidence, directory names and procurement approvals.
     // plainText and isoDateTime still come directly from common/text and common/iso-datetime.
     '6cf8997db194fbd6c89bb8b53218d509704b0ce1f0cd4ebb96ad03ba33c4b907',

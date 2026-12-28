@@ -1177,12 +1177,14 @@ describe('the policies', () => {
         const selection = within(
           screen.getByRole('group', { name: /انتخاب بیمه‌نامه برای بررسی مدرک صدور/ }),
         );
+        const selectedBatch = () =>
+          selection.getByRole('button', { name: /بررسی گروهی مدرک صدور و نمونه/ });
         fireEvent.click(selection.getByRole('checkbox', { name: /POL-0/ }));
-        expect(group()).toHaveTextContent('(۱)');
+        expect(selection.getByRole('button', { name: /بررسی گروهی نمونه/ })).toHaveTextContent('(۱)');
         fireEvent.click(selection.getByRole('checkbox', { name: /مدرک صدور در دسترس نیست/ }));
-        expect(evidenceBatch()).toHaveTextContent('(۲)');
+        expect(selectedBatch()).toHaveTextContent('(۲)');
         await act(async () => {
-          fireEvent.click(evidenceBatch());
+          fireEvent.click(selectedBatch());
         });
         expect(batch).toHaveBeenCalledWith(
           refresh.assetId,
@@ -1192,9 +1194,9 @@ describe('the policies', () => {
           ],
           expect.any(FormData),
         );
-        expect(evidenceBatch()).toHaveTextContent('(۱)');
+        expect(selectedBatch()).toHaveTextContent('(۱)');
         await act(async () => {
-          fireEvent.click(evidenceBatch());
+          fireEvent.click(selectedBatch());
         });
         expect(action).toHaveBeenNthCalledWith(
           2,
@@ -5852,6 +5854,16 @@ describe('fixture comparison', () => {
       );
     });
 
+    it('keeps a changed receipt read-only without its current policy history link', async () => {
+      action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' });
+      render(<AssetRecords {...home} />);
+      open(second);
+      expect(await row(second).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(row(second).queryByRole('link', compareAgain)).toBeNull();
+      expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+      expect(action).toHaveBeenCalledTimes(1);
+    });
+
     it('reopens each policy after reload with only its verified fixture terms and status field', async () => {
       action
         .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' })
@@ -5869,8 +5881,11 @@ describe('fixture comparison', () => {
           window: comparison.window,
           offer: comparison.offers.sampleA,
         });
-      render(<AssetRecords {...home} />).unmount();
-      const page = render(<AssetRecords {...home} />);
+      // The server pairs every eligible policy with its own history anchor.
+      const linkedSecond = { ...second, historyAnchor: 'policy-renewal-b' };
+      const linkedHome = { ...home, policies: ok([first, linkedSecond]) };
+      render(<AssetRecords {...linkedHome} />).unmount();
+      const page = render(<AssetRecords {...linkedHome} />);
       expect(screen.getAllByRole('button', { name: receipt })).toHaveLength(2);
       expect(action).not.toHaveBeenCalled();
       expect(page.container.innerHTML).not.toContain('opaque-');
@@ -5886,8 +5901,8 @@ describe('fixture comparison', () => {
         renewalPolicyId: second.id,
         recompare: expect.any(String),
       });
-      expect(insuranceComparisonTarget({ kind: 'valid', params }, home.policies)).toEqual({
-        renewal: second,
+      expect(insuranceComparisonTarget({ kind: 'valid', params }, linkedHome.policies)).toEqual({
+        renewal: linkedSecond,
         requireSelection: true,
       });
       expect(row(first).queryByRole('link', compareAgain)).toBeNull();

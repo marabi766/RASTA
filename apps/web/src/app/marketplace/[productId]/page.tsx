@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { ownValue } from '@/lib/own-key';
 import { canonicalQuantity, PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import type { WebSession } from '@/server/session';
 import { currentSession } from '@/server/current-session';
@@ -95,7 +96,7 @@ export default async function ProductOffersPage({
   // Never attach a cursor to a search that lost a malformed criterion. Only the
   // catalogue service can verify the cursor against the original ranking.
   const intact = Object.entries(criteria).every(
-    ([name, value]) => search[name] === undefined || value !== undefined,
+    ([name, value]) => ownValue(search, name) === undefined || value !== undefined,
   );
   const cursor = intact ? catalogueCursor.safeParse(search.cursor).data : undefined;
   const catalogue = { ...criteria, cursor };

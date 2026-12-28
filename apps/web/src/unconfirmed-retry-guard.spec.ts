@@ -501,6 +501,22 @@ const DIRECT = new Map<string, unknown>([
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
   [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitPurchaseStatements'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitPendingRefund'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitPostedRefund'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitUnpostedRefund'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
     actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRecognitionRule'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
@@ -583,7 +599,7 @@ it.each([
   },
 );
 
-// Only the two session-bound read actions take a single FormData object.
+// These session-bound read actions take a single FormData object.
 // A reversal lookup uses POST for privacy but cannot request a reversal.
 it.each([
   ['submitIssuanceRevocations', 'issuanceScope', 'receipt-view'],
@@ -631,6 +647,45 @@ it.each([
         expect(issuance).toHaveBeenCalledTimes(1);
         expect(purchase).not.toHaveBeenCalled();
       }
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      storeSession = null;
+      jest.restoreAllMocks();
+    }
+  },
+);
+
+// A refund reference selects one existing entry. No send or previous write state is allowed.
+it.each([
+  ['submitPendingRefund', 'readPendingRefund'],
+  ['submitPostedRefund', 'readPostedRefund'],
+  ['submitUnpostedRefund', 'readUnpostedRefund'],
+] as const)(
+  '%s checks the binding before using exactly one refund reference',
+  async (name, reader) => {
+    const key = actionKey('apps/web/src/app/rewards/actions.ts', name);
+    const entry = DIRECT_CASES.find((candidate) => candidate.key === key);
+    if (!entry) throw new Error('Missing direct refund read: ' + name);
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    const read = jest.spyOn(rewards, reader).mockResolvedValue({ kind: 'stale' });
+    try {
+      const { session, form } = signedSubmission();
+      form.set('refundRef', 'selected-ref');
+      for (const previous of [UNCONFIRMED, IN_PROGRESS]) {
+        await expect(entry.action(previous, form)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      form.set(CSRF_FIELD, 'invalid');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(CSRF_FIELD, session.csrfToken);
+      form.append('refundRef', 'another-ref');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      expect(read).not.toHaveBeenCalled();
+      form.set('refundRef', 'selected-ref');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'stale' });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith(session, 'selected-ref');
       expect(network).not.toHaveBeenCalled();
     } finally {
       storeSession = null;
