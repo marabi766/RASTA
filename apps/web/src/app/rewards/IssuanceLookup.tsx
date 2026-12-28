@@ -149,6 +149,11 @@ export function IssuanceLookup({
               ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}`
               : 'امتیاز آزمایشی این صدور'}
         </p>
+        <p>
+          {result.points.status === 'COMPENSATED'
+            ? 'در این شبیه‌سازی، امتیاز ثبت‌شده بابت ابطال بیمه‌نامه به‌طور کامل کسر شده است.'
+            : 'در این شبیه‌سازی، امتیاز صدور ثبت شده است.'}
+        </p>
         <IssuancePoints values={result.points} />
         {result.offsetChanged !== undefined && (
           <p>

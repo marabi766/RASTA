@@ -1,11 +1,12 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import type { IssuanceBreakdown } from '@/server/rewards';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
 import { issued, member, revoked } from '@/test/reward-issuance';
 import {
-  absentRevocation,
-  emptyStatement,
+  absentOutcome,
+  beforeReversal,
   issuedBreakdown,
   reversedBreakdown,
 } from './__tests__/issuance-history.fixture';
@@ -33,17 +34,12 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
     .mockResolvedValueOnce({
       kind: 'CREATED',
       correlationId: 'test',
-      data: emptyStatement,
+      data: absentOutcome,
     })
     .mockResolvedValueOnce({
       kind: 'CREATED',
       correlationId: 'test',
-      data: absentRevocation,
-    })
-    .mockResolvedValueOnce({
-      kind: 'CREATED',
-      correlationId: 'test',
-      data: { source: 'FIXTURE', statement: reversedBreakdown },
+      data: { source: 'FIXTURE', outcome: reversedBreakdown },
     })
     .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
   const view = render(
@@ -55,6 +51,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   fireEvent.change(input, { target: { value: typo } });
   fireEvent.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('پیدا نشد');
+  expect(writeThroughGateway).toHaveBeenCalledTimes(1);
   expect(input).toHaveValue(typo);
   expect(input).not.toHaveAttribute('readonly');
   expect(view.container.innerHTML).not.toContain(typo);
@@ -65,6 +62,10 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   fireEvent.click(submit);
   const result = await screen.findByRole('status');
   expect(result.closest('form')).toHaveAttribute('dir', 'rtl');
+  expect(result).toHaveTextContent(
+    'در این شبیه‌سازی، امتیاز ثبت‌شده بابت ابطال بیمه‌نامه به‌طور کامل کسر شده است.',
+  );
+  expect(result).not.toHaveTextContent(/POSTED|COMPENSATED/);
   expect(
     within(result)
       .getAllByRole('term')
@@ -86,11 +87,11 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   ).toEqual(['۵٬۰۰۰', '−۲٬۹۹۹', '۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
   expect(input).toHaveValue('');
   expect(writeThroughGateway).toHaveBeenNthCalledWith(
-    3,
+    2,
     session,
     expect.objectContaining({
       method: 'POST',
-      path: '/v1/rewards/me/issuance/breakdown',
+      path: '/v1/rewards/me/issuance/outcome',
       idempotency: 'NONE',
       body: { issuanceId: revoked.issuanceId },
     }),
@@ -105,7 +106,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   fireEvent.change(input, { target: { value: issued.issuanceId } });
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
-  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(2);
   fireEvent.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(input).toHaveValue('');
@@ -113,14 +114,13 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(view.container.innerHTML).not.toMatch(
     /private-active|private-revoked|۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|۱۲٬۳۴۵/,
   );
-  expect(writeThroughGateway).toHaveBeenCalledTimes(4);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
 });
 
-const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };
-const match = (statement: typeof award) => ({
+const match = (outcome: IssuanceBreakdown) => ({
   kind: 'CREATED' as const,
   correlationId: 'test',
-  data: { source: 'FIXTURE', statement },
+  data: { source: 'FIXTURE', outcome },
 });
 const changed = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.';
 const unchanged = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.';
@@ -130,8 +130,8 @@ it('offers a manual history refresh only for a confirmed change and clears it on
   jest.mocked(currentSession).mockResolvedValue(session);
   jest
     .mocked(writeThroughGateway)
-    .mockResolvedValueOnce(match(award))
-    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(beforeReversal))
+    .mockResolvedValueOnce(match(beforeReversal))
     .mockResolvedValueOnce(match(reversedBreakdown));
   render(
     <IssuanceRefresh readId="history" summary={null} rows={[]}>
@@ -172,8 +172,8 @@ it('compares consecutive successful offsets only until the member enters another
   jest.mocked(currentSession).mockResolvedValue(session);
   jest
     .mocked(writeThroughGateway)
-    .mockResolvedValueOnce(match(award))
-    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(beforeReversal))
+    .mockResolvedValueOnce(match(beforeReversal))
     .mockResolvedValueOnce(match(reversedBreakdown))
     .mockResolvedValueOnce(match(issuedBreakdown));
   render(<IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />);
@@ -196,6 +196,8 @@ it('compares consecutive successful offsets only until the member enters another
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
   fireEvent.click(submit);
   const fresh = await screen.findByRole('status');
+  expect(fresh).toHaveTextContent('در این شبیه‌سازی، امتیاز صدور ثبت شده است.');
+  expect(fresh).not.toHaveTextContent(/کسر شده است|POSTED|COMPENSATED/);
   expect(fresh).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
   expect(fresh).not.toHaveTextContent(/آخرین بررسی موفق|۲٬۰۰۱/);
   expect(jest.mocked(writeThroughGateway).mock.calls.map(([, request]) => request.body)).toEqual([
@@ -211,7 +213,7 @@ it('compares against the last success after an outage and drops the comparison o
   jest.mocked(currentSession).mockResolvedValue(session);
   jest
     .mocked(writeThroughGateway)
-    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(beforeReversal))
     .mockResolvedValueOnce({ kind: 'UNAVAILABLE', status: 503, correlationId: 'test' })
     .mockResolvedValueOnce(match(reversedBreakdown))
     .mockResolvedValueOnce(match(reversedBreakdown))
