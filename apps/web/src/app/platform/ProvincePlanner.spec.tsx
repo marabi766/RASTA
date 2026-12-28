@@ -26,11 +26,18 @@ const file = (contents: BlobPart): File =>
   new File([contents], 'private-file-name.json', { type: 'application/json' });
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
+const undoName = 'بازگرداندن پیش‌نویس قبلی';
+const undo = (): HTMLElement | null => screen.queryByRole('button', { name: undoName });
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
 const confirmRemoval = (): HTMLElement =>
   screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
 function pick(...files: File[]): void {
   fireEvent.change(picker(), { target: { files } });
+}
+
+async function applyFile(contents: string): Promise<void> {
+  pick(file(contents));
+  fireEvent.click(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
 }
 
 it('completes dependencies explicitly, previews actual service deltas and exports only the selection', async () => {
@@ -247,6 +254,7 @@ it('reviews the actual download locally before replacing a draft, then resets to
     );
     expect(review.queryByRole('link')).toBeNull();
     expect(download()).toBe(draft);
+    expect(undo()).toBeNull();
     expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
     expect(container.innerHTML).not.toContain('private-file-name');
     expect(await axe(container)).toHaveNoViolations();
@@ -257,7 +265,18 @@ it('reviews the actual download locally before replacing a draft, then resets to
     expect(download()).toBe(exported);
     expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'بیمه' })).not.toBeChecked();
+    expect(undo()).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(download()).toBe(draft);
+    expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
+    expect(undo()).toBeNull();
+
+    await applyFile(exported);
     reset();
+    expect(undo()).toBeNull();
     expect(getPlan()).toBeNull();
     expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
@@ -282,9 +301,13 @@ it.each([
     const { rerender } = boot(['insurance']);
     toggle('سفارش مستقیم قطعات');
     const exported = download();
+    toggle('تجمیع تقاضاها');
+    await applyFile(exported);
+    expect(undo()).toBeEnabled();
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
     rerender(<ProvinceConfiguration />);
     fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    expect(undo()).toBeNull();
     pick(file(exported));
     expect(await screen.findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
     expect(preview()).toBeNull();
@@ -319,6 +342,78 @@ function pickPendingFile(): () => Promise<void> {
   pick(file(raw));
   return resume;
 }
+
+it('restores the draft at application time and requires its missing dependencies before export', async () => {
+  boot(['insurance']);
+  pick(file(raw));
+  const apply = await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' });
+  toggle('استعلام محرمانهٔ قیمت');
+  expect(getPlan()).toBeNull();
+  fireEvent.click(apply);
+  expect(download()).toBe(raw);
+  expect(undo()).toBeEnabled();
+  const finish = pickPendingFile();
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  await act(finish);
+  expect(preview()).toBeNull();
+  expect(undo()).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(screen.getByRole('status')).toHaveTextContent('تجمیع تقاضاها');
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن پیش‌نیازها' }));
+  expect(download()).toBe(
+    JSON.stringify({ ...plan, modules: ['insurance', 'procurement', 'rfq'] }),
+  );
+});
+
+it('preserves an empty draft through a rejected file and blocks its export after undo', async () => {
+  boot(['insurance']);
+  toggle('بیمه');
+  await applyFile(raw);
+  pick(file(JSON.stringify({ ...plan, modules: ['rfq'] })));
+  expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
+  expect(download()).toBe(raw);
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('status')).toHaveTextContent('دست‌کم یک ماژول را انتخاب کنید');
+  expect(getPlan()).toBeNull();
+});
+
+it('keeps only the last distinct import reversible until the next edit', async () => {
+  boot(['insurance']);
+  toggle('مدیریت موجودی انبار');
+  await applyFile(download());
+  expect(undo()).toBeNull();
+  await applyFile(raw);
+  expect(undo()).toBeEnabled();
+  const next = JSON.stringify({ ...plan, modules: ['procurement', 'rfq'] });
+  await applyFile(next);
+  await applyFile(next);
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(download()).toBe(raw);
+  expect(undo()).toBeNull();
+  await applyFile(next);
+  toggle('بیمه');
+  expect(undo()).toBeNull();
+  toggle('بیمه');
+  expect(download()).toBe(next);
+  expect(undo()).toBeNull();
+});
+
+it('keeps undo on cancelled removal and discards it when the removal is confirmed', async () => {
+  boot(['insurance']);
+  toggle('مدیریت موجودی انبار');
+  await applyFile(JSON.stringify({ ...plan, modules: ['parts', 'procurement', 'rfq'] }));
+  toggle('تجمیع تقاضاها');
+  expect(undo()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+  expect(undo()).toBeEnabled();
+  toggle('تجمیع تقاضاها');
+  fireEvent.click(confirmRemoval());
+  expect(download()).toBe(raw);
+  expect(undo()).toBeNull();
+});
 
 it('keeps file review and removal confirmation mutually exclusive even for a late file read', async () => {
   boot(['insurance']);

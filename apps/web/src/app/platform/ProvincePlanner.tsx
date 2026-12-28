@@ -1,6 +1,6 @@
 'use client';
 
-import { Check, Download, FileSearch, Layers3, RotateCcw, Settings2 } from 'lucide-react';
+import { Check, Download, FileSearch, Layers3, RotateCcw, Settings2, Undo2 } from 'lucide-react';
 import {
   useEffect,
   useId,
@@ -22,6 +22,11 @@ export interface ModuleOption {
   readonly selected: boolean;
   readonly requires: readonly ProvinceModule[];
   readonly services: readonly string[];
+}
+
+interface Draft {
+  readonly selected: ReadonlySet<ProvinceModule>;
+  readonly beforeImport?: ReadonlySet<ProvinceModule>;
 }
 
 interface Removal {
@@ -191,9 +196,10 @@ export function ProvincePlanner({
 }): ReactElement {
   const [open, setOpen] = useState(false);
   const current = options.filter((item) => item.selected);
-  const [selected, setSelected] = useState<ReadonlySet<ProvinceModule>>(
-    () => new Set(current.map((item) => item.id)),
-  );
+  // ProvinceConfiguration keys this draft by province and active modules.
+  const [{ selected, beforeImport }, setDraft] = useState<Draft>(() => ({
+    selected: new Set(current.map((item) => item.id)),
+  }));
   const [removal, setRemoval] = useState<Removal | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -219,7 +225,16 @@ export function ProvincePlanner({
 
   function updateDraft(next: ReadonlySet<ProvinceModule>): void {
     setRemoval(null);
-    setSelected(next);
+    setDraft({ selected: next });
+  }
+
+  function applyFile(next: ReadonlySet<ProvinceModule>): void {
+    // Capture the selection at the click, preserving undo if the file changes nothing.
+    if (next.size !== selected.size || [...next].some((id) => !selected.has(id))) {
+      setDraft({ selected: next, beforeImport: selected });
+    }
+    clearReview();
+    preview.current?.focus();
   }
 
   function toggleModule(item: ModuleOption): void {
@@ -349,14 +364,7 @@ export function ProvincePlanner({
               {review !== null && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {candidate && (
-                    <Button
-                      type="button"
-                      onClick={() => {
-                        updateDraft(candidate);
-                        clearReview();
-                        preview.current?.focus();
-                      }}
-                    >
+                    <Button type="button" onClick={() => applyFile(candidate)}>
                       پیش‌نمایش طرح فایل
                     </Button>
                   )}
@@ -449,6 +457,25 @@ export function ProvincePlanner({
                 <Layers3 size={20} className="text-accent-on-surface" aria-hidden />
                 مقایسه با وضعیت فعلی
               </div>
+              {beforeImport && !removal && (
+                <div className="mb-3 space-y-2">
+                  <p className="text-sm leading-7 text-content">
+                    پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.
+                  </p>
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    onClick={() => {
+                      clearReview();
+                      updateDraft(beforeImport);
+                      preview.current?.focus();
+                    }}
+                  >
+                    <Undo2 size={16} className="-scale-x-100" aria-hidden />
+                    بازگرداندن پیش‌نویس قبلی
+                  </Button>
+                </div>
+              )}
               {removal && (
                 <Alert
                   className="mb-3"
