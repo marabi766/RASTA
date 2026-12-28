@@ -24,8 +24,10 @@ import {
   lookupIssuance,
   lookupPurchase,
   lookupPurchaseReversal,
+  lookupPurchaseReversals,
   lookupPurchaseStatement,
   type PurchaseReversalResult,
+  type PurchaseReversalsResult,
   type PurchaseStatementIntent,
   type PurchaseStatementResult,
   type PurchaseStatementsResult,
@@ -142,6 +144,32 @@ export async function submitPurchaseReversalLookup(
   )
     return { kind: 'invalid' };
   return lookupPurchaseReversal(session, references[0]);
+}
+
+export type PurchaseReversalsActionResult =
+  PurchaseReversalsResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const reversalBatchFields = new Set<string>([
+  CSRF_FIELD,
+  SUBMISSION_FIELD,
+  'reversalIds',
+  'reversalRef',
+]);
+
+export async function submitPurchaseReversalLookups(
+  form: FormData,
+): Promise<PurchaseReversalsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  if (Array.from(form.keys()).some((field) => !reversalBatchFields.has(field)))
+    return { kind: 'invalid' };
+  const ids = form.getAll('reversalIds');
+  const references = form.getAll('reversalRef');
+  if (!ids.length) return lookupPurchaseReversals(session, { references });
+  if (references.length || ids.length !== 1 || typeof ids[0] !== 'string')
+    return { kind: 'invalid' };
+  return lookupPurchaseReversals(session, { ids: ids[0] });
 }
 
 export type IssuanceRevocationsActionResult =

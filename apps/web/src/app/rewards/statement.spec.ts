@@ -20,6 +20,7 @@ import {
   submitPendingRefund,
   submitPostedRefund,
   submitPurchaseReversalLookup,
+  submitPurchaseReversalLookups,
   submitUnpostedRefund,
 } from './actions';
 import RewardsPage from './page';
@@ -107,6 +108,14 @@ function reversalForm(session = member(), reference = reversalId): FormData {
   const form = submission(session);
   form.delete('orderId');
   form.set('reversalId', reference);
+  return form;
+}
+
+function reversalBatch(selection: string | string[], session = member()): FormData {
+  const form = submission(session);
+  form.delete('orderId');
+  if (typeof selection === 'string') form.set('reversalIds', selection);
+  else for (const reference of selection) form.append('reversalRef', reference);
   return form;
 }
 
@@ -249,6 +258,9 @@ it.each([
     kind: 'forbidden',
   });
   await expect(submitPurchaseReversalLookup(reversalForm(session))).resolves.toEqual({
+    kind: 'forbidden',
+  });
+  await expect(submitPurchaseReversalLookups(reversalBatch(reversalId, session))).resolves.toEqual({
     kind: 'forbidden',
   });
   await expect(findPurchasePoints(submission(session), 'statement')).resolves.toEqual({
@@ -1282,6 +1294,202 @@ describe('personal purchase reversal lookup', () => {
   const pendingUnposted = { ...unposted, reversal: pending };
   const pendingPosted = { ...owner, grantId: grant.grantId, reversal: pending };
 
+  describe('private ordered reversal batches', () => {
+    const ids = ['5', '2', '3', '4', '1'].map((digit) => 'SRV_' + digit.repeat(26));
+    const posted = { grantId: grant.grantId, reversal, grants: [grant, sibling] };
+    const waiting = { grantId: grant.grantId, reversal: pending };
+    const evaluated = { grantId: null, evaluation: 'EVALUATED', reversal };
+    const missing = { grantId: null };
+    const found = { kind: 'found', reversal, totals: breakdownTotals, lines: [totals, partial] };
+
+    async function openBatch(): Promise<string[]> {
+      gateway.mockResolvedValueOnce(
+        Response.json({
+          ...owner,
+          items: [waiting, missing, posted, evaluated, { ...evaluated, reversal: pending }],
+        }),
+      );
+      const read = await submitPurchaseReversalLookups(reversalBatch(ids.join('\r\n') + '\r\n'));
+      if (read.kind !== 'batch' || !read.references) throw new Error('Expected private batch');
+      expect(read.items).toStrictEqual([
+        { kind: 'pending', hasGrant: true },
+        { kind: 'missing' },
+        found,
+        { kind: 'unposted', reversal },
+        { kind: 'pending', hasGrant: false },
+      ]);
+      expect(new Set(read.references).size).toBe(ids.length);
+      for (const ref of read.references) {
+        const body = Buffer.from(ref.split('.')[0] ?? '', 'base64url').toString('utf8');
+        expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+      }
+      return read.references;
+    }
+
+    it('rechecks only selected positions in request order without IDs or previous totals', async () => {
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      const refs = await openBatch();
+      const retry = reversalBatch([refs[2]!, refs[0]!]);
+      gateway
+        .mockResolvedValueOnce(Response.json({ reversalId }, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({ ...owner, items: [missing, posted] }));
+      await expect(submitPurchaseReversalLookups(retry)).resolves.toStrictEqual({
+        kind: 'unavailable',
+      });
+      await expect(submitPurchaseReversalLookups(retry)).resolves.toStrictEqual({
+        kind: 'batch',
+        items: [{ kind: 'missing' }, found],
+      });
+      expect(gateway).toHaveBeenCalledTimes(3);
+      for (const [index, [url, init]] of gateway.mock.calls.entries()) {
+        expect(String(url)).toBe(
+          'http://gateway.test:3000/v1/rewards/me/purchase/reversals/lookups?includeUnposted=true&includePending=true',
+        );
+        expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+        expect(JSON.parse(String(init?.body))).toStrictEqual({
+          reversalIds: index ? [ids[2], ids[0]] : ids,
+        });
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+        expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+      }
+    });
+
+    it('withholds the entire selection on foreign, partial, excessive or unsafe snapshots', async () => {
+      const form = reversalBatch((await openBatch()).slice(0, 2));
+      const valid = { ...owner, items: [posted, waiting] };
+      for (const response of [
+        { ...valid, organizationId: 'ORG-B' },
+        { ...valid, userId: 'USR-B' },
+        { ...valid, reversalIds: ids },
+        { ...owner, items: [posted] },
+        { ...owner, items: [posted, waiting, missing] },
+        ...[
+          { ...waiting, grants: [grant] },
+          { ...waiting, points: 5 },
+          { ...missing, reversalId },
+          { ...posted, grants: [grant, grant] },
+          { ...posted, grants: [{ ...grant, compensationPoints: -6 }] },
+        ].map((item) => ({ ...owner, items: [posted, item] })),
+      ]) {
+        gateway.mockResolvedValueOnce(Response.json(response));
+        await expect(submitPurchaseReversalLookups(form)).resolves.toStrictEqual({
+          kind: 'unavailable',
+        });
+      }
+    });
+
+    it('drops all handles when access is denied and retains only sealed handles on a first outage', async () => {
+      gateway.mockResolvedValueOnce(Response.json({ reversalId }, { status: 503 }));
+      const read = await submitPurchaseReversalLookups(reversalBatch(reversalId));
+      expect(read).toStrictEqual({ kind: 'unavailable', references: [expect.any(String)] });
+      if (read.kind !== 'unavailable' || !read.references)
+        throw new Error('Expected private retry');
+      expect(JSON.stringify(read)).not.toContain(reversalId);
+      for (const [status, code] of [
+        [401, 'UNAUTHENTICATED'],
+        [403, 'FORBIDDEN'],
+        [404, 'NOT_FOUND'],
+      ] as const) {
+        for (const input of [reversalId, read.references]) {
+          gateway.mockResolvedValueOnce(Response.json({ code, message: reversalId }, { status }));
+          await expect(submitPurchaseReversalLookups(reversalBatch(input))).resolves.toStrictEqual({
+            kind: 'forbidden',
+          });
+        }
+      }
+    });
+
+    it('rejects invalid IDs, mixed forms, duplicate, foreign, altered and expired selections before I/O', async () => {
+      const refs = await openBatch();
+      const other = await openBatch();
+      gateway.mockClear();
+      for (const input of [
+        '',
+        orderId,
+        reversalId.toLowerCase(),
+        ' ' + reversalId,
+        ids.join('\n') + '\nSRV_' + '6'.repeat(26),
+        reversalId + '\n' + reversalId,
+        ids.join('\n\n'),
+        [],
+        [reversalId],
+        [refs[0]! + 'x'],
+        [refs[0]!, refs[0]!],
+        [refs[0]!, other[1]!],
+        [...refs, other[1]!],
+        [startUnpostedRefunds(member())!],
+      ]) {
+        await expect(submitPurchaseReversalLookups(reversalBatch(input))).resolves.toEqual({
+          kind: 'invalid',
+        });
+      }
+      for (const field of [
+        'reversalIds',
+        'reversalRef',
+        'organizationId',
+        'userId',
+        'includePending',
+        'includeUnposted',
+        'grants',
+      ]) {
+        const form = reversalBatch(reversalId);
+        form.append(field, refs[0]!);
+        await expect(submitPurchaseReversalLookups(form)).resolves.toEqual({ kind: 'invalid' });
+      }
+      for (const session of [
+        member('ORG-B'),
+        { ...member(), csrfToken: 'new-login' },
+        { ...member(), issuedAt: member().issuedAt + 1 },
+        {
+          ...member(),
+          accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+            sub: 'subject',
+            rasta_uid: 'USR-B',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        await expect(submitPurchaseReversalLookups(reversalBatch(refs, session))).resolves.toEqual({
+          kind: 'invalid',
+        });
+      }
+      const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 60 * 1000);
+      try {
+        await expect(submitPurchaseReversalLookups(reversalBatch(refs))).resolves.toEqual({
+          kind: 'invalid',
+        });
+      } finally {
+        later.mockRestore();
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('requires a current session and one valid CSRF and submission proof on every read', async () => {
+      const refs = await openBatch();
+      gateway.mockClear();
+      for (const input of [reversalId, refs]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(null);
+        jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+        await expect(submitPurchaseReversalLookups(reversalBatch(input))).resolves.toEqual({
+          kind: 'REFUSED',
+          reason: 'NO_SESSION',
+        });
+        for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+          const form = reversalBatch(input);
+          form.append(field, String(form.get(field)));
+          await expect(submitPurchaseReversalLookups(form)).resolves.toEqual({ kind: 'forbidden' });
+          form.set(field, 'wrong');
+          await expect(submitPurchaseReversalLookups(form)).resolves.toEqual({ kind: 'forbidden' });
+          form.delete(field);
+          await expect(submitPurchaseReversalLookups(form)).resolves.toEqual({ kind: 'forbidden' });
+        }
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+  });
+
   it('requires a current session and one valid CSRF and submission proof from this tenant', async () => {
     jest.mocked(currentSession).mockResolvedValueOnce(null);
     jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
@@ -1336,6 +1544,14 @@ describe('personal purchase reversal lookup', () => {
     await expect(submitPurchaseReversalLookup(reversalForm(session))).resolves.toMatchObject({
       kind: 'found',
       totals: breakdownTotals,
+    });
+    jest.mocked(currentSession).mockResolvedValueOnce(session);
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, items: [{ grantId: null }] }));
+    await expect(
+      submitPurchaseReversalLookups(reversalBatch(reversalId, session)),
+    ).resolves.toMatchObject({
+      kind: 'batch',
+      items: [{ kind: 'missing' }],
     });
   });
 
