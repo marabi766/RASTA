@@ -862,6 +862,11 @@ export function assertVisibleRewardRules(
   }
 }
 
+export interface PersonalPurchaseStatementItem {
+  orderId: string;
+  statement: PersonalPurchaseStatement | null;
+}
+
 type StatementFixtures = {
   readonly parts: Pick<
     PurchasePostingSimulation,
@@ -1429,6 +1434,12 @@ export class RewardService {
 
   myPurchaseStatement(orderId: string): PersonalPurchaseStatement | null {
     return this.personalFixture('parts').myStatement(orderId);
+  }
+
+  myPurchaseStatements(orderIds: readonly string[]): PersonalPurchaseStatementItem[] {
+    // Restore once so a refund recorded during the read cannot split the batch across snapshots.
+    const purchases = this.personalFixture('parts');
+    return orderIds.map((orderId) => ({ orderId, statement: purchases.myStatement(orderId) }));
   }
 
   myPurchaseBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
