@@ -98,7 +98,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Verify each claim links to a policy for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check claim document fingerprints, including removal timestamps. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -411,8 +411,9 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds ? RETURN_REFUND_SQL : ''};`;
 }
 
-// A policy ID alone does not establish tenant or asset ownership. Invalidate
-// the whole claim digest on a broken link, even when other claims match.
+// In these fixtures ownership never transfers. A broken link invalidates the
+// entire child digest. Hash all document rows, including document_removed_at
+// on retained references to deleted files.
 const INSURANCE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -424,7 +425,12 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        SELECT 1 FROM public.insurance_policy p
        WHERE p.organization_id = t.organization_id AND p.id = t.policy_id AND p.asset_id = t.asset_id
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
-     FROM public.insurance_claim t WHERE t.organization_id = tenant)
+     FROM public.insurance_claim t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.insurance_claim c
+       WHERE c.organization_id = t.organization_id AND c.id = t.claim_id AND c.asset_id = t.asset_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.insurance_claim_document t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
@@ -436,7 +442,7 @@ export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 6, sql: marketplaceSql() }],
   [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: economicSql() }],
-  [ASSET, { columns: 2, sql: INSURANCE_SQL }],
+  [ASSET, { columns: 3, sql: INSURANCE_SQL }],
 ]);
 
 // Derive the evidence required from shared services from the validated profile.
