@@ -6114,6 +6114,164 @@ describe('saved new-sale simulation in policy history', () => {
       expect(history().getByRole('button', lookup)).toBeEnabled();
     }
 
+    describe('comparing a recovered new sale with a saved receipt', () => {
+      const recovered = {
+        ...receipt,
+        offer: { ...receipt.offer, premiumMinor: '9223372036854775806' },
+      };
+      const stored = {
+        ...receipt,
+        sample: 'sampleA',
+        policyLookup: 'saved-lookup',
+        offer: { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '0' },
+      } as const;
+
+      function statuses(
+        ...results: Awaited<ReturnType<typeof confirmInsuranceSimulation>>[]
+      ): void {
+        for (const result of results) {
+          csrf.mockReturnValueOnce({ ok: true });
+          check.mockResolvedValueOnce(result);
+        }
+      }
+
+      async function startComparison(number = '۱'): Promise<void> {
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        expect(await history().findByRole('heading', heading)).toBeVisible();
+        expectOnlyStatus(missing);
+        fireEvent.click(history().getByRole('button', { name: 'مقایسه با رسید شمارهٔ ' + number }));
+      }
+
+      function expectReads(...refs: string[]): void {
+        expectOnlyStatus(...refs);
+        expect(check.mock.calls.map(([, ...args]) => args)).toEqual(
+          refs.map((ref) => [scope.assetId, null, ref, 'NEW_SALE_STATUS']),
+        );
+        expect(document.body.innerHTML).not.toContain(missing);
+        expect(localStorage).toHaveLength(0);
+      }
+
+      it('rechecks both references and compares the selected saved terms without saving the manual reference', async () => {
+        sessionStorage.setItem(saved, twoReferences);
+        statuses(receipt, recovered, stored);
+        render(page());
+        await startComparison('۲');
+        const table = within(await history().findByRole('table', savedComparison));
+        expect(table.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+          'مورد',
+          'رسید بازیابی‌شده',
+          'رسید شمارهٔ ۲',
+        ]);
+        expect(table.getByText(formatMoney(recovered.offer.premiumMinor))).toBeVisible();
+        expect(table.getByText(formatMoney(stored.offer.premiumMinor))).toBeVisible();
+        const differences = within(history().getByRole('group', savedDifferences));
+        expect(
+          differences.getByText('حق بیمهٔ رسید شمارهٔ ۲، ۱ ریال بیشتر از رسید بازیابی‌شده است.'),
+        ).toBeVisible();
+        expect(
+          differences.getByText('فرانشیز رسید شمارهٔ ۲، ۳۵٬۰۰۰ ریال کمتر از رسید بازیابی‌شده است.'),
+        ).toBeVisible();
+        expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
+        expectReads(missing, missing, 'older-reference');
+        fireEvent.click(history().getByRole('button', { name: 'بستن مقایسهٔ رسیدها' }));
+        expect(await history().findByRole('button', enter)).toBeEnabled();
+        expect(history().queryByText(/ریال/)).toBeNull();
+        expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+      });
+
+      it('rejects a duplicate before lookup and hides both receipts when the saved reference is foreign', async () => {
+        statuses(receipt, recovered, undefined);
+        render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(reference);
+        expect(await history().findByText(/شناسهٔ خرید دیگری را وارد کنید/)).toBeVisible();
+        expectUnverified();
+        expectOnlyStatus();
+        submitReference(missing);
+        fireEvent.click(await history().findByRole('button', { name: 'مقایسه با رسید شمارهٔ ۱' }));
+        expect(await history().findByText(/رسید در دسترس نیست/)).toBeVisible();
+        expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expect(history().queryByRole('button', policyLookup)).toBeNull();
+        expect(history().queryByRole('button', { name: /تلاش دوباره/ })).toBeNull();
+        expectReads(missing, missing, reference);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it.each([
+        [missing, 'رسید بازیابی‌شده'],
+        [reference, 'رسید شمارهٔ ۱'],
+      ])('retains only the verified side until an explicit retry of %s', async (failed, label) => {
+        const retry = { kind: 'RETRY', confirmation: failed } as const;
+        const manualFailed = failed === missing;
+        statuses(receipt, manualFailed ? retry : recovered, manualFailed ? stored : retry);
+        render(page());
+        await startComparison();
+        const button = await history().findByRole('button', {
+          name: 'تلاش دوباره برای بررسی ' + label,
+        });
+        const verified = manualFailed ? stored : recovered;
+        expect(
+          history().getByText('حق بیمهٔ نمونه ' + formatMoney(verified.offer.premiumMinor)),
+        ).toBeVisible();
+        expect(
+          history().queryByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+        ).toBeNull();
+        expect(history().queryByRole('table', savedComparison)).toBeNull();
+        expect(history().queryByRole('group', savedDifferences)).toBeNull();
+        expectReads(missing, missing, reference);
+        statuses(manualFailed ? recovered : stored);
+        fireEvent.click(button);
+        expect(await history().findByRole('table', savedComparison)).toBeVisible();
+        expect(history().getByRole('group', savedDifferences)).toBeVisible();
+        expectReads(missing, missing, reference, failed);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it('rechecks both after a substituted retry and withholds differences across periods', async () => {
+        statuses(receipt, recovered, { kind: 'RETRY', confirmation: 'substituted' });
+        render(page());
+        await startComparison();
+        const retry = await history().findByRole('button', {
+          name: 'تلاش دوباره برای مقایسهٔ رسید بازیابی‌شده با رسید شمارهٔ ۱',
+        });
+        expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expect(history().queryByRole('button', policyLookup)).toBeNull();
+        expectReads(missing, missing, reference);
+        statuses(recovered, { ...stored, window: earlierWindow });
+        fireEvent.click(retry);
+        expect(await history().findByRole('table', savedComparison)).toBeVisible();
+        expect(history().getByText(/تفاوت مبالغ محاسبه نمی‌شود/)).toBeVisible();
+        expect(history().queryByRole('group', savedDifferences)).toBeNull();
+        expectReads(missing, missing, reference, missing, reference);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it('discards a delayed manual recheck when the organization changes before reading the saved side', async () => {
+        let finish!: (value: typeof recovered) => void;
+        statuses(receipt);
+        csrf.mockReturnValueOnce({ ok: true });
+        check.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+        const view = render(page());
+        await startComparison();
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expectReads(missing, missing);
+        expect(history().queryByText(/ریال/)).toBeNull();
+        view.rerender(page({ ...outage, review: scope }, 'org-b'));
+        await act(async () => finish(recovered));
+        expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+        expect(history().getByRole('button', enter)).toBeEnabled();
+        expectReads(missing, missing);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+    });
+
     it('retries only status after a timeout and a pending reply with empty history', async () => {
       sessionStorage.removeItem(saved);
       csrf
@@ -6387,6 +6545,14 @@ describe('saved new-sale simulation in policy history', () => {
       expect(history().getByRole('button', track)).toBeEnabled();
       expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
       expectOnlyStatus(pendingSale, missing);
+      csrf.mockReturnValueOnce({ ok: true }).mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce(receipt).mockResolvedValueOnce(olderReceipt);
+      fireEvent.click(history().getByRole('button', { name: 'مقایسه با رسید شمارهٔ ۱' }));
+      expect(await history().findByRole('table', savedComparison)).toBeVisible();
+      expect(history().getByText(/نتیجهٔ درخواست در انتظار هنوز مشخص نیست/)).toBeVisible();
+      expect(history().getByRole('button', track)).toBeEnabled();
+      expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale, [saved]: reference });
+      expectOnlyStatus(pendingSale, missing, missing, reference);
     });
 
     it('drops a delayed receipt on an organization change even with identical local history', async () => {
