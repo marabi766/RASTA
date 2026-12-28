@@ -1862,6 +1862,12 @@ describe('reading', () => {
                   policyNumber: 'NEW-07',
                   status: 'ACTIVE',
                   issuance: 'ISSUED',
+                  verificationRefresh: {
+                    assetId: ASSET,
+                    policyId: row.id,
+                    csrfToken: manager.csrfToken,
+                    token: expect.any(String),
+                  },
                   period: { kind: 'EXACT' },
                   href: expect.any(String),
                 },
@@ -1870,10 +1876,19 @@ describe('reading', () => {
                   policyNumber: 'OLD-06',
                   status: 'CANCELLED',
                   issuance: 'REVOKED',
+                  verificationRefresh: {
+                    assetId: ASSET,
+                    policyId: revokedId,
+                    csrfToken: manager.csrfToken,
+                    token: expect.any(String),
+                  },
                   period: { kind: 'EXACT' },
                   href: expect.any(String),
                 },
               ]);
+              expect(result.policies[0]?.verificationRefresh?.token).not.toBe(
+                result.policies[1]?.verificationRefresh?.token,
+              );
               const ids = [row.id, revokedId];
               for (const [index, { href }] of result.policies.entries()) {
                 const target = new URL(href, 'https://web.test');
@@ -1933,6 +1948,7 @@ describe('reading', () => {
                   {
                     policyNumber: parsed.body.policyNumber,
                     issuance: 'UNAVAILABLE',
+                    verificationRefresh: { policyId: local.id, token: expect.any(String) },
                     period: { kind: 'FORM_DATES', validFrom, validTo },
                     href: expect.stringContaining(
                       '#' + policyHistoryAnchor(manager, ASSET, local.id),
@@ -1971,6 +1987,62 @@ describe('reading', () => {
             }
             expect(await read([candidate], 403)).toEqual({ kind: 'UNAVAILABLE' });
             expect(await read([], 503)).toEqual({ kind: 'UNAVAILABLE' });
+          });
+
+          it('binds a receipt match to a fresh read of the same owner, policy and session', async () => {
+            const lookup = await lookupFor(null);
+            const result = await withFetch(
+              answering([{ ...candidate, issuance: undefined }]).impl,
+              () => submitReceiptPolicies(ASSET, null, lookup, csrf()),
+            );
+            const refresh = result.kind === 'POLICIES' && result.policies[0]?.verificationRefresh;
+            if (!refresh) throw new Error('Missing receipt policy selection');
+            const { policyId, token } = refresh;
+            const check = () => submitPolicyVerification(ASSET, policyId, token, csrf());
+            const denied = { kind: 'UNAVAILABLE' };
+            const reply = answering([candidate]);
+            await withFetch(reply.impl, async () => {
+              expect(
+                await submitPolicyVerification(ASSET, policyId, token, new FormData()),
+              ).toEqual({
+                kind: 'REFUSED',
+                reason: 'CSRF',
+              });
+              expect(await submitPolicyVerification(ASSET, renewal.id, token, csrf())).toEqual(
+                denied,
+              );
+              expect(await submitPolicyVerification(anotherAsset, policyId, token, csrf())).toEqual(
+                denied,
+              );
+              expect(await submitPolicyVerification(ASSET, policyId, lookup, csrf())).toEqual(
+                denied,
+              );
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await check()).toEqual(denied);
+              expect(reply.urls).toEqual([]);
+              expect(await check()).toMatchObject({
+                kind: 'CHECKED',
+                result: 'UNAVAILABLE',
+                issuance: 'ISSUED',
+              });
+            });
+            expect(reply.urls).toEqual([endpoint + '/insurance-policies']);
+            for (const changed of [
+              { ...candidate, verification: undefined },
+              { ...candidate, policyNumber: 'CHANGED' },
+              { ...candidate, organizationId: 'ORG_2' },
+            ]) {
+              expect(await withFetch(answering([changed]).impl, check)).toEqual(denied);
+            }
+            const simulated = { ...candidate, issuance: { ...issuance, simulated: true } };
+            expect(await withFetch(answering([simulated]).impl, check)).toMatchObject({
+              kind: 'CHECKED',
+              issuance: 'UNAVAILABLE',
+            });
           });
 
           it('rechecks the renewal source and period, including after a transfer', async () => {

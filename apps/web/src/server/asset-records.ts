@@ -1499,7 +1499,10 @@ export type ReceiptPolicies = {
   kind: 'POLICIES';
   historyHref: string;
   policies: Array<
-    Pick<InsurancePolicySummary, 'insurerName' | 'policyNumber' | 'status'> & {
+    Pick<
+      InsurancePolicySummary,
+      'insurerName' | 'policyNumber' | 'status' | 'verificationRefresh'
+    > & {
       href: string;
       issuance: PolicyIssuanceStatus;
       period: { kind: 'EXACT' } | ({ kind: 'FORM_DATES' } & z.infer<typeof policyCoveragePeriod>);
@@ -1573,6 +1576,7 @@ export async function fetchReceiptPolicies(
           policyNumber: row.policyNumber,
           status: row.status,
           issuance: row.issuance ?? 'UNAVAILABLE',
+          verificationRefresh: verificationRefresh(session, assetId, row),
           period: exact
             ? { kind: 'EXACT' }
             : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
@@ -1603,6 +1607,30 @@ function verificationSnapshot(
     assetId,
     JSON.stringify([row.id, row.status, ...fields]),
   ).toString('base64url');
+}
+
+// Both history and receipt discovery sign the exact current-owner row they display.
+function verificationRefresh(
+  session: WebSession,
+  assetId: string,
+  row: InsurancePolicySummary,
+): NonNullable<InsurancePolicySummary['verificationRefresh']> {
+  return {
+    assetId,
+    policyId: row.id,
+    csrfToken: session.csrfToken,
+    token: signPayload(
+      session,
+      VERIFICATION_PURPOSE,
+      {
+        assetId,
+        policyId: row.id,
+        snapshot: verificationSnapshot(session, assetId, row),
+        view: randomUUID(),
+      },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    ),
+  };
 }
 
 const verificationTarget = z.strictObject({ policyId, token: z.string() });
@@ -1680,22 +1708,7 @@ export async function fetchInsurancePolicies(
       policyId.safeParse(row.id).success
         ? {
             ...(issuance ? { issuance } : {}),
-            verificationRefresh: {
-              assetId,
-              policyId: row.id,
-              csrfToken: session.csrfToken,
-              token: signPayload(
-                session,
-                VERIFICATION_PURPOSE,
-                {
-                  assetId,
-                  policyId: row.id,
-                  snapshot: verificationSnapshot(session, assetId, row),
-                  view: randomUUID(),
-                },
-                webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
-              ),
-            },
+            verificationRefresh: verificationRefresh(session, assetId, row),
           }
         : {}),
       ...(canReview && canRecoverRenewal(row, now)
