@@ -184,6 +184,7 @@ export async function fetchSettlement(
 }
 
 const returnIdSchema = z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/);
+const reversalIdSchema = z.string().regex(/^SRV_[0-9A-HJKMNP-TV-Z]{26}$/);
 const reversalSchema = z
   .object({
     settlementId: settlementIdSchema,
@@ -197,7 +198,14 @@ const reversalSchema = z
     simulated: z.literal(true),
     outcome: z.union([
       z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
-      z.object({ status: z.literal('APPLIED'), grossMinor: positiveMinor }).strict(),
+      z
+        .object({
+          status: z.literal('APPLIED'),
+          grossMinor: positiveMinor,
+          // Older payer responses establish the credit without a lookup reference.
+          reversalId: reversalIdSchema.optional(),
+        })
+        .strict(),
     ]),
   })
   .strict();
@@ -225,7 +233,8 @@ export async function fetchReturnReversal(
         row.returnRequestId === returnRequestId &&
         row.payerOrganizationId === organizationId &&
         row.payerOrganizationId !== row.payeeOrganizationId &&
-        (row.outcome.status !== 'APPLIED' || BigInt(row.outcome.grossMinor) <= BigInt(row.grossAmountMinor)),
+        (row.outcome.status !== 'APPLIED' ||
+          BigInt(row.outcome.grossMinor) <= BigInt(row.grossAmountMinor)),
       { when: ({ issues }) => issues.length === 0 },
     ),
   );

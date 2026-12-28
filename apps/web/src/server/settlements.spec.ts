@@ -4,7 +4,12 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 
 import { invalidAmounts } from '@/test/finance-amounts';
-import { fetchReturnReversal, fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
+import {
+  fetchReturnReversal,
+  fetchSettlement,
+  fetchSettlements,
+  SETTLEMENTS_PER_PAGE,
+} from './settlements';
 import type { WebSession } from './session';
 import {
   NoActingOrganization,
@@ -14,9 +19,8 @@ import {
 import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('./session-organization', () => {
-  const actual = jest.requireActual<typeof import('./session-organization')>(
-    './session-organization',
-  );
+  const actual =
+    jest.requireActual<typeof import('./session-organization')>('./session-organization');
   return { ...actual, tenantCredential: jest.fn(actual.tenantCredential) };
 });
 
@@ -391,7 +395,6 @@ const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
 const foreign = { payerOrganizationId: 'ORG-C', payeeOrganizationId: 'ORG-D' };
 const reversed = { payerOrganizationId: 'ORG-B', payeeOrganizationId: 'ORG-A' };
 
-
 describe.each(['private-test-value', '2026-09-20', '2026-09-20T08:00:00'])(
   'invalid settlement instant %#',
   (settledAt) => {
@@ -453,7 +456,9 @@ describe('settlement amounts', () => {
 
   it.each(invalidMoney)('rejects the entire detail for invalid money %#', async (amounts) => {
     const { impl } = answering(row(1, amounts));
-    expect(await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)))).toStrictEqual(malformed);
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, settlementId(1)))).toStrictEqual(
+      malformed,
+    );
   });
 
   describe.each([
@@ -504,6 +509,7 @@ describe('fetchSettlements', () => {
 describe('fetchReturnReversal', () => {
   const settlementId = 'STL_' + 'A'.repeat(26);
   const returnRequestId = 'RET_' + 'B'.repeat(26);
+  const reversalId = 'SRV_' + 'C'.repeat(26);
   const reversal = {
     settlementId,
     returnRequestId,
@@ -514,7 +520,7 @@ describe('fetchReturnReversal', () => {
     currency: 'IRR',
     simulated: true,
     grossAmountMinor: MAX,
-    outcome: { status: 'APPLIED', grossMinor: MAX },
+    outcome: { status: 'APPLIED', grossMinor: MAX, reversalId },
   };
 
   it('rejects a reversal payable by the active token organization after switching away', async () => {
@@ -534,11 +540,18 @@ describe('fetchReturnReversal', () => {
   it.each([
     { grossAmountMinor: OVERFLOW },
     { outcome: { status: 'APPLIED', grossMinor: OVERFLOW } },
+    { outcome: { ...reversal.outcome, reversalId: null } },
+    { outcome: { ...reversal.outcome, reversalId: returnRequestId } },
+    { outcome: { ...reversal.outcome, reversalId: 'SRV_' + 'I'.repeat(26) } },
+    { outcome: { ...reversal.outcome, reversalId: reversalId + '?lookup=1' } },
+    { outcome: { status: 'UNLINKED', reversalId } },
+    { outcome: { status: 'PENDING', reversalId } },
+    { outcome: { status: 'REJECTED', reversalId } },
     { settlementId: 'STL_' + 'C'.repeat(26) },
     { returnRequestId: 'RET_' + 'C'.repeat(26) },
     { payerOrganizationId: 'ORG-C' },
     { grossAmountMinor: '1' },
-  ])('rejects mismatched or overflowing reversals %#', async (invalid) => {
+  ])('rejects mismatched, malformed or overflowing reversals %#', async (invalid) => {
     const result = await withFetch(answering({ ...reversal, ...invalid }).impl, () =>
       fetchReturnReversal(SESSION, settlementId, returnRequestId),
     );
