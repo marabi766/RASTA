@@ -9,6 +9,7 @@ import {
   type ChangeEvent,
   type ReactElement,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
@@ -24,7 +25,6 @@ import {
   inspectStandaloneRollback,
   missingTransactionOwners,
   type DrillInspection,
-  type Evidence,
   type EvidenceSection,
   type MatchedDrill,
   type PinComparison,
@@ -54,10 +54,14 @@ type Selection = {
   selection: number;
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
 };
-type ReportResult<T> = { kind: 'reading' | 'unverified' } | (T & Selection);
+type ReportResult<T> =
+  | { kind: 'reading' | 'unverified' }
+  | { kind: 'unreadable'; file: File; attempt: number }
+  | (T & Selection);
 type ReviewProps = {
   build: ((MatchedDrill | StandaloneRollback) & Selection) | null;
   compare: (key: ComparisonKey, result: Comparison) => void;
+  retry: (() => void) | null;
 };
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
@@ -70,10 +74,12 @@ function rejectionEvidence(reason: string): string {
   return matchingEvidence(`ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد`);
 }
 
-const messages: Record<Evidence | 'reading', string> = {
+const messages: Record<ReportResult<DrillInspection>['kind'], string> = {
   reading: 'در حال بررسی گزارش تمرین…',
+  unreadable:
+    'شواهد تأیید نشد. خواندن گزارش تمرین ممکن نشد. فایل انتخاب‌شده فقط در حافظهٔ این صفحه نگه داشته می‌شود.',
   unverified:
-    'شواهد تأیید نشد. خواندن یا اعتبارسنجی گزارش ممکن نشد. گزارش نهایی تمرین نسخه‌دار را پس از پایان موفق تمرین و پاک‌سازی انتخاب کنید.',
+    'شواهد تأیید نشد. گزارش نهایی تمرین نسخه‌دار را پس از پایان موفق تمرین و پاک‌سازی انتخاب کنید.',
   unfinished: 'تمرین بازیابی ناتمام مانده یا ناموفق بوده است. این گزارش بازیابی را تأیید نمی‌کند.',
   mismatch:
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
@@ -246,10 +252,11 @@ function BackupView({ services, source }: Props): ReactElement {
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
-  const { evidence, selectReport, resetReport, review } = useReport<DrillInspection>((raw) =>
-    reportSource?.manifestHash
-      ? inspectDrillDetails(raw, reportSource.manifestHash, source, services)
-      : { kind: 'unverified' },
+  const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
+    (raw) =>
+      reportSource?.manifestHash
+        ? inspectDrillDetails(raw, reportSource.manifestHash, source, services)
+        : { kind: 'unverified' },
   );
 
   function reset(): void {
@@ -414,6 +421,7 @@ function BackupView({ services, source }: Props): ReactElement {
               <Files size={17} aria-hidden />
               <span id={reportLabel}>انتخاب گزارش تمرین</span>
               <input
+                ref={reportControl}
                 id={reportPicker}
                 type="file"
                 accept=".json,application/json"
@@ -423,7 +431,7 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
-            <ReportReview {...review}>
+            <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش تمرین">
               {evidence && !('comparePreviousPin' in evidence) && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
@@ -477,11 +485,13 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   inspect: (raw: string) => T,
 ): {
   evidence: ReportResult<T> | null;
+  reportControl: RefObject<HTMLInputElement | null>;
   review: ReviewProps;
   selectReport: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
   resetReport: () => void;
 } {
   const ticket = useRef(0);
+  const reportControl = useRef<HTMLInputElement>(null);
   const [evidence, setEvidence] = useState<ReportResult<T> | null>(null);
   const build = selectedBuild(evidence);
 
@@ -499,30 +509,54 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     setEvidence(null);
   }
 
-  async function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const current = ++ticket.current;
-    const files = Array.from(event.currentTarget.files ?? []);
+  function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = event.currentTarget.files;
+    const file = files?.length === 1 ? files[0] : null;
     event.currentTarget.value = '';
-    const [file] = files;
-    if (files.length !== 1 || !file.size || file.size > MAX_LIST_BYTES) {
+    return readReport(file);
+  }
+
+  function retryReport(): void {
+    if (evidence?.kind !== 'unreadable' || evidence.attempt !== ticket.current) return;
+    reportControl.current?.focus();
+    void readReport(evidence.file);
+  }
+
+  async function readReport(file: File | null): Promise<void> {
+    const current = ++ticket.current;
+    if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_LIST_BYTES) {
       setEvidence({ kind: 'unverified' });
       return;
     }
     setEvidence({ kind: 'reading' });
+    let raw: string;
     try {
-      const raw = await file.text();
-      if (current !== ticket.current) return;
+      raw = await file.text();
+    } catch {
+      if (current === ticket.current) setEvidence({ kind: 'unreadable', file, attempt: current });
+      return;
+    }
+    if (current !== ticket.current) return;
+    try {
       setEvidence({ ...inspect(raw), selection: current, comparisons: {} });
     } catch {
-      if (current === ticket.current) setEvidence({ kind: 'unverified' });
+      setEvidence({ kind: 'unverified' });
     }
   }
 
-  return { evidence, selectReport, resetReport, review: { build, compare } };
+  return {
+    evidence,
+    reportControl,
+    selectReport,
+    resetReport,
+    review: { build, compare, retry: evidence?.kind === 'unreadable' ? retryReport : null },
+  };
 }
 
-const standaloneMessages: Record<StandaloneRollback['kind'] | 'reading' | 'unverified', string> = {
+const standaloneMessages: Record<ReportResult<StandaloneRollback>['kind'], string> = {
   reading: 'در حال خواندن گزارش مستقل…',
+  unreadable:
+    'گزارش مستقل قابل بررسی نیست. خواندن فایل ممکن نشد. فایل انتخاب‌شده فقط در حافظهٔ این صفحه نگه داشته می‌شود.',
   unverified:
     'گزارش مستقل قابل بررسی نیست. یک خروجی کامل و بدون تغییر از تمرین بازگشت یا رد ساخت را انتخاب کنید.',
   'offline-rollback':
@@ -535,8 +569,8 @@ function StandaloneReview(): ReactElement {
   const hint = useId();
   const picker = useId();
   const label = useId();
-  const control = useRef<HTMLInputElement>(null);
-  const { evidence, selectReport, resetReport, review } = useReport(inspectStandaloneRollback);
+  const { evidence, reportControl, selectReport, resetReport, review } =
+    useReport(inspectStandaloneRollback);
   return (
     <details
       dir="rtl"
@@ -564,7 +598,7 @@ function StandaloneReview(): ReactElement {
             <Files size={17} aria-hidden />
             <span id={label}>انتخاب گزارش مستقل بازگشت</span>
             <input
-              ref={control}
+              ref={reportControl}
               id={picker}
               type="file"
               accept=".json,application/json"
@@ -580,14 +614,14 @@ function StandaloneReview(): ReactElement {
               type="button"
               onClick={() => {
                 resetReport();
-                control.current?.focus();
+                reportControl.current?.focus();
               }}
             >
               <RotateCcw size={16} aria-hidden /> پاک کردن گزارش مستقل
             </Button>
           )}
         </div>
-        <ReportReview {...review}>
+        <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش مستقل بازگشت">
           {evidence && !('comparePreviousPin' in evidence) && standaloneMessages[evidence.kind]}
         </ReportReview>
       </div>
@@ -721,8 +755,10 @@ function ComparisonInput({
 function ReportReview({
   build,
   compare,
+  retry,
+  retryLabel,
   children,
-}: ReviewProps & { children: ReactNode }): ReactElement {
+}: ReviewProps & { retryLabel: string; children: ReactNode }): ReactElement {
   const buildHint = useId();
   const standalone = build && !('compareCandidateProfileDigest' in build);
   const checks = build
@@ -773,6 +809,11 @@ function ReportReview({
           </p>
         )}
       </div>
+      {retry && (
+        <Button type="button" tone="secondary" onClick={retry}>
+          <RotateCcw size={16} aria-hidden /> {retryLabel}
+        </Button>
+      )}
     </>
   );
 }
