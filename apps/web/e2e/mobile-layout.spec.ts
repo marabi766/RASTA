@@ -467,7 +467,7 @@ for (const width of [390, 1280]) {
         context,
         page,
       }) => {
-        const { inventory, returns, comparison, link } = await openProvincePlanner(page);
+        const { inventory, returns, insurance, comparison, link } = await openProvincePlanner(page);
         const review = page.getByRole('region', { name: 'بررسی فایل طرح' });
         const picker = review.getByLabel('انتخاب فایل طرح');
         const preview = review.getByRole('button', { name: 'پیش‌نمایش طرح فایل' });
@@ -490,6 +490,7 @@ for (const width of [390, 1280]) {
         const expectOriginal = async (): Promise<void> => {
           await expect(inventory).toBeChecked();
           await expect(returns).toBeChecked();
+          await expect(insurance).toBeChecked();
           await expect(link).toHaveCount(0);
           await expect(picker).toHaveValue('');
         };
@@ -547,9 +548,90 @@ for (const width of [390, 1280]) {
         await expect(inventory).not.toBeChecked();
         await expect(returns).not.toBeChecked();
         await expectRtlLayout(page, width);
-        const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
-        expect(download.suggestedFilename()).toBe('rasta-province-change.json');
-        expect(await readFile(await download.path(), 'utf8')).toBe(JSON.stringify(plan));
+        const expectDownload = async (expected: typeof plan): Promise<void> => {
+          const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+          expect(download.suggestedFilename()).toBe('rasta-province-change.json');
+          expect(await readFile(await download.path(), 'utf8')).toBe(JSON.stringify(expected));
+        };
+        await expectDownload(plan);
+
+        // Restoring inventory still leaves insurance off, so this repair differs from
+        // both the active profile and the draft we just downloaded.
+        const repaired = {
+          ...plan,
+          modules: allModules.filter((key) => key !== 'insurance').sort(),
+        };
+        const draftHref = await link.evaluate((anchor: HTMLAnchorElement) => anchor.href);
+        const replacement = review.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
+        const confirm = replacement.getByRole('button', { name: 'جایگزینی پیش‌نویس' });
+        const expectDraft = async (): Promise<void> => {
+          await expect(inventory).not.toBeChecked();
+          await expect(returns).not.toBeChecked();
+          await expect(insurance).toBeChecked();
+          await expect(link).toHaveAttribute('href', draftHref);
+          await expect(picker).toHaveValue('');
+          await expectRtlLayout(page, width);
+        };
+        const previewRepair = async (): Promise<void> => {
+          await choose({ ...plan, modules: repaired.modules.filter((key) => key !== 'inventory') });
+          await expect(warning.getByRole('listitem')).toHaveText([
+            'مدیریت موجودی انبار برای حمل مرجوعی قطعات',
+          ]);
+          await expect(preview).toHaveCount(0);
+          await expect(apply).toHaveCount(0);
+          await expect(replacement).toHaveCount(0);
+          await expectDraft();
+          await correct.click();
+          await expect(review.getByRole('status')).toBeFocused();
+          await expect(review.getByText('بیمه', { exact: true })).toBeVisible();
+          await expect(apply).toBeEnabled();
+          await expect(replacement).toHaveCount(0);
+          await expectDraft();
+        };
+        const requestReplacement = async (): Promise<void> => {
+          await previewRepair();
+          await apply.click();
+          await expect(replacement).toBeFocused();
+          await expect(replacement.locator('dt')).toHaveText([
+            'حذف از پیش‌نویس',
+            'افزودن به پیش‌نویس',
+          ]);
+          await expect(replacement.locator('dd')).toHaveText([
+            'بیمه',
+            'مدیریت موجودی انبار، حمل مرجوعی قطعات',
+          ]);
+          await expect(apply).toHaveCount(0);
+          await expect(confirm).toBeEnabled();
+          await expectDraft();
+        };
+        const expectCancelled = async (): Promise<void> => {
+          await expect(picker).toBeFocused();
+          await expect(review.getByRole('status')).toHaveCount(0);
+          await expect(warning).toHaveCount(0);
+          await expect(apply).toHaveCount(0);
+          await expect(replacement).toHaveCount(0);
+          await expectDraft();
+        };
+
+        await previewRepair();
+        await review.getByRole('button', { name: 'کنار گذاشتن فایل' }).click();
+        await expectCancelled();
+        await requestReplacement();
+        await replacement.getByRole('button', { name: 'انصراف' }).click();
+        await expectCancelled();
+        await expectDownload(plan);
+
+        await requestReplacement();
+        await confirm.click();
+        await expect(comparison).toBeFocused();
+        await expect(replacement).toHaveCount(0);
+        await expect(review.getByRole('status')).toHaveCount(0);
+        await expect(picker).toHaveValue('');
+        await expect(inventory).toBeChecked();
+        await expect(returns).toBeChecked();
+        await expect(insurance).not.toBeChecked();
+        await expectRtlLayout(page, width);
+        await expectDownload(repaired);
         await page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }).click();
         await expectOriginal();
         expect(requests).toEqual([]);
