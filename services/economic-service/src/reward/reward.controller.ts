@@ -206,7 +206,10 @@ const purchasePointSchema = {
 };
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
-const reversalLookupQuery = z.strictObject({ includeUnposted: z.literal('true').optional() });
+const reversalLookupQuery = z.strictObject({
+  includeUnposted: z.literal('true').optional(),
+  includePending: z.literal('true').optional(),
+});
 const reversalPageQuery = z.strictObject({
   limit: numberInput(z.number().int().min(1).max(MAX_PURCHASE_REVERSALS)).prefault(
     MAX_PURCHASE_REVERSALS,
@@ -1019,9 +1022,16 @@ export class RewardController {
   @RequirePlatformUserId()
   @Roles(...purchaseStatementRoles)
   @ApiOperation({
-    summary: 'Find my purchase by an applied settlement reversal ID',
+    summary: 'Find my purchase by an exact settlement reversal ID',
     description:
-      'Read only. The newest grantId opens the purchase detail. Missing, foreign, unapplied and unverified references return a null grantId without evaluation or reversal. Sibling cases share purchase-wide compensation evidence.',
+      'Read only. Applied cases by default. The newest grantId opens the purchase detail. Missing, foreign, rejected and unverified references return a null grantId without evaluation or reversal. Only applied references return purchase-wide compensation evidence.',
+  })
+  @ApiQuery({
+    name: 'includePending',
+    required: false,
+    enum: ['true'],
+    description:
+      'Return PENDING for this open or proposed case, even with an applied sibling. No grants, amounts or balance changes. Before the first grant, includeUnposted=true is also required.',
   })
   @ApiQuery({
     name: 'includeUnposted',
@@ -1054,7 +1064,20 @@ export class RewardController {
           enum: ['EVALUATED'],
           description: 'Only for a verified unposted reservation with includeUnposted=true.',
         },
-        reversal: appliedReversalSchema,
+        reversal: {
+          oneOf: [
+            appliedReversalSchema,
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['status', 'hasPendingCase'],
+              properties: {
+                status: { type: 'string', enum: ['PENDING'] },
+                hasPendingCase: { type: 'boolean', enum: [true] },
+              },
+            },
+          ],
+        },
         grants: reversalGrantsSchema,
       },
     },
@@ -1068,6 +1091,7 @@ export class RewardController {
     const result = await this.rewards.lookupPurchaseReversal(
       body.reversalId,
       query.includeUnposted === 'true',
+      query.includePending === 'true',
     );
     assertOwnRewardRows([result]);
     return result;
