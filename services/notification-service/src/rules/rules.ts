@@ -990,14 +990,39 @@ function distinctReturnParties(payload: z.infer<typeof orderParties>): boolean {
   return payload.buyerOrganizationId !== payload.supplierOrganizationId;
 }
 
-export const RETURN_REQUESTED_RULE: NotificationRule<ReturnRequestedPayload> = {
+const returnSourceIdentity = ({ returnRequestId }: { returnRequestId: string }) => ({
+  aggregateId: returnRequestId,
+  streamKey: returnRequestId,
+  requireSequence: true,
+});
+
+const returnFiling = {
   ...buyerReturnRule,
-  ruleKey: 'return.requested',
   eventName: RETURN_REQUEST_EVENTS.RETURN_REQUESTED,
   payloadSchema: returnRequestedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'requested',
+} as const;
+
+export const RETURN_REQUESTED_SUPPLIER_RULE: AdditionalRecipient<ReturnRequestedPayload> = {
+  ...returnFiling,
+  ...supplierReceipt,
+  ruleKey: 'return.requested-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...returnTemplate,
+    key: 'return.requested-supplier.in-app',
+    title: 'درخواست مرجوعی جدید دریافت شد',
+    body: 'برای بررسی درخواست خریدار، جزئیات مرجوعی را ببینید.',
+  },
+};
+
+export const RETURN_REQUESTED_RULE: NotificationRule<ReturnRequestedPayload> = {
+  ...returnFiling,
+  ruleKey: 'return.requested',
+  additionalRecipient: RETURN_REQUESTED_SUPPLIER_RULE,
   template: {
     ...returnTemplate,
     key: 'return.requested.in-app',
@@ -1061,14 +1086,33 @@ export const RETURN_CANCELLED_RULE: NotificationRule<ReturnCancelledPayload> = {
   },
 };
 
-export const RETURN_IN_TRANSIT_RULE: NotificationRule<ReturnInTransitPayload> = {
+const returnTransit = {
   ...buyerReturnRule,
-  ruleKey: 'return.in-transit',
   eventName: RETURN_REQUEST_EVENTS.RETURN_IN_TRANSIT,
   payloadSchema: returnInTransitPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'in-transit',
+} as const;
+
+export const RETURN_IN_TRANSIT_SUPPLIER_RULE: AdditionalRecipient<ReturnInTransitPayload> = {
+  ...returnTransit,
+  ...supplierReceipt,
+  ruleKey: 'return.in-transit-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...returnTemplate,
+    key: 'return.in-transit-supplier.in-app',
+    title: 'مرسولهٔ مرجوعی در راه است',
+    body: 'برای پیگیری مرسولهٔ ارسالی خریدار، جزئیات مرجوعی را ببینید.',
+  },
+};
+
+export const RETURN_IN_TRANSIT_RULE: NotificationRule<ReturnInTransitPayload> = {
+  ...returnTransit,
+  ruleKey: 'return.in-transit',
+  additionalRecipient: RETURN_IN_TRANSIT_SUPPLIER_RULE,
   template: {
     ...returnTemplate,
     key: 'return.in-transit.in-app',
