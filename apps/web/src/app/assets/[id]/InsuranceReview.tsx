@@ -242,14 +242,14 @@ type RefreshRequest =
   | { origin: 'PARTIAL' | 'RECEIPT'; previous?: never }
   | { origin: 'REVIEW'; previous: ComparisonSnapshot; savedChoice?: SavedChoice };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
-type SavedChoice = { references: string[]; number: string };
+type SavedChoice = { references: string[]; label: string };
+type SaleContext = { recoveryKey: string; quote: Quote };
 
 // History and the purchase form mount separately. Only the matching live form can
 // accept a comparison. No receipt data or choice tokens travel through storage or URLs.
-type SaleReviewTarget = {
+type SaleReviewTarget = SaleContext & {
   assetId: string;
   csrfToken: string;
-  recoveryKey: string;
   refreshOffers: (request: RefreshRequest) => Promise<void>;
 };
 const saleReviews = new Set<SaleReviewTarget>();
@@ -260,18 +260,25 @@ function subscribeToSaleReviews(notify: () => void): () => void {
   return () => saleReviewListeners.delete(notify);
 }
 
-function findSaleReview(
-  scope: ReceiptScope,
-  key: string | undefined,
-): SaleReviewTarget | undefined {
-  if (!key || scope.renewalPolicyId !== null) return;
+function findSaleReview(scope: ReceiptScope, context: SaleContext): SaleReviewTarget | undefined {
+  if (scope.renewalPolicyId !== null) return;
   const matches = [...saleReviews].filter(
     (target) =>
-      target.recoveryKey === key &&
+      target.recoveryKey === context.recoveryKey &&
       target.assetId === scope.assetId &&
       target.csrfToken === scope.csrfToken,
   );
-  return matches.length === 1 ? matches[0] : undefined;
+  const [target] = matches;
+  if (!target || matches.length !== 1) return;
+  // Match the two page contexts, never the historical price against today's offer.
+  const { window, offers } = context.quote;
+  const sameQuote = SAMPLES.every((sample) => {
+    const offer = offers[sample];
+    return offer.status === 'AVAILABLE'
+      ? matchesQuote(target.quote, { sample, window, offer })
+      : target.quote.offers[sample].status === 'UNAVAILABLE';
+  });
+  return sameQuote ? target : undefined;
 }
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
@@ -800,7 +807,7 @@ function ScopedReview(props: ReviewProps): ReactElement {
         {loading.previous && (
           <PreviousComparison
             previous={loading.previous}
-            receiptNumber={savedChoice?.number}
+            receiptLabel={savedChoice?.label}
             samples={props.samples}
           />
         )}
@@ -830,11 +837,13 @@ function ScopedReview(props: ReviewProps): ReactElement {
   return (
     <OfferReview
       key={selection.revision}
-      canCompareSale={
+      saleQuote={
         props.review.renewalPolicyId === null &&
         SAMPLES.some(
           (id) => props.newSale?.offers[id].status === 'AVAILABLE' && props.review.tokens[id],
         )
+          ? props.newSale
+          : undefined
       }
       recordedPremium={recordedPremium}
       {...props}
@@ -1317,14 +1326,14 @@ function focusReceiptComparison(section: HTMLElement | null): void {
 
 function PreviousComparison({
   previous,
-  receiptNumber,
+  receiptLabel,
   samples,
   result,
   selected,
   onSelect,
 }: {
   previous: ComparisonSnapshot;
-  receiptNumber?: string | undefined;
+  receiptLabel?: string | undefined;
   samples: Labels;
   result?: ComparisonState;
   selected?: keyof Labels | undefined;
@@ -1340,15 +1349,14 @@ function PreviousComparison({
   return (
     <section
       aria-label="مقایسه با انتخاب قبلی"
-      tabIndex={receiptNumber ? -1 : undefined}
-      ref={receiptNumber && !selected ? focusReceiptComparison : null}
+      tabIndex={receiptLabel ? -1 : undefined}
+      ref={receiptLabel && !selected ? focusReceiptComparison : null}
       className="flex flex-col gap-2 rounded-lg border border-border p-3 text-sm"
     >
       <h4 className="font-medium">
-        {receiptNumber ? `انتخاب رسید شمارهٔ ${receiptNumber}` : 'انتخاب قبلی شما'} از {label}، فقط
-        برای مقایسه
+        {receiptLabel ?? 'انتخاب قبلی شما'} از {label}، فقط برای مقایسه
       </h4>
-      {receiptNumber && fresh && compared && !sameAmounts(compared, previous.offer) && (
+      {receiptLabel && fresh && compared && !sameAmounts(compared, previous.offer) && (
         <Alert tone="warning">
           مبالغ پیشنهاد تازه با رسید تفاوت دارند. پیش از تأیید شبیه‌سازی، حق بیمه و فرانشیز تازه را
           بررسی کنید.
@@ -2009,9 +2017,57 @@ function ReadOnlyReceipt({
   );
 }
 
+type ReceiptChoice = { receipt: SavedReceipt; label: string };
+
+function SaleComparisonActions({
+  review,
+  saleContext,
+  references,
+  choices,
+  samples,
+}: {
+  review: ReceiptScope;
+  saleContext: SaleContext;
+  references: string[];
+  choices: ReceiptChoice[];
+  samples: Labels;
+}): ReactElement | null {
+  const sale = useSyncExternalStore(
+    subscribeToSaleReviews,
+    () => findSaleReview(review, saleContext),
+    () => undefined,
+  );
+  if (!sale) return null;
+  return (
+    <>
+      <p>
+        مقایسه با پیشنهادهای تازه، انتخاب فعلی را کنار می‌گذارد. برای شبیه‌سازی جدید باید پیشنهاد را
+        دوباره بررسی و جداگانه تأیید کنید. رسیدهای قبلی تغییر نمی‌کنند.
+      </p>
+      {choices.map(({ receipt, label }) => (
+        <Button
+          key={label}
+          type="button"
+          tone="secondary"
+          onClick={() => {
+            if (findSaleReview(review, saleContext) !== sale) return;
+            void sale.refreshOffers({
+              origin: 'REVIEW',
+              previous: displayedTerms(receipt),
+              savedChoice: { references, label },
+            });
+          }}
+        >
+          مقایسهٔ {label} ({samples[receipt.sample]}) با پیشنهادهای تازه
+        </Button>
+      ))}
+    </>
+  );
+}
+
 function ReceiptPairResult({
   comparison,
-  saleKey,
+  saleContext,
   references,
   samples,
   review,
@@ -2021,16 +2077,11 @@ function ReceiptPairResult({
   check,
 }: ReceiptViewProps & {
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
-  saleKey?: string | undefined;
+  saleContext?: SaleContext | undefined;
   references: string[];
   policyLabel: string;
   check: (selection: ReceiptSelection) => void;
 }): ReactElement {
-  const sale = useSyncExternalStore(
-    saleKey ? subscribeToSaleReviews : subscribe,
-    () => findSaleReview(review, saleKey),
-    () => undefined,
-  );
   const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
   if (comparison.kind === 'PAIR_RETRY') {
     return (
@@ -2047,42 +2098,22 @@ function ReceiptPairResult({
       </>
     );
   }
-  const verified =
-    comparison.kind === 'PARTIAL'
-      ? [{ receipt: comparison.receipt, reference: comparison.verified }]
-      : comparison.receipts.map((receipt, index) => ({
-          receipt,
-          reference: comparison.references[index],
-        }));
-  const saleActions = sale && (
-    <>
-      <p>
-        مقایسه با پیشنهادهای تازه، انتخاب فعلی را کنار می‌گذارد. برای شبیه‌سازی جدید باید پیشنهاد را
-        دوباره بررسی و جداگانه تأیید کنید. رسیدهای قبلی تغییر نمی‌کنند.
-      </p>
-      {verified.map(({ receipt, reference }) => {
-        if (!reference) return null;
-        const receiptNumber = number(reference);
-        return (
-          <Button
-            key={reference}
-            type="button"
-            tone="secondary"
-            onClick={() => {
-              if (findSaleReview(review, saleKey) !== sale) return;
-              void sale.refreshOffers({
-                origin: 'REVIEW',
-                previous: displayedTerms(receipt),
-                savedChoice: { references, number: receiptNumber },
-              });
-            }}
-          >
-            مقایسهٔ انتخاب رسید شمارهٔ {receiptNumber} ({samples[receipt.sample]}) با پیشنهادهای
-            تازه
-          </Button>
-        );
-      })}
-    </>
+  const numbered = (receipt: SavedReceipt, reference: string): ReceiptChoice => ({
+    receipt,
+    label: `انتخاب رسید شمارهٔ ${number(reference)}`,
+  });
+  const saleActions = saleContext && (
+    <SaleComparisonActions
+      review={review}
+      saleContext={saleContext}
+      references={references}
+      samples={samples}
+      choices={
+        comparison.kind === 'PARTIAL'
+          ? [numbered(comparison.receipt, comparison.verified)]
+          : ([0, 1] as const).map((i) => numbered(comparison.receipts[i], comparison.references[i]))
+      }
+    />
   );
   if (comparison.kind === 'PARTIAL') {
     const [first, second] = comparison.references;
@@ -2460,12 +2491,14 @@ function KnownReceipt({
   samples,
   refresh,
   renewalHref,
+  saleContext,
   slot,
   references,
   pendingReference = '',
   policyLabel,
   onBack,
 }: ReceiptViewProps & {
+  saleContext?: SaleContext | undefined;
   slot: string;
   references: string[];
   pendingReference?: string;
@@ -2516,13 +2549,24 @@ function KnownReceipt({
         </p>
       )}
       {result && typeof result !== 'string' ? (
-        <ReadOnlyReceipt
-          receipt={result}
-          samples={samples}
-          review={review}
-          refresh={refresh}
-          renewalHref={renewalHref}
-        />
+        <>
+          <ReadOnlyReceipt
+            receipt={result}
+            samples={samples}
+            review={review}
+            refresh={refresh}
+            renewalHref={renewalHref}
+          />
+          {saleContext && !pending && !pendingReference && (
+            <SaleComparisonActions
+              review={review}
+              saleContext={saleContext}
+              references={references}
+              samples={samples}
+              choices={[{ receipt: result, label: 'انتخاب رسید بازیابی‌شده' }]}
+            />
+          )}
+        </>
       ) : (
         <form
           className="flex flex-col items-start gap-2"
@@ -2731,6 +2775,7 @@ function ReceiptHistory({
     );
   }
   const empty = !references.length && !unavailable;
+  const saleContext = !renewal && newSale ? { recoveryKey, quote: newSale } : undefined;
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   if (canEnterReference && enterReference) {
@@ -2739,6 +2784,7 @@ function ReceiptHistory({
       <KnownReceipt
         key={JSON.stringify([historyKey, href])}
         review={review}
+        saleContext={saleContext}
         refresh={refresh}
         renewalHref={href}
         samples={samples}
@@ -2765,7 +2811,7 @@ function ReceiptHistory({
       {comparison && (
         <ReceiptPairResult
           comparison={comparison}
-          saleKey={!renewal && newSale ? recoveryKey : undefined}
+          saleContext={saleContext}
           references={references}
           review={review}
           refresh={refresh}
@@ -2985,7 +3031,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
-  canCompareSale,
+  saleQuote,
   refreshed,
   refreshOffers,
   canRecoverWithoutQuotes,
@@ -3006,7 +3052,7 @@ function OfferReview({
   select,
 }: ReviewProps &
   Selection & {
-    canCompareSale: boolean;
+    saleQuote: Quote | undefined;
     refreshed: RefreshedComparison | undefined;
     refreshOffers: (request: RefreshRequest) => Promise<void>;
     recordedPremium: string | null;
@@ -3028,7 +3074,7 @@ function OfferReview({
   const [invalidated, setInvalidated] = useState(false);
   const { assetId, csrfToken, recoveryKey } = review;
   const canStartComparison =
-    canCompareSale &&
+    saleQuote &&
     !pending &&
     !recovering &&
     !invalidated &&
@@ -3043,14 +3089,14 @@ function OfferReview({
       state.kind === 'UNAVAILABLE');
   useLayoutEffect(() => {
     if (!canStartComparison || !isReference(recoveryKey)) return;
-    const target = { assetId, csrfToken, recoveryKey, refreshOffers };
+    const target = { assetId, csrfToken, recoveryKey, quote: saleQuote, refreshOffers };
     saleReviews.add(target);
     saleReviewListeners.forEach((notify) => notify());
     return () => {
       saleReviews.delete(target);
       saleReviewListeners.forEach((notify) => notify());
     };
-  }, [assetId, csrfToken, recoveryKey, canStartComparison, refreshOffers]);
+  }, [assetId, csrfToken, recoveryKey, saleQuote, canStartComparison, refreshOffers]);
   if (
     invalidated ||
     (state.kind === 'RENEWAL_CHANGED' && state.reference !== saved[0]) ||
@@ -3231,7 +3277,7 @@ function OfferReview({
         {(choosing || reviewed) && refreshed?.previous && (
           <PreviousComparison
             previous={refreshed.previous}
-            receiptNumber={savedChoice?.number}
+            receiptLabel={savedChoice?.label}
             samples={samples}
             result={refreshed.result}
             selected={selected}
