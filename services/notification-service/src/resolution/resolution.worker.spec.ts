@@ -1,5 +1,10 @@
 import { offerPublished } from '../../test/offer-published';
-import { orderCreated, orderFulfilled, orderReceiptConfirmed } from '../../test/order-fulfilled';
+import {
+  orderCompleted,
+  orderCreated,
+  orderFulfilled,
+  orderReceiptConfirmed,
+} from '../../test/order-fulfilled';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
@@ -305,6 +310,7 @@ describe('supplier notice recipients', () => {
     ORDER_CREATED: (supplier: string) => orderCreated('ORG-BUYER', supplier),
     ORDER_RECEIPT_CONFIRMED: (supplier: string) =>
       orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
+    ORDER_COMPLETED: (supplier: string) => orderCompleted(orderFulfilled('ORG-BUYER', supplier)),
   };
 
   function setup(
@@ -312,11 +318,10 @@ describe('supplier notice recipients', () => {
     localRoles: string[],
     failFirst = false,
   ) {
+    const isOrder =
+      name === 'ORDER_CREATED' || name === 'ORDER_RECEIPT_CONFIRMED' || name === 'ORDER_COMPLETED';
     const decision =
-      name === 'OFFER_PUBLISHED' ||
-      name === 'REVIEW_SUBMITTED' ||
-      name === 'ORDER_CREATED' ||
-      name === 'ORDER_RECEIPT_CONFIRMED'
+      name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED' || isOrder
         ? decideIntake(
             receiptEvents[name](affected),
             { topic: 'rasta.marketplace.v1', partition: 0 },
@@ -324,10 +329,7 @@ describe('supplier notice recipients', () => {
           )
         : decideIntake(supplierTransition(name), supplierDelivery, RULES_BY_EVENT);
     if (decision.kind !== 'INTENT') throw new Error('Expected supplier intent');
-    const receipt =
-      name === 'ORDER_CREATED' || name === 'ORDER_RECEIPT_CONFIRMED'
-        ? decision.additional
-        : decision;
+    const receipt = isOrder ? decision.additional : decision;
     if (!receipt) throw new Error('Missing supplier receipt');
     const row = intent(receipt.intent);
     const repo = fakeRepository([row]);
@@ -365,6 +367,7 @@ describe('supplier notice recipients', () => {
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_RECEIPT_CONFIRMED',
+    'ORDER_COMPLETED',
   ] as const;
   it.each(sellerEvents)('retries %s for active sellers in the signed tenant', async (name) => {
     const sellers = ['ORGANIZATION_ADMIN', 'SUPPLIER'];

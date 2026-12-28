@@ -1306,19 +1306,36 @@ export const ORDER_CANCELLED_RULE: NotificationRule<z.infer<typeof orderCancelle
   },
 };
 
-export const ORDER_COMPLETED_RULE: NotificationRule<z.infer<typeof orderCompletedPayload>> = {
+const orderCompletion = {
   ...buyerOrderRule,
-  ruleKey: 'order.completed',
   eventName: 'ORDER_COMPLETED',
   eventVersion: 1,
   payloadSchema: orderCompletedPayload,
+  sourceIdentity: orderSourceIdentity,
   dedupeBucket: () => 'completed',
-  template: {
-    ...orderTemplate,
-    key: 'order.completed.in-app',
-    title: 'سفارش قطعات تکمیل شد',
-    body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
-  },
+} as const;
+
+const orderCompletionTemplate = {
+  ...orderTemplate,
+  title: 'سفارش قطعات تکمیل شد',
+  body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+} as const;
+
+export const ORDER_COMPLETED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderCompletedPayload>
+> = {
+  ...orderCompletion,
+  ...supplierReceipt,
+  ruleKey: 'order.completed-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: { ...orderCompletionTemplate, key: 'order.completed-supplier.in-app' },
+};
+
+export const ORDER_COMPLETED_RULE: NotificationRule<z.infer<typeof orderCompletedPayload>> = {
+  ...orderCompletion,
+  ruleKey: 'order.completed',
+  additionalRecipient: ORDER_COMPLETED_SUPPLIER_RULE,
+  template: { ...orderCompletionTemplate, key: 'order.completed.in-app' },
 };
 
 export const REVIEW_SUBMITTED_RULE: NotificationRule<z.infer<typeof reviewSubmittedPayload>> = {
