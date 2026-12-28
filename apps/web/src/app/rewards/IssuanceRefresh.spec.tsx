@@ -1,9 +1,10 @@
 import { Readable } from 'node:stream';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { Suspense, use, useEffect, useState } from 'react';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type { IssuanceNavigation } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
@@ -41,7 +42,10 @@ const mockReplace = jest.fn<void, [string, { scroll: boolean }]>();
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: mockRefresh, replace: mockReplace }),
 }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -109,6 +113,9 @@ function revocationsRegion(): HTMLElement {
 }
 
 const openRevocations = { name: 'نمایش ابطال‌ها بدون شناسهٔ صدور' };
+const previousRevocations = { name: 'صفحهٔ قبلی ابطال‌ها' };
+const nextRevocations = { name: 'صفحهٔ بعدی ابطال‌ها' };
+const retryRevocations = { name: 'دریافت دوبارهٔ فهرست ابطال‌ها' };
 const recheckFirst = { name: 'بررسی دوبارهٔ ابطال ۱' };
 
 it('discovers pre-award revocations without grants or a reference and privately retries the outcome', async () => {
@@ -180,6 +187,108 @@ it('shows an authoritative compensated award separately when a listed revocation
   ]);
 });
 
+it('rereads the preceding sealed page after a failed third page without restoring private rows', async () => {
+  render(await page(empty));
+  const list = within(revocationsRegion());
+  const middle = firstRevocations.revocations.map((row) => ({
+    ...row,
+    issuanceId: row.issuanceId + '-middle',
+  }));
+  const nextCursor = middle.at(-1)!.issuanceId;
+  let finish!: (response: Response) => void;
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(firstRevocations))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', revocations: middle, nextCursor }))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+  fireEvent.click(list.getByRole('button', openRevocations));
+  fireEvent.click(await list.findByRole('button', nextRevocations));
+  const firstOnSecond = { name: 'بررسی دوبارهٔ ابطال ۲۶' };
+  expect(await list.findByRole('button', firstOnSecond)).toBeVisible();
+  fireEvent.click(list.getByRole('button', nextRevocations));
+  expect(await list.findByRole('alert')).toHaveTextContent('دریافت فهرست ابطال‌ها ممکن نشد');
+  expect(list.queryByRole('list', { hidden: true })).toBeNull();
+  expect(list.getByRole('button', retryRevocations)).toBeVisible();
+  await act(async () => {
+    fireEvent.click(list.getByRole('button', previousRevocations));
+  });
+  expect(list.getByRole('status')).toHaveTextContent('در حال دریافت فهرست ابطال‌ها');
+  expect(list.queryByRole('list', { hidden: true })).toBeNull();
+  expect(list.queryByRole('button', { hidden: true })).toBeNull();
+  await act(async () => {
+    finish(json(lastRevocations));
+  });
+  expect(list.getByRole('status')).toHaveTextContent('صفحهٔ ۲');
+  expect(list.getAllByRole('listitem')).toHaveLength(1);
+  expect(list.getByRole('button', firstOnSecond)).toBeVisible();
+  expect(list.queryByRole('button', nextRevocations)).toBeNull();
+  expect(revocationsRegion().innerHTML).not.toContain('private-pre-award');
+  const second = revocationsUrl + '&cursor=' + firstRevocations.nextCursor;
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    revocationsUrl,
+    second,
+    revocationsUrl + '&cursor=' + nextCursor,
+    second,
+  ]);
+});
+
+it('keeps private rows hidden when returning from a malformed continuation is refused', async () => {
+  render(await page(empty));
+  const list = within(revocationsRegion());
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json(firstRevocations))
+    .mockResolvedValueOnce(json(firstRevocations))
+    .mockResolvedValueOnce(json(firstRevocations, { status: 403 }));
+  fireEvent.click(list.getByRole('button', openRevocations));
+  fireEvent.click(await list.findByRole('button', nextRevocations));
+  expect(await list.findByRole('alert')).toHaveTextContent('پاسخ فهرست ابطال‌ها معتبر نبود');
+  expect(list.queryByRole('list', { hidden: true })).toBeNull();
+  fireEvent.click(list.getByRole('button', previousRevocations));
+  expect(await list.findByRole('alert')).toHaveTextContent('دسترسی به فهرست ابطال‌ها تأیید نشد');
+  expect(list.queryByRole('list', { hidden: true })).toBeNull();
+  expect(list.queryByRole('button', { hidden: true })).toBeNull();
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    revocationsUrl,
+    revocationsUrl + '&cursor=' + firstRevocations.nextCursor,
+    revocationsUrl,
+  ]);
+});
+
+it.each(['NO_SESSION', 'NO_ORGANIZATION'] as const)(
+  'allows recovery during a session outage but discards the list on %s',
+  async (reason) => {
+    render(await page(empty));
+    const list = within(revocationsRegion());
+    gateway.mockResolvedValueOnce(json(firstRevocations));
+    fireEvent.click(list.getByRole('button', openRevocations));
+    const next = await list.findByRole('button', nextRevocations);
+    gateway.mockClear();
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest
+      .mocked(missingSessionReason)
+      .mockResolvedValueOnce('SESSION_UNAVAILABLE')
+      .mockResolvedValueOnce(reason);
+    fireEvent.click(next);
+    expect(await list.findByRole('alert')).toHaveTextContent(
+      SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE,
+    );
+    expect(list.queryByRole('list', { hidden: true })).toBeNull();
+    expect(list.getByRole('button', retryRevocations)).toBeVisible();
+    fireEvent.click(list.getByRole('button', previousRevocations));
+    expect(await list.findByRole('alert')).toHaveTextContent(SESSION_REFUSAL_MESSAGES[reason]);
+    expect(list.queryByRole('list', { hidden: true })).toBeNull();
+    expect(list.queryByRole('button', { hidden: true })).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
 it('retries the same private page, rereads previous rows and preserves the grant and compensation totals', async () => {
   render(await page(fixture, member(), 200, 'all'));
   const list = within(revocationsRegion());
@@ -194,22 +303,26 @@ it('retries the same private page, rereads previous rows and preserves the grant
     .mockResolvedValueOnce(json({}, { status: 400 }))
     .mockResolvedValueOnce(json({ source: 'FIXTURE', revocations: [] }));
   fireEvent.click(list.getByRole('button', openRevocations));
-  const next = { name: 'صفحهٔ بعدی ابطال‌ها' };
-  fireEvent.click(await list.findByRole('button', next));
+  fireEvent.click(await list.findByRole('button', nextRevocations));
   expect(await list.findByRole('alert')).toHaveTextContent('دریافت فهرست ابطال‌ها ممکن نشد');
   expect(list.queryByRole('listitem')).toBeNull();
-  fireEvent.click(list.getByRole('button', { name: 'دریافت دوبارهٔ فهرست ابطال‌ها' }));
+  expect(list.getByRole('button', previousRevocations)).toBeVisible();
+  fireEvent.click(list.getByRole('button', retryRevocations));
   expect(await list.findByRole('button', { name: 'بررسی دوبارهٔ ابطال ۲۶' })).toBeVisible();
   expect(list.getByRole('status')).toHaveTextContent('صفحهٔ ۲');
-  expect(list.queryByRole('button', next)).toBeNull();
-  fireEvent.click(list.getByRole('button', { name: 'صفحهٔ قبلی ابطال‌ها' }));
+  expect(list.queryByRole('button', nextRevocations)).toBeNull();
+  fireEvent.click(list.getByRole('button', previousRevocations));
   expect(await list.findByRole('button', recheckFirst)).toBeVisible();
   expect(list.getAllByRole('listitem')).toHaveLength(25);
   expect(revocationsRegion().innerHTML).not.toMatch(/private-pre-award|−۲٬۰۰۱|۱۲٬۳۴۵/);
-  fireEvent.click(list.getByRole('button', next));
+  fireEvent.click(list.getByRole('button', nextRevocations));
   expect(await list.findByRole('alert')).toHaveTextContent('دیگر معتبر نیست');
+  expect(list.queryByRole('list', { hidden: true })).toBeNull();
+  expect(list.queryByRole('button', previousRevocations)).toBeNull();
+  expect(list.queryByRole('button', retryRevocations)).toBeNull();
   fireEvent.click(list.getByRole('button', { name: 'صفحهٔ اول ابطال‌ها' }));
   expect(await list.findByText(/برای شما ابطالی پیش از ثبت امتیاز/)).toBeVisible();
+  expect(list.queryByRole('button', previousRevocations)).toBeNull();
   expect(issuanceRegion()).toHaveTextContent(totals);
   expect(changedAwards()).toBeNull();
   const after = revocationsUrl + '&cursor=' + firstRevocations.nextCursor;

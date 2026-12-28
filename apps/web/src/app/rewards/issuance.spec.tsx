@@ -922,6 +922,48 @@ describe('personal pre-award revocation pages', () => {
     expectOutcomes(session, [row.issuanceId]);
   });
 
+  it('retries the same sealed position and rereads the first page when the owner rejects it as stale', async () => {
+    const { nextPage } = await firstPage();
+    const continuation = formFor(session, nextPage);
+    gateway
+      .mockResolvedValueOnce(Response.json(lastRevocations, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(lastRevocations, { status: 400 }))
+      .mockResolvedValueOnce(Response.json(lastRevocations));
+
+    expect(await submitIssuanceRevocations(continuation)).toStrictEqual({ kind: 'unavailable' });
+    expect(await submitIssuanceRevocations(continuation)).toStrictEqual({ kind: 'stale' });
+    expect(await submitIssuanceRevocations(formFor())).toStrictEqual({
+      kind: 'found',
+      revocations: [{ recheckRef: expect.any(String) }],
+    });
+    const after = revocationsUrl + '&cursor=' + firstRevocations.nextCursor;
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      revocationsUrl,
+      after,
+      after,
+      revocationsUrl,
+    ]);
+  });
+
+  it('refuses recovery without exposing previous rows when the owner denies access or the tenant changes', async () => {
+    const previous = formFor();
+    const { nextPage } = await firstPage();
+    gateway
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(firstRevocations, { status: 403 }));
+    expect(await submitIssuanceRevocations(formFor(session, nextPage))).toStrictEqual({
+      kind: 'unavailable',
+    });
+    expect(await submitIssuanceRevocations(previous)).toStrictEqual({ kind: 'forbidden' });
+    jest.mocked(currentSession).mockResolvedValue(member('ORG-B'));
+    expect(await submitIssuanceRevocations(previous)).toStrictEqual({ kind: 'forbidden' });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      revocationsUrl,
+      revocationsUrl + '&cursor=' + firstRevocations.nextCursor,
+      revocationsUrl,
+    ]);
+  });
+
   it('refuses another tenant, actor or login even with valid new form credentials and identical subject', async () => {
     const { nextPage, ref } = await firstPage();
     const original = formFor();
