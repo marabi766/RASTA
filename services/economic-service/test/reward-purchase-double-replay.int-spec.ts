@@ -172,7 +172,7 @@ async function seedGrant(tx: ExtendedPrismaClient, sourceReference = orderId): P
   expect(original).toMatchObject({ points, creditAmountMinor: 0n, monetised: false });
   await tx.rewardBalance.update({
     where: { organizationId_userId: member },
-    data: { totalPoints: points },
+    data: { totalPoints: { increment: points } },
   });
   return original;
 }
@@ -196,7 +196,13 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
         if (key !== 'client') return Reflect.get(target, key, receiver);
         return {
           $queryRaw: tx.$queryRaw.bind(tx),
-          $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+          $transaction: (
+            read: (client: typeof tx) => Promise<unknown>,
+            options: { isolationLevel: string },
+          ) => {
+            expect(options.isolationLevel).toBe('RepeatableRead');
+            return read(tx);
+          },
         };
       },
     });
@@ -207,7 +213,12 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
     }).rewards;
   }
 
-  it('replays a mixed order lookup on owned durable grants and evaluations without writes', async () => {
+  // The settlement can already be reversed before rewards have been offset.
+  // The offset takes a read-committed guard (FU-268). Run the same lookups on
+  // both sides of that transition, keeping all temporary evidence local.
+  async function replayMixedLookup(
+    isolationLevel: 'ReadCommitted' | 'RepeatableRead',
+  ): Promise<void> {
     const rollback = new Error('rollback mixed purchase lookup');
     await expect(
       runWithContext(caller(buyer), () =>
@@ -249,17 +260,19 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
               return { evaluatedAt: pending.evaluatedAt, evaluationRef: pending.evaluationRef };
             };
             await reserve(orderId, member, points);
-            const compensatedKey = await pendingKey();
-            const compensated = await seedGrant(tx);
+            const reversedKey = await pendingKey();
+            const reversed = await seedGrant(tx);
             const journalId = id('JRN');
             await seedRefundJournal(tx, journalId);
             await seedRefundCase(tx, journalId);
-            await expect(
-              rewards.reconcilePurchaseReversalInTransaction(tx, {
-                organizationId: buyer,
-                reversalId,
-              }),
-            ).resolves.toBe('COMPENSATED');
+            if (isolationLevel === 'ReadCommitted') {
+              await expect(
+                rewards.reconcilePurchaseReversalInTransaction(tx, {
+                  organizationId: buyer,
+                  reversalId,
+                }),
+              ).resolves.toBe('COMPENSATED');
+            }
 
             const postedId = id('ORD');
             const reservedId = id('ORD');
@@ -273,6 +286,7 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             const posted = await seedGrant(tx, postedId);
             await reserve(reservedId, member, remainder);
             const reservedKey = await pendingKey();
+            const expectedBalance = isolationLevel === 'ReadCommitted' ? points : 2 * points;
             await reserve(foreignId, stranger, 0);
             await reserve(peerId, peer, 0);
             const orderIds = [reservedId, foreignId, orderId, peerId, postedId];
@@ -285,7 +299,7 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             const evaluations = [
               postedKey,
               { ...reservedKey, evaluationRef: '0'.repeat(64) },
-              compensatedKey,
+              reversedKey,
               { ...postedKey, evaluatedAt: '2000-01-01T00:00:00.000Z' },
               reservedKey,
             ];
@@ -297,13 +311,13 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             const balance = () =>
               tx.rewardBalance.findUnique({ where: { organizationId_userId: member } });
             const saved = await balance();
-            expect(saved).toMatchObject({ totalPoints: points });
+            expect(saved).toMatchObject({ totalPoints: expectedBalance });
             const recover = () =>
-              asActor(actor, () => rewards.myPurchaseDetails([posted.id, compensated.id], true));
+              asActor(actor, () => rewards.myPurchaseDetails([posted.id, reversed.id], true));
             const batch = await recover();
             const detail = {
               ...member,
-              totalPoints: points,
+              totalPoints: expectedBalance,
               grossPoints: points,
               outstandingPoints: 0,
             };
@@ -316,11 +330,11 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                   detail: { ...detail, grants: [{ id: posted.id, reservedPoints: points }] },
                 },
                 {
-                  grantId: compensated.id,
+                  grantId: reversed.id,
                   detail: {
                     ...detail,
                     reversal: applied,
-                    grants: [{ id: compensated.id, reservedPoints: points }],
+                    grants: [{ id: reversed.id, reservedPoints: points }],
                   },
                 },
               ],
@@ -341,17 +355,17 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                   },
                   miss,
                   {
-                    grantId: compensated.id,
+                    grantId: reversed.id,
                     reversal: { status: 'APPLIED', hasPendingCase: false },
                   },
                   miss,
                   { grantId: posted.id },
                 ],
               });
-              const [unpostedItem, , compensatedItem, , postedItem] = byOrder.items;
+              const [unpostedItem, , reversedItem, , postedItem] = byOrder.items;
               expect(await readEvaluations(member, includePoints)).toStrictEqual({
                 ...member,
-                items: [postedItem, miss, compensatedItem, miss, unpostedItem],
+                items: [postedItem, miss, reversedItem, miss, unpostedItem],
               });
             }
             for (const other of [stranger, peer]) {
@@ -374,13 +388,20 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
               items: [miss, miss, miss, noRule, miss],
             });
             expect(await writes(tx)).toBe(before);
+            expect(await balance()).toStrictEqual(saved);
             throw rollback;
           },
-          { isolationLevel: 'RepeatableRead' },
+          { isolationLevel },
         ),
       ),
     ).rejects.toBe(rollback);
-  });
+  }
+
+  it('replays a mixed order lookup before compensation in a repeatable snapshot', () =>
+    replayMixedLookup('RepeatableRead'));
+
+  it('replays a mixed order lookup on owned durable grants and evaluations without writes', () =>
+    replayMixedLookup('ReadCommitted'));
 
   it.each([
     'missing reservation',
