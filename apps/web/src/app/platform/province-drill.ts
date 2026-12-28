@@ -101,9 +101,11 @@ const report = z.object({
 
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
+type PinCheck = (expected: string) => PinComparison;
 export type MatchedDrill = {
   kind: 'planned' | 'misrouted' | 'exposed' | '503';
-  comparePreviousPin: (expected: string) => PinComparison;
+  comparePreviousPin: PinCheck;
+  compareCandidatePin: PinCheck;
 };
 export type DrillInspection =
   | MatchedDrill
@@ -115,8 +117,8 @@ export type DrillInspection =
     };
 export type Evidence = DrillInspection['kind'];
 
-// Keep the report's pin out of the view. A revision can identify several builds.
-function previousPinCheck(pin: string): MatchedDrill['comparePreviousPin'] {
+// Keep both report pins out of the view. A revision can identify several builds.
+function pinCheck(pin: string): PinCheck {
   return (expected) => {
     if (!sha256.safeParse(expected).success) return 'invalid';
     return expected === pin ? 'match' : 'mismatch';
@@ -192,12 +194,15 @@ export function inspectDrillDetails(
     const missingOwners = missingTransactionOwners(services);
     if (missing.length || missingOwners.length)
       return { kind: 'incomplete', missing, missingOwners };
-    const comparePreviousPin = previousPinCheck(recovery.pin);
-    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', comparePreviousPin };
-    if (!('failedRoute' in province)) return { kind: 'planned', comparePreviousPin };
+    const checks = {
+      comparePreviousPin: pinCheck(recovery.pin),
+      compareCandidatePin: pinCheck(candidate.pin),
+    };
+    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', ...checks };
+    if (!('failedRoute' in province)) return { kind: 'planned', ...checks };
     return {
       kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted',
-      comparePreviousPin,
+      ...checks,
     };
   } catch {
     return unverified;

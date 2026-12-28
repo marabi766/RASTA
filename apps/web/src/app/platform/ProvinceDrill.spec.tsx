@@ -90,7 +90,7 @@ it.each([
   { kind: 'exposed', evidence: exposed },
   { kind: '503', evidence: unhealthy },
   { kind: 'planned', evidence: planned },
-])('compares only the previous pin for a verified $kind drill', ({ evidence, kind }) => {
+])('compares each pin only with its own build for a verified $kind drill', ({ evidence, kind }) => {
   const result = inspectDrillDetails(writeReport(evidence), hash(manifest), source, services);
   expect(result.kind).toBe(kind);
   if (!('comparePreviousPin' in result)) throw new Error('Missing previous build comparison');
@@ -98,35 +98,50 @@ it.each([
   expect(result.comparePreviousPin(candidate.pin)).toBe('mismatch');
   expect(result.comparePreviousPin(hash('same revision, different artifact'))).toBe('mismatch');
   expect(result.comparePreviousPin(revision)).toBe('invalid');
+  expect(result.compareCandidatePin(candidate.pin)).toBe('match');
+  expect(result.compareCandidatePin(previous.pin)).toBe('mismatch');
+  expect(result.compareCandidatePin(hash('same revision, different artifact'))).toBe('mismatch');
+  for (const invalid of [
+    revision,
+    candidate.pin.toUpperCase(),
+    candidate.pin.slice(1),
+    candidate.pin + '0',
+    ' ' + candidate.pin,
+    candidate.pin + '\n',
+  ]) {
+    expect(result.compareCandidatePin(invalid)).toBe('invalid');
+  }
   expect(JSON.stringify(result)).not.toContain(recovery.pin);
+  expect(JSON.stringify(result)).not.toContain(candidate.pin);
 });
 
 it.each([
   { kind: 'rejection', evidence: province },
   { kind: 'planned rollback', evidence: planned },
-])(
-  'withholds the pin check for a $kind until the exact manifest, profile, cleanup and restore lists pass',
-  ({ evidence }) => {
-    const text = writeReport(evidence);
-    const inspect = (raw: string, digest = hash(manifest), profile = source) =>
-      inspectDrillDetails(raw, digest, profile, services);
-    for (const result of [
-      inspect(text, hash(manifest.trimEnd())),
-      inspect(text, hash(manifest), hash('other profile')),
-      inspect(JSON.stringify({ ...report, province: evidence, cleanup: { passed: false } })),
-      inspect(writeReport({ ...evidence, databases: [] })),
-      inspect(writeReport({ ...evidence, recovery: { ...evidence.recovery, databases: [] } })),
-      inspect(
-        writeReport({
-          ...evidence,
-          restartRecommendation: { ...restartRecommendation, requiredRestores: [] },
-        }),
-      ),
-    ]) {
-      expect(result).not.toHaveProperty('comparePreviousPin');
-    }
-  },
-);
+])('withholds both pin checks for a $kind until all evidence passes', ({ evidence }) => {
+  const text = writeReport(evidence);
+  const inspect = (raw: string, digest = hash(manifest), profile = source) =>
+    inspectDrillDetails(raw, digest, profile, services);
+  for (const result of [
+    inspect(text, hash(manifest.trimEnd())),
+    inspect(text, hash(manifest), hash('other profile')),
+    inspect(text.replace(previous.pin, revision)),
+    inspect(text.replace(candidate.pin, candidate.pin.toUpperCase())),
+    inspect(text.replace(candidate.pin, previous.pin)),
+    inspect(JSON.stringify({ ...report, province: evidence, cleanup: { passed: false } })),
+    inspect(writeReport({ ...evidence, databases: [] })),
+    inspect(writeReport({ ...evidence, recovery: { ...evidence.recovery, databases: [] } })),
+    inspect(
+      writeReport({
+        ...evidence,
+        restartRecommendation: { ...restartRecommendation, requiredRestores: [] },
+      }),
+    ),
+  ]) {
+    expect(result).not.toHaveProperty('comparePreviousPin');
+    expect(result).not.toHaveProperty('compareCandidatePin');
+  }
+});
 
 it('checks the restored build against the active profile and distinguishes the rejected build', () => {
   expect(check(raw)).toBe('misrouted');
@@ -342,7 +357,11 @@ const reportLabel = 'انتخاب گزارش تمرین';
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
 const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
 const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
+const replacedPin = 'شناسهٔ مورد انتظار ساخت جایگزین‌شده';
+const rejectedPin = 'شناسهٔ مورد انتظار ساخت ردشده';
 const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
+const replacedMatched = /شناسهٔ ساخت جایگزین‌شده با شناسهٔ مورد انتظار هم‌خوان است/;
+const rejectedMatched = /شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/;
 
 function open() {
   const view = render(<ProvinceBackup source={source} services={services} />);
@@ -376,6 +395,10 @@ it.each([
     );
     expect(outcome).not.toHaveTextContent(/پاداش/);
     expect(screen.getByText(/بازیابی واقعی پایگاه داده را تأیید نمی‌کند/)).toBeVisible();
+    expect(screen.queryByLabelText(replacedPin)).toBeNull();
+    fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
+    expect(screen.getByText(rejectedMatched)).toBeVisible();
+    expect(screen.getByLabelText(expectedPin)).toHaveValue('');
     for (const secret of [
       report.temporary,
       report.recoveryId,
@@ -392,10 +415,12 @@ it.each([
     );
     expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
     expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
+    expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+    expect(screen.queryByText(rejectedMatched)).toBeNull();
   },
 );
 
-it('distinguishes a planned rollback from rejection and compares only the previous build', async () => {
+it('distinguishes a planned rollback from rejection and checks the replaced build independently', async () => {
   const { input, container } = open();
   select(input, file(manifest));
   const picker = await screen.findByLabelText(reportLabel);
@@ -404,6 +429,14 @@ it('distinguishes a planned rollback from rejection and compares only the previo
   expect(outcome).toHaveTextContent(/طبق گزارش تمرین، ساخت پیشنهادی بررسی سلامت را گذراند/);
   expect(outcome).toHaveTextContent(/ساخت قبلی بازگردانده شد/);
   expect(outcome).not.toHaveTextContent(/رد شد|خطای مسیر|۵۰۳|انبارها/);
+  expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+  expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+  const replaced = screen.getByRole('textbox', { name: replacedPin });
+  expect(replaced).toHaveAttribute('dir', 'ltr');
+  expect(replaced).toHaveAttribute('autocomplete', 'off');
+  expect(replaced).toHaveValue('');
+  fireEvent.change(replaced, { target: { value: candidate.pin } });
+  expect(screen.getByText(replacedMatched)).toHaveTextContent(/تمرین آفلاین/);
   expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
   for (const value of [
     previous.pin,
@@ -423,33 +456,122 @@ it('distinguishes a planned rollback from rejection and compares only the previo
   expect(screen.getByRole('alert')).toHaveTextContent(/با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/);
   expect(screen.queryByText(plannedRollback)).toBeNull();
   expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.getByText(replacedMatched)).toBeVisible();
 
   select(picker, file(raw));
   expect(await screen.findByText(matching)).toBeVisible();
   expect(screen.queryByText(plannedRollback)).toBeNull();
   expect(screen.getByLabelText(expectedPin)).toHaveValue('');
+  expect(screen.queryByLabelText(replacedPin)).toBeNull();
+  expect(screen.queryByText(replacedMatched)).toBeNull();
+  expect(screen.getByLabelText(rejectedPin)).toHaveValue('');
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
-it('withholds the outcome and pin field for mixed evidence or a different manifest', async () => {
+it.each([
+  { evidence: planned, label: replacedPin, matched: replacedMatched, outcome: plannedRollback },
+  { evidence: province, label: rejectedPin, matched: rejectedMatched, outcome: matching },
+])(
+  'rejects swapped, mismatched and malformed pins independently for $label',
+  async ({ evidence, label, matched, outcome }) => {
+    const { input, container } = open();
+    select(input, file(manifest));
+    select(await screen.findByLabelText(reportLabel), file(writeReport(evidence)));
+    const proposed = await screen.findByLabelText(label);
+    const restored = screen.getByLabelText(expectedPin);
+    fireEvent.change(restored, { target: { value: candidate.pin } });
+    fireEvent.change(proposed, { target: { value: previous.pin } });
+    expect(screen.getAllByRole('alert')).toHaveLength(2);
+    expect(restored).toHaveAccessibleDescription(/با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/);
+    expect(proposed).toHaveAccessibleDescription(
+      /با شناسهٔ ساخت (جایگزین‌شده|ردشده) در گزارش هم‌خوان نیست/,
+    );
+    expect(screen.queryByText(outcome)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(matched)).toBeNull();
+
+    fireEvent.change(restored, { target: { value: previous.pin } });
+    const unexpected = hash('another candidate');
+    fireEvent.change(proposed, { target: { value: unexpected } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+    expect(screen.getByText(pinMatched)).toBeVisible();
+    expect(screen.queryByText(outcome)).toBeNull();
+    expect(container.innerHTML).not.toContain(unexpected);
+    fireEvent.change(proposed, { target: { value: candidate.pin } });
+    expect(screen.getByText(matched)).toBeVisible();
+    expect(screen.getByText(pinMatched)).toBeVisible();
+    expect(screen.getByText(outcome)).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(container.innerHTML).not.toContain(candidate.pin);
+    expect(container.innerHTML).not.toContain(previous.pin);
+
+    for (const value of [revision, candidate.pin.toUpperCase(), candidate.pin + '0']) {
+      fireEvent.change(proposed, { target: { value } });
+      expect(proposed).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByRole('alert')).toHaveTextContent(/دقیقاً ۶۴ نویسه/);
+      expect(screen.queryByText(matched)).toBeNull();
+      expect(screen.getByText(pinMatched)).toBeVisible();
+      expect(screen.queryByText(outcome)).toBeNull();
+      expect(container.innerHTML).not.toContain(value);
+    }
+    fireEvent.change(proposed, { target: { value: '' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(/شناسهٔ ساخت (جایگزین‌شده|ردشده) هنوز بررسی نشده است/)).toBeVisible();
+    expect(screen.getByText(pinMatched)).toBeVisible();
+  },
+);
+
+it('clears both checks when another report rejects a different build of the same revision', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  select(picker, file(raw));
+  fireEvent.change(await screen.findByLabelText(rejectedPin), { target: { value: candidate.pin } });
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
+  expect(screen.getByText(pinMatched)).toBeVisible();
+
+  const rebuilt = { ...candidate, pin: hash('rebuilt candidate') };
+  select(picker, file(withProvince({ recovery: { ...recovery, rejected: rebuilt } })));
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  const next = await screen.findByLabelText(rejectedPin);
+  expect(next).toHaveValue('');
+  expect(screen.getByLabelText(expectedPin)).toHaveValue('');
+  fireEvent.change(next, { target: { value: candidate.pin } });
+  expect(screen.getByRole('alert')).toHaveTextContent(/با شناسهٔ ساخت ردشده در گزارش هم‌خوان نیست/);
+  fireEvent.change(next, { target: { value: rebuilt.pin } });
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  select(input, file(manifest.trimEnd()));
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+});
+
+it('withholds the outcome and pin fields for mixed evidence or a different manifest', async () => {
   const { input } = open();
   select(input, file(manifest));
   const picker = await screen.findByLabelText(reportLabel);
   select(picker, file(writeReport(planned)));
   await screen.findByText(plannedRollback);
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+  fireEvent.change(screen.getByLabelText(replacedPin), { target: { value: candidate.pin } });
   expect(screen.getByText(pinMatched)).toBeVisible();
+  expect(screen.getByText(replacedMatched)).toBeVisible();
   select(picker, file(writeReport({ ...planned, recovery: mixed })));
   expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
   expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
   expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.queryByLabelText(replacedPin)).toBeNull();
+  expect(screen.queryByText(replacedMatched)).toBeNull();
 
   select(input, file(manifest.trimEnd()));
   select(await screen.findByLabelText(reportLabel), file(writeReport(planned)));
   expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
   expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  expect(screen.queryByLabelText(replacedPin)).toBeNull();
 });
 
 it('binds to the exact original bytes, alone or with a restore list, without disclosing file data', async () => {
@@ -509,7 +631,9 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   select(picker, file(raw));
   await screen.findByText(matching);
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
+  fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
   expect(screen.getByText(pinMatched)).toBeVisible();
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
   let resolve!: (value: string) => void;
   const slow = {
     size: raw.length,
@@ -522,11 +646,14 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   expect(screen.queryByText(matching)).toBeNull();
   expect(screen.queryByText(pinMatched)).toBeNull();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.queryByLabelText(rejectedPin)).toBeNull();
   select(picker, file(withProvince({ databases: [] })));
   await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
   await act(async () => resolve(raw));
   expect(screen.getByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeVisible();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  expect(screen.queryByLabelText(rejectedPin)).toBeNull();
   select(picker, slow);
   fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
   await act(async () => resolve(raw));
@@ -537,10 +664,14 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   select(next, file(raw));
   await screen.findByText(matching);
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
+  fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
   expect(screen.getByText(pinMatched)).toBeVisible();
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
   rerender(<ProvinceBackup source={hash('new profile')} services={services} />);
   expect(screen.queryByText(pinMatched)).toBeNull();
   expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.queryByLabelText(rejectedPin)).toBeNull();
   expect(screen.queryByText(matching)).toBeNull();
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
 });
