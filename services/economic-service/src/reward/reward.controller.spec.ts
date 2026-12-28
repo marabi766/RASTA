@@ -60,6 +60,7 @@ import {
 import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
 import {
+  type PersonalPurchaseBreakdown,
   purchaseHistoryDefaultLimit,
   PurchasePostingSimulation,
 } from './purchase-posting-simulation';
@@ -1619,6 +1620,74 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
+  it('links equal awards to their own offsets on opt-in without changing the default breakdown', async () => {
+    const rules = [ruleId, `RWR_${'2'.repeat(26)}`];
+    simulation = purchaseSimulation(
+      rules.map((id) => ({ ruleId: id, points: 5, periodKey: '2026-03' })),
+    );
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-breakdown-links',
+    });
+    expect(await runWithContext(principal, () => simulation.simulate(scope))).toBe(10);
+    const owner = harness.api('buyer');
+    const linked = () =>
+      owner
+        .post(purchaseBreakdown)
+        .send({ orderId, includeLineRefs: true })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+    const opening = await linked();
+    const award = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
+    const totals = { originalPoints: '10', compensationPoints: '0', netPoints: '10' };
+    const expected = { ...award, lineRef: expect.stringMatching(/^[a-f0-9]{64}$/) };
+    expect(opening.body).toStrictEqual({
+      source: 'FIXTURE',
+      statement: { ...totals, lines: [expected, expected] },
+    });
+    const { statement }: { statement: PersonalPurchaseBreakdown } = opening.body;
+    const refs = statement.lines.map((line) => line.lineRef);
+    expect(new Set(refs).size).toBe(2);
+    for (const body of [{ orderId }, { orderId, includeLineRefs: false }]) {
+      await owner
+        .post(purchaseBreakdown)
+        .send(body)
+        .expect(200, {
+          source: 'FIXTURE',
+          statement: { ...totals, lines: [award, award] },
+        });
+    }
+    expect(query).not.toHaveBeenCalled();
+    await runWithContext(principal, () =>
+      compensateAndReplay(
+        orderId,
+        `SRV_${'3'.repeat(26)}`,
+        rules.map((id) => ({ ruleId: id, reservedPoints: 5 })).reverse(),
+      ),
+    );
+    query.mockClear();
+    expect((await linked()).body).toStrictEqual({
+      source: 'FIXTURE',
+      statement: {
+        originalPoints: '10',
+        compensationPoints: '-10',
+        netPoints: '0',
+        lines: refs.map((lineRef) => ({
+          lineRef,
+          originalPoints: '5',
+          compensationPoints: '-5',
+          netPoints: '0',
+        })),
+      },
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it('only discloses fixture totals to the buyer and gives peers and foreign tenants the same miss', async () => {
     harness = await start(enabled, RewardService, undefined, simulation);
     const principal = createSystemContext({
@@ -1698,6 +1767,12 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
         .send({ orderId })
         .expect('Cache-Control', 'private, no-store')
         .expect(200, missing);
+      await harness
+        .api(actor)
+        .post(purchaseBreakdown)
+        .send({ orderId, includeLineRefs: true })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, missing);
     }
     await harness
       .api('buyer')
@@ -1708,6 +1783,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       .api('buyer')
       .post(purchaseBreakdown)
       .send({ orderId: 'ORD_00000000000000000000000002' })
+      .expect(200, missing);
+    await harness
+      .api('buyer')
+      .post(purchaseBreakdown)
+      .send({ orderId: 'ORD_00000000000000000000000002', includeLineRefs: true })
       .expect(200, missing);
     expect(query).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();
@@ -1757,6 +1837,10 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       .post(purchaseBreakdown)
       .send({ orderId })
       .expect(401);
+    await request(harness.app.getHttpServer())
+      .post(purchaseBreakdown)
+      .send({ orderId, includeLineRefs: true })
+      .expect(401);
     for (const actor of ['no-id', 'supplier', 'auditor']) {
       await harness.api(actor).post(path).send({ orderId }).expect(403);
       await harness
@@ -1765,6 +1849,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
         .send({ orderIds: [orderId] })
         .expect(403);
       await harness.api(actor).post(purchaseBreakdown).send({ orderId }).expect(403);
+      await harness
+        .api(actor)
+        .post(purchaseBreakdown)
+        .send({ orderId, includeLineRefs: true })
+        .expect(403);
     }
     const buyer = harness.api('buyer');
     for (const body of [
@@ -1780,6 +1869,23 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
       await buyer.post(path).send(body).expect(400);
       await buyer.post(purchaseBreakdown).send(body).expect(400);
     }
+    for (const includeLineRefs of ['true', 1, null, [true]]) {
+      await buyer.post(purchaseBreakdown).send({ orderId, includeLineRefs }).expect(400);
+    }
+    await buyer.post(path).send({ orderId, includeLineRefs: true }).expect(400);
+    await buyer
+      .post(purchaseBreakdown)
+      .query({ includeLineRefs: true })
+      .send({ orderId })
+      .expect(400);
+    await buyer
+      .post(purchaseBreakdown)
+      .send({ ...scope, includeLineRefs: true })
+      .expect(400);
+    await buyer
+      .post(purchaseBreakdown)
+      .send({ orderId, includeLineRefs: true, lineRef: 'a'.repeat(64) })
+      .expect(400);
     await buyer.post(path).query({ userId: scope.userId }).send({ orderId }).expect(400);
     await buyer
       .post(purchaseBreakdown)

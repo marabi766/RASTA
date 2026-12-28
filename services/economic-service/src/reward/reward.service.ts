@@ -1447,8 +1447,8 @@ export class RewardService {
     return orderIds.map((orderId) => ({ orderId, statement: purchases.myStatement(orderId) }));
   }
 
-  myPurchaseBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
-    return this.personalFixture('parts').myBreakdown(orderId);
+  myPurchaseBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
+    return this.personalFixture('parts').myBreakdown(orderId, includeLineRefs);
   }
 
   myPurchaseHistory(request: PersonalPurchaseHistoryRequest): PersonalPurchaseHistory {
