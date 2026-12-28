@@ -5777,6 +5777,93 @@ describe('saved renewal simulation against its source policy', () => {
 
     describe('fresh renewal comparison from saved receipts', () => {
       const href = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+      const checkBatch = { name: /^بررسی وضعیت رسیدهای باقی‌ماندهٔ تمدید/ };
+      const secondStatus = { name: /^وضعیت رسید شمارهٔ ۲ برای/ };
+
+      async function checkSavedBatch(
+        element: React.ReactElement,
+        confirmation = otherReference,
+      ): Promise<ReturnType<typeof render>> {
+        action.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ ...changed, confirmation });
+        const view = render(element);
+        fireEvent.click(screen.getByRole('button', checkBatch));
+        await screen.findByRole('group', secondStatus);
+        expectPrivateReferences(view.container);
+        expectOnlyStatus(reference, otherReference);
+        return view;
+      }
+
+      it('offers fresh terms only on the changed batch row and retains history on return', async () => {
+        const history = page(source.validTo, null, true);
+        const { container, rerender, unmount } = await checkSavedBatch(history);
+        const first = screen.getByRole('group', { name: /^وضعیت رسید شمارهٔ ۱ برای/ });
+        expect(first).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(within(first).queryByRole('link')).toBeNull();
+        const second = screen.getByRole('group', secondStatus);
+        expect(second).toHaveTextContent('شرایط تمدید تغییر کرده است');
+        expect(second).not.toHaveTextContent(/ریال/);
+        expect(container).toHaveTextContent(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/);
+        const link = within(second).getByRole<HTMLAnchorElement>('link', compareAgain);
+        expectFreshRenewalSelection(link, rerender);
+        expectOnlyStatus(reference, otherReference);
+
+        unmount();
+        const back = render(history);
+        expect(screen.getByRole('button', checkBatch)).toHaveTextContent('(۲)');
+        expect(
+          screen.getAllByRole('button', { name: /^نمایش رسید شبیه‌سازی تمدید شمارهٔ/ }),
+        ).toHaveLength(2);
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+        expectPrivateReferences(back.container);
+        expectOnlyStatus(reference, otherReference);
+      });
+
+      it.each([
+        ['missing permission', undefined, undefined],
+        [
+          'another policy',
+          freshInsuranceComparisonHref('org-a', review.assetId, other.id),
+          undefined,
+        ],
+        ['another asset', freshInsuranceComparisonHref('org-a', 'AST-OTHER', source.id), undefined],
+        [
+          'another organization',
+          freshInsuranceComparisonHref('org-b', review.assetId, source.id),
+          undefined,
+        ],
+        ['another refresh policy', href, { ...sourceRefresh, policyId: other.id }],
+        ['another refresh asset', href, { ...sourceRefresh, assetId: 'AST-OTHER' }],
+        ['another session', href, { ...sourceRefresh, csrfToken: 'stale' }],
+      ] as const)(
+        'keeps changed batch terms read-only with %s',
+        async (_reason, target, refresh) => {
+          await checkSavedBatch(recoveryView(true, 'renewal', renewalHref, refresh, target));
+          expect(screen.getByRole('group', secondStatus)).toHaveTextContent(
+            'شرایط تمدید تغییر کرده است',
+          );
+          expect(screen.queryByRole('link', compareAgain)).toBeNull();
+          expect(refreshOffers).not.toHaveBeenCalled();
+        },
+      );
+
+      it('rejects a terms change confirmed for a different receipt in the batch', async () => {
+        await checkSavedBatch(
+          recoveryView(true, 'renewal', renewalHref, undefined, href),
+          reference,
+        );
+        expect(screen.getByRole('group', secondStatus)).toHaveTextContent(
+          'وضعیت این رسید تأیید نشد',
+        );
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      });
+
+      it('blocks a stale batch comparison when the saved references change before navigation', async () => {
+        await checkSavedBatch(recoveryView(true, 'renewal', renewalHref, sourceRefresh, href));
+        const link = screen.getByRole('link', compareAgain);
+        sessionStorage.setItem(slot, JSON.stringify([otherReference, reference]));
+        expect(fireEvent.click(link)).toBe(false);
+        expectStatusRequests(reference, otherReference);
+      });
 
       async function compareSavedPair(
         historyHref: string | null,

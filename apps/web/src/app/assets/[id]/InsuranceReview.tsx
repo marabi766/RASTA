@@ -3793,6 +3793,15 @@ function ReceiptHistoryContent({
       references={references}
     />
   ) : null;
+  const changedStatusComparison = renewal
+    ? !pending &&
+      matchesReceiptScope(review, refresh) && (
+        <RenewalComparisonLink
+          href={renewalComparisonHref}
+          isCurrent={() => isActive() && matchesReceiptList(slot, references)}
+        />
+      )
+    : freshSaleComparison;
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {savedReference && (
@@ -3870,7 +3879,7 @@ function ReceiptHistoryContent({
               <div role="group" aria-label={'وضعیت رسید شمارهٔ ' + number + policyLabel}>
                 <p className="font-medium">وضعیت رسید شمارهٔ {number}</p>
                 <ReceiptStatusSummary status={status} samples={samples} renewal={renewal} />
-                {status === 'CHANGED' && freshSaleComparison}
+                {status === 'CHANGED' && changedStatusComparison}
               </div>
             )}
             {result?.kind === 'SIMULATED' ? (
