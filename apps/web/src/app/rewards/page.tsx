@@ -29,13 +29,13 @@ import {
   isPurchaseDiscrepancy,
   lookupIssuance,
   purchaseDiscrepancies,
-  purchaseReversalLookupEnabled,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
   readPurchaseHistoryResume,
   readPurchaseReturn,
   rewardsEnabled,
   signPurchaseReturn,
+  startUnpostedRefunds,
 } from '@/server/rewards';
 import { canReadRewardRules, fetchPurchasePostingAvailability } from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
@@ -58,6 +58,7 @@ import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
+import { UnpostedRefunds } from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -1521,15 +1522,22 @@ export default async function RewardsPage({
       }
     />
   );
-  const reversalLookup = lookupSubmission &&
-    !lookupOnly &&
-    purchaseReversalLookupEnabled(session) && (
+  const refundStart = lookupSubmission && !lookupOnly && startUnpostedRefunds(session);
+  const reversalLookup = lookupSubmission && refundStart && (
+    <>
       <PurchaseReversalLookup
         key={'reversal-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
       />
-    );
+      <UnpostedRefunds
+        key={refundStart}
+        start={refundStart}
+        csrf={session.csrfToken}
+        submission={lookupSubmission}
+      />
+    </>
+  );
   const orderLookup = lookupSubmission && (
     <form action={findPurchasePoints} className="mb-4 space-y-2">
       <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />

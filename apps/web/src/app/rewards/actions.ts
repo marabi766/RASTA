@@ -9,6 +9,8 @@ import { pageHref } from '@/server/page-context';
 import {
   fetchMyIssuanceRevocations,
   readPurchaseHistory,
+  readUnpostedRefund,
+  type UnpostedRefundResult,
   type HistoryReadFailure,
   type PurchaseHistoryResult,
   type IssuanceLookupResult,
@@ -63,6 +65,25 @@ function boundLookupForm(session: WebSession, form: FormData): boolean {
     verifyCsrf(session, form).ok &&
     isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
   );
+}
+
+export type UnpostedRefundActionResult =
+  UnpostedRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const refundFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'refundRef']);
+
+export async function submitUnpostedRefund(form: FormData): Promise<UnpostedRefundActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const references = form.getAll('refundRef');
+  if (
+    references.length !== 1 ||
+    typeof references[0] !== 'string' ||
+    Array.from(form.keys()).some((field) => !refundFields.has(field))
+  )
+    return { kind: 'forbidden' };
+  return readUnpostedRefund(session, references[0]);
 }
 
 export type PurchaseReversalLookupActionResult =

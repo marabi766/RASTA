@@ -1153,6 +1153,145 @@ export function purchaseReversalLookupEnabled(session: WebSession): boolean {
   return personalPurchaseOwner(session) !== null;
 }
 
+const refundLimit = 5;
+const refundPurpose = 'reward-personal-unposted-refund';
+const refundRow = z.strictObject({ ...evaluationLookup.shape, reversal: appliedReversal });
+const refundBoundary = z.strictObject({
+  cursor: outstandingCursorSchema,
+  evaluatedAt: evaluationLookup.shape.evaluatedAt,
+  refs: z.array(evaluationRef).length(refundLimit),
+});
+const refundTarget = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('page'), after: refundBoundary.optional() }),
+  refundRow.extend({ kind: z.literal('lookup') }),
+]);
+type RefundSummary = Omit<z.infer<typeof refundRow>, 'evaluationRef'>;
+export type UnpostedRefundResult =
+  | { kind: 'page'; items: (RefundSummary & { lookupRef: string })[]; nextPage?: string }
+  | (RefundSummary & { kind: 'detail'; outstandingRuleCount: number; outstandingPoints?: number })
+  | { kind: 'forbidden' | 'stale' | 'malformed' | 'unavailable' | 'changed' };
+
+// Keep the evaluation pair and opaque cursor off the client, even on the first
+// page. A form from an earlier login must never start a read for its new owner.
+function refundRef(
+  session: WebSession,
+  actor: string,
+  target: z.infer<typeof refundTarget>,
+): string {
+  const sealed = seal(
+    { actor, issuedAt: session.issuedAt, target },
+    webServerEnv().WEB_SESSION_SECRET,
+  );
+  return signPayload(session, refundPurpose, { sealed }, purchaseLinkSeconds);
+}
+
+export function startUnpostedRefunds(session: WebSession): string | undefined {
+  const owner = personalPurchaseOwner(session);
+  return owner ? refundRef(session, owner.userId.value, { kind: 'page' }) : undefined;
+}
+
+export async function readUnpostedRefund(
+  session: WebSession,
+  reference: string,
+): Promise<UnpostedRefundResult> {
+  const owner = personalPurchaseOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const link = verifyPayload(session, refundPurpose, reference, comparisonReference);
+  const position =
+    link &&
+    open(
+      link.sealed,
+      webServerEnv().WEB_SESSION_SECRET,
+      z.strictObject({
+        actor: owner.userId,
+        issuedAt: z.literal(session.issuedAt),
+        target: refundTarget,
+      }),
+    );
+  if (!position) return { kind: 'stale' };
+  const { target } = position;
+  if (target.kind === 'lookup') {
+    const { evaluatedAt, evaluationRef, reversal } = target;
+    const match = await readPurchaseEvidence(session, { evaluatedAt, evaluationRef });
+    if (match.kind !== 'evaluated') {
+      return { kind: match.kind === 'posted' || match.kind === 'missing' ? 'changed' : match.kind };
+    }
+    // A grant can post or a pending case can settle while the list is open.
+    const notice = match.notice;
+    if (
+      notice.evaluation !== 'EVALUATED' ||
+      !notice.outstandingRuleCount ||
+      notice.reversal?.status !== reversal.status ||
+      notice.reversal.hasPendingCase !== reversal.hasPendingCase
+    )
+      return { kind: 'changed' };
+    return {
+      kind: 'detail',
+      evaluatedAt,
+      reversal: notice.reversal,
+      outstandingRuleCount: notice.outstandingRuleCount,
+      ...(notice.outstandingPoints !== undefined && {
+        outstandingPoints: notice.outstandingPoints,
+      }),
+    };
+  }
+
+  const { after } = target;
+  const query = new URLSearchParams({ limit: String(refundLimit) });
+  if (after) query.set('cursor', after.cursor);
+  const result = await readFromGateway(
+    session,
+    '/v1/rewards/me/purchase/reversals/unposted?' + query.toString(),
+    z
+      .strictObject({
+        ...owner,
+        items: z
+          .array(refundRow.extend({ grantId: z.null(), evaluation: z.literal('EVALUATED') }))
+          .max(refundLimit),
+        nextCursor: outstandingCursorSchema.optional(),
+      })
+      .refine(
+        ({ items, nextCursor }) =>
+          (!nextCursor || (items.length === refundLimit && nextCursor !== after?.cursor)) &&
+          new Set(items.map((item) => item.evaluationRef)).size === items.length &&
+          items.every(({ evaluatedAt, evaluationRef }, index) => {
+            const previous = items[index - 1]?.evaluatedAt ?? after?.evaluatedAt;
+            return (!previous || evaluatedAt <= previous) && !after?.refs.includes(evaluationRef);
+          }),
+      ),
+  );
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind === 'UNAVAILABLE' && result.status === 400 && after) return { kind: 'stale' };
+  if (result.kind === 'MALFORMED') return { kind: 'malformed' };
+  if (result.kind !== 'OK') return { kind: 'unavailable' };
+  const { items, nextCursor } = result.data;
+  const last = items.at(-1);
+  return {
+    kind: 'page',
+    items: items.map(({ evaluatedAt, evaluationRef, reversal }) => ({
+      evaluatedAt,
+      reversal,
+      lookupRef: refundRef(session, position.actor, {
+        kind: 'lookup',
+        evaluatedAt,
+        evaluationRef,
+        reversal,
+      }),
+    })),
+    ...(last &&
+      nextCursor && {
+        nextPage: refundRef(session, position.actor, {
+          kind: 'page',
+          after: {
+            cursor: nextCursor,
+            evaluatedAt: last.evaluatedAt,
+            refs: items.map((item) => item.evaluationRef),
+          },
+        }),
+      }),
+  };
+}
+
 const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
 const reversalGrant = z
   .strictObject({
@@ -1542,11 +1681,15 @@ async function readPurchaseLookup(
   return result;
 }
 
-async function resolvePurchaseLookup(
+type PurchaseEvidence =
+  | { kind: 'posted'; grantId: string }
+  | { kind: 'evaluated'; notice: z.infer<typeof evaluationNotice>; userId: string }
+  | { kind: 'missing' | 'forbidden' | 'unavailable' };
+
+async function readPurchaseEvidence(
   session: WebSession,
   body: { orderId: string } | z.infer<typeof evaluationLookup>,
-  purpose = purchasePurpose,
-): Promise<PurchaseMatch | { kind: 'missing' | 'forbidden' | 'unavailable' }> {
+): Promise<PurchaseEvidence> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'forbidden' };
   // This read uses POST solely to keep purchase references out of request URLs.
@@ -1565,11 +1708,25 @@ async function resolvePurchaseLookup(
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
-  if (reply.data.grantId !== null)
-    return { detail: purchaseToken(session, reply.data.grantId, purpose) };
+  if (reply.data.grantId !== null) return { kind: 'posted', grantId: reply.data.grantId };
   if (!('evaluation' in reply.data)) return { kind: 'missing' };
   const { evaluation, outstandingRuleCount, outstandingPoints, reversal, userId } = reply.data;
-  const notice = { evaluation, outstandingRuleCount, outstandingPoints, reversal };
+  return {
+    kind: 'evaluated',
+    userId,
+    notice: { evaluation, outstandingRuleCount, outstandingPoints, reversal },
+  };
+}
+
+async function resolvePurchaseLookup(
+  session: WebSession,
+  body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  purpose = purchasePurpose,
+): Promise<PurchaseMatch | { kind: 'missing' | 'forbidden' | 'unavailable' }> {
+  const match = await readPurchaseEvidence(session, body);
+  if (match.kind === 'posted') return { detail: purchaseToken(session, match.grantId, purpose) };
+  if (match.kind !== 'evaluated') return match;
+  const { notice, userId } = match;
   const padding = ' '.repeat(evaluationWidth - JSON.stringify(notice).length);
   const sealed = seal({ actor: userId, notice, padding }, webServerEnv().WEB_SESSION_SECRET);
   return {

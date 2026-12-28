@@ -37,6 +37,21 @@ function lookupLabel(result: LookupState): string {
   }
 }
 
+export function AppliedReversal({
+  reversal,
+}: {
+  reversal: Extract<Lookup, { kind: 'unposted' }>['reversal'];
+}): React.JSX.Element {
+  return (
+    <p>
+      {reversal.status === 'APPLIED'
+        ? 'برگشت کل مبلغ تسویه ثبت شده است.'
+        : 'برگشت بخشی از مبلغ تسویه ثبت شده است.'}
+      {reversal.hasPendingCase && ' درخواست دیگری هم در دست بررسی است.'}
+    </p>
+  );
+}
+
 function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
   if (result.kind !== 'found' && result.kind !== 'unposted') {
     return (
@@ -47,15 +62,9 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
       </p>
     );
   }
-  const { reversal } = result;
   return (
     <div role="status" className="space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
-      <p>
-        {reversal.status === 'APPLIED'
-          ? 'برگشت کل مبلغ تسویه ثبت شده است.'
-          : 'برگشت بخشی از مبلغ تسویه ثبت شده است.'}
-        {reversal.hasPendingCase && ' درخواست دیگری هم در دست بررسی است.'}
-      </p>
+      <AppliedReversal reversal={result.reversal} />
       {result.kind === 'unposted' ? (
         <p>این خرید ارزیابی شده است. هنوز امتیازی برای آن ثبت نشده است.</p>
       ) : (
