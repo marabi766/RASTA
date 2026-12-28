@@ -39,27 +39,49 @@ const restored = z.strictObject({
     z.literal('/v1/insurance-policies'),
   ]),
   databases,
-  // The writer releases this recommendation only after successful cleanup.
+});
+const rejection = restored.extend({
+  recovery: recoveryEvidence.extend({ rejected: build }),
+});
+// A healthy response alone cannot distinguish a route failure from a planned rollback.
+const unavailable = rejection.extend({ candidateStatus: z.literal(HEALTH_UNAVAILABLE) });
+const failedRoute = rejection.extend({
+  candidateStatus: z.literal(HEALTH_OK),
+  failedRoute: z.enum([REWARDS, WAREHOUSES]),
+});
+const planned = restored.extend({
+  candidateStatus: z.literal(HEALTH_OK),
+  recovery: recoveryEvidence.extend({ replaced: build }),
+});
+// Only successful cleanup releases this field. The strict rollback shapes above forbid it.
+const recommendation = {
   restartRecommendation: z.strictObject({
     scope: z.literal('isolated-rehearsal'),
     slot: z.literal('previous'),
     requiredRestores: z.array(z.strictObject({ service: z.string(), database: z.string() })),
   }),
-});
-const rejection = restored.extend({
-  recovery: recoveryEvidence.extend({ rejected: build }),
-});
+};
 
-// backup-restore-drill-main writes intermediate reports with passed=false.
 // The standalone rollback output and legacy database list cannot bind a dump.
-const report = z.object({
+const envelope = z.object({
   version: z.literal(5),
   fixture: z.literal('synthetic provincial tenant markers'),
   startedAt: z.iso.datetime(),
+  databases: z.tuple([]),
+  // Never strip a second, standalone rollback outcome alongside the versioned one.
+  mode: z.never().optional(),
+  scenario: z.never().optional(),
+  candidateStatus: z.never().optional(),
+  failedRoute: z.never().optional(),
+  failedCheck: z.never().optional(),
+  restored: z.never().optional(),
+  recovery: z.never().optional(),
+  restartRecommendation: z.never().optional(),
+});
+const successful = envelope.extend({
   finishedAt: z.iso.datetime(),
   passed: z.literal(true),
   interrupted: z.literal(false),
-  databases: z.tuple([]),
   cleanup: z.strictObject({
     passed: z.literal(true),
     orphanRetry: z
@@ -76,28 +98,42 @@ const report = z.object({
   reportWriteFailures: z.never().optional(),
   provinceCheck: z.never().optional(),
   provinceFailure: z.never().optional(),
-  // Never strip a second, standalone rollback outcome alongside the versioned one.
-  mode: z.never().optional(),
-  scenario: z.never().optional(),
-  candidateStatus: z.never().optional(),
-  failedRoute: z.never().optional(),
-  failedCheck: z.never().optional(),
-  restored: z.never().optional(),
-  recovery: z.never().optional(),
-  restartRecommendation: z.never().optional(),
-  // A healthy response alone cannot distinguish a route failure from a planned rollback.
   province: z.union([
-    rejection.extend({ candidateStatus: z.literal(HEALTH_UNAVAILABLE) }),
-    rejection.extend({
-      candidateStatus: z.literal(HEALTH_OK),
-      failedRoute: z.enum([REWARDS, WAREHOUSES]),
-    }),
-    restored.extend({
-      candidateStatus: z.literal(HEALTH_OK),
-      recovery: recoveryEvidence.extend({ replaced: build }),
-    }),
+    unavailable.extend(recommendation),
+    failedRoute.extend(recommendation),
+    planned.extend(recommendation),
   ]),
 });
+
+// backup-restore-drill-main checkpoints the current check, then replaces it with
+// a failure on an unsuccessful final write. Never forward private diagnostics.
+const restoreCheck = z.strictObject({
+  phase: z.string().trim().min(1),
+  database: z.string().min(1).optional(),
+});
+const unsuccessful = envelope.extend({
+  passed: z.literal(false),
+  signals: z.array(
+    z.strictObject({ signal: z.enum(['SIGINT', 'SIGTERM', 'SIGHUP']), duringCleanup: z.boolean() }),
+  ),
+  // An interruption during cleanup may already have the rollback readback.
+  province: z.union([unavailable, failedRoute, planned]).optional(),
+});
+const checkpoint = unsuccessful.extend({
+  finishedAt: z.never().optional(),
+  interrupted: z.never().optional(),
+  cleanup: z.object({ passed: z.literal(false) }),
+  provinceCheck: restoreCheck,
+  provinceFailure: z.never().optional(),
+});
+const failure = unsuccessful.extend({
+  finishedAt: z.iso.datetime(),
+  interrupted: z.boolean(),
+  cleanup: z.object({ passed: z.boolean() }),
+  provinceCheck: z.never().optional(),
+  provinceFailure: restoreCheck.extend({ steps: z.array(z.string()).min(1) }),
+});
+const report = z.union([successful, checkpoint, failure]);
 
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
@@ -109,7 +145,7 @@ export type MatchedDrill = {
 };
 export type DrillInspection =
   | MatchedDrill
-  | { kind: 'unverified' | 'mismatch' }
+  | { kind: 'unverified' | 'mismatch' | 'unfinished' }
   | {
       kind: 'incomplete';
       missingOwners: TransactionOwner[];
@@ -152,8 +188,15 @@ export function inspectDrillDetails(
     if (JSON.stringify(value) !== compact) return unverified;
     const parsed = report.safeParse(value);
     if (!parsed.success) return unverified;
-    const { province, startedAt, finishedAt } = parsed.data;
-    if (Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;
+    const { passed, province, startedAt, finishedAt, interrupted, signals } = parsed.data;
+    if (finishedAt && Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;
+    if (interrupted !== undefined && interrupted !== Boolean(signals.length)) return unverified;
+    const expected = new Map(services.map((target) => [databaseName(target), target]));
+    if (!expected.size || expected.size !== services.length) return unverified;
+    const stoppedAt = parsed.data.provinceCheck ?? parsed.data.provinceFailure;
+    if (stoppedAt?.database && !expected.has(stoppedAt.database)) return mismatch;
+    // Early checkpoints have no dump binding. Never infer one from the current selection.
+    if (!province) return { kind: 'unfinished' };
     const { recovery } = province;
     const candidate = 'replaced' in recovery ? recovery.replaced : recovery.rejected;
     if (
@@ -165,9 +208,7 @@ export function inspectDrillDetails(
     )
       return mismatch;
 
-    const expected = new Map(services.map((target) => [databaseName(target), target]));
-    if (!expected.size || expected.size !== services.length) return unverified;
-    const { requiredRestores } = province.restartRecommendation;
+    const requiredRestores = passed ? province.restartRecommendation.requiredRestores : [];
     if (
       requiredRestores.some(({ database, service }) => expected.get(database)?.service !== service)
     )
@@ -182,6 +223,7 @@ export function inspectDrillDetails(
       if (seen.size !== list.length || list.some((db) => !expected.has(db))) return mismatch;
       coverage.push({ section, seen });
     }
+    if (!passed) return { kind: 'unfinished' };
 
     // Only the active manifest supplies display names, after all lists have matched.
     const missing = [];
