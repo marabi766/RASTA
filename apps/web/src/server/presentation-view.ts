@@ -4,11 +4,27 @@ import { pageHref } from './page-context';
 import type { WebSession } from './session';
 import { actingOrganizationId, sessionRoles } from './session-organization';
 
-export function canPresent(session: WebSession) {
-  const subject=process.env.RASTA_VIEW_SUBJECT;
-  const tenant=process.env.RASTA_VIEW_ORG;
-  return !!subject && !!tenant && session.subject===subject &&
-    actingOrganizationId(session)===tenant && !!sessionRoles(session)?.includes('ORGANIZATION_ADMIN');
+// A secondary assignment never replaces the original tenant or its primary presenter.
+// Only explicitly listed IdP subjects qualify. No usernames, email matching or wildcards.
+const extraPresenters = z.array(z.string().uuid());
+
+function additionalPresenter(subject: string): boolean {
+  const configured = process.env.RASTA_VIEW_ADDITIONAL_SUBJECTS;
+  if (!configured) return false;
+  try {
+    const parsed = extraPresenters.safeParse(JSON.parse(configured));
+    return parsed.success && parsed.data.includes(subject);
+  } catch {
+    return false;
+  }
+}
+
+export function canPresent(session: WebSession): boolean {
+  const primary = process.env.RASTA_VIEW_SUBJECT;
+  const tenant = process.env.RASTA_VIEW_ORG;
+  if (!primary || !tenant || actingOrganizationId(session) !== tenant) return false;
+  if (!sessionRoles(session)?.includes('ORGANIZATION_ADMIN')) return false;
+  return session.subject === primary || additionalPresenter(session.subject);
 }
 const id=z.string().regex(/^[a-f0-9]{14}$/);
 const date=z.string().datetime({offset:true});
