@@ -8,12 +8,18 @@ import { pageContext } from '@/server/page-context';
 import {
   purchaseReversalLookupEnabled,
   purchaseStatementsEnabled,
+  startPostedRefunds,
   startUnpostedRefunds,
 } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
-import { findPurchasePoints, submitPurchaseReversalLookup, submitUnpostedRefund } from './actions';
+import {
+  findPurchasePoints,
+  submitPostedRefund,
+  submitPurchaseReversalLookup,
+  submitUnpostedRefund,
+} from './actions';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({
@@ -129,6 +135,8 @@ async function purchasesPage(): Promise<string> {
   const html = renderToStaticMarkup(await RewardsPage({ searchParams }));
   expect(html).toContain('جست‌وجوی امتیاز خرید');
   expect(html).toContain('name="reversalId"');
+  expect(html).toContain('نمایش برگشت‌های خریدهای امتیازدار');
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/reversals/posted'))).toBe(false);
   expect(html).toContain('نمایش سابقهٔ برگشت‌ها');
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/reversals/unposted'))).toBe(
     false,
@@ -192,6 +200,10 @@ it.each(['rewards', 'parts'])(
       const rewards = await import('@/server/rewards');
       expect(rewards.purchaseStatementsEnabled(admin)).toBe(false);
       expect(rewards.purchaseReversalLookupEnabled(admin)).toBe(false);
+      expect(rewards.startPostedRefunds(admin)).toBeUndefined();
+      await expect(rewards.readPostedRefund(admin, 'forged')).resolves.toEqual({
+        kind: 'forbidden',
+      });
       expect(rewards.startUnpostedRefunds(admin)).toBeUndefined();
       await expect(rewards.readUnpostedRefund(admin, 'forged')).resolves.toEqual({
         kind: 'forbidden',
@@ -212,6 +224,10 @@ it.each([
   jest.mocked(currentSession).mockResolvedValue(session);
   expect(purchaseStatementsEnabled(session)).toBe(false);
   expect(purchaseReversalLookupEnabled(session)).toBe(false);
+  expect(startPostedRefunds(session)).toBeUndefined();
+  await expect(submitPostedRefund(refundForm('forged', session))).resolves.toEqual({
+    kind: 'forbidden',
+  });
   expect(startUnpostedRefunds(session)).toBeUndefined();
   await expect(submitUnpostedRefund(refundForm('forged', session))).resolves.toEqual({
     kind: 'forbidden',
@@ -432,6 +448,255 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
   jest.mocked(currentSession).mockResolvedValue(null);
   await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow('/login?returnTo=/rewards');
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+describe('personal posted purchase refunds', () => {
+  const endpoint = 'http://gateway.test:3000/v1/rewards/me/purchase';
+  const path = endpoint + '/reversals/posted?limit=5';
+  const nextCursor = 'X'.repeat(32) + 'a'.repeat(64);
+  const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };
+  const grantedAt = '2026-04-04T10:00:00.000Z';
+  const noOffset = { originalPoints: '11', compensationPoints: null, netPoints: '11' };
+  const items = Array.from('12345', (digit) => {
+    const grantId = 'RWD_' + digit.repeat(26);
+    return { grantId, reversal, grants: [{ grantId, points: 11, compensationPoints: null }] };
+  });
+  const first = { ...owner, items, nextCursor };
+  const grantId = 'RWD_' + '6'.repeat(26);
+  const grants = [
+    { grantId, points: 5, compensationPoints: -5 },
+    { grantId: 'RWD_' + '7'.repeat(26), points: 11, compensationPoints: -2 },
+  ];
+  const purchase = { grantId, reversal, grants };
+  const last = { ...owner, items: [purchase] };
+  const detail = {
+    ...owner,
+    reversal,
+    totalPoints: 9,
+    grossPoints: 16,
+    outstandingRuleCount: 0,
+    grants: grants.map(({ grantId: id, points }) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent: 'ORDER_COMPLETED',
+      matchesEvaluation: true,
+    })),
+  };
+
+  beforeEach(() => {
+    delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+  });
+
+  function start(): string {
+    const token = startPostedRefunds(member());
+    if (!token) throw new Error('Expected posted refund history');
+    return token;
+  }
+
+  async function openPage(
+    data: typeof first | typeof last,
+    token = start(),
+  ): Promise<{ lookup: string; next?: string }> {
+    gateway.mockResolvedValueOnce(Response.json(data));
+    const page = await submitPostedRefund(refundForm(token));
+    if (page.kind !== 'page' || !page.items[0]) throw new Error('Expected posted refund page');
+    for (const reference of [token, page.nextPage, ...page.items.map((row) => row.lookupRef)]) {
+      if (!reference) continue;
+      const body = Buffer.from(reference.split('.')[0] ?? '', 'base64url').toString('utf8');
+      expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+      expect(body).not.toContain(nextCursor);
+      expect(body).not.toContain(grantId);
+    }
+    const expected =
+      'nextCursor' in data
+        ? items.map(() => ({
+            reversal,
+            totals: noOffset,
+            lines: [noOffset],
+            lookupRef: expect.any(String),
+          }))
+        : [
+            {
+              reversal,
+              totals: breakdownTotals,
+              lines: [totals, partial],
+              lookupRef: expect.any(String),
+            },
+          ];
+    expect(page.items).toStrictEqual(expected);
+    return { lookup: page.items[0].lookupRef, next: page.nextPage };
+  }
+
+  it('pages and retries authenticated GETs, preserving absent offsets and counting sibling refunds once per grant', async () => {
+    const { next } = await openPage(first);
+    if (!next) throw new Error('Expected next page');
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    await expect(submitPostedRefund(refundForm(next))).resolves.toEqual({ kind: 'unavailable' });
+    const { lookup, next: end } = await openPage(last, next);
+    expect(end).toBeUndefined();
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        ...detail,
+        reservationShortfallPoints: 0,
+        reservationExcessPoints: 0,
+        grants: [...detail.grants].reverse().map((row) => ({
+          ...row,
+          matchesReservationPoints: true,
+          reservedPoints: row.points,
+        })),
+      }),
+    );
+    await expect(submitPostedRefund(refundForm(lookup))).resolves.toStrictEqual({
+      kind: 'detail',
+      reversal,
+      grants: [
+        { points: 11, grantedAt },
+        { points: 5, grantedAt },
+      ],
+    });
+    const older = path + '&cursor=' + nextCursor;
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      path,
+      older,
+      older,
+      endpoint + '?grantId=' + grantId + '&includeReservedPoints=true',
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+      expect(init?.cache).toBe('no-store');
+      expect(init?.method ?? 'GET').toBe('GET');
+      expect(init?.body).toBeUndefined();
+    }
+  });
+
+  it('rejects foreign, duplicated, inflated or unposted rows and invalid continuation evidence', async () => {
+    for (const data of [
+      { ...last, organizationId: 'ORG-B' },
+      { ...last, userId: 'USR-B' },
+      { ...last, items: [purchase, purchase] },
+      { ...last, items: [{ ...purchase, grants: [...grants, ...grants] }] },
+      { ...last, items: [{ ...purchase, grantId: null }] },
+      { ...last, items: [{ ...purchase, orderId }] },
+      { ...last, items: [{ ...purchase, reversal: { ...reversal, status: 'PENDING' } }] },
+      ...[-6, 0, 1, 0.1].map((compensationPoints) => ({
+        ...last,
+        items: [{ ...purchase, grants: [{ grantId, points: 5, compensationPoints }] }],
+      })),
+      { ...last, nextCursor },
+      { ...first, nextCursor: 'invalid' },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      await expect(submitPostedRefund(refundForm(start()))).resolves.toEqual({ kind: 'malformed' });
+    }
+    const { next } = await openPage(first);
+    if (!next) throw new Error('Expected next page');
+    for (const data of [first, { ...owner, items }]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      await expect(submitPostedRefund(refundForm(next))).resolves.toEqual({ kind: 'malformed' });
+    }
+  });
+
+  it('rechecks the owner, selected grant, amounts and reversal on detail without disclosing stale data', async () => {
+    const { lookup } = await openPage(last);
+    for (const data of [
+      { ...detail, userId: 'USR-B' },
+      { ...detail, grants: detail.grants.map((row) => ({ ...row, organizationId: 'ORG-B' })) },
+      { ...detail, grants: detail.grants.map((row) => ({ ...row, matchesEvaluation: false })) },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      await expect(submitPostedRefund(refundForm(lookup))).resolves.toEqual({ kind: 'malformed' });
+    }
+    for (const data of [
+      { ...detail, reversal: undefined },
+      { ...detail, reversal: { status: 'APPLIED', hasPendingCase: false } },
+      {
+        ...detail,
+        grants: detail.grants.map((row) => ({ ...row, matchesEvaluation: row.id === grantId })),
+      },
+      {
+        ...detail,
+        grants: detail.grants.map((row) =>
+          row.id === grantId
+            ? row
+            : { ...row, matchesReservationPoints: false, reservedPoints: 12 },
+        ),
+      },
+      {
+        ...detail,
+        grossPoints: 18,
+        grants: detail.grants.map((row) => ({ ...row, points: row.points + 1 })),
+      },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      await expect(submitPostedRefund(refundForm(lookup))).resolves.toEqual({ kind: 'changed' });
+    }
+  });
+
+  it('hides denied pages and grants, distinguishing expired cursors from temporary failures', async () => {
+    const { next, lookup } = await openPage(first);
+    if (!next) throw new Error('Expected next page');
+    for (const [status, code] of [
+      [401, 'UNAUTHENTICATED'],
+      [403, 'FORBIDDEN'],
+      [404, 'NOT_FOUND'],
+    ] as const) {
+      for (const token of [next, lookup]) {
+        gateway.mockResolvedValueOnce(Response.json({ code, message: orderId }, { status }));
+        await expect(submitPostedRefund(refundForm(token))).resolves.toStrictEqual({
+          kind: 'forbidden',
+        });
+      }
+    }
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 400 }));
+    await expect(submitPostedRefund(refundForm(next))).resolves.toEqual({ kind: 'stale' });
+  });
+
+  it('binds every posted reference to the current session, owner and purpose before reading', async () => {
+    const { next, lookup } = await openPage(first);
+    if (!next) throw new Error('Expected next page');
+    gateway.mockClear();
+    for (const session of [
+      member('ORG-B'),
+      {
+        ...member(),
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-B' }),
+      },
+      { ...member(), issuedAt: member().issuedAt + 1 },
+      { ...member(), csrfToken: 'changed' },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      for (const token of [start(), next, lookup]) {
+        await expect(submitPostedRefund(refundForm(token, session))).resolves.toEqual({
+          kind: 'stale',
+        });
+      }
+    }
+    jest.mocked(currentSession).mockResolvedValue(member());
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    await expect(submitPostedRefund(refundForm(lookup))).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    const unposted = startUnpostedRefunds(member());
+    if (!unposted) throw new Error('Expected unposted history');
+    await expect(submitUnpostedRefund(refundForm(lookup))).resolves.toEqual({ kind: 'stale' });
+    for (const token of [unposted, next + 'x', grantId]) {
+      await expect(submitPostedRefund(refundForm(token))).resolves.toEqual({ kind: 'stale' });
+    }
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD, 'grantId', 'refundRef']) {
+      const form = refundForm(lookup);
+      if (field === 'refundRef') form.append(field, next);
+      else form.set(field, 'forged');
+      await expect(submitPostedRefund(form)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
 });
 
 describe('personal unposted purchase refunds', () => {

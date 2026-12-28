@@ -7,7 +7,9 @@ import {
   fetchMyRecognition,
   fetchMyRewards,
   lookupPurchaseReversal,
+  readPostedRefund,
   readUnpostedRefund,
+  type PostedRefundResult,
   type PurchaseReversalResult,
   type ReversalReview,
   type UnpostedRefundResult,
@@ -32,6 +34,7 @@ jest.mock('@/server/rewards', () => ({
   fetchMyParticipation: jest.fn(),
   fetchMyRecognition: jest.fn(),
   lookupPurchaseReversal: jest.fn(),
+  readPostedRefund: jest.fn(),
   readUnpostedRefund: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -98,6 +101,154 @@ async function page(review: ReversalReview, activeSession = session): Promise<Re
     }),
   });
 }
+
+describe('posted refund history', () => {
+  const read = jest.mocked(readPostedRefund);
+  const name = 'برگشت‌های خرید با امتیاز ثبت‌شده';
+  const open = 'نمایش برگشت‌های خریدهای امتیازدار';
+  const next = 'صفحهٔ بعدی برگشت‌ها';
+  const back = 'بازگشت به فهرست برگشت‌ها';
+  const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true } as const;
+  const noOffset = { originalPoints: '11', compensationPoints: null, netPoints: '11' };
+  const initial: PostedRefundResult = {
+    kind: 'page',
+    items: Array.from({ length: 5 }, (_, index) => ({
+      reversal,
+      lookupRef: 'posted-selection-' + index,
+      totals: noOffset,
+      lines: [noOffset],
+    })),
+    nextPage: 'posted-next',
+  };
+  const last: PostedRefundResult = {
+    kind: 'page',
+    items: [
+      {
+        reversal,
+        lookupRef: 'older-posted',
+        totals: { originalPoints: '16', compensationPoints: '-7', netPoints: '9' },
+        lines: [
+          { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+          { originalPoints: '11', compensationPoints: '-2', netPoints: '9' },
+        ],
+      },
+    ],
+  };
+  const detail: PostedRefundResult = {
+    kind: 'detail',
+    reversal,
+    grants: [5, 11].map((points) => ({ points, grantedAt: grant.grantedAt })),
+  };
+
+  beforeEach(() => {
+    read.mockReset();
+    jest.mocked(readUnpostedRefund).mockReset();
+  });
+
+  function history(): ReturnType<typeof within> {
+    return within(screen.getByRole('region', { name }));
+  }
+
+  async function click(label: string): Promise<void> {
+    fireEvent.click(await history().findByRole('button', { name: label }));
+  }
+
+  it('distinguishes a partial refund without offsets, retries the failed page and opens verified grants', async () => {
+    read
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce({ kind: 'unavailable' })
+      .mockResolvedValueOnce(last)
+      .mockResolvedValueOnce(detail)
+      .mockResolvedValueOnce(last)
+      .mockResolvedValueOnce(initial);
+    render(await page(first));
+    const region = screen.getByRole('region', { name });
+    expect(region).toHaveAttribute('dir', 'rtl');
+    expect(read).not.toHaveBeenCalled();
+    await click(open);
+    const rows = await history().findAllByRole('listitem');
+    expect(rows).toHaveLength(5);
+    expect(rows[0]).toHaveTextContent('برگشت بخشی از مبلغ تسویه');
+    expect(rows[0]).toHaveTextContent('درخواست دیگری هم در دست بررسی است');
+    expect(rows[0]).toHaveTextContent('کسری ثبت نشده است');
+    expect(rows[0]).toHaveTextContent('امتیاز باقی‌مانده۱۱');
+    await click(next);
+    expect(await history().findByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    expect(history().queryByRole('list')).toBeNull();
+    await click('تلاش دوباره');
+    expect(await history().findByText('خرید ۶')).toBeVisible();
+    expect(history().getAllByText('−۷')).toHaveLength(1);
+    expect(history().getByText('−۵')).toBeVisible();
+    expect(history().getByText('−۲')).toBeVisible();
+    expect(history().queryByRole('button', { name: next })).toBeNull();
+    await click('جزئیات پاداش‌های خرید ۶');
+    expect(await history().findByText(/پیش از هرگونه کسر/)).toBeVisible();
+    expect(history().getAllByRole('listitem')).toHaveLength(2);
+    expect(history().getByText('۵ امتیاز')).toBeVisible();
+    expect(history().getByText('۱۱ امتیاز')).toBeVisible();
+    expect(region.querySelector('time')).toHaveAttribute('datetime', grant.grantedAt);
+    expect(region).not.toHaveTextContent(/−۷|امتیاز رزرو|هنوز امتیازی/);
+    expect(region.innerHTML).not.toContain('older-posted');
+    expect(window.location.href).not.toContain('older-posted');
+    await click(back);
+    await click('صفحهٔ قبلی برگشت‌ها');
+    expect(await history().findAllByRole('listitem')).toHaveLength(5);
+    const start = read.mock.calls[0]?.[1];
+    expect(read.mock.calls.map(([, ref]) => ref)).toEqual([
+      start,
+      'posted-next',
+      'posted-next',
+      'older-posted',
+      'posted-next',
+      start,
+    ]);
+    expect(readUnpostedRefund).not.toHaveBeenCalled();
+    expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+  });
+
+  it('drops a changed grant selection and rechecks the list before showing anything else', async () => {
+    read
+      .mockResolvedValueOnce(last)
+      .mockResolvedValueOnce({ kind: 'changed' })
+      .mockResolvedValueOnce({ kind: 'page', items: [] });
+    render(await page(first));
+    await click(open);
+    await click('جزئیات پاداش‌های خرید ۱');
+    expect(await history().findByRole('alert')).toHaveTextContent('اطلاعات خرید تغییر کرده است');
+    expect(history().queryByRole('listitem')).toBeNull();
+    await click(back);
+    expect(
+      await history().findByText('برگشتی برای خریدهای دارای امتیاز ثبت‌شده پیدا نشد.'),
+    ).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it('discards late grant detail when another personal owner opens the same tenant', async () => {
+    let finish!: (value: PostedRefundResult) => void;
+    read.mockResolvedValueOnce(last).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(await page(first));
+    await click(open);
+    await click('جزئیات پاداش‌های خرید ۱');
+    await history().findByText('در حال بررسی برگشت‌ها…');
+    rerender(
+      await page(first, {
+        ...session,
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-B' }),
+      }),
+    );
+    await act(async () => {
+      finish(detail);
+    });
+    expect(history().getByRole('button', { name: open })).toBeVisible();
+    expect(history().queryByRole('status')).toBeNull();
+    expect(history().queryByRole('listitem')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('unposted refund history', () => {
   const read = jest.mocked(readUnpostedRefund);

@@ -35,6 +35,7 @@ import {
   readPurchaseReturn,
   rewardsEnabled,
   signPurchaseReturn,
+  startPostedRefunds,
   startUnpostedRefunds,
 } from '@/server/rewards';
 import { canReadRewardRules, fetchPurchasePostingAvailability } from '@/server/rewards-rules';
@@ -58,7 +59,7 @@ import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
-import { UnpostedRefunds } from './UnpostedRefunds';
+import { PostedRefunds, UnpostedRefunds } from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -1522,20 +1523,31 @@ export default async function RewardsPage({
       }
     />
   );
-  const refundStart = lookupSubmission && !lookupOnly && startUnpostedRefunds(session);
-  const reversalLookup = lookupSubmission && refundStart && (
+  const postedStart = lookupSubmission && !lookupOnly && startPostedRefunds(session);
+  const unpostedStart = lookupSubmission && !lookupOnly && startUnpostedRefunds(session);
+  const reversalLookup = lookupSubmission && (postedStart || unpostedStart) && (
     <>
       <PurchaseReversalLookup
         key={'reversal-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
       />
-      <UnpostedRefunds
-        key={refundStart}
-        start={refundStart}
-        csrf={session.csrfToken}
-        submission={lookupSubmission}
-      />
+      {postedStart && (
+        <PostedRefunds
+          key={postedStart}
+          start={postedStart}
+          csrf={session.csrfToken}
+          submission={lookupSubmission}
+        />
+      )}
+      {unpostedStart && (
+        <UnpostedRefunds
+          key={unpostedStart}
+          start={unpostedStart}
+          csrf={session.csrfToken}
+          submission={lookupSubmission}
+        />
+      )}
     </>
   );
   const orderLookup = lookupSubmission && (
