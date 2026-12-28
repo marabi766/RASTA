@@ -50,6 +50,7 @@ import {
 
 import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
+import { OrderReference } from './OrderReference';
 import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
 import { ownValue } from '@/lib/own-key';
 
@@ -145,6 +146,7 @@ export interface OrderDetailScreenProps {
   };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
+  readonly purchaseRewardsHref?: string;
   readonly finance?: OrderFinance | null;
   readonly shipments?: OrderShipments | null;
   readonly canPrepareShipment?: boolean;
@@ -501,6 +503,7 @@ export function OrderDetailScreen({
   result,
   retry,
   isBuyer = false,
+  purchaseRewardsHref,
   finance,
   shipments,
   canPrepareShipment = false,
@@ -778,6 +781,24 @@ export function OrderDetailScreen({
           demoMode={demoMode}
         />
       </Section>
+
+      {isBuyer &&
+        order.status === 'COMPLETED' &&
+        purchaseRewardsHref &&
+        RETURN_ORDER_ID_PATTERN.test(order.id) && (
+          <Section headingId="order-purchase-rewards" title="پیگیری امتیاز خرید">
+            <div className="space-y-3">
+              <p className="text-sm text-content-muted">
+                شناسهٔ زیر را کپی کنید و در صفحهٔ پاداش‌ها در کادر «شناسهٔ سفارش» وارد کنید. تکمیل
+                سفارش، ثبت امتیاز را تضمین نمی‌کند.
+              </p>
+              <OrderReference key={order.id} orderId={order.id} />
+              <ButtonLink href={purchaseRewardsHref} tone="secondary" referrerPolicy="no-referrer">
+                جست‌وجوی امتیاز خرید
+              </ButtonLink>
+            </div>
+          </Section>
+        )}
 
       <Section headingId="order-lines" title="اقلام و مبلغ">
         <OrderAmountNotice mode={demoMode} />
