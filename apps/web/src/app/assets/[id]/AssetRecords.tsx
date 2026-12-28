@@ -1284,10 +1284,14 @@ export function AssetRecords({
     ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
     : quotes?.kind === 'UNAVAILABLE' &&
       (quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status));
-  const retryHref =
-    canCompareHistory && retryableComparison
+  // A signed form can temporarily unregister while a request is in flight or
+  // after a refusal. Only offer navigation when this page has no signed sale.
+  const unsignedSale = historyRecovery && review && Object.keys(review.tokens).length === 0;
+  const comparisonHref =
+    canCompareHistory && (retryableComparison || (unsignedSale && validComparison))
       ? comparisonRetryHref(quoteLinks, policies, renewal, now)
       : undefined;
+  const retryHref = retryableComparison ? comparisonHref : undefined;
   // The reviewed or recovered window may differ from the comparison. Exclude
   // the renewal source by ID before dropping IDs and financial details.
   const overlapCandidates =
@@ -1343,6 +1347,7 @@ export function AssetRecords({
               review={{ ...historyRecovery, renewalPolicyId: null }}
               allowPending
               newSale={newSale}
+              saleComparisonHref={unsignedSale ? comparisonHref : undefined}
               overlapCandidates={overlapCandidates}
               samples={samples}
             />

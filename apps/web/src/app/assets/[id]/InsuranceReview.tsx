@@ -246,11 +246,17 @@ type RefreshRequest =
   | { origin: 'REVIEW'; previous: ComparisonSnapshot; savedChoice?: SavedChoice };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
 type SavedChoice = { references: string[]; label: string };
-type SaleContext = { recoveryKey: string; quote: Quote };
+type SaleContext = {
+  recoveryKey: string;
+  quote: Quote | undefined;
+  comparisonHref: string | undefined;
+};
 
 // History and the purchase form mount separately. Only the matching live form can
 // accept a comparison. No receipt data or choice tokens travel through storage or URLs.
-type SaleReviewTarget = SaleContext & {
+type SaleReviewTarget = {
+  recoveryKey: string;
+  quote: Quote;
   assetId: string;
   csrfToken: string;
   refreshOffers: (request: RefreshRequest) => Promise<void>;
@@ -264,7 +270,7 @@ function subscribeToSaleReviews(notify: () => void): () => void {
 }
 
 function findSaleReview(scope: ReceiptScope, context: SaleContext): SaleReviewTarget | undefined {
-  if (scope.renewalPolicyId !== null) return;
+  if (scope.renewalPolicyId !== null || !context.quote) return;
   const matches = [...saleReviews].filter(
     (target) =>
       target.recoveryKey === context.recoveryKey &&
@@ -2031,6 +2037,34 @@ function ReadOnlyReceipt({
 
 type ReceiptChoice = { receipt: SavedReceipt; label: string };
 
+function FreshSaleComparison({
+  href,
+  recoveryKey,
+  references,
+}: {
+  href: string;
+  recoveryKey: string;
+  references: string[];
+}): ReactElement {
+  return (
+    <>
+      <p>
+        برای شبیه‌سازی خرید جدید، یک پیشنهاد تازه را انتخاب و بررسی کنید و سپس جداگانه تأیید کنید.
+        رسیدهای قبلی تغییر نمی‌کنند.
+      </p>
+      <a
+        className="self-start font-medium underline underline-offset-4"
+        href={href}
+        onClick={(event) => {
+          if (!matchesReceiptList(recoverySlot(recoveryKey), references)) event.preventDefault();
+        }}
+      >
+        مقایسهٔ تازهٔ پیشنهادهای خرید بیمهٔ جدید
+      </a>
+    </>
+  );
+}
+
 function SaleComparisonActions({
   review,
   saleContext,
@@ -2049,7 +2083,16 @@ function SaleComparisonActions({
     () => findSaleReview(review, saleContext),
     () => undefined,
   );
-  if (!sale) return null;
+  if (!sale) {
+    if (!saleContext.comparisonHref) return null;
+    return (
+      <FreshSaleComparison
+        href={saleContext.comparisonHref}
+        recoveryKey={saleContext.recoveryKey}
+        references={references}
+      />
+    );
+  }
   return (
     <>
       <p>
@@ -2794,6 +2837,7 @@ type HistoryProps = {
   renewalComparisonHref?: string | undefined;
   samples: Labels;
   newSale?: Quote | undefined;
+  saleComparisonHref?: string | undefined;
   overlapCandidates?: ReviewProps['overlapCandidates'];
 };
 
@@ -2842,6 +2886,7 @@ function ReceiptHistory({
   source,
   samples,
   newSale,
+  saleComparisonHref,
   overlapCandidates,
   references,
   pendingReference,
@@ -2950,7 +2995,10 @@ function ReceiptHistory({
     );
   }
   const empty = !references.length && !unavailable;
-  const saleContext = !renewal && newSale ? { recoveryKey, quote: newSale } : undefined;
+  const saleContext =
+    !renewal && (newSale || saleComparisonHref)
+      ? { recoveryKey, quote: newSale, comparisonHref: saleComparisonHref }
+      : undefined;
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
@@ -3030,6 +3078,13 @@ function ReceiptHistory({
                   onChange={setLimits}
                   recordedPremium={source?.premiumMinor ?? null}
                 />
+                {saleContext?.comparisonHref && (
+                  <FreshSaleComparison
+                    href={saleContext.comparisonHref}
+                    recoveryKey={recoveryKey}
+                    references={references}
+                  />
+                )}
               </>
             ) : (
               <>
