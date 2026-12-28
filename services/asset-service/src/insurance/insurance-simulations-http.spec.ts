@@ -554,6 +554,31 @@ describe('POST insurance-simulations', () => {
       return body;
     }
 
+    it('refuses renewal recovery across mixed prices without redispatch', async () => {
+      let offer = offers.sampleA;
+      const quotes: LocalInsuranceQuoteAdapters = {
+        sampleA: { quote: (window) => ({ window, offer }) },
+        sampleB: { quote: (window) => ({ window, offer: offers.sampleB }) },
+      };
+      await restart(service(enabled, undefined, { quotes }));
+      const original = await review();
+      const first = await submit().send(original).expect(200);
+      expect(first.body.status).toBe('SIMULATED');
+      offer = { ...offer, premiumMinor: '12000001' };
+      const changed = await review();
+      const second = await submit()
+        .set('Idempotency-Key', 'second-renewal-key')
+        .send(changed)
+        .expect(200);
+      expect(second.body.status).toBe('SIMULATED');
+
+      await restart(service(enabled, undefined, { quotes }));
+      await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    });
+
     it('recovers a unique renewal beyond 1,024 claims without redispatch', async () => {
       await seedHistory('insurance:renewal:fixture:v1');
       const body = await loseReceipt();
@@ -572,7 +597,7 @@ describe('POST insurance-simulations', () => {
           key: { gt: expect.any(String) },
         },
         orderBy: { key: 'asc' },
-        select: { key: true, requestHash: true, createdAt: false },
+        select: { key: true, requestHash: true, claimToken: true, createdAt: false },
         take: 2,
       });
       expect(simulate).toHaveBeenCalledTimes(1);
@@ -621,7 +646,7 @@ describe('POST insurance-simulations', () => {
       expect(attempts.findMany).toHaveBeenCalledWith({
         where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
         orderBy: { key: 'asc' },
-        select: { key: true, requestHash: true, createdAt: false },
+        select: { key: true, requestHash: true, claimToken: true, createdAt: false },
         take: 1,
       });
       await recover(nonce).send(recovery).expect(200, receipt);
@@ -1209,6 +1234,41 @@ describe('POST insurance-simulations', () => {
       return { offers: result.offers, bindings: result.saleBindings };
     }
 
+    it.each(['completed', 'interrupted'])(
+      'refuses new-sale recovery across mixed prices without redispatch (%s)',
+      async (completion) => {
+        const sampleA = offline('offline-a');
+        const quotes = { sampleA, sampleB: offline('offline-b') };
+        sampleA.quote.mockResolvedValue({ window, offer: offers.sampleA });
+        await restart(service(enabled, undefined, { quotes }));
+        const { bindings } = await compare();
+        const original = { ...selection, adapterBinding: bindings.sampleA };
+        const first = await caller().send({ selection: original }).expect(200);
+        expect(first.body.status).toBe('SIMULATED');
+        const offer = { ...offers.sampleA, premiumMinor: '12000001' };
+        sampleA.quote.mockResolvedValue({ window, offer });
+        if (completion === 'interrupted') {
+          jest
+            .mocked(attempts.updateMany)
+            .mockRejectedValueOnce(new Error('Interrupted completion'));
+        }
+        const second = await caller()
+          .set('Idempotency-Key', 'second-sale-key')
+          .send({ selection: { ...original, offer } })
+          .expect(completion === 'interrupted' ? 500 : 200);
+        if (completion === 'completed') expect(second.body.status).toBe('SIMULATED');
+
+        await restart(service(enabled, undefined, { quotes }));
+        await caller()
+          .set('Idempotency-Key', 'sale-recovery-key')
+          .send({ operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' })
+          .expect(200, { status: 'UNVERIFIED' });
+        expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+        expect(sampleA.lookup).not.toHaveBeenCalled();
+        expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      },
+    );
+
     it('recovers the exact original adapter without fetching a quote or disclosing its binding', async () => {
       const sampleA = offline('offline-a');
       const sampleB = offline('offline-b');
@@ -1533,6 +1593,40 @@ describe('POST insurance-simulations', () => {
       await restart(service(enabled, undefined, { newSale: new FixtureNewSaleProvider(shared) }));
     }
 
+    it('recovers an exact untagged v1 receipt alongside another actor’s tagged sale', async () => {
+      const first = await authorized().send({ selection }).expect(200);
+      const where = {
+        organizationId: 'org-a',
+        endpoint: 'insurance:new-sale:fixture:v1',
+        key: hashRequest({ organizationId: 'org-a', key }),
+      };
+      const current = await attempts.findFirst({ where });
+      if (!current) throw new Error('Missing fixture claim');
+      const { requestHash, claimToken, state } = current;
+      const outcome = { status: 'SIMULATED', reference: first.body.reference };
+      const legacySeal = hashRequest({ ...where, requestHash, responseStatus: 200, outcome });
+      await expect(
+        attempts.updateMany({
+          where: { ...where, requestHash, claimToken, state },
+          data: { claimToken: legacySeal },
+        }),
+      ).resolves.toEqual({ count: 1 });
+      await authorized()
+        .set('test-user', 'another')
+        .set('Idempotency-Key', 'other-actor-key')
+        .send({ selection })
+        .expect(200);
+      await restart(service(enabled));
+      const result = await recover().expect(200);
+      expect(result.body).toMatchObject({
+        status: 'RECOVERED',
+        reference: outcome.reference,
+        selection,
+      });
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
     it('recovers a unique sale beyond 1,024 claims without redispatch', async () => {
       await seedHistory('insurance:new-sale:fixture:v1');
       await loseReceipt();
@@ -1714,7 +1808,7 @@ describe('POST insurance-simulations', () => {
       await recover().expect(200, { status: 'UNVERIFIED' });
       expect(candidates).toHaveBeenCalledWith({
         ...query,
-        select: { key: true, requestHash: true, createdAt: true },
+        select: { key: true, requestHash: true, claimToken: true, createdAt: true },
       });
       jest.mocked(attempts.count).mockResolvedValueOnce(recoveryHistorySize);
       await recover().expect(200, { status: 'UNVERIFIED' });

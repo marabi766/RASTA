@@ -403,7 +403,7 @@ describe('durable fixture issuance', () => {
       expect(sealed).toEqual([
         {
           ...original[0],
-          claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
+          claimToken: expect.stringMatching(/^v2\.[a-f0-9]{64}\.[a-f0-9]{64}$/),
           responseBody: result,
         },
       ]);

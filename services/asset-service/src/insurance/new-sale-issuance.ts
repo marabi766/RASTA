@@ -8,6 +8,7 @@ import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
   recheckAccess,
+  recoveryTag,
   unresolvedDispatch,
   type AttemptKey,
   type NewSaleAttemptStore,
@@ -319,6 +320,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const match = () =>
       this.attempts.uniqueRecovery<NewSaleSelection>({
         kind: 'newSale',
+        tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
         matches: ({ key, requestHash, createdAt }) => {
           const window = fixtureSaleWindow(createdAt);
           return (['sampleA', 'sampleB'] as const)
@@ -420,6 +422,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       request: {
         key: scope,
         requestHash: newSaleHash(scope, userId, assetId, selection, ownershipBinding),
+        recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
         recheckNewSale: async () => {
           await recheck();
         },

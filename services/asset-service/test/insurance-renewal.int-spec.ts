@@ -355,7 +355,11 @@ describe('durable fixture renewal', () => {
       expect(binding).toMatch(/^[a-f0-9]{64}$/);
       const original = await attempts();
       expect(original).toEqual([
-        { ...completedAttempt(binding), responseBody: { status: 'TIMED_OUT' } },
+        {
+          ...completedAttempt(binding),
+          claimToken: expect.stringMatching(/^v2\.[a-f0-9]{64}\.[a-f0-9]{64}$/),
+          responseBody: { status: 'TIMED_OUT' },
+        },
       ]);
 
       await post().set('test-role', 'DRIVER').send(status).expect(403);
