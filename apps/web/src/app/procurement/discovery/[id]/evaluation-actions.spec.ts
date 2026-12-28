@@ -455,19 +455,37 @@ it('recovers a lost reply through buyer reads alone, even after pending and an o
   expect(new Headers(gateway.mock.calls[0]?.[1]?.headers).get('idempotency-key')).toBeTruthy();
 });
 
-it('refuses switched buyers, lost roles, another subject and ended sessions before reading', async () => {
+it('denies finalization and readback outside the signed buyer context', async () => {
   const data = form();
+  const write = new FormData();
+  for (const [field, value] of data) write.set(field, value);
+  write.set('confirm', 'freeze');
+  const actor = { rasta_uid: 'USR-test' };
   for (const session of [
     {
       ...buyer,
       organizationId: 'ORG-B',
-      accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN']),
+      accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN'], actor),
     },
-    { ...buyer, accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']) },
+    { ...buyer, accessToken: actingAccessToken('ORG-A', ['OPERATOR'], actor) },
+    ...['SUPPLIER', 'AUDITOR', 'UNION_ADMIN'].map((role) => ({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', role], actor),
+    })),
+    {
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+        ...actor,
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    },
     { ...buyer, subject: 'other' },
     null,
   ]) {
-    jest.mocked(currentSession).mockResolvedValueOnce(session);
+    jest.mocked(currentSession).mockResolvedValue(session);
+    expect(await submitFinalization(null, write)).toEqual(
+      session ? { kind: 'RELOAD' } : { kind: 'REFUSED', reason: 'NO_SESSION' },
+    );
     expect(await checkFinalization(held, data)).toEqual(unavailable);
   }
   expect(gateway).not.toHaveBeenCalled();
