@@ -65,6 +65,8 @@ interface FileCandidate {
   readonly stage: 'original' | 'missing' | 'corrected';
   readonly selected: ReadonlySet<ProvinceModule>;
   readonly missing: readonly ModuleOption[];
+  // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
+  readonly confirmFor?: ReadonlySet<ProvinceModule>;
 }
 type Review = keyof typeof reviewMessages | FileCandidate;
 
@@ -154,21 +156,27 @@ function changes(title: string, items: readonly string[]): ReactElement | null {
   );
 }
 
+function selectionChanges(
+  options: readonly ModuleOption[],
+  before: ReadonlySet<ProvinceModule>,
+  after: ReadonlySet<ProvinceModule>,
+) {
+  const added = options.filter((x) => !before.has(x.id) && after.has(x.id)).map((x) => x.label);
+  const removed = options.filter((x) => before.has(x.id) && !after.has(x.id)).map((x) => x.label);
+  return { added, removed, changed: added.length + removed.length > 0 };
+}
+
 function compare(options: readonly ModuleOption[], selected: ReadonlySet<ProvinceModule>) {
   const current = options.filter((item) => item.selected);
   const proposed = options.filter((item) => selected.has(item.id));
   const currentServices = serviceNames(current);
   const nextServices = serviceNames(proposed);
-  const added = proposed.filter((x) => !x.selected).map((x) => x.label);
-  const removed = current.filter((x) => !selected.has(x.id)).map((x) => x.label);
   const closure = dependencyClosure(options, selected);
   return {
-    added,
-    removed,
+    ...selectionChanges(options, new Set(current.map((item) => item.id)), selected),
     closure,
     missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
     valid: proposed.length === selected.size && closure.size === selected.size && selected.size > 0,
-    changed: added.length + removed.length > 0,
     nextServices,
     newServices: [...nextServices].filter((label) => !currentServices.has(label)),
     retiredServices: [...currentServices].filter((label) => !nextServices.has(label)),
@@ -222,9 +230,13 @@ export function ProvincePlanner({
   const candidate = typeof review === 'string' ? null : review;
   const filePlan =
     candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
+  const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
+  const draftDiff = incoming ? selectionChanges(options, selected, incoming.selected) : null;
+  const replacement = incoming?.confirmFor === selected ? draftDiff : null;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
   const fileSummary = useRef<HTMLParagraphElement>(null);
+  const replacementSummary = useRef<HTMLElement>(null);
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
   const helpId = useId();
@@ -238,12 +250,18 @@ export function ProvincePlanner({
   }, [removal]);
 
   useEffect(() => {
-    if (candidate?.stage === 'corrected') fileSummary.current?.focus();
+    if (candidate?.confirmFor) replacementSummary.current?.focus();
+    else if (candidate?.stage === 'corrected') fileSummary.current?.focus();
   }, [candidate]);
 
   function clearReview(): void {
     readId.current++;
     setReview(null);
+  }
+
+  function discardFile(): void {
+    clearReview();
+    picker.current?.focus();
   }
 
   function updateDraft(next: ReadonlySet<ProvinceModule>, change?: DraftChange): void {
@@ -252,12 +270,17 @@ export function ProvincePlanner({
     setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
   }
 
-  function applyFile(next: ReadonlySet<ProvinceModule>): void {
-    if (next.size !== selected.size || [...next].some((id) => !selected.has(id))) {
-      updateDraft(next, 'import');
+  function applyFile(): void {
+    if (!incoming || !draftDiff) return;
+    if (changed && draftDiff.changed && !replacement) {
+      setReview({ ...incoming, confirmFor: selected });
+      return;
+    }
+    if (draftDiff.changed) {
+      updateDraft(incoming.selected, 'import');
     } else if (previous?.change === 'removal') {
       // Reapplying the same file may retain import undo, but ends removal undo.
-      updateDraft(next);
+      updateDraft(incoming.selected);
     }
     clearReview();
     preview.current?.focus();
@@ -375,7 +398,7 @@ export function ProvincePlanner({
                   {reviewMessages[review]}
                 </p>
               )}
-              {candidate && candidate.missing.length > 0 && (
+              {candidate && candidate.missing.length > 0 && !replacement && (
                 <Alert
                   tone="warning"
                   className="mt-3"
@@ -415,11 +438,40 @@ export function ProvincePlanner({
                   <p className="text-sm leading-7 text-content-muted">
                     هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. تنظیمات فعال استان تغییر
                     نمی‌کند.
-                    {filePlan.changed && ' با پذیرش این طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
+                    {draftDiff?.changed && ' با پذیرش این طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
                   </p>
                 </div>
               )}
-              {review !== null && (
+              {replacement && (
+                <section
+                  aria-label="مقایسه با پیش‌نویس"
+                  ref={replacementSummary}
+                  tabIndex={-1}
+                  className="mt-3"
+                >
+                  <Alert
+                    tone="warning"
+                    title="پیش‌نویس فعلی جایگزین شود؟"
+                    actions={
+                      <>
+                        <Button type="button" tone="secondary" onClick={discardFile}>
+                          انصراف
+                        </Button>
+                        <Button type="button" onClick={applyFile}>
+                          جایگزینی پیش‌نویس
+                        </Button>
+                      </>
+                    }
+                  >
+                    {replacement.removed.length === 0 && <p>هیچ ماژولی از پیش‌نویس حذف نمی‌شود.</p>}
+                    <dl>
+                      {changes('حذف از پیش‌نویس', replacement.removed)}
+                      {changes('افزودن به پیش‌نویس', replacement.added)}
+                    </dl>
+                  </Alert>
+                </section>
+              )}
+              {review !== null && !replacement && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {candidate?.stage === 'missing' && (
                     <Button
@@ -429,21 +481,14 @@ export function ProvincePlanner({
                       پیش‌نمایش طرح با پیش‌نیازها
                     </Button>
                   )}
-                  {candidate && filePlan?.valid && filePlan.changed && (
-                    <Button type="button" onClick={() => applyFile(candidate.selected)}>
-                      {candidate.stage === 'corrected'
+                  {incoming && (
+                    <Button type="button" onClick={applyFile}>
+                      {incoming.stage === 'corrected'
                         ? 'اعمال طرح اصلاح‌شده در پیش‌نویس'
                         : 'پیش‌نمایش طرح فایل'}
                     </Button>
                   )}
-                  <Button
-                    type="button"
-                    tone="quiet"
-                    onClick={() => {
-                      clearReview();
-                      picker.current?.focus();
-                    }}
-                  >
+                  <Button type="button" tone="quiet" onClick={discardFile}>
                     کنار گذاشتن فایل
                   </Button>
                 </div>

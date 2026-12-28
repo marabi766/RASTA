@@ -28,6 +28,11 @@ const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
 const reviewDependencies = 'پیش‌نمایش طرح با پیش‌نیازها';
 const applyCorrection = 'اعمال طرح اصلاح‌شده در پیش‌نویس';
+const replaceName = 'جایگزینی پیش‌نویس';
+const comparison = (): HTMLElement => screen.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
+function confirmReplacement(): void {
+  fireEvent.click(within(comparison()).getByRole('button', { name: replaceName }));
+}
 function expectNoCorrection(): void {
   expect(screen.queryByRole('button', { name: reviewDependencies })).toBeNull();
   expect(screen.queryByRole('button', { name: applyCorrection })).toBeNull();
@@ -47,9 +52,11 @@ function pick(...files: File[]): void {
   fireEvent.change(picker(), { target: { files } });
 }
 
-async function applyFile(contents: string): Promise<void> {
+async function applyFile(contents: string, action: 'direct' | 'replace' = 'direct'): Promise<void> {
   pick(file(contents));
   fireEvent.click(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+  if (action === 'replace') confirmReplacement();
+  else expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
 }
 
 it('completes dependencies explicitly, previews actual service deltas and exports only the selection', async () => {
@@ -339,6 +346,18 @@ it('reviews the actual download locally before replacing a draft, then resets to
     expect(await axe(container)).toHaveNoViolations();
 
     fireEvent.click(apply);
+    expect(comparison()).toHaveFocus();
+    const diff = within(comparison());
+    expect(diff.getByText('حذف از پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^مدیریت موجودی انبار، بیمه$/,
+    );
+    expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^سفارش مستقیم قطعات، تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+    );
+    expect(download()).toBe(draft);
+    expect(undo()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+    confirmReplacement();
     expect(preview()).toBeNull();
     expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
     expect(download()).toBe(exported);
@@ -353,7 +372,7 @@ it('reviews the actual download locally before replacing a draft, then resets to
     expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
     expect(undo()).toBeNull();
 
-    await applyFile(exported);
+    await applyFile(exported, 'replace');
     reset();
     expect(undo()).toBeNull();
     expect(getPlan()).toBeNull();
@@ -373,7 +392,7 @@ it.each([
     toggle('سفارش مستقیم قطعات');
     const exported = download();
     toggle('تجمیع تقاضاها');
-    await applyFile(exported);
+    await applyFile(exported, 'replace');
     expect(undo()).toBeEnabled();
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
     rerender(<ProvinceConfiguration />);
@@ -419,6 +438,65 @@ function pickPendingFile(contents = raw): () => Promise<void> {
   return resume;
 }
 
+it.each([
+  { kind: 'valid', contents: raw, removed: 'تجمیع تقاضاها، استعلام محرمانهٔ قیمت' },
+  { kind: 'corrected', contents: incomplete, removed: 'سفارش مستقیم قطعات' },
+])(
+  'cancels a $kind replacement without losing draft selections or undo',
+  async ({ contents, removed }) => {
+    boot(['insurance']);
+    const draft = JSON.stringify({ ...plan, modules: ['parts', 'procurement', 'rfq'] });
+    await applyFile(draft);
+    pick(file(contents));
+    if (contents === incomplete) {
+      fireEvent.click(await screen.findByRole('button', { name: reviewDependencies }));
+      fireEvent.click(screen.getByRole('button', { name: applyCorrection }));
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+    }
+    const diff = within(comparison());
+    expect(diff.getByText('حذف از پیش‌نویس').nextElementSibling?.textContent).toBe(removed);
+    expect(diff.queryByText('افزودن به پیش‌نویس')).toBeNull();
+    expect(download()).toBe(draft);
+    fireEvent.click(diff.getByRole('button', { name: 'انصراف' }));
+    expect(picker()).toHaveFocus();
+    expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+    expect(download()).toBe(draft);
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(getPlan()).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+  },
+);
+
+it('invalidates a replacement on a draft edit or a new invalid file', async () => {
+  boot(['insurance']);
+  toggle('بیمه');
+  pick(file(raw));
+  fireEvent.click(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+  expect(comparison()).toHaveTextContent('هیچ ماژولی از پیش‌نویس حذف نمی‌شود.');
+  expect(getPlan()).toBeNull();
+  toggle('تجمیع تقاضاها');
+  expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+  const draft = download();
+  fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+  expect(comparison()).toHaveTextContent('تجمیع تقاضاها');
+  // An uploaded file cannot supply its own replacement confirmation.
+  const forged = { ...plan, modules: ['parts', 'procurement', 'rfq'], confirmFor: ['procurement'] };
+  pick(file(JSON.stringify(forged)));
+  expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+  expect(await screen.findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expect(preview()).toBeNull();
+  expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+  expect(download()).toBe(draft);
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).not.toBeChecked();
+  expect(undo()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+  for (const label of ['سفارش مستقیم قطعات', 'تجمیع تقاضاها', 'استعلام محرمانهٔ قیمت']) {
+    expect(screen.getByText(label).closest('li')).toHaveTextContent('غیرفعال');
+  }
+  expect(screen.getByText('فعال').closest('li')).toContainElement(screen.getByText('بیمه'));
+});
+
 it('restores the draft at application time and requires its missing dependencies before export', async () => {
   boot(['insurance']);
   pick(file(raw));
@@ -426,6 +504,9 @@ it('restores the draft at application time and requires its missing dependencies
   toggle('استعلام محرمانهٔ قیمت');
   expect(getPlan()).toBeNull();
   fireEvent.click(apply);
+  expect(comparison()).toHaveTextContent('استعلام محرمانهٔ قیمت');
+  expect(getPlan()).toBeNull();
+  confirmReplacement();
   expect(download()).toBe(raw);
   expect(undo()).toBeEnabled();
   const finish = pickPendingFile();
@@ -446,7 +527,7 @@ it('restores the draft at application time and requires its missing dependencies
 it('preserves an empty draft through a rejected file and blocks its export after undo', async () => {
   boot(['insurance']);
   toggle('بیمه');
-  await applyFile(raw);
+  await applyFile(raw, 'replace');
   pick(file(JSON.stringify({ ...plan, modules: ['rfq'] })));
   expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
   expect(download()).toBe(raw);
@@ -461,15 +542,15 @@ it('keeps only the last distinct import reversible until the next edit', async (
   toggle('مدیریت موجودی انبار');
   await applyFile(download());
   expect(undo()).toBeNull();
-  await applyFile(raw);
+  await applyFile(raw, 'replace');
   expect(undo()).toBeEnabled();
   const next = JSON.stringify({ ...plan, modules: ['procurement', 'rfq'] });
-  await applyFile(next);
+  await applyFile(next, 'replace');
   await applyFile(next);
   fireEvent.click(screen.getByRole('button', { name: undoName }));
   expect(download()).toBe(raw);
   expect(undo()).toBeNull();
-  await applyFile(next);
+  await applyFile(next, 'replace');
   toggle('بیمه');
   expect(undo()).toBeNull();
   toggle('بیمه');
@@ -481,7 +562,7 @@ it('keeps import undo on cancellation and replaces it on confirmed removal', asy
   boot(['insurance']);
   toggle('مدیریت موجودی انبار');
   const imported = JSON.stringify({ ...plan, modules: ['parts', 'procurement', 'rfq'] });
-  await applyFile(imported);
+  await applyFile(imported, 'replace');
   toggle('تجمیع تقاضاها');
   expect(undo()).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
@@ -528,7 +609,7 @@ it('expires removal undo on import and only restores the post-removal draft', as
   toggle('سفارش مستقیم قطعات');
   removeDraftDemands();
   const remaining = download();
-  await applyFile(raw);
+  await applyFile(raw, 'replace');
   expect(undoRemoval()).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: undoName }));
   expect(download()).toBe(remaining);
@@ -582,6 +663,8 @@ it.each([
   expect(await screen.findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
   expect(container.innerHTML).not.toContain('private');
   expect(preview()).toBeNull();
+  expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).not.toBeChecked();
   expectNoCorrection();
   expect(download()).toBe(draft);
 });
@@ -639,6 +722,15 @@ it('reviews the exact missing dependencies before applying and undoing a local c
     toggle('سفارش مستقیم قطعات');
     const atApply = download();
     fireEvent.click(review.getByRole('button', { name: applyCorrection }));
+    const diff = within(comparison());
+    expect(diff.getByText('حذف از پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^پاداش‌ها، بیمه$/,
+    );
+    expect(diff.getByText('افزودن به پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^تجمیع تقاضاها، استعلام محرمانهٔ قیمت، مدیریت موجودی انبار، حمل مرجوعی قطعات$/,
+    );
+    expect(download()).toBe(atApply);
+    confirmReplacement();
     expectNoCorrection();
     expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
     expect(download()).toBe(
