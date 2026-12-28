@@ -46,6 +46,7 @@ function count(value: number): string {
 
 // Match the exact download accepted by scripts/province-change-plan.mjs.
 const PLAN_FORMAT = 'province-change-v1';
+const EVIDENCE_FORMAT = 'province-change-evidence-v1';
 const MAX_PLAN_BYTES = 4096;
 
 function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): string {
@@ -55,7 +56,7 @@ function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): stri
 const reviewMessages = {
   reading: 'در حال بررسی فایل طرح…',
   size: 'یک فایل غیرخالی با حجم حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت انتخاب کنید.',
-  invalid: 'فایل طرح معتبر نیست. فایل اصلی دریافت‌شده از این صفحه را بدون ویرایش انتخاب کنید.',
+  invalid: 'فایل طرح معتبر نیست. فایل اصلی طرح یا تطبیق مقصد را بدون ویرایش انتخاب کنید.',
   unreadable: 'خواندن فایل ممکن نشد. دوباره انتخاب کنید.',
   stale: 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست. طرح تازه‌ای از همین صفحه دریافت کنید.',
   incomplete: 'یکی از پیش‌نیازهای ماژول‌های این طرح در فهرست ماژول‌ها موجود نیست.',
@@ -68,7 +69,13 @@ interface FileCandidate {
   // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
   readonly confirmFor?: ReadonlySet<ProvinceModule>;
 }
-type Review = keyof typeof reviewMessages | FileCandidate;
+interface EvidenceReview {
+  readonly stage: 'evidence';
+  readonly digestMatches: boolean;
+  readonly inactive: readonly string[];
+  readonly unexpected: readonly string[];
+}
+type Review = keyof typeof reviewMessages | FileCandidate | EvidenceReview;
 
 async function inspectPlan(
   file: File,
@@ -93,14 +100,15 @@ async function inspectPlan(
   }
   if (!bytes) return 'unreadable';
   if (bytes.byteLength !== size) return 'size';
-  const schema = z.strictObject({
-    format: z.literal(PLAN_FORMAT),
-    source: z.string().regex(/^[a-f0-9]{64}$/),
-    modules: z
-      .array(z.enum(options.map((item) => item.id)))
-      .min(1)
-      .max(options.length),
-  });
+  const digest = z.string().regex(/^[a-f0-9]{64}$/);
+  const modules = z
+    .array(z.enum(options.map((item) => item.id)))
+    .min(1)
+    .max(options.length);
+  const schema = z.discriminatedUnion('format', [
+    z.strictObject({ format: z.literal(PLAN_FORMAT), source: digest, modules }),
+    z.strictObject({ format: z.literal(EVIDENCE_FORMAT), targetDigest: digest, modules }),
+  ]);
   let raw: string;
   let value: unknown;
   try {
@@ -114,6 +122,20 @@ async function inspectPlan(
   if (!parsed.success) return 'invalid';
   const selected = new Set(parsed.data.modules);
   // Re-encoding the set also rejects duplicate fields, repeated IDs and noncanonical order.
+  if (parsed.data.format === EVIDENCE_FORMAT) {
+    const { format, targetDigest } = parsed.data;
+    const canonical = JSON.stringify({ format, targetDigest, modules: [...selected].sort() });
+    if (raw.trim() !== canonical) return 'invalid';
+    // Evidence only compares with the active profile. Never repair it or offer it as a draft.
+    const target = compare(options, selected);
+    if (!target.valid) return 'invalid';
+    return {
+      stage: 'evidence',
+      digestMatches: targetDigest === source,
+      inactive: target.added,
+      unexpected: target.removed,
+    };
+  }
   if (raw.trim() !== encodePlan(parsed.data.source, selected)) return 'invalid';
   if (parsed.data.source !== source) return 'stale';
   const plan = compare(options, selected);
@@ -153,6 +175,31 @@ function changes(title: string, items: readonly string[]): ReactElement | null {
       <dt className="text-xs font-medium text-content-muted">{title}</dt>
       <dd className="text-sm font-medium leading-7 text-content">{items.join('، ')}</dd>
     </div>
+  );
+}
+
+function EvidenceResult({ review }: { review: EvidenceReview }): ReactElement {
+  const { digestMatches, inactive, unexpected } = review;
+  const sameModules = inactive.length === 0 && unexpected.length === 0;
+  if (digestMatches && sameModules) {
+    return (
+      <Alert tone="success" className="mt-3" title="نمایهٔ فعال وب با مقصد طرح یکسان است.">
+        اثر انگشت و فهرست ماژول‌ها مطابقت دارند. سلامت سرویس‌ها بررسی نشده است.
+      </Alert>
+    );
+  }
+  return (
+    <Alert tone="warning" className="mt-3" title="نمایهٔ فعال وب با مقصد طرح هم‌خوان نیست.">
+      {sameModules
+        ? 'ماژول‌ها یکسان‌اند، اما اثر انگشت مقصد متفاوت است. استان و نسخهٔ فایل را بررسی کنید.'
+        : 'فهرست ماژول‌های فعال با مقصد طرح تفاوت دارد.'}
+      {!sameModules && (
+        <dl>
+          {changes('ماژول‌های مقصد که فعال نیستند', inactive)}
+          {changes('ماژول‌های فعال خارج از طرح', unexpected)}
+        </dl>
+      )}
+    </Alert>
   );
 }
 
@@ -227,7 +274,8 @@ export function ProvincePlanner({
   const [removal, setRemoval] = useState<Removal | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
-  const candidate = typeof review === 'string' ? null : review;
+  const checkedFile = typeof review === 'string' ? null : review;
+  const candidate = checkedFile?.stage === 'evidence' ? null : checkedFile;
   const filePlan =
     candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
   const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
@@ -386,8 +434,9 @@ export function ProvincePlanner({
                   />
                 </label>
                 <p id={panelId + '-file-help'} className="text-sm leading-6 text-content-muted">
-                  فایل JSON طرح (حداکثر {count(MAX_PLAN_BYTES)} بایت) فقط در این مرورگر بررسی می‌شود
-                  و به سرور فرستاده نمی‌شود.
+                  فایل JSON طرح یا تطبیق مقصد (حداکثر {count(MAX_PLAN_BYTES)} بایت) فقط در این
+                  مرورگر بررسی می‌شود و به سرور فرستاده نمی‌شود. فایل تطبیق مقصد را برای مقایسه با
+                  نمایهٔ فعال وب بدون تغییر پیش‌نویس انتخاب کنید.
                 </p>
               </div>
               {typeof review === 'string' && (
@@ -398,6 +447,7 @@ export function ProvincePlanner({
                   {reviewMessages[review]}
                 </p>
               )}
+              {checkedFile?.stage === 'evidence' && <EvidenceResult review={checkedFile} />}
               {candidate && candidate.missing.length > 0 && !replacement && (
                 <Alert
                   tone="warning"

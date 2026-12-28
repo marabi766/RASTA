@@ -10,6 +10,10 @@
 // and keep stdout only on exit 0. Exported profiles include the province ID.
 // RASTA_PROVINCE_CHANGE_OUTPUT=forward node scripts/province-change-plan.mjs < change.json > target-profile.json
 // Set RASTA_PROVINCE_PROFILE to the file contents for the bundle planner.
+// Save the target evidence from the same proposal before changing the profile.
+// RASTA_PROVINCE_CHANGE_OUTPUT=evidence node scripts/province-change-plan.mjs < change.json > evidence.json
+// Compare it with the active profile later, without a backup or an import.
+// RASTA_PROVINCE_CHANGE_OUTPUT=verify node scripts/province-change-plan.mjs < evidence.json
 //
 // Save the reverse proposal separately.
 // RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs < change.json > reverse.json
@@ -28,15 +32,20 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 import { matchRestoreTargets } from './restore-targets.mjs';
 
 const FORMAT = 'province-change-v1';
+const EVIDENCE_FORMAT = 'province-change-evidence-v1';
 const FORWARD_OUTPUT = 'forward';
+const EVIDENCE_OUTPUT = 'evidence';
+const VERIFY_OUTPUT = 'verify';
 const REVERSE_OUTPUT = 'reverse';
 const PREVIOUS_OUTPUT = 'previous';
+const OUTPUTS = [FORWARD_OUTPUT, EVIDENCE_OUTPUT, VERIFY_OUTPUT, REVERSE_OUTPUT, PREVIOUS_OUTPUT];
 const LIMIT = 4096;
 const MANIFEST_LIMIT = 64 * 1024;
 const DUMP_FIELDS = ['database', 'bytes', 'sha256'];
 const GROUP_OR_OTHER_WRITE = 0o022n;
 const invalid = 'Invalid province change proposal.';
 const stale = 'The proposal does not match this deployment selection.';
+const mismatch = 'Change evidence does not match the active province profile.';
 const invalidBackup = 'Invalid or mismatched current province backup.';
 const invalidOriginalBackup = 'Invalid or mismatched original province backup.';
 // Keep recovery hints independent of private paths, environment values and filesystem errors.
@@ -247,6 +256,46 @@ export async function createForwardProfile(raw, source) {
   return { profile: change.targetProfile.RASTA_PROVINCE_PROFILE };
 }
 
+/** @param {{digest: string, plan: {modules: readonly string[]}}} target */
+function encodeEvidence(target) {
+  return JSON.stringify({
+    format: EVIDENCE_FORMAT,
+    targetDigest: target.digest,
+    modules: target.plan.modules,
+  });
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{evidence: string} | {error: string}>}
+ */
+export async function createChangeEvidence(raw, source) {
+  const change = await validateExport(raw, source);
+  if ('error' in change) return change;
+  return { evidence: encodeEvidence(change.after) };
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{kind: 'active-profile-match'} | {error: string}>}
+ */
+export async function verifyChangeEvidence(raw, source) {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > LIMIT) return { error: mismatch };
+  try {
+    if (JSON.parse(raw)?.format !== EVIDENCE_FORMAT) return { error: mismatch };
+  } catch {
+    return { error: mismatch };
+  }
+  const active = await prepareBundle({ RASTA_PROVINCE_PROFILE: source.RASTA_PROVINCE_PROFILE });
+  if ('error' in active) return active;
+  // Compare the entire canonical envelope. Never derive the expected digest or
+  // the module list from the file being checked.
+  if (raw.trim() !== encodeEvidence(active)) return { error: mismatch };
+  return { kind: 'active-profile-match' };
+}
+
 /**
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
@@ -358,8 +407,7 @@ function changePreview(prior, target, rollbackBackup) {
 async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
   const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
-  if (output !== undefined && ![FORWARD_OUTPUT, REVERSE_OUTPUT, PREVIOUS_OUTPUT].includes(output))
-    return { error: invalid };
+  if (output !== undefined && !OUTPUTS.includes(output)) return { error: invalid };
   const input = Buffer.alloc(LIMIT);
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -369,6 +417,8 @@ async function cli() {
   }
   const raw = input.toString('utf8', 0, bytes);
   if (output === FORWARD_OUTPUT) return createForwardProfile(raw, process.env);
+  if (output === EVIDENCE_OUTPUT) return createChangeEvidence(raw, process.env);
+  if (output === VERIFY_OUTPUT) return verifyChangeEvidence(raw, process.env);
   if (output === REVERSE_OUTPUT) return createReverseSelection(raw, process.env);
   if (output === PREVIOUS_OUTPUT) return createPreviousProfile(raw, process.env);
   return checkProvinceChange(raw, process.env);
@@ -384,6 +434,8 @@ if (import.meta.main) {
     process.stdout.write(result.profile + '\n');
   } else if ('selection' in result) {
     process.stdout.write(result.selection + '\n');
+  } else if ('evidence' in result) {
+    process.stdout.write(result.evidence + '\n');
   } else {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   }

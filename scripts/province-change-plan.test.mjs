@@ -16,9 +16,11 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   checkProvinceChange,
+  createChangeEvidence,
   createForwardProfile,
   createPreviousProfile,
   createReverseSelection,
+  verifyChangeEvidence,
 } from './province-change-plan.mjs';
 import { profileDigest } from './province-start.mjs';
 import { prepareBundle, provinceBundlePlan } from './province-bundle-plan.mjs';
@@ -65,6 +67,9 @@ test('a plan from the platform is accepted only in its original province and sel
 const upgraded = { ...base, modules: ['parts', 'procurement', 'rfq'] };
 const upgrade = JSON.stringify({ ...example, modules: upgraded.modules });
 const forwardMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };
+const evidenceMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'evidence' };
+const verifyMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'verify' };
+const mismatch = 'Change evidence does not match the active province profile.';
 const exportMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse' };
 const invalidProposal = 'Invalid province change proposal.';
 const staleProposal = 'The proposal does not match this deployment selection.';
@@ -256,6 +261,89 @@ test('forward export feeds the exact target profile directly to the bundle plann
   const preview = await checkProvinceChange(upgrade, config);
   assert.ok(!('error' in preview));
   assert.deepEqual(bundle.plan, preview.target);
+});
+
+test('only the exact active province and module selection match the validated target evidence', (t) => {
+  const { env, root } = fixture(t);
+  const original = backupFiles(root);
+  const target = offline([script], upgrade, { ...env, ...forwardMode });
+  const evidence = offline([script], upgrade, { ...env, ...evidenceMode });
+  const expected = {
+    format: 'province-change-evidence-v1',
+    targetDigest: profileDigest(JSON.parse(target)),
+    modules: upgraded.modules,
+  };
+  assert.equal(evidence, JSON.stringify(expected) + '\n');
+  assert.ok(!evidence.includes(example.source));
+  const active = { ...upgraded, modules: [...upgraded.modules].reverse() };
+  const source = { ...verifyMode, RASTA_PROVINCE_PROFILE: JSON.stringify(active) };
+  assert.deepEqual(JSON.parse(offline([script], evidence, source)), {
+    kind: 'active-profile-match',
+  });
+  for (const profile of [
+    { ...upgraded, provinceId: 'other-private-province' },
+    { ...upgraded, modules: ['parts', 'procurement'] }, // Same services, RFQ still disabled.
+    { ...upgraded, modules: [...upgraded.modules, 'inventory'] },
+    base,
+  ]) {
+    offline(
+      [script],
+      evidence,
+      { ...verifyMode, RASTA_PROVINCE_PROFILE: JSON.stringify(profile) },
+      1,
+      mismatch,
+    );
+  }
+  offline([script], JSON.stringify({ ...expected, modules: ['parts'] }), source, 1, mismatch);
+  offline(
+    [script],
+    JSON.stringify({ ...expected, targetDigest: example.source }),
+    source,
+    1,
+    mismatch,
+  );
+  offline([script], evidence, env, 1, invalidProposal);
+  offline([script], upgrade, source, 1, mismatch);
+  assert.deepEqual(backupFiles(root), original);
+});
+
+test('evidence export enforces the same source, target and backup gates as forward export', async (t) => {
+  const { env } = fixture(t);
+  offline([script], upgrade, { ...config, ...evidenceMode }, 1);
+  const stale = JSON.stringify({ ...example, source: profileDigest(upgraded) });
+  offline([script], stale, { ...env, ...evidenceMode }, 1, staleProposal);
+  for (const proposal of [
+    { ...example, modules: ['rfq'] },
+    { ...example, targetDigest: profileDigest(upgraded) },
+    { ...example, modules: [...base.modules].sort() },
+  ]) {
+    assert.deepEqual(await createChangeEvidence(JSON.stringify(proposal), env), {
+      error: invalidProposal,
+    });
+  }
+});
+
+test('verification rejects malformed, noncanonical and mixed evidence without echoing input', async () => {
+  const evidence = {
+    format: 'province-change-evidence-v1',
+    targetDigest: profileDigest(base),
+    modules: [...base.modules].sort(),
+  };
+  const raw = JSON.stringify(evidence);
+  for (const input of [
+    '\uFEFF' + raw,
+    raw + ' '.repeat(4096),
+    raw.replace('{', '{"modules":[],'),
+    JSON.stringify({ ...evidence, source: example.source }),
+    JSON.stringify({ ...evidence, modules: base.modules }),
+    JSON.stringify({ ...evidence, modules: ['inventory', 'parts', 'parts'] }),
+    JSON.stringify({ ...evidence, targetDigest: 'private-value' }),
+  ]) {
+    assert.deepEqual(await verifyChangeEvidence(input, config), { error: mismatch });
+  }
+  assert.deepEqual(await verifyChangeEvidence(raw, {}), {
+    error: 'Invalid or missing RASTA_PROVINCE_PROFILE.',
+  });
 });
 
 test('a module-only forward export preserves the local province ID and still requires coverage', async (t) => {
