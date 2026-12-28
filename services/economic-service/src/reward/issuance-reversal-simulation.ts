@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   insuranceIssuanceScopeSchema,
   insuranceIssuanceEvidenceSchema as evidence,
@@ -56,6 +58,7 @@ export type ResolveRevocation = (
 type ReconciliationResult = Result | { status: 'ACTIVE'; addedPoints: 0 };
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
+const compensationReferenceVersion = 'issuance-compensation-v1';
 
 /** A signal cannot choose the tenant for a SYSTEM delivery or its retry. */
 export function issuanceDeliveryRefusal(organizationId: string): typeof refused | null {
@@ -223,6 +226,41 @@ export class IssuanceReversalSimulation {
     )
       return null;
     return entry.offset?.points ?? 0;
+  }
+
+  /** Link the frozen grant to its confirmed offset without returning the owner record. */
+  compensationReference(input: unknown): string | null {
+    const expected = award.safeParse(input).data;
+    if (!expected || !canReadIssuanceHistory(this.owner, expected)) return null;
+    const entry = this.match(expected);
+    if (!entry?.offset || !isDeepStrictEqual(entry.original, expected)) return null;
+    const { organizationId, beneficiaryUserId, issuanceId, ruleId, kind, issuedAt, frozenPoints } =
+      entry.original;
+    const { offset } = entry;
+    const revokedAtMs = Date.parse(offset.revokedAt);
+    if (
+      offset.issuanceId !== issuanceId ||
+      offset.ruleId !== ruleId ||
+      offset.points !== -frozenPoints ||
+      !(Date.parse(issuedAt) <= revokedAtMs)
+    )
+      return null;
+
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          compensationReferenceVersion,
+          organizationId,
+          beneficiaryUserId,
+          issuanceId,
+          ruleId,
+          kind,
+          Date.parse(issuedAt),
+          frozenPoints,
+          revokedAtMs,
+        ]),
+      )
+      .digest('hex');
   }
 
   balance(input: unknown): { netPoints: number; offsets: Offset[] } | null {

@@ -179,9 +179,13 @@ export const issuanceAwardStatus = Object.freeze({
   compensated: 'COMPENSATED',
 } as const);
 type IssuanceAwardStatus = (typeof issuanceAwardStatus)[keyof typeof issuanceAwardStatus];
-type RevokedIssuanceOutcome =
-  | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.compensated })
-  | PersonalIssuanceRevocation;
+type CompensatedIssuance = PersonalIssuanceBreakdown & {
+  readonly status: typeof issuanceAwardStatus.compensated;
+};
+export type PersonalIssuanceCompensationReceipt = CompensatedIssuance & {
+  readonly receiptRef: string;
+};
+type RevokedIssuanceOutcome = CompensatedIssuance | PersonalIssuanceRevocation;
 export type PersonalIssuanceOutcome =
   | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.posted })
   | RevokedIssuanceOutcome;
@@ -562,16 +566,16 @@ export class IssuancePostingFixtureStore {
 
   /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
   private postedFor(scope: z.infer<typeof issuanceReversalScope>): {
-    beneficiaryPosition: number;
+    award: Award;
     status: IssuanceAwardStatus;
     breakdown: PersonalIssuanceBreakdown;
   } | null {
     const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
     if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
     const points = frozenAwardPoints(award, scope);
-    if (!points) throw RastaError.forbidden();
+    if (!points || this.retainedFor(scope, scope.issuanceId)) throw RastaError.forbidden();
     return {
-      beneficiaryPosition: award.beneficiaryPosition,
+      award,
       status: points.offset === 0 ? issuanceAwardStatus.posted : issuanceAwardStatus.compensated,
       breakdown: {
         grantPoints: award.grant.points.toString(),
@@ -587,18 +591,35 @@ export class IssuancePostingFixtureStore {
     return this.postedFor(this.personalScope(issuanceId))?.breakdown ?? null;
   }
 
+  /** A retained cancellation has no award. Only an exact offset earns a receipt. */
+  myCompensationReceipt(issuanceId: string): PersonalIssuanceCompensationReceipt | null {
+    const scope = this.personalScope(issuanceId);
+    const posted = this.postedFor(scope);
+    if (posted?.status !== issuanceAwardStatus.compensated) return null;
+    const { grant, frozenPoints, reversal } = posted.award;
+    const receiptRef = reversal.compensationReference({
+      ...scope,
+      source: 'FIXTURE',
+      ruleId: grant.ruleId,
+      kind: grant.kind,
+      issuedAt: grant.issuedAt,
+      frozenPoints,
+    });
+    if (!receiptRef) throw RastaError.forbidden();
+    return { receiptRef, status: posted.status, ...posted.breakdown };
+  }
+
   /** Resolve both mutually exclusive outcomes from the same authorized snapshot. */
   private outcomeFor(
     scope: z.infer<typeof issuanceReversalScope>,
   ): { beneficiaryPosition: number; outcome: PersonalIssuanceOutcome } | null {
     const posted = this.postedFor(scope);
-    const retained = this.retainedFor(scope, scope.issuanceId);
-    if (posted && retained) throw RastaError.forbidden();
     if (posted)
       return {
-        beneficiaryPosition: posted.beneficiaryPosition,
+        beneficiaryPosition: posted.award.beneficiaryPosition,
         outcome: { status: posted.status, ...posted.breakdown },
       };
+    const retained = this.retainedFor(scope, scope.issuanceId);
     return retained
       ? { beneficiaryPosition: retained.beneficiaryPosition, outcome: preAwardRevocation }
       : null;
@@ -1064,6 +1085,10 @@ export class IssuancePostingSimulation {
 
   myOutcome(issuanceId: string): PersonalIssuanceOutcome | null {
     return this.store.myOutcome(issuanceId);
+  }
+
+  myCompensationReceipt(issuanceId: string): PersonalIssuanceCompensationReceipt | null {
+    return this.store.myCompensationReceipt(issuanceId);
   }
 
   myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {

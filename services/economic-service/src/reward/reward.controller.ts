@@ -33,6 +33,7 @@ import {
   issuanceHistoryRequest,
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
+  type PersonalIssuanceCompensationReceipt,
   personalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
   type PersonalIssuanceOutcomePage,
@@ -215,6 +216,14 @@ const issuanceCompensationFields = {
   compensationPoints: { type: 'string', pattern: '^-[1-9][0-9]*$' },
   remainingPoints: { type: 'string', pattern: '^0$' },
 };
+const issuanceReceiptFields = {
+  ...issuanceCompensationFields,
+  receiptRef: {
+    type: 'string',
+    pattern: '^[a-f0-9]{64}$',
+    description: 'Stable opaque reference to this simulated award and its confirmed revocation.',
+  },
+};
 
 const issuanceRevocationFields = {
   status: { type: 'string', enum: [preAwardRevocation.status] },
@@ -242,7 +251,7 @@ function issuanceDetailSchema(
 }
 
 function issuanceDetailResponse(
-  field: 'statement' | 'revocation' | 'outcome',
+  field: 'statement' | 'revocation' | 'outcome' | 'receipt',
   ...variants: [IssuanceFields, ...IssuanceFields[]]
 ): ApiResponseOptions {
   return {
@@ -953,6 +962,32 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; outcome: PersonalIssuanceOutcome | null } {
     return { source: 'FIXTURE', outcome: this.rewards.myIssuanceOutcome(body.issuanceId) };
+  }
+
+  @Post('me/issuance/compensation-receipt')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated compensation receipt for one insurance issuance',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns a receipt only for a frozen award fully offset by a confirmed revocation. Missing, foreign, active and revoked-before-award issuances return null. Point values are decimal strings with no spendable credit.',
+  })
+  @ApiBody({ schema: issuanceStatementBody })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceDetailResponse('receipt', issuanceReceiptFields))
+  myIssuanceCompensationReceipt(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; receipt: PersonalIssuanceCompensationReceipt | null } {
+    return {
+      source: 'FIXTURE',
+      receipt: this.rewards.myIssuanceCompensationReceipt(body.issuanceId),
+    };
   }
 
   @Post('me/issuance/outcomes')
