@@ -6,7 +6,7 @@ import { formatMoney } from '@/lib/format';
 import { RETURN_LIST_SIDE_LABELS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
-import { pageContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import { mintReturnSubmission } from '@/server/return-replay';
 import { RETURNS_PER_PAGE } from '@/server/returns';
@@ -423,11 +423,16 @@ describe('resolved return to payer settlement', () => {
   const payer = {
     ...buyer,
     accessToken: actingAccessToken(BUYER, [], {
+      rasta_uid: buyer.subject,
       org_ids: [BUYER, SUPPLIER],
       org_roles: [`${BUYER}:ORGANIZATION_ADMIN`, `${SUPPLIER}:ORGANIZATION_ADMIN`],
     }),
   };
   const payee = { ...payer, organizationId: SUPPLIER };
+  const sellerOnly = {
+    ...supplier,
+    accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER'], { rasta_uid: supplier.subject }),
+  };
   const settlement = {
     id: 'STL_' + 'B'.repeat(26),
     transactionId: 'TXN-1',
@@ -504,6 +509,7 @@ describe('resolved return to payer settlement', () => {
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
   const transactionName = 'مشاهدهٔ تراکنش بازپرداخت';
+  const lookupName = 'پیگیری امتیاز خرید با شناسهٔ برگشت';
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
@@ -1405,6 +1411,11 @@ describe('resolved return to payer settlement', () => {
     }
   }
 
+  function expectNoReversalLookup(): void {
+    expect(screen.queryByRole('link', { name: lookupName })).toBeNull();
+    expect(document.querySelector('a[href^="/rewards"]')).toBeNull();
+  }
+
   async function verifyRecovery(url: URL, firstReads: string[]): Promise<void> {
     respond(request, order, shipments, reversal, transaction, settlement);
     await detail(payer, url);
@@ -1559,6 +1570,46 @@ describe('resolved return to payer settlement', () => {
     expectScopedReads(buyer, evidence.slice(0, 3));
   }
 
+  it('links the verified payer to the purchase reversal field without passing the reference', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, transaction, settlement);
+    await detail(payer);
+    expectLookupReference();
+    expect(screen.getByText(/شناسهٔ برگشت تسویه را کپی کنید/)).toBeVisible();
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: lookupName });
+    expect(anchor).toBeVisible();
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe('/rewards');
+    expect(url.hash).toBe('#reversalId');
+    expect([...url.searchParams]).toEqual([
+      ['history', 'purchases'],
+      ['ctx', pageContext(payer)],
+    ]);
+    const query = Object.fromEntries(url.searchParams);
+    expect(await pageParamsWithContext(payer, query)).toEqual({
+      kind: 'valid',
+      params: { history: 'purchases' },
+    });
+    expect(await pageParamsWithContext(payee, query)).toEqual({ kind: 'rejected', params: {} });
+    expectScopedReads(payer, detailReads);
+  });
+
+  it('keeps the verified credit without offering a personal lookup to a non-platform payer', async () => {
+    const session = {
+      ...buyer,
+      accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], { sub: buyer.subject }),
+    };
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, transaction, settlement);
+    await detail(session);
+    expect(screen.getByText(credit)).toBeVisible();
+    expectLookupReference();
+    expectNoReversalLookup();
+    expectScopedReads(session, detailReads);
+  });
+
   it.each([
     [
       'a legacy credit',
@@ -1572,6 +1623,7 @@ describe('resolved return to payer settlement', () => {
     expect(screen.getByText(credit)).toBeVisible();
     expect(screen.queryByText(reversalId)).toBeNull();
     expect(screen.queryByText(/پیگیری امتیازها/)).toBeNull();
+    expectNoReversalLookup();
     verifiedTransactionUrl();
     expectScopedReads(payer, detailReads);
   });
@@ -1584,6 +1636,7 @@ describe('resolved return to payer settlement', () => {
     );
     expect(screen.getByText(credit)).toBeVisible();
     expectNotDisclosed(document.body.innerHTML, [reversalId, 'پیگیری امتیازها']);
+    expectNoReversalLookup();
     verifiedTransactionUrl();
     expectScopedReads(payer, detailReads);
   });
@@ -1672,6 +1725,7 @@ describe('resolved return to payer settlement', () => {
     respond(request, order, shipments, { ...reversal, outcome: { status: 'REJECTED' } });
     await detail(payer);
     expect(screen.getByText(/بازپرداخت این پرونده رد شده/)).toBeVisible();
+    expectNoReversalLookup();
     expect(screen.queryByRole('button', { name: refreshTransactionName })).toBeNull();
     expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [credit, 'ریال', transaction.id]);
@@ -1681,6 +1735,7 @@ describe('resolved return to payer settlement', () => {
   function expectCreditWithoutTransaction(): void {
     expect(screen.getByText(credit)).toBeVisible();
     expect(document.body.innerHTML).not.toContain(reversalId);
+    expectNoReversalLookup();
     expect(screen.getByText(/ثبت سند برگشت در دفتر کل تأیید شد/)).toHaveTextContent(credit);
     expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     expect(screen.getByText(/پیوند تراکنش در دسترس نیست/)).toHaveTextContent(
@@ -1956,12 +2011,15 @@ describe('resolved return to payer settlement', () => {
     await detail(payer);
     expect(screen.getByRole('link', { name })).toBeInTheDocument();
     expect(screen.getByText(/در انتظار تصمیم/)).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(reversalId);
+    expectNoReversalLookup();
     expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
     expect(screen.queryByText(credit)).toBeNull();
   });
 
   it.each([
     ['supplier administrator', payee, [request, order, shipments]],
+    ['seller-only session', sellerOnly, [request, order, shipments]],
     ['buyer without settlement access', buyer, [request, order, shipments]],
     ['unresolved', payer, [AUTHORIZED, order, shipments]],
     ['missing shipment', payer, [request, order, { items: [] }]],
@@ -2000,6 +2058,7 @@ describe('resolved return to payer settlement', () => {
     respond(...rows);
     await detail(session);
     expect(document.body.innerHTML).not.toContain(reversalId);
+    expectNoReversalLookup();
     expect(gateway).toHaveBeenCalledTimes(rows.length);
     expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name })).toBeNull();

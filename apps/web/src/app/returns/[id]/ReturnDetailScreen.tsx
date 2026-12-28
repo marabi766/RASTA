@@ -51,6 +51,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
+  readonly reversalLookupHref?: string | null;
   readonly walletRefund?: string;
   readonly context: string;
   readonly settlementHref?: string | null;
@@ -315,12 +316,14 @@ function RefreshReturn({
 
 function RefundNotice({
   refund,
+  reversalLookupHref,
   pageHref,
   context,
   walletRefund,
   settlementHref,
 }: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund'> & {
   refund: ReturnRefund;
+  reversalLookupHref: string | null;
   settlementHref: string | null;
 }): React.JSX.Element {
   const messages = {
@@ -370,6 +373,11 @@ function RefundNotice({
               مشاهدهٔ تراکنش بازپرداخت
             </ButtonLink>
           ) : null}
+          {refund.status === 'APPLIED' && refund.reversalId && reversalLookupHref ? (
+            <ButtonLink href={reversalLookupHref} tone="quiet" referrerPolicy="no-referrer">
+              پیگیری امتیاز خرید با شناسهٔ برگشت
+            </ButtonLink>
+          ) : null}
         </>
       }
     >
@@ -387,7 +395,9 @@ function RefundNotice({
           </p>
           {refund.reversalId ? (
             <p className="mt-2">
-              برای پیگیری امتیازها از این شناسهٔ برگشت تسویه استفاده کنید.
+              {reversalLookupHref
+                ? 'برای پیگیری امتیازها، شناسهٔ برگشت تسویه را کپی کنید و در صفحهٔ پاداش‌ها وارد کنید.'
+                : 'برای پیگیری امتیازها از این شناسهٔ برگشت تسویه استفاده کنید.'}
               <span className="my-1 block w-fit max-w-full select-all break-all">
                 <Identifier>{refund.reversalId}</Identifier>
               </span>
@@ -417,6 +427,7 @@ function RefundNotice({
 
 export function ReturnDetailScreen({
   refund,
+  reversalLookupHref = null,
   walletRefund,
   context,
   settlementHref = null,
@@ -514,6 +525,7 @@ export function ReturnDetailScreen({
         {request.status === 'RESOLVED' && refund ? (
           <RefundNotice
             refund={refund}
+            reversalLookupHref={reversalLookupHref}
             walletRefund={walletRefund}
             pageHref={pageHref}
             context={context}
