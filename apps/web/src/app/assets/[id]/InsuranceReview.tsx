@@ -1143,6 +1143,7 @@ async function reopenReceipt(
   reference: string,
   isActive: () => boolean,
   source: 'SAVED' | 'PENDING' = 'SAVED',
+  onStatus?: (result: InsuranceReviewState | undefined) => void,
 ): Promise<LocalState> {
   const retry = { kind: 'RECEIPT_RETRY', reference } as const;
   if (!isActive()) return retry;
@@ -1154,6 +1155,7 @@ async function reopenReceipt(
   const result = await readReceiptStatus(review, reference);
   // Ignore responses for a discarded scope before changing its saved references.
   if (!isActive()) return retry;
+  onStatus?.(result);
   if (!result) return { ...retry, statusRetry: source === 'PENDING' };
   if (result.kind === 'REFUSED') return result;
   if (source === 'PENDING') {
@@ -3451,6 +3453,7 @@ type ReceiptStatusBatch = {
   historyKey: string;
   statuses: ReadonlyMap<string, SavedReceiptStatus>;
   pending: boolean;
+  opening?: string;
   refused?: Extract<InsuranceReviewState, { kind: 'REFUSED' }>;
 };
 
@@ -3557,22 +3560,49 @@ function ReceiptHistoryContent({
   const historyVersion = useRef(0);
   const historyKey = JSON.stringify([pendingReference, references]);
   useLayoutEffect(() => {
-    // Removing and restoring the same reference must still invalidate an in-flight comparison.
+    // Removing and restoring the same reference must still invalidate in-flight checks.
     historyVersion.current += 1;
   }, [historyKey]);
+  // Keep bulk reads outside React's shared transition queue so a slow previous
+  // asset or policy cannot delay the current history's status results.
+  const [batch, setBatch] = useState<ReceiptStatusBatch | null>(null);
+  if (batch && batch.historyKey !== historyKey) setBatch(null);
+  const renewalBatch = renewal && batch && !batch.refused ? batch : null;
   type HistoryLookup = ReceiptLookup & { historyKey: string };
   const [lookup, check, checking] = useActionState<HistoryLookup | null, ReceiptSelection>(
     async (previous, selection) => {
       if (!selection || !isActive()) return null;
-      if (selection !== 'RETRY_MISSING' && selection.length === 1) {
-        const [reference] = selection;
-        const source = reference === pendingReference ? 'PENDING' : 'SAVED';
-        const result = await reopenReceipt(review, slot, reference, isActive, source);
-        return { kind: 'SINGLE', reference, result, historyKey };
-      }
       const version = historyVersion.current;
       const current = (): boolean =>
         isActive() && version === historyVersion.current && matchesReceiptList(slot, references);
+      if (selection !== 'RETRY_MISSING' && selection.length === 1) {
+        const [reference] = selection;
+        const source = reference === pendingReference ? 'PENDING' : 'SAVED';
+        const next = source === 'SAVED' && renewalBatch ? new Map(renewalBatch.statuses) : null;
+        const result = await reopenReceipt(
+          review,
+          slot,
+          reference,
+          next ? current : isActive,
+          source,
+          (response) => next?.set(reference, savedReceiptStatus(response, reference)),
+        );
+        if (next) {
+          if (!isActive()) return null;
+          // Expiry removes the reference itself. Keep its notice without restoring the old list.
+          if (result.kind === 'RECEIPT_UNAVAILABLE' || result.kind === 'REFUSED') {
+            setBatch(null);
+          } else {
+            if (version !== historyVersion.current) return null;
+            if (!matchesReceiptList(slot, references)) {
+              setBatch(null);
+              return null;
+            }
+            setBatch({ historyKey, statuses: next, pending: false });
+          }
+        }
+        return { kind: 'SINGLE', reference, result, historyKey };
+      }
       const compared = await compareReceipts(selection, previous, async (reference) => {
         if (!references.includes(reference) || !current()) return null;
         const result = await reopenReceipt(review, slot, reference, current);
@@ -3582,10 +3612,6 @@ function ReceiptHistoryContent({
     },
     null,
   );
-  // Keep reads outside React's shared transition queue so a slow previous asset
-  // or policy cannot delay the current history's status results.
-  const [batch, setBatch] = useState<ReceiptStatusBatch | null>(null);
-  if (batch && batch.historyKey !== historyKey) setBatch(null);
   const pending = checking || !!batch?.pending;
   const [savedReference, setSavedReference] = useState<string>();
   if (savedReference && (enterReference || pending || savedReference !== references[0])) {
@@ -3806,7 +3832,7 @@ function ReceiptHistoryContent({
         const number = toPersianDigits(String(index + 1));
         const title = references.length > 1 ? label + ' شمارهٔ ' + number : label;
         const result = single?.reference === reference ? single.result : undefined;
-        const status = batch?.statuses.get(reference);
+        const status = !result && batch?.opening !== reference && batch?.statuses.get(reference);
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
@@ -3845,7 +3871,7 @@ function ReceiptHistoryContent({
                   tone="secondary"
                   disabled={pending}
                   onClick={() => {
-                    setBatch(null);
+                    setBatch(renewalBatch ? { ...renewalBatch, opening: reference } : null);
                     startTransition(() => check([reference]));
                   }}
                   aria-label={title + policyLabel}
@@ -3856,7 +3882,10 @@ function ReceiptHistoryContent({
                   <Button
                     type="button"
                     tone="secondary"
-                    onClick={() => startTransition(() => check([opened, reference]))}
+                    onClick={() => {
+                      setBatch(null);
+                      startTransition(() => check([opened, reference]));
+                    }}
                     aria-label={compare + policyLabel}
                   >
                     {compare}
@@ -3895,6 +3924,7 @@ function ReceiptHistoryContent({
             disabled={pending}
             aria-label={knownReceiptLabel(review) + policyLabel}
             onClick={() => {
+              if (renewalBatch) setBatch(null);
               setEnterReference(true);
               startTransition(() => check(null));
             }}
