@@ -2752,10 +2752,12 @@ function receiptKindLabel(renewal: boolean): string {
   return renewal ? 'تمدید' : 'خرید بیمهٔ جدید';
 }
 
-function ReplaceRenewalReference({
+function ReplaceReceiptReference({
+  receiptKind,
   references,
   onReplace,
 }: {
+  receiptKind: string;
   references: string[];
   onReplace: (reference: string) => boolean;
 }): ReactElement {
@@ -2767,10 +2769,10 @@ function ReplaceRenewalReference({
   return (
     <>
       <Alert tone="info">
-        فهرست رسیدهای تمدید این زبانه پر است. برای ذخیرهٔ شناسهٔ بازیابی‌شده، یک رسید را انتخاب و
-        جایگزینی را تأیید کنید.
+        فهرست رسیدهای {receiptKind} این زبانه پر است. برای ذخیرهٔ شناسهٔ بازیابی‌شده، رسیدی را که
+        دیگر لازم ندارید انتخاب و جایگزینی را تأیید کنید.
       </Alert>
-      <Field label="رسید تمدید برای جایگزینی">
+      <Field label={'رسید ' + receiptKind + ' برای جایگزینی'}>
         {(control) => (
           <select
             {...control}
@@ -2838,13 +2840,12 @@ function SaveRecoveredReceipt({
   const receiptKind = receiptKindLabel(renewal);
   const label = 'ذخیرهٔ شناسهٔ ' + receiptKind + ' در این زبانه';
   if (references.length >= RECEIPT_LIMIT)
-    return renewal ? (
-      <ReplaceRenewalReference references={references} onReplace={onSave} />
-    ) : (
-      <Alert tone="info">
-        فهرست رسیدهای {receiptKind} این زبانه پر است. برای حفظ رسیدهای قبلی، شناسهٔ دیگری ذخیره
-        نمی‌شود.
-      </Alert>
+    return (
+      <ReplaceReceiptReference
+        receiptKind={receiptKind}
+        references={references}
+        onReplace={onSave}
+      />
     );
   return (
     <>
@@ -3290,7 +3291,7 @@ function KnownReceipt({
         return renewal
           ? 'شناسهٔ تمدید دیگری را وارد کنید که در فهرست رسیدها نیست.'
           : 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
-      // A manual lookup must never replace saved receipts or resolve another pending request.
+      // Looking up status alone must never replace saved receipts or resolve a pending request.
       const current = (): boolean =>
         isActive() && matchesReceiptList(slot, references, pendingReference);
       if ((renewal && !review.renewalPolicyId) || !current()) return null;
@@ -3703,7 +3704,7 @@ function ReceiptHistoryContent({
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
   function saveReceipt(reference: string, replace?: string): boolean {
-    if (!isActive() || (replace !== undefined && !renewal)) return false;
+    if (!isActive()) return false;
     if (!storeRecoveredReceipt(slot, references, reference, replace)) return false;
     setSavedReference(reference);
     setEnterReference(false);

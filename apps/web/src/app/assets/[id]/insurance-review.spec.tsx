@@ -8633,7 +8633,7 @@ describe('saved new-sale simulation in policy history', () => {
         },
       );
 
-      it('never evicts a saved sale to retain a recovered one', async () => {
+      it('never evicts a saved sale automatically to retain a recovered one', async () => {
         const full = JSON.stringify(Array.from({ length: 10 }, (_, index) => 'sale-' + index));
         sessionStorage.setItem(saved, full);
         statuses(receipt);
@@ -8643,6 +8643,180 @@ describe('saved new-sale simulation in policy history', () => {
         expect(history().queryByRole('button', saveSale)).toBeNull();
         expect({ ...sessionStorage }).toEqual({ [saved]: full });
         expectReads(missing);
+      });
+
+      describe('full new-sale history replacement', () => {
+        const references = Array.from({ length: 10 }, (_, index) => 'opaque-saved-sale-' + index);
+        const full = JSON.stringify(references);
+        const afterReplacement = JSON.stringify([
+          missing,
+          ...references.slice(0, 3),
+          ...references.slice(4),
+        ]);
+        const picker = { name: 'رسید خرید بیمهٔ جدید برای جایگزینی' };
+        const replaceFourth = { name: 'تأیید جایگزینی رسید شمارهٔ ۴' };
+
+        async function recoverAtCapacity(): Promise<ReturnType<typeof render>> {
+          sessionStorage.setItem(saved, full);
+          statuses(receipt);
+          const view = render(page());
+          await recoverFirst();
+          return view;
+        }
+
+        function chooseFourth(): HTMLElement {
+          fireEvent.change(history().getByRole('combobox', picker), { target: { value: '4' } });
+          return history().getByRole('button', replaceFourth);
+        }
+
+        it('offers only receipt numbers and cancels without losing the recovered sale', async () => {
+          const { container } = await recoverAtCapacity();
+          const select = history().getByRole('combobox', picker);
+          expect(select).toHaveValue('');
+          expect(within(select).getAllByRole('option')).toHaveLength(11);
+          expect(history().queryByRole('button', { name: /^تأیید جایگزینی/ })).toBeNull();
+          expect(chooseFourth()).toHaveAttribute('type', 'button');
+          expect(sessionStorage.getItem(saved)).toBe(full);
+          for (const ref of references) expect(container.innerHTML).not.toContain(ref);
+          const cancel = history().getByRole('button', { name: 'انصراف از جایگزینی' });
+          expect(cancel).toHaveAttribute('type', 'button');
+          fireEvent.click(cancel);
+          expect(select).toHaveFocus();
+          expect(select).toHaveValue('');
+          expect(history().queryByRole('button', replaceFourth)).toBeNull();
+          expect(history().queryByText(savedSaleMessage)).toBeNull();
+          expect(history().getByRole('heading', heading)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual({ [saved]: full });
+          expectReads(missing);
+        });
+
+        it('replaces only the final choice and rechecks the simulated sale after reload', async () => {
+          const renewalSlot = 'rasta:insurance:renewal-scope:receipt';
+          sessionStorage.setItem(renewalSlot, full);
+          const view = await recoverAtCapacity();
+          fireEvent.change(history().getByRole('combobox', picker), { target: { value: '10' } });
+          expect(
+            history().getByRole('button', { name: 'تأیید جایگزینی رسید شمارهٔ ۱۰' }),
+          ).toBeVisible();
+          const replace = chooseFourth();
+          expect(sessionStorage.getItem(saved)).toBe(full);
+          fireEvent.click(replace);
+          expect(await history().findByText(savedSaleMessage)).toBeVisible();
+          expect(history().queryByRole('combobox', picker)).toBeNull();
+          const updated = { [saved]: afterReplacement, [renewalSlot]: full };
+          expect({ ...sessionStorage }).toEqual(updated);
+          expectReads(missing);
+
+          view.unmount();
+          statuses(recovered);
+          render(page());
+          expect(history().queryByText(savedSaleMessage)).toBeNull();
+          expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+          expectReads(missing);
+          fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۱' }));
+          expect(await history().findByText(heading.name)).toBeVisible();
+          expect(
+            history().getByText('حق بیمهٔ نمونه ' + formatMoney(recovered.offer.premiumMinor)),
+          ).toBeVisible();
+          expect(history().getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual(updated);
+          expectReads(missing, missing);
+        });
+
+        it('never offers to replace a reference with a signed confirmation', async () => {
+          const confirmation = 'dispatch.' + 'x'.repeat(43);
+          sessionStorage.setItem(saved, full);
+          statuses(receipt);
+          render(page());
+          fireEvent.click(history().getByRole('button', enter));
+          submitReference(confirmation);
+          expect(await history().findByRole('heading', heading)).toBeVisible();
+          expect(history().queryByRole('combobox', picker)).toBeNull();
+          expect(document.body.innerHTML).not.toContain(confirmation);
+          expect({ ...sessionStorage }).toEqual({ [saved]: full });
+          expectReads(confirmation);
+        });
+
+        it('keeps recovery read-only while a different sale is unresolved', async () => {
+          sessionStorage.setItem(saved, full);
+          sessionStorage.setItem(slot, pendingSale);
+          csrf.mockReturnValueOnce({ ok: true }).mockReturnValueOnce({ ok: true });
+          check.mockRejectedValueOnce(new Error('status timeout')).mockResolvedValueOnce(receipt);
+          render(page());
+          fireEvent.click(history().getByRole('button', track));
+          fireEvent.click(await history().findByText(enter.name));
+          expect(await history().findByLabelText(field)).toBeVisible();
+          submitReference(missing);
+          expect(await history().findByRole('heading', heading)).toBeVisible();
+          expect(history().queryByRole('combobox', picker)).toBeNull();
+          expect(history().queryByRole('button', saveSale)).toBeNull();
+          expect({ ...sessionStorage }).toEqual({ [saved]: full, [slot]: pendingSale });
+          expectReads(pendingSale, missing);
+        });
+
+        it.each([
+          [slot, 'opaque-saved-sale-3'],
+          [slot, missing],
+          [slot, 'another-pending-sale'],
+          [saved, JSON.stringify([...references].reverse())],
+          [saved, JSON.stringify([...references, null])],
+        ] as const)(
+          'rejects a pending sale or changed list at confirmation (case %#)',
+          async (key, value) => {
+            await recoverAtCapacity();
+            const replace = chooseFourth();
+            sessionStorage.setItem(key, value);
+            const original = { ...sessionStorage };
+            const write = jest.spyOn(Storage.prototype, 'setItem');
+            try {
+              fireEvent.click(replace);
+              expect(write).not.toHaveBeenCalled();
+              expect(history().queryByText(savedSaleMessage)).toBeNull();
+              expect({ ...sessionStorage }).toEqual(original);
+              expectReads(missing);
+            } finally {
+              write.mockRestore();
+            }
+          },
+        );
+
+        it('allows a local retry only after reporting an unverified write', async () => {
+          await recoverAtCapacity();
+          const replace = chooseFourth();
+          const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {});
+          try {
+            fireEvent.click(replace);
+            expect(history().getByText(/جایگزینی تأیید نشد/)).toBeVisible();
+            expect(history().queryByText(savedSaleMessage)).toBeNull();
+            expect({ ...sessionStorage }).toEqual({ [saved]: full });
+            expectReads(missing);
+          } finally {
+            write.mockRestore();
+          }
+          fireEvent.click(replace);
+          expect(await history().findByText(savedSaleMessage)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual({ [saved]: afterReplacement });
+          expectReads(missing);
+        });
+
+        it('drops the choice across tenants even with identical saved lists on the same asset', async () => {
+          const other = 'rasta:insurance:other-org:receipt';
+          sessionStorage.setItem(other, full);
+          const view = await recoverAtCapacity();
+          const replace = chooseFourth();
+          view.rerender(
+            page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'),
+          );
+          expect(history().queryByRole('combobox', picker)).toBeNull();
+          expect(history().queryByRole('button', replaceFourth)).toBeNull();
+          expect(history().queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+          fireEvent.click(replace);
+          view.rerender(page());
+          expect(history().queryByRole('combobox', picker)).toBeNull();
+          expect(history().queryByText(savedSaleMessage)).toBeNull();
+          expect({ ...sessionStorage }).toEqual({ [saved]: full, [other]: full });
+          expectReads(missing);
+        });
       });
 
       it('reopens a fresh sale comparison on the same asset with separate selection, review and confirmation', async () => {
