@@ -1018,6 +1018,219 @@ describe('the policies', () => {
       const evidenceBatch = () =>
         screen.getByRole('button', { name: /بررسی گروهی مدرک صدور و نمونه/ });
 
+      describe('comparison-only retries', () => {
+        const policies = [
+          { ...overflow[0]!, issuance: 'ISSUED' },
+          { ...overflow[1]!, issuance: 'REVOKED' },
+          { ...overflow[2]!, issuance: 'UNAVAILABLE' },
+        ] as const;
+        const selection = { name: 'انتخاب بیمه‌نامه برای تکرار مقایسه با نمونه' };
+        const comparisons = () => within(screen.getByRole('group', selection));
+        const compare = () => comparisons().getByRole('button', { name: /تکرار مقایسه با نمونه/ });
+        const selectAll = () =>
+          fireEvent.click(comparisons().getByRole('button', { name: /انتخاب همه/ }));
+
+        it('keeps offline verdicts through mixed and missing results and retries only the remaining comparison', async () => {
+          let finish!: (value: VerificationResults) => void;
+          batch.mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          );
+          action.mockResolvedValueOnce(match);
+          render(<AssetRecords {...props} policies={ok([...policies, confirmed, missing[3]!])} />);
+          const list = within(screen.getByTestId('policy-list'));
+          const policyRow = (number: string) => within(list.getByText(number).closest('li')!);
+          const expectEvidence = (): void => {
+            expect(policyRow('POL-0').getByText(issued)).toBeVisible();
+            expect(policyRow('POL-1').getByText(revoked)).toBeVisible();
+            expect(policyRow('POL-2').getByText(unavailable)).toBeVisible();
+            expect(list.getAllByText('تأیید نشده است')).toHaveLength(5);
+            expect(list.getAllByText(/۱۲۰٬۰۰۰٬۰۰۰/)).toHaveLength(5);
+          };
+          expect(evidenceBatch()).toHaveTextContent('(۲)');
+          expect(comparisons().getAllByRole('checkbox')).toHaveLength(3);
+          expect(compare()).toBeDisabled();
+          selectAll();
+          fireEvent.click(compare());
+          expect(compare()).toBeDisabled();
+          fireEvent.click(compare());
+          expect(batch).toHaveBeenCalledTimes(1);
+          expect(batch).toHaveBeenCalledWith(
+            refresh.assetId,
+            policies.map(({ verificationRefresh: { policyId, token } }) => ({ policyId, token })),
+            expect.any(FormData),
+          );
+          expect(Array.from(batch.mock.calls[0]![2].entries())).toEqual([
+            [CSRF_FIELD, refresh.csrfToken],
+          ]);
+          expect(list.getAllByText('در حال بررسی نمونه…')).toHaveLength(3);
+          expect(list.queryByText('در حال بررسی مدرک صدور…')).toBeNull();
+          expectEvidence();
+          await act(async () =>
+            finish({
+              kind: 'RESULTS',
+              checks: [
+                {
+                  policyId: policies[2].id,
+                  state: {
+                    ...match,
+                    result: 'MISMATCH',
+                    message: 'مغایرت با نمونه در نوع پوشش',
+                    issuance: 'ISSUED',
+                  },
+                },
+                { policyId: policies[1].id, state: { ...match, issuance: 'ISSUED' } },
+              ],
+            }),
+          );
+          expectEvidence();
+          expect(policyRow('POL-1').getByText(match.message)).toBeVisible();
+          expect(policyRow('POL-2').getByText('مغایرت با نمونه در نوع پوشش')).toBeVisible();
+          expect(comparisons().getByRole('checkbox', { name: /POL-0/ })).toBeChecked();
+          expect(compare()).toHaveTextContent('(۱)');
+          expect(screen.getByRole('radio', { name: 'مغایرت با نمونه (۱)' })).toBeInTheDocument();
+          await act(async () => {
+            fireEvent.click(compare());
+          });
+          expect(action).toHaveBeenCalledWith(
+            refresh.assetId,
+            policies[0].id,
+            policies[0].verificationRefresh.token,
+            expect.any(FormData),
+          );
+          expect(screen.queryByRole('group', selection)).toBeNull();
+          expect(policyRow('POL-0').getByText(match.message)).toBeVisible();
+          expect(evidenceBatch()).toHaveTextContent('(۲)');
+          expectEvidence();
+          expect(submitInsuranceReview).not.toHaveBeenCalled();
+        });
+
+        it('keeps bounded legacy picks when a newly issued policy finishes its comparison first', async () => {
+          action.mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: 'اطلاعات نمونه در دسترس نیست.',
+            issuance: 'ISSUED',
+          });
+          batch.mockResolvedValueOnce({
+            kind: 'RESULTS',
+            checks: [{ policyId: confirmed.id, state: match }],
+          });
+          render(<AssetRecords {...props} policies={ok([confirmed, ...overflow])} />);
+          expect(screen.queryByRole('group', selection)).toBeNull();
+          await act(async () => {
+            fireEvent.click(retry());
+          });
+          fireEvent.click(comparisons().getByRole('button', { name: /مورد اول/ }));
+          expect(comparisons().getByRole('checkbox', { name: /POL-50/ })).toBeDisabled();
+          await act(async () => {
+            fireEvent.click(compare());
+          });
+          expect(batch.mock.calls[0]![1]).toHaveLength(MAX_VERIFICATION_SELECTIONS);
+          expect(screen.getByText(issued)).toBeVisible();
+          expect(comparisons().getAllByRole('checkbox', { checked: true })).toHaveLength(
+            MAX_VERIFICATION_SELECTIONS - 1,
+          );
+          expect(comparisons().getByRole('checkbox', { name: /POL-50/ })).not.toBeChecked();
+        });
+
+        it('drops hidden picks, excludes unauthorized rows and stops retrying refused comparisons', async () => {
+          const rows = ok([
+            ...policies,
+            { ...overflow[3]!, issuance: 'ISSUED' as const, verificationRefresh: undefined },
+            { ...overflow[4]!, issuance: 'REVOKED' as const, verificationRefresh: refresh },
+            {
+              ...overflow[5]!,
+              issuance: 'ISSUED' as const,
+              verificationRefresh: { ...overflow[5]!.verificationRefresh, assetId: 'AST-B' },
+            },
+          ]);
+          const view = render(
+            <AssetRecords {...props} policies={rows} quotes={{ kind: 'FORBIDDEN' }} />,
+          );
+          expect(screen.queryByRole('group', selection)).toBeNull();
+          view.rerender(<AssetRecords {...props} policies={rows} />);
+          expect(comparisons().getAllByRole('checkbox')).toHaveLength(3);
+          selectAll();
+          const search = screen.getByRole('searchbox');
+          fireEvent.change(search, { target: { value: policies[0].policyNumber } });
+          expect(comparisons().getAllByRole('checkbox')).toHaveLength(1);
+          fireEvent.change(search, { target: { value: '' } });
+          expect(comparisons().getAllByRole('checkbox', { checked: true })).toHaveLength(1);
+          fireEvent.click(comparisons().getByRole('checkbox', { name: /POL-1/ }));
+          batch.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+          await act(async () => {
+            fireEvent.click(compare());
+          });
+          expect(batch).toHaveBeenCalledWith(
+            refresh.assetId,
+            policies
+              .slice(0, 2)
+              .map(({ verificationRefresh: { policyId, token } }) => ({ policyId, token })),
+            expect.any(FormData),
+          );
+          expect(screen.queryByText(issued)).toBeNull();
+          expect(screen.queryByText(revoked)).toBeNull();
+          expect(screen.getAllByRole('link', { name: returnToDossier })).toHaveLength(2);
+          expect(comparisons().getByRole('checkbox', { name: /POL-2/ })).not.toBeChecked();
+          expect(compare()).toBeDisabled();
+          expect(retry()).toBeEnabled();
+          expect(action).not.toHaveBeenCalled();
+        });
+
+        it('forgets picks and ignores late replies after a tenant change with reused asset and policy IDs', async () => {
+          let finish!: (value: VerificationResults) => void;
+          batch.mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          );
+          const view = render(<AssetRecords {...props} policies={ok([...policies])} />);
+          selectAll();
+          fireEvent.click(compare());
+          const other = policies.map((item) => ({
+            ...item,
+            verificationRefresh: {
+              ...item.verificationRefresh,
+              token: `other-${item.id}`,
+              csrfToken: 'other-csrf',
+            },
+          }));
+          view.rerender(
+            <AssetRecords
+              {...props}
+              quoteLinks={{ assetId: refresh.assetId, context: 'other-tenant' }}
+              policies={ok(other)}
+            />,
+          );
+          expect(compare()).toBeDisabled();
+          expect(comparisons().queryByRole('checkbox', { checked: true })).toBeNull();
+          fireEvent.click(comparisons().getByRole('checkbox', { name: /POL-0/ }));
+          action.mockResolvedValueOnce({ ...match, issuance: 'UNAVAILABLE' });
+          await act(async () => {
+            fireEvent.click(compare());
+          });
+          const target = other[0]!.verificationRefresh;
+          expect(action).toHaveBeenCalledWith(
+            target.assetId,
+            target.policyId,
+            target.token,
+            expect.any(FormData),
+          );
+          expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+            [CSRF_FIELD, target.csrfToken],
+          ]);
+          await act(async () => finish({ kind: 'REFUSED', reason: 'CSRF' }));
+          expect(screen.getByText(issued)).toBeVisible();
+          expect(screen.getByText(revoked)).toBeVisible();
+          expect(screen.getByText(match.message)).toBeVisible();
+          expect(screen.queryByRole('link', { name: returnToDossier })).toBeNull();
+          expect(comparisons().getAllByRole('checkbox')).toHaveLength(2);
+          expect(view.container.innerHTML).not.toContain(target.token);
+        });
+      });
+
       it('batches matched policies with missing evidence and retries only unresolved signed rows', async () => {
         const policies = [...missing.slice(0, 5), second];
         const targets = policies.map(({ verificationRefresh: { policyId, token } }) => ({

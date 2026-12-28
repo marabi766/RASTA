@@ -142,7 +142,10 @@ function choiceLabel(row: Choice['row'], pending: boolean, includesIssuance: boo
       <Identifier>{row.number}</Identifier> — <IsolatedText>{row.insurer}</IsolatedText> —{' '}
       {policyCoverageLabel(row.coverage)} تا {formatJalaliDateLong(row.validTo)}
       {includesIssuance && (row.issuance ? ' — مدرک صدور در دسترس نیست' : ' — نمونه در دسترس نیست')}
-      {pending && (row.issuance ? ' (در حال بررسی صدور و نمونه…)' : ' (در حال بررسی نمونه…)')}
+      {pending &&
+        (includesIssuance && row.issuance
+          ? ' (در حال بررسی صدور و نمونه…)'
+          : ' (در حال بررسی نمونه…)')}
     </>
   );
 }
@@ -150,14 +153,17 @@ function choiceLabel(row: Choice['row'], pending: boolean, includesIssuance: boo
 function VerificationBatch({
   choices,
   check,
+  mode = 'full',
 }: {
   choices: readonly Choice[];
-  check: (targets: readonly Refresh[]) => Promise<void>;
+  check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
+  mode?: CheckMode;
 }): ReactNode {
   const pickerId = useId();
+  const comparison = mode === 'comparison';
   // Once picked explicitly, never expand a retry to all rows as the list shrinks.
   const [picked, setPicked] = useState<readonly string[] | null>(null);
-  const manual = picked !== null || choices.length > MAX_VERIFICATION_SELECTIONS;
+  const manual = comparison || picked !== null || choices.length > MAX_VERIFICATION_SELECTIONS;
   const selected = manual
     ? choices.filter(({ refresh }) => picked?.includes(refresh.token))
     : choices;
@@ -165,29 +171,39 @@ function VerificationBatch({
   const tokens = selected.map(({ refresh }) => refresh.token);
   if (picked && picked.length !== tokens.length) setPicked(tokens);
   if (choices.length < (manual ? 1 : 2)) return null;
+  const hasIssuance = choices.some(({ row }) => row.issuance);
+  // Legacy-only lists already have a fixture action. Retain any outstanding picks
+  // from a mixed comparison even after all rows with issuance have resolved.
+  if (comparison && !hasIssuance && !selected.length) return null;
 
   const available = choices.filter(({ pending }) => !pending);
   const targets = selected.filter(({ pending }) => !pending);
   const receipt = choices.some(({ row }) => 'policyNumber' in row);
-  const receiptPending = receipt && selected.length > 0 && !targets.length;
-  const includesIssuance = choices.some(({ row }) => row.issuance);
+  const busy = (receipt || comparison) && selected.length > 0 && !targets.length;
+  const includesIssuance = !comparison && hasIssuance;
   const checksIssuance =
-    manual && targets.length ? targets.some(({ row }) => row.issuance) : includesIssuance;
+    includesIssuance && (!manual || !targets.length || targets.some(({ row }) => row.issuance));
   const submit = (
     <Button
       type="button"
       tone="secondary"
-      aria-busy={receiptPending || undefined}
+      aria-busy={busy || undefined}
       disabled={!targets.length || (!manual && targets.length !== choices.length)}
-      onClick={() => void check(targets.map(({ refresh }) => refresh))}
+      onClick={() =>
+        void check(
+          targets.map(({ refresh }) => refresh),
+          mode,
+        )
+      }
     >
-      {receipt
-        ? 'بررسی گروهی مدرک صدور'
-        : checksIssuance
-          ? 'بررسی گروهی مدرک صدور و نمونهٔ شبیه‌سازی‌شده'
-          : 'بررسی گروهی نمونه‌های خارج از دسترس'}{' '}
-      ({fa(receiptPending ? selected.length : targets.length)})
-      {receiptPending && ' — در حال بررسی…'}
+      {comparison
+        ? 'تکرار مقایسه با نمونهٔ شبیه‌سازی‌شده'
+        : receipt
+          ? 'بررسی گروهی مدرک صدور'
+          : checksIssuance
+            ? 'بررسی گروهی مدرک صدور و نمونهٔ شبیه‌سازی‌شده'
+            : 'بررسی گروهی نمونه‌های خارج از دسترس'}{' '}
+      ({fa(busy ? selected.length : targets.length)}){busy && ' — در حال بررسی…'}
     </Button>
   );
   const hint = receipt
@@ -204,13 +220,17 @@ function VerificationBatch({
   return (
     <fieldset dir="rtl" className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
       <legend className="font-medium">
-        {receipt
-          ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور'
-          : includesIssuance
-            ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور و مقایسهٔ شبیه‌سازی‌شده'
-            : 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده'}
+        {comparison
+          ? 'انتخاب بیمه‌نامه برای تکرار مقایسه با نمونه'
+          : receipt
+            ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور'
+            : includesIssuance
+              ? 'انتخاب بیمه‌نامه برای بررسی مدرک صدور و مقایسهٔ شبیه‌سازی‌شده'
+              : 'انتخاب بیمه‌نامه برای مقایسهٔ شبیه‌سازی‌شده'}
       </legend>
       <p className="text-sm text-content-muted">
+        {comparison &&
+          'فقط بیمه‌نامه‌هایی که اطلاعات نمونهٔ آن‌ها در دسترس نبود دوباره مقایسه می‌شوند. این مقایسه صدور بیمه‌نامه یا اعتبار فعلی پوشش را تأیید نمی‌کند. '}
         در هر نوبت تا {fa(MAX_VERIFICATION_SELECTIONS)} بیمه‌نامه را بررسی کنید. {hint}
       </p>
       <div className="flex flex-wrap items-center gap-2">
@@ -220,7 +240,11 @@ function VerificationBatch({
           disabled={!first.length}
           onClick={() => setPicked(first.map(({ refresh }) => refresh.token))}
         >
-          انتخاب {fa(first.length)} مورد اولِ آمادهٔ بررسی
+          {comparison && available.length <= MAX_VERIFICATION_SELECTIONS ? (
+            'انتخاب همهٔ موارد آمادهٔ مقایسه'
+          ) : (
+            <>انتخاب {fa(first.length)} مورد اولِ آمادهٔ بررسی</>
+          )}
         </Button>
         <Button
           type="button"
@@ -380,26 +404,30 @@ export function VerificationList({
     };
   });
   const eligible = new Map<string, Choice>();
+  const comparisons = new Map<string, Choice>();
   for (const row of rows) {
     if (!row.refresh) continue;
     const state = policyState(states, row.refresh);
-    // Fixture-only policies have no issuance verdict. For the others a fixture
-    // match cannot confirm issuance, nor can a fixture outage undo a revocation.
+    if (state?.fixture.kind === 'REFUSED') continue;
+    const choice = { row, refresh: row.refresh, pending: state?.fixture.kind === 'PENDING' };
+    if (row.unavailable) comparisons.set(row.id, choice);
     const unresolved = row.issuance
       ? issuanceResult(row.issuance, state?.issuance) === 'UNAVAILABLE'
       : row.unavailable;
-    if (unresolved && state?.fixture.kind !== 'REFUSED')
-      eligible.set(row.id, {
-        row,
-        refresh: row.refresh,
-        pending: state?.fixture.kind === 'PENDING',
-      });
+    if (unresolved) eligible.set(row.id, choice);
   }
   const renderVerification: Lookup['renderVerification'] = (visible) => (
-    <VerificationBatch
-      choices={visible.flatMap(({ id }) => eligible.get(id) ?? [])}
-      check={check}
-    />
+    <>
+      <VerificationBatch
+        choices={visible.flatMap(({ id }) => eligible.get(id) ?? [])}
+        check={check}
+      />
+      <VerificationBatch
+        choices={visible.flatMap(({ id }) => comparisons.get(id) ?? [])}
+        check={check}
+        mode="comparison"
+      />
+    </>
   );
   return (
     <AssetRecordsPolicyLookup
