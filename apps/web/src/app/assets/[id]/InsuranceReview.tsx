@@ -1009,25 +1009,31 @@ function matchesReceiptList(slot: string, references: string[], pendingReference
   );
 }
 
-function storeRecoveredReceipt(slot: string, references: string[], reference: string): boolean {
-  // Unlike a new submission, manual recovery must never evict a receipt. Compare
-  // the complete stored list before writing, including entries hidden by the reader.
+function storeRecoveredReceipt(
+  slot: string,
+  references: string[],
+  reference: string,
+  replace?: string,
+): boolean {
+  // Check the complete list, including entries hidden by the reader. A full
+  // history may lose only the specific reference the user just confirmed.
   const raw = receiptSnapshot(slot);
   const stored = raw === null ? null : storedReceiptValues(raw);
   if (
     !stored ||
-    stored.length >= RECEIPT_LIMIT ||
     stored.length !== references.length ||
     stored.some((value, index) => value !== references[index]) ||
+    (replace === undefined
+      ? stored.length >= RECEIPT_LIMIT
+      : stored.length !== RECEIPT_LIMIT || !references.includes(replace)) ||
     !isReference(reference) ||
     references.includes(reference)
   )
     return false;
-  const key = receiptSlot(slot);
-  const updated = JSON.stringify([reference, ...references]);
+  const updated = JSON.stringify([reference, ...references.filter((ref) => ref !== replace)]);
   try {
-    sessionStorage.setItem(key, updated);
-    return sessionStorage.getItem(key) === updated;
+    sessionStorage.setItem(receiptSlot(slot), updated);
+    return receiptSnapshot(slot) === updated;
   } catch {
     return false;
   }
@@ -2530,7 +2536,7 @@ type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 type RecoveredReceipt = { reference: string; receipt: SavedReceipt };
 type ReceiptRecoveryActions = {
   onBack: () => void;
-  saveReceipt?: ((reference: string) => boolean) | undefined;
+  saveReceipt?: ((reference: string, replace?: string) => boolean) | undefined;
   saleContext?: SaleContext | undefined;
 };
 
@@ -2746,20 +2752,95 @@ function receiptKindLabel(renewal: boolean): string {
   return renewal ? 'تمدید' : 'خرید بیمهٔ جدید';
 }
 
+function ReplaceRenewalReference({
+  references,
+  onReplace,
+}: {
+  references: string[];
+  onReplace: (reference: string) => boolean;
+}): ReactElement {
+  const picker = useRef<HTMLSelectElement>(null);
+  const [selected, setSelected] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const position = selected ? references.indexOf(selected) + 1 : 0;
+  const number = toPersianDigits(String(position));
+  return (
+    <>
+      <Alert tone="info">
+        فهرست رسیدهای تمدید این زبانه پر است. برای ذخیرهٔ شناسهٔ بازیابی‌شده، یک رسید را انتخاب و
+        جایگزینی را تأیید کنید.
+      </Alert>
+      <Field label="رسید تمدید برای جایگزینی">
+        {(control) => (
+          <select
+            {...control}
+            ref={picker}
+            className={controlClassName}
+            value={position || ''}
+            onChange={(event) => {
+              setSelected(references[event.currentTarget.selectedIndex - 1]);
+              setFailed(false);
+            }}
+          >
+            <option value="">انتخاب رسید</option>
+            {references.map((ref, index) => (
+              <option key={ref} value={index + 1}>
+                رسید شمارهٔ {toPersianDigits(String(index + 1))}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      {selected && position > 0 && (
+        <>
+          <p className="text-sm text-content-muted">
+            فقط شناسهٔ رسید شمارهٔ {number} از این زبانه حذف می‌شود و شناسهٔ بازیابی‌شده به ابتدای
+            فهرست می‌آید. برای پیگیری دوبارهٔ رسید قبلی، شناسهٔ آن را نزد خود نگه دارید.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" tone="secondary" onClick={() => setFailed(!onReplace(selected))}>
+              تأیید جایگزینی رسید شمارهٔ {number}
+            </Button>
+            <Button
+              type="button"
+              tone="quiet"
+              onClick={() => {
+                setSelected(undefined);
+                setFailed(false);
+                picker.current?.focus();
+              }}
+            >
+              انصراف از جایگزینی
+            </Button>
+          </div>
+          {failed && (
+            <Alert tone="info">
+              جایگزینی تأیید نشد. شناسهٔ بازیابی‌شده را نزد خود نگه دارید و فهرست را دوباره بررسی
+              کنید.
+            </Alert>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 function SaveRecoveredReceipt({
   renewal,
-  full,
+  references,
   onSave,
 }: {
   renewal: boolean;
-  full: boolean;
-  onSave: () => boolean;
+  references: string[];
+  onSave: (replace?: string) => boolean;
 }): ReactElement {
   const [failed, setFailed] = useState(false);
   const receiptKind = receiptKindLabel(renewal);
   const label = 'ذخیرهٔ شناسهٔ ' + receiptKind + ' در این زبانه';
-  if (full)
-    return (
+  if (references.length >= RECEIPT_LIMIT)
+    return renewal ? (
+      <ReplaceRenewalReference references={references} onReplace={onSave} />
+    ) : (
       <Alert tone="info">
         فهرست رسیدهای {receiptKind} این زبانه پر است. برای حفظ رسیدهای قبلی، شناسهٔ دیگری ذخیره
         نمی‌شود.
@@ -2992,8 +3073,8 @@ function ReadOnlyReceiptList({
           {saveReceipt && opened && !references.includes(opened) && (
             <SaveRecoveredReceipt
               renewal={renewal}
-              full={references.length >= RECEIPT_LIMIT}
-              onSave={() => isActive() && saveReceipt(opened)}
+              references={references}
+              onSave={(replace) => isActive() && saveReceipt(opened, replace)}
             />
           )}
           {saleContext && (
@@ -3621,8 +3702,9 @@ function ReceiptHistoryContent({
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
-  function saveReceipt(reference: string): boolean {
-    if (!isActive() || !storeRecoveredReceipt(slot, references, reference)) return false;
+  function saveReceipt(reference: string, replace?: string): boolean {
+    if (!isActive() || (replace !== undefined && !renewal)) return false;
+    if (!storeRecoveredReceipt(slot, references, reference, replace)) return false;
     setSavedReference(reference);
     setEnterReference(false);
     window.dispatchEvent(new Event(RECEIPT_CHANGE));
