@@ -29,7 +29,8 @@ import { ContextField } from '@/app/ContextField';
 import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
 
 export type CatalogueSelection = ProductSearchQuery & { readonly quantity?: string };
-type CatalogueQuery = InContext<CatalogueSelection & Pick<ProductSearchRequest, 'cursor'>>;
+export type CataloguePage = CatalogueSelection & Pick<ProductSearchRequest, 'cursor'>;
+type CatalogueQuery = InContext<CataloguePage>;
 
 const INVALID_PAGE_MESSAGE = 'پیوند این صفحه معتبر نیست. جست‌وجو را از صفحهٔ اول ادامه دهید.';
 
@@ -227,8 +228,9 @@ export function catalogueParams({
 
 function comparisonHref(productId: string, query: CatalogueQuery): string {
   const path = `/marketplace/${encodeURIComponent(productId)}`;
-  return contextHref(query.context, path, catalogueParams(query), {
-    bindPath: query.cursor !== undefined,
+  return contextHref(query.context, path, {
+    ...catalogueParams(query),
+    cursor: query.cursor,
   });
 }
 

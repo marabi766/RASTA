@@ -224,6 +224,7 @@ const CATALOGUE_OFFER: Offer = {
 };
 
 const FILTERS = { q: 'شیلنگ + مهره & واشر #۱', category: 'قطعات یدکی', limit: '50' };
+const CURSOR = `PRD_50.${'c'.repeat(64)}`;
 
 function mockReads(
   failure?: { read: 'product' | 'offers' | 'directory'; status: number },
@@ -396,6 +397,79 @@ describe('reading the offers page', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
+  it('discards a continuation and its offer sort without a bound organization', async () => {
+    mockReads();
+    const view = await readPage(buyerSession(), PRODUCT.id, {
+      ...FILTERS,
+      cursor: CURSOR,
+      sort: 'LEAD_TIME_ASC',
+      offerSort: 'PRICE_DESC',
+      quantity: '7',
+    });
+    expect(resultsQuery(view)).toEqual({});
+    expect(jest.mocked(callGateway).mock.calls[1][0].path).toBe('/v1/products/PRD_1/offers');
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('retries sorted offers without adding a sort to an unfiltered continuation', async () => {
+    const buyer = buyerSession();
+    const origin = boundQuery(buyer, { cursor: CURSOR });
+    const comparison = { ...origin, offerSort: 'LEAD_TIME_ASC' };
+    mockReads({ read: 'directory', status: 503 });
+    const view = await readPage(buyer, PRODUCT.id, {
+      ...comparison,
+      retryContext: 'discard',
+      returnTo: '//outside.test',
+      nextCursor: CURSOR,
+      offerId: OFFER.id,
+    });
+    expect(resultsQuery(view)).toEqual(origin);
+    expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(comparison);
+    expect(Object.fromEntries(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')))).toEqual(
+      comparison,
+    );
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    [undefined, '', 'bad&returnTo=/orders', ` ${CURSOR}`, [CURSOR, CURSOR]].map((cursor) => ({
+      cursor,
+    })),
+  )(
+    'ignores comparison overrides without a single valid catalogue cursor %#',
+    async ({ cursor }) => {
+      const buyer = buyerSession();
+      const expected = boundQuery(buyer, { ...FILTERS, sort: 'PRICE_ASC', quantity: '3' });
+      mockReads({ read: 'directory', status: 503 });
+      const view = await readPage(buyer, PRODUCT.id, {
+        ...expected,
+        cursor,
+        offerSort: 'PRICE_DESC',
+      });
+      expect(resultsQuery(view)).toEqual(expected);
+      expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(expected);
+      expect(Object.fromEntries(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')))).toEqual(
+        expected,
+      );
+      expect(jest.mocked(callGateway).mock.calls[1][0].path).toBe(
+        '/v1/products/PRD_1/offers?sort=PRICE_ASC',
+      );
+    },
+  );
+
+  it.each([{ offerSort: 'PRICE_DESC&x=1' }, { offerSort: ['PRICE_DESC', 'PRICE_ASC'] }])(
+    'drops malformed offer sorts without losing the originating search %#',
+    async ({ offerSort }) => {
+      const buyer = buyerSession();
+      const origin = boundQuery(buyer, { ...FILTERS, cursor: CURSOR, sort: 'LEAD_TIME_ASC' });
+      mockReads({ read: 'directory', status: 503 });
+      const view = await readPage(buyer, PRODUCT.id, { ...origin, offerSort });
+      expect(resultsQuery(view)).toEqual(origin);
+      expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(origin);
+      expect(view.getByRole('combobox', { name: 'ترتیب' })).toHaveValue('LEAD_TIME_ASC');
+    },
+  );
+
   it.each([
     { q: ['one', 'two'], category: '  قطعات  ', limit: '050', kept: { category: 'قطعات' } },
     { q: '  واشر  ', category: ['A', 'B'], limit: ['50'], kept: { q: 'واشر' } },
@@ -412,7 +486,7 @@ describe('reading the offers page', () => {
       const view = await readPage(
         buyer,
         PRODUCT.id,
-        boundQuery(buyer, { q, category, limit, sort }),
+        boundQuery(buyer, { q, category, limit, sort, cursor: CURSOR, offerSort: 'PRICE_ASC' }),
       );
       expect(resultsQuery(view)).toEqual(expected);
       expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(expected);
@@ -432,7 +506,13 @@ describe('reading the offers page', () => {
     const view = await readPage(
       buyer,
       PRODUCT.id,
-      boundQuery(buyer, { ...FILTERS, sort, quantity: '3' }),
+      boundQuery(buyer, {
+        ...FILTERS,
+        cursor: CURSOR,
+        sort: 'PRICE_ASC',
+        offerSort: sort,
+        quantity: '3',
+      }),
     );
     const quantity = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
     const supplier = view.getByRole('link', { name: SELLER.displayName });
@@ -607,7 +687,13 @@ describe('reading the offers page', () => {
 
   it('reloads mixed standing with the applied search, context, sort and live valid quantity', async () => {
     const buyer = buyerSession();
-    const query = boundQuery(buyer, { ...FILTERS, sort: 'PRICE_DESC', quantity: '5' });
+    const origin = boundQuery(buyer, {
+      ...FILTERS,
+      cursor: CURSOR,
+      sort: 'LEAD_TIME_ASC',
+      quantity: '5',
+    });
+    const query = { ...origin, offerSort: 'PRICE_DESC' };
     mockReads(undefined, {
       offers: [
         CATALOGUE_OFFER,
@@ -615,9 +701,20 @@ describe('reading the offers page', () => {
       ],
     });
     const view = await readPage(buyer, PRODUCT.id, query);
+    expect(resultsQuery(view)).toEqual(origin);
     const table = within(view.getByRole('table'));
     expect(table.getByText('وضعیت نامشخص')).toBeInTheDocument();
     fireEvent.click(table.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    const order = new FormData(comparisonForm(view, 'ثبت سفارش'));
+    expect([...order.keys()].sort()).toEqual(
+      [
+        CSRF_FIELD,
+        SUBMISSION_FIELD,
+        offerStampField(CATALOGUE_OFFER.id),
+        'offerId',
+        'quantity',
+      ].sort(),
+    );
     fireEvent.change(view.getByRole('combobox', { name: 'ترتیب' }), {
       target: { value: 'PRICE_ASC' },
     });
@@ -662,6 +759,7 @@ describe('reading the offers page', () => {
     { name: 'quantity-only', filters: { quantity: '7' } },
     { name: 'sorted with quantity', filters: { sort: 'LEAD_TIME_ASC', quantity: '5' } },
     { name: 'catalogue', filters: FILTERS },
+    { name: 'continued', filters: { cursor: CURSOR, sort: 'PRICE_ASC', offerSort: 'PRICE_DESC' } },
     { name: 'unknown standing', filters: null, directory: true },
   ])('rejects a stale $name retry before any reads or orders', async ({ filters, directory }) => {
     const buyer = buyerSession();

@@ -42,7 +42,7 @@ import {
   SupplierComparisonLink,
 } from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
-import { catalogueParams, type CatalogueSelection } from '../MarketplaceScreen';
+import { catalogueParams, type CataloguePage } from '../MarketplaceScreen';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -79,8 +79,8 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly supplierScope?: SupplierRecordScope;
   readonly productId: string;
-  readonly sort?: CatalogueSelection['sort'];
-  readonly catalogue?: Omit<CatalogueSelection, 'sort'>;
+  readonly sort?: CataloguePage['sort'];
+  readonly catalogue?: CataloguePage;
   /** The pilot only offers order placement on a confirmed simulated provider. */
   readonly demoMode: DemoMode;
   /**
@@ -111,12 +111,14 @@ const CONTROL =
 function SortControl({
   action,
   sort,
+  sortName,
   context,
   filters,
   preservedQuantity,
 }: {
   action: string;
   sort?: string;
+  sortName: 'sort' | 'offerSort';
   context: string;
   filters: React.JSX.Element;
   preservedQuantity?: string;
@@ -138,7 +140,7 @@ function SortControl({
       )}
       <label htmlFor="filter-sort" className="flex flex-col gap-1 text-sm text-content-muted">
         ترتیب
-        <select id="filter-sort" name="sort" defaultValue={sort ?? ''} className={CONTROL}>
+        <select id="filter-sort" name={sortName} defaultValue={sort ?? ''} className={CONTROL}>
           <option value="PRICE_ASC">ارزان‌ترین ابتدا</option>
           <option value="PRICE_DESC">گران‌ترین ابتدا</option>
           <option value="LEAD_TIME_ASC">کوتاه‌ترین زمان تحویل</option>
@@ -369,13 +371,22 @@ export function OffersScreen({
   ordering,
   demoMode,
 }: OffersScreenProps): React.JSX.Element {
-  const { q, category, limit, quantity = ordering?.initialQuantity } = catalogue;
-  const selection = catalogueParams({ q, category, limit, sort, quantity });
+  const { q, category, limit, cursor, quantity = ordering?.initialQuantity } = catalogue;
+  // A continuation keeps its catalogue sort, including the absence of one.
+  const sortName = cursor ? 'offerSort' : 'sort';
+  const selection = {
+    ...catalogueParams({ q, category, limit, sort: cursor ? catalogue.sort : sort, quantity }),
+    cursor,
+  };
+  const comparison =
+    cursor && sort !== catalogue.sort ? { ...selection, offerSort: sort } : selection;
   const filters = (
     <>
       {q && <input type="hidden" name="q" value={q} />}
       {category && <input type="hidden" name="category" value={category} />}
       {limit && <input type="hidden" name="limit" value={limit} />}
+      {cursor && <input type="hidden" name="cursor" value={cursor} />}
+      {cursor && catalogue.sort && <input type="hidden" name="sort" value={catalogue.sort} />}
     </>
   );
   const backToResults = (
@@ -393,7 +404,7 @@ export function OffersScreen({
       href={contextHref(
         context,
         comparisonPath,
-        q || category || limit || sort || quantity ? selection : OFFERS_NAVIGATION,
+        q || category || limit || sort || quantity || cursor ? comparison : OFFERS_NAVIGATION,
       )}
       tone="secondary"
       referrerPolicy="no-referrer"
@@ -493,6 +504,7 @@ export function OffersScreen({
           <SortControl
             action={comparisonPath}
             sort={sort}
+            sortName={sortName}
             context={context}
             filters={filters}
             preservedQuantity={orderable.length === 0 ? quantity : undefined}
@@ -513,7 +525,7 @@ export function OffersScreen({
                   >
                     <ContextField context={context} />
                     {filters}
-                    {sort && <input type="hidden" name="sort" value={sort} />}
+                    {sort && <input type="hidden" name={sortName} value={sort} />}
                     <SortQuantity />
                     <Button type="submit" tone="secondary">
                       {RETRY_STANDING}
