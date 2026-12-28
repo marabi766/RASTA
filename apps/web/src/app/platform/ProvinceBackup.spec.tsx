@@ -26,6 +26,9 @@ const file = (text: string) => ({
   name: 'never-render-operator-file.json',
 });
 const match = (contents: string[]) => inspectBackup(contents, source, services);
+const singlePicker = 'انتخاب یک فهرست';
+const chooseBackup = 'انتخاب فهرست پشتیبان';
+const chooseRestore = 'انتخاب فهرست بازیابی';
 const replaceRestore = 'جایگزینی فهرست بازیابی';
 const replaceBackup = 'جایگزینی فهرست پشتیبان';
 const reportPicker = 'انتخاب گزارش تمرین';
@@ -416,6 +419,99 @@ describe('restore evidence for the active province', () => {
     await screen.findByLabelText('انتخاب گزارش تمرین');
     return { container, select, ...drill };
   }
+
+  it.each(['backup', 'restore'])(
+    'retains a separately selected %s until the matching inventory arrives',
+    async (first) => {
+      const { manifest, databases, recovery, importReport } = drillFiles();
+      const inventory = JSON.stringify({
+        profileDigest: recovery.profileDigest,
+        targets: databases,
+      });
+      const backupFirst = first === 'backup';
+      const initial = backupFirst ? manifest : inventory;
+      const counterpart = backupFirst ? inventory : manifest;
+      const picker = backupFirst ? chooseRestore : chooseBackup;
+      const read = jest.fn().mockResolvedValue(initial);
+      const { container } = open(active);
+      replace(singlePicker, { ...file(initial), text: read });
+      await screen.findByLabelText(picker);
+      expect(screen.getByText(/این بررسی داده‌ای را بازیابی نمی‌کند/)).toBeVisible();
+      expect(
+        screen.getByText(backupFirst ? /فهرست پشتیبان در این صفحه/ : /فهرست بازیابی در این صفحه/),
+      ).toBeVisible();
+      expect(screen.queryByText(/دو فهرست معتبر|سرویس موردنیاز را پوشش/)).toBeNull();
+      expect(screen.queryByLabelText(reportPicker)).toBeNull();
+      expect(await axe(container)).toHaveNoViolations();
+
+      replace(picker, file(counterpart.replace(recovery.profileDigest, hash('another profile'))));
+      await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+      expect(screen.queryByText(/سرویس موردنیاز را پوشش/)).toBeNull();
+      expect(screen.queryByLabelText(reportPicker)).toBeNull();
+      replace(backupFirst ? replaceRestore : replaceBackup, file(counterpart));
+      await screen.findByText(/سرویس موردنیاز را پوشش/);
+      expect(read).toHaveBeenCalledTimes(1);
+      importReport();
+      expect(await screen.findByText(matched)).toBeVisible();
+      expect(container.innerHTML).not.toMatch(
+        /never-render|rasta_|profileDigest|dumpManifestSha256/,
+      );
+    },
+  );
+
+  it('uses the latest single manifest from the combined picker and requires fresh evidence for the pair', async () => {
+    const { manifest, databases, recovery, importReport } = drillFiles();
+    const { select } = open(active);
+    select(file(manifest));
+    await screen.findByLabelText(chooseRestore);
+    expect(screen.queryByText(/سرویس موردنیاز را پوشش/)).toBeNull();
+    const changed = manifest + '\n';
+    select(file(changed));
+    await screen.findByLabelText(reportPicker);
+    importReport({ recovery: { ...recovery, dumpManifestSha256: hash(changed) } });
+    await screen.findByText(matched);
+
+    select(file(JSON.stringify({ profileDigest: recovery.profileDigest, targets: databases })));
+    expect(screen.queryByText(matched)).toBeNull();
+    await screen.findByText(/سرویس موردنیاز را پوشش/);
+    importReport();
+    await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/);
+    importReport({ recovery: { ...recovery, dumpManifestSha256: hash(changed) } });
+    expect(await screen.findByText(matched)).toBeVisible();
+  });
+
+  it('discards superseded independent reads and revokes comparison while replacing an inventory', async () => {
+    const { manifest, databases, recovery, importReport } = drillFiles();
+    const inventory = JSON.stringify({ profileDigest: recovery.profileDigest, targets: databases });
+    const { select } = open(active);
+    const old = delayedFile(manifest);
+    replace(singlePicker, old.input);
+    select(file(inventory));
+    await screen.findByLabelText(chooseBackup);
+    await old.finish();
+    expect(screen.queryByLabelText(reportPicker)).toBeNull();
+    expect(screen.queryByText(/سرویس موردنیاز را پوشش/)).toBeNull();
+
+    select(file(manifest));
+    await screen.findByText(/سرویس موردنیاز را پوشش/);
+    importReport();
+    await screen.findByText(matched);
+    const obsolete = delayedFile(inventory);
+    replace(replaceRestore, obsolete.input);
+    expect(screen.queryByText(matched)).toBeNull();
+    expect(screen.queryByLabelText(reportPicker)).toBeNull();
+    replace(
+      replaceRestore,
+      file(JSON.stringify({ profileDigest: recovery.profileDigest, targets: [] })),
+    );
+    await screen.findByText(/پوشش فهرست‌ها ناقص است/);
+    await obsolete.finish();
+    expect(screen.queryByText(/سرویس موردنیاز را پوشش/)).toBeNull();
+    expect(screen.queryByLabelText(reportPicker)).toBeNull();
+    replace(replaceRestore, file(inventory));
+    await screen.findByLabelText(reportPicker);
+    expect(screen.queryByText(matched)).toBeNull();
+  });
 
   it('compares the independent pin locally and never accepts the rejected build or a revision', async () => {
     const { importReport, recovery, container } = await openDrill();

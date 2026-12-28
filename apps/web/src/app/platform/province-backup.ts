@@ -20,6 +20,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 type Role = 'targets' | 'dumps';
+type Picker = 'individual' | 'combined';
 interface Inventory {
   readonly raw: string;
   readonly size: number;
@@ -27,7 +28,7 @@ interface Inventory {
 export type InventoryPair = Partial<Record<Role, Inventory>>;
 type Failure = { error: 'invalid' | 'mismatch' | 'unreadable' };
 type Inspection = {
-  result: (Coverage | { kind: 'unreadable' }) & { manifestHash?: string };
+  result: (Coverage | { kind: 'waiting' | 'unreadable' }) & { manifestHash?: string };
   pair: InventoryPair;
 };
 
@@ -91,6 +92,7 @@ function inspectSelection(
   source: string,
   services: readonly BackupTarget[],
   retained?: Inventory,
+  picker?: Picker,
 ): Inspection {
   const invalid = { kind: 'invalid' } as const;
   const inputs = retained ? [retained, ...contents] : contents;
@@ -112,18 +114,23 @@ function inspectSelection(
       failure ??= list;
       continue;
     }
-    // Never guess between duplicates on initial import. During repair the
-    // retained inventory always comes first and must not be overwritten.
-    if (pair[list.key]) return { result: invalid, pair: retained ? pair : {} };
+    // Two files in one batch must be unambiguous. A role-specific repair
+    // cannot overwrite its partner. A new generic pick can replace itself.
+    if (pair[list.key] && (!retained || picker !== 'combined'))
+      return { result: invalid, pair: retained ? pair : {} };
     pair[list.key] = input;
     missing[list.key] = list.missing;
-    bytes += list.bytes;
+    if (list.key === 'dumps') bytes = list.bytes;
   }
   if (failure) return { result: { kind: failure.error }, pair };
-  if (!pair.dumps) return { result: invalid, pair };
+  // The one-shot parser requires a backup. Only the file flow can wait for one.
+  if (!picker && !pair.dumps) return { result: invalid, pair };
   if (missing.targets.length || missing.dumps.length) {
     return { result: { kind: 'incomplete', restore: missing.targets, dumps: missing.dumps }, pair };
   }
+  // Only the combined picker also offers standalone manifest/report review.
+  if (!pair.dumps || (picker === 'individual' && !pair.targets))
+    return { result: { kind: 'waiting' }, pair };
   return { result: { kind: pair.targets ? 'listed' : 'dump', count: expected.size, bytes }, pair };
 }
 
@@ -156,13 +163,14 @@ export async function inspectFiles(
   source: string,
   services: readonly BackupTarget[],
   retained?: Inventory,
+  picker: Picker = retained ? 'individual' : 'combined',
 ): Promise<Inspection> {
   const contents =
-    files.length && files.length <= (retained ? 1 : 2)
+    files.length && files.length <= (retained || picker === 'individual' ? 1 : 2)
       ? await Promise.all(files.map(readInventory))
       : [{ error: 'invalid' } as const];
-  const { result, pair } = inspectSelection(contents, source, services, retained);
-  const selection = { result, pair: retained || files.length === 2 ? pair : {} };
+  const selection = inspectSelection(contents, source, services, retained, picker);
+  const { result, pair } = selection;
   if ((result.kind !== 'listed' && result.kind !== 'dump') || !pair.dumps) return selection;
 
   // File.text() strips a BOM. Never bind a report unless the original, validated
