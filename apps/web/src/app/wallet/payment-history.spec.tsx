@@ -423,6 +423,11 @@ describe('from a wallet transaction to payment evidence', () => {
       .find((row) => row.includes('href="/transactions/TXN-A?'))
       ?.split('</tr>')[0] ?? '';
 
+  function expectNoReversalReceipt(html: string): void {
+    expect(html).not.toContain(reversalPosted);
+    expect(html).not.toMatch(/id="payment-reversal"|مشاهدهٔ سند برگشت|بازپرداخت تکمیل شد/);
+  }
+
   beforeEach(() => {
     jest
       .mocked(WalletScreen)
@@ -571,21 +576,22 @@ describe('from a wallet transaction to payment evidence', () => {
       cursor: 'TXN-Z',
       paymentCursor: 'PAY-Z',
     };
+    const requested = { ...query, paymentView: 'reversal' };
     transactionResponse = unavailable;
-    const delayed = await render({ ...query, paymentView: 'reversal' });
+    const delayed = await render(requested);
     const retry = historyRefreshFields(delayed, postingRecheckLabel);
-    expect(retry).toEqual({ ...query, paymentRefresh: 'true' });
+    expect(retry).toEqual({ ...requested, paymentRefresh: 'true' });
 
     transactionResponse = () => Response.json({ ...topUp, sourceReference: 'PAY-B' });
     const mismatch = await render(retry);
     const again = historyRefreshFields(mismatch, postingRecheckLabel);
-    expect(again).toEqual(query);
+    expect(again).toEqual(requested);
     for (const html of [delayed, mismatch]) {
       expect(html).toContain('اطلاعات پرداخت این تراکنش قابل تأیید نیست.');
-      expect(html).toContain('پرداخت تازه‌ای انجام نمی‌شود.');
+      expect(html).toContain('پرداخت یا بازپرداخت تازه‌ای انجام نمی‌شود.');
       expect(html).not.toContain(linkLabel);
       expect(html).not.toContain(creditPosted);
-      expect(html).not.toContain(reversalPosted);
+      expectNoReversalReceipt(html);
       expect(html).not.toMatch(
         /آخرین وضعیت پرداخت شبیه‌سازی‌شده|مشاهدهٔ تراکنش اصلی افزایش موجودی|PAY-B|PRIVATE_CODE|private-reference|private-actor/,
       );
@@ -596,15 +602,95 @@ describe('from a wallet transaction to payment evidence', () => {
     expect(posted).toContain(creditPosted);
     expect(posted).toContain('مشاهدهٔ تراکنش اصلی افزایش موجودی');
     expect(posted).not.toContain(postingRecheckLabel);
-    expect(historyRefreshFields(posted)).toEqual(retry);
+    expectNoReversalReceipt(posted);
+    expect(historyRefreshFields(posted)).toEqual({ ...query, paymentRefresh: 'true' });
     expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
     expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
     expectReadOnlyRequests();
   });
 
+  async function reversalRetryAfterLedgerOutage(): Promise<Record<string, string>> {
+    items = [reversed];
+    detailResponse = () => Response.json(reversed);
+    const target = reversalTarget(await render(fromTransaction()));
+    transactionResponse = unavailable;
+    const delayed = await render(target);
+    expectNoReversalReceipt(delayed);
+    const retry = historyRefreshFields(delayed, postingRecheckLabel);
+    expect(retry).toEqual({
+      ...fromTransaction(),
+      paymentView: 'reversal',
+      paymentRefresh: 'true',
+    });
+    transactionResponse = () => Response.json(topUp);
+    return retry;
+  }
+
+  it('reopens the requested reversal on GET only after the same credit is verified', async () => {
+    const retry = await reversalRetryAfterLedgerOutage();
+    const recovered = await render(retry);
+    expect(recovered).toContain(reversalPosted);
+    expect(recovered.match(/id="payment-reversal"/g)).toHaveLength(1);
+    const receipt = recovered.split('id="payment-reversal"')[1]?.split('</section>')[0] ?? '';
+    expect(receipt).toContain(formatJalaliDateTime(reversed.refundJournalPostedAt));
+    expect(receipt).toContain(formatMoney(reversed.amountMinor));
+    expect(historyRefreshFields(recovered)).toEqual({
+      ...fromTransaction(),
+      paymentView: 'reversal',
+    });
+    expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests();
+  });
+
+  it.each([{ refundJournal: null }, { refundJournalPostedAt: null }])(
+    'withholds the requested reversal if the fresh payment lacks journal proof %j',
+    async (missing) => {
+      const retry = await reversalRetryAfterLedgerOutage();
+      detailResponse = () => Response.json({ ...reversed, ...missing });
+      const unverified = await render(retry);
+      expect(unverified).toContain(creditPosted);
+      expect(unverified).toContain(reversalUnknown);
+      expectNoReversalReceipt(unverified);
+      expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+      expectReadOnlyRequests();
+    },
+  );
+
+  it('withholds the requested reversal if the credit belongs to a different tenant on retry', async () => {
+    const retry = await reversalRetryAfterLedgerOutage();
+    transactionResponse = () => Response.json({ ...topUp, organizationId: 'ORG-B' });
+    const rejected = await render(retry);
+    expectNoReversalReceipt(rejected);
+    expect(rejected).not.toContain(creditPosted);
+    expect(rejected).not.toContain('ORG-B');
+    expect(historyRefreshFields(rejected, postingRecheckLabel)).toEqual({
+      ...fromTransaction(),
+      paymentView: 'reversal',
+    });
+    expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests();
+  });
+
+  it.each([{ walletId: 'WLT-B' }, { organizationId: 'ORG-B' }, { id: 'PAY-B' }])(
+    'drops the reversal retry if the payment owner returns a different identity %j',
+    async (mismatch) => {
+      const retry = await reversalRetryAfterLedgerOutage();
+      detailResponse = () => Response.json({ ...reversed, ...mismatch });
+      const rejected = await render(retry);
+      expectNoReversalReceipt(rejected);
+      expect(rejected).not.toMatch(/WLT-B|ORG-B|PAY-B|private-reference/);
+      expect(historyRefreshFields(rejected)).toEqual({ ctx: retry.ctx });
+      expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+      expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+      expectReadOnlyRequests();
+    },
+  );
+
   it('stops rechecking when the originating transaction leaves the scoped page', async () => {
     transactionResponse = unavailable;
     const retry = historyRefreshFields(await render(fromTransaction()), postingRecheckLabel);
+    expect(retry).toEqual({ ...fromTransaction(), paymentRefresh: 'true' });
     transactionItems = [];
     const stale = await render(retry);
     expect(stale).not.toContain(postingRecheckLabel);
@@ -810,12 +896,15 @@ describe('from a wallet transaction to payment evidence', () => {
 
   it('drops the link and selected transaction on an organization switch', async () => {
     transactionResponse = unavailable;
-    const retry = historyRefreshFields(await render(fromTransaction()), postingRecheckLabel);
+    const requested = { ...fromTransaction(), paymentView: 'reversal' };
+    const retry = historyRefreshFields(await render(requested), postingRecheckLabel);
+    expect(retry).toEqual({ ...requested, paymentRefresh: 'true' });
     const before = requests.length;
     const switched = session('ORG-B');
     jest.mocked(currentSession).mockResolvedValue(switched);
     const html = await render(retry);
-    expect(html).not.toMatch(/PAY-A|TXN-A|WLT-A|private-reference/);
+    expect(html).not.toMatch(/PAY-A|TXN-A|WLT-A|private-reference|paymentView/);
+    expectNoReversalReceipt(html);
     expect(html).not.toContain(postingRecheckLabel);
     expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
     expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
