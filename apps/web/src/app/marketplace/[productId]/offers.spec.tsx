@@ -151,6 +151,13 @@ describe('the offers table', () => {
     expect(getByText('ORG_9')).toBeInTheDocument();
   });
 
+  it('keeps comparison terms visible without turning a malformed ID into a fragment target', () => {
+    const items = [{ ...OFFER, id: 'OFR_1#other' }];
+    const { getByText } = render_(undefined, { kind: 'OK', data: { items } });
+    const row = getByText(formatMoney(OFFER.unitPriceMinor)).closest('tr');
+    expect(row).not.toHaveAttribute('id');
+  });
+
   it('writes quantities and lead time in Persian digits (L5-09)', () => {
     // The offer arrived as 15, 1 and 5 — Latin, as the API sends every number.
     const { getByText } = render_();
@@ -349,6 +356,54 @@ describe('reading the offers page', () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
+
+  it.each([
+    ['visible', CATALOGUE_OFFER.id],
+    ['withdrawn', 'OFR_REPLACEMENT'],
+  ] as const)(
+    'targets only the exact public row when the previewed offer is %s',
+    async (_, liveId) => {
+      const buyer = buyerSession();
+      const rival = {
+        ...SELLER,
+        id: 'SUP_10',
+        organizationId: 'ORG-RIVAL',
+        displayName: 'بازرگانی زاگرس',
+      };
+      mockReads(undefined, {
+        offers: [
+          { ...CATALOGUE_OFFER, id: 'OFR_10', supplierOrganizationId: rival.organizationId },
+          { ...CATALOGUE_OFFER, id: liveId },
+        ],
+        suppliers: [rival, SELLER],
+      });
+      const original = window.location.href;
+      try {
+        window.history.replaceState(null, '', `#offer-${CATALOGUE_OFFER.id}`);
+        const view = await readPage(buyer, PRODUCT.id, boundQuery(buyer));
+        const rows = view.container.querySelectorAll('tbody tr');
+        expect(rows).toHaveLength(2);
+        expect(rows[0]).toHaveTextContent(rival.displayName);
+        expect(rows[1]).toHaveTextContent(SELLER.displayName);
+        const target = view.container.querySelector(':target');
+        if (liveId === CATALOGUE_OFFER.id) {
+          expect(target).toBe(rows[1]);
+          expect(target).toHaveAttribute('tabindex', '-1');
+        } else {
+          expect(target).toBeNull();
+        }
+        const checkout = comparisonForm(view, 'ثبت سفارش');
+        expect(within(checkout).getByRole('combobox')).toHaveValue('');
+        expect(
+          view.getAllByRole('button', { name: /انتخاب پیشنهاد/, pressed: false }),
+        ).toHaveLength(2);
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        expect(callGatewayWrite).not.toHaveBeenCalled();
+      } finally {
+        window.history.replaceState(null, '', original);
+      }
+    },
+  );
 
   it('re-sorts offers and returns to the same catalogue search without changing order inputs', async () => {
     const buyer = buyerSession();

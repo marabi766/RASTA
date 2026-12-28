@@ -596,11 +596,38 @@ async function changeVisibility(from: SellerOffer, to: SellerOffer): Promise<voi
   editor.unmount();
 }
 
+it('keeps unsaved terms in the seller tab when previewing the published offer', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  jest
+    .mocked(callGateway)
+    .mockReset()
+    .mockResolvedValueOnce(
+      response({ items: [saved], products: [{ ...second, status: 'ACTIVE' }], nextCursor: null }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+  render(await sellerPage(boundQuery(seller)));
+  fireEvent.click(screen.getByText('ویرایش پیشنهاد'));
+  const days = screen.getByRole('textbox', { name: /زمان تأمین/ });
+  fireEvent.change(days, { target: { value: '۳' } });
+  const preview = screen.getByRole<HTMLAnchorElement>('link', {
+    name: /مقایسهٔ پیشنهادهای منتشرشده/,
+  });
+  expect(preview.target).toBe('_blank');
+  expect(preview.hash).toBe(`#offer-${saved.id}`);
+  expect(Object.fromEntries(new URL(preview.href).searchParams)).toEqual(boundQuery(seller));
+  fireEvent.click(preview);
+  expect(days).toHaveValue('۳');
+  expect(screen.getByRole('checkbox', { name: /توقف انتشار/ })).toBeDisabled();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
 it('removes a withdrawn offer on buyer refresh, refuses the open checkout and restores unchanged terms', async () => {
   jest.clearAllMocks();
   jest.mocked(currentSession).mockResolvedValue(seller);
   const before = await compareAsBuyer(saved);
   expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
+  expect(document.getElementById(`offer-${saved.id}`)).toHaveTextContent(formatMoney(price));
   const checkout = new FormData();
   checkout.set('csrf', buyer.csrfToken);
   checkout.set('submission', mintSubmissionId(buyer));
@@ -614,6 +641,7 @@ it('removes a withdrawn offer on buyer refresh, refuses the open checkout and re
   const refreshed = await compareAsBuyer(null);
   expect(screen.getByText('هیچ پیشنهادی منتشر نشده')).toBeInTheDocument();
   expect(screen.queryByText(formatMoney(price))).toBeNull();
+  expect(document.getElementById(`offer-${saved.id}`)).toBeNull();
   refreshed.unmount();
 
   jest.mocked(currentSession).mockResolvedValueOnce(buyer);
