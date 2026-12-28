@@ -1827,12 +1827,17 @@ describe('reading', () => {
               const revokedId = 'INS_01J00000000000000000000002';
               const records = [
                 ...(source ? [renewal] : []),
-                { ...row, validFrom: row.validFrom.replace('Z', '.000Z') },
+                {
+                  ...row,
+                  validFrom: row.validFrom.replace('Z', '.000Z'),
+                  verification: { ...verification, result: 'MATCH', scope: 'IDENTITY_AND_PERIOD' },
+                },
                 {
                   ...row,
                   id: revokedId,
                   status: 'CANCELLED',
                   policyNumber: 'OLD-06',
+                  verification: { ...verification, result: 'MATCH', scope: 'IDENTITY_ONLY' },
                   issuance: { ...issuance, policyId: revokedId, status: 'REVOKED' },
                 },
                 { ...row, id: 'INS_01J00000000000000000000003', verification: undefined },
@@ -1862,6 +1867,8 @@ describe('reading', () => {
                   policyNumber: 'NEW-07',
                   status: 'ACTIVE',
                   issuance: 'ISSUED',
+                  comparison:
+                    'شمارهٔ بیمه‌نامه، بیمه‌گر، نوع پوشش و تاریخ‌های شروع و پایان اعتبار با نمونه مطابقت دارند.',
                   verificationRefresh: {
                     assetId: ASSET,
                     policyId: row.id,
@@ -1876,6 +1883,8 @@ describe('reading', () => {
                   policyNumber: 'OLD-06',
                   status: 'CANCELLED',
                   issuance: 'REVOKED',
+                  comparison:
+                    'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند. تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.',
                   verificationRefresh: {
                     assetId: ASSET,
                     policyId: revokedId,
@@ -4630,6 +4639,48 @@ describe('reading', () => {
       },
     );
 
+    it.each([
+      [
+        'IDENTITY_ONLY',
+        'MATCH',
+        undefined,
+        'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند. تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.',
+      ],
+      [
+        'IDENTITY_AND_PERIOD',
+        'MATCH',
+        undefined,
+        'شمارهٔ بیمه‌نامه، بیمه‌گر، نوع پوشش و تاریخ‌های شروع و پایان اعتبار با نمونه مطابقت دارند.',
+      ],
+      [
+        'IDENTITY_ONLY',
+        'MISMATCH',
+        ['coverage'],
+        'مغایرت با نمونه در نوع پوشش. تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.',
+      ],
+      [
+        'IDENTITY_AND_PERIOD',
+        'MISMATCH',
+        ['validTo'],
+        'مغایرت با نمونه در تاریخ پایان اعتبار. تاریخ‌های شروع و پایان اعتبار نیز بررسی شده‌اند.',
+      ],
+    ] as const)(
+      'returns only the selected %s %s comparison on refresh',
+      async (scope, result, mismatchedFields, message) => {
+        const token = await selection();
+        const verification = { ...outage, scope, result, mismatchedFields };
+        const { impl } = answering([{ ...row, verification }]);
+        expect(
+          await withFetch(impl, () => submitPolicyVerification(ASSET, row.id, token, csrf())),
+        ).toStrictEqual({
+          kind: 'CHECKED',
+          result,
+          scope,
+          message,
+        });
+      },
+    );
+
     it('reads a changed fixture after a match but withholds a now-expired signed policy', async () => {
       const token = await selection();
       const check = () => submitPolicyVerification(ASSET, row.id, token, csrf());
@@ -4806,9 +4857,33 @@ describe('reading', () => {
   });
 
   it.each([
+    { validFrom: POLICY.validTo },
+    { validTo: '2025-09-30T20:30:00Z' },
+    { validFrom: undefined },
+    { validTo: '2027-09-30T20:30:00.000001Z' },
+  ])('rejects a period match without two ordered, precise policy instants #%#', async (period) => {
+    const verification = {
+      source: 'FIXTURE',
+      result: 'MATCH',
+      scope: 'IDENTITY_AND_PERIOD',
+      live: 'UNCONFIRMED',
+    };
+    const { impl } = answering([{ ...POLICY, ...period, verification }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'MALFORMED',
+    });
+  });
+
+  it.each([
     { source: 'LIVE' },
     { live: 'CONFIRMED' },
     { result: 'VALID' },
+    { scope: 'ISSUED' },
+    { scope: 'IDENTITY_AND_PERIOD', premiumMinor: '1010' },
+    { result: 'UNAVAILABLE', scope: 'IDENTITY_AND_PERIOD' },
+    { result: 'MISMATCH', scope: 'IDENTITY_AND_PERIOD' },
+    { result: 'MISMATCH', scope: 'IDENTITY_ONLY', mismatchedFields: ['validFrom'] },
+    { result: 'MISMATCH', scope: 'IDENTITY_ONLY', mismatchedFields: ['coverage', 'validTo'] },
     { raw: 'private-test-marker' },
     { mismatchedFields: ['coverage'] },
     { result: 'UNAVAILABLE', mismatchedFields: ['policyNumber'] },

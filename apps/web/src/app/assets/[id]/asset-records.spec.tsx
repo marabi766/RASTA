@@ -938,6 +938,32 @@ describe('the policies', () => {
   );
 
   it.each([
+    [undefined, 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.'],
+    [
+      'IDENTITY_ONLY',
+      'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند. تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.',
+    ],
+    [
+      'IDENTITY_AND_PERIOD',
+      'شمارهٔ بیمه‌نامه، بیمه‌گر، نوع پوشش و تاریخ‌های شروع و پایان اعتبار با نمونه مطابقت دارند.',
+    ],
+  ] as const)(
+    'limits a fixture match to its reported scope %s even on a cancelled policy',
+    (scope, message) => {
+      const row = policy({
+        status: 'CANCELLED',
+        verification: { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED', scope },
+      });
+      render(<AssetRecords policies={ok([row])} inspections={ok([])} now={NOW} />);
+      const list = within(screen.getByTestId('policy-list'));
+      expect(list.getByText(message)).toBeVisible();
+      expect(list.getByText('لغوشده')).toBeVisible();
+      expect(list.getByText('تأیید نشده است')).toBeVisible();
+      expect(list.queryByText(/طبق مدرک آفلاین/)).toBeNull();
+    },
+  );
+
+  it.each([
     [['validFrom'], 'تاریخ شروع اعتبار'],
     [['validTo'], 'تاریخ پایان اعتبار'],
     [['validTo', 'validFrom'], 'تاریخ شروع اعتبار و تاریخ پایان اعتبار'],

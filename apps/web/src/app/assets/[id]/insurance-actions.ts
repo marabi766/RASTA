@@ -10,6 +10,7 @@ import {
   fetchReceiptPolicies,
   refreshPolicyVerifications,
   type PolicyComparisonResult,
+  type PolicyComparisonScope,
   type PolicyIssuanceStatus,
   type ReceiptPolicies,
   type VerificationTarget,
@@ -35,6 +36,7 @@ export type VerificationState =
   | {
       kind: 'CHECKED';
       result: PolicyComparisonResult;
+      scope?: PolicyComparisonScope;
       message: string;
       issuance?: PolicyIssuanceStatus;
     };
@@ -79,6 +81,7 @@ export async function submitPolicyVerifications(
       state: {
         kind: 'CHECKED',
         result: verification.result,
+        ...(verification.scope ? { scope: verification.scope } : {}),
         message: comparisonMessage(verification),
         ...(issuance ? { issuance } : {}),
       },

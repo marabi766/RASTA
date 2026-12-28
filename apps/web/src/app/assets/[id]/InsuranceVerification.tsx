@@ -575,20 +575,40 @@ export function MatchedPolicyVerification({
   review: ReceiptScope;
   policy: ReceiptPolicyMatch;
 }): ReactNode {
+  const context = useContext(Verification);
   const refresh = policy.verificationRefresh;
   if (!refresh) return <p>{issuanceText[policy.issuance]}</p>;
   if (!matchesReceiptScope(review, refresh)) return <p>{issuanceText.UNAVAILABLE}</p>;
+  // Receipt date matching is independent of the fixture and of offline issuance.
+  // Only an explicit comparison scope belongs here. Retire it on any new read.
+  const state = policyState(context?.states, refresh)?.fixture;
+  const comparison = !state
+    ? policy.comparison
+    : state.kind === 'CHECKED' && state.scope
+      ? state.message
+      : undefined;
   return (
-    <IssuanceStatus
-      initial={policy.issuance}
-      refresh={refresh}
-      refusalMessage="بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید."
-      label={
-        <>
-          بررسی دوبارهٔ صدور بیمه‌نامهٔ <Identifier>{policy.policyNumber}</Identifier>
-        </>
-      }
-    />
+    <>
+      {comparison && (
+        <div dir="rtl" className="flex flex-col gap-1">
+          <p className="font-medium">مقایسهٔ این بیمه‌نامه با نمونه</p>
+          <p role="status">{comparison}</p>
+          <p className="text-content-muted">
+            این مقایسه صدور بیمه‌نامه یا ارتباط آن با رسید را تأیید نمی‌کند.
+          </p>
+        </div>
+      )}
+      <IssuanceStatus
+        initial={policy.issuance}
+        refresh={refresh}
+        refusalMessage="بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید."
+        label={
+          <>
+            بررسی دوبارهٔ صدور بیمه‌نامهٔ <Identifier>{policy.policyNumber}</Identifier>
+          </>
+        }
+      />
+    </>
   );
 }
 

@@ -197,6 +197,8 @@ const verificationSchema = z
     source: z.literal('FIXTURE'),
     result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
     live: z.literal('UNCONFIRMED'),
+    // A legacy MATCH says nothing about whether the dates were compared.
+    scope: z.enum(['IDENTITY_ONLY', 'IDENTITY_AND_PERIOD']).optional(),
     // Older services report a mismatch without naming the affected fields.
     mismatchedFields: z
       .array(z.enum(POLICY_COMPARISON_FIELDS))
@@ -205,9 +207,18 @@ const verificationSchema = z
       .refine((fields) => new Set(fields).size === fields.length)
       .optional(),
   })
-  .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
+  .refine(({ result, scope, mismatchedFields }) => {
+    if (result === 'UNAVAILABLE') return !scope && !mismatchedFields;
+    if (result === 'MATCH') return !mismatchedFields;
+    if (!mismatchedFields) return !scope;
+    return (
+      scope !== 'IDENTITY_ONLY' ||
+      !mismatchedFields.some((field) => field === 'validFrom' || field === 'validTo')
+    );
+  });
 
 export type PolicyComparisonResult = z.infer<typeof verificationSchema>['result'];
+export type PolicyComparisonScope = NonNullable<z.infer<typeof verificationSchema>['scope']>;
 
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const policyIssuance = z.strictObject({
@@ -242,6 +253,12 @@ const policySchema = z
   })
   .refine((policy) => {
     const { renewalEligible, renewalOpensAt, renewalUnavailableReason: reason } = policy;
+    if (
+      policy.verification?.scope === 'IDENTITY_AND_PERIOD' &&
+      !policyCoveragePeriod.safeParse({ validFrom: policy.validFrom, validTo: policy.validTo })
+        .success
+    )
+      return false;
     if (reason && renewalEligible !== false) return false;
     const ids = policy.renewalBlockingPolicyIds;
     if (
@@ -285,14 +302,22 @@ export function comparisonMessage(
   verification: NonNullable<InsurancePolicySummary['verification']>,
 ): string {
   if (verification.result === 'UNAVAILABLE') return 'اطلاعات نمونه در دسترس نیست.';
-  if (verification.result === 'MATCH')
-    return 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+  const undated = 'تاریخ‌های شروع و پایان اعتبار بررسی نشده‌اند.';
+  if (verification.result === 'MATCH') {
+    if (verification.scope === 'IDENTITY_AND_PERIOD')
+      return 'شمارهٔ بیمه‌نامه، بیمه‌گر، نوع پوشش و تاریخ‌های شروع و پایان اعتبار با نمونه مطابقت دارند.';
+    const identity = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+    return verification.scope === 'IDENTITY_ONLY' ? `${identity} ${undated}` : identity;
+  }
   const labels = POLICY_COMPARISON_FIELDS.filter((field) =>
     verification.mismatchedFields?.includes(field),
   ).map((field) => FIELD_LABELS[field]);
-  return labels.length
-    ? `مغایرت با نمونه در ${fieldList.format(labels)}`
-    : 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
+  if (!labels.length) return 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
+  const message = `مغایرت با نمونه در ${fieldList.format(labels)}`;
+  if (verification.scope === 'IDENTITY_ONLY') return `${message}. ${undated}`;
+  if (verification.scope === 'IDENTITY_AND_PERIOD')
+    return `${message}. تاریخ‌های شروع و پایان اعتبار نیز بررسی شده‌اند.`;
+  return message;
 }
 
 const policyListSchema = z.array(policySchema).refine((rows) => {
@@ -1507,6 +1532,7 @@ export type ReceiptPolicies = {
     > & {
       href: string;
       issuance: PolicyIssuanceStatus;
+      comparison?: string;
       period: { kind: 'EXACT' } | ({ kind: 'FORM_DATES' } & z.infer<typeof policyCoveragePeriod>);
     }
   >;
@@ -1578,6 +1604,7 @@ export async function fetchReceiptPolicies(
           policyNumber: row.policyNumber,
           status: row.status,
           issuance: row.issuance ?? 'UNAVAILABLE',
+          ...(row.verification.scope ? { comparison: comparisonMessage(row.verification) } : {}),
           verificationRefresh: verificationRefresh(session, assetId, row),
           period: exact
             ? { kind: 'EXACT' }
