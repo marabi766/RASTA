@@ -625,6 +625,9 @@ describe('supplier reads from the response to the page', () => {
     };
     const filters = 'status=ACTIVE&capability=WORKSHOP_SERVICE';
     const selection = `${filters}&cursor=SUP_prev-1`;
+    const thirdPage = `${filters}&cursor=SUP_next-2`;
+    const history = 'ACTIVE.WORKSHOP_SERVICE.SUP_prev-1.SUP_next-2';
+    const thirdPosition = `${thirdPage}&history=${history}`;
     const directoryPath = '/v1/suppliers?limit=20';
     const selectedDirectoryPath = `${directoryPath}&${selection}`;
     const junk = '&returnTo=//invalid.test&flash=ignored&limit=1&organizationId=ORG_OTHER';
@@ -637,8 +640,10 @@ describe('supplier reads from the response to the page', () => {
       mockReadUnresolved.mockReset().mockResolvedValue({ kind: 'NONE' });
     });
 
-    function queueDirectory(items: SupplierSummary[]): void {
-      mockCallGateway.mockResolvedValueOnce({ data: { items, hasMore: false, nextCursor: null } });
+    function queueDirectory(items: SupplierSummary[], nextCursor: string | null = null): void {
+      mockCallGateway.mockResolvedValueOnce({
+        data: { items, hasMore: nextCursor !== null, nextCursor },
+      });
     }
 
     async function readDirectory(href: string, viewer = owner): Promise<React.ReactElement> {
@@ -799,6 +804,31 @@ describe('supplier reads from the response to the page', () => {
       ['cursor=c2&cursor=c3', ''],
       ['status=ACTIVE&cursor=%2F%2Finvalid.test', 'status=ACTIVE'],
       [`cursor=${'x'.repeat(513)}`, ''],
+      [`${thirdPosition}&history=${history}`, filters],
+      [`${thirdPage}&history=`, filters],
+      [`${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.SUP_next-2`, filters],
+      [`${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE..SUP_next-2`, filters],
+      [`${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.%2F%2Finvalid.test.SUP_next-2`, filters],
+      [`${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.SUP_next-2.c2.SUP_next-2`, filters],
+      [`${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.${'x'.repeat(513)}.SUP_next-2`, filters],
+      [
+        `${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.${['x', 'y', 'z'].map((id) => id.repeat(512)).join('.')}.SUP_next-2`,
+        filters,
+      ],
+      [
+        `${thirdPage}&history=ACTIVE.WORKSHOP_SERVICE.${Array.from({ length: 16 }, (_, i) => i).join('.')}.SUP_next-2`,
+        filters,
+      ],
+      [`${filters}&history=${history}`, filters],
+      [`${selection}&history=${history}`, filters],
+      [
+        `status=SUSPENDED&capability=WORKSHOP_SERVICE&cursor=SUP_next-2&history=${history}`,
+        'status=SUSPENDED&capability=WORKSHOP_SERVICE',
+      ],
+      [
+        `status=ACTIVE&capability=GOODS_SUPPLY&cursor=SUP_next-2&history=${history}`,
+        'status=ACTIVE&capability=GOODS_SUPPLY',
+      ],
     ])('sanitizes directory state on both routes for case %#', async (input, safe) => {
       const ctx = `ctx=${pageContext(platform)}`;
       const query = `?${input}&${ctx}&returnTo=https://invalid.test`;
@@ -849,7 +879,7 @@ describe('supplier reads from the response to the page', () => {
     async function expectRecoveredDetail(
       href: string,
       status: 'MEASURED' | 'UNAVAILABLE',
-    ): Promise<void> {
+    ): Promise<ReturnType<typeof render>> {
       const data =
         status === 'MEASURED'
           ? measured
@@ -860,7 +890,7 @@ describe('supplier reads from the response to the page', () => {
               reason: 'INSUFFICIENT_DATA',
             };
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE }).mockResolvedValueOnce({ data });
-      render(await readPage(href));
+      const view = render(await readPage(href));
 
       expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
       expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
@@ -873,7 +903,168 @@ describe('supplier reads from the response to the page', () => {
         expect(panel().queryByRole('progressbar')).toBeNull();
         expect(panel().queryByText(/[0-9۰-۹]|نمونه/)).toBeNull();
       }
+      return view;
     }
+
+    it.each(['MEASURED', 'UNAVAILABLE'] as const)(
+      'walks three filtered pages and returns from %s performance through both previous pages',
+      async (status) => {
+        const ctx = `ctx=${pageContext(owner)}`;
+        const firstHref = `/suppliers?${filters}&${ctx}`;
+        const firstRow = {
+          ...SUPPLIER,
+          id: 'SUP_3',
+          displayName: 'تعمیرگاه یک',
+          organizationId: 'ORG_3',
+        };
+        const secondRow = {
+          ...SUPPLIER,
+          id: 'SUP_4',
+          displayName: 'تعمیرگاه دو',
+          organizationId: 'ORG_4',
+        };
+        const next = 'صفحه‌ی بعد';
+        const previous = 'صفحهٔ قبل';
+        function link(name: string): HTMLAnchorElement {
+          return screen.getByRole<HTMLAnchorElement>('link', { name });
+        }
+
+        queueDirectory([firstRow], 'SUP_prev-1');
+        const first = render(await readDirectory(firstHref));
+        expect(screen.queryByRole('link', { name: previous })).toBeNull();
+        const secondLink = link(next);
+        expect(secondLink).toHaveAttribute('href', `/suppliers?${selection}&${ctx}`);
+        first.unmount();
+
+        queueDirectory([secondRow], 'SUP_next-2');
+        const second = render(await readDirectory(secondLink.href));
+        expect(link(previous)).toHaveAttribute('href', firstHref);
+        const thirdLink = link(next);
+        expect(thirdLink).toHaveAttribute('href', `/suppliers?${thirdPosition}&${ctx}`);
+        second.unmount();
+
+        queueDirectory([SUPPLIER]);
+        const third = render(await readDirectory(thirdLink.href + junk));
+        expect(screen.queryByRole('link', { name: next })).toBeNull();
+        expect(link(previous).href).toBe(secondLink.href);
+        const record = link(SUPPLIER.displayName);
+        expect(record).toHaveAttribute('href', `/suppliers/SUP_1?${thirdPosition}&${ctx}`);
+        expect(record).toHaveAttribute('referrerpolicy', 'no-referrer');
+        third.unmount();
+
+        const detail = await expectRecoveredDetail(record.href + junk, status);
+        const back = link(returnLabel);
+        expect(back.href).toBe(thirdLink.href);
+        detail.unmount();
+
+        // A stale next cursor pointing at a visited page must not start a cycle.
+        queueDirectory([SUPPLIER], 'SUP_prev-1');
+        const restored = render(await readDirectory(back.href));
+        expect(screen.queryByRole('link', { name: next })).toBeNull();
+        const backToSecond = link(previous);
+        expect(backToSecond.href).toBe(secondLink.href);
+        restored.unmount();
+
+        queueDirectory([secondRow], 'SUP_next-2');
+        const middle = render(await readDirectory(backToSecond.href));
+        expect(screen.getByText(secondRow.displayName)).toBeInTheDocument();
+        expect(link(next).href).toBe(thirdLink.href);
+        const backToFirst = link(previous);
+        expect(backToFirst).toHaveAttribute('href', firstHref);
+        middle.unmount();
+
+        queueDirectory([firstRow], 'SUP_prev-1');
+        render(await readDirectory(backToFirst.href));
+        expect(screen.getByText(firstRow.displayName)).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: previous })).toBeNull();
+        const start = `${directoryPath}&${filters}`;
+        const last = `${directoryPath}&${thirdPage}`;
+        expectOwnerReads(
+          start,
+          selectedDirectoryPath,
+          last,
+          detailPath,
+          performancePath,
+          last,
+          selectedDirectoryPath,
+          start,
+        );
+      },
+    );
+
+    it('restarts from the first page when either filter changes or clears', async () => {
+      const ctx = `ctx=${pageContext(owner)}`;
+      queueDirectory([SUPPLIER]);
+      render(await readDirectory(`/suppliers?${thirdPosition}&${ctx}`));
+      for (const [name, query] of [
+        ['معلق', 'status=SUSPENDED&capability=WORKSHOP_SERVICE'],
+        ['همه وضعیت‌ها', 'capability=WORKSHOP_SERVICE'],
+        ['تأمین کالا', 'status=ACTIVE&capability=GOODS_SUPPLY'],
+        ['همه دسته‌ها', 'status=ACTIVE'],
+      ] as const) {
+        expect(screen.getByRole('link', { name })).toHaveAttribute(
+          'href',
+          `/suppliers?${query}&${ctx}`,
+        );
+      }
+      expectOwnerReads(`${directoryPath}&${thirdPage}`);
+    });
+
+    it('skips an empty page on the way back while retaining the last nonempty result', async () => {
+      const ctx = `ctx=${pageContext(owner)}`;
+      queueDirectory([], 'SUP_after');
+      const empty = render(await readDirectory(`/suppliers?${thirdPosition}&${ctx}`));
+      expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+        'href',
+        `/suppliers?${filters}&${ctx}`,
+      );
+      const next = screen.getByRole<HTMLAnchorElement>('link', { name: 'صفحه‌ی بعد' });
+      empty.unmount();
+
+      queueDirectory([SUPPLIER]);
+      render(await readDirectory(next.href));
+      expect(screen.getByRole('link', { name: 'صفحهٔ قبل' })).toHaveAttribute(
+        'href',
+        `/suppliers?${selection}&${ctx}`,
+      );
+      expectOwnerReads(
+        `${directoryPath}&${thirdPage}`,
+        `${directoryPath}&${filters}&cursor=SUP_after`,
+      );
+    });
+
+    it('bounds long cursor history and labels the jump beyond retained pages as a restart', async () => {
+      const ctx = `ctx=${pageContext(owner)}`;
+      const oldest = 'a'.repeat(512);
+      const current = 'b'.repeat(512);
+      const newest = 'c'.repeat(512);
+      queueDirectory([SUPPLIER], newest);
+      const middle = render(
+        await readDirectory(
+          `/suppliers?cursor=${current}&history=all.all.${oldest}.${current}&${ctx}`,
+        ),
+      );
+      const next = screen.getByRole<HTMLAnchorElement>('link', { name: 'صفحه‌ی بعد' });
+      expect(next.href).not.toContain(oldest);
+      middle.unmount();
+
+      queueDirectory([SUPPLIER]);
+      const last = render(await readDirectory(next.href));
+      const previous = screen.getByRole<HTMLAnchorElement>('link', { name: 'صفحهٔ قبل' });
+      expect(previous.href).not.toContain(newest);
+      last.unmount();
+
+      queueDirectory([SUPPLIER]);
+      render(await readDirectory(previous.href));
+      expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+        'href',
+        '/suppliers',
+      );
+      expectOwnerReads(
+        ...[current, newest, current].map((cursor) => `${directoryPath}&cursor=${cursor}`),
+      );
+    });
 
     it.each(['MEASURED', 'UNAVAILABLE'] as const)(
       'recovers the selected detail after a 503 with %s performance',
@@ -883,7 +1074,10 @@ describe('supplier reads from the response to the page', () => {
       },
     );
 
-    async function failedDirectoryRead(kind: 'UNAVAILABLE' | 'MALFORMED'): Promise<string> {
+    async function failedDirectoryRead(
+      kind: 'UNAVAILABLE' | 'MALFORMED',
+      position = selection,
+    ): Promise<string> {
       const correlationId = 'corr-directory';
       if (kind === 'UNAVAILABLE') {
         mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, correlationId));
@@ -894,7 +1088,7 @@ describe('supplier reads from the response to the page', () => {
           correlationId,
         });
       }
-      const path = `/suppliers?${selection}&ctx=${pageContext(owner)}`;
+      const path = `/suppliers?${position}&ctx=${pageContext(owner)}`;
       const view = render(await readDirectory(path + junk));
       expect(screen.getByRole('alert')).toHaveTextContent(correlationId);
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
@@ -945,22 +1139,26 @@ describe('supplier reads from the response to the page', () => {
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
     });
 
-    it('drops the previous selection and owner link on a directory retry after switching organizations', async () => {
-      const href = await failedDirectoryRead('MALFORMED');
-      queueDirectory([SUPPLIER]);
-      render(await readDirectory(href, switched));
-      expect(mockCallGateway).toHaveBeenCalledTimes(2);
-      expect(mockCallGateway).toHaveBeenNthCalledWith(
-        2,
-        expect.objectContaining({
-          path: directoryPath,
-          credential: expect.objectContaining({ organizationId: switched.organizationId }),
-        }),
-      );
-      expect(screen.getByText(SUPPLIER.displayName)).toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: SUPPLIER.displayName })).toBeNull();
-      expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
-    });
+    it.each([selection, thirdPosition])(
+      'drops selection and owner link on a directory retry after switching organizations (%#)',
+      async (position) => {
+        const href = await failedDirectoryRead('MALFORMED', position);
+        queueDirectory([SUPPLIER]);
+        render(await readDirectory(href, switched));
+        expect(mockCallGateway).toHaveBeenCalledTimes(2);
+        expect(mockCallGateway).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({
+            path: directoryPath,
+            credential: expect.objectContaining({ organizationId: switched.organizationId }),
+          }),
+        );
+        expect(screen.getByText(SUPPLIER.displayName)).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: SUPPLIER.displayName })).toBeNull();
+        expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+        expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+      },
+    );
 
     it.each([401, 403, 404])(
       'withholds the record and pending controls after %i',
