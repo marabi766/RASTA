@@ -295,9 +295,12 @@ for (const choice of [sale, renewal]) {
           await current
             .getByRole('button', { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' })
             .click();
-          await expect(current.getByRole('status')).toHaveText(
+          // The comparison and the independent issuance check complete together.
+          // A matching sample must not stand in for proof of issuance.
+          await expect(current.getByRole('status')).toHaveText([
             'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
-          );
+            'مدرک معتبری برای بررسی صدور در دسترس نیست.',
+          ]);
           await expect(current).toContainText(
             'این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.',
           );

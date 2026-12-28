@@ -330,7 +330,10 @@ describe('economic purchase rewards', () => {
     ['purchase-reservation.ts', [insert, bound, bound]],
     ['purchase-reservation-evidence.ts', [bound]],
     ['purchase-reversal-impact.ts', [bound]],
-    ['purchase-reversal.ts', [bound, bound, bound, bound, bound, bound, bound, bound, bound]],
+    [
+      'purchase-reversal.ts',
+      [bound, bound, bound, bound, bound, bound, bound, bound, bound, bound],
+    ],
     ['purchase-settlement.ts', [bound]],
     ['purchase-snapshot.ts', [bound]],
     [
@@ -368,7 +371,7 @@ describe('economic purchase rewards', () => {
     const source = readFileSync(join(root, file), 'utf8');
     const actual = sites(source, file);
     const reviewed = inventory.filter((row) => row.file === file);
-    expect(actual).toHaveLength(101);
+    expect(actual).toHaveLength(109);
     expect(reviewed.map(key)).toEqual(actual.map(key));
     const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
     expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
@@ -441,7 +444,21 @@ describe('economic purchase rewards', () => {
     ['purchase-reservation.ts', 'AND user_id = ${userId}', ''],
     ['purchase-reversal.ts', 'AND g.user_id = ${userId}', ''],
     ['purchase-reversal.ts', 'AND e.rule_ids = ${ruleIds}::text[]', ''],
-    ['purchase-reversal.ts', 'e.subject_user_id = ${userId} AND e.rule_ids', 'TRUE AND e.rule_ids'],
+    [
+      'purchase-reversal.ts',
+      'AND e.source_reference = ${orderId} AND e.rule_ids',
+      'AND e.rule_ids',
+    ],
+    [
+      'purchase-reversal.ts',
+      '${ownedReservationReversals(organizationId, userId)} ${boundary}',
+      '${boundary}',
+    ],
+    [
+      'purchase-reversal.ts',
+      'ORDER BY e.evaluated_at DESC, e.source_reference DESC',
+      'ORDER BY e.evaluated_at DESC',
+    ],
     ['purchase-reversal.ts', 'g.user_id = e.subject_user_id AND g.rule_id', 'TRUE AND g.rule_id'],
     ['purchase-reversal.ts', 'sibling.organization_id = e.organization_id', 'TRUE'],
     ['purchase-reversal.ts', 'includeUnposted ? Prisma.sql', 'true ? Prisma.sql'],
@@ -654,7 +671,10 @@ describe('interpolated SQL fragments and compensation guards', () => {
       {
         'noOtherSettlement()': 'e0c2fb5ffc820ffbf477614a97c4a169e5d2a96b69c95f6bef1104218c806373',
         'completeUnpostedReservation()':
-          '443ef5b211a57de6002ecd479470a747c3b160e255b23a87c0edf46013bc0523',
+          '5007250e3ce66e5000ee2e7f71374177476f2c08869dcb3272e554c63bcb1d9a',
+        frozenRulePattern: 'f181d4b09a6d1af8b066aee76b1150c690e1b6fe08405207e2261f7503b8abca',
+        'ownedReservationReversals()':
+          'c2943dce486bdf75c82be66b82022b99dabb8a3d9a21bed7d24a85e651def85c',
         'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
         appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
         hasPendingSibling: '4ba16b8f55f938a7f4164904c1cf3e3107b918b2937ceb9c39169a0cf6fad6ea',
@@ -671,7 +691,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'verifiedFrozenRulePurchases()':
           'a52849ad58af7bbb19b2f7c05d9398d5495d9bc548b6d13c7bda576940a66fb5',
         'frozenRuleIssue()': '6064464cd29272b3cd96e0d07958073148f1d0f0b852eda29158dc58c9757357',
-        'verifiedPurchases()': '1d1b37a458422b6e5795a7aebca6895581dc51148c9e0ed00fb840bb7bd2e707',
+        'verifiedPurchases()': 'f55a1f3a34385ede73ba3aea753b0853455c8d2d309c91ddfeffe22aa8c3277b',
       },
     ],
     [
@@ -694,7 +714,13 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'auditPurchaseCompensation()':
           '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
-        'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
+        'evaluationBoundary()': 'b5defbb89368fd5e1abe037725863e4ab447daadeab36cac303269e2c2aa7475',
+        'evaluationCursor()': 'ef11e0ead246fa91e3008eac41db0efef3be47bda2ea8c823f901a7162922fc8',
+        'findOwnedEvaluation()': '937b7dd3be582eb37600924d1c967328adaf28c2243bb44ce7264d7469e88fad',
+        'purchaseReversalReader()':
+          '6d4f8542d4c15da49a897207764ab443457c8f8536a21b7c0eedee9b8a6175d3',
+        'listUnpostedPurchaseReversals()':
+          '0ef40cba15031911a1c1e0788d89ca4e657fb401bbd02bb1aa8a57aba28fd8af',
         'outstandingEvaluations()':
           'ab7834f972d41b1ee01424f019fa6befc07dc619aad9d3fe330c8a333cdcd5ae',
         posted: '5d07cb104b32f2f5b9b45ecf8243a4763305d2b3e329a9d93aa86689602b9359',
