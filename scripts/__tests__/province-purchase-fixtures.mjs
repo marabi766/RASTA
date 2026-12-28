@@ -626,7 +626,11 @@ async function readRefund(settlement, transaction, withJournal, province) {
     ],
     [orderId, organizationId, supplier, transactionId, settlement.id],
   );
-  assert.deepEqual(refund.outcome, { status: 'APPLIED', grossMinor: amount.toString() });
+  assert.deepEqual(refund.outcome, {
+    status: 'APPLIED',
+    grossMinor: amount.toString(),
+    reversalId,
+  });
   return reversal;
 }
 

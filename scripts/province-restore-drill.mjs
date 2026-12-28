@@ -617,9 +617,185 @@ async function restoreDisposableJournal(journal) {
 }
 
 /**
+ * Seed an isolated settlement and apply its full refund before the backup.
+ * Both tenants use the same buyer, order and reversal IDs but different credits.
+ * @param {string} organizationId
+ * @param {number} points
+ */
+async function compensatedPurchase(organizationId, points) {
+  const { PurchasePostingFixtureStore, PurchasePostingSimulation } =
+    await import('../services/economic-service/dist/reward/purchase-posting-simulation.js');
+  const { getContext, runWithContext } = await import('../packages/nest-common/dist/index.js');
+  const { correlationId, requestId, startedAt } = getContext();
+  const userId = 'USR-TEST-BUYER';
+  const ruleId = 'RWR_00000000000000000000000001';
+  const suffix = '1'.repeat(26);
+  const orderId = 'ORD_' + suffix;
+  const settlementId = 'STL_' + suffix;
+  const reversalId = 'SRV_' + suffix;
+  const scope = { organizationId };
+  const order = { organizationId, userId, orderId };
+  const purchase = { ...order, settlementId };
+  const source = /** @type {const} */ ({
+    organizationId,
+    triggerEvent: 'ORDER_COMPLETED',
+    sourceReference: orderId,
+  });
+  const detail = { ruleId, points, periodKey: '2026-03' };
+  // The reversal source retains the original grants independently of the restored journal.
+  const reader = {
+    /** @param {TemplateStringsArray} _sql @param {{values: unknown[]}} params */
+    async $queryRaw(_sql, { values }) {
+      if (getContext().organizationId !== organizationId || !values.includes(organizationId))
+        return [];
+      if (values.includes(reversalId))
+        return [{ reversalId, orderId, settlementId, status: 'APPLIED' }];
+      if (!values.includes(orderId) || !values.includes(settlementId)) return [];
+      return [
+        {
+          status: 'REVERSED',
+          cases: ['APPLIED'],
+          fullyReversed: true,
+          grants: structuredClone(grants),
+          evaluation: { userId, rules: [{ ruleId, reservedPoints: points }] },
+        },
+      ];
+    },
+  };
+  const db =
+    /** @type {import('../services/economic-service/dist/reward/purchase-reversal-simulation.js').ReversalReader} */ (
+      /** @type {unknown} */ (reader)
+    );
+  const store = new PurchasePostingFixtureStore(db);
+  const added = await store.complete(
+    order,
+    {
+      organizationId,
+      settlementId,
+      transactionId: 'TXN_' + suffix,
+      journalId: 'JRN_' + suffix,
+      settledAt: '2026-03-31T23:59:59Z',
+      payerOrganizationId: organizationId,
+      payeeOrganizationId: 'ORG-TEST-SUPPLIER',
+      grossAmountMinor: '100',
+      commissionAmountMinor: '1',
+      netAmountMinor: '99',
+      currency: 'IRR',
+    },
+    async () => ({
+      settlementId,
+      decision: { eligible: true, source, userId, candidates: [detail] },
+      evaluation: {
+        ...source,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        subjectUserId: userId,
+        ruleIds: [ruleId],
+      },
+      details: [detail],
+    }),
+    (key) => ({ ...key, status: 'SETTLED', cases: [], fullyReversed: false }),
+  );
+  const grants = store
+    .reversal(purchase)
+    ?.postedGrants(purchase)
+    ?.map((grant) => ({ ...grant, userId }));
+  if (added !== points || grants?.length !== 1) throw new Error();
+
+  const refund = {
+    eventId: 'test-applied',
+    eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+    eventVersion: 1,
+    producer: 'economic-service',
+    aggregateType: 'SettlementReversal',
+    aggregateId: reversalId,
+    tenantId: organizationId,
+    correlationId,
+    occurredAt: '2026-04-01T00:00:00.000Z',
+    actor: { type: 'SYSTEM', id: 'economic-service' },
+    payload: { reversalId, status: 'APPLIED' },
+  };
+  // Only the reversal reader is available. Recovery cannot re-evaluate a purchase.
+  /** @param {InstanceType<typeof PurchasePostingFixtureStore>} postings */
+  const simulate = (postings) =>
+    new PurchasePostingSimulation(
+      async () => null,
+      () => null,
+      postings,
+      async () => null,
+    );
+  const original = simulate(store);
+  if (!isDeepStrictEqual(await original.deliver(refund), { compensatedGrants: 1 }))
+    throw new Error();
+  const checkpoint = original.checkpointTenant(scope);
+  if (!checkpoint || checkpoint.postings.length !== 1) throw new Error();
+
+  /**
+   * @param {string} record
+   * @param {import('../packages/nest-common/dist/index.js').RequestContext} foreign
+   */
+  const verify = async (record, foreign) => {
+    const foreignId = foreign.organizationId;
+    if (!foreignId || foreignId === organizationId) throw new Error();
+    /** @type {unknown} */
+    const saved = JSON.parse(record);
+    const restored = PurchasePostingFixtureStore.restoreTenant(db, scope, saved);
+    if (!restored) throw new Error();
+    const simulation = simulate(restored);
+    const buyer = /** @type {const} */ ({
+      correlationId,
+      requestId,
+      startedAt,
+      organizationId,
+      organizationIds: [organizationId],
+      authType: 'USER',
+      platformUserId: true,
+      userId,
+      roles: ['DRIVER'],
+    });
+    const expected = {
+      originalPoints: String(points),
+      compensationPoints: String(-points),
+      netPoints: '0',
+    };
+    const read = () => simulation.myStatement(orderId);
+    const checkStatement = () => {
+      if (
+        !isDeepStrictEqual(simulation.checkpointTenant(scope), checkpoint) ||
+        !isDeepStrictEqual(runWithContext(buyer, read), expected) ||
+        runWithContext({ ...buyer, userId: 'USR-TEST-OTHER' }, read) !== null ||
+        runWithContext(
+          { ...buyer, organizationId: foreignId, organizationIds: [foreignId] },
+          read,
+        ) !== null
+      )
+        throw new Error();
+    };
+
+    checkStatement();
+    // Schema-valid evidence must still match the original grant and tenant.
+    const damaged = structuredClone(checkpoint);
+    damaged.postings[0].offsets[0].points = String(-points - 1);
+    if (
+      PurchasePostingFixtureStore.restoreTenant(db, scope, damaged) !== null ||
+      runWithContext(foreign, () => PurchasePostingFixtureStore.restoreTenant(db, scope, saved)) !==
+        null ||
+      runWithContext(foreign, () =>
+        PurchasePostingFixtureStore.restoreTenant(db, { organizationId: foreignId }, saved),
+      ) !== null ||
+      (await runWithContext(foreign, () => simulation.deliver(refund))) !== null ||
+      !isDeepStrictEqual(await simulation.deliver(refund), { compensatedGrants: 0 })
+    )
+      throw new Error();
+    checkStatement();
+  };
+  return { record: JSON.stringify(checkpoint), verify };
+}
+
+/**
  * Separate, opt-in storage drill. Build economic-service first, then run
  * NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1 node scripts/province-restore-drill.mjs
- * Only opaque synthetic records are exercised. No reward is issued or replayed.
+ * All records and reversal evidence are synthetic. Only counts leave the drill.
  * @returns {Promise<{tenants: number, pendingDeliveries: number, purchasePostings: number, issuancePostings: number}>}
  */
 export async function restoreRewardJournalDrill() {
@@ -629,18 +805,26 @@ export async function restoreRewardJournalDrill() {
       await import('../services/economic-service/dist/reward/fixture-store.js');
     const { createSystemContext, runWithContext } =
       await import('../packages/nest-common/dist/index.js');
-    const records = TENANTS.map((organizationId, index) => ({
-      organizationId,
-      context: createSystemContext({
-        organizationId,
-        callerService: 'economic-service',
-        correlationId: 'test-reward-restore',
+    const records = await Promise.all(
+      TENANTS.map(async (organizationId, index) => {
+        const context = createSystemContext({
+          organizationId,
+          callerService: 'economic-service',
+          correlationId: 'test-reward-restore',
+        });
+        const points = index === 0 ? 5 : 7;
+        return {
+          organizationId,
+          context,
+          completed: `completed/${organizationId}`,
+          pending: index === 0 ? `pending/${organizationId}/تحویل` : null,
+          purchases: await runWithContext(context, () =>
+            compensatedPurchase(organizationId, points),
+          ),
+          issuances: `issuance/${organizationId}/صدور`,
+        };
       }),
-      completed: `completed/${organizationId}`,
-      pending: index === 0 ? `pending/${organizationId}/تحویل` : null,
-      purchases: `purchase/${organizationId}/خرید`,
-      issuances: `issuance/${organizationId}/صدور`,
-    }));
+    );
     const directory = createPendingFixtureDirectory();
     try {
       const store = openPendingFixtureStore(directory);
@@ -649,7 +833,7 @@ export async function restoreRewardJournalDrill() {
           if (
             !store.create(organizationId, completed) ||
             !store.savePostings(organizationId, completed, {
-              purchases: { expected: null, record: purchases },
+              purchases: { expected: null, record: purchases.record },
               issuances: { expected: null, record: issuances },
             }) ||
             !store.remove(organizationId, completed) ||
@@ -663,10 +847,11 @@ export async function restoreRewardJournalDrill() {
       const reopened = openPendingFixtureStore(directory);
       const counts = { tenants: 0, pendingDeliveries: 0, purchasePostings: 0, issuancePostings: 0 };
       for (const { context, organizationId, pending, purchases, issuances } of records) {
-        runWithContext(context, () => {
+        await runWithContext(context, async () => {
+          const saved = reopened.readPurchases(organizationId);
           if (
             reopened.read(organizationId) !== pending ||
-            reopened.readPurchases(organizationId) !== purchases ||
+            saved !== purchases.record ||
             reopened.readIssuances(organizationId) !== issuances
           )
             throw new Error();
@@ -684,6 +869,7 @@ export async function restoreRewardJournalDrill() {
                 : reopened.remove(id, other.pending))
             )
               throw new Error();
+            await purchases.verify(saved, other.context);
           }
           counts.tenants++;
           if (pending !== null) counts.pendingDeliveries++;

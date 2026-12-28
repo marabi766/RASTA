@@ -1787,17 +1787,116 @@ for (const fault of [
 // Observe the real store and interrupt only the disposable copy, after removal.
 // The operator command accepts neither a path nor a fault injection option.
 const journalProbe = `
+import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import files from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-const api = createRequire(process.argv[1])('../services/economic-service/dist/reward/fixture-store.js');
+const load = createRequire(process.argv[1]);
+const api = load('../services/economic-service/dist/reward/fixture-store.js');
+const { PurchasePostingFixtureStore, PurchasePostingSimulation } =
+  load('../services/economic-service/dist/reward/purchase-posting-simulation.js');
+const { getContext } = load('../packages/nest-common/dist/index.js');
 const { openPendingFixtureStore, pendingFixtureFile } = api;
 const fault = process.env.JOURNAL_TEST_FAULT;
 let directory;
 let removed = false;
 let reopened = false;
 let injected = false;
+const purchases = new Map();
+const simulation = PurchasePostingSimulation.prototype;
+const deliver = simulation.deliver;
+simulation.deliver = async function (event) {
+  const result = await deliver.call(this, event);
+  if (!reopened) {
+    assert.equal(event.eventName, 'SETTLEMENT_REVERSAL_APPLIED');
+    assert.deepEqual(result, { compensatedGrants: 1 });
+    purchases.set(event.tenantId, {
+      original: this, event: structuredClone(event), statements: [], replays: 0,
+    });
+  } else if (getContext().organizationId !== event.tenantId) {
+    if (fault === 'foreign refund') {
+      injected = true;
+      return { compensatedGrants: 0 };
+    }
+  } else {
+    const purchase = purchases.get(event.tenantId);
+    assert.notEqual(this, purchase.original);
+    assert.deepEqual(event, purchase.event);
+    if (fault === 'duplicate compensation') {
+      injected = true;
+      return { compensatedGrants: 1 };
+    }
+    if (!fault) assert.deepEqual(result, { compensatedGrants: 0 });
+    purchase.replays++;
+  }
+  return result;
+};
+const checkpointTenant = simulation.checkpointTenant;
+simulation.checkpointTenant = function (scope, previous) {
+  const checkpoint = checkpointTenant.call(this, scope, previous);
+  if (fault === 'changed transaction after replay' && purchases.get(scope.organizationId)?.replays) {
+    injected = true;
+    checkpoint.postings[0].claim.transactionId = 'TXN_' + '2'.repeat(26);
+  }
+  return checkpoint;
+};
+const myStatement = simulation.myStatement;
+simulation.myStatement = function (orderId) {
+  const statement = myStatement.call(this, orderId);
+  const { organizationId, userId } = getContext();
+  const purchase = purchases.get(organizationId);
+  if (reopened && statement) {
+    purchase.statements.push([purchase.replays, structuredClone(statement)]);
+    if (!purchase.replays && fault === 'swapped owner amounts') {
+      injected = true;
+      const originalPoints = statement.originalPoints === '5' ? '7' : '5';
+      return { ...statement, originalPoints, compensationPoints: '-' + originalPoints };
+    }
+    if (purchase.replays && fault === 'changed net points') {
+      injected = true;
+      return { ...statement, netPoints: '1' };
+    }
+  } else if (reopened && fault === (userId === 'USR-TEST-BUYER' ? 'foreign statement' : 'peer statement')) {
+    injected = true;
+    return { private: 'other buyer' };
+  }
+  return statement;
+};
+const restore = PurchasePostingFixtureStore.restoreTenant;
+PurchasePostingFixtureStore.restoreTenant = function (db, scope, saved) {
+  const posting = saved.postings[0];
+  if (reopened && fault === 'damaged refund evidence') {
+    const reader = db;
+    db = {
+      async $queryRaw(...args) {
+        const rows = await reader.$queryRaw(...args);
+        if (!rows[0]?.grants) return rows;
+        injected = true;
+        return [{ ...rows[0], grants: rows[0].grants.map(g => ({ ...g, points: g.points + 1 })) }];
+      },
+    };
+  }
+  const result = restore.call(this, db, scope, saved);
+  if (reopened && scope.organizationId === saved.organizationId &&
+      posting.offsets[0].points !== String(-posting.grants[0].points)) {
+    assert.equal(result, null);
+    purchases.get(scope.organizationId).rejectedDamage = true;
+    if (fault === 'accepted damaged offset') {
+      injected = true;
+      return {};
+    }
+  }
+  if (reopened && fault === 'spoofed restore scope' && scope.organizationId !== getContext().organizationId) {
+    injected = true;
+    return {};
+  }
+  if (reopened && scope.organizationId !== saved.organizationId && fault === 'foreign restore') {
+    injected = true;
+    return {};
+  }
+  return result;
+};
 api.openPendingFixtureStore = (dir) => {
   const store = openPendingFixtureStore(dir);
   if (!directory) {
@@ -1853,6 +1952,16 @@ process.on('exit', () => {
   if (!removed || existsSync(directory)) process.exitCode = 2;
   if (injected !== Boolean(fault)) process.exitCode = 3;
   if (reopened !== (process.env.EXPECT_REOPEN === '1')) process.exitCode = 4;
+  if (!fault) {
+    assert.equal(purchases.size, 2);
+    for (const [id, credit] of [['ORG-DRILL-A', '5'], ['ORG-DRILL-B', '7']]) {
+      const { statements, replays, rejectedDamage } = purchases.get(id);
+      const expected = { originalPoints: credit, compensationPoints: '-' + credit, netPoints: '0' };
+      assert.deepEqual(statements, [[0, expected], [1, expected]]);
+      assert.equal(replays, 1);
+      assert.equal(rejectedDamage, true);
+    }
+  }
 });
 `;
 
@@ -1928,6 +2037,17 @@ for (const fault of [
   'tenant leak',
   'foreign claim',
   'foreign acknowledgement',
+  'spoofed restore scope',
+  'foreign restore',
+  'peer statement',
+  'foreign statement',
+  'foreign refund',
+  'accepted damaged offset',
+  'damaged refund evidence',
+  'duplicate compensation',
+  'swapped owner amounts',
+  'changed transaction after replay',
+  'changed net points',
 ]) {
   test(`reward journal rejects ${fault} on reopened store without reporting success`, () => {
     assert.deepEqual(
