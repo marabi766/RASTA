@@ -426,6 +426,10 @@ const select = (input: HTMLElement, ...files: unknown[]): void => {
 };
 const reportLabel = 'انتخاب گزارش تمرین';
 const targetLabel = 'انتخاب فایل تطبیق مقصد';
+const previousFileLabel = 'انتخاب فایل چکیدهٔ ساخت قبلی';
+const replacedFileLabel = 'انتخاب فایل چکیدهٔ ساخت جایگزین‌شده';
+const rejectedFileLabel = 'انتخاب فایل چکیدهٔ ساخت ردشده';
+const digestFile = (pin: string): File => new File([pin + '\n'], 'private-build.sha256');
 const targetEvidence = {
   format: 'province-change-evidence-v1',
   targetDigest,
@@ -611,6 +615,41 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(await axe(container)).toHaveNoViolations();
     },
   );
+
+  it('keeps build files local to the standalone rehearsal without unlocking restore checks', async () => {
+    open();
+    fireEvent.click(screen.getByText(summary));
+    const report = screen.getByLabelText(label);
+    select(report, file(plannedText));
+    const suffix = ' در تمرین مستقل';
+    const old = await screen.findByLabelText(previousFileLabel + suffix);
+    const next = screen.getByLabelText(replacedFileLabel + suffix);
+    select(old, digestFile(previous.pin));
+    select(next, digestFile(candidate.pin));
+    await screen.findByText(pinMatched);
+    expect(await screen.findByText(replacedMatched)).toHaveTextContent(
+      /بازیابی در محیط عملیاتی را تأیید نمی‌کند/,
+    );
+    expect(screen.getByText(pinMatched)).toHaveTextContent(replacedMatched);
+    expect(screen.getByText(plannedResult)).toBeVisible();
+    expect(screen.getByText(/مجوز انتشار نیست/)).toBeVisible();
+    expect(screen.queryByLabelText(targetLabel)).toBeNull();
+    expect(screen.queryByLabelText(expectedProfile)).toBeNull();
+    expect(screen.queryByLabelText(reportLabel)).toBeNull();
+    expect(screen.queryByText(/شواهد تمرین با فهرست پشتیبان/)).toBeNull();
+
+    select(next, new File([plannedText], 'private-build.sha256'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /فایل چکیدهٔ ساخت جایگزین‌شده معتبر نیست/,
+    );
+    expect(screen.queryByText(plannedResult)).toBeNull();
+    expect(screen.queryByText(replacedMatched)).toBeNull();
+    expect(screen.getByText(pinMatched)).toBeVisible();
+    select(report, file(rejectedText));
+    expect(await screen.findByLabelText(rejectedFileLabel + suffix)).toHaveValue('');
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 
   it('does not promote a standalone result through either picker or share comparison state', async () => {
     const { input } = open();
@@ -928,6 +967,7 @@ const candidateCases = [
     evidence: planned,
     slot: 'replaced',
     label: replacedPin,
+    fileLabel: replacedFileLabel,
     matched: replacedMatched,
     outcome: plannedRollback,
   },
@@ -935,10 +975,58 @@ const candidateCases = [
     evidence: province,
     slot: 'rejected',
     label: rejectedPin,
+    fileLabel: rejectedFileLabel,
     matched: rejectedMatched,
     outcome: matching,
   },
 ];
+
+it.each(candidateCases)(
+  'compares independent digest files for the previous and $slot builds and detects swaps',
+  async ({ evidence, fileLabel, label, matched, outcome }) => {
+    const { input, container } = open();
+    select(input, file(manifest));
+    expect(screen.queryByLabelText(previousFileLabel)).toBeNull();
+    select(await screen.findByLabelText(reportLabel), file(writeReport(evidence)));
+    const old = await screen.findByLabelText(previousFileLabel);
+    const next = screen.getByLabelText(fileLabel);
+    expect(old).toHaveAccessibleName(previousFileLabel);
+    expect(next).toHaveAccessibleDescription(/province-build-digest\.mjs.*مستقل از گزارش تمرین/);
+    expect(old).not.toHaveAccessibleDescription(/JSON|targetDigest/);
+    expect(next).not.toHaveAccessibleDescription(/JSON|targetDigest/);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(matched)).toBeNull();
+    const previousFile = digestFile(previous.pin);
+    const candidateFile = digestFile(candidate.pin);
+    select(old, candidateFile);
+    select(next, previousFile);
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2));
+    expect(old).toHaveAccessibleDescription(/با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/);
+    expect(next).toHaveAccessibleDescription(
+      /با شناسهٔ ساخت (جایگزین‌شده|ردشده) در گزارش هم‌خوان نیست/,
+    );
+    expect(screen.queryByText(outcome)).toBeNull();
+
+    select(old, previousFile);
+    expect(await screen.findByText(pinMatched)).toBeVisible();
+    expect(next).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByText(outcome)).toBeNull();
+    select(next, candidateFile);
+    expect(await screen.findByText(matched)).toHaveTextContent(pinMatched);
+    expect(screen.getByText(outcome)).toBeVisible();
+    expect(screen.getByText(profilePending)).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+    for (const control of [
+      old,
+      next,
+      screen.getByLabelText(expectedPin),
+      screen.getByLabelText(label),
+    ])
+      expect(control).toHaveValue('');
+    for (const secret of [previous.pin, candidate.pin, previousFile.name])
+      expect(container.innerHTML).not.toContain(secret);
+  },
+);
 
 it.each(candidateCases)(
   'checks the $slot profile independently even when both builds match',
@@ -1187,6 +1275,7 @@ it('replaces independent target evidence without changing the build pins', async
   const picker = await screen.findByLabelText(targetLabel);
   expect(picker).toHaveAccessibleName(targetLabel);
   expect(picker).toHaveAccessibleDescription(/فقط در همین مرورگر.*JSON تا ۴ کیلوبایت/);
+  expect(picker).not.toHaveAccessibleDescription(/province-build-digest\.mjs/);
   const load = (value: unknown): void =>
     select(picker, new File([JSON.stringify(value) + '\n'], 'private-target.json'));
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
@@ -1226,7 +1315,67 @@ it('replaces independent target evidence without changing the build pins', async
   expect(await screen.findByText(profilePending)).toBeVisible();
 });
 
-function selectPendingTarget(picker: HTMLElement, evidence: File): () => Promise<void> {
+it('rejects report-derived, malformed and unreadable digest files without disclosing their contents', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  select(await screen.findByLabelText(reportLabel), file(raw));
+  const picker = await screen.findByLabelText(previousFileLabel);
+  const manual = screen.getByLabelText(expectedPin);
+  fireEvent.change(manual, { target: { value: previous.pin } });
+  fireEvent.change(screen.getByLabelText(rejectedPin), { target: { value: candidate.pin } });
+  expect(screen.getByText(pinMatched)).toBeVisible();
+  const invalid = /فایل چکیدهٔ ساخت قبلی معتبر نیست/;
+  const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+  const disguisedReport = new File([raw], 'private-build.sha256');
+  Object.defineProperty(disguisedReport, 'size', { value: digestFile(previous.pin).size });
+  for (const files of [
+    [],
+    [digestFile(previous.pin), digestFile(candidate.pin)],
+    [new File([], 'empty')],
+    [new File([raw], 'private-build.sha256')],
+    [disguisedReport],
+    [digestFile(JSON.stringify({ pin: previous.pin }))],
+    [digestFile(previous.pin + '\n' + candidate.pin)],
+    [digestFile('\uFEFF' + previous.pin)],
+    [digestFile(previous.pin + '\r')],
+    [new File([previous.pin], 'missing-lf')],
+    [digestFile(revision)],
+  ]) {
+    select(picker, ...files);
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(matching)).toBeNull();
+  }
+  expect(read).not.toHaveBeenCalled();
+  expect(manual).toHaveValue('');
+  const prefix = previous.pin.slice(0, -1);
+  for (const malformed of [
+    digestFile(previous.pin.toUpperCase()),
+    digestFile(prefix + ' '),
+    digestFile(prefix + 'g'),
+    new File([previous.pin + '\0'], 'wrong-terminator'),
+    new File([prefix, new Uint8Array([0xff]), '\n'], 'broken-utf8'),
+  ]) {
+    select(picker, malformed);
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(picker).toHaveAttribute('aria-invalid', 'true');
+  }
+  read.mockImplementationOnce(() => {
+    throw new Error('private-read-error');
+  });
+  const valid = digestFile(previous.pin);
+  select(picker, valid);
+  expect(await screen.findByText(invalid)).toBeVisible();
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  for (const secret of [previous.pin, valid.name, report.temporary, 'private-read-error'])
+    expect(container.innerHTML).not.toContain(secret);
+  select(picker, valid);
+  expect(await screen.findByText(pinMatched)).toBeVisible();
+  expect(screen.getByText(matching)).toBeVisible();
+});
+
+function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<void> {
   let finish!: () => Promise<void>;
   jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
     this: FileReader,
@@ -1242,6 +1391,57 @@ function selectPendingTarget(picker: HTMLElement, evidence: File): () => Promise
   return finish;
 }
 
+it('isolates pending build reads across file, manual and report replacements', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const report = await screen.findByLabelText(reportLabel);
+  select(report, file(raw));
+  const old = await screen.findByLabelText(previousFileLabel);
+  const next = screen.getByLabelText(rejectedFileLabel);
+  const manual = screen.getByLabelText(expectedPin);
+  const previousFile = digestFile(previous.pin);
+  const candidateFile = digestFile(candidate.pin);
+  const finishWrong = selectPendingFile(old, candidateFile);
+  const finishCandidate = selectPendingFile(next, candidateFile);
+  expect(screen.getByText(/در حال بررسی فایل چکیدهٔ ساخت قبلی/)).toBeVisible();
+  expect(screen.getByText(/در حال بررسی فایل چکیدهٔ ساخت ردشده/)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  select(
+    screen.getByLabelText(targetLabel),
+    new File([JSON.stringify(targetEvidence)], 'plan.json'),
+  );
+  expect(await screen.findByText(profileMatched)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  select(old, previousFile);
+  expect(await screen.findByText(pinMatched)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  await act(finishCandidate);
+  await act(finishWrong);
+  expect(screen.getByText(pinMatched)).toHaveTextContent(rejectedMatched);
+  expect(screen.getByText(pinMatched)).toHaveTextContent(profileMatched);
+  expect(screen.getByText(matching)).toBeVisible();
+
+  const finishManual = selectPendingFile(old, previousFile);
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  fireEvent.change(manual, { target: { value: candidate.pin } });
+  await act(finishManual);
+  expect(screen.getByRole('alert')).toHaveTextContent(/با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/);
+  expect(screen.getByText(rejectedMatched)).toBeVisible();
+  expect(screen.queryByText(matching)).toBeNull();
+  select(old, previousFile);
+  expect(await screen.findByText(pinMatched)).toBeVisible();
+  expect(manual).toHaveValue('');
+
+  const finishReport = selectPendingFile(next, candidateFile);
+  select(report, file(raw));
+  await screen.findByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/);
+  await act(finishReport);
+  expect(screen.getByText(/شناسهٔ ساخت ردشده هنوز بررسی نشده است/)).toBeVisible();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.queryByText(rejectedMatched)).toBeNull();
+  expect(screen.getByText(profilePending)).toBeVisible();
+});
+
 it('keeps the latest manual comparison when a planned rollback target file finishes late', async () => {
   const { input } = open();
   select(input, file(manifest));
@@ -1253,7 +1453,7 @@ it('keeps the latest manual comparison when a planned rollback target file finis
   expect(screen.getByText(profileMatched)).toBeVisible();
 
   const evidence = new File([JSON.stringify(targetEvidence)], 'target.json');
-  const finish = selectPendingTarget(picker, evidence);
+  const finish = selectPendingFile(picker, evidence);
   expect(manual).toHaveValue('');
   expect(screen.getByText(/در حال بررسی فایل تطبیق مقصد/)).toBeVisible();
   expect(screen.queryByText(profilePending)).toBeNull();
@@ -1281,7 +1481,7 @@ it('ignores late matches after replacing the target file or the whole drill repo
   const status = screen.getByText(/در حال بررسی گزارش تمرین/).closest('[role="status"]');
   const picker = await screen.findByLabelText(targetLabel);
   const evidence = new File([JSON.stringify(targetEvidence)], 'target.json');
-  const finishFirst = selectPendingTarget(picker, evidence);
+  const finishFirst = selectPendingFile(picker, evidence);
   const other = { ...targetEvidence, targetDigest: hash('other target') };
   select(picker, new File([JSON.stringify(other)], 'other.json'));
   expect(await screen.findByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
@@ -1289,7 +1489,7 @@ it('ignores late matches after replacing the target file or the whole drill repo
   expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
   expect(screen.queryByText(profileMatched)).toBeNull();
 
-  const finishSecond = selectPendingTarget(picker, evidence);
+  const finishSecond = selectPendingFile(picker, evidence);
   expect(status).toHaveTextContent(/در حال بررسی فایل تطبیق مقصد/);
   select(report, file(writeReport(planned)));
   expect(await screen.findByText(plannedRollback)).toBeVisible();
