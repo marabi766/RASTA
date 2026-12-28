@@ -12,6 +12,7 @@ import {
   type ReactElement,
   type Ref,
 } from 'react';
+import { z } from 'zod';
 import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -1791,11 +1792,7 @@ function OfferTerms({
         </Alert>
       )}
       {simulated && <RenewalPolicyVerification review={review} refresh={refresh} />}
-      {simulated && renewal && renewalHref && (
-        <a href={renewalHref} className="self-start underline underline-offset-4">
-          مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی
-        </a>
-      )}
+      {simulated && renewal && <RenewalRecordLink href={renewalHref} />}
       <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
       {shifted ? (
         <div
@@ -2009,9 +2006,8 @@ function SavedReceiptComparison({
   );
 }
 
-type ReceiptViewProps = Pick<ReviewProps, 'samples' | 'renewalHref' | 'refresh'> & {
-  review: ReceiptScope;
-};
+type RenewalLinks = Pick<HistoryProps, 'renewalHref' | 'renewalComparisonHref'>;
+type ReceiptViewProps = RenewalLinks & Pick<HistoryProps, 'review' | 'samples' | 'refresh'>;
 
 function ReadOnlyReceipt({
   receipt,
@@ -2123,17 +2119,20 @@ function SaleComparisonActions({
 function ReceiptPairResult({
   comparison,
   saleContext,
+  slot,
   references,
   recoveredReference,
   samples,
   review,
   refresh,
   renewalHref,
+  renewalComparisonHref,
   policyLabel,
   check,
 }: ReceiptViewProps & {
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
   saleContext?: SaleContext | undefined;
+  slot: string;
   references: string[];
   recoveredReference?: string | undefined;
   policyLabel: string;
@@ -2217,6 +2216,19 @@ function ReceiptPairResult({
       />
       {saleActions}
       <RenewalPolicyVerification review={review} refresh={refresh} />
+      <RenewalRecordLink href={renewalHref} />
+      {renewalComparisonHref && sameReceiptWindow(...comparison.receipts) && (
+        <>
+          <p>
+            برای شبیه‌سازی تمدید، یک پیشنهاد تازه را انتخاب و بررسی کنید و سپس جداگانه تأیید کنید.
+            رسیدهای قبلی تغییر نمی‌کنند.
+          </p>
+          <RenewalComparisonLink
+            href={renewalComparisonHref}
+            isCurrent={() => matchesReceiptList(slot, references)}
+          />
+        </>
+      )}
       <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
         بستن مقایسهٔ رسیدها
       </Button>
@@ -2234,24 +2246,41 @@ type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 type RecoveredReceipt = { reference: string; receipt: SavedReceipt };
 
 const POLICY_ANCHOR_PREFIX = 'policy-';
+const recompareSchema = z.string().uuid();
 
-// AssetRecords selects the authorized policy. Only carry its exact, context-bound
-// history link through recovery, never a URL derived from a receipt reference.
-function validatedRenewalHref({
+// AssetRecords selects the authorized policy. Accept only its canonical history
+// and fresh comparison links, never a URL or policy supplied by a receipt.
+function validatedRenewalLinks({
   review,
   renewalHref,
-}: Pick<ReceiptViewProps, 'review' | 'renewalHref'>): string | undefined {
-  if (!review.renewalPolicyId || !renewalHref) return undefined;
+  renewalComparisonHref,
+}: RenewalLinks & { review: ReceiptScope }): RenewalLinks {
+  if (!review.renewalPolicyId || !renewalHref) return {};
   const [path, anchor] = renewalHref.split('#');
-  if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return undefined;
+  if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return {};
   const suffix = anchor.slice(POLICY_ANCHOR_PREFIX.length);
-  if (!/^[\w-]+$/.test(suffix)) return undefined;
+  if (!/^[\w-]+$/.test(suffix)) return {};
   const context = new URLSearchParams(path?.split('?')[1]).get(CONTEXT_PARAM);
-  if (!context || !/^[\w-]+$/.test(context)) return undefined;
+  if (!context || !/^[\w-]+$/.test(context)) return {};
   const expected = contextHref(context, `/assets/${encodeURIComponent(review.assetId)}#${anchor}`, {
     policyFocus: anchor,
   });
-  return renewalHref === expected ? renewalHref : undefined;
+  if (renewalHref !== expected) return {};
+  if (!renewalComparisonHref) return { renewalHref };
+  const params = new URLSearchParams(renewalComparisonHref.split('#')[0]?.split('?')[1]);
+  const recompare = recompareSchema.safeParse(params.get('recompare'));
+  if (!recompare.success) return { renewalHref };
+  const comparison = contextHref(
+    context,
+    `/assets/${encodeURIComponent(review.assetId)}#insurance-quotes`,
+    {
+      renewalPolicyId: review.renewalPolicyId,
+      recompare: recompare.data,
+    },
+  );
+  return comparison === renewalComparisonHref
+    ? { renewalHref, renewalComparisonHref }
+    : { renewalHref };
 }
 
 function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
@@ -2263,7 +2292,7 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   );
   if (raw === null || !isReference(pendingReference)) return null;
   const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
-  const renewalHref = validatedRenewalHref(props);
+  const { renewalHref } = validatedRenewalLinks(props);
   // Discard verified terms on any change to the source, pending request or saved list.
   const key = JSON.stringify([
     slot,
@@ -2359,6 +2388,7 @@ function ReadOnlyReceiptList({
   refresh,
   samples,
   renewalHref,
+  renewalComparisonHref,
   slot,
   pendingReference,
   policyLabel = '',
@@ -2522,12 +2552,14 @@ function ReadOnlyReceiptList({
         <ReceiptPairResult
           comparison={lookup}
           saleContext={saleContext}
+          slot={slot}
           references={references}
           recoveredReference={recoveredReference}
           review={review}
           refresh={refresh}
           samples={samples}
           renewalHref={renewalHref}
+          renewalComparisonHref={pendingReference ? undefined : renewalComparisonHref}
           check={(selection) => {
             if (recovered && !selection) recovered.onBack();
             else check(selection);
@@ -2579,7 +2611,7 @@ type LostReceiptProps = {
 };
 
 function LostReceipt(props: LostReceiptProps): ReactElement {
-  const renewalHref = validatedRenewalHref(props);
+  const { renewalHref } = validatedRenewalLinks(props);
   // A completed or in-flight lookup belongs to its original policy and context.
   return <LostReceiptLookup key={renewalHref} {...props} renewalHref={renewalHref} />;
 }
@@ -2685,10 +2717,31 @@ function knownReceiptLabel(review: ReceiptScope): string {
     : 'پیگیری رسید تمدید با شناسه';
 }
 
-function RenewalComparisonLink({ href }: { href: string | undefined }): ReactElement | null {
+function RenewalRecordLink({ href }: { href: string | undefined }): ReactElement | null {
   if (!href) return null;
   return (
-    <a className="self-start font-medium underline underline-offset-4" href={href}>
+    <a href={href} className="self-start underline underline-offset-4">
+      مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی
+    </a>
+  );
+}
+
+function RenewalComparisonLink({
+  href,
+  isCurrent,
+}: {
+  href: string | undefined;
+  isCurrent?: () => boolean;
+}): ReactElement | null {
+  if (!href) return null;
+  return (
+    <a
+      className="self-start font-medium underline underline-offset-4"
+      href={href}
+      onClick={(event) => {
+        if (isCurrent && !isCurrent()) event.preventDefault();
+      }}
+    >
       مقایسهٔ تازهٔ پیشنهادهای تمدید
     </a>
   );
@@ -2709,7 +2762,6 @@ function KnownReceipt({
   policyLabel,
   onBack,
 }: ReceiptViewProps & {
-  renewalComparisonHref?: string | undefined;
   saleContext?: SaleContext | undefined;
   slot: string;
   references: string[];
@@ -2772,6 +2824,7 @@ function KnownReceipt({
           samples={samples}
           refresh={refresh}
           renewalHref={renewalHref}
+          renewalComparisonHref={renewalComparisonHref}
           slot={slot}
           references={references}
           pendingReference={pendingReference}
@@ -2873,10 +2926,36 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
   );
 }
 
-function ReceiptHistory({
+type ReceiptHistoryProps = HistoryProps & {
+  canFindReceipt: boolean;
+  canEnterReference: boolean;
+  references: string[];
+  pendingReference: string | null;
+};
+
+function ReceiptHistory(props: ReceiptHistoryProps): ReactElement {
+  const [enterReference, setEnterReference] = useState(false);
+  const { renewalHref, renewalComparisonHref } = validatedRenewalLinks(props);
+  // Keep the manual lookup open, but discard status results on a change of
+  // source or eligibility. A new comparison UUID alone does not change policy.
+  return (
+    <ReceiptHistoryContent
+      key={JSON.stringify([renewalHref, !!renewalComparisonHref])}
+      {...props}
+      renewalHref={renewalHref}
+      renewalComparisonHref={renewalComparisonHref}
+      enterReference={enterReference}
+      setEnterReference={setEnterReference}
+    />
+  );
+}
+
+function ReceiptHistoryContent({
   review,
   canFindReceipt,
   canEnterReference,
+  enterReference,
+  setEnterReference,
   refresh,
   emptyMessage,
   recoveryKey,
@@ -2890,15 +2969,12 @@ function ReceiptHistory({
   overlapCandidates,
   references,
   pendingReference,
-}: HistoryProps & {
-  canFindReceipt: boolean;
-  canEnterReference: boolean;
-  references: string[];
-  pendingReference: string | null;
+}: ReceiptHistoryProps & {
+  enterReference: boolean;
+  setEnterReference: (enter: boolean) => void;
 }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
   const [limits, setLimits] = useState(EMPTY_LIMITS);
-  const [enterReference, setEnterReference] = useState(false);
   if (limits.fromPolicy && limits.premium !== source?.premiumMinor) {
     setLimits({ premium: '', deductible: limits.deductible });
   }
@@ -3004,14 +3080,13 @@ function ReceiptHistory({
   const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
   let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
-    const href = validatedRenewalHref({ review, renewalHref });
     manualLookup = (
       <KnownReceipt
-        key={JSON.stringify([historyKey, href, renewalComparisonHref])}
+        key={JSON.stringify([historyKey, renewalComparisonHref])}
         review={review}
         saleContext={saleContext}
         refresh={refresh}
-        renewalHref={href}
+        renewalHref={renewalHref}
         renewalComparisonHref={renewalComparisonHref}
         samples={samples}
         slot={slot}
@@ -3039,10 +3114,13 @@ function ReceiptHistory({
         <ReceiptPairResult
           comparison={comparison}
           saleContext={saleContext}
+          slot={slot}
           references={references}
           review={review}
           refresh={refresh}
           samples={samples}
+          renewalHref={renewalHref}
+          renewalComparisonHref={renewalComparisonHref}
           check={check}
           policyLabel={policyLabel}
         />

@@ -4624,12 +4624,12 @@ describe('saved renewal simulation against its source policy', () => {
   const otherReference = 'opaque-other-renewal';
   const otherReceipt = { ...receipt, sample: 'sampleA', offer } as const;
   const retryMissing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ/ };
+  const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
 
   describe('known renewal reference in history', () => {
     const saved = JSON.stringify([reference, otherReference]);
     const missing = 'opaque-missing.renewal';
     const changed = { kind: 'STATUS_TERMS_CHANGED', confirmation: missing } as const;
-    const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
     const enter = { name: 'پیگیری رسید تمدید با شناسه برای بیمه‌نامهٔ ' + source.policyNumber };
     const lookup = { name: 'بررسی وضعیت رسید' };
     const field = 'شناسهٔ پیگیری تمدید';
@@ -4837,8 +4837,25 @@ describe('saved renewal simulation against its source policy', () => {
       expect(check).toHaveBeenCalledWith({}, review.assetId, source.id, missing, 'RENEWAL_STATUS');
       expectOnlyStatus(missing);
 
-      link.addEventListener('click', (event) => event.preventDefault(), { once: true });
+      expectFreshRenewalSelection(link, rerender);
+      expectOnlyStatus(missing);
+    });
+
+    function expectFreshRenewalSelection(
+      link: HTMLAnchorElement,
+      rerender: (view: React.ReactElement) => void,
+    ): void {
+      const follow = jest.fn();
+      document.addEventListener(
+        'click',
+        (event) => {
+          if (!event.defaultPrevented) follow();
+          event.preventDefault();
+        },
+        { once: true },
+      );
       fireEvent.click(link);
+      expect(follow).toHaveBeenCalledTimes(1);
       const url = new URL(link.href);
       expect(url.pathname).toBe('/assets/' + review.assetId);
       expect(url.hash).toBe('#insurance-quotes');
@@ -4881,8 +4898,7 @@ describe('saved renewal simulation against its source policy', () => {
       expect(refreshOffers).not.toHaveBeenCalled();
       expect(verifyPolicy).not.toHaveBeenCalled();
       expect(readPolicies).not.toHaveBeenCalled();
-      expectOnlyStatus(missing);
-    });
+    }
 
     it('keeps a manual status read-only when history has no permission to compare', async () => {
       const comparisonHref = freshInsuranceComparisonHref('org-a', review.assetId, other.id);
@@ -5004,6 +5020,130 @@ describe('saved renewal simulation against its source policy', () => {
       expectNoTerms(container);
     }
 
+    describe('fresh renewal comparison from saved receipts', () => {
+      const href = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+
+      async function compareSavedPair(
+        historyHref: string | null,
+        comparisonHref: string | undefined,
+        sibling: Extract<
+          InsuranceActions.InsuranceReviewState,
+          { kind: 'SIMULATED' }
+        > = otherReceipt,
+      ): Promise<ReturnType<typeof render>> {
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(sibling);
+        const view = render(recoveryView(true, 'renewal', historyHref, undefined, comparisonHref));
+        await openRenewalPair();
+        expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expectPrivateReferences(view.container);
+        expectOnlyStatus(otherReference, otherReference, reference);
+        return view;
+      }
+
+      it('offers a separate, unselected simulation only after both status reads', async () => {
+        const { container, rerender } = await compareSavedPair(renewalHref, href);
+        expect(screen.getByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
+        expect(container).toHaveTextContent(/برای شبیه‌سازی تمدید.*جداگانه تأیید کنید/);
+        expect(container).toHaveTextContent(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/);
+        const link = screen.getByRole<HTMLAnchorElement>('link', compareAgain);
+        expect(link).toHaveAttribute('href', href);
+        expectFreshRenewalSelection(link, rerender);
+        expectOnlyStatus(otherReference, otherReference, reference);
+      });
+
+      it.each([
+        ['missing permission', renewalHref, undefined],
+        ['no source', null, href],
+        ['mismatched source anchor', renewalHref.replace('#policy-source', '#policy-other'), href],
+        [
+          'another policy',
+          renewalHref,
+          freshInsuranceComparisonHref('org-a', review.assetId, other.id),
+        ],
+        [
+          'another asset',
+          renewalHref,
+          freshInsuranceComparisonHref('org-a', 'AST-OTHER', source.id),
+        ],
+        [
+          'another organization',
+          renewalHref,
+          freshInsuranceComparisonHref('org-b', review.assetId, source.id),
+        ],
+        ['invalid comparison ID', renewalHref, href.replace(/recompare=[^&]+/, 'recompare=bad')],
+        ['duplicate policy', renewalHref, href.replace('#', '&renewalPolicyId=' + other.id + '#')],
+        ['external target', renewalHref, 'https://example.invalid' + href],
+      ] as const)(
+        'keeps the pair read-only with %s',
+        async (_reason, historyHref, comparisonHref) => {
+          await compareSavedPair(historyHref, comparisonHref);
+          expect(screen.queryByRole('link', compareAgain)).toBeNull();
+          expect(refreshOffers).not.toHaveBeenCalled();
+        },
+      );
+
+      it('withholds fresh comparison when the receipt periods differ', async () => {
+        await compareSavedPair(renewalHref, href, {
+          ...otherReceipt,
+          window: { ...coverageWindow, validTo: '2028-01-12T00:00:00.000Z' },
+        });
+        expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      });
+
+      it('blocks a stale click if a pending request appears without a storage event', async () => {
+        await compareSavedPair(renewalHref, href);
+        const link = screen.getByRole('link', compareAgain);
+        sessionStorage.setItem(pendingSlot, pending);
+        expect(fireEvent.click(link)).toBe(false);
+        expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+        expectOnlyStatus(otherReference, otherReference, reference);
+      });
+
+      it('keeps the latest comparison URL but drops the pair when the policy record changes', async () => {
+        const { container, rerender } = await compareSavedPair(renewalHref, href);
+        const next = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+        const refreshed = recoveryView(true, 'renewal', renewalHref, undefined, next);
+        rerender(refreshed);
+        expect(screen.getByRole('link', compareAgain)).toHaveAttribute('href', next);
+        rerender(recoveryView(true, 'renewal', overlapHref, undefined, next));
+        expectNoTerms(container);
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+        rerender(refreshed);
+        expect(screen.queryByRole('table', savedComparison)).toBeNull();
+        expect(screen.queryByRole('link', compareAgain)).toBeNull();
+        expectOnlyStatus(otherReference, otherReference, reference);
+      });
+
+      it.each([false, true])(
+        'discards both statuses if comparison access changes and returns (in flight %s)',
+        async (inFlight) => {
+          action.mockResolvedValueOnce(receipt).mockResolvedValueOnce(receipt);
+          const finish = delayReceipt(otherReceipt);
+          const allowed = recoveryView(true, 'renewal', renewalHref, undefined, href);
+          const { container, rerender } = render(allowed);
+          await openRenewalPair();
+          await waitFor(() => expect(action).toHaveBeenCalledTimes(3));
+          expect(screen.queryByRole('link', compareAgain)).toBeNull();
+          if (!inFlight) {
+            await act(async () => finish());
+            expect(screen.getByRole('link', compareAgain)).toHaveAttribute('href', href);
+          }
+          rerender(recoveryView(true));
+          expectNoTerms(container);
+          rerender(allowed);
+          if (inFlight) await act(async () => finish());
+          expectNoTerms(container);
+          expect(screen.queryByRole('link', compareAgain)).toBeNull();
+          expectOnlyStatus(otherReference, otherReference, reference);
+        },
+      );
+    });
+
     describe('comparing two manually recovered renewal receipts', () => {
       const firstLabel = 'رسید بازیابی‌شدهٔ اول';
       const secondLabel = 'رسید بازیابی‌شدهٔ دوم';
@@ -5052,6 +5192,7 @@ describe('saved renewal simulation against its source policy', () => {
         expect(container).toHaveTextContent(
           /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
         );
+        expect(screen.getByRole('link', compareAgain)).toBeVisible();
         expect(screen.queryByRole('button', confirm)).toBeNull();
         expectPrivateReferences(container);
         fireEvent.click(screen.getByRole('button', { name: 'بستن مقایسهٔ رسیدها' }));
@@ -5132,6 +5273,7 @@ describe('saved renewal simulation against its source policy', () => {
           fireEvent.click(retry);
           expect(await screen.findByRole('table', savedComparison)).toBeVisible();
           expect(container).toHaveTextContent('نتیجهٔ درخواست در انتظار هنوز مشخص نیست.');
+          expect(screen.queryByRole('link', compareAgain)).toBeNull();
           expect(screen.getByRole('button', historyStatus)).toBeEnabled();
           expect(screen.queryByRole('button', confirm)).toBeNull();
           expectPrivateReferences(container);
@@ -6525,11 +6667,16 @@ describe('saved renewal simulation against its source policy', () => {
       const button = await screen.findByRole('button', retryMissing);
       expect(screen.queryByRole('table', savedComparison)).toBeNull();
       expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+      expect(screen.getByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(document.body).toHaveTextContent(
         formatMoney(failed === 'second' ? offer.premiumMinor : receipt.offer.premiumMinor),
       );
       fireEvent.click(button);
       const table = await screen.findByRole('table', savedComparison);
+      expect(screen.getByRole('link', compareAgain)).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(
         within(table)
           .getAllByRole('cell')
