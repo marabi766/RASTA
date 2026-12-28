@@ -13,6 +13,7 @@ import {
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
+import { contextHref } from '@/lib/page-context';
 import type {
   InsurancePolicySummary,
   InsuranceReviewForm,
@@ -30,6 +31,7 @@ import {
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
+type Dossier = { assetId: string; context: string };
 export type ReceiptRefresh = Refresh & {
   evidence?: {
     issuance: PolicyIssuanceStatus;
@@ -121,6 +123,7 @@ function fixtureMessage(state: State): string {
 }
 
 const Verification = createContext<{
+  dossier: Dossier | undefined;
   states: PolicyStates;
   check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
@@ -241,7 +244,15 @@ function VerificationBatch({
 // The history and renewal views render separate copies of the same card.
 // Share a read only within its signed policy view. A full check takes precedence
 // over an outstanding comparison, even if the comparison finishes last.
-export function VerificationProvider({ children }: { children: ReactNode }): ReactNode {
+export function VerificationProvider({
+  children,
+  dossier,
+}: {
+  children: ReactNode;
+  dossier?: Dossier | undefined;
+}): ReactNode {
+  // Receipt lookups have independent verdicts but return to the same pinned dossier.
+  const inheritedDossier = useContext(Verification)?.dossier;
   const [states, setStates] = useState<PolicyStates>(new Map());
   const pending = useRef(new Map<string, CheckRequest>());
   async function check(targets: readonly Refresh[], mode: CheckMode = 'full'): Promise<void> {
@@ -307,7 +318,11 @@ export function VerificationProvider({ children }: { children: ReactNode }): Rea
     }
   }
 
-  return <Verification.Provider value={{ states, check }}>{children}</Verification.Provider>;
+  return (
+    <Verification.Provider value={{ states, check, dossier: dossier ?? inheritedDossier }}>
+      {children}
+    </Verification.Provider>
+  );
 }
 
 export function VerificationList({
@@ -410,6 +425,22 @@ function IssuanceEvidence({
   );
 }
 
+function DossierReturn({ assetId }: { assetId: string }): ReactNode {
+  const dossier = useContext(Verification)?.dossier;
+  if (!dossier?.context || dossier.assetId !== assetId) return null;
+  // This mounts only after a refused client check. Even a second return must load a
+  // fresh document, since a fragment-only navigation would keep the rejected scope.
+  const previous = new URLSearchParams(window.location.search).get('policyRetry');
+  const href = contextHref(dossier.context, `/assets/${encodeURIComponent(assetId)}#policies`, {
+    policyRetry: previous === '1' ? '2' : '1',
+  });
+  return (
+    <a className="font-medium underline underline-offset-4" href={href}>
+      بازگشت به پروندهٔ بیمه‌نامه‌ها و بررسی دوبارهٔ دسترسی
+    </a>
+  );
+}
+
 export function IssuanceStatus({
   initial,
   refresh,
@@ -427,6 +458,7 @@ export function IssuanceStatus({
     <span dir="rtl" className="flex flex-col items-start gap-2">
       <IssuanceEvidence initial={initial} state={state} />
       {state?.kind === 'REFUSED' && refusalMessage && <span role="alert">{refusalMessage}</span>}
+      {state?.kind === 'REFUSED' && <DossierReturn assetId={refresh.assetId} />}
       {context && state?.kind !== 'REFUSED' && (
         <Button
           type="button"
@@ -596,6 +628,7 @@ export function FixtureStatus({
   const comparison = (
     <span dir="rtl" className="flex flex-wrap items-center gap-2">
       <span role="status">{state ? fixtureMessage(state) : initial}</span>
+      {allowRetry && state?.kind === 'REFUSED' && <DossierReturn assetId={refresh.assetId} />}
       {retryComparison &&
         separateComparison &&
         button('تلاش دوباره برای مقایسهٔ بیمه‌نامهٔ فعلی با نمونه', 'comparison')}
