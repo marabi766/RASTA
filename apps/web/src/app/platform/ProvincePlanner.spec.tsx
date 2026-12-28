@@ -585,6 +585,12 @@ const evidence = {
 const exportedEvidence = JSON.stringify(evidence) + '\n';
 const matchTitle = 'نمایهٔ فعال وب با مقصد طرح یکسان است.';
 const fileReview = () => within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
+const draftEvidenceTitle = 'مقایسهٔ پیش‌نویس با مقصد طرح';
+const draftEvidence = (): HTMLElement =>
+  fileReview().getByRole('region', { name: draftEvidenceTitle });
+const draftMatch = 'فهرست ماژول‌های پیش‌نویس با مقصد طرح یکسان است.';
+const missingFromDraft = 'ماژول‌های مقصد که در پیش‌نویس نیستند';
+const outsideTarget = 'ماژول‌های پیش‌نویس خارج از طرح';
 
 it('verifies selective activation against the active web profile without replacing a different draft', async () => {
   const { container } = boot(['rfq', 'parts', 'procurement']);
@@ -594,6 +600,9 @@ it('verifies selective activation against the active web profile without replaci
   pick(file(exportedEvidence));
   expect(await fileReview().findByText(matchTitle)).toBeInTheDocument();
   expect(fileReview().getByRole('status')).toHaveTextContent('سلامت سرویس‌ها بررسی نشده است');
+  expect(draftEvidence()).toHaveTextContent(outsideTarget);
+  expect(draftEvidence()).toHaveTextContent('مدیریت موجودی انبار');
+  expect(draftEvidence()).not.toHaveTextContent(missingFromDraft);
   expect(fileReview().getAllByRole('button')).toHaveLength(1);
   expect(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' })).toBeEnabled();
   expect(fileReview().queryByText(/private-file-name|[0-9a-f]{64}/)).toBeNull();
@@ -611,8 +620,12 @@ it('clears a successful check when the province changes and rejects the same mod
   rerender(<ProvinceConfiguration />);
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   expect(screen.queryByText(matchTitle)).toBeNull();
+  expect(fileReview().queryByRole('region', { name: draftEvidenceTitle })).toBeNull();
   pick(file(exportedEvidence));
   expect(await fileReview().findByRole('alert')).toHaveTextContent('اثر انگشت مقصد متفاوت است');
+  expect(fileReview().queryByRole('status')).toBeNull();
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(draftEvidence()).toHaveTextContent('اثر انگشت مقصد یا فعال شدن ماژول‌ها را تأیید نمی‌کند');
   for (const value of [other.provinceId, provinceId, evidence.targetDigest, 'private-file-name']) {
     expect(container.innerHTML).not.toContain(value);
   }
@@ -634,10 +647,72 @@ it('flags a missing RFQ and an extra active module even when the draft matches t
   expect(warning.getByText('ماژول‌های فعال خارج از طرح').parentElement).toHaveTextContent(
     'مدیریت موجودی انبار',
   );
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(draftEvidence()).not.toHaveTextContent(missingFromDraft);
+  expect(draftEvidence()).not.toHaveTextContent(outsideTarget);
   expect(screen.queryByText(matchTitle)).toBeNull();
   expect(preview()).toBeNull();
   expectNoCorrection();
   expect(download()).toBe(draft);
+});
+
+it('compares both directions against the live draft without applying target evidence', async () => {
+  boot(['parts']);
+  toggle('تجمیع تقاضاها');
+  toggle('مدیریت موجودی انبار');
+  const draft = download();
+  const before = checkedModules();
+  pick(file(exportedEvidence));
+  const warning = await fileReview().findByRole('alert');
+  expect(warning).toHaveTextContent('تجمیع تقاضاها، استعلام محرمانهٔ قیمت');
+  const diff = within(draftEvidence());
+  expect(diff.getByText(missingFromDraft).nextElementSibling?.textContent).toBe(
+    'استعلام محرمانهٔ قیمت',
+  );
+  expect(diff.getByText(outsideTarget).nextElementSibling?.textContent).toBe('مدیریت موجودی انبار');
+  expect(checkedModules()).toEqual(before);
+  expect(download()).toBe(draft);
+  expect(fileReview().getAllByRole('button')).toHaveLength(1);
+  expect(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' })).toBeEnabled();
+  expect(undo()).toBeNull();
+
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('مدیریت موجودی انبار');
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(draftEvidence()).not.toHaveTextContent(outsideTarget);
+  toggle('سفارش مستقیم قطعات');
+  expect(draftEvidence()).not.toHaveTextContent(draftMatch);
+  expect(within(draftEvidence()).getByText(missingFromDraft).nextElementSibling?.textContent).toBe(
+    'سفارش مستقیم قطعات',
+  );
+  expect(fileReview().getByRole('alert')).toBe(warning);
+  expect(screen.queryByText(matchTitle)).toBeNull();
+});
+
+it('withholds the draft comparison for empty or incomplete selections even across a pending read', async () => {
+  boot(['parts']);
+  const finish = pickPendingFile(exportedEvidence);
+  toggle('سفارش مستقیم قطعات');
+  await act(finish);
+  expect(draftEvidence()).toHaveTextContent('برای مقایسه، دست‌کم یک ماژول');
+  expect(draftEvidence()).not.toHaveTextContent(missingFromDraft);
+  expect(getPlan()).toBeNull();
+
+  toggle('سفارش مستقیم قطعات');
+  toggle('استعلام محرمانهٔ قیمت');
+  // Adding the missing prerequisite would match the target, but the operator has not selected it.
+  expect(draftEvidence()).toHaveTextContent('برای مقایسه، دست‌کم یک ماژول');
+  expect(draftEvidence()).not.toHaveTextContent(draftMatch);
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+  toggle('تجمیع تقاضاها');
+  expect(draftEvidence()).toHaveTextContent(draftMatch);
+  expect(JSON.parse(download()).modules).toEqual(targetModules);
+  expect(screen.queryByText(matchTitle)).toBeNull();
+  pick(file(JSON.stringify({ ...evidence, targetDigest: 'invalid' })));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expect(fileReview().queryByRole('region', { name: draftEvidenceTitle })).toBeNull();
+  expect(JSON.parse(download()).modules).toEqual(targetModules);
 });
 
 it('rejects a stale module list even with the active digest and ignores a late matching read', async () => {
@@ -666,6 +741,7 @@ it.each([
   pick(file(contents));
   expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
   expect(container.innerHTML).not.toContain('private-value');
+  expect(fileReview().queryByRole('region', { name: draftEvidenceTitle })).toBeNull();
   expectNoCorrection();
   expect(preview()).toBeNull();
   expect(getPlan()).toBeNull();
