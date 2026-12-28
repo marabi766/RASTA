@@ -41,6 +41,7 @@ import type * as ProjectsModule from '@/server/project-commands';
 import type * as DemandsModule from '@/server/demand-commands';
 import type * as NeedsModule from '@/server/project-need-commands';
 import type * as SuppliersModule from '@/server/supplier-commands';
+import type * as RewardsModule from '@/server/rewards';
 import type * as RecordsModule from '@/server/asset-records';
 import type { WebSession } from '@/server/session';
 
@@ -59,6 +60,9 @@ jest.mock('@/server/project-need-commands', () => ({
 jest.mock('@/server/supplier-commands', () => ({
   ...jest.requireActual('@/server/supplier-commands'),
 }));
+jest.mock('@/server/rewards', () => ({
+  ...jest.requireActual('@/server/rewards'),
+}));
 jest.mock('@/server/asset-records', () => ({
   ...jest.requireActual('@/server/asset-records'),
 }));
@@ -68,6 +72,7 @@ const projects = jest.requireMock<typeof ProjectsModule>('@/server/project-comma
 const demands = jest.requireMock<typeof DemandsModule>('@/server/demand-commands');
 const needs = jest.requireMock<typeof NeedsModule>('@/server/project-need-commands');
 const suppliers = jest.requireMock<typeof SuppliersModule>('@/server/supplier-commands');
+const rewards = jest.requireMock<typeof RewardsModule>('@/server/rewards');
 const records = jest.requireMock<typeof RecordsModule>('@/server/asset-records');
 let storeSession: WebSession | null = null;
 const lookupSession = jest.fn(async () => storeSession);
@@ -480,6 +485,14 @@ const DIRECT = new Map<string, unknown>([
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
   [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitIssuanceRevocations'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitPurchaseReversalLookup'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
     actionKey('apps/web/src/app/rewards/actions.ts', 'submitIssuanceLookup'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
@@ -561,6 +574,62 @@ it.each([
       expect(reads[read]).toHaveBeenCalledWith(session, ...args(form).slice(0, -1));
       for (const [name, spy] of Object.entries(reads)) {
         expect(spy).toHaveBeenCalledTimes(name === read ? 1 : 0);
+      }
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      storeSession = null;
+      jest.restoreAllMocks();
+    }
+  },
+);
+
+// Only the two session-bound read actions take a single FormData object.
+// A reversal lookup uses POST for privacy but cannot request a reversal.
+it.each([
+  ['submitIssuanceRevocations', 'issuanceScope', 'receipt-view'],
+  ['submitPurchaseReversalLookup', 'reversalId', 'SRV_' + '2'.repeat(26)],
+] as const)(
+  '%s rejects write retries and invalid bindings before reading',
+  async (exported, field, value) => {
+    const key = actionKey('apps/web/src/app/rewards/actions.ts', exported);
+    const entry = DIRECT_CASES.find((candidate) => candidate.key === key);
+    if (!entry) throw new Error('Missing direct reward read: ' + exported);
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    const purchase = jest
+      .spyOn(rewards, 'lookupPurchaseReversal')
+      .mockResolvedValue({ kind: 'unavailable' });
+    const issuance = jest
+      .spyOn(rewards, 'fetchMyIssuanceRevocations')
+      .mockResolvedValue({ kind: 'unavailable' });
+    try {
+      const { session, submissionId, form } = signedSubmission();
+      form.set(field, value);
+      for (const previous of [UNCONFIRMED, IN_PROGRESS]) {
+        await expect(entry.action(previous, form)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      form.set(CSRF_FIELD, 'invalid');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(CSRF_FIELD, session.csrfToken);
+      form.set(SUBMISSION_FIELD, 'unbound');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(SUBMISSION_FIELD, submissionId);
+      form.append(SUBMISSION_FIELD, submissionId);
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      expect(purchase).not.toHaveBeenCalled();
+      expect(issuance).not.toHaveBeenCalled();
+
+      form.set(SUBMISSION_FIELD, submissionId);
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'unavailable' });
+      if (field === 'reversalId') {
+        expect(purchase).toHaveBeenCalledWith(session, value);
+        expect(purchase).toHaveBeenCalledTimes(1);
+        expect(issuance).not.toHaveBeenCalled();
+      } else {
+        expect(issuance).toHaveBeenCalledWith(session, value, undefined);
+        expect(issuance).toHaveBeenCalledTimes(1);
+        expect(purchase).not.toHaveBeenCalled();
       }
       expect(network).not.toHaveBeenCalled();
     } finally {
