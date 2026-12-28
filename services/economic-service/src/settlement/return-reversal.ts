@@ -5,7 +5,7 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
 import { reversedStatus } from '../transaction/state-machine';
-import { returnReversalSchema, type ReturnReversal } from './dto';
+import { returnReversalSchema, settlementReversalIdSchema, type ReturnReversal } from './dto';
 
 /**
  * Q-76 / ADR-048. Read only the payer's independently authorised case. The
@@ -66,6 +66,7 @@ export async function readReturnReversal(
       const reversal = await tx.settlementReversal.findFirst({
         where: { ...scope, sourceType: 'RETURN_REQUEST', sourceReference: returnRequestId },
         select: {
+          id: true,
           status: true,
           grossMinor: true,
           commissionMinor: true,
@@ -79,8 +80,9 @@ export async function readReturnReversal(
       else if (reversal.status === 'OPEN' || reversal.status === 'PROPOSED')
         outcome = { status: 'PENDING' };
       else if (reversal.status === 'APPLIED') {
-        const { grossMinor, commissionMinor, netMinor, journalId } = reversal;
+        const { id: reversalId, grossMinor, commissionMinor, netMinor, journalId } = reversal;
         if (
+          !settlementReversalIdSchema.safeParse(reversalId).success ||
           !journalId ||
           grossMinor === null ||
           grossMinor <= 0n ||
@@ -123,7 +125,7 @@ export async function readReturnReversal(
           select: { id: true },
         });
         if (!journal) return absent();
-        outcome = { status: 'APPLIED', grossMinor: grossMinor.toString() };
+        outcome = { status: 'APPLIED', grossMinor: grossMinor.toString(), reversalId };
       } else return absent();
 
       return returnReversalSchema.parse({
