@@ -869,6 +869,7 @@ describe('GET insurance-quotes', () => {
     async function readVerification(
       result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE',
       mismatchedFields?: string[],
+      comparisonScope: 'IDENTITY_ONLY' | 'IDENTITY_AND_PERIOD' = 'IDENTITY_ONLY',
     ): Promise<void> {
       const response = await request(app.getHttpServer())
         .get(url)
@@ -878,11 +879,13 @@ describe('GET insurance-quotes', () => {
         status: 'CANCELLED',
         renewalEligible: false,
         premiumMinor: '9007199254740993',
+        issuance: { source: 'OFFLINE', status: 'UNAVAILABLE' },
       });
       expect(response.body[0].verification).toStrictEqual({
         source: 'FIXTURE',
         result,
         live: 'UNCONFIRMED',
+        ...(result === 'UNAVAILABLE' ? {} : { scope: comparisonScope }),
         ...(mismatchedFields ? { mismatchedFields } : {}),
       });
       expect(response.text).not.toMatch(/organizationId|ownershipGeneration|private-marker|ORG_B/);
@@ -923,6 +926,18 @@ describe('GET insurance-quotes', () => {
       },
     );
 
+    it('reports both matching boundaries without changing cancellation or claiming issuance', async () => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: sample.policyNumber,
+        insurerName: sample.insurerName,
+        coverage: sample.coverage,
+        validFrom: sample.validFrom.toISOString(),
+        validTo: sample.validTo.toISOString(),
+      });
+      await readVerification('MATCH', undefined, 'IDENTITY_AND_PERIOD');
+    });
+
     it('names only validTo when the fixture ends one day later', async () => {
       lookup.mockReturnValueOnce({
         ...scope,
@@ -932,7 +947,7 @@ describe('GET insurance-quotes', () => {
         validFrom: sample.validFrom.toISOString(),
         validTo: '2028-03-02T00:00:00Z',
       });
-      await readVerification('MISMATCH', ['validTo']);
+      await readVerification('MISMATCH', ['validTo'], 'IDENTITY_AND_PERIOD');
     });
 
     it('reports all differences without disclosing any reference values', async () => {
@@ -944,13 +959,11 @@ describe('GET insurance-quotes', () => {
         validFrom: '2027-03-02T00:00:00Z',
         validTo: '2028-03-02T00:00:00Z',
       });
-      await readVerification('MISMATCH', [
-        'policyNumber',
-        'insurerName',
-        'coverage',
-        'validFrom',
-        'validTo',
-      ]);
+      await readVerification(
+        'MISMATCH',
+        ['policyNumber', 'insurerName', 'coverage', 'validFrom', 'validTo'],
+        'IDENTITY_AND_PERIOD',
+      );
     });
 
     it.each([

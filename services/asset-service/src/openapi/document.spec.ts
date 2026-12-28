@@ -273,6 +273,17 @@ it('publishes a closed set of fixture differences for mixed policy histories', a
     ]),
   ).toBe(true);
   for (const verification of [
+    { ...fixture, result: 'MATCH', scope: 'IDENTITY_ONLY' },
+    { ...fixture, result: 'MATCH', scope: 'IDENTITY_AND_PERIOD' },
+    { ...mismatch, scope: 'IDENTITY_ONLY', mismatchedFields: ['insurerName'] },
+    { ...mismatch, scope: 'IDENTITY_AND_PERIOD' },
+  ]) {
+    expect(accepts([{ ...policy, verification }])).toBe(true);
+  }
+  for (const verification of [
+    { ...fixture, result: 'UNAVAILABLE', scope: 'IDENTITY_ONLY' },
+    { ...fixture, result: 'MATCH', scope: 'ISSUED' },
+    { ...mismatch, scope: 'IDENTITY_ONLY' },
     { ...mismatch, mismatchedFields: ['validTo', 'premiumMinor'] },
     { ...mismatch, mismatchedFields: ['validFrom', 'validFrom'] },
     { ...mismatch, result: 'MATCH' },

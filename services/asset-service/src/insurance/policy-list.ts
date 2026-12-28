@@ -1,7 +1,11 @@
 import { insurancePolicyCompletionSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { z } from 'zod';
 import { policyIssuanceSchema } from './issuance-evidence';
-import { POLICY_COMPARISON_FIELDS } from './policy-verification';
+import {
+  POLICY_COMPARISON_FIELDS,
+  POLICY_COMPARISON_SCOPES,
+  POLICY_IDENTITY_FIELDS,
+} from './policy-verification';
 
 export const policyListQuerySchema = z
   .strictObject({
@@ -27,15 +31,35 @@ const fixture = z.strictObject({
   live: z.literal('UNCONFIRMED'),
 });
 
+function distinctFields(fields: string[]): boolean {
+  return new Set(fields).size === fields.length;
+}
+
+// Older responses omit scope. Only a dated comparison can explicitly claim a period.
 const verification = z.union([
-  fixture.extend({ result: z.enum(['MATCH', 'UNAVAILABLE']) }),
+  fixture.extend({ result: z.literal('UNAVAILABLE') }),
+  fixture.extend({
+    result: z.literal('MATCH'),
+    scope: z.enum(POLICY_COMPARISON_SCOPES).optional(),
+  }),
   fixture.extend({
     result: z.literal('MISMATCH'),
+    scope: z.literal('IDENTITY_ONLY'),
+    mismatchedFields: z
+      .array(z.enum(POLICY_IDENTITY_FIELDS))
+      .min(1)
+      .max(POLICY_IDENTITY_FIELDS.length)
+      .refine(distinctFields)
+      .meta({ uniqueItems: true }),
+  }),
+  fixture.extend({
+    result: z.literal('MISMATCH'),
+    scope: z.literal('IDENTITY_AND_PERIOD').optional(),
     mismatchedFields: z
       .array(z.enum(POLICY_COMPARISON_FIELDS))
       .min(1)
       .max(POLICY_COMPARISON_FIELDS.length)
-      .refine((fields) => new Set(fields).size === fields.length)
+      .refine(distinctFields)
       .meta({ uniqueItems: true }),
   }),
 ]);
