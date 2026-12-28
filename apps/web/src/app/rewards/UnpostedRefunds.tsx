@@ -6,9 +6,14 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
-import { submitUnpostedRefund, type UnpostedRefundActionResult } from './actions';
+import {
+  submitPostedRefund,
+  submitUnpostedRefund,
+  type PostedRefundActionResult,
+  type UnpostedRefundActionResult,
+} from './actions';
 import { points } from './PurchasePointsOverview';
-import { AppliedReversal } from './ReviewedPurchases';
+import { AppliedReversal, RefundPoints } from './ReviewedPurchases';
 
 type Position = { token: string; offset: number };
 type Request = {
@@ -16,7 +21,8 @@ type Request = {
   previous: Position[];
   selection?: { token: string; number: number };
 };
-type View = { request: Request; result: UnpostedRefundActionResult | { kind: 'loading' } };
+type Result = PostedRefundActionResult | UnpostedRefundActionResult;
+type View = { request: Request; result: Result | { kind: 'loading' } };
 
 const messages = {
   forbidden: 'دسترسی به سابقهٔ خرید تأیید نشد. صفحهٔ پاداش‌ها را دوباره باز کنید.',
@@ -34,15 +40,28 @@ function EvaluationTime({ value }: { value: string }): React.JSX.Element {
   );
 }
 
-export function UnpostedRefunds({
-  csrf,
-  submission,
-  start,
-}: {
+type Props = {
   csrf: string;
   submission: string;
   start: string;
-}): React.JSX.Element {
+};
+
+export function UnpostedRefunds(props: Props): React.JSX.Element {
+  return <RefundHistory {...props} posted={false} />;
+}
+
+export function PostedRefunds(props: Props): React.JSX.Element {
+  return <RefundHistory {...props} posted />;
+}
+
+function RefundHistory({
+  csrf,
+  submission,
+  start,
+  posted,
+}: Props & { posted: boolean }): React.JSX.Element {
+  const heading = posted ? 'posted-refunds' : 'unposted-refunds';
+  const submit = posted ? submitPostedRefund : submitUnpostedRefund;
   const [view, setView] = useState<View | null>(null);
   const first: Request = { page: { token: start, offset: 0 }, previous: [] };
   const { page, previous, selection } = view?.request ?? first;
@@ -63,9 +82,9 @@ export function UnpostedRefunds({
     // Keep only sealed positions. Returning to a list must recheck its owner and rows.
     const pending: View = { request, result: { kind: 'loading' } };
     setView(pending);
-    let response: UnpostedRefundActionResult;
+    let response: Result;
     try {
-      response = await submitUnpostedRefund(form);
+      response = await submit(form);
     } catch (error) {
       unstable_rethrow(error);
       response = { kind: 'unavailable' };
@@ -80,20 +99,21 @@ export function UnpostedRefunds({
   return (
     <section
       dir="rtl"
-      aria-labelledby="unposted-refunds"
+      aria-labelledby={heading}
       aria-busy={loading}
       className="mb-4 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm"
     >
-      <h3 id="unposted-refunds" className="font-bold">
-        برگشت‌های خرید پیش از ثبت امتیاز
+      <h3 id={heading} className="font-bold">
+        {posted ? 'برگشت‌های خرید با امتیاز ثبت‌شده' : 'برگشت‌های خرید پیش از ثبت امتیاز'}
       </h3>
       <p className="text-content-muted">
-        این فهرست فقط خریدهایی را نشان می‌دهد که برگشت تسویه دارند و هنوز امتیازی برایشان ثبت نشده
-        است. برگشت تسویه به معنی کسر امتیاز یا تغییر موجودی نیست.
+        {posted
+          ? 'هر خرید با همهٔ برگشت‌هایش یک بار نمایش داده می‌شود. فقط کسرهای ثبت‌شده در امتیاز باقی‌مانده حساب می‌شوند.'
+          : 'این فهرست فقط خریدهایی را نشان می‌دهد که برگشت تسویه دارند و هنوز امتیازی برایشان ثبت نشده است. برگشت تسویه به معنی کسر امتیاز یا تغییر موجودی نیست.'}
       </p>
       {!result ? (
         <Button type="button" tone="secondary" onClick={() => void load(first)}>
-          نمایش سابقهٔ برگشت‌ها
+          {posted ? 'نمایش برگشت‌های خریدهای امتیازدار' : 'نمایش سابقهٔ برگشت‌ها'}
         </Button>
       ) : result.kind === 'loading' ? (
         <p role="status">در حال بررسی برگشت‌ها…</p>
@@ -103,18 +123,26 @@ export function UnpostedRefunds({
             <p role="status">
               {prior
                 ? 'در این صفحه برگشتی پیدا نشد.'
-                : 'برگشتی برای خریدهای بدون امتیاز ثبت‌شده پیدا نشد.'}
+                : posted
+                  ? 'برگشتی برای خریدهای دارای امتیاز ثبت‌شده پیدا نشد.'
+                  : 'برگشتی برای خریدهای بدون امتیاز ثبت‌شده پیدا نشد.'}
             </p>
           ) : (
             <>
               <p role="status">صفحهٔ {points(previous.length + 1)}، از تازه‌ترین ارزیابی</p>
               <ol className="space-y-2">
-                {result.items.map(({ evaluatedAt, reversal, lookupRef }, index) => {
+                {result.items.map((item, index) => {
+                  const { reversal, lookupRef } = item;
                   const number = page.offset + index + 1;
                   return (
                     <li key={lookupRef} className="space-y-2 rounded-lg bg-surface-base p-3">
-                      <EvaluationTime value={evaluatedAt} />
+                      {'evaluatedAt' in item ? (
+                        <EvaluationTime value={item.evaluatedAt} />
+                      ) : (
+                        <h4 className="font-bold">خرید {points(number)}</h4>
+                      )}
                       <AppliedReversal reversal={reversal} />
+                      {'totals' in item && <RefundPoints totals={item.totals} lines={item.lines} />}
                       <Button
                         type="button"
                         tone="secondary"
@@ -126,7 +154,8 @@ export function UnpostedRefunds({
                           })
                         }
                       >
-                        بررسی خرید {points(number)}
+                        {posted ? 'جزئیات پاداش‌های خرید ' : 'بررسی خرید '}
+                        {points(number)}
                       </Button>
                     </li>
                   );
@@ -161,18 +190,34 @@ export function UnpostedRefunds({
       ) : result.kind === 'detail' ? (
         <div role="status" className="space-y-2 rounded-lg bg-surface-base p-3">
           <h4 className="font-bold">بررسی خرید {selection && points(selection.number)}</h4>
-          <EvaluationTime value={result.evaluatedAt} />
+          {'evaluatedAt' in result && <EvaluationTime value={result.evaluatedAt} />}
           <AppliedReversal reversal={result.reversal} />
-          <p>
-            برای این خرید {points(result.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شده و
-            هنوز امتیازی ثبت نشده است.
-          </p>
-          <p>
-            {result.outstandingPoints === undefined
-              ? 'مقدار امتیاز رزروشده نامشخص است.'
-              : points(result.outstandingPoints) +
-                ' امتیاز رزرو شده و در موجودی شما محاسبه نشده است.'}
-          </p>
+          {'grants' in result ? (
+            <>
+              <p>امتیازهای اولیه در زمان ثبت پاداش، پیش از هرگونه کسر</p>
+              <ol className="divide-y divide-border">
+                {result.grants.map(({ points: amount, grantedAt }, index) => (
+                  <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
+                    <strong>{points(amount)} امتیاز</strong>
+                    <time dateTime={grantedAt}>{formatJalaliDateTime(grantedAt)}</time>
+                  </li>
+                ))}
+              </ol>
+            </>
+          ) : (
+            <>
+              <p>
+                برای این خرید {points(result.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته
+                شده و هنوز امتیازی ثبت نشده است.
+              </p>
+              <p>
+                {result.outstandingPoints === undefined
+                  ? 'مقدار امتیاز رزروشده نامشخص است.'
+                  : points(result.outstandingPoints) +
+                    ' امتیاز رزرو شده و در موجودی شما محاسبه نشده است.'}
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <p role="alert">
