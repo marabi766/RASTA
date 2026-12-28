@@ -592,6 +592,161 @@ const draftMatch = 'فهرست ماژول‌های پیش‌نویس با مقص
 const missingFromDraft = 'ماژول‌های مقصد که در پیش‌نویس نیستند';
 const outsideTarget = 'ماژول‌های پیش‌نویس خارج از طرح';
 
+const inactiveInFile = 'ماژول‌های فایل که فعال نیستند';
+const activeOutsideFile = 'ماژول‌های فعال که در فایل نیستند';
+
+function expectReadOnlyFile(): void {
+  expect(fileReview().queryByRole('status')).toBeNull();
+  expect(fileReview().queryByRole('link')).toBeNull();
+  expect(fileReview().getAllByRole('button')).toHaveLength(1);
+  expect(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' })).toBeEnabled();
+}
+
+it('compares a stale file with active modules while preserving a different draft and its undo', async () => {
+  const { container } = boot(['parts', 'inventory']);
+  toggle('سفارش مستقیم قطعات');
+  toggle('تجمیع تقاضاها');
+  const draft = download();
+  reset();
+  await applyFile(draft);
+  await expectLocalOnly(async () => {
+    pick(file(JSON.stringify({ ...plan, modules: targetModules })));
+    const alert = await fileReview().findByRole('alert');
+    expect(alert).toHaveTextContent('نمایهٔ فعلی این استان');
+    expect(alert).toHaveTextContent('قابل اعمال نیست');
+    const warning = within(alert);
+    expect(warning.getByText(inactiveInFile).nextElementSibling?.textContent).toBe(
+      'تجمیع تقاضاها، استعلام محرمانهٔ قیمت',
+    );
+    expect(warning.getByText(activeOutsideFile).nextElementSibling?.textContent).toBe(
+      'مدیریت موجودی انبار',
+    );
+    expectReadOnlyFile();
+    expect(container.innerHTML).not.toContain(plan.source);
+    expect(container.innerHTML).not.toContain('private-file-name');
+    expect(checkedModules()).toEqual(['تجمیع تقاضاها', 'مدیریت موجودی انبار']);
+    expect(download()).toBe(draft);
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'مدیریت موجودی انبار']);
+    expect(getPlan()).toBeNull();
+  });
+});
+
+it('keeps a stale file read-only even when its modules match the active selection', async () => {
+  boot(['parts']);
+  pick(file(raw));
+  const warning = await fileReview().findByRole('alert');
+  expect(warning).toHaveTextContent('نمایهٔ فعلی این استان');
+  expect(warning).toHaveTextContent('ماژول‌های این طرح با وضعیت فعلی یکسان است');
+  expect(within(warning).queryByRole('term')).toBeNull();
+  expectReadOnlyFile();
+  expect(getPlan()).toBeNull();
+});
+
+it('allows manual RFQ selection with its active prerequisite without applying a stale file', async () => {
+  boot(['procurement']);
+  pick(file(incomplete));
+  const warning = within(await fileReview().findByRole('alert'));
+  expect(warning.getByText(inactiveInFile).nextElementSibling?.textContent).toBe(
+    'استعلام محرمانهٔ قیمت',
+  );
+  expect(warning.getByText(activeOutsideFile).nextElementSibling?.textContent).toBe(
+    'تجمیع تقاضاها',
+  );
+  expect(warning.getByRole('listitem')).toHaveTextContent(
+    'تجمیع تقاضاها برای استعلام محرمانهٔ قیمت',
+  );
+  expectReadOnlyFile();
+  expect(getPlan()).toBeNull();
+  toggle('استعلام محرمانهٔ قیمت');
+  expect(JSON.parse(download())).toEqual({
+    ...plan,
+    source: createHash('sha256')
+      .update(JSON.stringify([provinceId, ['procurement']]))
+      .digest('hex'),
+    modules: ['procurement', 'rfq'],
+  });
+  expectReadOnlyFile();
+});
+
+it('keeps new transitive prerequisites separate from the modules in a stale file', async () => {
+  openTransitivePlanner();
+  pick(
+    file(JSON.stringify({ ...plan, source: evidence.targetDigest, modules: ['inventory', 'rfq'] })),
+  );
+  const warning = within(await fileReview().findByRole('alert'));
+  expect(warning.getByText(inactiveInFile).nextElementSibling?.textContent).toBe('اول، دوم');
+  expect(warning.getByText(activeOutsideFile).nextElementSibling?.textContent).toBe('مستقل');
+  expect(warning.getByText('پیش‌نیازهای فعلی که در فایل نیستند')).toBeInTheDocument();
+  expect(warning.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    'پایه برای میانی',
+    'میانی برای اول و دوم',
+  ]);
+  expectReadOnlyFile();
+  expectNoCorrection();
+  expect(checkedModules()).toEqual(['مستقل']);
+  expect(getPlan()).toBeNull();
+});
+
+it.each([
+  ['unknown module', JSON.stringify({ ...plan, modules: ['parts', 'private-value'] })],
+  ['duplicate field', raw.replace('"modules":', '"modules":["private-value"],"modules":')],
+  ['unsorted modules', JSON.stringify({ ...plan, modules: ['rfq', 'procurement'] })],
+  ['mixed formats', JSON.stringify({ ...plan, targetDigest: evidence.targetDigest })],
+])('clears a stale comparison on malformed import with %s', async (_, contents) => {
+  const { container } = boot(['inventory']);
+  toggle('پاداش‌ها');
+  const draft = download();
+  pick(file(raw));
+  expect(await fileReview().findByText(inactiveInFile)).toBeInTheDocument();
+  pick(file(contents));
+  expect(await fileReview().findByRole('alert')).toHaveTextContent('فایل طرح معتبر نیست');
+  expect(fileReview().queryByRole('term')).toBeNull();
+  expect(container.innerHTML).not.toContain('private');
+  expect(container.innerHTML).not.toContain(plan.source);
+  expectReadOnlyFile();
+  expect(download()).toBe(draft);
+});
+
+it.each([
+  ['visible', 'province'],
+  ['pending', 'province'],
+  ['visible', 'organization'],
+  ['pending', 'organization'],
+])('drops a %s stale comparison when the %s changes', async (state, boundary) => {
+  // The platform shell is keyed by actingScope, as verified in page.spec.tsx.
+  const scope = 'organization:ORG-TEST-A';
+  jest
+    .mocked(provinceProfile)
+    .mockReturnValue(parseProvinceProfile({ provinceId, modules: ['inventory'] }));
+  const { rerender } = render(<ProvinceConfiguration key={scope} />);
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  toggle('پاداش‌ها');
+  const finish = pickPendingFile(raw);
+  if (state === 'visible') {
+    await act(finish);
+    expect(fileReview().getByText(inactiveInFile)).toBeInTheDocument();
+  }
+  if (boundary === 'province') {
+    jest
+      .mocked(provinceProfile)
+      .mockReturnValue(
+        parseProvinceProfile({ provinceId: 'other-province', modules: ['inventory'] }),
+      );
+  }
+  rerender(
+    <ProvinceConfiguration key={boundary === 'organization' ? 'organization:ORG-TEST-B' : scope} />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  if (state === 'pending') await act(finish);
+  expect(fileReview().queryByRole('alert')).toBeNull();
+  expect(fileReview().queryByRole('term')).toBeNull();
+  expect(fileReview().queryByRole('button')).toBeNull();
+  expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+  expect(getPlan()).toBeNull();
+});
+
 it('verifies selective activation against the active web profile without replacing a different draft', async () => {
   const { container } = boot(['rfq', 'parts', 'procurement']);
   toggle('مدیریت موجودی انبار');
@@ -1303,6 +1458,11 @@ it('fails closed if a required module is missing from the available options', as
     </ProvincePlanner>,
   );
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  pick(file(JSON.stringify({ ...plan, source: evidence.targetDigest, modules: ['inventory'] })));
+  const stale = await fileReview().findByRole('alert');
+  expect(stale).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(within(stale).getByText(inactiveInFile).nextElementSibling?.textContent).toBe('وابسته');
+  expectReadOnlyFile();
   pick(file(JSON.stringify({ ...plan, modules: ['rfq'] })));
   expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نیازهای ماژول');
   expect(preview()).toBeNull();

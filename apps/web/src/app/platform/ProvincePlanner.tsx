@@ -80,7 +80,6 @@ const reviewMessages = {
   size: 'یک فایل غیرخالی با حجم حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت انتخاب کنید.',
   invalid: 'فایل طرح معتبر نیست. فایل اصلی طرح یا تطبیق مقصد را بدون ویرایش انتخاب کنید.',
   unreadable: 'خواندن فایل ممکن نشد. دوباره انتخاب کنید.',
-  stale: 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست. طرح تازه‌ای از همین صفحه دریافت کنید.',
   incomplete: 'یکی از پیش‌نیازهای ماژول‌های این طرح در فهرست ماژول‌ها موجود نیست.',
   unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
 };
@@ -91,6 +90,10 @@ interface FileCandidate {
   // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
   readonly confirmFor?: ReadonlySet<ProvinceModule>;
 }
+interface StalePlanReview {
+  readonly stage: 'stale';
+  readonly fileModules: ReadonlySet<ProvinceModule>;
+}
 interface EvidenceReview {
   readonly stage: 'evidence';
   readonly targetModules: ReadonlySet<ProvinceModule>;
@@ -98,7 +101,7 @@ interface EvidenceReview {
   readonly inactive: readonly string[];
   readonly unexpected: readonly string[];
 }
-type Review = keyof typeof reviewMessages | FileCandidate | EvidenceReview;
+type Review = keyof typeof reviewMessages | FileCandidate | StalePlanReview | EvidenceReview;
 
 async function inspectPlan(
   file: File,
@@ -161,7 +164,8 @@ async function inspectPlan(
     };
   }
   if (raw.trim() !== encodePlan(parsed.data.source, selected)) return 'invalid';
-  if (parsed.data.source !== source) return 'stale';
+  // Preserve the original choices for comparison only, before any prerequisite repair.
+  if (parsed.data.source !== source) return { stage: 'stale', fileModules: selected };
   const plan = compare(options, selected);
   if (plan.valid && !plan.changed) return 'unchanged';
   // Only offer the full closure. A missing catalog entry makes even a partial repair unsafe.
@@ -223,6 +227,39 @@ function PrerequisiteList({
         </li>
       ))}
     </ul>
+  );
+}
+
+function StalePlanResult({
+  options,
+  fileModules,
+}: {
+  options: readonly ModuleOption[];
+  fileModules: ReadonlySet<ProvinceModule>;
+}): ReactElement {
+  const { added, removed, changed, closure, missing, valid } = compare(options, fileModules);
+  return (
+    <Alert tone="warning" className="mt-3" title="طرح با نمایهٔ فعلی این استان هم‌خوان نیست.">
+      <p>
+        این فایل قابل اعمال نیست و پیش‌نویس شما را تغییر نمی‌دهد. برای ساخت طرح تازه، ماژول‌های
+        دلخواه را همراه با پیش‌نیازهای فعلی انتخاب کنید.
+      </p>
+      {changed ? (
+        <dl>
+          {changes('ماژول‌های فایل که فعال نیستند', added)}
+          {changes('ماژول‌های فعال که در فایل نیستند', removed)}
+        </dl>
+      ) : (
+        <p>{reviewMessages.unchanged}</p>
+      )}
+      {missing.length > 0 && (
+        <>
+          <p className="font-medium">پیش‌نیازهای فعلی که در فایل نیستند</p>
+          <PrerequisiteList options={options} selected={closure} missing={missing} />
+        </>
+      )}
+      {!valid && !compare(options, closure).valid && <p>{reviewMessages.incomplete}</p>}
+    </Alert>
   );
 }
 
@@ -357,7 +394,12 @@ export function ProvincePlanner({
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
-  const candidate = checkedFile?.stage === 'evidence' ? null : checkedFile;
+  const candidate =
+    checkedFile?.stage === 'original' ||
+    checkedFile?.stage === 'missing' ||
+    checkedFile?.stage === 'corrected'
+      ? checkedFile
+      : null;
   const filePlan =
     candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
   const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
@@ -548,6 +590,9 @@ export function ProvincePlanner({
                 >
                   {reviewMessages[review]}
                 </p>
+              )}
+              {checkedFile?.stage === 'stale' && (
+                <StalePlanResult options={options} fileModules={checkedFile.fileModules} />
               )}
               {checkedFile?.stage === 'evidence' && (
                 <>
