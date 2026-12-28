@@ -119,6 +119,7 @@ describe('in-app deployment scope', () => {
         'return.authorized',
         'return.rejected',
         'return.cancelled',
+        'return.cancelled-supplier',
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',

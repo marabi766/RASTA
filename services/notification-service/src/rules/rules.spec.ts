@@ -56,6 +56,7 @@ import {
   PAYMENT_REFUND_UNRECONCILED_RULE,
   RETURN_AUTHORIZED_RULE,
   RETURN_CANCELLED_RULE,
+  RETURN_CANCELLED_SUPPLIER_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_IN_TRANSIT_SUPPLIER_RULE,
@@ -166,6 +167,7 @@ const RULES = [
   PAYMENT_REFUND_FAILED_RULE,
   RETURN_AUTHORIZED_RULE,
   RETURN_CANCELLED_RULE,
+  RETURN_CANCELLED_SUPPLIER_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_IN_TRANSIT_SUPPLIER_RULE,
@@ -226,6 +228,7 @@ describe('rule catalogue', () => {
     ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
     ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
     RETURN_REQUESTED_SUPPLIER_RULE,
+    RETURN_CANCELLED_SUPPLIER_RULE,
     RETURN_IN_TRANSIT_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
@@ -307,7 +310,7 @@ describe('rule catalogue', () => {
     });
   });
 
-  it.each([RETURN_REQUESTED_RULE, RETURN_IN_TRANSIT_RULE])(
+  it.each([RETURN_REQUESTED_RULE, RETURN_CANCELLED_RULE, RETURN_IN_TRANSIT_RULE])(
     'keeps $ruleKey supplier consent separate from the buyer and excludes auditors',
     (buyerRule) => {
       const rule = buyerRule.additionalRecipient;
@@ -330,7 +333,7 @@ describe('rule catalogue', () => {
     },
   );
 
-  describe('buyer return receipts', () => {
+  describe('buyer and supplier return receipts', () => {
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
@@ -362,12 +365,13 @@ describe('rule catalogue', () => {
         ] as const) {
           const decision = decideIntake(event, delivery, rules);
           if (decision.kind !== 'INTENT') throw new Error('Expected a buyer return receipt');
-          const { rule, intent } = decision;
-          if (event === cancelled) expect(decision.additional).toBeUndefined();
+          const { rule, intent, additional } = decision;
+          if (!additional) throw new Error('Expected a supplier return receipt');
           expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
           expect(emailTemplateForRule(ruleKey)).toBeUndefined();
           expect(intent).toMatchObject({
             organizationId: buyer,
+            sourceEventId: event.eventId,
             ruleKey,
             subjectType: 'ReturnRequest',
             subjectId: returnRequestId,
@@ -378,13 +382,32 @@ describe('rule catalogue', () => {
             body: text,
             actionPath: '/returns/' + returnRequestId,
           });
+          const supplierKey = ruleKey + '-supplier';
+          expect(emailTemplateForRule(supplierKey)).toBeUndefined();
+          expect(additional.intent).toMatchObject({
+            organizationId: supplier,
+            sourceEventId: event.eventId + ':' + supplierKey,
+            ruleKey: supplierKey,
+            subjectType: 'ReturnRequest',
+            subjectId: returnRequestId,
+          });
+          expect(additional.intent.contextData).toEqual({ returnRequestId });
+          if (event === cancelled) {
+            expect(renderInApp(additional.rule.template, additional.intent.contextData)).toEqual({
+              title: 'درخواست مرجوعی لغو شد',
+              body: 'خریدار درخواست را لغو کرد. پردازش این مرجوعی را متوقف کنید.',
+              actionPath: '/returns/' + returnRequestId,
+            });
+          }
           expect(decideIntake({ ...event, eventId: ulid() }, delivery, rules)).toMatchObject({
             kind: 'INTENT',
             intent: { dedupeKey: intent.dedupeKey },
+            additional: { intent: { dedupeKey: additional.intent.dedupeKey } },
           });
           keys.add(intent.dedupeKey);
+          keys.add(additional.intent.dedupeKey);
         }
-        expect(keys.size).toBe(2);
+        expect(keys.size).toBe(4);
       },
     );
 
@@ -395,8 +418,14 @@ describe('rule catalogue', () => {
         for (const patch of [
           { tenantId: supplier },
           { producer: 'inventory-service' },
+          { eventId: event.eventId + ':forged' },
+          { eventVersion: 2 },
+          { aggregateType: 'Order' },
           { aggregateId: payload.orderId },
           { streamKey: payload.orderId },
+          { streamKey: undefined },
+          { streamSeq: undefined },
+          { streamSeq: 0 },
           { payload: { ...payload, supplierOrganizationId: buyer } },
           { payload: { ...payload, returnVersion: payload.returnVersion === 2 ? 3 : 2 } },
           { payload: { ...payload, note: 'PRIVATE-NOTE' } },
@@ -615,6 +644,9 @@ describe('rule catalogue', () => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
     expect(rulesByKey(rules).has(RETURN_REQUESTED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(RETURN_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(RETURN_IN_TRANSIT_SUPPLIER_RULE.ruleKey)).toBe(

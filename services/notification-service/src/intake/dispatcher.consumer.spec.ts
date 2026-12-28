@@ -30,7 +30,7 @@ import {
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
-import { returnReceipts } from '../../test/return-receipts';
+import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
 import {
@@ -1139,6 +1139,10 @@ describe('DispatcherConsumer.handle', () => {
         record: returnReceipts(buyer, supplier, 'REQUESTED').requested,
         ruleKey: 'return.requested-supplier',
       },
+      ...cancellationCases.map(({ cancelledFrom }) => ({
+        record: returnReceipts(buyer, supplier, cancelledFrom).cancelled,
+        ruleKey: 'return.cancelled-supplier',
+      })),
       { record: returnInTransit(buyer, supplier), ruleKey: 'return.in-transit-supplier' },
     ];
     const failureAndSettlementReceipts = [
