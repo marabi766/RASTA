@@ -23,6 +23,11 @@ import { actingAccessToken } from '@/test/session-token';
 
 import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import { HistoryDateField } from './AssetRecordsPolicyLookup';
+import {
+  RenewalPolicyVerification,
+  VerificationProvider,
+  type ReceiptRefresh,
+} from './InsuranceVerification';
 import AssetDossierPage from './page';
 import {
   refreshInsuranceComparison,
@@ -5006,9 +5011,96 @@ describe('fixture comparison', () => {
       const mismatch = 'مغایرت با نمونه در تاریخ پایان اعتبار';
       const fresh = { name: 'بررسی دوبارهٔ وضعیت نمونه' };
       const receiptFresh = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
+      const renderEvidence = (
+        evidence: NonNullable<ReceiptRefresh['evidence']>,
+      ): ReturnType<typeof within> => {
+        render(
+          <VerificationProvider>
+            <RenewalPolicyVerification review={scoped} refresh={{ ...refresh, evidence }} />
+          </VerificationProvider>,
+        );
+        return within(screen.getByRole('group', issuanceGroup));
+      };
       afterEach(() => {
         verify.mockReset();
       });
+
+      it('retries an unavailable comparison after a wording change without replacing issuance', async () => {
+        const evidence = {
+          issuance: 'REVOKED',
+          comparisonResult: 'UNAVAILABLE',
+          comparison: 'امکان مقایسه با نمونه فعلاً وجود ندارد.',
+        } as const;
+        const stillUnavailable = 'نمونه فعلاً پاسخ نمی‌دهد.';
+        verify
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: stillUnavailable,
+          })
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'MATCH',
+            message: match,
+            issuance: 'ISSUED',
+          });
+        const status = renderEvidence(evidence);
+        expect(status.getByText(evidence.comparison)).toBeVisible();
+        expect(status.getByText(revoked)).toBeVisible();
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(await status.findByText(stillUnavailable)).toBeVisible();
+        expect(status.getByText(revoked)).toBeVisible();
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(await status.findByText(match)).toBeVisible();
+        expect(status.queryByRole('button', retryComparison)).toBeNull();
+        expect(status.getByRole('button', checkIssuance)).toBeEnabled();
+        expect(status.getByText(revoked)).toBeVisible();
+        expect(status.queryByText(issued)).toBeNull();
+        expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+        expect(verify).toHaveBeenCalledTimes(2);
+        for (const [assetId, policyId, token, form] of verify.mock.calls) {
+          expect([assetId, policyId, token]).toEqual([review.assetId, first.id, refresh.token]);
+          expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+        }
+        expect(action).not.toHaveBeenCalled();
+      });
+
+      it('clears initial evidence and both retry controls on organization refusal', async () => {
+        verify.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' });
+        const comparison = 'بررسی نمونه فعلاً ممکن نیست.';
+        const status = renderEvidence({
+          issuance: 'ISSUED',
+          comparisonResult: 'UNAVAILABLE',
+          comparison,
+        });
+        expect(status.getByText(issued)).toBeVisible();
+        fireEvent.click(status.getByRole('button', retryComparison));
+        expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(status.queryByText(issued)).toBeNull();
+        expect(status.queryByText(comparison)).toBeNull();
+        expect(status.queryByRole('button')).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(1);
+        expect(action).not.toHaveBeenCalled();
+      });
+
+      it.each(['MATCH', 'MISMATCH'] as const)(
+        'does not offer a comparison retry for %s based on localized wording',
+        (comparisonResult) => {
+          const evidence = {
+            issuance: 'ISSUED',
+            comparisonResult,
+            comparison: 'اطلاعات نمونه در دسترس نیست.',
+          } as const;
+          const status = renderEvidence(evidence);
+          expect(status.getByText(evidence.comparison)).toBeVisible();
+          expect(status.getByText(issued)).toBeVisible();
+          expect(status.queryByRole('button', retryComparison)).toBeNull();
+          expect(status.getByRole('button', checkIssuance)).toBeEnabled();
+          expect(verify).not.toHaveBeenCalled();
+          expect(action).not.toHaveBeenCalled();
+        },
+      );
 
       it('shows a revocation on a saved receipt even while the original policy still matches the fixture', async () => {
         action.mockResolvedValueOnce(simulated);

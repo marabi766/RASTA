@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
@@ -4954,6 +4954,192 @@ describe('saved renewal simulation against its source policy', () => {
         expectOnlyStatus(missing);
       },
     );
+
+    describe('comparing a recovered renewal with a saved renewal', () => {
+      async function compareSaved(): Promise<void> {
+        const button = await screen.findByRole('button', { name: /^مقایسه با رسید شمارهٔ ۲/ });
+        expect(screen.queryByRole('form', { name: 'مقایسهٔ دو رسید بازیابی‌شده' })).toBeNull();
+        fireEvent.click(button);
+      }
+
+      function expectPrivateReferences(container: HTMLElement): void {
+        expect(container).not.toHaveTextContent(/opaque-/);
+        for (const ref of [missing, reference, otherReference])
+          expect(container.innerHTML).not.toContain(ref);
+      }
+
+      function expectNoTerms(container: HTMLElement): void {
+        expect(screen.queryByRole('table', savedComparison)).toBeNull();
+        expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+        expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+        expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+        expectPrivateReferences(container);
+        expect(readPolicies).not.toHaveBeenCalled();
+      }
+
+      it.each([false, true])(
+        'rechecks both receipts without resolving the pending request (history %s)',
+        async (history) => {
+          const { container } = await openPendingLookup(history);
+          const original = { ...sessionStorage };
+          action
+            .mockResolvedValueOnce(otherReceipt)
+            .mockResolvedValueOnce(receipt)
+            .mockResolvedValueOnce({
+              ...otherReceipt,
+              window: { ...coverageWindow, validFrom: '2027-01-11T00:00:00.000Z' },
+              offer: { ...offer, premiumMinor: '9223372036854775807' },
+            });
+          submitReference(missing);
+          await compareSaved();
+          const table = within(await screen.findByRole('table', savedComparison));
+          expect(table.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+            'مورد',
+            'رسید بازیابی‌شده',
+            'رسید شمارهٔ ۲',
+          ]);
+          expect(
+            within(screen.getByRole('group', savedDifferences)).getByText(
+              'حق بیمهٔ رسید شمارهٔ ۲، ۱ ریال بیشتر از رسید بازیابی‌شده است.',
+            ),
+          ).toBeVisible();
+          expect(container).toHaveTextContent(
+            /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+          );
+          expect(container).toHaveTextContent('نتیجهٔ درخواست در انتظار هنوز مشخص نیست.');
+          expectPrivateReferences(container);
+          expect(screen.queryByText(issued)).toBeNull();
+          expect(screen.queryByRole('button', confirm)).toBeNull();
+          const retry = history ? historyStatus : status;
+          expect(screen.getByRole('button', retry)).toBeEnabled();
+          expect(readPolicies).not.toHaveBeenCalled();
+          expect({ ...sessionStorage }).toEqual(original);
+          fireEvent.click(screen.getByRole('button', { name: 'بستن مقایسهٔ رسیدها' }));
+          expectNoTerms(container);
+          expect({ ...sessionStorage }).toEqual(original);
+          expectOnlyStatus(pending, missing, missing, otherReference);
+          action.mockRejectedValueOnce(new Error('still pending'));
+          fireEvent.click(screen.getByRole('button', retry));
+          expect(await screen.findByRole('button', earlier)).toBeVisible();
+          expect({ ...sessionStorage }).toEqual(original);
+          expectOnlyStatus(pending, missing, missing, otherReference, pending);
+        },
+      );
+
+      it('excludes the recovered reference itself without renumbering the saved list', async () => {
+        const { container } = render(recoveryView(true));
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(otherReceipt);
+        findReceipt(reference);
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('button', { name: /^مقایسه با رسید شمارهٔ ۱/ })).toBeNull();
+        await compareSaved();
+        expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+        expectPrivateReferences(container);
+        expect(sessionStorage.getItem(pendingSlot)).toBeNull();
+        expectOnlyStatus(reference, reference, otherReference);
+      });
+
+      it('withholds a saved receipt belonging to another source policy', async () => {
+        sessionStorage.setItem('rasta:insurance:other:receipt', otherReference);
+        const original = { ...sessionStorage };
+        const { container } = render(recoveryView(true));
+        action.mockImplementation(
+          jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
+        );
+        const csrf = jest
+          .mocked(verifyCsrf)
+          .mockClear()
+          .mockReturnValueOnce({ ok: true })
+          .mockReturnValueOnce({ ok: true })
+          .mockReturnValueOnce({ ok: true });
+        const check = jest
+          .mocked(confirmInsuranceSimulation)
+          .mockClear()
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(undefined);
+        findReceipt(missing);
+        await compareSaved();
+        expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+        expect(csrf).toHaveBeenCalledTimes(3);
+        expect(check.mock.calls.map(([, ...args]) => args)).toEqual(
+          [missing, missing, otherReference].map((ref) => [
+            review.assetId,
+            source.id,
+            ref,
+            'RENEWAL_STATUS',
+          ]),
+        );
+        expectNoTerms(container);
+        expect({ ...sessionStorage }).toEqual(original);
+        expectOnlyStatus(missing, missing, otherReference);
+      });
+
+      it('stops before reading the saved receipt if the recovered status becomes unavailable', async () => {
+        const { container } = await openPendingLookup(true);
+        action.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+        submitReference(missing);
+        await compareSaved();
+        expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+        expectNoTerms(container);
+        expect(screen.getByRole('button', historyStatus)).toBeEnabled();
+        expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+        expectOnlyStatus(pending, missing, missing);
+      });
+
+      it.each([
+        { ...coverageWindow, validFrom: shiftedWindow.validFrom },
+        { ...coverageWindow, validTo: shiftedWindow.validTo },
+        { ...coverageWindow, coverage: otherCoverage },
+      ])('withholds a different renewal window (case %#)', async (window) => {
+        const { container } = render(recoveryView(true));
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce({ ...otherReceipt, window });
+        findReceipt(missing);
+        await compareSaved();
+        expect(
+          await screen.findByText(/نوع و دورهٔ پوشش باید با رسید بازیابی‌شده یکسان باشد/),
+        ).toBeVisible();
+        expectNoTerms(container);
+        expectOnlyStatus(missing, missing, otherReference);
+      });
+
+      it.each([
+        { csrfToken: 'changed-session' },
+        { assetId: 'AST-OTHER' },
+        { renewalPolicyId: other.id },
+      ])(
+        'drops a late comparison when the session, asset or source changes (case %#)',
+        async (change) => {
+          const { container, rerender } = await openPendingLookup(true);
+          action.mockResolvedValueOnce(receipt).mockResolvedValueOnce(receipt);
+          const finish = delayReceipt(otherReceipt);
+          submitReference(missing);
+          await compareSaved();
+          await waitFor(() => expect(action).toHaveBeenCalledTimes(4));
+          rerender(
+            <HistoryReceipt
+              allowPending
+              review={{ ...review, renewalPolicyId: source.id, ...change }}
+              recoveryKey="renewal"
+              policyNumber={source.policyNumber}
+              renewalHref={renewalHref}
+              samples={samples}
+            />,
+          );
+          await act(async () => finish());
+          expectNoTerms(container);
+          expect(screen.getByRole('button', historyStatus)).toBeEnabled();
+          expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+          expectOnlyStatus(pending, missing, missing, otherReference);
+        },
+      );
+    });
 
     it('recovers the absent receipt read-only and returns to the saved list', async () => {
       action.mockResolvedValueOnce(receipt);

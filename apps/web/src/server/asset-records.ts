@@ -207,6 +207,8 @@ const verificationSchema = z
   })
   .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
 
+export type PolicyComparisonResult = z.infer<typeof verificationSchema>['result'];
+
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const policyIssuance = z.strictObject({
   source: z.literal('OFFLINE'),

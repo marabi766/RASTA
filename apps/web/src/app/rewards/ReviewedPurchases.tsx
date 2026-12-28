@@ -52,6 +52,27 @@ export function AppliedReversal({
   );
 }
 
+export function RefundPoints({
+  totals,
+  lines,
+}: Pick<Extract<Lookup, { kind: 'found' }>, 'totals' | 'lines'>): React.JSX.Element {
+  return (
+    <>
+      <PointTotals totals={totals} perGrant />
+      {lines.length > 1 && (
+        <ol className="space-y-3">
+          {lines.map((line, index) => (
+            <li key={index} className="space-y-1">
+              <strong>پاداش {toPersianDigits(String(index + 1))}</strong>
+              <PointTotals totals={line} perGrant />
+            </li>
+          ))}
+        </ol>
+      )}
+    </>
+  );
+}
+
 function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
   if (result.kind !== 'found' && result.kind !== 'unposted') {
     return (
@@ -74,17 +95,7 @@ function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
             این جمع همهٔ برگشت‌های این خرید را پوشش می‌دهد. هر کسر ثبت‌شده فقط یک بار در آن حساب
             می‌شود.
           </p>
-          <PointTotals totals={result.totals} perGrant />
-          {result.lines.length > 1 && (
-            <ol className="space-y-3">
-              {result.lines.map((line, index) => (
-                <li key={index} className="space-y-1">
-                  <strong>پاداش {toPersianDigits(String(index + 1))}</strong>
-                  <PointTotals totals={line} perGrant />
-                </li>
-              ))}
-            </ol>
-          )}
+          <RefundPoints totals={result.totals} lines={result.lines} />
         </>
       )}
     </div>

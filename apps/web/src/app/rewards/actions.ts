@@ -8,8 +8,10 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
   fetchMyIssuanceRevocations,
+  readPostedRefund,
   readPurchaseHistory,
   readUnpostedRefund,
+  type PostedRefundResult,
   type UnpostedRefundResult,
   type HistoryReadFailure,
   type PurchaseHistoryResult,
@@ -69,10 +71,15 @@ function boundLookupForm(session: WebSession, form: FormData): boolean {
 
 export type UnpostedRefundActionResult =
   UnpostedRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
+export type PostedRefundActionResult =
+  PostedRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
 const refundFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'refundRef']);
 
-export async function submitUnpostedRefund(form: FormData): Promise<UnpostedRefundActionResult> {
+async function submitRefund<T>(
+  form: FormData,
+  read: (session: WebSession, reference: string) => Promise<T>,
+): Promise<T | { kind: 'forbidden' } | { kind: 'REFUSED'; reason: SessionRefusal }> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
@@ -83,7 +90,15 @@ export async function submitUnpostedRefund(form: FormData): Promise<UnpostedRefu
     Array.from(form.keys()).some((field) => !refundFields.has(field))
   )
     return { kind: 'forbidden' };
-  return readUnpostedRefund(session, references[0]);
+  return read(session, references[0]);
+}
+
+export async function submitUnpostedRefund(form: FormData): Promise<UnpostedRefundActionResult> {
+  return submitRefund(form, readUnpostedRefund);
+}
+
+export async function submitPostedRefund(form: FormData): Promise<PostedRefundActionResult> {
+  return submitRefund(form, readPostedRefund);
 }
 
 export type PurchaseReversalLookupActionResult =

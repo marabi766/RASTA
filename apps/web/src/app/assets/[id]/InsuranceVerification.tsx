@@ -16,6 +16,7 @@ import { policyCoverageLabel } from '@/lib/labels';
 import type {
   InsurancePolicySummary,
   InsuranceReviewForm,
+  PolicyComparisonResult,
   PolicyIssuanceStatus,
 } from '@/server/asset-records';
 import { Button, Identifier, IsolatedText } from '@/ui';
@@ -30,10 +31,13 @@ import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
 export type ReceiptRefresh = Refresh & {
-  evidence?: { issuance: PolicyIssuanceStatus; comparison: string };
+  evidence?: {
+    issuance: PolicyIssuanceStatus;
+    comparisonResult: PolicyComparisonResult;
+    comparison: string;
+  };
 };
 export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
-type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
 type CheckMode = 'full' | 'comparison';
 type CheckRequest = { scope: Refresh; mode: CheckMode };
@@ -87,7 +91,7 @@ function nextPolicyState(
   };
 }
 
-function fixtureResult(state: State | undefined): FixtureResult | undefined {
+function fixtureResult(state: State | undefined): PolicyComparisonResult | undefined {
   const check = lastCheck(state);
   if (!check) return undefined;
   return check.kind === 'CHECKED' ? check.result : 'UNAVAILABLE';
@@ -473,8 +477,6 @@ export function MatchedPolicyVerification({
 }
 
 const receiptIssuanceLabel = 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی';
-// The initial receipt carries only the localized comparisonMessage. Subsequent
-// reads use the typed fixture result, independently of the displayed message.
 const fixtureUnavailableMessage = 'اطلاعات نمونه در دسترس نیست.';
 
 function ReceiptComparison({ children }: { children: ReactNode }): ReactNode {
@@ -525,12 +527,7 @@ export function RenewalPolicyVerification({
         />
         <div className="flex flex-col gap-2 border-t border-border pt-2">
           <ReceiptComparison>
-            <FixtureStatus
-              refresh={refresh}
-              initial={evidence.comparison}
-              allowRetry={false}
-              receiptIssuance={evidence.issuance}
-            />
+            <FixtureStatus refresh={refresh} initial={evidence.comparison} allowRetry={false} />
           </ReceiptComparison>
         </div>
       </div>
@@ -550,24 +547,22 @@ export function FixtureStatus({
   initial,
   allowRetry = true,
   renewalReceipt,
-  receiptIssuance,
 }: {
   allowRetry?: boolean;
   renewalReceipt?: 'fixture' | 'issuance';
-  receiptIssuance?: PolicyIssuanceStatus;
-  refresh: Refresh;
+  refresh: ReceiptRefresh;
   initial: string;
 }): ReactNode {
   const context = useContext(Verification);
   const policy = policyState(context?.states, refresh);
   const state = policy?.fixture;
   const result = fixtureResult(state);
-  const issuance = issuanceResult(receiptIssuance ?? 'UNAVAILABLE', policy?.issuance);
+  const { evidence } = refresh;
+  const issuance = issuanceResult(evidence?.issuance ?? 'UNAVAILABLE', policy?.issuance);
   const retryComparison =
-    issuance !== 'UNAVAILABLE' &&
-    (result ? result === 'UNAVAILABLE' : initial === fixtureUnavailableMessage);
+    issuance !== 'UNAVAILABLE' && (result ?? evidence?.comparisonResult) === 'UNAVAILABLE';
   const checksIssuance = renewalReceipt === 'issuance';
-  const separateComparison = receiptIssuance !== undefined || checksIssuance;
+  const separateComparison = evidence !== undefined;
   const resolved =
     (result === 'MATCH' || result === 'MISMATCH') &&
     (!checksIssuance || issuance !== 'UNAVAILABLE');

@@ -5,17 +5,26 @@ import { useActionState, useState } from 'react';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { isRedirect, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { RfqCloseFields, RfqCloseState } from '@/server/rfq-close';
+import type { RfqCloseFields } from '@/server/rfq-close';
 import { Alert, Button, ButtonLink } from '@/ui';
 
-import { checkRfqClose, submitRfqClose, type CloseCheck } from './close-actions';
+import { checkRfqClose, submitRfqClose, type CloseCheck, type CloseReceipt } from './close-actions';
 
 const MISSING_CORRELATION_ID = '-';
 
-async function submit(previous: RfqCloseState | null, form: FormData): Promise<RfqCloseState> {
+async function submit(previous: CloseReceipt | null, form: FormData): Promise<CloseReceipt> {
   if (previous) return previous;
   try {
-    return await submitRfqClose(previous, form);
+    const receipt = await submitRfqClose(previous, form, 'document');
+    if (receipt.kind === 'CLOSED') {
+      // Load the confirmed state in a fresh GET. Never replay the close to recover a view.
+      try {
+        window.location.replace(receipt.detailHref);
+      } catch {
+        // Keep the receipt and its explicit link if navigation is blocked.
+      }
+    }
+    return receipt;
   } catch (error) {
     if (isRedirect(error)) throw error;
     return { kind: 'UNCONFIRMED', correlationId: MISSING_CORRELATION_ID };
@@ -55,6 +64,13 @@ function CloseAttempt({
 }): React.JSX.Element {
   const [state, action, pending] = useActionState(submit, null);
   const [check, readStatus, checking] = useActionState(recheck, null);
+  if (state?.kind === 'CLOSED')
+    return (
+      <div className="flex flex-col gap-3" dir="rtl">
+        <p role="status">بستن استعلام تأیید شد.</p>
+        <ButtonLink href={state.detailHref}>مشاهدهٔ استعلام</ButtonLink>
+      </div>
+    );
   const uncertain = state?.kind === 'UNCONFIRMED';
   return (
     <form action={uncertain ? readStatus : action} dir="rtl" className="flex flex-col gap-4">

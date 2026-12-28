@@ -19,7 +19,7 @@ import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } fro
 import { policyCoverageLabel } from '@/lib/labels';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { InsurancePolicySummary, InsuranceReviewForm } from '@/server/asset-records';
+import type { InsuranceReviewForm } from '@/server/asset-records';
 import {
   Alert,
   Button,
@@ -33,6 +33,7 @@ import {
   MatchedPolicyVerification,
   RenewalPolicyVerification,
   VerificationProvider,
+  type ReceiptRefresh,
   type ReceiptScope,
 } from './InsuranceVerification';
 import {
@@ -302,6 +303,7 @@ type LocalState =
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string; statusRetry?: boolean }
   | { kind: 'RENEWAL_CHANGED'; reference: string }
+  | { kind: 'RENEWAL_WINDOW_MISMATCH' }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
 
 type RefusalReason = Extract<InsuranceReviewState, { kind: 'REFUSED' }>['reason'];
@@ -316,6 +318,8 @@ const STATUS_GUIDANCE: Record<RefusalReason, string> = {
 
 function reviewMessage(state: LocalState): string | null {
   switch (state.kind) {
+    case 'RENEWAL_WINDOW_MISMATCH':
+      return 'برای مقایسه، نوع و دورهٔ پوشش باید با رسید بازیابی‌شده یکسان باشد.';
     case 'STORAGE_FAILED':
       return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید. سپس پیشنهاد را دوباره بررسی کنید.';
     case 'RECOVERY_FAILED':
@@ -370,7 +374,7 @@ type ActivePolicy = {
 type ReviewProps = {
   canRecoverWithoutQuotes?: boolean;
   comparisonRetryHref?: string | undefined;
-  refresh?: InsurancePolicySummary['verificationRefresh'];
+  refresh?: ReceiptRefresh | undefined;
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
   renewalHref?: string | undefined;
@@ -1891,6 +1895,13 @@ async function compareReceipts(
   return partial ?? { kind: 'PAIR_RETRY', references };
 }
 
+function sameReceiptWindow(first: SavedReceipt, second: SavedReceipt): boolean {
+  return (
+    first.window.coverage === second.window.coverage &&
+    coverageDateChange(first.window, second.window) === null
+  );
+}
+
 function SavedReceiptComparison({
   pair,
   receiptLabel,
@@ -1904,9 +1915,7 @@ function SavedReceiptComparison({
 }): ReactElement {
   const caption = 'مقایسهٔ دو رسید شبیه‌سازی';
   const [first, second] = pair.receipts;
-  const comparable =
-    first.window.coverage === second.window.coverage &&
-    coverageDateChange(first.window, second.window) === null;
+  const comparable = sameReceiptWindow(first, second);
   function difference(label: string, field: 'premiumMinor' | 'deductibleMinor'): string {
     const delta = BigInt(second.offer[field]) - BigInt(first.offer[field]);
     if (delta === 0n) return `${label} دو رسید برابر است.`;
@@ -2317,9 +2326,9 @@ function ReadOnlyReceiptList({
 }): ReactElement {
   const isActive = useReceiptScopeActive();
   const renewal = review.renewalPolicyId !== null;
-  // The checked sale is a comparison candidate only for this view. The storage
+  // The checked receipt is a comparison candidate only for this view. The storage
   // snapshot must still match the original saved list and pending request exactly.
-  const recoveredReference = renewal ? undefined : recovered?.reference;
+  const recoveredReference = recovered?.reference;
   const secondInput = useRef<HTMLInputElement>(null);
   const [secondError, setSecondError] = useState('');
   function secondReferenceError(reference: string): string {
@@ -2338,6 +2347,7 @@ function ReadOnlyReceiptList({
       async function read(reference: string, pair?: ReceiptPair): Promise<LocalState | null> {
         // A second manual reference is valid only in this recovered sale's pair.
         const secondSale =
+          !renewal &&
           recoveredReference &&
           pair?.[0] === recoveredReference &&
           pair[1] === reference &&
@@ -2349,6 +2359,15 @@ function ReadOnlyReceiptList({
         if (!current()) return null;
         if (!result || canRetryReceipt(result, reference))
           return { kind: 'RECEIPT_RETRY', reference, statusRetry: true };
+        // The status action binds each reference to this asset and source policy.
+        // Both fresh results must also match the window the user recovered.
+        if (
+          renewal &&
+          recovered &&
+          result.kind === 'SIMULATED' &&
+          !sameReceiptWindow(recovered.receipt, result)
+        )
+          return { kind: 'RENEWAL_WINDOW_MISMATCH' };
         if (result.kind === 'SIMULATED' || result.kind === 'REFUSED') return result;
         if (isTransientStatus(result)) return { kind: 'RECEIPT_RETRY', reference };
         return { kind: 'RECEIPT_UNAVAILABLE' };
@@ -2366,7 +2385,7 @@ function ReadOnlyReceiptList({
   const single = !busy && lookup?.kind === 'SINGLE' ? lookup : null;
   const result = single?.result;
   const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
-  const candidates = !recovered || (opened && !renewal) ? references : [];
+  const candidates = !recovered || opened ? references : [];
   const titlePrefix = renewal
     ? 'مشاهدهٔ رسید قبلی تمدید شمارهٔ '
     : 'مشاهدهٔ رسید قبلی خرید بیمهٔ جدید شمارهٔ ';
@@ -2383,7 +2402,7 @@ function ReadOnlyReceiptList({
             : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
         </p>
       )}
-      {recoveredReference && opened === recoveredReference && (
+      {!renewal && recoveredReference && opened === recoveredReference && (
         <form
           className="flex flex-col items-start gap-2"
           aria-label="مقایسهٔ دو رسید بازیابی‌شده"
@@ -2410,12 +2429,15 @@ function ReadOnlyReceiptList({
           </Button>
         </form>
       )}
-      {recovered && candidates.length > 0 && (
+      {recovered && candidates.some((reference) => reference !== opened) && (
         <p className="text-sm">
-          برای مقایسه با رسید بازیابی‌شده، یک رسید ذخیره‌شده را انتخاب کنید.
+          {renewal
+            ? 'برای مقایسه با رسید بازیابی‌شده، رسید ذخیره‌شدهٔ همین بیمه‌نامه و دورهٔ تمدید را انتخاب کنید.'
+            : 'برای مقایسه با رسید بازیابی‌شده، یک رسید ذخیره‌شده را انتخاب کنید.'}
         </p>
       )}
       {candidates.map((reference, index) => {
+        if (recovered && reference === opened) return null;
         const number = toPersianDigits(String(index + 1));
         const title = titlePrefix + number;
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
@@ -2483,7 +2505,7 @@ function ReadOnlyReceiptList({
         </>
       ) : result ? (
         <Alert tone="info">
-          {result.kind === 'REFUSED'
+          {result.kind === 'REFUSED' || result.kind === 'RENEWAL_WINDOW_MISMATCH'
             ? reviewMessage(result)
             : result.kind === 'RECEIPT_RETRY'
               ? RECEIPT_RETRY_MESSAGE
@@ -2751,7 +2773,7 @@ function KnownReceipt({
 type HistoryProps = {
   allowPending: boolean;
   emptyMessage?: string;
-  refresh?: InsurancePolicySummary['verificationRefresh'];
+  refresh?: ReceiptRefresh | undefined;
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
