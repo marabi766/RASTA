@@ -14,7 +14,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
-import { supplierDirectoryParams } from '../supplier-directory';
+import { supplierDirectoryHref } from '../supplier-directory';
 import { supplierComparison, supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { actingScope } from '@/server/session-organization';
@@ -82,9 +82,7 @@ export default async function SupplierPage({
         { bindPath: true },
       )
     : undefined;
-  const directoryHref = canReturn
-    ? contextHref(context, '/suppliers', supplierDirectoryParams(query))
-    : '/suppliers';
+  const directoryHref = canReturn ? supplierDirectoryHref(context, query) : '/suppliers';
 
   return (
     <AppShell

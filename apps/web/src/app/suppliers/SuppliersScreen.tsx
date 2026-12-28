@@ -20,14 +20,14 @@ import {
   type SupplierCapability,
   type SupplierStatus,
 } from '@/lib/supplier-fields';
-import type {
-  SupplierListQuery,
-  SupplierPage,
-  SupplierSummary,
-  ReadResult,
-} from '@/server/suppliers';
+import type { SupplierPage, SupplierSummary, ReadResult } from '@/server/suppliers';
 import { contextHref, type InContext } from '@/lib/page-context';
-import { isSupplierCursor, supplierDirectoryParams } from './supplier-directory';
+import {
+  supplierDirectoryHref,
+  supplierDirectoryNavigation,
+  supplierDirectoryParams,
+  type SupplierDirectoryQuery,
+} from './supplier-directory';
 import { supplierRecordHref, type SupplierRecordScope } from './supplier-record-link';
 
 const HTTP_SERVER_ERROR_MIN = 500;
@@ -49,7 +49,7 @@ const HTTP_SERVER_ERROR_MIN = 500;
 
 export interface SuppliersScreenProps {
   readonly result: ReadResult<SupplierPage>;
-  readonly query: InContext<SupplierListQuery>;
+  readonly query: InContext<SupplierDirectoryQuery>;
   /**
    * The organization this session acts for: its own row is marked, because the
    * API has no "my supplier" lookup and this is the only way to find it.
@@ -60,25 +60,22 @@ export interface SuppliersScreenProps {
   readonly register?: ReactNode;
 }
 
-function hrefWith(
-  query: InContext<SupplierListQuery>,
-  changes: Partial<SupplierListQuery>,
+function firstPageHref(
+  { context, status, capability }: InContext<SupplierDirectoryQuery>,
+  changes: Pick<SupplierDirectoryQuery, 'status' | 'capability'> = {},
 ): string {
-  return contextHref(
-    query.context,
-    '/suppliers',
-    supplierDirectoryParams({ ...query, ...changes }),
-  );
+  return supplierDirectoryHref(context, { status, capability, ...changes });
 }
 
-function StatusFilter({ query }: { query: InContext<SupplierListQuery> }) {
+function StatusFilter({ query }: { query: InContext<SupplierDirectoryQuery> }) {
   const items: readonly (SupplierStatus | undefined)[] = [undefined, ...SUPPLIER_STATUSES];
   return (
     <nav aria-label="وضعیت تأمین‌کننده" className="flex flex-wrap gap-2">
       {items.map((status) => (
         <Link
           key={status ?? 'ALL'}
-          href={hrefWith(query, { status, cursor: undefined })}
+          href={firstPageHref(query, { status })}
+          referrerPolicy="no-referrer"
           aria-current={status === query.status ? 'page' : undefined}
           className={
             status === query.status
@@ -93,14 +90,15 @@ function StatusFilter({ query }: { query: InContext<SupplierListQuery> }) {
   );
 }
 
-function CapabilityFilter({ query }: { query: InContext<SupplierListQuery> }) {
+function CapabilityFilter({ query }: { query: InContext<SupplierDirectoryQuery> }) {
   const items: readonly (SupplierCapability | undefined)[] = [undefined, ...SUPPLIER_CAPABILITIES];
   return (
     <nav aria-label="دسته‌ی تأمین‌کننده" className="flex flex-wrap gap-2">
       {items.map((capability) => (
         <Link
           key={capability ?? 'ALL'}
-          href={hrefWith(query, { capability, cursor: undefined })}
+          href={firstPageHref(query, { capability })}
+          referrerPolicy="no-referrer"
           aria-current={capability === query.capability ? 'page' : undefined}
           className={
             capability === query.capability
@@ -124,7 +122,7 @@ function SupplierRow({
   supplier: SupplierSummary;
   own: boolean;
   supplierScope?: SupplierRecordScope;
-  query: InContext<SupplierListQuery>;
+  query: InContext<SupplierDirectoryQuery>;
 }) {
   const path = supplierRecordHref(supplierScope, supplier);
   return (
@@ -135,6 +133,7 @@ function SupplierRow({
             href={contextHref(query.context, path, supplierDirectoryParams(query), {
               bindPath: true,
             })}
+            referrerPolicy="no-referrer"
             className="font-medium underline"
           >
             {supplier.displayName}
@@ -221,7 +220,11 @@ function SuppliersBody({
           correlationId={result.correlationId}
         />
         {canRetry ? (
-          <ButtonLink href={hrefWith(query, {})} tone="secondary" referrerPolicy="no-referrer">
+          <ButtonLink
+            href={supplierDirectoryHref(query.context, query)}
+            tone="secondary"
+            referrerPolicy="no-referrer"
+          >
             تلاش دوباره برای دریافت فهرست تأمین‌کنندگان
           </ButtonLink>
         ) : null}
@@ -230,19 +233,16 @@ function SuppliersBody({
   }
 
   const page = result.data;
-  const nextCursor =
-    page.hasMore && isSupplierCursor(page.nextCursor) && page.nextCursor !== query.cursor
-      ? page.nextCursor
-      : undefined;
+  const { previousHref, nextHref, firstOnly } = supplierDirectoryNavigation(query, page);
 
   return (
     <Section headingId="suppliers" title="تأمین‌کنندگان">
-      {page.items.length === 0 && (query.cursor || nextCursor) ? (
+      {page.items.length === 0 && (query.cursor || nextHref) ? (
         <EmptyState
           title="در این صفحه تأمین‌کننده‌ای نیست"
           action={
             query.cursor ? (
-              <ButtonLink href={hrefWith(query, { cursor: undefined })} tone="secondary">
+              <ButtonLink href={firstPageHref(query)} tone="secondary" referrerPolicy="no-referrer">
                 بازگشت به صفحهٔ اول
               </ButtonLink>
             ) : undefined
@@ -285,12 +285,19 @@ function SuppliersBody({
         </>
       )}
 
-      {nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink href={hrefWith(query, { cursor: nextCursor })} tone="secondary">
-            صفحه‌ی بعد
-          </ButtonLink>
-        </div>
+      {previousHref || nextHref ? (
+        <nav aria-label="صفحه‌بندی تأمین‌کنندگان" dir="rtl" className="mt-4 flex flex-wrap gap-2">
+          {previousHref ? (
+            <ButtonLink href={previousHref} tone="secondary" referrerPolicy="no-referrer">
+              {firstOnly ? 'بازگشت به صفحهٔ اول' : 'صفحهٔ قبل'}
+            </ButtonLink>
+          ) : null}
+          {nextHref ? (
+            <ButtonLink href={nextHref} tone="secondary" referrerPolicy="no-referrer">
+              صفحه‌ی بعد
+            </ButtonLink>
+          ) : null}
+        </nav>
       ) : null}
     </Section>
   );
