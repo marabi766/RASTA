@@ -23,6 +23,7 @@ import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import {
   submitPolicyVerification,
   submitPolicyVerifications,
+  type ReceiptPolicyMatch,
   type VerificationState,
 } from './insurance-actions';
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
@@ -350,27 +351,65 @@ export function IssuanceStatus({
   initial,
   refresh,
   label = 'بررسی دوبارهٔ صدور و نمونه',
+  refusalMessage,
 }: {
   initial: PolicyIssuanceStatus;
   refresh: Refresh;
-  label?: string;
+  label?: ReactNode;
+  refusalMessage?: string;
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
   return (
     <span dir="rtl" className="flex flex-col items-start gap-2">
       <IssuanceEvidence initial={initial} state={state} />
+      {state?.kind === 'REFUSED' && refusalMessage && <span role="alert">{refusalMessage}</span>}
       {context && state?.kind !== 'REFUSED' && (
         <Button
           type="button"
           tone="secondary"
           disabled={state?.kind === 'PENDING'}
+          aria-busy={state?.kind === 'PENDING'}
           onClick={() => void context.check([refresh])}
         >
           {label}
         </Button>
       )}
     </span>
+  );
+}
+
+export function MatchedPolicyVerification({
+  review,
+  policy,
+}: {
+  review: ReceiptScope;
+  policy: ReceiptPolicyMatch;
+}): ReactNode {
+  const refresh = policy.verificationRefresh;
+  if (!refresh) return <p>{issuanceText[policy.issuance]}</p>;
+  if (
+    !review.assetId ||
+    !review.csrfToken ||
+    !refresh.token ||
+    !refresh.policyId ||
+    refresh.assetId !== review.assetId ||
+    refresh.csrfToken !== review.csrfToken ||
+    refresh.policyId === review.renewalPolicyId
+  ) {
+    return <p>{issuanceText.UNAVAILABLE}</p>;
+  }
+  return (
+    <IssuanceStatus
+      initial={policy.issuance}
+      refresh={refresh}
+      refusalMessage="بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید."
+      label={
+        <>
+          بررسی دوبارهٔ صدور بیمه‌نامهٔ <Identifier>{policy.policyNumber}</Identifier>
+        </>
+      }
+    />
   );
 }
 

@@ -29,8 +29,9 @@ import {
   controlClassName,
 } from '@/ui';
 import {
-  issuanceText,
+  MatchedPolicyVerification,
   RenewalPolicyVerification,
+  VerificationProvider,
   type ReceiptScope,
 } from './InsuranceVerification';
 import {
@@ -1690,7 +1691,7 @@ function ReceiptPolicyLookup({
           کنید.
         </Alert>
       ) : result?.kind === 'POLICIES' ? (
-        <>
+        <VerificationProvider>
           {result.policies.length === 0 ? (
             <p>
               در سوابق قابل بررسی برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا
@@ -1719,7 +1720,7 @@ function ReceiptPolicyLookup({
                       </p>
                     )}
                     <p>وضعیت ثبت‌شده در سامانه «{recordStatus[policy.status]}»</p>
-                    <p>{issuanceText[policy.issuance]}</p>
+                    <MatchedPolicyVerification review={review} policy={policy} />
                   </li>
                 ))}
               </ul>
@@ -1728,7 +1729,7 @@ function ReceiptPolicyLookup({
           <a className="underline underline-offset-4" href={result.historyHref}>
             مشاهدهٔ همهٔ سوابق بیمهٔ این دارایی
           </a>
-        </>
+        </VerificationProvider>
       ) : null}
     </div>
   );

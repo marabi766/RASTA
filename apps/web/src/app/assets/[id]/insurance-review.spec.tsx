@@ -203,6 +203,14 @@ const match = {
   message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
 } as const;
 const verifyPolicy = jest.mocked(submitPolicyVerification);
+const matchedPolicy = {
+  ...foundPolicy,
+  issuance: 'UNAVAILABLE',
+  verificationRefresh: policyRefresh,
+} as const;
+const checkMatch = { name: 'بررسی دوبارهٔ صدور بیمه‌نامهٔ POL-15' };
+const issued = 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.';
+const unavailableIssuance = 'مدرک معتبری برای بررسی صدور در دسترس نیست.';
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
 const confirm = { name: /^تأیید شبیه‌سازی/ };
 const adjust = { name: /^تنظیم سقف‌ها برای پیشنهاد/ };
@@ -233,6 +241,107 @@ describe('new sale after losing the tab receipt', () => {
     offer: { ...offer, premiumMinor: '9223372036854775806' },
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+
+  async function openMatches(policies: InsuranceActions.ReceiptPolicyMatch[]): Promise<void> {
+    recovery.mockResolvedValueOnce(receipt);
+    readPolicies.mockResolvedValueOnce({ ...foundPolicies, policies });
+    render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+    fireEvent.click(await screen.findByRole('button', lookup));
+    fireEvent.click(await screen.findByRole('button', policyLookup));
+    await screen.findByRole('link', policyHistory);
+  }
+
+  it('checks two receipt matches independently even when the second reply arrives first', async () => {
+    let finish!: (value: InsuranceActions.VerificationState) => void;
+    verifyPolicy
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ ...match, issuance: 'REVOKED' });
+    const secondRefresh = { ...policyRefresh, policyId: 'INS-OTHER', token: 'signed-second-view' };
+    await openMatches([
+      matchedPolicy,
+      {
+        ...matchedPolicy,
+        policyNumber: 'POL-16',
+        href: '/assets/current#policy-def',
+        period: {
+          kind: 'FORM_DATES',
+          validFrom: '2027-01-10T20:30:00Z',
+          validTo: '2028-01-10T20:30:00Z',
+        },
+        verificationRefresh: secondRefresh,
+      },
+    ]);
+    expect(screen.getAllByText(unavailableIssuance)).toHaveLength(2);
+    expect(
+      screen.getAllByText(/این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند/),
+    ).toHaveLength(2);
+    expect(verifyPolicy).not.toHaveBeenCalled();
+    const first = screen.getByRole('button', checkMatch);
+    const second = screen.getByRole('button', { name: 'بررسی دوبارهٔ صدور بیمه‌نامهٔ POL-16' });
+    const revoked = 'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.';
+    fireEvent.click(first);
+    expect(first).toBeDisabled();
+    fireEvent.click(first);
+    expect(verifyPolicy).toHaveBeenCalledTimes(1);
+    fireEvent.click(second);
+    expect(await within(second.closest('li')!).findByText(revoked)).toBeVisible();
+    expect(first).toBeDisabled();
+    await act(async () => finish({ ...match, issuance: 'ISSUED' }));
+    expect(within(first.closest('li')!).getByText(issued)).toBeVisible();
+    expect(within(second.closest('li')!).getByText(revoked)).toBeVisible();
+    expect(
+      verifyPolicy.mock.calls.map(([asset, id, token, form]) => [
+        asset,
+        id,
+        token,
+        ...form.entries(),
+      ]),
+    ).toEqual(
+      [policyRefresh, secondRefresh].map((binding) => [
+        binding.assetId,
+        binding.policyId,
+        binding.token,
+        [CSRF_FIELD, binding.csrfToken],
+      ]),
+    );
+    expect(screen.queryByText(match.message)).toBeNull();
+    expect(document.body.innerHTML).not.toContain(policyRefresh.token);
+    expect(sessionStorage.length).toBe(0);
+    expect(readPolicies).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('drops stale issuance, retries an outage and never infers issuance from a fixture match', async () => {
+    verifyPolicy
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+      .mockResolvedValueOnce({ ...match, issuance: 'ISSUED' })
+      .mockResolvedValueOnce(match)
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+    await openMatches([{ ...matchedPolicy, issuance: 'ISSUED' }]);
+    const check = screen.getByRole('button', checkMatch);
+    expect(screen.getByText(issued)).toBeVisible();
+    fireEvent.click(check);
+    expect(screen.queryByText(issued)).toBeNull();
+    expect(await screen.findByText(unavailableIssuance)).toBeVisible();
+    fireEvent.click(check);
+    expect(await screen.findByText(issued)).toBeVisible();
+    fireEvent.click(check);
+    expect(await screen.findByText(unavailableIssuance)).toBeVisible();
+    expect(screen.queryByText(issued)).toBeNull();
+    fireEvent.click(check);
+    expect(
+      await screen.findByText('بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید.'),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', checkMatch)).toBeNull();
+    expect(screen.getByRole('heading', heading)).toBeVisible();
+    expect(readPolicies).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it('rechecks independent evidence from a recovered receipt without keeping stale links or dispatching', async () => {
     recovery.mockResolvedValueOnce(receipt);
@@ -5374,8 +5483,6 @@ describe('saved renewal simulation against its source policy', () => {
     );
   }
 
-  const issued = 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.';
-  const unavailableIssuance = 'مدرک معتبری برای بررسی صدور در دسترس نیست.';
   const retryPolicy = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
 
   it.each([
@@ -5500,6 +5607,73 @@ describe('saved renewal simulation against its source policy', () => {
       </VerificationProvider>
     );
   }
+
+  it.each([{ assetId: 'AST-OTHER' }, { policyId: 'INS-OTHER' }, { csrfToken: 'another-session' }])(
+    'ignores a late match recheck after the renewal scope changes by %o',
+    async (change) => {
+      sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+      action.mockResolvedValue(receipt);
+      const next = { ...sourceRefresh, ...change };
+      for (const { assetId, csrfToken } of [sourceRefresh, next]) {
+        readPolicies.mockResolvedValueOnce({
+          ...foundPolicies,
+          policies: [
+            { ...matchedPolicy, verificationRefresh: { ...policyRefresh, assetId, csrfToken } },
+          ],
+        });
+      }
+      let finish!: (value: InsuranceActions.VerificationState) => void;
+      verifyPolicy.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const view = render(pairHistory(sourceRefresh));
+      await openRenewalPair();
+      const first = within(await screen.findByRole('group', firstPeriod));
+      fireEvent.click(first.getByRole('button', policyLookup));
+      const check = await first.findByRole('button', checkMatch);
+      fireEvent.click(check);
+      expect(check).toBeDisabled();
+      view.rerender(pairHistory(next));
+      expect(screen.queryByRole('button', checkMatch)).toBeNull();
+      await openRenewalPair();
+      const reopened = within(await screen.findByRole('group', firstPeriod));
+      fireEvent.click(reopened.getByRole('button', policyLookup));
+      expect(await reopened.findByRole('button', checkMatch)).toBeEnabled();
+      await act(async () => finish({ ...match, issuance: 'ISSUED' }));
+      expect(reopened.getByText(unavailableIssuance)).toBeVisible();
+      expect(screen.queryByText(issued)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('withholds rechecks and evidence for a foreign match or the renewal source', async () => {
+    sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+    action.mockResolvedValue(receipt);
+    readPolicies.mockResolvedValueOnce({
+      ...foundPolicies,
+      policies: [
+        sourceRefresh,
+        { ...policyRefresh, assetId: 'AST-OTHER' },
+        { ...policyRefresh, csrfToken: 'other' },
+        { ...policyRefresh, token: '' },
+      ].map((verificationRefresh, index) => ({
+        ...foundPolicy,
+        href: '/assets/current#match-' + index,
+        verificationRefresh,
+      })),
+    });
+    render(pairHistory(sourceRefresh));
+    await openRenewalPair();
+    const first = within(await screen.findByRole('group', firstPeriod));
+    fireEvent.click(first.getByRole('button', policyLookup));
+    await first.findByRole('link', policyHistory);
+    expect(first.getAllByText(unavailableIssuance)).toHaveLength(4);
+    expect(first.queryByText(issued)).toBeNull();
+    expect(first.queryByRole('button', checkMatch)).toBeNull();
+    expect(verifyPolicy).not.toHaveBeenCalled();
+  });
 
   it.each([{ assetId: 'AST-OTHER' }, { policyId: 'INS-OTHER' }, { csrfToken: 'another-session' }])(
     'isolates identical renewal windows and drops visible and pending records when %o changes',

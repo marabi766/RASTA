@@ -88,6 +88,7 @@ export async function submitPolicyVerifications(
 type ReceiptReadFailure =
   { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' } | { kind: 'UNAVAILABLE' };
 export type InsuranceRecoveryState = InsuranceRecoveryResult | ReceiptReadFailure;
+export type ReceiptPolicyMatch = ReceiptPolicies['policies'][number];
 export type ReceiptPoliciesState = ReceiptPolicies | ReceiptReadFailure;
 
 export async function submitReceiptPolicies(
