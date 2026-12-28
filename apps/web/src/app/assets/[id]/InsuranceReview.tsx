@@ -929,17 +929,22 @@ function isReference(value: unknown): value is string {
   return typeof value === 'string' && value.length <= REFERENCE_LIMIT && /^[\w.-]+$/.test(value);
 }
 
-function receiptReferences(raw: string | null): string[] {
-  if (!raw || raw.length > MAX_HISTORY_LENGTH) return [];
+function storedReceiptValues(raw: string): unknown[] | null {
+  if (!raw) return [];
+  if (raw.length > MAX_HISTORY_LENGTH) return null;
   // Earlier tabs stored a single opaque reference without JSON encoding.
   if (isReference(raw)) return [raw];
   try {
     const values: unknown = JSON.parse(raw);
-    if (!Array.isArray(values)) return [];
-    return [...new Set(values.filter(isReference))].slice(0, RECEIPT_LIMIT);
+    return Array.isArray(values) ? values : null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+function receiptReferences(raw: string | null): string[] {
+  const values = storedReceiptValues(raw ?? '') ?? [];
+  return [...new Set(values.filter(isReference))].slice(0, RECEIPT_LIMIT);
 }
 
 function updateReceipts(slot: string, reference: string, operation: 'SAVE' | 'REMOVE'): void {
@@ -999,6 +1004,30 @@ function matchesReceiptList(slot: string, references: string[], pendingReference
   return (
     saved.length === references.length && saved.every((ref, index) => references[index] === ref)
   );
+}
+
+function storeRecoveredRenewal(slot: string, references: string[], reference: string): boolean {
+  // Unlike a new submission, manual recovery must never evict a receipt. Compare
+  // the complete stored list before writing, including entries hidden by the reader.
+  const raw = receiptSnapshot(slot);
+  const stored = raw === null ? null : storedReceiptValues(raw);
+  if (
+    !stored ||
+    stored.length >= RECEIPT_LIMIT ||
+    stored.length !== references.length ||
+    stored.some((value, index) => value !== references[index]) ||
+    !isReference(reference) ||
+    references.includes(reference)
+  )
+    return false;
+  const key = receiptSlot(slot);
+  const updated = JSON.stringify([reference, ...references]);
+  try {
+    sessionStorage.setItem(key, updated);
+    return sessionStorage.getItem(key) === updated;
+  } catch {
+    return false;
+  }
 }
 
 function pendingSnapshot(slot: string | undefined): string | null {
@@ -2480,6 +2509,11 @@ type EarlierReceiptsProps = ReceiptViewProps & {
 
 type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 type RecoveredReceipt = { reference: string; receipt: SavedReceipt };
+type ReceiptRecoveryActions = {
+  onBack: () => void;
+  saveRenewal?: ((reference: string) => boolean) | undefined;
+  saleContext?: SaleContext | undefined;
+};
 
 const POLICY_ANCHOR_PREFIX = 'policy-';
 const recompareSchema = z.string().uuid();
@@ -2519,6 +2553,18 @@ function validatedRenewalLinks({
     : { renewalHref };
 }
 
+function matchesRenewalScope(review: ReceiptScope, refresh: ReceiptViewProps['refresh']): boolean {
+  return (
+    !!review.renewalPolicyId &&
+    !!review.assetId &&
+    !!review.csrfToken &&
+    (!refresh ||
+      (refresh.policyId === review.renewalPolicyId &&
+        refresh.assetId === review.assetId &&
+        refresh.csrfToken === review.csrfToken))
+  );
+}
+
 // The comparison link can corroborate the page scope, never supply a policy to the action.
 function matchesRenewalComparison(
   {
@@ -2531,13 +2577,7 @@ function matchesRenewalComparison(
 ): boolean {
   const { renewalPolicyId, preview } = review;
   if (!renewalPolicyId || !preview || !comparisonHref) return false;
-  if (
-    refresh &&
-    (refresh.policyId !== renewalPolicyId ||
-      refresh.assetId !== review.assetId ||
-      refresh.csrfToken !== review.csrfToken)
-  )
-    return false;
+  if (!matchesRenewalScope(review, refresh)) return false;
   if (
     source &&
     (Date.parse(source.validTo) !== Date.parse(preview.current.validTo) ||
@@ -2658,6 +2698,37 @@ function ReceiptReferenceField({
   );
 }
 
+function SaveRecoveredRenewal({
+  full,
+  onSave,
+}: {
+  full: boolean;
+  onSave: () => boolean;
+}): ReactElement {
+  const [failed, setFailed] = useState(false);
+  if (full)
+    return (
+      <Alert tone="info">
+        فهرست رسیدهای تمدید این زبانه پر است. برای حفظ رسیدهای قبلی، شناسهٔ دیگری ذخیره نمی‌شود.
+      </Alert>
+    );
+  return (
+    <>
+      <p className="text-sm text-content-muted">
+        فقط شناسهٔ پیگیری ذخیره می‌شود. برای نمایش دوبارهٔ رسید، وضعیت آن بررسی می‌شود.
+      </p>
+      <Button type="button" tone="secondary" onClick={() => setFailed(!onSave())}>
+        ذخیرهٔ شناسهٔ تمدید در این زبانه
+      </Button>
+      {failed && (
+        <Alert tone="info">
+          ذخیرهٔ شناسهٔ تمدید در این زبانه تأیید نشد. شناسه را نزد خود نگه دارید.
+        </Alert>
+      )}
+    </>
+  );
+}
+
 function ReadOnlyReceiptList({
   review,
   refresh,
@@ -2670,12 +2741,11 @@ function ReadOnlyReceiptList({
   references,
   recovered,
 }: EarlierReceiptListProps & {
-  recovered?: RecoveredReceipt & { onBack: () => void; saleContext?: SaleContext | undefined };
+  recovered?: RecoveredReceipt & ReceiptRecoveryActions;
 }): ReactElement {
   const isActive = useReceiptScopeActive();
   const renewal = review.renewalPolicyId !== null;
-  // The checked receipt is a comparison candidate only for this view. The storage
-  // snapshot must still match the original saved list and pending request exactly.
+  // Comparing a recovered receipt leaves the original saved list and pending request intact.
   const recoveredReference = recovered?.reference;
   const hasSavedRenewals = renewal && references.length > 0;
   const [manualOpen, setManualOpen] = useState(false);
@@ -2742,6 +2812,8 @@ function ReadOnlyReceiptList({
   const result = single?.result;
   const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
   const recoveredOpen = !!recoveredReference && opened === recoveredReference;
+  const saveRenewal =
+    renewal && !pendingReference && recoveredOpen ? recovered?.saveRenewal : undefined;
   const candidates = !recovered || opened ? references : [];
   const titlePrefix = renewal
     ? 'مشاهدهٔ رسید قبلی تمدید شمارهٔ '
@@ -2869,6 +2941,12 @@ function ReadOnlyReceiptList({
             refresh={recovered ? refresh : undefined}
             renewalHref={renewalHref}
           />
+          {saveRenewal && opened && !references.includes(opened) && (
+            <SaveRecoveredRenewal
+              full={references.length >= RECEIPT_LIMIT}
+              onSave={() => isActive() && saveRenewal(opened)}
+            />
+          )}
           {saleContext && (
             <SaleComparisonActions
               review={review}
@@ -3059,14 +3137,14 @@ function KnownReceipt({
   pendingReference = '',
   policyLabel,
   onBack,
-}: ReceiptViewProps & {
-  saleContext?: SaleContext | undefined;
-  slot: string;
-  references: string[];
-  pendingReference?: string;
-  policyLabel: string;
-  onBack: () => void;
-}): ReactElement {
+  saveRenewal,
+}: ReceiptViewProps &
+  ReceiptRecoveryActions & {
+    slot: string;
+    references: string[];
+    pendingReference?: string;
+    policyLabel: string;
+  }): ReactElement {
   const input = useRef<HTMLInputElement>(null);
   const [edited, setEdited] = useState(false);
   const isActive = useReceiptScopeActive();
@@ -3127,7 +3205,12 @@ function KnownReceipt({
           references={references}
           pendingReference={pendingReference}
           policyLabel={policyLabel}
-          recovered={{ ...result, onBack, saleContext: pending ? undefined : saleContext }}
+          recovered={{
+            ...result,
+            onBack,
+            saveRenewal: pending ? undefined : saveRenewal,
+            saleContext: pending ? undefined : saleContext,
+          }}
         />
       ) : (
         <form
@@ -3372,6 +3455,10 @@ function ReceiptHistoryContent({
   const [batch, setBatch] = useState<ReceiptStatusBatch | null>(null);
   if (batch && batch.historyKey !== historyKey) setBatch(null);
   const pending = checking || !!batch?.pending;
+  const [savedReference, setSavedReference] = useState<string>();
+  if (savedReference && (enterReference || pending || savedReference !== references[0])) {
+    setSavedReference(undefined);
+  }
   const statuses =
     batch?.statuses ?? confirmedReceipts(lookup?.historyKey === historyKey ? lookup : null);
   const outstanding = references.filter(
@@ -3484,6 +3571,13 @@ function ReceiptHistoryContent({
   if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   const offerBothLookups = renewal && empty && canFindReceipt && canEnterReference;
+  function saveRenewal(reference: string): boolean {
+    if (!isActive() || !storeRecoveredRenewal(slot, references, reference)) return false;
+    setSavedReference(reference);
+    setEnterReference(false);
+    window.dispatchEvent(new Event(RECEIPT_CHANGE));
+    return true;
+  }
   let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
     manualLookup = (
@@ -3498,6 +3592,7 @@ function ReceiptHistoryContent({
         slot={slot}
         references={references}
         policyLabel={policyLabel}
+        saveRenewal={matchesRenewalScope(review, refresh) ? saveRenewal : undefined}
         onBack={() => setEnterReference(false)}
       />
     );
@@ -3512,6 +3607,7 @@ function ReceiptHistoryContent({
   ) : null;
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      {savedReference && <Alert tone="info">شناسهٔ تمدید آزمایشی در این زبانه ذخیره شد.</Alert>}
       {empty && !manualLookup && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
       {empty && !manualLookup && canFindReceipt && (
         <LostReceipt

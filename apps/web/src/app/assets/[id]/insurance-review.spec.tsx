@@ -5138,6 +5138,8 @@ describe('saved renewal simulation against its source policy', () => {
   describe('known renewal reference in history', () => {
     const saved = JSON.stringify([reference, otherReference]);
     const missing = 'opaque-missing.renewal';
+    const saveRenewal = { name: 'ذخیرهٔ شناسهٔ تمدید در این زبانه' };
+    const savedMessage = 'شناسهٔ تمدید آزمایشی در این زبانه ذخیره شد.';
     const changed = { kind: 'STATUS_TERMS_CHANGED', confirmation: missing } as const;
     const enter = { name: 'پیگیری رسید تمدید با شناسه برای بیمه‌نامهٔ ' + source.policyNumber };
     const lookup = { name: 'بررسی وضعیت رسید' };
@@ -5237,6 +5239,7 @@ describe('saved renewal simulation against its source policy', () => {
           .mockResolvedValueOnce(receipt);
         submitReference(missing);
         expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('button', saveRenewal)).toBeNull();
         expectReceiptRecord(source.id);
         expect(screen.getByRole('button', checkPolicy)).toBeEnabled();
         expect(verifyPolicy).not.toHaveBeenCalled();
@@ -5444,10 +5447,12 @@ describe('saved renewal simulation against its source policy', () => {
       const { container } = render(page(source.validTo, null, true));
       findReceipt(missing);
       expect(await screen.findByRole('link', compareAgain)).toBeVisible();
+      expect(screen.queryByRole('button', saveRenewal)).toBeNull();
       fireEvent.change(screen.getByLabelText(field), { target: { value: next } });
       expect(screen.queryByRole('link', compareAgain)).toBeNull();
       fireEvent.click(screen.getByRole('button', lookup));
       expect(await screen.findByText(/برای این ورود هیچ سازمانی انتخاب نشده است/)).toBeVisible();
+      expect(screen.queryByRole('button', saveRenewal)).toBeNull();
       expect(screen.queryByRole('link', compareAgain)).toBeNull();
       submitReference(missing);
       expect(await screen.findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
@@ -6084,6 +6089,7 @@ describe('saved renewal simulation against its source policy', () => {
           .mockResolvedValueOnce(otherReceipt);
         findReceipt(reference);
         expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('button', saveRenewal)).toBeNull();
         expect(screen.queryByRole('button', { name: /^مقایسه با رسید شمارهٔ ۱/ })).toBeNull();
         await compareSaved();
         expect(await screen.findByRole('table', savedComparison)).toBeVisible();
@@ -6189,6 +6195,156 @@ describe('saved renewal simulation against its source policy', () => {
       expect(sessionStorage).toHaveLength(1);
     });
 
+    it('saves only the verified reference on demand and reads its status again after reopening', async () => {
+      action.mockResolvedValueOnce(receipt);
+      const view = render(page(source.validTo, null, true));
+      findReceipt(missing);
+      const save = await screen.findByRole('button', saveRenewal);
+      expect(save).toHaveAttribute('type', 'button');
+      expectOnlyStatus(missing);
+      fireEvent.click(save);
+      expect(await screen.findByText(savedMessage)).toBeVisible();
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', saveRenewal)).toBeNull();
+      expect(view.container.innerHTML).not.toContain(missing);
+      const updated = { [slot]: JSON.stringify([missing, reference, otherReference]) };
+      expect({ ...sessionStorage }).toEqual(updated);
+      expectStatusRequests(missing);
+      view.unmount();
+
+      const finish = delayReceipt();
+      const { container } = render(page(source.validTo, null, true));
+      expect(screen.queryByText(savedMessage)).toBeNull();
+      expectStatusRequests(missing);
+      fireEvent.click(screen.getByRole('button', { name: /^نمایش رسید شبیه‌سازی تمدید شمارهٔ ۱/ }));
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(container).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expectStatusRequests(missing, missing);
+      await act(async () => finish());
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(container).toHaveTextContent(
+        /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+      );
+      expect(container.innerHTML).not.toContain(missing);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect({ ...sessionStorage }).toEqual(updated);
+      expectStatusRequests(missing, missing);
+    });
+
+    it.each([null, reference])('preserves an empty or legacy history (case %#)', async (old) => {
+      if (old) sessionStorage.setItem(slot, old);
+      else sessionStorage.removeItem(slot);
+      action.mockResolvedValueOnce(receipt);
+      render(recoveryView(true));
+      if (old) findReceipt(missing);
+      else {
+        fireEvent.click(screen.getByText(enter.name));
+        await screen.findByLabelText(field);
+        submitReference(missing);
+      }
+      fireEvent.click(await screen.findByRole('button', saveRenewal));
+      expect(await screen.findByText(savedMessage)).toBeVisible();
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify(old ? [missing, old] : [missing]));
+      expectStatusRequests(missing);
+    });
+
+    it.each([
+      { recoveryKey: 'another-tenant' },
+      { assetId: 'AST-OTHER' },
+      { renewalPolicyId: other.id },
+      { csrfToken: 'another-session' },
+    ])('drops the verified receipt on a scope change (case %#)', async (change) => {
+      const scope = {
+        ...review,
+        recoveryKey: source.renewalRecoveryKey,
+        renewalPolicyId: source.id,
+      };
+      function history(current: typeof scope): React.ReactElement {
+        return (
+          <HistoryReceipt
+            allowPending
+            review={current}
+            recoveryKey={current.recoveryKey}
+            policyNumber={source.policyNumber}
+            samples={samples}
+          />
+        );
+      }
+      sessionStorage.setItem('rasta:insurance:another-tenant:receipt', saved);
+      const original = { ...sessionStorage };
+      action.mockResolvedValueOnce(receipt);
+      const { rerender } = render(history(scope));
+      findReceipt(missing);
+      expect(await screen.findByRole('button', saveRenewal)).toBeEnabled();
+      rerender(history({ ...scope, ...change }));
+      expect(screen.queryByRole('button', saveRenewal)).toBeNull();
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect({ ...sessionStorage }).toEqual(original);
+      expectOnlyStatus(missing);
+    });
+
+    it('keeps all ten existing references when the history is full', async () => {
+      const full = JSON.stringify(Array.from({ length: 10 }, (_, index) => 'saved-' + index));
+      sessionStorage.setItem(slot, full);
+      action.mockResolvedValueOnce(receipt);
+      render(recoveryView(true));
+      findReceipt(missing);
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(screen.getByText(/فهرست رسیدهای تمدید این زبانه پر است/)).toBeVisible();
+      expect(screen.queryByRole('button', saveRenewal)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({ [slot]: full });
+      expectStatusRequests(missing);
+    });
+
+    it.each([
+      [pendingSlot, pending],
+      [slot, JSON.stringify([otherReference, reference])],
+      [slot, JSON.stringify([reference, otherReference, null])],
+      [slot, JSON.stringify([reference, otherReference, reference])],
+    ] as const)('rejects a silent storage change before save (case %#)', async (key, value) => {
+      action.mockResolvedValueOnce(receipt);
+      render(recoveryView(true));
+      findReceipt(missing);
+      const save = await screen.findByRole('button', saveRenewal);
+      sessionStorage.setItem(key, value);
+      const original = { ...sessionStorage };
+      fireEvent.click(save);
+      expect(screen.queryByText(savedMessage)).toBeNull();
+      expect({ ...sessionStorage }).toEqual(original);
+      expectStatusRequests(missing);
+    });
+
+    it.each(['throws', 'ignores write'])(
+      'allows a local retry when storage %s',
+      async (failure) => {
+        action.mockResolvedValueOnce(receipt);
+        const { container } = render(recoveryView(true));
+        findReceipt(missing);
+        const save = await screen.findByRole('button', saveRenewal);
+        const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+          if (failure === 'throws') throw new Error('storage error ' + missing);
+        });
+        try {
+          fireEvent.click(save);
+          expect(screen.getByText(/ذخیرهٔ شناسهٔ تمدید در این زبانه تأیید نشد/)).toBeVisible();
+          expect(screen.queryByText(savedMessage)).toBeNull();
+          expect(screen.getByRole('heading', heading)).toBeVisible();
+          expect(container.innerHTML).not.toContain(missing);
+          expectOnlyStatus(missing);
+        } finally {
+          storage.mockRestore();
+        }
+        fireEvent.click(save);
+        expect(await screen.findByText(savedMessage)).toBeVisible();
+        expect(sessionStorage.getItem(slot)).toBe(
+          JSON.stringify([missing, reference, otherReference]),
+        );
+        expectStatusRequests(missing);
+      },
+    );
+
     it.each(invalidRenewalHrefs)(
       'withholds a missing or mismatched history link on a manual receipt (case %#)',
       async (href) => {
@@ -6279,6 +6435,7 @@ describe('saved renewal simulation against its source policy', () => {
         undefined,
       ]) {
         rerender(withVerification(true, refresh));
+        if (refresh?.token) expect(screen.queryByRole('button', saveRenewal)).toBeNull();
         expect(screen.queryByRole('group', policyStatus)).toBeNull();
         expect(screen.queryByRole('button', retryPolicy)).toBeNull();
         expect(screen.queryByText(issued)).toBeNull();
@@ -6341,6 +6498,7 @@ describe('saved renewal simulation against its source policy', () => {
         expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
         expect(container.innerHTML).not.toContain(foreign);
         expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+        expect(screen.queryByRole('button', saveRenewal)).toBeNull();
         expect(sessionStorage.getItem(otherSlot)).toBe(foreign);
         expect({ ...sessionStorage }).toEqual(original);
         if (unresolved) {
