@@ -672,16 +672,18 @@ test('permission loss blocks revision and only the latest authorized terms reach
         confirmations++;
     };
     confirmer.on('request', countConfirmation);
-    const [openedDocument] = await Promise.all([
-      confirmer.waitForResponse(
-        (response) =>
-          response.request().isNavigationRequest() &&
-          response.request().method() === 'GET' &&
-          evaluation(new URL(response.url())),
-        transitionTimeout,
-      ),
+    const [openingNavigation] = await Promise.all([
+      confirmer.waitForEvent('requestfinished', {
+        ...transitionTimeout,
+        predicate: (navigation) =>
+          navigation.isNavigationRequest() &&
+          navigation.method() === 'GET' &&
+          evaluation(new URL(navigation.url())),
+      }),
       confirmOpening(confirmer, code),
     ]);
+    const openedDocument = await openingNavigation.response();
+    if (!openedDocument) throw new Error('Missing evaluation navigation response');
     expect(openedDocument.status()).toBe(200);
     await expect(confirmer).toHaveURL(evaluation, transitionTimeout);
     const table = confirmer.getByRole('table', { name: 'مقایسه پیشنهادهای گشوده‌شده' });
