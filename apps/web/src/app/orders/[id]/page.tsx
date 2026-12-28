@@ -12,6 +12,7 @@ import { readOrderShipments } from '@/server/inventory';
 import { readOrderFinance } from '@/server/order-finance';
 import { fetchOrder } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
+import { portalNavForSession } from '@/server/portal-nav';
 import { mintReturnSubmission } from '@/server/return-replay';
 import { sellerOfferLinks } from '@/server/seller-offers';
 import {
@@ -26,6 +27,7 @@ import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
+import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
@@ -85,6 +87,7 @@ export default async function OrderPage({
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
   let isBuyer = false;
+  let purchaseRewardsHref: string | undefined;
   let queueHref = '/orders';
   let queueToken: string | undefined;
   if (result.kind === 'OK') {
@@ -92,6 +95,16 @@ export default async function OrderPage({
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
     isBuyer = side === 'BUYER';
+    if (
+      isBuyer &&
+      order.status === 'COMPLETED' &&
+      order.buyerOrganizationId !== order.supplierOrganizationId
+    ) {
+      // Reuse the session's gated purchase history link. Keep the order ID on this page.
+      purchaseRewardsHref = portalNavForSession(session).find(
+        (item) => item.destination === PURCHASE_REWARDS,
+      )?.href;
+    }
     if (side !== null) {
       const queue = orderQueueParams(query, side);
       if (queue) {
@@ -166,6 +179,7 @@ export default async function OrderPage({
       result={result}
       retry={retry}
       isBuyer={isBuyer}
+      purchaseRewardsHref={purchaseRewardsHref}
       finance={finance}
       shipments={shipments}
       canPrepareShipment={

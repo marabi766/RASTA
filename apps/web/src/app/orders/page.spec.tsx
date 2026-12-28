@@ -15,6 +15,7 @@ import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
+import { rewardsEnabled } from '@/server/rewards';
 import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -45,6 +46,10 @@ jest.mock('@/server/orders', () => ({
   issueOrderCommand: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/rewards', () => {
+  const actual = jest.requireActual<typeof import('@/server/rewards')>('@/server/rewards');
+  return { ...actual, rewardsEnabled: jest.fn(actual.rewardsEnabled) };
+});
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 // Keep the shell's async organization lookup separate from order and disclosure reads.
 jest.mock('@/app/PortalTenantName', () => ({
@@ -64,6 +69,13 @@ jest.mock('@/server/env', () => ({
     WEB_PUBLIC_ORIGIN: 'http://portal.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_PROCUREMENT_DEMAND_ROLES: [],
+    WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: [],
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: [],
+    WEB_PROCUREMENT_SUPPLIER_ROLES: [],
+    WEB_PROJECT_ROLES: [],
+    WEB_PROJECT_READER_ROLES: [],
+    WEB_CONTRACT_READER_ROLES: [],
     WEB_INVENTORY_ROLES: ['OPERATOR'],
     WEB_INVENTORY_READER_ROLES: ['FLEET_MANAGER'],
   }),
@@ -876,6 +888,127 @@ describe('finding the supplier’s own offers from an order', () => {
     expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
       '/v1/wallets/provider/disclosure',
     ]);
+  });
+});
+
+describe('personal purchase reward lookup from order details', () => {
+  const buyer = {
+    ...session,
+    accessToken: actingAccessToken('ORG_B', [], {
+      sub: session.subject,
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: ['ORG_A:PROCUREMENT_USER', 'ORG_A:SUPPLIER', 'ORG_A:DRIVER', 'ORG_B:DRIVER'],
+    }),
+  };
+  const completed = { ...row('BUYER', 'COMPLETED'), id: ORDER_ID, availableActions: [] };
+  const lookup = { name: 'جست‌وجوی امتیاز خرید' };
+  const copy = { name: 'کپی شناسهٔ سفارش' };
+  const reference = { name: 'شناسهٔ سفارش' };
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const writeText = jest.fn<Promise<void>, [string]>();
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    jest.mocked(callGatewayWrite).mockClear();
+    writeText.mockReset().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  });
+
+  afterEach(() => {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  });
+
+  function expectLookupHidden(): void {
+    expect(screen.queryByRole('link', lookup)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', copy)).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', reference)).not.toBeInTheDocument();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  it('links to scoped purchase history without forwarding the reference and copies only on request', async () => {
+    await followShortcut(
+      pageHref(buyer, `/orders/${ORDER_ID}`, { role: 'SUPPLIER', orderId: ORDER_ID }),
+      completed,
+    );
+    const link = screen.getByRole('link', lookup);
+    expect(href(link)).toBe(pageHref(buyer, '/rewards#recent-grants', { history: 'purchases' }));
+    expect(href(link)).not.toContain(ORDER_ID);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(screen.getByText(/ثبت امتیاز را تضمین نمی‌کند/)).toBeVisible();
+    const input = screen.getByRole('textbox', reference);
+    expect(input).toHaveValue(ORDER_ID);
+    expect(input).toHaveAttribute('readonly');
+    expect(input).toHaveAttribute('dir', 'ltr');
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', copy));
+    expect(await screen.findByText('شناسهٔ سفارش کپی شد.')).toBeVisible();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(ORDER_ID);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('selects the complete reference for manual copying when clipboard access fails', async () => {
+    writeText.mockRejectedValueOnce(new Error('clipboard denied'));
+    await followShortcut(pageHref(buyer, `/orders/${ORDER_ID}`), completed);
+    fireEvent.click(screen.getByRole('button', copy));
+    expect(await screen.findByText(/شناسهٔ انتخاب‌شده را دستی کپی کنید/)).toBeVisible();
+    const input = screen.getByRole<HTMLInputElement>('textbox', reference);
+    expect(input).toHaveFocus();
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(ORDER_ID.length);
+    expect(screen.queryByText('شناسهٔ سفارش کپی شد.')).not.toBeInTheDocument();
+  });
+
+  it('hides the reference and lookup when rewards are disabled', async () => {
+    jest.mocked(rewardsEnabled).mockReturnValueOnce(false);
+    await followShortcut(pageHref(buyer, `/orders/${ORDER_ID}`), completed);
+    expectLookupHidden();
+  });
+
+  it('requires a personal actor even with a reward reader role', async () => {
+    const anonymous = {
+      ...buyer,
+      accessToken: actingAccessToken('ORG_A', ['PROCUREMENT_USER', 'DRIVER']),
+    };
+    jest.mocked(currentSession).mockResolvedValue(anonymous);
+    await followShortcut(pageHref(anonymous, `/orders/${ORDER_ID}`), completed);
+    expectLookupHidden();
+  });
+
+  it.each([
+    ['malformed reference', { ...completed, id: 'ORD_INVALID' }],
+    ['ambiguous buyer and seller', { ...completed, supplierOrganizationId: 'ORG_A' }],
+  ] as const)('omits a purchase lookup for a %s', async (_, current) => {
+    await followShortcut(pageHref(buyer, `/orders/${current.id}`), current);
+    expectLookupHidden();
+  });
+
+  it.each([
+    ['SUPPLIER', 'COMPLETED'],
+    ['BUYER', 'AWAITING_RECEIPT_CONFIRMATION'],
+    ['BUYER', 'CANCELLED'],
+  ] as const)('ignores forged buyer and completion filters for %s / %s', async (side, status) => {
+    await followShortcut(
+      pageHref(buyer, `/orders/${ORDER_ID}`, { role: 'BUYER', status: 'COMPLETED' }),
+      { ...row(side, status), id: ORDER_ID, availableActions: [] },
+    );
+    expectLookupHidden();
+  });
+
+  it('does not borrow a reward reader role from another organization', async () => {
+    const otherReader = {
+      ...buyer,
+      accessToken: actingAccessToken('ORG_B', [], {
+        sub: session.subject,
+        org_ids: ['ORG_A', 'ORG_B'],
+        org_roles: ['ORG_A:PROCUREMENT_USER', 'ORG_B:DRIVER'],
+      }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(otherReader);
+    await followShortcut(pageHref(otherReader, `/orders/${ORDER_ID}`), completed);
+    expectLookupHidden();
   });
 });
 
