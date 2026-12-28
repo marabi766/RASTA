@@ -17,11 +17,13 @@ import {
 
 import { SuppliersScreen } from './SuppliersScreen';
 import SuppliersPage from './page';
+import { supplierOrderOrigin } from './supplier-order-link';
 import { supplierRecordScope } from './supplier-record-link';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import SupplierDetailPage from './[id]/page';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
+import { COMPLETED_ORDER, ORDER_ID } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -47,6 +49,7 @@ jest.mock('next/link', () => ({
 }));
 
 const mockCallGateway = jest.fn();
+const mockCallGatewayWrite = jest.fn();
 const mockCurrentSession = jest.fn();
 const mockReadUnresolved = jest.fn();
 jest.mock('@/server/current-session', () => ({ currentSession: () => mockCurrentSession() }));
@@ -56,6 +59,7 @@ jest.mock('@/server/unresolved-request', () => ({
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: (...args: unknown[]) => mockCallGateway(...args),
+  callGatewayWrite: (...args: unknown[]) => mockCallGatewayWrite(...args),
 }));
 
 const directoryRetryLabel = 'تلاش دوباره برای دریافت فهرست تأمین‌کنندگان';
@@ -637,9 +641,16 @@ describe('supplier reads from the response to the page', () => {
     const catalogueCursor = `PRD_50.${'c'.repeat(64)}`;
     const comparison = `fromProduct=PRD_1&q=filter&category=parts&limit=50&sort=PRICE_ASC&cursor=${catalogueCursor}&offerSort=LEAD_TIME_ASC&quantity=4`;
     const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
+    const orderLabel = 'بازگشت به سفارش خرید';
+    const comparisonLabel = 'بازگشت به مقایسهٔ پیشنهادها';
 
     beforeEach(() => {
       mockReadUnresolved.mockReset().mockResolvedValue({ kind: 'NONE' });
+      mockCallGatewayWrite.mockClear();
+    });
+
+    afterEach(() => {
+      expect(mockCallGatewayWrite).not.toHaveBeenCalled();
     });
 
     function queueDirectory(items: SupplierSummary[], nextCursor: string | null = null): void {
@@ -682,9 +693,11 @@ describe('supplier reads from the response to the page', () => {
       });
     }
 
-    function retryHref(link: HTMLAnchorElement): string {
+    function retryHref(link: HTMLAnchorElement, origin = ''): string {
       expect(link.pathname).toBe('/suppliers/SUP_1');
-      expect(Object.fromEntries(new URL(link.href).searchParams)).toEqual(boundQuery(owner));
+      expect(parseQuery(link.search.slice(1))).toEqual(boundQuery(owner, parseQuery(origin)));
+      expect(link.hash).toBe('');
+      expect(link.closest('form')).toBeNull();
       expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
       return link.href;
     }
@@ -692,6 +705,7 @@ describe('supplier reads from the response to the page', () => {
     function expectNoPrivateRecord(): void {
       expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
       expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
+      expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
       expect(document.body).not.toHaveTextContent(SUSPENSION_WIRE.reason);
       expect(document.body).not.toHaveTextContent(QUALIFICATION_WIRE.statement);
@@ -885,14 +899,24 @@ describe('supplier reads from the response to the page', () => {
       expectNoPrivateRecord();
     });
 
-    async function failedDetailRead(status = 503, source = initialHref): Promise<string> {
+    async function failedDetailRead(
+      status = 503,
+      source = initialHref,
+      origin = '',
+      viewer = owner,
+    ): Promise<string> {
       mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-detail-outage'));
-      const view = render(await readPage(source));
+      const view = render(await readPage(source, viewer));
       expect(screen.getByRole('alert')).toHaveTextContent('corr-detail-outage');
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
       expect(document.querySelector('form')).toBeNull();
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
-      const href = retryHref(screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }));
+      expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
+      expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
+      const href = retryHref(
+        screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }),
+        origin,
+      );
       view.unmount();
       return href;
     }
@@ -1283,7 +1307,11 @@ describe('supplier reads from the response to the page', () => {
       ).toBeNull();
     }
 
-    async function failedPerformanceRead(status = 503, source = initialHref): Promise<string> {
+    async function failedPerformanceRead(
+      status = 503,
+      source = initialHref,
+      origin = '',
+    ): Promise<string> {
       mockCallGateway
         .mockResolvedValueOnce({ data: DETAIL_WIRE })
         .mockRejectedValueOnce(new GatewayRequestError(status, 'corr-test-outage'));
@@ -1293,10 +1321,141 @@ describe('supplier reads from the response to the page', () => {
       const retry = panel().getByRole<HTMLAnchorElement>('link', {
         name: 'تلاش دوباره برای دریافت عملکرد',
       });
-      const href = retryHref(retry);
+      const href = retryHref(retry, origin);
       view.unmount();
       return href;
     }
+
+    describe('return after a supplier read retry', () => {
+      const seller = { ...DETAIL_WIRE, organizationId: COMPLETED_ORDER.supplierOrganizationId };
+      const order = { ...COMPLETED_ORDER, buyerOrganizationId: platform.organizationId };
+      const orderPath = `/v1/orders/${ORDER_ID}`;
+
+      function recordHref(origin: string): string {
+        return `/suppliers/SUP_1?${origin}&ctx=${pageContext(owner)}`;
+      }
+
+      async function buyerRetry(): Promise<string> {
+        const origin = `fromOrder=${supplierOrderOrigin(platform, ORDER_ID, seller)}`;
+        const href = await failedDetailRead(
+          503,
+          `${recordHref(origin)}#supplier-performance`,
+          origin,
+          platform,
+        );
+        expectOwnerReads(detailPath);
+        return href;
+      }
+
+      it('restores a comparison across a record outage and a throttled performance read', async () => {
+        const record = await failedDetailRead(503, recordHref(comparison), comparison);
+        const performance = await failedPerformanceRead(429, record, comparison);
+        await expectRecoveredDetail(performance, 'UNAVAILABLE');
+        expectOwnerReads(detailPath, detailPath, performancePath, detailPath, performancePath);
+        const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
+        expect(back.pathname).toBe('/marketplace/PRD_1');
+        expect(parseQuery(back.search.slice(1))).toEqual(
+          boundQuery(owner, parseQuery(comparison.replace('fromProduct=PRD_1&', ''))),
+        );
+        expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+        expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
+      });
+
+      it('rechecks the order after recovery without requesting the seller’s private performance', async () => {
+        const href = await buyerRetry();
+        mockCallGateway
+          .mockResolvedValueOnce({ data: seller })
+          .mockResolvedValueOnce({ data: order });
+        render(await readPage(href, platform));
+        expectOwnerReads(detailPath, detailPath, orderPath);
+        const back = screen.getByRole('link', { name: orderLabel });
+        expect(back).toHaveAttribute(
+          'href',
+          `/orders/${ORDER_ID}?role=BUYER&ctx=${pageContext(platform)}`,
+        );
+        expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+        expect(back.closest('form')).toBeNull();
+        expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
+        expectNoMetrics();
+        expect(panel().queryByRole('link')).toBeNull();
+        expect(document.body).not.toHaveTextContent(order.totalAmountMinor);
+      });
+
+      it.each(['order', 'comparison'] as const)(
+        'rejects a stale %s retry before any new reads',
+        async (origin) => {
+          const href =
+            origin === 'order'
+              ? await buyerRetry()
+              : await failedPerformanceRead(503, recordHref(comparison), comparison);
+          render(await readPage(href, switched));
+          expectNoPrivateRecord();
+          expectOwnerReads(...(origin === 'order' ? [detailPath] : [detailPath, performancePath]));
+          expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it.each(['forged signature', 'changed seller'] as const)(
+        'skips the order read on a %s after an outage',
+        async (reason) => {
+          const retry = new URL(await buyerRetry());
+          if (reason === 'forged signature') {
+            const token = retry.searchParams.get('fromOrder')!;
+            retry.searchParams.set(
+              'fromOrder',
+              token.replace(/\.(.)/, (_, first: string) => (first === 'A' ? '.B' : '.A')),
+            );
+          }
+          const data =
+            reason === 'changed seller' ? { ...seller, organizationId: 'ORG_OTHER' } : seller;
+          mockCallGateway.mockResolvedValueOnce({ data });
+          render(await readPage(retry.href, platform));
+          expectOwnerReads(detailPath, detailPath);
+          expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
+          expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
+        },
+      );
+
+      it('withholds a fresh order belonging to a different buyer even for a platform reader', async () => {
+        const href = await buyerRetry();
+        mockCallGateway
+          .mockResolvedValueOnce({ data: seller })
+          .mockResolvedValueOnce({ data: { ...order, buyerOrganizationId: 'ORG_OTHER' } });
+        render(await readPage(href, platform));
+        expectOwnerReads(detailPath, detailPath, orderPath);
+        expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
+      });
+
+      it('drops malformed, mixed, unbound and expired origins on a record outage', async () => {
+        const origin = `fromOrder=${supplierOrderOrigin(platform, ORDER_ID, seller)}`;
+        const expired = Buffer.from(JSON.stringify({ orderId: ORDER_ID, exp: 1 })).toString(
+          'base64url',
+        );
+        const sources = [
+          `/suppliers/SUP_1?${origin}`,
+          recordHref('fromOrder=//invalid.test'),
+          recordHref(`fromOrder=${expired}.${'A'.repeat(43)}`),
+          recordHref(`${origin}&${origin}`),
+          recordHref(`${origin}&${comparison}`),
+          recordHref(`${origin}${junk}`),
+          recordHref(`${comparison}&quantity=2`),
+        ];
+        for (const source of sources) await failedDetailRead(429, source, '', platform);
+        expectOwnerReads(...sources.map(() => detailPath));
+      });
+
+      it('revalidates the comparison after retry and never echoes a forged destination', async () => {
+        const href = await failedDetailRead(429, recordHref(comparison), comparison);
+        const retry = await failedPerformanceRead(503, `${href}&returnTo=//invalid.test`);
+        await expectRecoveredDetail(retry, 'MEASURED');
+        expectOwnerReads(detailPath, detailPath, performancePath, detailPath, performancePath);
+        expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
+        expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+          'href',
+          '/suppliers',
+        );
+      });
+    });
 
     it.each([503, 429])(
       'recovers performance from %i with a fresh owner read and distinct order and component counts',

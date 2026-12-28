@@ -18,6 +18,7 @@ import {
   supplierStatusLabel,
 } from '@/lib/supplier-fields';
 import { SUPPLIER_NOTICE_TEXT, type SupplierNotice } from '@/lib/supplier-commands';
+import type { SupplierComparison } from '../supplier-record-link';
 import { NO_COMMANDS, type SupplierCommandsView } from './SupplierCommands';
 import type {
   QualificationRecord,
@@ -47,7 +48,11 @@ const SUPPLIER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export interface SupplierDetailScreenProps {
   readonly result: ReadResult<SupplierDetail>;
-  readonly retry?: { readonly id: string; readonly context: string };
+  readonly retry?: {
+    readonly id: string;
+    readonly context: string;
+    readonly origin?: SupplierComparison | { readonly fromOrder: string } | undefined;
+  };
   readonly performance?: ReadResult<SupplierPerformance> | undefined;
   /**
    * What the write that sent the person here did — decided by the page, which
@@ -78,16 +83,13 @@ export function SupplierDetailScreen({
     );
   }
 
-  // Both retries re-read the selected record with a fresh session. Carry only
-  // the organization tag, never the incoming query or a write acknowledgement.
+  // Both GETs re-enter the record page under the current session. Only the
+  // projected origin travels with the tag, never a write acknowledgement.
   const retryHref =
     retry?.context && SUPPLIER_ID_PATTERN.test(retry.id)
-      ? contextHref(
-          retry.context,
-          `/suppliers/${encodeURIComponent(retry.id)}`,
-          {},
-          { bindPath: true },
-        )
+      ? contextHref(retry.context, `/suppliers/${encodeURIComponent(retry.id)}`, retry.origin, {
+          bindPath: true,
+        })
       : undefined;
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
