@@ -227,6 +227,7 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             get(target, key, receiver): unknown {
               if (key !== 'client') return Reflect.get(target, key, receiver);
               return {
+                $queryRaw: tx.$queryRaw.bind(tx),
                 $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
               };
             },
@@ -254,18 +255,20 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             ...(scenario !== 'missing reservation' && { outstandingPoints: points }),
           };
           const reversal = { status: 'APPLIED', hasPendingCase: false };
-          const lookup = async (expected: object): Promise<void> => {
+          const miss = { ...member, grantId: null };
+          const lookup = async (expected: object, byReversal: object = miss): Promise<void> => {
             const before = await writes(tx);
+            const peers = [
+              { ...member, userId: 'USR-TEST-OTHER' },
+              { ...member, organizationId: foreign },
+            ];
             for (const input of [orderId, reference]) {
               for (let attempt = 0; attempt < 2; attempt++) {
                 expect(await asActor(owner, () => rewards.lookupPurchase(input, true))).toEqual(
                   expected,
                 );
               }
-              for (const peer of [
-                { ...member, userId: 'USR-TEST-OTHER' },
-                { ...member, organizationId: foreign },
-              ]) {
+              for (const peer of peers) {
                 expect(
                   await asActor({ ...peer, subject: 'fixture-peer' }, () =>
                     rewards.lookupPurchase(input, true),
@@ -275,6 +278,16 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                   grantId: null,
                 });
               }
+            }
+            expect(
+              await asActor(owner, () => rewards.lookupPurchaseReversal(reversalId, true)),
+            ).toStrictEqual(byReversal);
+            for (const peer of peers) {
+              expect(
+                await asActor({ ...peer, subject: 'fixture-peer' }, () =>
+                  rewards.lookupPurchaseReversal(reversalId, true),
+                ),
+              ).toStrictEqual({ ...peer, grantId: null });
             }
             expect(await writes(tx)).toBe(before);
           };
@@ -303,17 +316,45 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
             await lookup(evaluated);
             throw rollback;
           }
-          await lookup({ ...evaluated, reversal });
+          const reserved = { ...member, grantId: null, evaluation: 'EVALUATED', reversal };
+          await lookup({ ...evaluated, reversal }, reserved);
           const reconcile = () =>
             rewards.reconcilePurchaseReversalInTransaction(tx, {
               organizationId: buyer,
               reversalId,
             });
-          await expect(reconcile()).resolves.toBe('NO_GRANTS');
+          const beforeDelivery = await writes(tx);
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await expect(reconcile()).resolves.toBe('NO_GRANTS');
+            expect(
+              await asActor(owner, () => rewards.lookupPurchaseReversal(reversalId)),
+            ).toStrictEqual(miss);
+            expect(
+              await asActor(owner, () => rewards.lookupPurchaseReversal(reversalId, true)),
+            ).toStrictEqual(reserved);
+          }
+          expect(await writes(tx)).toBe(beforeDelivery);
+          expect(
+            await tx.reward.count({ where: { organizationId: buyer, sourceReference: orderId } }),
+          ).toBe(0);
+          expect(
+            await tx.$queryRaw`
+            SELECT rule_id FROM reward_purchase_reservation_compensation_detail
+            WHERE organization_id = ${buyer} AND trigger_event = ${completion.eventName}
+              AND source_reference = ${orderId}
+          `,
+          ).toEqual([]);
+          expect(
+            await tx.rewardBalance.findUnique({ where: { organizationId_userId: member } }),
+          ).toMatchObject({ totalPoints: 0, lifetimeCreditMinor: 0n });
           const grant = await seedGrant(tx);
           await expect(reconcile()).resolves.toBe('COMPENSATED');
           await expect(reconcile()).resolves.toBe('ALREADY_COMPENSATED');
-          await lookup({ ...member, grantId: grant.id, reversal });
+          const posted = { ...member, grantId: grant.id, reversal };
+          await lookup(posted, {
+            ...posted,
+            grants: [{ grantId: grant.id, points, compensationPoints: -points }],
+          });
           const before = await writes(tx);
           for (let attempt = 0; attempt < 2; attempt++) {
             expect(await asActor(owner, () => readOwnedPurchaseByReversal(tx, reversalId))).toEqual(

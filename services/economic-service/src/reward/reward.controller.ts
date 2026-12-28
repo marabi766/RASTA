@@ -193,6 +193,7 @@ const purchasePointSchema = {
 };
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
+const reversalLookupQuery = z.strictObject({ includeUnposted: z.literal('true').optional() });
 interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
@@ -839,7 +840,14 @@ export class RewardController {
   @ApiOperation({
     summary: 'Find my purchase by an applied settlement reversal ID',
     description:
-      'Read only. The newest grantId opens the purchase detail. Missing, foreign, unapplied and unverified references all return a null grantId. Sibling cases share the same purchase-wide compensation evidence.',
+      'Read only. The newest grantId opens the purchase detail. Missing, foreign, unapplied and unverified references return a null grantId without evaluation or reversal. Sibling cases share purchase-wide compensation evidence.',
+  })
+  @ApiQuery({
+    name: 'includeUnposted',
+    required: false,
+    enum: ['true'],
+    description:
+      'Before the first grant, include evaluation and reversal only for a complete owned reservation. The grantId stays null and no grants or point amounts are returned.',
   })
   @ApiBody({
     schema: {
@@ -860,6 +868,11 @@ export class RewardController {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
         grantId: { type: 'string', nullable: true },
+        evaluation: {
+          type: 'string',
+          enum: ['EVALUATED'],
+          description: 'Only for a verified unposted reservation with includeUnposted=true.',
+        },
         reversal: {
           ...purchaseReversalSchema,
           description: 'Verified coverage across all cases for this purchase.',
@@ -893,10 +906,13 @@ export class RewardController {
   @ApiBadRequestResponse({ description: 'Invalid reversal ID or unexpected fields.' })
   async lookupPurchaseReversal(
     @Body(zodPipe(reversalLookupRequest)) body: z.infer<typeof reversalLookupRequest>,
-    @Query(zodPipe(purchaseReversalsQuery)) _query: z.infer<typeof purchaseReversalsQuery>,
+    @Query(zodPipe(reversalLookupQuery)) query: z.infer<typeof reversalLookupQuery>,
   ): Promise<PurchaseReversalLookup> {
     this.assertAccess();
-    const result = await this.rewards.lookupPurchaseReversal(body.reversalId);
+    const result = await this.rewards.lookupPurchaseReversal(
+      body.reversalId,
+      query.includeUnposted === 'true',
+    );
     assertOwnRewardRows([result]);
     return result;
   }

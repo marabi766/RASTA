@@ -621,10 +621,38 @@ const ownedReversalGrant = ownedAppliedReversal.extend({
   compensationPoints: z.int().negative().nullable(),
 });
 
+const reservationRuleIds = z
+  .array(frozenRuleIdSchema)
+  .nonempty()
+  .refine((ids) => new Set(ids).size === ids.length);
+
+const ownedReversalReservation = ownedAppliedReversal.extend({
+  reversalId: reversalIdSchema,
+  ruleIds: reservationRuleIds,
+  grantCount: z.null(),
+  grantId: z.null(),
+  ruleId: z.null(),
+  points: z.null(),
+  compensationPoints: z.null(),
+});
+
 export interface OwnedReversedPurchase {
   grantId: string;
   reversal: Pick<PurchaseReversal, 'hasPendingCase'> & { status: 'APPLIED' | 'PARTIALLY_APPLIED' };
   grants: { grantId: string; points: number; compensationPoints: number | null }[];
+}
+
+export type OwnedPurchaseByReversal =
+  | OwnedReversedPurchase
+  | { grantId: null; evaluation: 'EVALUATED'; reversal: OwnedReversedPurchase['reversal'] };
+
+function appliedReversal(
+  row: z.infer<typeof ownedAppliedReversal>,
+): OwnedReversedPurchase['reversal'] {
+  return {
+    status: row.fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
+    hasPendingCase: row.hasPendingCase,
+  };
 }
 
 // An order cannot disambiguate a second settlement, even if only one
@@ -640,36 +668,10 @@ function noOtherSettlement(organizationId: string): Prisma.Sql {
   )`;
 }
 
-/** Before posting, only a complete frozen reservation can establish ownership.
- * The reversal describes the settlement, never an award or a compensation. */
-export async function readOwnedReservationReversal(
-  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
-  orderId: string,
-  ruleIds: readonly string[],
-): Promise<OwnedReversedPurchase['reversal'] | null> {
-  const caller = tryGetContext();
-  if (
-    caller?.authType !== 'USER' ||
-    caller.platformUserId !== true ||
-    !caller.organizationId?.trim() ||
-    !caller.userId?.trim() ||
-    !orderIdSchema.safeParse(orderId).success ||
-    !ruleIds.length ||
-    new Set(ruleIds).size !== ruleIds.length ||
-    !ruleIds.every((id) => frozenRuleIdSchema.safeParse(id).success)
-  )
-    return null;
-
-  const { organizationId, userId } = caller;
-  const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
-    ${verifiedPurchases(organizationId, { orderId, settlementId: undefined, caseView: 'applied' })}
-    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
-           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
-    FROM (SELECT * FROM verified WHERE ${appliedCoverage}) t
-    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
-      AND e.subject_user_id = ${userId} AND e.rule_ids = ${ruleIds}::text[]
-      AND btrim(e.event_id) <> '' AND e.occurred_at IS NOT NULL
-    WHERE t.settlement_id ~ ${settlementPattern} AND ${noOtherSettlement(organizationId)}
+// Check the entire source, including grants that fail the posted evidence joins.
+// Neither a mismatched grant nor an orphan offset can fall back to a reservation.
+function completeUnpostedReservation(organizationId: string): Prisma.Sql {
+  return Prisma.sql`btrim(e.event_id) <> '' AND e.occurred_at IS NOT NULL
       AND NOT EXISTS (
         SELECT 1 FROM reward g
         WHERE g.organization_id = e.organization_id AND g.trigger_event = e.trigger_event
@@ -687,7 +689,37 @@ export async function readOwnedReservationReversal(
            FROM reward_purchase_reservation_detail d
            LEFT JOIN reward_rule rule ON rule.id = d.rule_id AND ${frozenRule(organizationId)}
            WHERE d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
-             AND d.source_reference = e.source_reference)
+             AND d.source_reference = e.source_reference)`;
+}
+
+/** Before posting, only a complete frozen reservation can establish ownership.
+ * The reversal describes the settlement, never an award or a compensation. */
+export async function readOwnedReservationReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  orderId: string,
+  ruleIds: readonly string[],
+): Promise<OwnedReversedPurchase['reversal'] | null> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    caller.platformUserId !== true ||
+    !caller.organizationId?.trim() ||
+    !caller.userId?.trim() ||
+    !orderIdSchema.safeParse(orderId).success ||
+    !reservationRuleIds.safeParse(ruleIds).success
+  )
+    return null;
+
+  const { organizationId, userId } = caller;
+  const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
+    ${verifiedPurchases(organizationId, { orderId, settlementId: undefined, caseView: 'applied' })}
+    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase"
+    FROM (SELECT * FROM verified WHERE ${appliedCoverage}) t
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+      AND e.subject_user_id = ${userId} AND e.rule_ids = ${ruleIds}::text[]
+    WHERE t.settlement_id ~ ${settlementPattern} AND ${noOtherSettlement(organizationId)}
+      AND ${completeUnpostedReservation(organizationId)}
   `);
   const result = ownedAppliedReversal.safeParse(rows.length === 1 ? rows[0] : null);
   if (
@@ -696,19 +728,27 @@ export async function readOwnedReservationReversal(
     result.data.userId !== userId
   )
     return null;
-  return {
-    status: result.data.fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
-    hasPendingCase: result.data.hasPendingCase,
-  };
+  return appliedReversal(result.data);
 }
 
 /** The reference identifies one applied case. Offsets belong to the purchase
  * and frozen rule, so sibling cases must resolve to the same stored evidence.
- * Read the journals, owner and every posted grant in one statement snapshot. */
+ * Read journals, owner, posted grants and any pre-grant evidence in one snapshot. */
+export function readOwnedPurchaseByReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  reversalId: string,
+  includeUnposted?: false,
+): Promise<OwnedReversedPurchase | null>;
+export function readOwnedPurchaseByReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  reversalId: string,
+  includeUnposted: boolean,
+): Promise<OwnedPurchaseByReversal | null>;
 export async function readOwnedPurchaseByReversal(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   reversalId: string,
-): Promise<OwnedReversedPurchase | null> {
+  includeUnposted = false,
+): Promise<OwnedPurchaseByReversal | null> {
   const caller = tryGetContext();
   if (
     caller?.authType !== 'USER' ||
@@ -723,36 +763,56 @@ export async function readOwnedPurchaseByReversal(
   const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
     ${verifiedPurchases(organizationId, { reversalId })}
     SELECT t.reversal_id AS "reversalId", t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase",
-           g.organization_id AS "organizationId", g.user_id AS "userId", g.id AS "grantId",
-           g.rule_id AS "ruleId", g.points, g.grant_count AS "grantCount",
-           c.compensation_points AS "compensationPoints"
+           e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           posted.id AS "grantId", posted.rule_id AS "ruleId", posted.points,
+           posted.grant_count AS "grantCount", posted.compensation_points AS "compensationPoints",
+           CASE WHEN posted.id IS NULL THEN e.rule_ids END AS "ruleIds"
     FROM (SELECT * FROM verified WHERE case_status = 'APPLIED' AND ${appliedCoverage}) t
     JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
       AND e.subject_user_id = ${userId}
-    -- Count all posted grants before the joins can hide a mismatched sibling.
-    JOIN LATERAL (
-      SELECT posted.*, count(*) OVER ()::int AS grant_count
-      FROM reward posted
-      WHERE posted.organization_id = ${organizationId} AND posted.trigger_event = e.trigger_event
-        AND posted.source_reference = t.source_reference
-    ) g ON ${purchaseGrant(organizationId)}
-      AND g.user_id = e.subject_user_id AND g.rule_id = ANY(e.rule_ids) AND g.occurred_at = e.occurred_at
-    JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
-    JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
-      AND d.period_key = g.period_key AND btrim(d.period_key) <> '' AND d.points = g.points
-    LEFT JOIN reward_purchase_reservation_compensation_detail c
-      ON c.organization_id = d.organization_id AND c.trigger_event = d.trigger_event
-      AND c.source_reference = d.source_reference AND c.rule_id = d.rule_id
-    WHERE (c.rule_id IS NULL OR (c.reserved_points = d.points AND c.compensation_points < 0))
-      AND (SELECT count(*) = cardinality(e.rule_ids)
-                  AND count(DISTINCT sibling.rule_id) = cardinality(e.rule_ids)
-                  AND bool_and((sibling.rule_id = ANY(e.rule_ids)) IS TRUE)
-           FROM reward_purchase_reservation_detail sibling
-           WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
-             AND sibling.source_reference = e.source_reference)
-      AND ${noOtherSettlement(organizationId)}
-    ORDER BY g.granted_at DESC, g.id DESC
+    LEFT JOIN LATERAL (
+      SELECT g.id, g.rule_id, g.points, g.grant_count, g.granted_at, c.compensation_points
+      FROM (
+        -- Count all posted grants before the joins can hide a mismatched sibling.
+        SELECT r.*, count(*) OVER ()::int AS grant_count
+        FROM reward r
+        WHERE r.organization_id = ${organizationId} AND r.trigger_event = e.trigger_event
+          AND r.source_reference = t.source_reference
+      ) g
+      JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+      JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
+        AND d.period_key = g.period_key AND btrim(d.period_key) <> '' AND d.points = g.points
+      LEFT JOIN reward_purchase_reservation_compensation_detail c
+        ON c.organization_id = d.organization_id AND c.trigger_event = d.trigger_event
+        AND c.source_reference = d.source_reference AND c.rule_id = d.rule_id
+      WHERE ${purchaseGrant(organizationId)}
+        AND g.user_id = e.subject_user_id AND g.rule_id = ANY(e.rule_ids) AND g.occurred_at = e.occurred_at
+        AND (c.rule_id IS NULL OR (c.reserved_points = d.points AND c.compensation_points < 0))
+        AND (SELECT count(*) = cardinality(e.rule_ids)
+                    AND count(DISTINCT sibling.rule_id) = cardinality(e.rule_ids)
+                    AND bool_and((sibling.rule_id = ANY(e.rule_ids)) IS TRUE)
+             FROM reward_purchase_reservation_detail sibling
+             WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
+               AND sibling.source_reference = e.source_reference)
+    ) posted ON TRUE
+    WHERE ${noOtherSettlement(organizationId)}
+      AND (posted.id IS NOT NULL
+        ${includeUnposted ? Prisma.sql`OR (${completeUnpostedReservation(organizationId)})` : Prisma.empty})
+    ORDER BY posted.granted_at DESC, posted.id DESC
   `);
+  if (includeUnposted && rows.length === 1) {
+    const reservation = ownedReversalReservation.safeParse(rows[0]);
+    if (reservation.success) {
+      const row = reservation.data;
+      if (
+        row.organizationId !== organizationId ||
+        row.userId !== userId ||
+        row.reversalId !== reversalId
+      )
+        return null;
+      return { grantId: null, evaluation: 'EVALUATED', reversal: appliedReversal(row) };
+    }
+  }
   const parsed = z.array(ownedReversalGrant).safeParse(rows);
   if (!parsed.success) return null;
   const first = parsed.data[0];
@@ -774,10 +834,7 @@ export async function readOwnedPurchaseByReversal(
     return null;
   return {
     grantId: first.grantId,
-    reversal: {
-      status: first.fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
-      hasPendingCase: first.hasPendingCase,
-    },
+    reversal: appliedReversal(first),
     grants: parsed.data.map(({ grantId, points, compensationPoints }) => ({
       grantId,
       points,

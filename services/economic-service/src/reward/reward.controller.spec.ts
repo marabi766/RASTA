@@ -3227,6 +3227,15 @@ describe('reward module selection', () => {
       points: 15,
       compensationPoints: -15,
     };
+    const reversedReservation = {
+      ...reversedGrant,
+      ruleIds: [reversedGrant.ruleId],
+      grantId: null,
+      grantCount: null,
+      ruleId: null,
+      points: null,
+      compensationPoints: null,
+    };
 
     it('shows only verified reversal status before the first owned purchase grant', async () => {
       harness = await start(profile('rewards'));
@@ -3301,6 +3310,87 @@ describe('reward module selection', () => {
       expect(enqueue).not.toHaveBeenCalled();
     });
 
+    it('discloses only verified settlement coverage before posting and only on opt-in', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, enqueue, run } = harness;
+      const evidence = { ...reversedReservation, orderId, grossMinor: credit, reason: 'private' };
+      db.$queryRaw
+        .mockResolvedValueOnce([evidence])
+        .mockResolvedValueOnce([evidence])
+        .mockResolvedValueOnce([{ ...evidence, fullyReversed: false, hasPendingCase: true }])
+        .mockResolvedValueOnce([{ ...reversedGrant, ruleIds: null }]);
+      await api('driver')
+        .post(reversalLookupPath)
+        .send({ reversalId })
+        .expect(200, {
+          ...owner,
+          grantId: null,
+        });
+      const lookup = () =>
+        api('driver')
+          .post(reversalLookupPath)
+          .query({ includeUnposted: 'true' })
+          .send({ reversalId })
+          .expect(200);
+      const result = await lookup();
+      expect(result.headers['cache-control']).toBe('private, no-store');
+      const expected = { ...owner, grantId: null, evaluation: 'EVALUATED' };
+      expect(result.body).toStrictEqual({
+        ...expected,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+      });
+      expect((await lookup()).body).toStrictEqual({
+        ...expected,
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+      });
+      expect((await lookup()).body).toStrictEqual({
+        ...owner,
+        grantId,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+        grants: [{ grantId, points: 15, compensationPoints: -15 }],
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(4);
+      expect(db.$queryRaw.mock.calls[1]?.[0].values).toEqual(
+        expect.arrayContaining([owner.organizationId, owner.userId, reversalId]),
+      );
+      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('makes foreign, ambiguous and incomplete unposted evidence indistinguishable from a miss', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db } = harness;
+      const row = reversedReservation;
+      for (const rows of [
+        [],
+        [row, row],
+        [row, reversedGrant],
+        [{ ...row, organizationId: tenantB }],
+        [{ ...row, userId: 'USR_peer' }],
+        [{ ...row, reversalId: 'SRV_' + '2'.repeat(26) }],
+        [{ ...row, ruleIds: null }],
+        [{ ...row, ruleIds: [] }],
+        [{ ...row, ruleIds: ['invalid'] }],
+        [{ ...row, ruleIds: [...row.ruleIds, ...row.ruleIds] }],
+        [{ ...row, fullyReversed: null }],
+        [{ ...row, hasPendingCase: null }],
+        [{ ...row, grantId }],
+        [{ ...row, grantCount: 1 }],
+        [{ ...row, ruleId: reversedGrant.ruleId }],
+        [{ ...row, points: 15 }],
+        [{ ...row, compensationPoints: -15 }],
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce(rows);
+        const response = await api('driver')
+          .post(reversalLookupPath)
+          .query({ includeUnposted: 'true' })
+          .send({ reversalId })
+          .expect(200);
+        expect(response.body).toStrictEqual({ ...owner, grantId: null });
+      }
+    });
+
     it('replays only the owned purchase link and posted points evidence in one read', async () => {
       harness = await start(profile('rewards'));
       const { api, db, enqueue, run } = harness;
@@ -3366,17 +3456,34 @@ describe('reward module selection', () => {
       const { api, app, db } = harness;
       const path = reversalLookupPath;
       const body = { reversalId };
+      const optIn = { includeUnposted: 'true' };
       await request(app.getHttpServer()).post(path).send(body).expect(401);
+      await request(app.getHttpServer()).post(path).query(optIn).send(body).expect(401);
       for (const actor of ['auditor', 'supplier', 'no-id']) {
         await api(actor).post(path).send(body).expect(403);
+        await api(actor).post(path).query(optIn).send(body).expect(403);
       }
       await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
+      await api('driver')
+        .post(path)
+        .query(optIn)
+        .set('x-organization-id', tenantB)
+        .send(body)
+        .expect(403);
       await api('driver').post(path).query(body).send(body).expect(400);
+      for (const query of [
+        { includeUnposted: 'false' },
+        { includeUnposted: ['true', 'true'] },
+        { ...optIn, userId: 'USR_peer' },
+      ]) {
+        await api('driver').post(path).query(query).send(body).expect(400);
+      }
       for (const invalid of [
         {},
         { reversalId: orderId },
         { reversalId: [reversalId] },
         { ...body, ...owner },
+        { ...body, ...optIn },
       ]) {
         await api('driver').post(path).send(invalid).expect(400);
       }
@@ -3384,6 +3491,7 @@ describe('reward module selection', () => {
       db.$queryRaw.mockResolvedValue([]);
       for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
         await api(actor).post(path).send(body).expect(200);
+        await api(actor).post(path).query(optIn).send(body).expect(200);
       }
     });
 
