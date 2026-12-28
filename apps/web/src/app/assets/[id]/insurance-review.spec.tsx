@@ -10070,6 +10070,65 @@ describe('saved new-sale simulation in policy history', () => {
       expect(verifyPolicies).not.toHaveBeenCalled();
     }
 
+    it('opens fresh offers from changed saved terms without selecting or submitting a sale', async () => {
+      const refs = [reference, 'older-sale'];
+      sessionStorage.setItem(saved, JSON.stringify(refs));
+      action
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference });
+      const view = render(page());
+
+      fireEvent.click(history().getByRole('button', refresh));
+      const changed = await history().findByRole('group', row('۱'));
+      expect(changed).toHaveTextContent('شرایط پیشنهاد تغییر کرده است');
+      expect(changed).not.toHaveTextContent('ریال');
+      expect(within(changed).getByRole('link', freshSale)).toBeVisible();
+      const unverified = await history().findByRole('group', row('۲'));
+      expect(unverified).toHaveTextContent('وضعیت این رسید تأیید نشد');
+      expect(within(unverified).queryByRole('link', freshSale)).toBeNull();
+
+      const reopened = reopenComparison({
+        kind: 'OK',
+        data: currentOffers.quote,
+        review: { ...scope, tokens: currentOffers.tokens },
+      });
+      view.unmount();
+      render(reopened);
+      expect(screen.getByRole('radio', { name: samples.sampleB })).toBeVisible();
+      expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expectSaleReads(refs);
+      expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(refs));
+    });
+
+    it('withholds fresh comparison when valid saved terms lack a matching comparison context', async () => {
+      const refs = [reference, 'older-sale'];
+      sessionStorage.setItem(saved, JSON.stringify(refs));
+      action
+        .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      const signedQuote = {
+        kind: 'OK',
+        data: currentOffers.quote,
+        review: { ...scope, tokens: currentOffers.tokens },
+      } as const;
+      const view = render(page(signedQuote));
+
+      fireEvent.click(history().getByRole('button', refresh));
+      expect(await history().findByRole('group', row('۱'))).toHaveTextContent(
+        'شرایط پیشنهاد تغییر کرده است',
+      );
+      expect(history().queryByRole('link', freshSale)).toBeNull();
+
+      view.rerender(page({ ...signedQuote, review: scope }, 'org-a', 'another-asset'));
+      expect(history().queryByRole('link', freshSale)).toBeNull();
+      expect(history().queryByRole('group', row('۱'))).toBeNull();
+      expectSaleReads(refs);
+      expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(refs));
+    });
+
     it('retries only failed reads and discloses terms only for verified simulations', async () => {
       const refs = [reference, 'busy', 'expired', 'changed', 'offline', 'mismatch', 'write'];
       sessionStorage.setItem(saved, JSON.stringify(refs));

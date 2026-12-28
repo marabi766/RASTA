@@ -3840,6 +3840,7 @@ function ReceiptHistoryContent({
               <div role="group" aria-label={'وضعیت رسید شمارهٔ ' + number + policyLabel}>
                 <p className="font-medium">وضعیت رسید شمارهٔ {number}</p>
                 <ReceiptStatusSummary status={status} samples={samples} renewal={renewal} />
+                {status === 'CHANGED' && freshSaleComparison}
               </div>
             )}
             {result?.kind === 'SIMULATED' ? (
