@@ -8,9 +8,11 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
   fetchMyIssuanceRevocations,
+  readPendingRefund,
   readPostedRefund,
   readPurchaseHistory,
   readUnpostedRefund,
+  type PendingRefundResult,
   type PostedRefundResult,
   type UnpostedRefundResult,
   type HistoryReadFailure,
@@ -71,6 +73,8 @@ function boundLookupForm(session: WebSession, form: FormData): boolean {
 
 export type UnpostedRefundActionResult =
   UnpostedRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
+export type PendingRefundActionResult =
+  PendingRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
 export type PostedRefundActionResult =
   PostedRefundResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
@@ -95,6 +99,10 @@ async function submitRefund<T>(
 
 export async function submitUnpostedRefund(form: FormData): Promise<UnpostedRefundActionResult> {
   return submitRefund(form, readUnpostedRefund);
+}
+
+export async function submitPendingRefund(form: FormData): Promise<PendingRefundActionResult> {
+  return submitRefund(form, readPendingRefund);
 }
 
 export async function submitPostedRefund(form: FormData): Promise<PostedRefundActionResult> {
