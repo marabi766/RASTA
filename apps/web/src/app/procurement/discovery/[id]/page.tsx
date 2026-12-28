@@ -1074,6 +1074,8 @@ function RfqDetails({
 }): React.JSX.Element {
   const verifiedQuotation = quotation && !('kind' in quotation) ? quotation : null;
   const fields = quotationStatusOnly ? null : (verifiedQuotation?.fields ?? null);
+  const canRefreshQuotation =
+    quotation && ('kind' in quotation ? quotation.kind === 'UNAVAILABLE' : quotationStatusOnly);
   return (
     <div className="flex flex-col gap-4">
       <Section
@@ -1154,19 +1156,23 @@ function RfqDetails({
         <Section
           headingId="rfq-quotation"
           title="پیشنهاد محرمانه"
-          actions={
-            quotationStatusOnly && verifiedQuotation ? <QuotationStatusRefresh /> : undefined
-          }
+          actions={canRefreshQuotation ? <QuotationStatusRefresh /> : undefined}
           description={
             quotationStatusOnly
               ? 'این بخش فقط برای پیگیری است. آخرین وضعیت ثبت‌شده لزوماً نتیجه آخرین تلاش شما برای ارسال را مشخص نمی‌کند.'
               : undefined
           }
         >
-          {quotation === null || 'kind' in quotation ? (
+          {quotation === null ? (
             <ProcurementReadError
               description="وضعیت پیشنهاد خوانده نشد. دسترسی خود را بررسی کنید و دوباره تلاش کنید."
-              correlationId={quotation?.correlationId ?? 'در دسترس نیست'}
+              correlationId="در دسترس نیست"
+            />
+          ) : 'kind' in quotation ? (
+            <ErrorState
+              className="wrap-anywhere"
+              description="وضعیت پیشنهاد خوانده نشد. به‌روزرسانی وضعیت، پیشنهاد را دوباره ارسال نمی‌کند."
+              correlationId={quotation.correlationId}
             />
           ) : fields || quotation.receipt ? (
             <QuotationForm
