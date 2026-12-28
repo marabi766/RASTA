@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement, ReactNode } from 'react';
+import { z } from 'zod';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
@@ -7,6 +8,8 @@ import { FLASH_PARAM } from '@/lib/form-fields';
 import { contextHref } from '@/lib/page-context';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
 import { readFlash } from '@/server/flash';
+import { provincePageEnabled } from '@/server/province';
+import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
 import { supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
@@ -19,9 +22,10 @@ import { supplierDirectoryHref } from '../supplier-directory';
 import { verifiedBuyerOrderHref } from '../supplier-order-link';
 import { supplierComparison, supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
+import { canRetrySupplierRead } from './supplier-read-retry';
 import { actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext, type PageParams } from '@/server/page-context';
 
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
@@ -36,6 +40,42 @@ import { pageContext, pageParamsWithContext } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 const HTTP_UNAUTHORIZED = 401;
+const MS_PER_SECOND = 1000;
+const orderRetryQuery = z.strictObject({
+  // Bounded base64url envelope and the 32-byte signature from signed-payload.
+  fromOrder: z.string().regex(/^[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43}$/),
+});
+const orderRetryEnvelope = z.strictObject({
+  orderId: z.string().regex(RETURN_ORDER_ID_PATTERN),
+  exp: z.number().int().positive(),
+});
+
+// The seller organization needed to verify the signature is missing during
+// an outage. Only round-trip a canonical reference to this same record.
+// Never use its contents for a read or a destination: verifiedBuyerOrderHref
+// authenticates it against the freshly loaded seller and checks both parties.
+function pendingOrderOrigin(query: PageParams): { fromOrder: string } | undefined {
+  const origin = orderRetryQuery.safeParse(query).data;
+  if (!origin || !provincePageEnabled('/orders')) return;
+  const [body, signature] = origin.fromOrder.split('.');
+  if (
+    !body ||
+    !signature ||
+    Buffer.from(signature, 'base64url').toString('base64url') !== signature
+  )
+    return;
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  } catch {
+    return;
+  }
+  const envelope = orderRetryEnvelope.safeParse(payload).data;
+  if (!envelope || envelope.exp * MS_PER_SECOND < Date.now()) return;
+  if (Buffer.from(JSON.stringify(envelope)).toString('base64url') !== body) return;
+  return origin;
+}
 
 export default async function SupplierPage({
   params,
@@ -78,7 +118,20 @@ export default async function SupplierPage({
     fetchOwnPerformance(session, id, result),
     canReturn ? verifiedBuyerOrderHref(session, query, result.data) : undefined,
   ]);
-  const { fromProduct, ...selection } = (canReturn ? supplierComparison(query) : undefined) ?? {};
+  const retryRecord = kind === 'valid' && scope !== undefined && canRetrySupplierRead(result);
+  const comparison =
+    (canReturn || retryRecord) &&
+    query.fromProduct !== undefined &&
+    provincePageEnabled('/marketplace')
+      ? supplierComparison(query)
+      : undefined;
+  // Only a platform reader can open a different organization's seller record.
+  // Performance retries are owner-only, so they cannot originate from a buyer order.
+  const retryOrder =
+    retryRecord && scope.kind === 'PLATFORM' && query.fromOrder !== undefined
+      ? pendingOrderOrigin(query)
+      : undefined;
+  const { fromProduct, ...selection } = (canReturn ? comparison : undefined) ?? {};
   const comparisonHref = fromProduct
     ? contextHref(context, `/marketplace/${encodeURIComponent(fromProduct)}`, selection, {
         bindPath: true,
@@ -133,7 +186,7 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
-          retry={{ id, context }}
+          retry={{ id, context, origin: comparison ?? retryOrder }}
           performance={performance}
           notice={readFlash(
             session,
