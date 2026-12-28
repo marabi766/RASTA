@@ -3300,6 +3300,7 @@ describe('reward module selection', () => {
     const reversedGrant = {
       ...owner,
       reversalId,
+      caseStatus: 'APPLIED',
       grantId,
       ruleId: 'RWR_' + '2'.repeat(26),
       grantCount: 1,
@@ -3437,6 +3438,105 @@ describe('reward module selection', () => {
       expect(db.$transaction).not.toHaveBeenCalled();
       expect(enqueue).not.toHaveBeenCalled();
       expect(run).not.toHaveBeenCalled();
+    });
+
+    it('follows the exact pending reference through application without exposing sibling offsets', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue, run } = harness;
+      const open = { ...reversedGrant, caseStatus: 'OPEN', hasPendingCase: true };
+      db.$queryRaw
+        .mockResolvedValueOnce([open])
+        .mockResolvedValueOnce([open])
+        .mockResolvedValueOnce([{ ...open, caseStatus: 'PROPOSED', grossMinor: credit }])
+        .mockResolvedValueOnce([reversedGrant]);
+      const lookup = (query: { includePending?: string } = { includePending: 'true' }) =>
+        api('driver').post(reversalLookupPath).query(query).send({ reversalId }).expect(200);
+      expect((await lookup({})).body).toStrictEqual({
+        ...owner,
+        grantId: null,
+      });
+      for (const result of [await lookup(), await lookup()]) {
+        expect(result.headers['cache-control']).toBe('private, no-store');
+        expect(result.body).toStrictEqual({
+          ...owner,
+          grantId,
+          reversal: { status: 'PENDING', hasPendingCase: true },
+        });
+      }
+      expect((await lookup()).body).toStrictEqual({
+        ...owner,
+        grantId,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+        grants: [{ grantId, points: 15, compensationPoints: -15 }],
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(4);
+      expect(db.$queryRaw.mock.calls[1]?.[0].values).toEqual(
+        expect.arrayContaining([owner.organizationId, owner.userId, reversalId]),
+      );
+      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.create).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('requires both opt-ins before showing an owned pending reservation', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db } = harness;
+      db.$queryRaw.mockResolvedValue([
+        {
+          ...reversedReservation,
+          caseStatus: 'PROPOSED',
+          fullyReversed: false,
+          hasPendingCase: true,
+        },
+      ]);
+      const lookup = (query: { includeUnposted?: string; includePending?: string }) =>
+        api('driver').post(reversalLookupPath).query(query).send({ reversalId }).expect(200);
+      for (const query of [{ includePending: 'true' }, { includeUnposted: 'true' }]) {
+        expect((await lookup(query)).body).toStrictEqual({ ...owner, grantId: null });
+      }
+      expect(
+        (await lookup({ includePending: 'true', includeUnposted: 'true' })).body,
+      ).toStrictEqual({
+        ...owner,
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal: { status: 'PENDING', hasPendingCase: true },
+      });
+    });
+
+    it('hides rejected, foreign and inconsistent evidence even with both reversal opt-ins', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db } = harness;
+      const row = { ...reversedGrant, caseStatus: 'OPEN', hasPendingCase: true };
+      for (const rows of [
+        [{ ...row, caseStatus: 'REJECTED' }],
+        [{ ...row, caseStatus: undefined }],
+        [{ ...row, organizationId: tenantB }],
+        [{ ...row, userId: 'USR_peer' }],
+        [{ ...row, reversalId: 'SRV_' + '2'.repeat(26) }],
+        [{ ...row, hasPendingCase: false }],
+        [{ ...row, grantCount: 2 }],
+        [
+          { ...row, grantCount: 2 },
+          {
+            ...row,
+            grantCount: 2,
+            grantId: rewardId(1),
+            ruleId: 'RWR_' + '1'.repeat(26),
+            caseStatus: 'APPLIED',
+          },
+        ],
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce(rows);
+        const result = await api('driver')
+          .post(reversalLookupPath)
+          .query({ includeUnposted: 'true', includePending: 'true' })
+          .send({ reversalId })
+          .expect(200);
+        expect(result.body).toStrictEqual({ ...owner, grantId: null });
+      }
     });
 
     it('makes foreign, ambiguous and incomplete unposted evidence indistinguishable from a miss', async () => {
@@ -3775,11 +3875,14 @@ describe('reward module selection', () => {
       const path = reversalLookupPath;
       const body = { reversalId };
       const optIn = { includeUnposted: 'true' };
+      const withPending = { includePending: 'true' };
       await request(app.getHttpServer()).post(path).send(body).expect(401);
       await request(app.getHttpServer()).post(path).query(optIn).send(body).expect(401);
+      await request(app.getHttpServer()).post(path).query(withPending).send(body).expect(401);
       for (const actor of ['auditor', 'supplier', 'no-id']) {
         await api(actor).post(path).send(body).expect(403);
         await api(actor).post(path).query(optIn).send(body).expect(403);
+        await api(actor).post(path).query(withPending).send(body).expect(403);
       }
       await api('driver').post(path).set('x-organization-id', tenantB).send(body).expect(403);
       await api('driver')
@@ -3788,10 +3891,18 @@ describe('reward module selection', () => {
         .set('x-organization-id', tenantB)
         .send(body)
         .expect(403);
+      await api('driver')
+        .post(path)
+        .query(withPending)
+        .set('x-organization-id', tenantB)
+        .send(body)
+        .expect(403);
       await api('driver').post(path).query(body).send(body).expect(400);
       for (const query of [
         { includeUnposted: 'false' },
         { includeUnposted: ['true', 'true'] },
+        { includePending: 'false' },
+        { includePending: ['true', 'true'] },
         { ...optIn, userId: 'USR_peer' },
       ]) {
         await api('driver').post(path).query(query).send(body).expect(400);
@@ -3802,6 +3913,7 @@ describe('reward module selection', () => {
         { reversalId: [reversalId] },
         { ...body, ...owner },
         { ...body, ...optIn },
+        { ...body, ...withPending },
       ]) {
         await api('driver').post(path).send(invalid).expect(400);
       }
@@ -3810,6 +3922,7 @@ describe('reward module selection', () => {
       for (const actor of ['admin', 'unionAdmin', 'orgAdmin', 'manager', 'operator', 'driver']) {
         await api(actor).post(path).send(body).expect(200);
         await api(actor).post(path).query(optIn).send(body).expect(200);
+        await api(actor).post(path).query(withPending).send(body).expect(200);
       }
     });
 

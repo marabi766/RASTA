@@ -108,6 +108,7 @@ import {
   readOwnedReservationReversals,
   type OwnedPurchaseByReversal,
   type OwnedReversedPurchase,
+  type PendingPurchaseByReversal,
   type PurchaseReversal,
 } from './purchase-reversal';
 import type { ReversalReader } from './purchase-reversal-simulation';
@@ -160,7 +161,11 @@ export interface UnpostedPurchaseReversals extends RewardOwner {
   nextCursor?: string;
 }
 export type PurchaseReversalLookup = RewardOwner &
-  (OwnedPurchaseByReversal | { grantId: null; evaluation?: never; reversal?: never });
+  (
+    | OwnedPurchaseByReversal
+    | PendingPurchaseByReversal
+    | { grantId: null; evaluation?: never; reversal?: never }
+  );
 export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string; reversal?: PurchaseReversal }
@@ -2415,12 +2420,14 @@ export class RewardService {
   async lookupPurchaseReversal(
     reversalId: string,
     includeUnposted = false,
+    includePending = false,
   ): Promise<PurchaseReversalLookup> {
     const scope = this.purchaseReversalReader();
     const purchase = await readOwnedPurchaseByReversal(
       this.prisma.client,
       reversalId,
       includeUnposted,
+      includePending,
     );
     return { ...scope, ...(purchase ?? { grantId: null }) };
   }

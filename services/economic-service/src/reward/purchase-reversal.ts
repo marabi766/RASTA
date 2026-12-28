@@ -618,8 +618,12 @@ const ownedAppliedReversal = z.object({
   hasPendingCase: z.boolean(),
 });
 
-const ownedReversalGrant = ownedAppliedReversal.extend({
+const ownedReversalCase = ownedAppliedReversal.extend({
   reversalId: reversalIdSchema,
+  caseStatus: caseReference.shape.status,
+});
+
+const ownedReversalGrant = ownedReversalCase.extend({
   grantCount: z.int().positive(),
   grantId: grantIdSchema,
   ruleId: frozenRuleIdSchema,
@@ -632,8 +636,7 @@ const reservationRuleIds = z
   .nonempty()
   .refine((ids) => new Set(ids).size === ids.length);
 
-const ownedReversalReservation = ownedAppliedReversal.extend({
-  reversalId: reversalIdSchema,
+const ownedReversalReservation = ownedReversalCase.extend({
   ruleIds: reservationRuleIds,
   grantCount: z.null(),
   grantId: z.null(),
@@ -651,6 +654,21 @@ export interface OwnedReversedPurchase {
 export type OwnedPurchaseByReversal =
   | OwnedReversedPurchase
   | { grantId: null; evaluation: 'EVALUATED'; reversal: OwnedReversedPurchase['reversal'] };
+
+export type PendingPurchaseByReversal = {
+  reversal: { status: 'PENDING'; hasPendingCase: true };
+} & ({ grantId: string } | { grantId: null; evaluation: 'EVALUATED' });
+
+function pendingPurchase(
+  row: z.infer<typeof ownedReversalCase> & { grantId: string | null },
+  includePending: boolean,
+): PendingPurchaseByReversal | null {
+  if (!includePending || !row.hasPendingCase) return null;
+  const reversal = { status: 'PENDING', hasPendingCase: true } as const;
+  return row.grantId === null
+    ? { grantId: null, evaluation: 'EVALUATED', reversal }
+    : { grantId: row.grantId, reversal };
+}
 
 function appliedReversal(
   row: z.infer<typeof ownedAppliedReversal>,
@@ -894,8 +912,8 @@ export async function readOwnedReservationReversal(
   return appliedReversal(result.data);
 }
 
-/** The reference identifies one applied case. Offsets belong to the purchase
- * and frozen rule, so sibling cases must resolve to the same stored evidence.
+/** The reference identifies one case. Only applied references expose the
+ * purchase-wide offsets, even when a pending case has an applied sibling.
  * Read journals, owner, posted grants and any pre-grant evidence in one snapshot. */
 export function readOwnedPurchaseByReversal(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
@@ -907,11 +925,18 @@ export function readOwnedPurchaseByReversal(
   reversalId: string,
   includeUnposted: boolean,
 ): Promise<OwnedPurchaseByReversal | null>;
+export function readOwnedPurchaseByReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  reversalId: string,
+  includeUnposted: boolean,
+  includePending: boolean,
+): Promise<OwnedPurchaseByReversal | PendingPurchaseByReversal | null>;
 export async function readOwnedPurchaseByReversal(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   reversalId: string,
   includeUnposted = false,
-): Promise<OwnedPurchaseByReversal | null> {
+  includePending = false,
+): Promise<OwnedPurchaseByReversal | PendingPurchaseByReversal | null> {
   const caller = tryGetContext();
   if (
     caller?.authType !== 'USER' ||
@@ -923,14 +948,18 @@ export async function readOwnedPurchaseByReversal(
     return null;
 
   const { organizationId, userId } = caller;
+  const coverage = includePending
+    ? settledOrApplied
+    : Prisma.sql`case_status = 'APPLIED' AND ${appliedCoverage}`;
   const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
     ${verifiedPurchases(organizationId, { reversalId })}
-    SELECT t.reversal_id AS "reversalId", t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase",
+    SELECT t.reversal_id AS "reversalId", t.case_status AS "caseStatus",
+           t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase",
            e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            posted.id AS "grantId", posted.rule_id AS "ruleId", posted.points,
            posted.grant_count AS "grantCount", posted.compensation_points AS "compensationPoints",
            CASE WHEN posted.id IS NULL THEN e.rule_ids END AS "ruleIds"
-    FROM (SELECT * FROM verified WHERE case_status = 'APPLIED' AND ${appliedCoverage}) t
+    FROM (SELECT * FROM verified WHERE ${coverage}) t
     JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
       AND e.subject_user_id = ${userId}
     LEFT JOIN LATERAL (
@@ -951,6 +980,7 @@ export async function readOwnedPurchaseByReversal(
         row.reversalId !== reversalId
       )
         return null;
+      if (row.caseStatus !== 'APPLIED') return pendingPurchase(row, includePending);
       return { grantId: null, evaluation: 'EVALUATED', reversal: appliedReversal(row) };
     }
   }
@@ -966,6 +996,7 @@ export async function readOwnedPurchaseByReversal(
         g.organizationId !== organizationId ||
         g.userId !== userId ||
         g.reversalId !== reversalId ||
+        g.caseStatus !== first.caseStatus ||
         g.grantCount !== rows.length ||
         g.fullyReversed !== first.fullyReversed ||
         g.hasPendingCase !== first.hasPendingCase ||
@@ -973,6 +1004,7 @@ export async function readOwnedPurchaseByReversal(
     )
   )
     return null;
+  if (first.caseStatus !== 'APPLIED') return pendingPurchase(first, includePending);
   return {
     grantId: first.grantId,
     reversal: appliedReversal(first),
