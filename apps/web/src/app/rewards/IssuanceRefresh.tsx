@@ -1,19 +1,34 @@
 'use client';
 
-import { useRouter } from 'next/navigation';
+import { Label } from '@radix-ui/react-label';
+import { unstable_rethrow, useRouter } from 'next/navigation';
 import { createContext, useContext, useState, useTransition } from 'react';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, toPersianDigits } from '@/lib/format';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { IssuanceHistory } from '@/server/rewards';
 import { Button } from '@/ui';
+import { type IssuanceOutcomesActionResult, submitIssuanceOutcomes } from './actions';
+import { IssuancePoints } from './IssuancePoints';
 
 type Summary = IssuanceHistory['summary'];
 type Award = { number: string; compensationPoints: number };
-type RefreshRow = Award & { matchKey: string; visible: boolean; action: React.JSX.Element };
+type RefreshRow = Award & {
+  matchKey: string;
+  visible: boolean;
+  recheckRef?: string;
+  action: React.JSX.Element;
+};
+type Batch = {
+  keys: string[];
+  result?: IssuanceOutcomesActionResult | { kind: 'loading' };
+};
 type Snapshot = { summary: Summary; visible: ReadonlyMap<string, Award> };
 const RefreshAction = createContext<{
   pending: boolean;
   refresh: () => void;
   inline: ReadonlyMap<string, React.JSX.Element>;
+  selection: React.JSX.Element | null;
 } | null>(null);
 // History compares posted totals only. Grants and cap reductions belong to individual reads.
 const fields = [
@@ -42,6 +57,63 @@ export function IssuanceRowAction({ matchKey }: { matchKey: string }): React.JSX
   return useContext(RefreshAction)?.inline.get(matchKey) ?? null;
 }
 
+export function IssuanceSelection(): React.JSX.Element | null {
+  return useContext(RefreshAction)?.selection ?? null;
+}
+
+function BatchFeedback({
+  result,
+  targets,
+}: {
+  result: Batch['result'];
+  targets: readonly Award[];
+}): React.JSX.Element | null {
+  if (!result) return null;
+  if (result.kind === 'loading') return <p role="status">در حال بررسی صدورهای انتخاب‌شده…</p>;
+  if (result.kind !== 'batch') {
+    const messages = {
+      invalid: 'انتخاب معتبر نیست یا زمان بررسی گذشته است. سابقهٔ صدور را به‌روز کنید.',
+      forbidden: 'دسترسی به سابقهٔ صدور تأیید نشد. صفحه را دوباره باز کنید.',
+      unavailable: 'نتیجهٔ بررسی گروهی تأیید نشد. دوباره تلاش کنید.',
+    };
+    return (
+      <p role="alert">
+        {result.kind === 'REFUSED'
+          ? SESSION_REFUSAL_MESSAGES[result.reason]
+          : messages[result.kind]}
+      </p>
+    );
+  }
+  return (
+    <div role="status" className="space-y-2">
+      <p>نتیجهٔ بررسی گروهی (شبیه‌سازی)؛ امتیازها قابل خرج یا تبدیل به اعتبار نیستند.</p>
+      <p>برای مشاهدهٔ تغییرات در فهرست و جمع امتیازها، سابقهٔ صدور را به‌روز کنید.</p>
+      <ul aria-label="نتیجهٔ بررسی صدورهای انتخاب‌شده" className="divide-y divide-border">
+        {targets.map(({ number, compensationPoints }, index) => {
+          const outcome = result.outcomes[index];
+          return (
+            <li key={number} className="space-y-2 py-3">
+              <h4 className="font-medium">صدور {number}</h4>
+              {!outcome ? (
+                <p>نتیجه‌ای برای این صدور در سابقهٔ شما پیدا نشد.</p>
+              ) : outcome.status === 'REVOKED_BEFORE_AWARD' ? (
+                <p>این صدور پیش از ثبت امتیاز باطل شد و امتیازی اضافه نشد.</p>
+              ) : (
+                <>
+                  {outcome.compensationPoints !== String(compensationPoints) && (
+                    <p>اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.</p>
+                  )}
+                  <IssuancePoints values={outcome} />
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function useIssuanceRefreshPending(): boolean {
   return useContext(RefreshAction)?.pending ?? false;
 }
@@ -66,6 +138,7 @@ export function IssuanceRefresh({
   readId,
   summary,
   cappedOnly,
+  selection,
   rows,
   refreshHref,
   children,
@@ -73,12 +146,14 @@ export function IssuanceRefresh({
   readId: string;
   summary: Summary | null;
   cappedOnly?: boolean;
+  selection?: { csrf: string; submission: string; limit: number };
   rows: readonly RefreshRow[];
   refreshHref?: string | undefined;
   children?: React.ReactNode;
 }): React.JSX.Element | null {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
+  const [batch, setBatch] = useState<Batch>({ keys: [] });
   const [read, setRead] = useState<{
     id: string;
     last: Snapshot | null;
@@ -94,6 +169,7 @@ export function IssuanceRefresh({
   // Every successful read advances the baseline, including filter navigation.
   // Only an explicit refresh presents a comparison. Never treat errors as zero.
   if (read.id !== readId) {
+    setBatch({ keys: [] });
     setRead({
       id: readId,
       last: summary ? snapshot(summary, rows) : read.last,
@@ -102,6 +178,72 @@ export function IssuanceRefresh({
     });
     return null;
   }
+
+  // Resolve the current page in display order, never in the order of clicks.
+  const targets = rows.flatMap(({ visible, recheckRef, matchKey, number, compensationPoints }) =>
+    visible && recheckRef && batch.keys.includes(matchKey)
+      ? [{ recheckRef, number, compensationPoints }]
+      : [],
+  );
+  const { result } = batch;
+  const retry =
+    result?.kind === 'unavailable' ||
+    (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
+  const blocked = pending || (!!result && result.kind !== 'batch' && !retry);
+
+  async function checkSelected(): Promise<void> {
+    if (
+      !selection ||
+      blocked ||
+      !targets.length ||
+      targets.length > selection.limit ||
+      targets.length !== batch.keys.length
+    )
+      return;
+    const form = new FormData();
+    form.set(CSRF_FIELD, selection.csrf);
+    form.set(SUBMISSION_FIELD, selection.submission);
+    for (const target of targets) form.append('recheckRef', target.recheckRef);
+    const request: Batch = { keys: batch.keys, result: { kind: 'loading' } };
+    setBatch(request);
+    let response: IssuanceOutcomesActionResult;
+    try {
+      response = await submitIssuanceOutcomes(form);
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    // A refresh, navigation or session change invalidates an in-flight batch.
+    setBatch((current) =>
+      current === request ? { keys: request.keys, result: response } : current,
+    );
+  }
+
+  const selectionControls =
+    selection && summary ? (
+      <div
+        role="region"
+        aria-label="بررسی گروهی صدورها"
+        className="mt-3 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm"
+      >
+        <p>
+          برای بررسی گروهی، حداکثر {toPersianDigits(String(selection.limit))} صدور از همین صفحه
+          انتخاب کنید.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            type="button"
+            className="min-h-11"
+            disabled={blocked || !targets.length}
+            onClick={checkSelected}
+          >
+            {retry ? 'تلاش دوباره برای بررسی گروهی' : 'بررسی صدورهای انتخاب‌شده'}
+          </Button>
+          <span>{toPersianDigits(String(targets.length))} صدور انتخاب شده است.</span>
+        </div>
+        <BatchFeedback result={result} targets={targets} />
+      </div>
+    ) : null;
 
   const previous = read.previous;
   const changes =
@@ -117,14 +259,41 @@ export function IssuanceRefresh({
   const inline = new Map<string, React.JSX.Element>();
   for (const row of rows) {
     const before = previous?.visible.get(row.matchKey);
-    if (before && before.compensationPoints !== row.compensationPoints) {
-      changed.push({ row, before });
-    } else if (row.visible) {
-      inline.set(row.matchKey, row.action);
+    const moved = before && before.compensationPoints !== row.compensationPoints;
+    if (moved) changed.push({ row, before });
+    if (row.visible) {
+      const checked = batch.keys.includes(row.matchKey);
+      const label = 'انتخاب صدور ' + row.number;
+      inline.set(
+        row.matchKey,
+        <>
+          {selection && row.recheckRef && (
+            <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                aria-label={label}
+                className="size-5 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                checked={checked}
+                disabled={blocked || (!checked && targets.length >= selection.limit)}
+                onChange={() =>
+                  setBatch({
+                    keys: checked
+                      ? batch.keys.filter((key) => key !== row.matchKey)
+                      : [...batch.keys, row.matchKey],
+                  })
+                }
+              />
+              {label}
+            </Label>
+          )}
+          {!moved && row.action}
+        </>,
+      );
     }
   }
 
   function refresh(): void {
+    setBatch({ keys: [] });
     setRead({ ...read, requested: true, previous: null });
     startTransition(() => {
       if (refreshHref) router.replace(refreshHref, { scroll: false });
@@ -195,7 +364,7 @@ export function IssuanceRefresh({
     </div>
   );
   return (
-    <RefreshAction.Provider value={{ pending, refresh, inline }}>
+    <RefreshAction.Provider value={{ pending, refresh, inline, selection: selectionControls }}>
       {controls}
       {children}
     </RefreshAction.Provider>

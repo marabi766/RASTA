@@ -9,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
+  ISSUANCE_OUTCOME_LIMIT,
   PURCHASE_HISTORY,
   type IssuanceHistory,
   type IssuanceNavigation,
@@ -25,6 +26,7 @@ import {
   fetchMyRewards,
   issuanceNavigation,
   issuanceRefresh,
+  isIssuanceVisible,
   isOutstandingStatus,
   isPurchaseDiscrepancy,
   lookupIssuance,
@@ -58,7 +60,7 @@ import {
 import { IssuanceLookup } from './IssuanceLookup';
 import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
-import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
+import { IssuanceRefresh, IssuanceRowAction, IssuanceSelection } from './IssuanceRefresh';
 import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
 import { PendingRefunds, PostedRefunds, UnpostedRefunds } from './UnpostedRefunds';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
@@ -892,7 +894,7 @@ function issuanceRows(
     row,
     number: offset + index + 1,
     // Only the page-local comparison keeps other rows for refresh matching.
-    visible: filter !== 'retained' || row.compensationPoints === 0,
+    visible: isIssuanceVisible(filter, row.compensationPoints),
   }));
 }
 
@@ -971,6 +973,7 @@ function IssuanceDetails({
       ) : (
         <details open={!!filter || paged}>
           <summary className="cursor-pointer">جزئیات {points(matches.length)} مورد صدور</summary>
+          <IssuanceSelection />
           <ol className="divide-y divide-border">
             {matches.map(({ row, number }) => (
               <li key={row.matchKey} value={number} className="space-y-2 py-3">
@@ -1735,8 +1738,14 @@ export default async function RewardsPage({
                 readId={refresh.readId}
                 summary={refresh.summary}
                 cappedOnly={navigation.cappedOnly}
+                selection={{
+                  csrf: session.csrfToken,
+                  submission: mintSubmissionId(session),
+                  limit: ISSUANCE_OUTCOME_LIMIT,
+                }}
                 rows={awards.map(({ row, number, visible }) => ({
                   matchKey: row.matchKey,
+                  ...(visible && { recheckRef: row.recheckRef }),
                   number: points(number),
                   compensationPoints: row.compensationPoints,
                   visible,
