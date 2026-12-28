@@ -2612,17 +2612,21 @@ function ReadOnlyReceiptList({
   // The checked receipt is a comparison candidate only for this view. The storage
   // snapshot must still match the original saved list and pending request exactly.
   const recoveredReference = recovered?.reference;
-  const canEnterSecond = !renewal || references.length === 0;
+  const hasSavedRenewals = renewal && references.length > 0;
+  const [manualOpen, setManualOpen] = useState(false);
+  const canEnterSecond = !hasSavedRenewals || manualOpen;
   const saleContext = pendingReference ? undefined : recovered?.saleContext;
   const secondInput = useRef<HTMLInputElement>(null);
   const [secondError, setSecondError] = useState('');
   function secondReferenceError(reference: string): string {
     if (!isReference(reference)) return 'شناسهٔ پیگیری رسید دوم معتبر نیست.';
     if (reference === recoveredReference) return 'شناسهٔ رسید دوم باید با رسید اول متفاوت باشد.';
-    if (reference === pendingReference || references.includes(reference))
-      return renewal
+    if (reference === pendingReference || references.includes(reference)) {
+      if (!renewal) return 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
+      return reference === pendingReference
         ? 'شناسهٔ رسید تمدید دیگری را وارد کنید که مربوط به درخواست در انتظار نیست.'
-        : 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
+        : 'این رسید تمدید ذخیره شده است. آن را از فهرست رسیدها انتخاب کنید.';
+    }
     return '';
   }
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
@@ -2672,6 +2676,7 @@ function ReadOnlyReceiptList({
   const single = !busy && lookup?.kind === 'SINGLE' ? lookup : null;
   const result = single?.result;
   const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
+  const recoveredOpen = !!recoveredReference && opened === recoveredReference;
   const candidates = !recovered || opened ? references : [];
   const titlePrefix = renewal
     ? 'مشاهدهٔ رسید قبلی تمدید شمارهٔ '
@@ -2689,7 +2694,20 @@ function ReadOnlyReceiptList({
             : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
         </p>
       )}
-      {canEnterSecond && recoveredReference && opened === recoveredReference && (
+      {hasSavedRenewals && recoveredOpen && (
+        <Button
+          type="button"
+          tone="secondary"
+          aria-expanded={manualOpen}
+          onClick={() => {
+            setSecondError('');
+            setManualOpen(!manualOpen);
+          }}
+        >
+          {manualOpen ? 'بستن فرم رسید دوم تمدید' : 'ورود شناسهٔ رسید دوم تمدید'}
+        </Button>
+      )}
+      {canEnterSecond && recoveredOpen && (
         <form
           className="flex flex-col items-start gap-2"
           aria-label="مقایسهٔ دو رسید بازیابی‌شده"
