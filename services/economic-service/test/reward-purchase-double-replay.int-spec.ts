@@ -8,6 +8,7 @@ import type { OrderPurchaseFact } from '../src/provenance/source-facts.client';
 import { purchasePostingFixtureProvider } from '../src/reward/purchase-posting-simulation';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
 import { inspectPurchaseReservationInTransaction } from '../src/reward/purchase-reservation-evidence';
+import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import { readOwnedPurchaseByReversal } from '../src/reward/purchase-reversal';
 import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
 
@@ -154,14 +155,14 @@ async function seedRefundCase(tx: ExtendedPrismaClient, journalId: string): Prom
 }
 
 // Model a historical grant without enabling provincial issuance.
-async function seedGrant(tx: ExtendedPrismaClient): Promise<Reward> {
+async function seedGrant(tx: ExtendedPrismaClient, sourceReference = orderId): Promise<Reward> {
   const original = await tx.reward.create({
     data: {
       ...member,
       id: id('RWD'),
       ruleId,
       triggerEvent: completion.eventName,
-      sourceReference: orderId,
+      sourceReference,
       points,
       periodKey: '2026-03',
       occurredAt: at,
@@ -187,6 +188,121 @@ async function writes(tx: ExtendedPrismaClient): Promise<bigint> {
 describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
   const service = new PrismaService(ownerDatabaseUrl());
   afterAll(async () => service.stop());
+
+  // Keep service reads on the transaction that owns the temporary settlement evidence.
+  function rewardsInTransaction(tx: ExtendedPrismaClient): ReturnType<typeof wire>['rewards'] {
+    const scoped = new Proxy(service, {
+      get(target, key, receiver): unknown {
+        if (key !== 'client') return Reflect.get(target, key, receiver);
+        return {
+          $queryRaw: tx.$queryRaw.bind(tx),
+          $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+        };
+      },
+    });
+    return wire(scoped, {
+      ...testEnv(profile.modules),
+      MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
+      ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+    }).rewards;
+  }
+
+  it('replays a mixed order lookup on owned durable grants and evaluations without writes', async () => {
+    const rollback = new Error('rollback mixed purchase lookup');
+    await expect(
+      runWithContext(caller(buyer), () =>
+        service.client.$transaction(
+          async (client) => {
+            const tx = client as ExtendedPrismaClient;
+            await seedPurchase(tx);
+            await tx.rewardBalance.create({ data: member });
+            const rewards = rewardsInTransaction(tx);
+            const reservations = new PurchaseReservationRepository(tx);
+            const reserve = async (
+              sourceReference: string,
+              owner: typeof member,
+              amount: number,
+            ): Promise<void> => {
+              const source = {
+                organizationId: owner.organizationId,
+                triggerEvent: 'ORDER_COMPLETED' as const,
+                sourceReference,
+              };
+              const details = amount ? [{ ruleId, points: amount, periodKey: '2026-03' }] : [];
+              await expect(
+                runWithContext(caller(owner.organizationId), () =>
+                  reservations.insert([source, owner.userId, at], id('EVT'), details),
+                ),
+              ).resolves.toBe(true);
+            };
+            await reserve(orderId, member, points);
+            const compensated = await seedGrant(tx);
+            const journalId = id('JRN');
+            await seedRefundJournal(tx, journalId);
+            await seedRefundCase(tx, journalId);
+            await expect(
+              rewards.reconcilePurchaseReversalInTransaction(tx, {
+                organizationId: buyer,
+                reversalId,
+              }),
+            ).resolves.toBe('COMPENSATED');
+
+            const postedId = id('ORD');
+            const reservedId = id('ORD');
+            const foreignId = id('ORD');
+            const peerId = id('ORD');
+            const stranger = { ...member, organizationId: foreign };
+            const peer = { ...member, userId: 'USR-TEST-OTHER' };
+            const remainder = 5;
+            await reserve(postedId, member, points);
+            const posted = await seedGrant(tx, postedId);
+            await reserve(reservedId, member, remainder);
+            await reserve(foreignId, stranger, 0);
+            await reserve(peerId, peer, 0);
+            const orderIds = [reservedId, foreignId, orderId, peerId, postedId];
+            const read = (owner: typeof member, includePoints = false) =>
+              asActor({ ...owner, subject: 'fixture-subject' }, () =>
+                rewards.lookupPurchases(orderIds, includePoints),
+              );
+            const miss = { grantId: null };
+            const noRule = { ...miss, evaluation: 'NO_RULE' };
+            const before = await writes(tx);
+            for (const includePoints of [false, true, true]) {
+              expect(await read(member, includePoints)).toStrictEqual({
+                ...member,
+                items: [
+                  {
+                    ...miss,
+                    evaluation: 'EVALUATED',
+                    outstandingRuleCount: 1,
+                    ...(includePoints && { outstandingPoints: remainder }),
+                  },
+                  miss,
+                  {
+                    grantId: compensated.id,
+                    reversal: { status: 'APPLIED', hasPendingCase: false },
+                  },
+                  miss,
+                  { grantId: posted.id },
+                ],
+              });
+            }
+            expect(await read(stranger, true)).toStrictEqual({
+              ...stranger,
+              items: [miss, noRule, miss, miss, miss],
+            });
+            expect(await read(peer, true)).toStrictEqual({
+              ...peer,
+              items: [miss, miss, miss, noRule, miss],
+            });
+            expect(await writes(tx)).toBe(before);
+            throw rollback;
+          },
+          { isolationLevel: 'RepeatableRead' },
+        ),
+      ),
+    ).rejects.toBe(rollback);
+  });
 
   it.each([
     'missing reservation',
@@ -222,21 +338,7 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
               VALUES (${buyer}, ${completion.eventName}, ${orderId}, ${ruleId}, ${points}, '2026-03')
             `;
           }
-          // All service reads must see the same uncommitted fixture and temporary evidence.
-          const scoped = new Proxy(service, {
-            get(target, key, receiver): unknown {
-              if (key !== 'client') return Reflect.get(target, key, receiver);
-              return {
-                $queryRaw: tx.$queryRaw.bind(tx),
-                $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
-              };
-            },
-          });
-          const { rewards } = wire(scoped, {
-            ...testEnv(profile.modules),
-            MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
-            ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
-          });
+          const rewards = rewardsInTransaction(tx);
           const owner = { ...member, subject: 'fixture-subject' };
           const history = await asActor(owner, () =>
             rewards.myRewards(1, undefined, 'ORDER_COMPLETED'),

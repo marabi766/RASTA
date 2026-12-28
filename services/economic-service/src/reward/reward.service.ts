@@ -10,6 +10,7 @@ import {
   ERROR_CODES,
   ID_PREFIXES,
   parseEnvelope,
+  prefixedIdSchema,
   userIdSchema,
 } from '@rasta/contracts';
 import {
@@ -183,18 +184,26 @@ export type PurchaseReversalLookup = RewardOwner & PurchaseReversalLookupItem;
 export interface PurchaseReversalLookups extends RewardOwner {
   items: PurchaseReversalLookupItem[];
 }
-export type PurchaseLookup = RewardOwner &
-  (
-    | { grantId: string; reversal?: PurchaseReversal }
-    | { grantId: null; evaluation?: 'NO_RULE' }
-    | {
-        grantId: null;
-        evaluation: 'EVALUATED';
-        reversal?: OwnedReversedPurchase['reversal'];
-        outstandingRuleCount?: number;
-        outstandingPoints?: number;
-      }
-  );
+export const MAX_PURCHASE_LOOKUPS = 5;
+export const purchaseLookupIdsSchema = prefixedIdSchema(ID_PREFIXES.order)
+  .array()
+  .min(1)
+  .max(MAX_PURCHASE_LOOKUPS)
+  .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct');
+type PurchaseLookupItem =
+  | { grantId: string; reversal?: PurchaseReversal }
+  | { grantId: null; evaluation?: 'NO_RULE' }
+  | {
+      grantId: null;
+      evaluation: 'EVALUATED';
+      reversal?: OwnedReversedPurchase['reversal'];
+      outstandingRuleCount?: number;
+      outstandingPoints?: number;
+    };
+export type PurchaseLookup = RewardOwner & PurchaseLookupItem;
+export interface PurchaseLookups extends RewardOwner {
+  items: PurchaseLookupItem[];
+}
 const purchaseIdentity = {
   id: true,
   organizationId: true,
@@ -2308,88 +2317,121 @@ export class RewardService {
 
   // One owned grant opens the existing detail read, independent of list filters or cursors.
   async lookupPurchase(
-    input: string | Extract<PurchaseLookupDto, { evaluationRef: string }>,
+    input: string | EvaluationKey,
     includeReservedPoints = false,
   ): Promise<PurchaseLookup> {
     const scope = this.standingReader();
-    const purchaseScope = { organizationId: scope.organizationId, triggerEvent: PURCHASE_TRIGGER };
-    const evaluationScope = { ...purchaseScope, subjectUserId: scope.userId, origin: 'EVENT' };
-    const missing = { ...scope, grantId: null };
-    // A grant can post during lookup. Resolve both answers from the same snapshot.
     return this.prisma.client.$transaction(
-      async (tx): Promise<PurchaseLookup> => {
-        // Resolve against the durable evaluation, even after it leaves the recent list.
-        const decision =
-          typeof input === 'string' ? undefined : await findOwnedEvaluation(tx, scope, input);
-        const orderId = typeof input === 'string' ? input : decision?.sourceReference;
-        if (!orderId) return missing;
-        const source = { ...purchaseScope, sourceReference: orderId };
-        const grantQuery = {
-          where: { ...source, userId: scope.userId },
-          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          select: { ...purchaseIdentity, ruleId: true },
-        } satisfies Prisma.RewardFindFirstArgs;
-        const newest = await tx.reward.findFirst(grantQuery);
-        const candidate =
-          decision ??
-          (await tx.rewardSourceEvaluation.findFirst({
-            where: { ...evaluationScope, sourceReference: orderId },
-            select: purchaseEvaluation,
-          }));
-        const evaluation =
-          candidate && matchesPurchaseEvaluation(candidate, scope, orderId) ? candidate : undefined;
-        const rules =
-          evaluation?.outcome === 'EVALUATED' ? frozenPurchaseRules(evaluation.ruleIds) : undefined;
-        // Only a newer legacy grant can mask the newest frozen grant.
-        const frozen =
-          newest && rules && !rules.has(newest.ruleId)
-            ? await tx.reward.findFirst({
-                ...grantQuery,
-                where: { ...grantQuery.where, ruleId: { in: [...rules] } },
-              })
-            : null;
-        const anchor = frozen ?? newest;
-        if (anchor) {
-          const matches =
-            anchor.organizationId === scope.organizationId &&
-            anchor.userId === scope.userId &&
-            anchor.triggerEvent === PURCHASE_TRIGGER &&
-            anchor.sourceReference === orderId;
-          if (!matches) return missing;
-          // A legacy grant still opens detail, but cannot inherit a sibling's reversal.
-          const reversal = rules?.has(anchor.ruleId)
-            ? await readOwnedPurchaseReversal(tx, anchor.id, orderId)
-            : null;
-          return { ...scope, grantId: anchor.id, ...(reversal && { reversal }) };
+      async (tx) => ({
+        ...scope,
+        ...(await this.readPurchaseLookup(tx, scope, input, includeReservedPoints)),
+      }),
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async lookupPurchases(
+    orderIds: readonly string[],
+    includeReservedPoints = false,
+  ): Promise<PurchaseLookups> {
+    const scope = this.verifiedPurchaseReader();
+    const ids = purchaseLookupIdsSchema.safeParse(orderIds);
+    if (!ids.success) {
+      const message = 'Invalid order ID list';
+      throw RastaError.validation([{ path: 'orderIds', message }], message);
+    }
+
+    // Posting or compensation can race a read. Keep every position on the same snapshot.
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const items: PurchaseLookupItem[] = [];
+        for (const orderId of ids.data) {
+          items.push(await this.readPurchaseLookup(tx, scope, orderId, includeReservedPoints));
         }
-        if (!evaluation || (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED'))
-          return missing;
-        if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
-        // A refund can precede posting. The reservation stays unposted and
-        // cannot imply either a grant or an offset in this snapshot.
-        const reversal = rules
-          ? await readOwnedReservationReversal(tx, orderId, evaluation.ruleIds)
-          : null;
-        const outstandingPoints =
-          rules && includeReservedPoints
-            ? outstandingReservationPoints(
-                rules,
-                await purchaseReservationPoints(tx, scope, orderId, rules),
-              )
-            : undefined;
-        return {
-          ...missing,
-          evaluation: 'EVALUATED',
-          ...(reversal && { reversal }),
-          ...(rules && { outstandingRuleCount: rules.size }),
-          ...(outstandingPoints !== undefined && { outstandingPoints }),
-        };
+        return { ...scope, items };
       },
       { isolationLevel: 'RepeatableRead' },
     );
   }
 
-  private purchaseReversalReader(): RewardOwner {
+  private async readPurchaseLookup(
+    tx: Pick<ExtendedPrismaClient, 'reward' | 'rewardSourceEvaluation' | '$queryRaw'>,
+    scope: RewardOwner,
+    input: string | EvaluationKey,
+    includeReservedPoints: boolean,
+  ): Promise<PurchaseLookupItem> {
+    const purchaseScope = { organizationId: scope.organizationId, triggerEvent: PURCHASE_TRIGGER };
+    const evaluationScope = { ...purchaseScope, subjectUserId: scope.userId, origin: 'EVENT' };
+    const missing = { grantId: null };
+    // Resolve against the durable evaluation, even after it leaves the recent list.
+    const decision =
+      typeof input === 'string' ? undefined : await findOwnedEvaluation(tx, scope, input);
+    const orderId = typeof input === 'string' ? input : decision?.sourceReference;
+    if (!orderId) return missing;
+    const source = { ...purchaseScope, sourceReference: orderId };
+    const grantQuery = {
+      where: { ...source, userId: scope.userId },
+      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      select: { ...purchaseIdentity, ruleId: true },
+    } satisfies Prisma.RewardFindFirstArgs;
+    const newest = await tx.reward.findFirst(grantQuery);
+    const candidate =
+      decision ??
+      (await tx.rewardSourceEvaluation.findFirst({
+        where: { ...evaluationScope, sourceReference: orderId },
+        select: purchaseEvaluation,
+      }));
+    const evaluation =
+      candidate && matchesPurchaseEvaluation(candidate, scope, orderId) ? candidate : undefined;
+    const rules =
+      evaluation?.outcome === 'EVALUATED' ? frozenPurchaseRules(evaluation.ruleIds) : undefined;
+    // Only a newer legacy grant can mask the newest frozen grant.
+    const frozen =
+      newest && rules && !rules.has(newest.ruleId)
+        ? await tx.reward.findFirst({
+            ...grantQuery,
+            where: { ...grantQuery.where, ruleId: { in: [...rules] } },
+          })
+        : null;
+    const anchor = frozen ?? newest;
+    if (anchor) {
+      const matches =
+        anchor.organizationId === scope.organizationId &&
+        anchor.userId === scope.userId &&
+        anchor.triggerEvent === PURCHASE_TRIGGER &&
+        anchor.sourceReference === orderId;
+      if (!matches) return missing;
+      // A legacy grant still opens detail, but cannot inherit a sibling's reversal.
+      const reversal = rules?.has(anchor.ruleId)
+        ? await readOwnedPurchaseReversal(tx, anchor.id, orderId)
+        : null;
+      return { grantId: anchor.id, ...(reversal && { reversal }) };
+    }
+    if (!evaluation || (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED'))
+      return missing;
+    if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
+    // A refund can precede posting. The reservation stays unposted and
+    // cannot imply either a grant or an offset in this snapshot.
+    const reversal = rules
+      ? await readOwnedReservationReversal(tx, orderId, evaluation.ruleIds)
+      : null;
+    const outstandingPoints =
+      rules && includeReservedPoints
+        ? outstandingReservationPoints(
+            rules,
+            await purchaseReservationPoints(tx, scope, orderId, rules),
+          )
+        : undefined;
+    return {
+      ...missing,
+      evaluation: 'EVALUATED',
+      ...(reversal && { reversal }),
+      ...(rules && { outstandingRuleCount: rules.size }),
+      ...(outstandingPoints !== undefined && { outstandingPoints }),
+    };
+  }
+
+  private verifiedPurchaseReader(): RewardOwner {
     assertNotAuditor();
     const scope = this.standingReader();
     const caller = getContext();
@@ -2412,7 +2454,7 @@ export class RewardService {
     ) => Promise<Row[]>,
     project: (row: Row, owner: RewardOwner) => Item,
   ): Promise<RewardOwner & { items: Item[]; nextCursor?: string }> {
-    const owner = this.purchaseReversalReader();
+    const owner = this.verifiedPurchaseReader();
     return this.prisma.client.$transaction(
       async (tx) => {
         const boundary =
@@ -2497,7 +2539,7 @@ export class RewardService {
     includeUnposted = false,
     includePending = false,
   ): Promise<PurchaseReversalLookup> {
-    const scope = this.purchaseReversalReader();
+    const scope = this.verifiedPurchaseReader();
     const purchase = await readOwnedPurchaseByReversal(
       this.prisma.client,
       reversalId,
@@ -2512,7 +2554,7 @@ export class RewardService {
     includeUnposted = false,
     includePending = false,
   ): Promise<PurchaseReversalLookups> {
-    const scope = this.purchaseReversalReader();
+    const scope = this.verifiedPurchaseReader();
     const ids = reversalLookupIdsSchema.safeParse(reversalIds);
     if (!ids.success) {
       const message = 'Invalid reversal ID list';
