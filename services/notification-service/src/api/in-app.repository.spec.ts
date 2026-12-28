@@ -105,6 +105,7 @@ describe('in-app deployment scope', () => {
         'order.completed-supplier',
         'review.submitted',
         'order.failed',
+        'order.failed-supplier',
         'order.settlement-started',
         'order.settlement-failed',
         'order.settlement-failed-supplier',

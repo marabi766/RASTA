@@ -675,7 +675,7 @@ describe('notification dedupe window', () => {
     );
   }
 
-  const recoveryEvents = ['ORDER_COMPLETED', 'ORDER_SETTLEMENT_FAILED'] as const;
+  const recoveryEvents = ['ORDER_COMPLETED', 'ORDER_FAILED', 'ORDER_SETTLEMENT_FAILED'] as const;
   it.each(recoveryEvents)('recovers a rolled-back supplier %s exactly once', async (name) => {
     const db = new DatabaseSync(':memory:');
     try {
@@ -827,6 +827,7 @@ describe('notification dedupe window', () => {
     'ORDER_CANCELLED',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
+    'ORDER_FAILED',
     'ORDER_SETTLEMENT_FAILED',
   ] as const;
 
@@ -838,6 +839,7 @@ describe('notification dedupe window', () => {
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
+    if (name === 'ORDER_FAILED') return orderFailed(buyer, supplier);
     if (name === 'ORDER_SETTLEMENT_FAILED') return orderSettlementFailed(buyer, supplier);
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
@@ -902,6 +904,7 @@ describe('notification dedupe window', () => {
         name === 'ORDER_CANCELLED' ||
         name === 'ORDER_RECEIPT_CONFIRMED' ||
         name === 'ORDER_COMPLETED' ||
+        name === 'ORDER_FAILED' ||
         name === 'ORDER_SETTLEMENT_FAILED';
       const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
@@ -936,6 +939,7 @@ describe('notification dedupe window', () => {
           ORDER_CANCELLED: 'order.cancelled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
           ORDER_COMPLETED: 'order.completed',
+          ORDER_FAILED: 'order.failed',
           ORDER_SETTLEMENT_FAILED: 'order.settlement-failed',
         }[name];
         expect(create.mock.calls[0]![0].data).toMatchObject({
@@ -1976,6 +1980,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
     },
     {
+      ruleKey: 'order.failed-supplier',
+      envelope: (supplier: string) => orderFailed('ORG-BUYER', supplier),
+      title: 'ادامهٔ سفارش قطعات امکان‌پذیر نیست',
+      body: 'این سفارش را آماده یا ارسال نکنید. جزئیات را در صفحه سفارش ببینید.',
+    },
+    {
       ruleKey: 'order.settlement-failed-supplier',
       envelope: (supplier: string) => orderSettlementFailed('ORG-BUYER', supplier),
       title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
@@ -2740,6 +2750,7 @@ describe('provincial notification claims', () => {
         'order.completed-supplier',
         'review.submitted',
         'order.failed',
+        'order.failed-supplier',
         'order.settlement-started',
         'order.settlement-failed',
         'order.settlement-failed-supplier',
@@ -2786,6 +2797,7 @@ describe('provincial notification claims', () => {
         'order.completed-supplier',
         'review.submitted',
         'order.failed',
+        'order.failed-supplier',
         'order.settlement-started',
         'order.settlement-failed',
         'order.settlement-failed-supplier',

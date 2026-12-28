@@ -55,6 +55,7 @@ import {
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
   ORDER_FAILED_RULE,
+  ORDER_FAILED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
@@ -1117,12 +1118,17 @@ describe('DispatcherConsumer.handle', () => {
       expect(replay.dedupeKey).toBe(legacy.dedupeKey);
     });
 
+    const failedOrders = [
+      { record: failure, ruleKey: 'order.failed-supplier' },
+      { record: settlement, ruleKey: 'order.settlement-failed-supplier' },
+    ];
+
     it.each([
       { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
       { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
-      { record: settlement, ruleKey: 'order.settlement-failed-supplier' },
+      ...failedOrders,
     ])(
       'finishes a failed $ruleKey write on replay and restores buyer scope',
       async ({ record, ruleKey }) => {
@@ -1156,6 +1162,7 @@ describe('DispatcherConsumer.handle', () => {
     const dualReceipts = [
       orderCreated(buyer, supplier),
       awaitingConfirmation,
+      failure,
       receipt,
       completion,
       settlement,
@@ -1676,39 +1683,62 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('links only the failed buyer order and deduplicates retries and reissued events', async () => {
+    it('keeps reservation failures private and deduplicates each party by order', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(failure, marketplace);
-      await consumer.handle(failure, retry);
-      await consumer.handle({ ...failure, eventId: ulid() }, retry);
-      await consumer.handle(orderFailed(buyer, supplier), marketplace);
-      const intent = ingest.mock.calls[0]![0];
-      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-      expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
-      expect(keys[3]).toBeDefined();
-      expect(keys[3]).not.toBe(intent.dedupeKey);
-      expect(intent).toMatchObject({
-        organizationId: buyer,
-        ruleKey: 'order.failed',
-        subjectType: 'Order',
-        subjectId: failure.aggregateId,
-        sourceTopic: marketplace.topic,
-        severity: 'WARNING',
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(failure, marketplace);
+        await consumer.handle(failure, retry);
+        await consumer.handle({ ...failure, eventId: ulid() }, retry);
+        await consumer.handle(orderFailed(buyer, supplier), marketplace);
       });
-      expect(intent.contextData).toEqual({ orderId: failure.aggregateId });
+      expect(ingest).toHaveBeenCalledTimes(8);
+      const [buyerIntent] = ingest.mock.calls[0]!;
+      const [supplierIntent] = ingest.mock.calls[1]!;
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(2, 4)).toEqual(keys.slice(0, 2));
+      expect(keys.slice(4, 6)).toEqual(keys.slice(0, 2));
+      expect(new Set(keys).size).toBe(4);
+      expect(buyerIntent).toMatchObject({
+        organizationId: buyer,
+        sourceEventId: failure.eventId,
+        ruleKey: 'order.failed',
+      });
+      expect(supplierIntent).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: failure.eventId + ':order.failed-supplier',
+        ruleKey: 'order.failed-supplier',
+      });
       expect(ORDER_FAILED_RULE.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ORDER_FAILED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject({
+      expect(renderInApp(ORDER_FAILED_RULE.template, buyerIntent.contextData)).toEqual({
         title: 'سفارش قطعات ناموفق بود',
         body: 'رزرو وجه برای این سفارش انجام نشد. جزئیات را در صفحه سفارش ببینید.',
         actionPath: '/orders/' + failure.aggregateId,
       });
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
-        { input: failure.payload },
-      );
+      for (const [intent, rule, otherParty] of [
+        [buyerIntent, ORDER_FAILED_RULE, supplier],
+        [supplierIntent, ORDER_FAILED_SUPPLIER_RULE, buyer],
+      ] as const) {
+        expect(intent).toMatchObject({
+          subjectType: 'Order',
+          subjectId: failure.aggregateId,
+          sourceTopic: marketplace.topic,
+          sourceStreamSeq: BigInt(failure.streamSeq!),
+          severity: 'WARNING',
+        });
+        expect(intent.contextData).toEqual({ orderId: failure.aggregateId });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(rule.template, intent.contextData);
+        expect(notice.actionPath).toBe('/orders/' + failure.aggregateId);
+        expectNotDisclosed(
+          [
+            { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+            notice,
+            logger.lines,
+          ],
+          ['PRIVATE-REFUSAL', otherParty, '918273645', 'IRR'],
+          { input: failure.payload },
+        );
+      }
     });
 
     it('announces only the start of an attempt with a private buyer order link', async () => {
@@ -1846,30 +1876,33 @@ describe('DispatcherConsumer.handle', () => {
       expect(keys[2]).not.toBe(keys[0]);
     });
 
-    it('requires a verified marketplace order stream for failed settlements before either write', async () => {
-      const { consumer, ingest } = setup();
-      const { payload } = settlement;
-      for (const override of [
-        { eventId: settlement.eventId + ':order.settlement-failed-supplier' },
-        { eventVersion: 2 },
-        { streamKey: undefined, streamSeq: undefined },
-        { streamKey: undefined },
-        { streamSeq: undefined },
-        { streamSeq: 0 },
-        { streamSeq: 1.5 },
-        { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
-        { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
-        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
-        { payload: { ...payload, supplierOrganizationId: undefined } },
-      ]) {
-        await expect(
-          runWithContext(marketplaceContext, () =>
-            consumer.handle({ ...settlement, ...override }, marketplace),
-          ),
-        ).rejects.toBeInstanceOf(PoisonEventError);
-      }
-      expect(ingest).not.toHaveBeenCalled();
-    });
+    it.each(failedOrders)(
+      'requires a verified order stream for $ruleKey before either write',
+      async ({ record, ruleKey }) => {
+        const { consumer, ingest } = setup();
+        const { payload } = record;
+        for (const override of [
+          { eventId: record.eventId + ':' + ruleKey },
+          { eventVersion: 2 },
+          { streamKey: undefined, streamSeq: undefined },
+          { streamKey: undefined },
+          { streamSeq: undefined },
+          { streamSeq: 0 },
+          { streamSeq: 1.5 },
+          { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
+          { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
+          { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
+          { payload: { ...payload, supplierOrganizationId: undefined } },
+        ]) {
+          await expect(
+            runWithContext(marketplaceContext, () =>
+              consumer.handle({ ...record, ...override }, marketplace),
+            ),
+          ).rejects.toBeInstanceOf(PoisonEventError);
+        }
+        expect(ingest).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([
       { candidate: failure, timestamp: 'failedAt' },
