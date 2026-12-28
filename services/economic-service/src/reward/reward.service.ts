@@ -103,6 +103,7 @@ import {
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
   readOwnedReservationReversal,
+  type OwnedPurchaseByReversal,
   type OwnedReversedPurchase,
   type PurchaseReversal,
 } from './purchase-reversal';
@@ -147,7 +148,8 @@ export interface OutstandingPurchase extends RewardOwner {
 export interface PurchaseReversals extends RewardOwner {
   items: { grantId: string; reversal?: PurchaseReversal }[];
 }
-export type PurchaseReversalLookup = RewardOwner & (OwnedReversedPurchase | { grantId: null });
+export type PurchaseReversalLookup = RewardOwner &
+  (OwnedPurchaseByReversal | { grantId: null; evaluation?: never; reversal?: never });
 export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string; reversal?: PurchaseReversal }
@@ -2292,13 +2294,20 @@ export class RewardService {
     );
   }
 
-  async lookupPurchaseReversal(reversalId: string): Promise<PurchaseReversalLookup> {
+  async lookupPurchaseReversal(
+    reversalId: string,
+    includeUnposted = false,
+  ): Promise<PurchaseReversalLookup> {
     assertNotAuditor();
     const scope = this.standingReader();
     const caller = getContext();
     if (caller.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
     assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
-    const purchase = await readOwnedPurchaseByReversal(this.prisma.client, reversalId);
+    const purchase = await readOwnedPurchaseByReversal(
+      this.prisma.client,
+      reversalId,
+      includeUnposted,
+    );
     return { ...scope, ...(purchase ?? { grantId: null }) };
   }
 

@@ -766,7 +766,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     }
   });
 
-  async function seedReversalLookup(tx: Tx) {
+  async function seedReversalLookup(tx: Tx, { postGrants = true } = {}) {
     const orderId = id('ORD');
     const transactionId = id('TXN');
     const settlementId = id('STL');
@@ -795,34 +795,119 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
     await tx.$executeRaw`INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
       VALUES (${rule}, ${buyer}, 'ORDER_COMPLETED', 'POINTS'), (${globalRule}, NULL, 'ORDER_COMPLETED', 'POINTS')`;
-    await tx.$executeRaw`INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+    if (postGrants) {
+      await tx.$executeRaw`INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
         points, monetised, credit_amount_minor, currency, user_id, occurred_at, granted_at, period_key)
       SELECT CASE WHEN rule_id = ${rule} THEN ${grants[1]} ELSE ${grants[0]} END,
         organization_id, rule_id, trigger_event, source_reference, points, false, 0, 'IRR', 'member-a', ${at}, ${at}, period_key
       FROM pg_temp.reward_purchase_reservation_detail WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
-    const read = (
-      reversalId: string,
-      userId = 'member-a',
-      organizationId = buyer,
-    ): ReturnType<typeof readOwnedPurchaseByReversal> =>
-      asActor({ organizationId, userId, subject: 'buyer-subject' }, () =>
-        readOwnedPurchaseByReversal(tx, reversalId),
-      );
-    return { orderId, transactionId, settlementId, first, last, grants, read };
+    }
+    const lookup =
+      (includeUnposted: boolean) =>
+      (
+        reversalId: string,
+        userId = 'member-a',
+        organizationId = buyer,
+      ): ReturnType<typeof readOwnedPurchaseByReversal> =>
+        asActor({ organizationId, userId, subject: 'buyer-subject' }, () =>
+          readOwnedPurchaseByReversal(tx, reversalId, includeUnposted),
+        );
+    return {
+      orderId,
+      transactionId,
+      settlementId,
+      first,
+      last,
+      grants,
+      read: lookup(false),
+      readWithReservation: lookup(true),
+    };
   }
+
+  async function seedUnappliedCases(
+    tx: Tx,
+    transactionId: string,
+    settlementId: string,
+  ): Promise<{ open: string; proposed: string; rejected: string }> {
+    const open = id('SRV');
+    const proposed = id('SRV');
+    const rejected = id('SRV');
+    await tx.$executeRaw`INSERT INTO pg_temp.settlement_reversal
+      (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor)
+      VALUES (${open}, ${buyer}, ${transactionId}, ${settlementId}, 'OPEN', NULL, NULL, NULL),
+             (${proposed}, ${buyer}, ${transactionId}, ${settlementId}, 'PROPOSED', 1, 0, 1),
+             (${rejected}, ${buyer}, ${transactionId}, ${settlementId}, 'REJECTED', NULL, NULL, NULL)`;
+    return { open, proposed, rejected };
+  }
+
+  it('counts conflicting reversal references only within the buyer’s tenant before posting', async () => {
+    await check('SETTLED', async (tx) => {
+      const { first, readWithReservation } = await seedReversalLookup(tx, { postGrants: false });
+      // Even a disconnected second case must make a tenant-local reference ambiguous.
+      const conflict = async (organizationId: string): Promise<void> => {
+        await tx.$executeRaw`INSERT INTO pg_temp.settlement_reversal
+          (id, organization_id, transaction_id, settlement_id, status)
+          VALUES (${first}, ${organizationId}, ${id('TXN')}, ${id('STL')}, 'REJECTED')`;
+      };
+      await conflict(foreign);
+      const before = await writes(tx);
+      expect(await readWithReservation(first)).toStrictEqual({
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: false },
+      });
+      expect(await readWithReservation(first, 'member-a', foreign)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+      await conflict(buyer);
+      const ambiguous = await writes(tx);
+      expect(await readWithReservation(first)).toBeNull();
+      expect(await writes(tx)).toBe(ambiguous);
+    });
+  });
+
+  it('requires an exact applied case and every frozen rule before disclosing a reservation', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, transactionId, settlementId, first, read, readWithReservation } =
+        await seedReversalLookup(tx, { postGrants: false });
+      const { open, proposed, rejected } = await seedUnappliedCases(
+        tx,
+        transactionId,
+        settlementId,
+      );
+      const before = await writes(tx);
+      expect(await read(first)).toBeNull();
+      expect(await readWithReservation(first)).toStrictEqual({
+        grantId: null,
+        evaluation: 'EVALUATED',
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+      });
+      for (const reference of [open, proposed, rejected, id('SRV')])
+        expect(await readWithReservation(reference)).toBeNull();
+      expect(await readWithReservation(first, 'member-b')).toBeNull();
+      expect(await readWithReservation(first, 'member-a', foreign)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`UPDATE pg_temp.reward_purchase_reservation_detail SET period_key = ''
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
+      expect(await readWithReservation(first)).toBeNull();
+      await tx.$executeRaw`UPDATE pg_temp.reward_purchase_reservation_detail SET period_key = '2026-03',
+        organization_id = ${foreign}
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
+      const incomplete = await writes(tx);
+      expect(await readWithReservation(first)).toBeNull();
+      expect(await writes(tx)).toBe(incomplete);
+    });
+  });
 
   it('resolves only the buyer’s applied cases to the same purchase and offsets on replay without writes', async () => {
     await check('SETTLED', async (tx) => {
       const { orderId, transactionId, settlementId, first, last, grants, read } =
         await seedReversalLookup(tx);
-      const open = id('SRV');
-      const proposed = id('SRV');
-      const rejected = id('SRV');
-      await tx.$executeRaw`INSERT INTO pg_temp.settlement_reversal
-        (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor)
-        VALUES (${open}, ${buyer}, ${transactionId}, ${settlementId}, 'OPEN', NULL, NULL, NULL),
-               (${proposed}, ${buyer}, ${transactionId}, ${settlementId}, 'PROPOSED', 1, 0, 1),
-               (${rejected}, ${buyer}, ${transactionId}, ${settlementId}, 'REJECTED', NULL, NULL, NULL)`;
+      const { open, proposed, rejected } = await seedUnappliedCases(
+        tx,
+        transactionId,
+        settlementId,
+      );
       const before = await writes(tx);
       expect(await read(first)).toStrictEqual({
         grantId: grants[1],
@@ -871,16 +956,22 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('withholds both grants when one reservation period or a sibling journal is unverified', async () => {
     await check('SETTLED', async (tx) => {
-      const { transactionId, settlementId, first, grants, read } = await seedReversalLookup(tx);
+      const { transactionId, settlementId, first, grants, read, readWithReservation } =
+        await seedReversalLookup(tx);
       await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-02'
         WHERE organization_id = ${buyer} AND id = ${grants[0]}`;
       expect(await read(first)).toBeNull();
+      expect(await readWithReservation(first)).toBeNull();
+      await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-02'
+        WHERE organization_id = ${buyer} AND id = ${grants[1]}`;
+      expect(await readWithReservation(first)).toBeNull();
       await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-03'
-        WHERE organization_id = ${buyer} AND id = ${grants[0]}`;
+        WHERE organization_id = ${buyer} AND id IN (${grants[0]}, ${grants[1]})`;
       expect(await read(first)).not.toBeNull();
       await applied(tx, 1n, 0n, { transactionId, settlementId, journalOwner: foreign });
       const before = await writes(tx);
       expect(await read(first)).toBeNull();
+      expect(await readWithReservation(first)).toBeNull();
       expect(await writes(tx)).toBe(before);
     });
   });
