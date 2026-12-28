@@ -294,6 +294,40 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
                 rewards.lookupPurchases(evaluations, includePoints),
               );
             const before = await writes(tx);
+            const balance = () =>
+              tx.rewardBalance.findUnique({ where: { organizationId_userId: member } });
+            const saved = await balance();
+            expect(saved).toMatchObject({ totalPoints: points });
+            const recover = () =>
+              asActor(actor, () => rewards.myPurchaseDetails([posted.id, compensated.id], true));
+            const batch = await recover();
+            const detail = {
+              ...member,
+              totalPoints: points,
+              grossPoints: points,
+              outstandingPoints: 0,
+            };
+            const applied = { status: 'APPLIED', hasPendingCase: false };
+            expect(batch).toMatchObject({
+              ...member,
+              items: [
+                {
+                  grantId: posted.id,
+                  detail: { ...detail, grants: [{ id: posted.id, reservedPoints: points }] },
+                },
+                {
+                  grantId: compensated.id,
+                  detail: {
+                    ...detail,
+                    reversal: applied,
+                    grants: [{ id: compensated.id, reservedPoints: points }],
+                  },
+                },
+              ],
+            });
+            expect(batch.items[0]!.detail).not.toHaveProperty('reversal');
+            expect(await recover()).toStrictEqual(batch);
+            expect(await balance()).toStrictEqual(saved);
             for (const includePoints of [false, true, true]) {
               const byOrder = await read(member, includePoints);
               expect(byOrder).toStrictEqual({
