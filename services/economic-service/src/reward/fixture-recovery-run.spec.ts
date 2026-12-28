@@ -1485,6 +1485,8 @@ describe('durable retained delivery and bounded compensation', () => {
         };
       };
 
+      // Older purchase checkpoints can have offsets without the newer receipt reference.
+      const legacyPostings = orders.postings.map((row) => ({ ...row, compensationRef: undefined }));
       for (const { purchases, issuances } of [
         reopen(undefined, [...issued.awards].reverse()),
         reopen(undefined, issued.awards.slice(0, 1)),
@@ -1504,7 +1506,8 @@ describe('durable retained delivery and bounded compensation', () => {
         ),
         reopen([...orders.postings].reverse()),
         reopen(orders.postings.slice(0, 1)),
-        reopen(orders.postings.map((row) => ({ ...row, offsets: [] }))),
+        reopen(legacyPostings.map((row) => ({ ...row, offsets: [] }))),
+        reopen(legacyPostings),
       ]) {
         const wrong = new RewardFixtureRecovery(purchases, issuances);
         expect(await new RewardFixtureJournal(open(), env).run(tenant, wrong, 1)).toBeNull();

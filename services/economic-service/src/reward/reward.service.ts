@@ -95,6 +95,7 @@ import {
 } from './purchase-compensation';
 import {
   type PersonalPurchaseBreakdown,
+  type PersonalPurchaseCompensationReceipt,
   type PersonalPurchaseHistory,
   type PersonalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
@@ -972,7 +973,7 @@ export interface PersonalPurchaseBreakdownItem {
 type StatementFixtures = {
   readonly parts: Pick<
     PurchasePostingSimulation,
-    'myStatement' | 'myBreakdown' | 'myHistory'
+    'myStatement' | 'myBreakdown' | 'myCompensationReceipt' | 'myHistory'
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
@@ -1554,6 +1555,10 @@ export class RewardService {
 
   myPurchaseBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
     return this.personalFixture('parts').myBreakdown(orderId, includeLineRefs);
+  }
+
+  myPurchaseCompensationReceipt(orderId: string): PersonalPurchaseCompensationReceipt | null {
+    return this.personalFixture('parts').myCompensationReceipt(orderId);
   }
 
   myPurchaseBreakdowns(

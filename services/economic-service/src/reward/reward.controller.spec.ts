@@ -718,6 +718,71 @@ describe('personal statements from restored posting fixtures', () => {
     expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
+  it('restores a buyer receipt from confirmed offsets while new awards remain disabled', async () => {
+    await drain('ACTIVE');
+    await startReader();
+    const { query, readIssuance } = restore();
+    const service = harness.app.get(RewardService);
+    const receipt = () =>
+      runWithContext(fixtureReader, () => service.myPurchaseCompensationReceipt(orderId));
+    const opening = runWithContext(fixtureReader, () => service.myPurchaseBreakdown(orderId, true));
+    const lineRef = opening?.lines[0]?.lineRef;
+    expect(lineRef).toMatch(/^[a-f0-9]{64}$/);
+    expect(receipt()).toBeNull();
+    expect(service.grantsEnabled).toBe(false);
+    expect(service.purchasePostingAvailable).toBe(false);
+    const absent = fixtureRows[1].purchase.orderId;
+    expect(
+      await runWithContext(fixtureSystem, () =>
+        service.grantFor({
+          organizationId: fixtureOrg,
+          userId: fixtureUser,
+          triggerEvent: 'ORDER_COMPLETED',
+          sourceReference: absent,
+          occurredAt: new Date('2026-03-01T00:00:00.000Z'),
+          payload: {},
+        }),
+      ),
+    ).toEqual([]);
+    await scanSavedAwards();
+    const confirmed = receipt();
+    expect(confirmed).toStrictEqual({
+      ...purchase,
+      status: 'COMPENSATED',
+      receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+      lines: [{ ...purchase, lineRef }],
+    });
+    await scanSavedAwards();
+    expect(receipt()).toStrictEqual(confirmed);
+    runWithContext(fixtureReader, () => {
+      expect(service.myPurchaseStatement(absent)).toBeNull();
+      expect(service.myPurchaseCompensationReceipt(absent)).toBeNull();
+    });
+    expect(
+      runWithContext({ ...fixtureReader, userId: 'USR-TEST-PEER' }, () =>
+        service.myPurchaseCompensationReceipt(orderId),
+      ),
+    ).toBeNull();
+    expect(query).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+
+    await harness.app.close();
+    await startReader();
+    restore();
+    expect(
+      runWithContext(fixtureReader, () =>
+        harness.app.get(RewardService).myPurchaseCompensationReceipt(orderId),
+      ),
+    ).toStrictEqual(confirmed);
+  });
+
   it('serves signed offsets after queue drain on a fresh instance without awarding points', async () => {
     await drain();
     await startReader();
@@ -1394,6 +1459,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myPurchaseStatement(orderId)).toThrow(error);
         expect(() => service.myPurchaseStatements([orderId])).toThrow(error);
         expect(() => service.myPurchaseBreakdown(orderId)).toThrow(error);
+        expect(() => service.myPurchaseCompensationReceipt(orderId)).toThrow(error);
         expect(() => service.myPurchaseBreakdowns([orderId], true)).toThrow(error);
         expect(() => service.myPurchaseHistory({})).toThrow(error);
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);

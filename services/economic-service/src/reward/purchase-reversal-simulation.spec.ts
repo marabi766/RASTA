@@ -78,6 +78,7 @@ describe('purchase reversal simulation', () => {
         expect(restore(corrupt)).toBeNull();
       expect(restore([])?.balance(scope)).toEqual(opening);
       expect(restore([right, left])?.balance(scope)).toEqual(closing);
+      expect(restore([right, left])?.compensationReference(scope)).toBeNull();
       expect(db.$queryRaw).not.toHaveBeenCalled();
     }));
 
@@ -110,6 +111,15 @@ describe('purchase reversal simulation', () => {
         offsets: [],
       });
       const read = jest.fn(async () => null);
+      const buyer = {
+        ...principal,
+        authType: 'USER' as const,
+        platformUserId: true,
+        roles: ['DRIVER'],
+        userId,
+      };
+      let verified: ReturnType<PurchasePostingSimulation['myCompensationReceipt']> = null;
+      let lineRefs: (string | undefined)[] | undefined;
       for (const [reversalId, evidence, count, balance] of [
         [first, partial, null, opening],
         [first, partial, null, opening],
@@ -127,6 +137,11 @@ describe('purchase reversal simulation', () => {
           () => null,
           store,
           async () => null,
+        );
+        const receipt = () => runWithContext(buyer, () => handler.myCompensationReceipt(orderId));
+        expect(receipt()).toStrictEqual(verified);
+        lineRefs ??= runWithContext(buyer, () => handler.myBreakdown(orderId, true))?.lines.map(
+          (line) => line.lineRef,
         );
         const appliedCase = [{ ...target, reversalId }];
         db.$queryRaw
@@ -148,6 +163,31 @@ describe('purchase reversal simulation', () => {
         });
         expect(delivery).toEqual(count === null ? null : { compensatedGrants: count });
         expect(store.reversal(scope)?.balance(scope)).toEqual(balance);
+        if (count === 2) {
+          verified = receipt();
+          expect(verified).toStrictEqual({
+            status: 'COMPENSATED',
+            receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+            originalPoints: '18',
+            compensationPoints: '-18',
+            netPoints: '0',
+            lines: [
+              {
+                lineRef: lineRefs?.[0],
+                originalPoints: '7',
+                compensationPoints: '-7',
+                netPoints: '0',
+              },
+              {
+                lineRef: lineRefs?.[1],
+                originalPoints: '11',
+                compensationPoints: '-11',
+                netPoints: '0',
+              },
+            ],
+          });
+        }
+        expect(receipt()).toStrictEqual(verified);
         saved = JSON.stringify(store.checkpoint(scope));
       }
       expect(read).not.toHaveBeenCalled();
@@ -215,6 +255,7 @@ describe('purchase reversal simulation', () => {
           .mockResolvedValueOnce([{ ...full, ...change }]);
         await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
         expect(simulation.balance(scope)).toEqual(opening);
+        expect(simulation.compensationReference(scope)).toBeNull();
       }
       db.$queryRaw
         .mockResolvedValueOnce(discovery)
@@ -230,6 +271,9 @@ describe('purchase reversal simulation', () => {
         compensatedGrants: 2,
       });
       expect(simulation.balance(scope)).toEqual(closing);
+      const receiptRef = simulation.compensationReference(scope);
+      expect(receiptRef).toMatch(/^[a-f0-9]{64}$/);
+      expect(simulation.compensationReference(otherBeneficiary)).toBeNull();
       const compensatedStatement = simulation.statement(scope);
       expect(compensatedStatement?.lines).toMatchObject([
         { grantId: a.id, compensationPoints: -7n },
@@ -245,6 +289,7 @@ describe('purchase reversal simulation', () => {
           snapshot === full ? { status: 'ALREADY_COMPENSATED', compensatedGrants: 0 } : unresolved,
         );
         expect(simulation.balance(scope)).toEqual(closing);
+        expect(simulation.compensationReference(scope)).toBe(receiptRef);
         expect(simulation.statement(scope)).toEqual(compensatedStatement);
         expect(simulation.statement(otherBeneficiary)).toBeNull();
       }

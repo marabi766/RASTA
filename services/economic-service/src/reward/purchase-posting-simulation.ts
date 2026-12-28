@@ -63,6 +63,11 @@ export type PersonalPurchaseStatement = {
 export type PersonalPurchaseBreakdown = PersonalPurchaseStatement & {
   lines: (PersonalPurchaseStatement & { lineRef?: string })[];
 };
+export type PersonalPurchaseCompensationReceipt = PersonalPurchaseStatement & {
+  readonly status: 'COMPENSATED';
+  readonly receiptRef: string;
+  lines: (PersonalPurchaseStatement & { lineRef: string })[];
+};
 
 const buyerSchema = scopeSchema.omit({ orderId: true });
 export const purchaseHistoryDefaultLimit = 25;
@@ -205,6 +210,10 @@ const fixtureCheckpoint = z.strictObject({
   details: z.array(detail).nonempty(),
   grants: z.array(purchaseFixtureGrant).nonempty(),
   offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
+  compensationRef: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
 });
 type FixtureCheckpoint = z.infer<typeof fixtureCheckpoint>;
 const tenant = buyerSchema.pick({ organizationId: true });
@@ -313,6 +322,7 @@ type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulatio
 
 type PurchaseProjection = {
   totals: PersonalPurchaseStatement;
+  receiptRef: string | null;
   lines: { points: PersonalPurchaseStatement; lineRef: string }[];
 };
 
@@ -356,6 +366,7 @@ function trackPosting(
     if (snapshot.compensationPoints < 0n) onCompensated();
     return {
       totals: personalPoints(snapshot),
+      receiptRef: seed.compensationReference(purchase),
       lines: snapshot.lines.map((line) => ({
         points: personalPoints(line),
         lineRef: purchaseLineReference(purchase, line.grantId),
@@ -368,6 +379,7 @@ function trackPosting(
       postedGrants: (scope) => seed.postedGrants(scope),
       statement: (scope) => seed.statement(scope),
       balance: (scope) => seed.balance(scope),
+      compensationReference: (scope) => seed.compensationReference(scope),
       simulate: async (scope, id) => {
         const result = await seed.simulate(scope, id);
         if (result !== null) current = project();
@@ -457,6 +469,17 @@ export class PurchasePostingFixtureStore {
     };
   }
 
+  myCompensationReceipt(orderId: string): PersonalPurchaseCompensationReceipt | null {
+    const points = this.ownedPoints(orderId);
+    if (!points?.receiptRef) return null;
+    return {
+      status: 'COMPENSATED',
+      receiptRef: points.receiptRef,
+      ...points.totals,
+      lines: points.lines.map(({ points: line, lineRef }) => ({ ...line, lineRef })),
+    };
+  }
+
   private ownedPoints(
     orderId: string,
     { organizationId, userId } = personalBuyer(),
@@ -518,6 +541,7 @@ export class PurchasePostingFixtureStore {
             ?.compensations.map(({ grantId, points }) => [grantId, points.toString()])
         : null;
       if (!grants || offsets === undefined) return null;
+      const receiptRef = consumed && posting.reversal.compensationReference(purchase);
       return [
         userId,
         settlementId,
@@ -526,6 +550,7 @@ export class PurchasePostingFixtureStore {
         [...order.rules.values()],
         grants,
         offsets,
+        ...(receiptRef ? [receiptRef] : []),
       ];
     });
   }
@@ -535,6 +560,7 @@ export class PurchasePostingFixtureStore {
     const reversal = this.reversal(scope);
     const grants = reversal?.postedGrants(scope);
     const balance = reversal?.balance(scope);
+    const compensationRef = reversal?.compensationReference(scope);
     if (!grants || !balance) return null;
     const { organizationId, orderId, settlementId } = scope;
     const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
@@ -546,6 +572,7 @@ export class PurchasePostingFixtureStore {
       ...(completion.orderOrigin && { orderOrigin: completion.orderOrigin }),
       details: [...order.rules.values()],
       grants,
+      ...(compensationRef && { compensationRef }),
       offsets: balance.compensations.map(({ grantId, points }) => ({
         grantId,
         points: points.toString(),
@@ -579,7 +606,9 @@ export class PurchasePostingFixtureStore {
         const current = postings[index];
         if (!current) return null;
         const offsets = original.offsets.length ? original.offsets : current.offsets;
-        if (!isDeepStrictEqual({ ...original, offsets }, current)) return null;
+        const compensationRef = original.compensationRef ?? current.compensationRef;
+        const expected = { ...original, offsets, ...(compensationRef && { compensationRef }) };
+        if (!isDeepStrictEqual(expected, current)) return null;
       }
     }
     return { organizationId, postings };
@@ -640,7 +669,14 @@ export class PurchasePostingFixtureStore {
         return null;
 
       if (!uniquePosting(row, seen)) return null;
-      const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets, details);
+      const seed = PurchaseReversalSimulation.restore(
+        db,
+        scope,
+        grants,
+        offsets,
+        details,
+        row.compensationRef,
+      );
       if (!seed) return null;
       store.retain(scope, rules, true, seed);
       store.completions.set(JSON.stringify([organizationId, settlementId]), {
@@ -995,6 +1031,10 @@ export class PurchasePostingSimulation {
 
   myBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
     return this.store.myBreakdown(orderId, includeLineRefs);
+  }
+
+  myCompensationReceipt(orderId: string): PersonalPurchaseCompensationReceipt | null {
+    return this.store.myCompensationReceipt(orderId);
   }
 
   myHistory(input: unknown): PersonalPurchaseHistory {
