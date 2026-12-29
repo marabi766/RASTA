@@ -194,7 +194,7 @@ describe('settlement atomicity (real database)', () => {
     await cleanup(prisma, [payer]);
   });
 
-  it('keeps escrow intact on a payer hold lookup miss and settles once on retry', async () => {
+  it('keeps escrow intact on a lookup miss or currency mismatch and settles once', async () => {
     const payer = `${org.a}-ESCROW`;
     const gross = 1_000_000n;
     const transaction = await readyToSettle(payer, gross.toString());
@@ -252,15 +252,28 @@ describe('settlement atomicity (real database)', () => {
     });
     expect(before.hold.status).toBe('ACTIVE');
 
-    // Keep the transaction-wide hold evidence real. Only the locked payer
-    // wallet's lookup misses, without altering a posted journal or hold.
+    const held = await asActor({ organizationId: payer }, () =>
+      prisma.client.walletHold.findFirstOrThrow({
+        where: { organizationId: payer, id: before.hold.id },
+      }),
+    );
+    expect(held.amountMinor).toBe(gross);
+    expect(held.currency).toBe('IRR');
+
+    // Vary only the locked payer wallet lookup. The funded hold and journal stay intact.
     const lookup = jest
       .spyOn(wiring.walletRepository, 'findActiveHold')
-      .mockResolvedValueOnce(null);
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ...held, currency: 'USD' });
     try {
       await expect(settle()).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
         message: 'The held funds are not on this transaction’s wallet',
+      });
+      expect(await snapshot()).toEqual(before);
+      await expect(settle()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'The held currency does not match the transaction currency',
       });
     } finally {
       lookup.mockRestore();
