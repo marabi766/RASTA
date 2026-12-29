@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { submitOrderRuleEditReview, submitOrderRuleEdit } from './actions';
 import { OrderRuleEditForm } from './OrderRuleEditForm';
 
+const mockRefresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
 jest.mock('./actions', () => ({
   submitOrderRuleEditReview: jest.fn(),
   submitOrderRuleEdit: jest.fn(),
@@ -21,6 +23,13 @@ const props = {
   },
   ended: false,
 };
+const fresh = {
+  ...props.draft,
+  revision: 'refreshed',
+  label: 'خرید تازه',
+  validTo: '2099-04-04T10:00:02.321Z',
+  submission: { id: 'key-2', replay: 'stamp-2' },
+};
 const ready = {
   kind: 'READY',
   token: 'sealed-review',
@@ -33,6 +42,11 @@ const save = 'تأیید و ذخیرهٔ ویرایش';
 const retry = 'ارسال دوبارهٔ همین ویرایش';
 const endMode = 'پایان اعتبار پیش‌نویس';
 const title = /عنوان پیش‌نویس/;
+const endTime = /پایان اعتبار تازه به وقت تهران/;
+const keepLabel = /حفظ عنوان من/;
+const keepEnd = /حفظ تغییر پایان اعتبار من/;
+const retain = 'حفظ انتخاب‌ها و ادامهٔ ویرایش';
+const refresh = 'دریافت دوبارهٔ نسخهٔ تازه';
 const storageKey = 'rewards.order-rule-edit.v1.session';
 
 async function edit(): Promise<void> {
@@ -48,8 +62,18 @@ async function previewChanges(): Promise<void> {
   await screen.findByText(save);
 }
 
+async function staleReview(): Promise<void> {
+  review.mockResolvedValueOnce({ kind: 'STALE' });
+  fireEvent.click(screen.getByText(preview));
+  await screen.findByText(refresh);
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(save)).toBeNull();
+  expect(submit).not.toHaveBeenCalled();
+}
+
 beforeEach(() => {
   sessionStorage.clear();
+  mockRefresh.mockClear();
   review.mockReset().mockResolvedValue(ready);
   submit.mockReset().mockResolvedValue({ kind: 'SAVED' });
 });
@@ -57,16 +81,10 @@ afterEach(() => jest.restoreAllMocks());
 
 it('refreshes idle rows without replacing an open revision or its submission key', async () => {
   const { rerender } = render(<OrderRuleEditForm {...props} />);
-  const refreshed = {
-    ...props.draft,
-    revision: 'refreshed',
-    label: 'خرید تازه',
-    submission: { id: 'key-2', replay: 'stamp-2' },
-  };
-  rerender(<OrderRuleEditForm {...props} draft={refreshed} />);
-  expect(screen.getByText(refreshed.label)).toBeVisible();
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  expect(screen.getByText(fresh.label)).toBeVisible();
   await edit();
-  expect(screen.getByLabelText(title)).toHaveValue(refreshed.label);
+  expect(screen.getByLabelText(title)).toHaveValue(fresh.label);
   fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
   rerender(<OrderRuleEditForm {...props} ended />);
   review.mockResolvedValueOnce({ kind: 'STALE' });
@@ -79,6 +97,163 @@ it('refreshes idle rows without replacing an open revision or its submission key
     label: ready.after.label,
   });
   expect(submit).not.toHaveBeenCalled();
+});
+
+it('compares both edits, retains only the selected Tehran time and saves only the new review', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
+  fireEvent.change(screen.getByLabelText(endMode), { target: { value: 'SET' } });
+  const time = '۱۴۸۰/۰۱/۱۵ ۱۳:۳۰:۰۷';
+  fireEvent.change(screen.getByLabelText(endTime), { target: { value: time } });
+  await staleReview();
+  expect(screen.queryByText(retain)).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  expect(screen.getByText(before.label)).toBeVisible();
+  expect(screen.getByText(fresh.label)).toBeVisible();
+  expect(screen.getByText(ready.after.label)).toBeVisible();
+  expect(screen.getByText(time)).toBeVisible();
+  for (const draft of [before, fresh]) {
+    expect(document.querySelector(`time[datetime="${draft.validTo}"]`)).toBeVisible();
+  }
+  expect(screen.getByLabelText(keepLabel)).not.toBeChecked();
+  expect(screen.getByLabelText(keepEnd)).not.toBeChecked();
+  fireEvent.click(screen.getByLabelText(keepEnd));
+  fireEvent.click(screen.getByText(retain));
+  expect(screen.getByLabelText(title)).toHaveValue(fresh.label);
+  expect(screen.getByLabelText(endTime)).toHaveValue(time);
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(save)).toBeNull();
+  const next = {
+    ...ready,
+    token: 'new-sealed-review',
+    before: { label: fresh.label, validTo: fresh.validTo },
+    after: { label: fresh.label, validTo: '2101-04-04T10:00:07.000Z' },
+  };
+  review.mockResolvedValueOnce(next);
+  fireEvent.click(screen.getByText(preview));
+  await screen.findByText(save);
+  expect(Object.fromEntries(review.mock.calls[1]![0])).toEqual({
+    csrf: props.csrf,
+    binding: fresh.binding,
+    revision: fresh.revision,
+    submission: fresh.submission.id,
+    replay: fresh.submission.replay,
+    label: fresh.label,
+    endMode: 'SET',
+    validTo: '2101-04-04T13:30:07',
+  });
+  expect(review.mock.calls[1]![1]).toBeNull();
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText(save));
+  await screen.findByRole('status');
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledWith(expect.any(FormData), next.token);
+});
+
+it('keeps a concurrent end with a retained label and drops unsent edits on cancel', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
+  await staleReview();
+  rerender(
+    <OrderRuleEditForm {...props} draft={{ ...fresh, submission: props.draft.submission }} />,
+  );
+  fireEvent.click(screen.getByText(refresh));
+  expect(mockRefresh).toHaveBeenCalledTimes(2);
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  expect(screen.queryByLabelText(keepEnd)).toBeNull();
+  fireEvent.click(screen.getByLabelText(keepLabel));
+  fireEvent.click(screen.getByText(retain));
+  expect(screen.getByLabelText(title)).toHaveValue(ready.after.label);
+  review.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  fireEvent.click(screen.getByText(preview));
+  await screen.findByRole('alert');
+  expect(Object.fromEntries(review.mock.calls[1]![0])).toMatchObject({
+    label: ready.after.label,
+    endMode: 'KEEP',
+    revision: fresh.revision,
+  });
+  expect(review.mock.calls[1]![0].has('validTo')).toBe(false);
+  fireEvent.click(screen.getByText('انصراف'));
+  await edit();
+  expect(screen.getByLabelText(title)).toHaveValue(fresh.label);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it('retains explicit removals but cannot save after access is revoked on the new review', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: '' } });
+  fireEvent.change(screen.getByLabelText(endMode), { target: { value: 'CLEAR' } });
+  await staleReview();
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  fireEvent.click(screen.getByLabelText(keepLabel));
+  fireEvent.click(screen.getByLabelText(keepEnd));
+  fireEvent.click(screen.getByText(retain));
+  expect(screen.getByLabelText(title)).toHaveValue('');
+  expect(screen.getByLabelText(endMode)).toHaveValue('CLEAR');
+  review.mockResolvedValueOnce({ kind: 'REFUSED' });
+  fireEvent.click(screen.getByText(preview));
+  expect(await screen.findByRole('alert')).toHaveTextContent('مجوز ویرایش این پیش‌نویس تأیید نشد');
+  expect(screen.queryByText(save)).toBeNull();
+  expect(screen.queryByText(retain)).toBeNull();
+  expect(submit).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
+});
+
+it('retains a non-overlapping label without requesting a second removal of the same end', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
+  fireEvent.change(screen.getByLabelText(endMode), { target: { value: 'CLEAR' } });
+  await staleReview();
+  rerender(
+    <OrderRuleEditForm {...props} draft={{ ...fresh, label: before.label, validTo: null }} />,
+  );
+  expect(screen.getByLabelText(keepLabel)).toBeChecked();
+  expect(screen.getByLabelText(keepEnd)).toBeDisabled();
+  expect(screen.getByText('تاریخ پایان در نسخهٔ تازه حذف شده است.')).toBeVisible();
+  fireEvent.click(screen.getByText(retain));
+  expect(screen.getByLabelText(title)).toHaveValue(ready.after.label);
+  expect(screen.getByLabelText(endMode)).toHaveValue('KEEP');
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it('resets choices on another revision and cannot remove an end that has passed', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(endMode), { target: { value: 'CLEAR' } });
+  await staleReview();
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  expect(screen.queryByLabelText(keepLabel)).toBeNull();
+  fireEvent.click(screen.getByLabelText(keepEnd));
+  rerender(<OrderRuleEditForm {...props} draft={{ ...fresh, revision: 'newer' }} />);
+  expect(screen.getByLabelText(keepEnd)).not.toBeChecked();
+  const latest = { ...fresh, revision: 'last', validTo: '2020-01-01T00:00:00.000Z' };
+  rerender(<OrderRuleEditForm {...props} draft={latest} ended />);
+  expect(screen.getByLabelText(keepEnd)).toBeDisabled();
+  expect(screen.getByLabelText(keepEnd)).not.toBeChecked();
+  fireEvent.click(screen.getByText('ادامه با نسخهٔ تازه'));
+  expect(screen.getByLabelText(title)).toHaveValue(latest.label);
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it('never carries unsent edits to another session, organization or rule binding', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
+  await staleReview();
+  rerender(<OrderRuleEditForm {...props} draft={{ ...fresh, binding: 'other' }} />);
+  await edit();
+  expect(screen.getByLabelText(title)).toHaveValue(fresh.label);
+  expect(screen.queryByText(ready.after.label)).toBeNull();
+  expect(screen.queryByText(before.label)).toBeNull();
+  expect(review).toHaveBeenCalledTimes(1);
 });
 
 it('shows both sides of the review and saves only the sealed edit on explicit confirmation', async () => {
@@ -173,16 +348,66 @@ it('restores only the sealed pending review after transport loss and retries wit
   expect(sessionStorage.length).toBe(0);
 });
 
-it('keeps the first attempt uncertain after a denied retry', async () => {
-  render(<OrderRuleEditForm {...props} />);
-  await previewChanges();
-  submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED' }).mockResolvedValueOnce({ kind: 'REFUSED' });
-  fireEvent.click(screen.getByText(save));
-  fireEvent.click(await screen.findByText(retry));
-  await screen.findByText('دریافت فهرست تازه');
-  expect(screen.getByRole('alert')).toHaveTextContent('نتیجهٔ ویرایش مشخص نیست');
-  expect(screen.queryByRole('status')).toBeNull();
+it.each(['REFUSED', 'STALE'] as const)(
+  'keeps the first attempt uncertain after a %s retry',
+  async (kind) => {
+    render(<OrderRuleEditForm {...props} />);
+    await previewChanges();
+    submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED' }).mockResolvedValueOnce({ kind });
+    fireEvent.click(screen.getByText(save));
+    fireEvent.click(await screen.findByText(retry));
+    await screen.findByText('دریافت فهرست تازه');
+    expect(screen.getByRole('alert')).toHaveTextContent('نتیجهٔ ویرایش مشخص نیست');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(screen.queryByText(retain)).toBeNull();
+    expect(submit.mock.calls.map(([, token]) => token)).toEqual([ready.token, ready.token]);
+    expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+  },
+);
+
+it('keeps a stale restored request sealed and never offers to retain or resubmit its values', async () => {
+  sessionStorage.setItem(storageKey, ready.token);
+  review.mockResolvedValueOnce({ kind: 'STALE' });
+  render(<OrderRuleEditForm {...props} draft={fresh} />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('نتیجهٔ ویرایش مشخص نیست');
+  expect(review).toHaveBeenCalledWith(expect.any(FormData), ready.token);
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(screen.queryByText(retain)).toBeNull();
+  expect(screen.queryByText(start)).toBeNull();
+  expect(submit).not.toHaveBeenCalled();
   expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+});
+
+it('blocks comparison when another request becomes uncertain during review', async () => {
+  render(<OrderRuleEditForm {...props} />);
+  await edit();
+  review.mockImplementationOnce(async () => {
+    sessionStorage.setItem(storageKey, ready.token);
+    return { kind: 'STALE' };
+  });
+  fireEvent.click(screen.getByText(preview));
+  expect(await screen.findByRole('alert')).toHaveTextContent('نتیجهٔ ویرایش مشخص نیست');
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+});
+
+it('stops before retaining changes if a pending request appears during comparison', async () => {
+  const { rerender } = render(<OrderRuleEditForm {...props} />);
+  await edit();
+  fireEvent.change(screen.getByLabelText(title), { target: { value: ready.after.label } });
+  await staleReview();
+  rerender(<OrderRuleEditForm {...props} draft={fresh} />);
+  fireEvent.click(screen.getByLabelText(keepLabel));
+  sessionStorage.setItem(storageKey, ready.token);
+  fireEvent.click(screen.getByText(retain));
+  expect(screen.getByRole('alert')).toHaveTextContent('نتیجهٔ ویرایش مشخص نیست');
+  expect(screen.queryByRole('button', { name: preview })).toBeNull();
+  expect(screen.queryByText(save)).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
 });
 
 it('closes expired recovery without silently starting another edit', async () => {
