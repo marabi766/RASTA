@@ -760,33 +760,35 @@ describe('issuance checkpoint recovery', () => {
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
+  const issuanceTerms = (id: string, ruleId: string) => ({
+    rule: {
+      organizationId: id,
+      ruleId,
+      source: 'FIXTURE',
+      status: 'ACTIVE',
+      kind: active.kind,
+      validFrom: active.issuedAt,
+      validTo: null,
+      points,
+      periodType: 'MONTH',
+      periodCap: points * rows.length,
+    },
+    usage: {
+      organizationId: id,
+      beneficiaryUserId: userId,
+      ruleId,
+      periodKey: detail.periodKey,
+      usedPoints: 0,
+    },
+  });
+
   function worker(
     journal: RewardFixtureJournal,
     id: string,
     read: Reader,
     purchases = missedAwards().purchases,
   ): RewardFixtureRecovery {
-    const resolve = () => ({
-      rule: {
-        organizationId: id,
-        ruleId: detail.ruleId,
-        source: 'FIXTURE',
-        status: 'ACTIVE',
-        kind: active.kind,
-        validFrom: active.issuedAt,
-        validTo: null,
-        points,
-        periodType: 'MONTH',
-        periodCap: points * rows.length,
-      },
-      usage: {
-        organizationId: id,
-        beneficiaryUserId: userId,
-        ruleId: detail.ruleId,
-        periodKey: detail.periodKey,
-        usedPoints: 0,
-      },
-    });
+    const resolve = () => issuanceTerms(id, detail.ruleId);
     const store =
       journal.restoreIssuances({ organizationId: id }, source(read), asOf, resolve) ??
       new IssuancePostingFixtureStore(source(read), resolve);
@@ -1087,6 +1089,118 @@ describe('issuance checkpoint recovery', () => {
         } finally {
           await module.close();
         }
+      }
+    }));
+
+  it('offsets only the durable grant when a two-rule issuance run stops before its second write', () =>
+    runWithContext(system, async () => {
+      // Insurance permits one grant per issuance. Use distinct issuances for the two rules.
+      const second = { ...active, ...rows[1].award };
+      const next = { ...signal, issuanceId: second.issuanceId };
+      const read = jest
+        .fn<ReturnType<Reader>, Parameters<Reader>>()
+        .mockResolvedValueOnce(active)
+        .mockResolvedValueOnce(second);
+      const reader = source(read);
+      const secondRule = `RWR_${'2'.repeat(26)}`;
+      const resolveFixture = jest.fn((evidence: { issuanceId: string }) =>
+        issuanceTerms(
+          organizationId,
+          evidence.issuanceId === issuanceId ? detail.ruleId : secondRule,
+        ),
+      );
+      const initial = { owner: reader, resolveFixture };
+      const journal = () => new RewardFixtureJournal(open(), fixtureEnv);
+      const snapshot = () => open().readIssuances(organizationId);
+      expect(await journal().dispatchIssuance(signal, asOf, initial)).toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: points,
+        frozenPoints: points,
+      });
+      const posted = snapshot();
+      expect(posted).not.toBeNull();
+      const interrupt = jest.fn(() => {
+        throw new Error('interrupted before commit');
+      });
+      const interrupted = new RewardFixtureJournal(
+        { ...open(), saveIssuance: interrupt },
+        fixtureEnv,
+      );
+      expect(await interrupted.dispatchIssuance(next, asOf, initial)).toBeNull();
+      expect(interrupt).toHaveBeenCalledTimes(1);
+      expect(resolveFixture).toHaveLastReturnedWith(issuanceTerms(organizationId, secondRule));
+      expect(snapshot()).toBe(posted);
+
+      read.mockResolvedValue(revoked);
+      const disabled = jest.fn(() => null);
+      const deliver = (input: unknown) =>
+        journal().dispatchIssuance(input, asOf, { owner: reader, resolveFixture: disabled });
+      const cancel = { ...signal, status: 'REVOKED' };
+      const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+      read.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await deliver(cancel)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(snapshot()).toBe(posted);
+      read.mockResolvedValueOnce({ ...revoked, organizationId: other });
+      expect(await deliver(cancel)).toStrictEqual(unconfirmed);
+      expect(snapshot()).toBe(posted);
+      expect(await deliver(cancel)).toStrictEqual({ status: 'SIMULATED', addedPoints: -points });
+      const compensated = snapshot();
+      expect(await deliver(cancel)).toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      expect(await deliver(signal)).toStrictEqual(unconfirmed);
+      expect(snapshot()).toBe(compensated);
+      expect(disabled).not.toHaveBeenCalled();
+      read.mockResolvedValue(second);
+      const excluded = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      expect(await deliver(next)).toStrictEqual(excluded);
+      const closed = snapshot();
+      expect(await deliver(next)).toStrictEqual(excluded);
+      expect(disabled).toHaveBeenCalledTimes(1);
+      expect(disabled).toHaveBeenCalledWith(second);
+      expect(snapshot()).toBe(closed);
+
+      const saved = journal().restoreIssuances(tenant, reader, asOf);
+      if (!saved) throw new Error('Missing issuance checkpoint');
+      expect(saved.reversal(award)?.balance(award)).toStrictEqual({
+        netPoints: 0,
+        offsets: [
+          { issuanceId, ruleId: detail.ruleId, points: -points, revokedAt: revoked.revokedAt },
+        ],
+      });
+      expect(saved.reversal(rows[1].award)).toBeNull();
+      const totals = {
+        originalPoints: String(points),
+        compensationPoints: String(-points),
+        remainingPoints: '0',
+      };
+      const history = () => saved.myOutcomeHistory({});
+      runWithContext(owner, () => {
+        expect(saved.myStatement(issuanceId)).toStrictEqual(totals);
+        expect(saved.myOutcome(second.issuanceId)).toBeNull();
+        expect(history()).toStrictEqual({
+          items: [
+            {
+              issuanceId,
+              outcome: {
+                ...totals,
+                status: 'COMPENSATED',
+                grantPoints: String(points),
+                capReductionPoints: '0',
+              },
+            },
+          ],
+        });
+      });
+      for (const foreign of [
+        { ...owner, userId: 'USR-OTHER' },
+        { ...owner, organizationId: other },
+      ]) {
+        runWithContext(foreign, () => {
+          expect(saved.myStatement(issuanceId)).toBeNull();
+          expect(history()).toStrictEqual({ items: [] });
+        });
       }
     }));
 
