@@ -77,6 +77,7 @@ const purchaseBreakdowns = root + '/me/purchase/breakdowns';
 const purchaseReceipt = root + '/me/purchase/compensation-receipt';
 const purchaseOutcome = root + '/me/purchase/outcome';
 const purchaseOutcomes = root + '/me/purchase/outcomes';
+const purchaseOutcomeBatch = purchaseOutcomes + '/batch';
 const issuanceBreakdown = root + '/me/issuance/breakdown';
 const issuanceBreakdowns = root + '/me/issuance/breakdowns';
 const issuanceOutcome = root + '/me/issuance/outcome';
@@ -935,6 +936,116 @@ describe('personal statements from restored posting fixtures', () => {
     expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
+  it('keeps owner outcomes in review order and distinguishes disabled rules from missing evidence', async () => {
+    await drain();
+    const posted = fixtureRows[1].purchase;
+    const order = (digit: string, userId = fixtureUser): typeof posted => ({
+      ...scope,
+      userId,
+      orderId: 'ORD_' + digit.repeat(26),
+      settlementId: 'STL_' + digit.repeat(26),
+    });
+    const disabled = order('3');
+    const peer = order('4', 'USR-TEST-PEER');
+    const unavailable = order('5');
+    const worker = missedAwards(
+      new Set(),
+      [posted, disabled, peer].map((purchase) => ({ ...fixtureRows[1], purchase })),
+    );
+    const restored = await runWithContext(fixtureSystem, async () => {
+      const history = worker.reopenPurchases(new RewardFixtureJournal(open(), fixtureEnv));
+      const completion = retainedRecord(posted).payload;
+      expect(await worker.purchases.deliver(completion)).toEqual({ addedPoints: 5 });
+      expect(await worker.purchases.deliver(completion)).toEqual({ addedPoints: 0 });
+      expect(await worker.purchases.deliver(retainedRecord(unavailable).payload)).toBeNull();
+      const noRule = new PurchasePostingSimulation(
+        async ({ organizationId, userId, orderId: sourceReference }, claim) => {
+          if (!claim) return null;
+          return {
+            settlementId: claim.settlementId,
+            decision: { eligible: false, reason: 'NO_ELIGIBLE_RULE' },
+            evaluation: {
+              organizationId,
+              triggerEvent: 'ORDER_COMPLETED',
+              sourceReference,
+              origin: 'EVENT',
+              outcome: 'NO_RULE',
+              subjectUserId: userId,
+              ruleIds: [],
+            },
+            details: [],
+          };
+        },
+        jest.fn(),
+        history,
+        worker.resolveSettlement,
+      );
+      for (const target of [disabled, peer, disabled])
+        expect(await noRule.deliver(retainedRecord(target).payload)).toEqual({
+          status: 'REFUSED',
+          reason: 'NO_ELIGIBLE_RULE',
+        });
+      return history.restoreForEvidence(scope, history.checkpointTenant(scope));
+    });
+    if (!restored) throw new Error('Missing mixed purchase checkpoint');
+    worker.reopenPurchases(restored);
+    harness = await start(enabled, RewardService, undefined, worker.purchases);
+    worker.query.mockClear();
+    worker.resolveSettlement.mockClear();
+    const orderIds = [peer.orderId, posted.orderId, disabled.orderId, unavailable.orderId, orderId];
+    const result = await harness
+      .api('fixture-owner')
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds })
+      .expect(200);
+    const refused = { eligible: false, status: 'NO_ELIGIBLE_RULE', addedPoints: '0' };
+    expect(result.body).toStrictEqual({
+      source: 'FIXTURE',
+      items: [
+        { orderId: peer.orderId, outcome: null },
+        {
+          orderId: posted.orderId,
+          outcome: {
+            eligible: true,
+            status: 'POSTED',
+            grantCount: 1,
+            originalPoints: '5',
+            compensationPoints: '0',
+            netPoints: '5',
+          },
+        },
+        { orderId: disabled.orderId, outcome: refused },
+        { orderId: unavailable.orderId, outcome: null },
+        {
+          orderId,
+          outcome: {
+            ...purchase,
+            eligible: true,
+            status: 'COMPENSATED',
+            grantCount: 1,
+            receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+          },
+        },
+      ],
+    });
+    await harness
+      .api('fixture-peer')
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds })
+      .expect(200, {
+        source: 'FIXTURE',
+        items: orderIds.map((id) => ({
+          orderId: id,
+          outcome: id === peer.orderId ? refused : null,
+        })),
+      });
+    expect(worker.query).not.toHaveBeenCalled();
+    expect(worker.resolveSettlement).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it('reads one purchase snapshot per batch and offsets a late refund only once after replay', async () => {
     await drain('ACTIVE');
     await startReader();
@@ -975,6 +1086,16 @@ describe('personal statements from restored posting fixtures', () => {
         .send({ orderId })
         .expect('Cache-Control', 'private, no-store')
         .expect(200, { source: 'FIXTURE', outcome: outcomes.body.items[0].outcome });
+      expect(reads.mock.calls).toEqual([[fixtureOrg]]);
+      reads.mockClear();
+      await owner
+        .post(purchaseOutcomeBatch)
+        .send({ orderIds: [absent, orderId] })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          items: [{ orderId: absent, outcome: null }, outcomes.body.items[0]],
+        });
       expect(reads.mock.calls).toEqual([[fixtureOrg]]);
       reads.mockClear();
       await owner
@@ -1056,7 +1177,18 @@ describe('personal statements from restored posting fixtures', () => {
     ]) {
       await owner.post(purchaseStatements).send(body).expect(400);
       await owner.post(purchaseBreakdowns).send(body).expect(400);
+      await owner.post(purchaseOutcomeBatch).send(body).expect(400);
     }
+    for (const extra of [{ cursor: orderId }, { limit: 1 }, { includeLineRefs: true }])
+      await owner
+        .post(purchaseOutcomeBatch)
+        .send({ orderIds: [orderId], ...extra })
+        .expect(400);
+    await owner
+      .post(purchaseOutcomeBatch)
+      .query({ userId: fixtureUser })
+      .send({ orderIds: [orderId] })
+      .expect(400);
     for (const includeLineRefs of [null, 1, 'true', [true]]) {
       await owner
         .post(purchaseBreakdowns)
@@ -1073,10 +1205,14 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ orderIds: [orderId], includeLineRefs: true })
       .expect(400);
     const service = harness.app.get(RewardService);
-    for (const ids of [[orderId, orderId], oversized])
+    for (const ids of [[], [orderId, 'bad'], [orderId, orderId], oversized]) {
       expect(() => runWithContext(fixtureReader, () => service.myPurchaseBreakdowns(ids))).toThrow(
         expect.objectContaining({ code: 'VALIDATION_FAILED' }),
       );
+      expect(() => runWithContext(fixtureReader, () => service.myPurchaseOutcomes(ids))).toThrow(
+        expect.objectContaining({ code: 'VALIDATION_FAILED' }),
+      );
+    }
     await owner
       .post(purchaseStatements)
       .query({ limit: 1 })
@@ -1375,6 +1511,10 @@ describe('personal statements from restored posting fixtures', () => {
     const foreign = harness.api('fixture-foreign');
     await foreign.post(purchasePath).send({ orderId }).expect(403);
     await foreign
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds: [orderId] })
+      .expect(403);
+    await foreign
       .post(purchaseStatements)
       .send({ orderIds: [orderId] })
       .expect(403);
@@ -1417,6 +1557,10 @@ describe('personal statements from restored posting fixtures', () => {
     expect(issuances).not.toHaveBeenCalled();
     purchases.mockReturnValue(undefined);
     await owner.post(purchasePath).send({ orderId }).expect(403);
+    await owner
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds: [orderId] })
+      .expect(403);
     await owner
       .post(purchaseStatements)
       .send({ orderIds: [orderId] })
@@ -1544,6 +1688,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myPurchaseBreakdowns([orderId], true)).toThrow(error);
         expect(() => service.myPurchaseHistory({})).toThrow(error);
         expect(() => service.myPurchaseOutcome(orderId)).toThrow(error);
+        expect(() => service.myPurchaseOutcomes([orderId])).toThrow(error);
         expect(() => service.myPurchaseOutcomeHistory({})).toThrow(error);
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceBreakdown(issuanceId)).toThrow(error);
@@ -1711,9 +1856,19 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       .send({ orderId: 'ORD_00000000000000000000000003' })
       .expect('Cache-Control', 'private, no-store')
       .expect(200, missing);
-    for (const actor of ['peer', 'other']) {
+    for (const actor of ['peer', 'other', 'buyer-foreign']) {
       const reader = harness.api(actor);
       await reader.post(purchaseOutcome).send({ orderId }).expect(200, missing);
+      await reader
+        .post(purchaseOutcomeBatch)
+        .send({ orderIds: [second, orderId] })
+        .expect(200, {
+          source: 'FIXTURE',
+          items: [
+            { orderId: second, outcome: null },
+            { orderId, outcome: null },
+          ],
+        });
       await reader.post(purchaseOutcomes).send({}).expect(200, { source: 'FIXTURE', items: [] });
       const refused = await reader.post(purchaseOutcomes).send({ cursor: orderId }).expect(400);
       expect(refused.text).not.toContain(orderId);
@@ -2369,6 +2524,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(history).send({}).expect(403);
     await harness.api('buyer').post(purchaseOutcome).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseOutcomes).send({}).expect(403);
+    await harness
+      .api('buyer')
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds: [orderId] })
+      .expect(403);
   });
 
   it.each(['parts', 'rewards'])('denies access with only %s enabled', async (selected) => {
@@ -2394,6 +2554,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(history).send({}).expect(403);
     await harness.api('buyer').post(purchaseOutcome).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseOutcomes).send({}).expect(403);
+    await harness
+      .api('buyer')
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds: [orderId] })
+      .expect(403);
     expect(outcome).not.toHaveBeenCalled();
     expect(breakdown).not.toHaveBeenCalled();
     expect(receipt).not.toHaveBeenCalled();
@@ -2411,6 +2576,10 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await request(harness.app.getHttpServer()).post(purchaseReceipt).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcome).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcomes).send({}).expect(401);
+    await request(harness.app.getHttpServer())
+      .post(purchaseOutcomeBatch)
+      .send({ orderIds: [orderId] })
+      .expect(401);
     await request(harness.app.getHttpServer())
       .post(purchaseBreakdowns)
       .send({ orderIds: [orderId] })
@@ -2430,6 +2599,11 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     for (const actor of ['no-id', 'supplier', 'auditor']) {
       await harness.api(actor).post(purchaseOutcome).send({ orderId }).expect(403);
       await harness.api(actor).post(purchaseOutcomes).send({}).expect(403);
+      await harness
+        .api(actor)
+        .post(purchaseOutcomeBatch)
+        .send({ orderIds: [orderId] })
+        .expect(403);
       await harness.api(actor).post(path).send({ orderId }).expect(403);
       await harness.api(actor).post(purchaseReceipt).send({ orderId }).expect(403);
       await harness

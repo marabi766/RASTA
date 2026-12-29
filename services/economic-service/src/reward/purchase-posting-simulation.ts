@@ -96,6 +96,10 @@ export type PersonalPurchaseOutcome =
       status: 'POSTED' | 'COMPENSATED';
       receiptRef?: string;
     });
+export type PersonalPurchaseOutcomeItem = {
+  orderId: string;
+  outcome: PersonalPurchaseOutcome | null;
+};
 export type PersonalPurchaseOutcomePage = {
   items: { orderId: string; outcome: PersonalPurchaseOutcome }[];
   nextCursor?: string;

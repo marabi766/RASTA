@@ -99,6 +99,7 @@ import {
   type PersonalPurchaseHistory,
   type PersonalPurchaseHistoryRequest,
   type PersonalPurchaseOutcome,
+  type PersonalPurchaseOutcomeItem,
   type PersonalPurchaseOutcomePage,
   type PersonalPurchaseOutcomeRequest,
   type PersonalPurchaseStatement,
@@ -215,6 +216,15 @@ export const purchaseLookupIdsSchema = prefixedIdSchema(ID_PREFIXES.order)
   .min(1)
   .max(MAX_PURCHASE_LOOKUPS)
   .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct');
+
+function validatedPurchaseLookupIds(orderIds: readonly string[]): string[] {
+  const ids = purchaseLookupIdsSchema.safeParse(orderIds);
+  if (!ids.success) {
+    throw RastaError.validation([{ path: 'orderIds', message: 'Invalid order ID list' }]);
+  }
+  return ids.data;
+}
+
 export const purchaseLookupEvaluationsSchema = evaluationKeySchema
   .array()
   .min(1)
@@ -1573,13 +1583,10 @@ export class RewardService {
     orderIds: readonly string[],
     includeLineRefs = false,
   ): PersonalPurchaseBreakdownItem[] {
-    const ids = purchaseLookupIdsSchema.safeParse(orderIds);
-    if (!ids.success) {
-      throw RastaError.validation([{ path: 'orderIds', message: 'Invalid order ID list' }]);
-    }
+    const ids = validatedPurchaseLookupIds(orderIds);
     // Pin one fixture snapshot for all orders, including their original lines and offsets.
     const purchases = this.personalFixture('parts');
-    return ids.data.map((orderId) => ({
+    return ids.map((orderId) => ({
       orderId,
       statement: purchases.myBreakdown(orderId, includeLineRefs),
     }));
@@ -1596,6 +1603,13 @@ export class RewardService {
 
   myPurchaseOutcome(orderId: string): PersonalPurchaseOutcome | null {
     return this.personalFixture('parts').myOutcome(orderId);
+  }
+
+  myPurchaseOutcomes(orderIds: readonly string[]): PersonalPurchaseOutcomeItem[] {
+    const ids = validatedPurchaseLookupIds(orderIds);
+    // Keep every decision and any later compensation on one authorized checkpoint.
+    const purchases = this.personalFixture('parts');
+    return ids.map((orderId) => ({ orderId, outcome: purchases.myOutcome(orderId) }));
   }
 
   myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {
