@@ -64,7 +64,12 @@ import { IssuanceLookup } from './IssuanceLookup';
 import { IssuanceRevocations } from './IssuanceRevocations';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction, IssuanceSelection } from './IssuanceRefresh';
-import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
+import {
+  PurchaseReversalLookup,
+  ReviewedPurchaseReceipt,
+  ReviewedPurchases,
+  type ReviewedReceiptsRequest,
+} from './ReviewedPurchases';
 import {
   PendingRefunds,
   PostedRefunds,
@@ -304,6 +309,7 @@ function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | n
 }
 
 type ReviewItem = NonNullable<ReversalReview['evidence']>[number];
+type PageReview = ReversalReview & { receipts?: ReviewedReceiptsRequest };
 
 function reversalChange(current?: ReviewItem, prior?: ReviewItem): 'changed' | 'same' | 'unknown' {
   if (typeof current !== 'object' || typeof prior !== 'object') return 'unknown';
@@ -320,7 +326,7 @@ function PurchaseList({
   children,
   href,
 }: {
-  review: ReversalReview | undefined;
+  review: PageReview | undefined;
   context: string;
   refreshFields: React.ReactNode;
   groups: PurchaseGroup[];
@@ -365,7 +371,8 @@ function PurchaseList({
   };
   return (
     <ReviewedPurchases
-      key={review.refreshRef ?? token}
+      key={review.receipts?.submission ?? review.refreshRef ?? token}
+      receipts={review.receipts}
       context={context}
       refreshFields={refreshFields}
       pageSummary={summary(groups)}
@@ -637,7 +644,7 @@ function PurchaseHistory({
   ruleHref,
 }: {
   groups: PurchaseGroup[];
-  review: ReversalReview | undefined;
+  review: PageReview | undefined;
   context: string;
   refreshFields: React.ReactNode;
   reviewHref: (token?: string) => string;
@@ -698,6 +705,7 @@ function PurchaseHistory({
                 previous={review.priorEvidence?.[index - review.start]}
               />
             )}
+            {review?.receipts && <ReviewedPurchaseReceipt offset={index - review.start} />}
             {detail && pending.outstandingRuleCount !== undefined && (
               <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
                 <span>تعداد قواعدی که هنوز امتیازشان ثبت نشده است</span>
@@ -1528,10 +1536,25 @@ export default async function RewardsPage({
     </form>
   );
 
+  const reviewed = result.kind === 'OK' ? result.data.review : undefined;
   const historyRows = result.kind === 'OK' && result.data.purchaseGroups && (
     <PurchaseHistory
       groups={result.data.purchaseGroups}
-      review={result.data.review}
+      review={
+        statements && lookupSubmission && reviewed?.receiptsHandle
+          ? {
+              ...reviewed,
+              receipts: {
+                csrf: session.csrfToken,
+                submission: lookupSubmission,
+                handle: reviewed.receiptsHandle,
+                visibleGrants: result.data.purchaseGroups
+                  .slice(reviewed.start, reviewed.start + reviewed.size)
+                  .map(({ grants }) => grants.map(({ points }) => points)),
+              },
+            }
+          : reviewed
+      }
       context={pageContext(session)}
       refreshFields={
         result.data.review?.refreshRef &&
