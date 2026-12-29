@@ -12,6 +12,7 @@ import {
   unresolvedDispatch,
   type AttemptKey,
   type NewSaleAttemptStore,
+  type OfferProtection,
   type Receipt,
   type Simulation,
 } from './new-sale-attempt-store';
@@ -334,19 +335,26 @@ const amountBytes = 8; // Each validated amount has at most 19 decimal digits.
 const authTagBytes = 16;
 const keyBytes = 32;
 const offerCipher = 'aes-256-gcm';
-const offerContext = 'rasta:insurance-new-sale-offer:v3';
+const offerContexts = {
+  newSale: 'rasta:insurance-new-sale-offer:v3',
+  renewal: 'rasta:insurance-renewal-offer:v3',
+} as const;
+type OfferKind = keyof typeof offerContexts;
 
-function offerKey(ownershipBinding: string, requestHash: string): Buffer {
-  return Buffer.from(hkdfSync('sha256', ownershipBinding, requestHash, offerContext, keyBytes));
+function offerKey(kind: OfferKind, ownershipBinding: string, requestHash: string): Buffer {
+  return Buffer.from(
+    hkdfSync('sha256', ownershipBinding, requestHash, offerContexts[kind], keyBytes),
+  );
 }
 
 function protectOffer(
+  kind: OfferKind,
   offer: NewSaleSelection['offer'],
   ownershipBinding: string,
   requestHash: string,
 ): string {
   const iv = randomBytes(ivBytes);
-  const cipher = createCipheriv(offerCipher, offerKey(ownershipBinding, requestHash), iv);
+  const cipher = createCipheriv(offerCipher, offerKey(kind, ownershipBinding, requestHash), iv);
   const amounts = Buffer.alloc(2 * amountBytes);
   amounts.writeBigUInt64BE(BigInt(offer.premiumMinor));
   amounts.writeBigUInt64BE(BigInt(offer.deductibleMinor), amountBytes);
@@ -355,7 +363,8 @@ function protectOffer(
   );
 }
 
-function restoreOffer(
+export function restoreOffer(
+  kind: OfferKind,
   encoded: string,
   ownershipBinding: string,
   requestHash: string,
@@ -365,7 +374,7 @@ function restoreOffer(
     if (bytes.toString('base64url') !== encoded) return undefined;
     const decipher = createDecipheriv(
       offerCipher,
-      offerKey(ownershipBinding, requestHash),
+      offerKey(kind, ownershipBinding, requestHash),
       bytes.subarray(0, ivBytes),
     );
     decipher.setAuthTag(bytes.subarray(-authTagBytes));
@@ -382,6 +391,24 @@ function restoreOffer(
   } catch {
     return undefined;
   }
+}
+
+export function offerProtection(
+  kind: OfferKind,
+  offer: NewSaleSelection['offer'],
+  ownershipBinding: string,
+  requestHash: string,
+): OfferProtection {
+  return {
+    protect: () => protectOffer(kind, offer, ownershipBinding, requestHash),
+    matches: (encoded) => {
+      const restored = restoreOffer(kind, encoded, ownershipBinding, requestHash);
+      return (
+        restored?.premiumMinor === offer.premiumMinor &&
+        restored.deductibleMinor === offer.deductibleMinor
+      );
+    },
+  };
 }
 
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
@@ -403,7 +430,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
         matches: ({ key, requestHash, createdAt }, protectedOffer) => {
           const offer = protectedOffer
-            ? restoreOffer(protectedOffer, ownershipBinding, requestHash)
+            ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)
             : undefined;
           if (protectedOffer && !offer) return [];
           const window = fixtureSaleWindow(createdAt);
@@ -522,7 +549,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         key: scope,
         requestHash,
         ...(storeOffer && {
-          protectOffer: () => protectOffer(selection.offer, ownershipBinding, requestHash),
+          offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
         }),
         recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
         recheckNewSale: recheckReceipt,

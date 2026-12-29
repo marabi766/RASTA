@@ -23,6 +23,8 @@ import {
   FixtureNewSaleProvider,
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
+  offerProtection,
+  restoreOffer,
   type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
@@ -64,20 +66,32 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       assetId,
       renewalPolicyId,
     );
-    // V1 persisted neither the browser key nor the amounts. Reconstruct only
-    // the two closed fixture selections and require the complete original hash.
-    const reviews = (['sampleA', 'sampleB'] as const).map((sample): BoundReview => ({
-      assetId,
-      renewalPolicyId,
-      ownershipBinding,
-      selection: { kind: 'REVIEWED', sample, window, offer: fixtureOffers[sample] },
-    }));
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
         kind: 'renewal',
         tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding, renewalPolicyId),
-        matches: ({ key, requestHash }) =>
-          reviews.filter((review) => renewalHash(key, userId, review) === requestHash),
+        matches: ({ key, requestHash }, protectedOffer) => {
+          // Legacy claims can only be reconstructed from known fixture terms.
+          // Never substitute a current quote for missing or damaged evidence.
+          if (protectedOffer && !this.insurance.renewalAdapters) return [];
+          const offer = protectedOffer
+            ? restoreOffer('renewal', protectedOffer, ownershipBinding, requestHash)
+            : undefined;
+          if (protectedOffer && !offer) return [];
+          return (['sampleA', 'sampleB'] as const)
+            .map((sample): BoundReview => ({
+              assetId,
+              renewalPolicyId,
+              ownershipBinding,
+              selection: {
+                kind: 'REVIEWED',
+                sample,
+                window,
+                offer: offer ?? fixtureOffers[sample],
+              },
+            }))
+            .filter((review) => renewalHash(key, userId, review) === requestHash);
+        },
       });
     const candidate = await match();
     if (!candidate) return { status: 'UNVERIFIED' };
@@ -169,12 +183,20 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           await checkPolicy(ownershipBinding, 'RECONCILE');
         }
       : validateTerms;
+    // Only paired adapters have identities bound to the policy review.
+    // Quote-only custom terms still require the original key and full review.
+    const storeOffer =
+      provider !== undefined &&
+      hashRequest(selection.offer) !== hashRequest(fixtureOffers[selection.sample]);
     return {
       ...(provider && { provider }),
       request: {
         key: scope,
         requestHash,
         ...('ownershipBinding' in review && {
+          ...(storeOffer && {
+            offer: offerProtection('renewal', selection.offer, ownershipBinding, requestHash),
+          }),
           recoveryTag: recoveryTag(
             scope,
             userId,
