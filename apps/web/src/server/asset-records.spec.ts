@@ -1138,6 +1138,10 @@ describe('reading', () => {
         ...both,
         offers: { ...both.offers, sampleB: { ...selected, ...fresh } },
       };
+      const binding = 'A'.repeat(43);
+      const saleBindings = { sampleA: binding, sampleB: 'B'.repeat(43) };
+      const paired = { ...both, saleBindings };
+      const repricedSale = { ...repriced, saleBindings };
       const renewing = {
         ...both,
         window: {
@@ -1180,7 +1184,7 @@ describe('reading', () => {
       async function selection(
         forRenewal = false,
         sample: keyof typeof both.offers = 'sampleB',
-        sale = both,
+        sale: typeof both = paired,
       ): Promise<FormData> {
         const page = await withFetch(answering(forRenewal ? renewing : sale).impl, () =>
           fetchInsuranceQuotes(manager, ASSET, forRenewal ? renewal : undefined),
@@ -1210,7 +1214,7 @@ describe('reading', () => {
         const expiredConfirmation = await confirmationForm();
         jest.setSystemTime(new Date('2027-01-11T12:00:00Z'));
         const quote = { ...comparison, window: renewing.window, coverageOverlap: true };
-        const gateway = answering(quote);
+        const gateway = answering({ ...quote, saleBindings });
         await withFetch(gateway.impl, async () => {
           expect(await submit(old)).toEqual({ kind: 'UNAVAILABLE' });
           expect(await submit(expiredConfirmation)).toEqual({ kind: 'UNAVAILABLE' });
@@ -1335,7 +1339,7 @@ describe('reading', () => {
 
       async function confirmationForm(
         sample: keyof typeof both.offers = 'sampleB',
-        sale = both,
+        sale = paired,
       ): Promise<FormData & { recoveryReference: string }> {
         const baseline = await selection(false, sample, sale);
         const reviewed = await withFetch(answering(sale).impl, () => submit(baseline));
@@ -1369,7 +1373,7 @@ describe('reading', () => {
         const rejected = await pageParamsWithContext(switched, query);
         expect(insuranceComparisonTarget(rejected, policies)).toBeUndefined();
 
-        const { impl, urls } = answering({ ...both, coverageOverlap: true });
+        const { impl, urls } = answering({ ...paired, coverageOverlap: true });
         await withFetch(
           async (url, init) => {
             expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
@@ -1695,7 +1699,7 @@ describe('reading', () => {
         form.set('premiumMinor', '1');
         form.set('sample', 'sampleA');
         const gateway = answering({
-          ...both,
+          ...paired,
           offers: { sampleA: comparison.offers.sampleB, sampleB: selected },
         });
         const calls: RequestInit[] = [];
@@ -1730,7 +1734,7 @@ describe('reading', () => {
 
       it('requires a new review if coverage starts overlapping while offers are unchanged', async () => {
         const form = await selection();
-        const { impl } = answering({ ...both, coverageOverlap: true });
+        const { impl } = answering({ ...paired, coverageOverlap: true });
         expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
       });
 
@@ -1767,7 +1771,6 @@ describe('reading', () => {
           return { ...receipt, receiptProof };
         }
 
-        const binding = 'A'.repeat(43);
         const boundRenewal = { ...renewing, ownershipBinding: binding };
 
         describe('read-only policy follow-up from a verified receipt', () => {
@@ -1804,7 +1807,7 @@ describe('reading', () => {
                 if (String(url).endsWith('/insurance-policies'))
                   return answering([renewal]).impl(url, init);
                 if (init?.method === 'GET')
-                  return answering(source ? boundRenewal : both).impl(url, init);
+                  return answering(source ? boundRenewal : paired).impl(url, init);
                 return answering(
                   boundReceipt(
                     new Headers(init?.headers),
@@ -1816,7 +1819,7 @@ describe('reading', () => {
                           renewalPolicyId: source,
                           ownershipBinding: binding,
                         }
-                      : {},
+                      : { adapterBinding: saleBindings.sampleB },
                   ),
                 ).impl(url, init);
               },
@@ -2861,7 +2864,7 @@ describe('reading', () => {
           'limits recovery during quote outages to scoped status checks (policy %s)',
           async (policy, field) => {
             const target = policy ? renewal : undefined;
-            const initial = policy ? boundRenewal : both;
+            const initial = policy ? boundRenewal : paired;
             const page = await withFetch(answering(initial).impl, () =>
               fetchInsuranceQuotes(manager, ASSET, target),
             );
@@ -2988,7 +2991,7 @@ describe('reading', () => {
         );
 
         it.each([
-          ['new sale repricing', null, both, repriced, NEW_SALE_STATUS_FIELD],
+          ['new sale repricing', null, paired, repricedSale, NEW_SALE_STATUS_FIELD],
           [
             'renewal repricing',
             renewal.id,
@@ -3542,7 +3545,9 @@ describe('reading', () => {
             const form = await (policy ? renewalConfirmation() : confirmationForm());
             form.set('premiumMinor', '1');
             form.set('deductibleMinor', '0');
-            const current = policy ? { ...repricedRenewal, ownershipBinding: binding } : repriced;
+            const current = policy
+              ? { ...repricedRenewal, ownershipBinding: binding }
+              : repricedSale;
             const methods: (string | undefined)[] = [];
             const read: typeof fetch = async (url, init) => {
               methods.push(init?.method);
@@ -3671,8 +3676,10 @@ describe('reading', () => {
             await withFetch(
               async (url, init) => {
                 calls.push({ url: String(url), init: init ?? {} });
-                if (init?.method === 'GET') return answering(both).impl(url, init);
-                const reply = boundReceipt(new Headers(init?.headers), sample);
+                if (init?.method === 'GET') return answering(paired).impl(url, init);
+                const reply = boundReceipt(new Headers(init?.headers), sample, {
+                  adapterBinding: saleBindings[sample],
+                });
                 attempt++;
                 if (attempt === 1) return answering({}, 504).impl(url, init);
                 if (attempt === 2)
@@ -3710,6 +3717,7 @@ describe('reading', () => {
                   sample,
                   window: both.window,
                   offer: both.offers[sample],
+                  adapterBinding: saleBindings[sample],
                 },
               });
             }
@@ -3737,9 +3745,12 @@ describe('reading', () => {
             const form = await confirmationForm();
             const outcome = await withFetch(
               (url, init) => {
-                if (init?.method === 'GET') return answering(both).impl(url, init);
+                if (init?.method === 'GET') return answering(paired).impl(url, init);
                 const reply = changes
-                  ? boundReceipt(new Headers(init?.headers), 'sampleB', changes)
+                  ? boundReceipt(new Headers(init?.headers), 'sampleB', {
+                      ...changes,
+                      adapterBinding: saleBindings.sampleB,
+                    })
                   : receipt;
                 return answering(reply).impl(url, init);
               },
@@ -3791,15 +3802,15 @@ describe('reading', () => {
         it('suppresses confirmation repricing when the sale window also moves', async () => {
           const form = await confirmationForm();
           jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
-          const gateway = answering(repricedRenewal);
+          const gateway = answering({ ...repricedRenewal, saleBindings });
           expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
           expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
         });
 
         it.each([
-          { ...repriced, coverageOverlap: true },
-          { ...both, coverageOverlap: true },
-          comparison,
+          { ...repricedSale, coverageOverlap: true },
+          { ...paired, coverageOverlap: true },
+          { ...comparison, saleBindings },
         ])(
           'requires fresh review before POST on changed terms or withdrawal %#',
           async (changed) => {
@@ -3811,12 +3822,16 @@ describe('reading', () => {
         );
 
         it('refuses a receipt omitting the reviewed overlap disclosure', async () => {
-          const initial = { ...both, coverageOverlap: true };
+          const initial = { ...paired, coverageOverlap: true };
           const form = await confirmationForm('sampleB', initial);
           const result = await withFetch(
             async (url, init) => {
               if (init?.method === 'GET') return answering(initial).impl(url, init);
-              return answering(boundReceipt(new Headers(init?.headers), 'sampleB')).impl(url, init);
+              return answering(
+                boundReceipt(new Headers(init?.headers), 'sampleB', {
+                  adapterBinding: saleBindings.sampleB,
+                }),
+              ).impl(url, init);
             },
             () => submit(form),
           );
@@ -3829,10 +3844,13 @@ describe('reading', () => {
         ] as const)(
           'recovers the original overlapping sale after %s with one fixture dispatch',
           async (_reason, current) => {
-            const initial = { ...both, coverageOverlap: true };
+            const initial = { ...paired, coverageOverlap: true };
             const form = await confirmationForm('sampleB', initial);
             const dispatch = jest.fn((headers: Headers) =>
-              boundReceipt(headers, 'sampleB', { coverageOverlap: true }),
+              boundReceipt(headers, 'sampleB', {
+                coverageOverlap: true,
+                adapterBinding: saleBindings.sampleB,
+              }),
             );
             let issued: ReturnType<typeof boundReceipt> | undefined;
             let transferred = false;
@@ -3884,6 +3902,7 @@ describe('reading', () => {
                 window: both.window,
                 offer: selected,
                 coverageOverlap: true,
+                adapterBinding: saleBindings.sampleB,
               },
             };
             const lookup = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };
@@ -3891,8 +3910,89 @@ describe('reading', () => {
           },
         );
 
-        const saleBindings = { sampleA: binding, sampleB: 'B'.repeat(43) };
-        const paired = { ...both, saleBindings };
+        it('keeps an unbound sale comparable but requires a fresh review even if prices match', async () => {
+          const page = await withFetch(answering(both).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          expect(page?.kind === 'OK' && page.data).toEqual(both);
+          const form = await selection(false, 'sampleB', both);
+          form.set('adapterBinding', saleBindings.sampleB);
+          for (const current of [both, repriced, paired]) {
+            const gateway = answering(current);
+            expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
+            expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+          }
+        });
+
+        it.each(['signed', 'encrypted'] as const)(
+          'allows an older unbound sale to check status with a %s reference but never to dispatch',
+          async (referenceType) => {
+            const form = await selection(false, 'sampleB', both);
+            const [body] = String(form.get(BASELINE_FIELD)).split('.');
+            const { exp, ...claims }: Record<string, unknown> = JSON.parse(
+              Buffer.from(body!, 'base64url').toString(),
+            );
+            if (typeof exp !== 'number') throw new Error('Missing selection expiry');
+            const submissionId = '00000000-0000-4000-8000-000000000002';
+            const confirmation = signPayload(
+              manager,
+              'insurance-fixture-simulation',
+              { ...claims, submissionId },
+              exp - Math.floor(Date.now() / 1000),
+            );
+            const reference =
+              referenceType === 'signed'
+                ? confirmation
+                : await new EncryptJWT({
+                    ...claims,
+                    submissionId,
+                    exp,
+                    newSaleTerms: { window: both.window, offer: selected },
+                  })
+                    .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
+                    .encrypt(saleRecoveryKey());
+            form.delete(BASELINE_FIELD);
+            form.set(SUBMISSION_FIELD, confirmation);
+            const posts: { key: string | null; body: unknown }[] = [];
+            const quotes = answering(both);
+            await withFetch(
+              async (url, init) => {
+                if (init?.method === 'GET') return quotes.impl(url, init);
+                const headers = new Headers(init?.headers);
+                posts.push({
+                  key: headers.get('Idempotency-Key'),
+                  body: JSON.parse(String(init?.body)),
+                });
+                return answering(boundReceipt(headers, 'sampleB')).impl(url, init);
+              },
+              async () => {
+                expectRecovery(await submit(form), 'CHANGED');
+                expect(posts).toHaveLength(0);
+                if (referenceType === 'encrypted')
+                  jest.setSystemTime(new Date(both.window.validFrom));
+                form.delete(SUBMISSION_FIELD);
+                form.set(NEW_SALE_STATUS_FIELD, reference);
+                expect(await submit(form)).toMatchObject({ kind: 'SIMULATED', sample: 'sampleB' });
+              },
+            );
+            expect(quotes.urls).toHaveLength(referenceType === 'signed' ? 2 : 1);
+            expect(posts).toEqual([
+              {
+                key: submissionId,
+                body: {
+                  operation: 'NEW_SALE_STATUS',
+                  selection: {
+                    kind: 'REVIEWED',
+                    sample: 'sampleB',
+                    window: both.window,
+                    offer: selected,
+                  },
+                  receipt: 'BOUND_V1',
+                },
+              },
+            ]);
+          },
+        );
 
         it('keeps sale routing private and rejects adapter substitution even for identical terms', async () => {
           const page = await withFetch(answering(paired).impl, () =>
@@ -3927,6 +4027,43 @@ describe('reading', () => {
             }
           }
           expect(methods).toEqual(['GET', 'GET', 'GET', 'GET']);
+        });
+
+        it('submits once with only the matching selected adapter, ignoring other routing changes', async () => {
+          const form = await confirmationForm();
+          form.set('adapterBinding', saleBindings.sampleA);
+          const current = { ...paired, saleBindings: { ...saleBindings, sampleA: 'C'.repeat(43) } };
+          const posts: unknown[] = [];
+          const result = await withFetch(
+            async (url, init) => {
+              if (init?.method === 'GET') return answering(current).impl(url, init);
+              posts.push(JSON.parse(String(init?.body)));
+              const reply = boundReceipt(new Headers(init?.headers), 'sampleB', {
+                adapterBinding: saleBindings.sampleB,
+              });
+              return answering(reply).impl(url, init);
+            },
+            () => submit(form),
+          );
+          expect(result).toEqual({
+            kind: 'SIMULATED',
+            policyLookup: expect.any(String),
+            sample: 'sampleB',
+            window: both.window,
+            offer: selected,
+          });
+          expect(posts).toEqual([
+            {
+              selection: {
+                kind: 'REVIEWED',
+                sample: 'sampleB',
+                window: both.window,
+                offer: selected,
+                adapterBinding: saleBindings.sampleB,
+              },
+              receipt: 'BOUND_V1',
+            },
+          ]);
         });
 
         it('fails closed on malformed or ambiguous sale bindings and bindings on a renewal', async () => {
@@ -4025,9 +4162,8 @@ describe('reading', () => {
           expect(requests).toEqual([{ key, body }, lookup, lookup]);
         });
 
-        it('requires a matching live quote for digest-only references and rejects inconsistent overlap', async () => {
-          const form = await confirmationForm();
-          const key = createHmac('sha256', TEST_SESSION_SECRET)
+        function saleRecoveryKey(): Buffer {
+          return createHmac('sha256', TEST_SESSION_SECRET)
             .update(
               JSON.stringify([
                 'rasta-web/insurance/v1',
@@ -4040,12 +4176,21 @@ describe('reading', () => {
               ]),
             )
             .digest();
+        }
+
+        it('requires a matching live quote for digest-only references and rejects inconsistent overlap', async () => {
+          const form = await confirmationForm();
+          const key = saleRecoveryKey();
           const { payload } = await jwtDecrypt(form.recoveryReference, key);
           const { newSaleTerms, ...legacy } = payload;
-          const snapshot = { window: both.window, offer: selected };
+          const snapshot = {
+            window: both.window,
+            offer: selected,
+            adapterBinding: saleBindings.sampleB,
+          };
           expect(newSaleTerms).toEqual(snapshot);
           form.delete(SUBMISSION_FIELD);
-          const gateway = answering(repriced);
+          const gateway = answering(repricedSale);
           for (const claims of [
             { ...legacy, newSaleTerms: { ...snapshot, coverageOverlap: true } },
             legacy,
@@ -4068,7 +4213,7 @@ describe('reading', () => {
           const posts: { key: string | null; body: unknown }[] = [];
           await withFetch(
             async (url, init) => {
-              if (init?.method === 'GET') return answering(both).impl(url, init);
+              if (init?.method === 'GET') return answering(paired).impl(url, init);
               const headers = new Headers(init?.headers);
               expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
               expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
@@ -4080,11 +4225,10 @@ describe('reading', () => {
               if (posts.length === 1) return answering({}, 504).impl(url, init);
               if (posts.length === 2) return answering({ status: 'UNVERIFIED' }).impl(url, init);
               return answering(
-                boundReceipt(
-                  headers,
-                  'sampleB',
-                  posts.length === 3 ? { premiumMinor: fresh.premiumMinor } : {},
-                ),
+                boundReceipt(headers, 'sampleB', {
+                  adapterBinding: saleBindings.sampleB,
+                  ...(posts.length === 3 && { premiumMinor: fresh.premiumMinor }),
+                }),
               ).impl(url, init);
             },
             async () => {
@@ -4120,6 +4264,7 @@ describe('reading', () => {
               sample: 'sampleB',
               window: both.window,
               offer: both.offers.sampleB,
+              adapterBinding: saleBindings.sampleB,
             },
           };
           const check = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };
@@ -4158,7 +4303,7 @@ describe('reading', () => {
           const confirm = async (reply: typeof fetch): Promise<InsuranceReviewState> => {
             const form = await confirmationForm();
             return withFetch(
-              (url, init) => (init?.method === 'GET' ? answering(both).impl : reply)(url, init),
+              (url, init) => (init?.method === 'GET' ? answering(paired).impl : reply)(url, init),
               () => submit(form),
             );
           };
@@ -4182,7 +4327,7 @@ describe('reading', () => {
           form.set('deductibleMinor', '2');
           form.set('sample', 'sampleA');
           const current = {
-            ...both,
+            ...paired,
             offers: { ...both.offers, sampleB: { ...selected, ...change } },
           };
           const methods: (string | undefined)[] = [];
@@ -4232,6 +4377,7 @@ describe('reading', () => {
                 sample: 'sampleB',
                 window: both.window,
                 offer: current.offers.sampleB,
+                adapterBinding: saleBindings.sampleB,
               },
               receipt: 'BOUND_V1',
             },
@@ -4242,8 +4388,8 @@ describe('reading', () => {
 
       it('only reads on replay and drops prior prices when the organization or access changes', async () => {
         const form = await selection();
-        const gateway = answering(repriced);
-        const denied = answering(repriced, 403);
+        const gateway = answering(repricedSale);
+        const denied = answering(repricedSale, 403);
         const calls: RequestInit[] = [];
         await withFetch(
           async (url, init) => {
@@ -4286,7 +4432,7 @@ describe('reading', () => {
 
       it('withholds both prices when the overlap changes alongside them', async () => {
         const form = await selection();
-        const { impl } = answering({ ...repriced, coverageOverlap: true });
+        const { impl } = answering({ ...repricedSale, coverageOverlap: true });
         expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
       });
 
@@ -4299,7 +4445,7 @@ describe('reading', () => {
           validTo: '2028-01-12T00:00:00Z',
         };
         expectRecovery(
-          await withFetch(answering({ ...repriced, window }).impl, () => submit(form)),
+          await withFetch(answering({ ...repricedSale, window }).impl, () => submit(form)),
           'CHANGED',
         );
       });
@@ -4307,7 +4453,7 @@ describe('reading', () => {
       it('gives each expired offer a fresh new-policy URL without replaying the selection', async () => {
         const form = await selection();
         jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
-        const { impl, urls } = answering(both);
+        const { impl, urls } = answering(paired);
         const first = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
         const second = expectRecovery(await withFetch(impl, () => submit(form)), 'UNAVAILABLE');
         expect(first.recompare).not.toBe(second.recompare);
@@ -4358,7 +4504,7 @@ describe('reading', () => {
 
       async function restartForm(): Promise<FormData> {
         const form = await selection();
-        const result = await withFetch(answering(repriced).impl, () => submit(form));
+        const result = await withFetch(answering(repricedSale).impl, () => submit(form));
         if (result.kind !== 'CHANGED' || !result.restartToken) throw new Error('Missing restart');
         form.set(BASELINE_FIELD, result.restartToken);
         return form;
@@ -4376,8 +4522,8 @@ describe('reading', () => {
             () => submit(form),
           );
         expectRecovery(await check(comparison), 'UNAVAILABLE');
-        expectRecovery(await check({ ...repriced, coverageOverlap: true }), 'CHANGED');
-        expect(await check(both)).toEqual({
+        expectRecovery(await check({ ...repricedSale, coverageOverlap: true }), 'CHANGED');
+        expect(await check(paired)).toEqual({
           kind: 'CHANGED',
           repricing: { sample: 'sampleB', original: fresh, fresh: original },
           restartToken: expect.any(String),
