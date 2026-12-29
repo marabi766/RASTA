@@ -17,6 +17,7 @@ import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
+import { supplierOffersReturn } from '@/app/marketplace/offers/offer-navigation';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { supplierDirectoryHref } from '../supplier-directory';
@@ -123,13 +124,17 @@ export default async function SupplierPage({
     fetchOwnPerformance(session, id, result),
     canReturn ? verifiedBuyerOrderHref(session, query, result.data) : undefined,
   ]);
+  const ownerReview =
+    canReturn && (performance?.kind === 'OK' || canRetrySupplierRead(performance));
   const stock =
-    canReturn &&
-    query.fromStock !== undefined &&
-    (performance?.kind === 'OK' || canRetrySupplierRead(performance))
+    ownerReview && query.fromStock !== undefined
       ? supplierStockReturn(session, query, result.data)
       : undefined;
   const retryRecord = kind === 'valid' && scope !== undefined && canRetrySupplierRead(result);
+  const offers =
+    ownerReview || (retryRecord && query.fromOffers !== undefined)
+      ? supplierOffersReturn(session, query, id)
+      : undefined;
   const comparison =
     (canReturn || retryRecord) &&
     query.fromProduct !== undefined &&
@@ -155,9 +160,10 @@ export default async function SupplierPage({
         { bindPath: true },
       )
     : undefined;
-  // Never reuse stock, order or catalogue selections as supplier directory cursors.
+  // Never reuse another screen's selection as a supplier directory cursor.
   const directoryLink =
     query.fromStock === undefined &&
+    query.fromOffers === undefined &&
     query.fromOrder === undefined &&
     (query.fromProduct === undefined ||
       query.status !== undefined ||
@@ -210,8 +216,13 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
-          retry={{ id, context, origin: stock?.origin ?? comparison ?? retryOrder }}
+          retry={{
+            id,
+            context,
+            origin: stock?.origin ?? offers?.origin ?? comparison ?? retryOrder,
+          }}
           performance={performance}
+          offersHref={ownerReview ? offers?.href : undefined}
           notice={readFlash(
             session,
             typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,

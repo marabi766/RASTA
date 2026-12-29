@@ -1778,10 +1778,59 @@ describe('managed offers and supplier performance', () => {
     }
   }
 
-  async function follow(active: WebSession, query: Record<string, string>): Promise<string> {
+  const backLabel = 'بازگشت به پیشنهادهای فروش';
+
+  function standing(id = supplier.id): void {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...supplier, id, qualifications: [], suspensions: [] }))
+      .mockResolvedValueOnce(
+        response({
+          supplierId: id,
+          organizationId,
+          status: 'MEASURED',
+          score: '92.40',
+          formulaVersion: 2,
+          windowStart: '2026-08-01T00:00:00.000Z',
+          windowEnd: '2026-09-01T00:00:00.000Z',
+          calculatedAt: '2026-09-01T00:00:00.000Z',
+          eligibleSampleCount: 12,
+          coverageBp: 10000,
+          components: [
+            {
+              component: 'ON_TIME',
+              configuredWeightBp: 10000,
+              effectiveWeightBp: 10000,
+              componentScoreCentis: 9240,
+              sampleCount: 12,
+            },
+          ],
+        }),
+      );
+  }
+
+  function returnSelection(html: string): Record<string, string> {
+    return linkParams(html, backLabel, '/marketplace/offers', '#seller-offers');
+  }
+
+  async function openStanding(filters: Record<string, string>): Promise<Record<string, string>> {
+    offerReads();
+    directory([supplier]);
+    const { html } = await renderPage(owner, boundQuery(owner, filters));
+    const query = linkParams(html, label, '/suppliers/SUP_1', '#supplier-performance');
+    expect(query).toEqual(boundQuery(owner, { fromOffers: expect.any(String) }));
+    expectSealedReviewToken(query.fromOffers!);
+    return query;
+  }
+
+  async function follow(
+    active: WebSession,
+    query: Record<string, string | string[] | undefined>,
+    id = supplier.id,
+  ): Promise<string> {
     jest.mocked(currentSession).mockResolvedValueOnce(active);
     const page = await SupplierPage({
-      params: Promise.resolve({ id: supplier.id }),
+      params: Promise.resolve({ id }),
       searchParams: Promise.resolve(query),
     });
     return renderToStaticMarkup(page.props.children);
@@ -1809,35 +1858,11 @@ describe('managed offers and supplier performance', () => {
     expect(switched).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه/);
     expect(fetch).toHaveBeenCalledTimes(3);
 
-    jest
-      .mocked(fetch)
-      .mockResolvedValueOnce(response({ ...supplier, qualifications: [], suspensions: [] }))
-      .mockResolvedValueOnce(
-        response({
-          supplierId: supplier.id,
-          organizationId,
-          status: 'MEASURED',
-          score: '92.40',
-          formulaVersion: 2,
-          windowStart: '2026-08-01T00:00:00.000Z',
-          windowEnd: '2026-09-01T00:00:00.000Z',
-          calculatedAt: '2026-09-01T00:00:00.000Z',
-          eligibleSampleCount: 12,
-          coverageBp: 10000,
-          components: [
-            {
-              component: 'ON_TIME',
-              configuredWeightBp: 10000,
-              effectiveWeightBp: 10000,
-              componentScoreCentis: 9240,
-              sampleCount: 12,
-            },
-          ],
-        }),
-      );
+    standing();
     const detail = await follow(owner, query);
     expect(detail).toContain('id="supplier-performance"');
     expect(detail).toContain('۹۲٫۴۰');
+    expect(returnSelection(detail)).toEqual(boundQuery(owner));
     expect(
       jest
         .mocked(fetch)
@@ -1850,15 +1875,180 @@ describe('managed offers and supplier performance', () => {
     expectOwnerReads();
   });
 
-  it('keeps the same scoped link on a single reviewed offer', async () => {
+  const filters = { status: 'DRAFT' as const, offerQ: 'ترمز & +', productId: managed.productId };
+  const list = { ...filters, returnQ: 'قطعه +', returnLimit: '50' };
+
+  it('restores a managed group, its catalogue selection and the previous page after standing review', async () => {
+    const history = signPayload(
+      owner,
+      'seller-offer-history:' + JSON.stringify(list),
+      {
+        cursors: ['OFR_1', 'OFR_2'],
+        truncated: false,
+      },
+      600,
+    );
+    const query = await openStanding({
+      ...list,
+      cursor: 'OFR_2',
+      history,
+      returnTo: '//outside.test',
+    });
+    standing();
+    const detail = await follow(owner, query);
+    expect(detail).not.toContain('outside.test');
+    const restored = returnSelection(detail);
+    expect(restored).toEqual(
+      boundQuery(owner, { ...list, cursor: 'OFR_2', history: expect.any(String) }),
+    );
     offerReads();
     directory([supplier]);
-    const focus = mintReviewFocus(owner, managed, {});
-    const { html } = await renderPage(owner, boundQuery(owner, { focus }));
-    expect(linkParams(html, label, '/suppliers/SUP_1', '#supplier-performance')).toEqual(
-      boundQuery(owner),
+    const { html } = await renderPage(owner, restored);
+    expect(html).toContain(managed.id);
+    expect(linkParams(html, 'صفحهٔ قبل')).toEqual(boundQuery(owner, { ...list, cursor: 'OFR_1' }));
+    expectOwnerReads();
+  });
+
+  it('keeps the current page when long searches and a full history exceed the sealed token limit', async () => {
+    const longList = { ...list, offerQ: '鋼'.repeat(200), returnQ: '品'.repeat(200) };
+    const cursors = Array.from({ length: 16 }, (_, i) => 'OFR_' + String(i).padStart(60, '0'));
+    const cursor = cursors.at(-1)!;
+    const history = signPayload(
+      owner,
+      'seller-offer-history:' + JSON.stringify(longList),
+      {
+        cursors,
+        truncated: false,
+      },
+      600,
     );
+    const query = await openStanding({ ...longList, cursor, history });
+    expect(query.fromOffers!.length).toBeLessThanOrEqual(4096);
+    standing();
+    const restored = returnSelection(await follow(owner, query));
+    expect(restored).toEqual(
+      boundQuery(owner, { ...longList, cursor, history: expect.any(String) }),
+    );
+    offerReads();
+    directory([supplier]);
+    const { html } = await renderPage(owner, restored);
+    expect(linkParams(html, 'صفحهٔ نخست')).toEqual(boundQuery(owner, longList));
+    expect(html).not.toContain('صفحهٔ قبل');
+    expectOwnerReads();
+  });
+
+  it.each(['review', 'save'])(
+    'reopens the selected offer and filters after %s without replaying a save',
+    async (source) => {
+      const selected = { offerId: managed.id, productId: managed.productId, filters };
+      const focus =
+        source === 'save'
+          ? signPayload(owner, 'seller-offer-link', selected, 600)
+          : mintReviewFocus(owner, managed, filters);
+      const query = await openStanding({ focus });
+      standing();
+      const restored = returnSelection(await follow(owner, query));
+      expect(restored).toEqual(boundQuery(owner, { focus: expect.any(String) }));
+      expect(readReviewFocus(owner, restored.focus!)).toEqual(selected);
+      offerReads();
+      directory([supplier]);
+      const { html } = await renderPage(owner, restored);
+      expect(html).toContain('پیشنهاد انتخاب‌شده');
+      expect(html).not.toContain('پیشنهاد ذخیره‌شده');
+      expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(owner, filters));
+      expectOwnerReads();
+    },
+  );
+
+  it('keeps the list fallback when the selected offer no longer exists', async () => {
+    const query = await openStanding({ focus: mintReviewFocus(owner, managed, filters) });
+    standing();
+    const restored = returnSelection(await follow(owner, query));
+    jest.mocked(fetch).mockResolvedValueOnce(response({ items: [], nextCursor: null }));
+    const { html } = await renderPage(owner, restored);
+    expect(html).toContain('این پیشنهاد در نتایج فعلی پیدا نشد.');
+    expect(html).not.toMatch(/name="baseline"|supplier-performance/);
+    expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(owner, filters));
+    expectOwnerReads();
+  });
+
+  it('discards malformed, repeated, mixed or misdirected selections and keeps the safe directory fallback', async () => {
+    const query = await openStanding(filters);
+    const token = query.fromOffers!;
+    for (const extra of [
+      { fromOffers: '//outside.test' },
+      { fromOffers: token + 'x' },
+      { fromOffers: [token, token] },
+      { fromOffers: mintReviewFocus(owner, managed, filters) },
+      { returnTo: 'https://outside.test' },
+      { status: 'ACTIVE' },
+      { fromStock: token },
+    ]) {
+      standing();
+      const detail = await follow(owner, { ...query, ...extra });
+      expect(detail).not.toContain(backLabel);
+      expect(detail).not.toMatch(/outside\.test|fromOffers/);
+      expect(linkParams(detail, 'بازگشت به فهرست تأمین‌کنندگان', '/suppliers')).toEqual({});
+    }
+    standing('SUP_2');
+    expect(await follow(owner, query, 'SUP_2')).not.toContain(backLabel);
+    expectOwnerReads();
+  });
+
+  it('rejects a stale login, switched tenant, disabled seller route and expired return', async () => {
+    const query = await openStanding(filters);
+    const switched = await follow({ ...owner, organizationId: other }, query);
+    expect(switched).not.toContain(backLabel);
     expect(fetch).toHaveBeenCalledTimes(3);
+    const fresh = { ...owner, csrfToken: 'replacement-login' };
+    standing();
+    expect(await follow(fresh, boundQuery(fresh, query))).not.toContain(backLabel);
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/marketplace/offers',
+      async () => {
+        standing();
+        expect(await follow(owner, query)).not.toContain(backLabel);
+      },
+    );
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60 * 60 * 1000);
+    standing();
+    expect(await follow(owner, query)).not.toContain(backLabel);
+    expectOwnerReads();
+  });
+
+  it('keeps a verified selection through transient failures without offering an unverified return', async () => {
+    const query = await openStanding(filters);
+    jest.mocked(fetch).mockResolvedValueOnce(response({}, 503));
+    const missing = await follow(owner, query);
+    expect(missing).not.toContain(backLabel);
+    const retry = linkParams(
+      missing,
+      'تلاش دوباره برای دریافت پرونده‌ی تأمین‌کننده',
+      '/suppliers/SUP_1',
+    );
+    expect(retry).toEqual(query);
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...supplier, qualifications: [], suspensions: [] }))
+      .mockResolvedValueOnce(response({}, 503));
+    const detail = await follow(owner, retry);
+    expect(linkParams(detail, 'تلاش دوباره برای دریافت عملکرد', '/suppliers/SUP_1')).toEqual(query);
+    expect(returnSelection(detail)).toEqual(boundQuery(owner, filters));
+    jest.mocked(fetch).mockResolvedValueOnce(response({}, 503));
+    const invalid = await follow(owner, { ...query, fromOffers: '//outside.test' });
+    expect(invalid).not.toMatch(/outside\.test|fromOffers/);
+    expectOwnerReads();
+  });
+
+  it('withholds the return when the owner performance read is denied', async () => {
+    const query = await openStanding(filters);
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...supplier, qualifications: [], suspensions: [] }))
+      .mockResolvedValueOnce(response({}, 403));
+    const detail = await follow(owner, query);
+    expect(detail).not.toContain(backLabel);
+    expect(detail).not.toMatch(/fromOffers|تلاش دوباره برای دریافت عملکرد/);
     expectOwnerReads();
   });
 

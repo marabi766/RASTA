@@ -40,6 +40,7 @@ import {
 import { offerRowId } from '../offer-snapshot';
 import { canPreviewAsSeller, PRODUCT_SEGMENT, SELLER_PREVIEW } from '../seller-preview';
 import { OfferForm } from './OfferForm';
+import { supplierOfferOrigin, type OfferSelection } from './offer-navigation';
 import {
   mintReviewFocus,
   mintReviewResume,
@@ -168,6 +169,7 @@ function stockCheckLink(
 export async function sellerPerformance(
   session: WebSession,
   offers: readonly SellerOffer[],
+  selection: OfferSelection,
 ): Promise<ReactElement | null> {
   const organizationId = offers[0]?.supplierOrganizationId;
   if (!organizationId || !provincePageEnabled('/suppliers')) return null;
@@ -189,12 +191,12 @@ export async function sellerPerformance(
       : null;
   return (
     <p dir="rtl" className="my-3 text-sm text-content-muted">
-      {path ? (
+      {path && supplier ? (
         <ButtonLink
           href={contextHref(
             pageContext(session),
             `${path}#supplier-performance`,
-            {},
+            supplierOfferOrigin(session, supplier.id, selection),
             { bindPath: true },
           )}
           tone="secondary"
@@ -368,7 +370,10 @@ export async function focusedOffer(
   }
   const [mode, performance] =
     result.kind === 'OK'
-      ? await Promise.all([fetchDemoMode(session), sellerPerformance(session, result.data.items)])
+      ? await Promise.all([
+          fetchDemoMode(session),
+          sellerPerformance(session, result.data.items, selected),
+        ])
       : [null, null];
   return sellerShell(
     session,

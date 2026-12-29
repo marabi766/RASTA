@@ -1,7 +1,6 @@
 import { CatalogueLimitField, CatalogueSearchField } from '@/app/CatalogueSearchFields';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
-import { z } from 'zod';
 import { ContextField } from '@/app/ContextField';
 import { toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
@@ -17,7 +16,13 @@ import { pageContext, pageHref, pageParams, type PageParams } from '@/server/pag
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
-import { signPayload, verifyPayload } from '@/server/signed-payload';
+import {
+  catalogueLimit,
+  catalogueOrigin,
+  offerPageHref,
+  offerPosition,
+  type OfferListParams,
+} from './offer-navigation';
 import {
   STATUS_LABELS,
   sellerForm,
@@ -36,7 +41,6 @@ import {
   sellerProductFilter,
   parseSellerOfferQuery,
   type SellerOffer,
-  type SellerOfferFilters,
 } from '@/server/seller-offers';
 import {
   Alert,
@@ -53,73 +57,6 @@ export const dynamic = 'force-dynamic';
 
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_SERVER_ERROR_MIN = 500;
-const MAX_OFFER_CURSORS = 16;
-const OFFER_HISTORY_SECONDS = 55 * 60;
-
-type CatalogueOrigin = { returnQ: string; returnLimit: string | undefined };
-type OfferListParams = SellerOfferFilters & Partial<CatalogueOrigin>;
-
-// Keep the API cursor separate. Only deeper links need a trail, scoped to this
-// seller's exact list without copying search text into the signed payload.
-const offerHistory = z.strictObject({
-  cursors: z
-    .array(sellerProductFilter.unwrap())
-    .min(1)
-    .max(MAX_OFFER_CURSORS)
-    .refine((ids) => new Set(ids).size === ids.length),
-  truncated: z.boolean(),
-});
-
-function historyPurpose(filters: OfferListParams): string {
-  return `seller-offer-history:${JSON.stringify(filters)}`;
-}
-
-function offerPosition(
-  session: WebSession,
-  filters: OfferListParams,
-  { history, cursor }: PageParams,
-): z.infer<typeof offerHistory> | null {
-  if (history === undefined) {
-    return { cursors: typeof cursor === 'string' ? [cursor] : [], truncated: false };
-  }
-  const position = verifyPayload(session, historyPurpose(filters), history, offerHistory);
-  return position?.cursors.at(-1) === cursor ? position : null;
-}
-
-function offerPageHref(
-  session: WebSession,
-  filters: OfferListParams,
-  cursors: readonly string[],
-  truncated: boolean,
-): string {
-  const history =
-    cursors.length > 1 || truncated
-      ? signPayload(
-          session,
-          historyPurpose(filters),
-          {
-            cursors: cursors.slice(-MAX_OFFER_CURSORS),
-            truncated: truncated || cursors.length > MAX_OFFER_CURSORS,
-          },
-          OFFER_HISTORY_SECONDS,
-        )
-      : undefined;
-  return pageHref(session, '/marketplace/offers', { ...filters, cursor: cursors.at(-1), history });
-}
-
-function catalogueLimit(
-  raw: PageParams[string],
-): (typeof PRODUCT_SEARCH_LIMITS)[number] | undefined {
-  return PRODUCT_SEARCH_LIMITS.find((value) => String(value) === raw);
-}
-
-function catalogueOrigin(params: PageParams): CatalogueOrigin | undefined {
-  if (params.q !== undefined || params.limit !== undefined) return undefined;
-  const query = catalogueQuery.safeParse(params.returnQ);
-  const limit = catalogueLimit(params.returnLimit);
-  if (!query.success || (params.returnLimit !== undefined && limit === undefined)) return undefined;
-  return { returnQ: query.data, returnLimit: limit?.toString() };
-}
 
 function OfferStatusSummary({
   session,
@@ -346,7 +283,13 @@ export default async function SellerOffersPage({
     result.kind !== 'INVALID_SEARCH';
   const [mode, performance] =
     result.kind === 'OK'
-      ? await Promise.all([fetchDemoMode(session), sellerPerformance(session, result.data.items)])
+      ? await Promise.all([
+          fetchDemoMode(session),
+          sellerPerformance(session, result.data.items, {
+            filters: listParams,
+            position: cursors.length ? { cursors, truncated } : undefined,
+          }),
+        ])
       : [null, null];
 
   const saved = savedOfferAction(session, params);
