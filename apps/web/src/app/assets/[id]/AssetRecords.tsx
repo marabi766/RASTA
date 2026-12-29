@@ -1285,11 +1285,11 @@ export function AssetRecords({
     ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
     : quotes?.kind === 'UNAVAILABLE' &&
       (quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status));
-  // Apply the same policy and expiry checks to in-place sale refreshes. Only
-  // offer navigation when this page has no signed sale.
+  // Use the same policy and expiry checks for retries and receipt recovery.
   const unsignedSale = historyRecovery && review && Object.keys(review.tokens).length === 0;
   const comparisonHref =
-    canCompareHistory && (retryableComparison || (historyRecovery && validComparison))
+    canCompareHistory &&
+    (retryableComparison || ((historyRecovery || recoveryPolicy) && validComparison))
       ? comparisonRetryHref(quoteLinks, policies, renewal, now)
       : undefined;
   const retryHref = retryableComparison ? comparisonHref : undefined;
@@ -1521,6 +1521,7 @@ export function AssetRecords({
               refresh={receiptRefresh(originalPolicy, verificationAssetId)}
               source={renewal ? renewalSource(renewal) : undefined}
               renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
+              renewalComparisonHref={recoveryPolicy ? comparisonHref : undefined}
               review={review}
               samples={samples}
             />

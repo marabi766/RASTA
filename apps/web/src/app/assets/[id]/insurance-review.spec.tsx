@@ -5389,6 +5389,7 @@ describe('saved renewal simulation against its source policy', () => {
   };
 
   const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
+  const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
 
   it('can recover during a quote outage with a matching policy and no saved tab reference', async () => {
     const lookup = { name: 'پیگیری تمدید بدون رسید' };
@@ -5396,12 +5397,28 @@ describe('saved renewal simulation against its source policy', () => {
     const view = render(page(source.validTo, '1000', false));
     const comparison = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
     expect(recovery).not.toHaveBeenCalled();
+    expect(comparison.queryByRole('link', compareAgain)).toBeNull();
     await act(async () => {
       fireEvent.click(comparison.getByRole('button', lookup));
     });
     expect(await comparison.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
     const link = comparison.getByRole('link', renewalRecord);
     expect(link).toHaveAttribute('href', renewalHref);
+    const fresh = new URL(comparison.getByRole<HTMLAnchorElement>('link', compareAgain).href);
+    expect(fresh.pathname).toBe('/assets/' + review.assetId);
+    expect(fresh.hash).toBe('#insurance-quotes');
+    const params = Object.fromEntries(fresh.searchParams);
+    expect(params).toEqual({
+      ctx: 'org-a',
+      renewalPolicyId: source.id,
+      recompare: expect.any(String),
+    });
+    expect(
+      insuranceComparisonTarget({ kind: 'valid', params }, { kind: 'OK', data: [other, source] }),
+    ).toEqual({
+      renewal: source,
+      requireSelection: true,
+    });
     expect(document.getElementById('policy-source')).toHaveAttribute(
       'data-policy-number',
       source.policyNumber,
@@ -5431,6 +5448,7 @@ describe('saved renewal simulation against its source policy', () => {
     );
     view.rerender(page(source.validTo, '1000', false, 'new-scope'));
     expect(comparison.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    expect(comparison.queryByRole('link', compareAgain)).toBeNull();
     expect(comparison.queryByRole('link', renewalRecord)).toBeNull();
     expect(comparison.queryByRole('link', policyHistory)).toBeNull();
     expect(recovery).toHaveBeenCalledTimes(1);
@@ -5468,11 +5486,69 @@ describe('saved renewal simulation against its source policy', () => {
         review={policyReview}
         refresh={refresh}
         renewalHref={href ?? undefined}
+        renewalComparisonHref={renewalComparisonHref}
       />
     );
   };
 
   const withoutReference = { name: /پیگیری تمدید بدون رسید/ };
+  const freshRenewal = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+
+  it.each([false, true])(
+    'offers a fresh comparison only for a recovered simulation in the current tab (history %s)',
+    async (history) => {
+      const recovery = jest
+        .mocked(submitRenewalRecovery)
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+      const lookup = (href: string) =>
+        recoveryView(history, 'renewal', renewalHref, sourceRefresh, href);
+      const view = render(lookup(freshRenewal));
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      fireEvent.click(screen.getByRole('button', withoutReference));
+      expect(await screen.findByRole('link', compareAgain)).toHaveAttribute('href', freshRenewal);
+      expect(screen.getByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByText(issued)).toBeNull();
+      expect(
+        recovery.mock.calls.map(([asset, policy, form]) => [asset, policy, ...form.entries()]),
+      ).toEqual([[review.assetId, source.id, [CSRF_FIELD, review.csrfToken]]]);
+      const next = freshInsuranceComparisonHref('org-a', review.assetId, source.id);
+      view.rerender(lookup(next));
+      const link = screen.getByRole('link', compareAgain);
+      expect(link).toHaveAttribute('href', next);
+      sessionStorage.setItem(pendingSlot, pending);
+      expect(fireEvent.click(link)).toBe(false);
+      expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+      sessionStorage.removeItem(pendingSlot);
+      fireEvent.click(screen.getByRole('button', withoutReference));
+      expect(await screen.findByText(/درخواست یکتایی برای این بیمه‌نامه تأیید نشد/)).toBeVisible();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
+      expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+      expect(recovery).toHaveBeenCalledTimes(2);
+      expect(action).not.toHaveBeenCalled();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['another policy', freshInsuranceComparisonHref('org-a', review.assetId, other.id)],
+    ['another organization', freshInsuranceComparisonHref('org-b', review.assetId, source.id)],
+    ['another asset', freshInsuranceComparisonHref('org-a', 'AST-OTHER', source.id)],
+    ['invalid comparison ID', freshRenewal.replace(/recompare=[^&]+/, 'recompare=bad')],
+    ['extra receipt parameter', freshRenewal.replace('#', '&reference=unexpected#')],
+    ['external target', 'https://example.invalid' + freshRenewal],
+  ])('keeps reference-free renewal recovery read-only for %s', async (_reason, href) => {
+    jest.mocked(submitRenewalRecovery).mockResolvedValueOnce(receipt);
+    render(recoveryView(false, 'renewal', renewalHref, sourceRefresh, href));
+    fireEvent.click(screen.getByRole('button', withoutReference));
+    expect(await screen.findByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
+    expect(screen.queryByRole('link', compareAgain)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    expect(refreshOffers).not.toHaveBeenCalled();
+  });
 
   it('preserves a context-bound renewal link with a base64url policy suffix', async () => {
     const href = renewalHref.replaceAll('policy-source', 'policy-aB_9-x');
@@ -5527,12 +5603,16 @@ describe('saved renewal simulation against its source policy', () => {
             finish = resolve;
           }),
       );
-      const view = render(recoveryView(history));
+      const view = render(recoveryView(history, 'renewal', renewalHref, undefined, freshRenewal));
       fireEvent.click(screen.getByRole('button', withoutReference));
-      view.rerender(recoveryView(history, 'renewal', changed));
+      const next = history
+        ? freshRenewal
+        : freshInsuranceComparisonHref('org-b', review.assetId, source.id);
+      view.rerender(recoveryView(history, 'renewal', changed, undefined, next));
       await act(async () => finish(receipt));
       expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
       expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+      expect(screen.queryByRole('link', compareAgain)).toBeNull();
       expect(
         screen.queryByText(formatMoney(receipt.offer.premiumMinor), { exact: false }),
       ).toBeNull();
@@ -5624,7 +5704,6 @@ describe('saved renewal simulation against its source policy', () => {
   const otherReference = 'opaque-other-renewal';
   const otherReceipt = { ...receipt, sample: 'sampleA', offer } as const;
   const retryMissing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ/ };
-  const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
 
   describe('known renewal reference in history', () => {
     const saved = JSON.stringify([reference, otherReference]);
@@ -5902,6 +5981,36 @@ describe('saved renewal simulation against its source policy', () => {
       expect(verifyPolicy).not.toHaveBeenCalled();
       expect(readPolicies).not.toHaveBeenCalled();
     }
+
+    it('reopens unselected offers from a lost renewal without changing another receipt batch', async () => {
+      sessionStorage.removeItem(slot);
+      const otherSlot = 'rasta:insurance:other:receipt';
+      sessionStorage.setItem(otherSlot, saved);
+      const recovery = jest
+        .mocked(submitRenewalRecovery)
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce(receipt);
+      const { rerender } = render(
+        recoveryView(true, 'renewal', renewalHref, sourceRefresh, freshRenewal),
+      );
+      fireEvent.click(screen.getByRole('button', withoutReference));
+      const link = await screen.findByRole<HTMLAnchorElement>('link', compareAgain);
+      expectFreshRenewalSelection(link, rerender);
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(slot)).toBeNull();
+
+      const quotes = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      fireEvent.click(quotes.getByRole('button', withoutReference));
+      const next = await quotes.findByRole<HTMLAnchorElement>('link', compareAgain);
+      expect(next).not.toHaveAttribute('href', freshRenewal);
+      expect(new URL(next.href).searchParams.get('renewalPolicyId')).toBe(source.id);
+      sessionStorage.setItem(slot, saved);
+      expect(fireEvent.click(next)).toBe(false);
+      expect(sessionStorage.getItem(slot)).toBe(saved);
+      expect(sessionStorage.getItem(otherSlot)).toBe(saved);
+      expect(recovery).toHaveBeenCalledTimes(2);
+      expect(action).not.toHaveBeenCalled();
+    });
 
     it('keeps a manual status read-only when history has no permission to compare', async () => {
       const comparisonHref = freshInsuranceComparisonHref('org-a', review.assetId, other.id);
