@@ -36,6 +36,7 @@ import {
   purchaseFixtureGrant,
   type PurchasePointsStatement,
   type PurchaseReconciliation,
+  type PurchaseRefusal,
   PurchaseReversalSimulation,
   type ReversalReader,
 } from './purchase-reversal-simulation';
@@ -306,6 +307,15 @@ const fixtureEvent = z.discriminatedUnion('eventName', [
 const noRule = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const);
 export type PurchaseCompletionResult = { addedPoints: number } | typeof noRule | null;
 type DeliveryResult = PurchaseCompletionResult | { compensatedGrants: number };
+export interface DirectPurchaseDelivery {
+  beforeAward: 'RETRY';
+  refuse(reason: PurchaseRefusal['reason']): void;
+}
+
+function unconfirmed(direct?: DirectPurchaseDelivery): null {
+  direct?.refuse('SOURCE_UNCONFIRMED');
+  return null;
+}
 
 // Synchronous projection of the fixture's current verified economic evidence.
 // As in purchase-reversal, cases are distinct statuses across all siblings.
@@ -318,13 +328,28 @@ type ReadReversal = (purchase: Readonly<Purchase>) =>
     })
   | null;
 
+/** Only isolated owner readers. No rule evaluation or grant authority here. */
+export interface PurchaseFixture {
+  readFixture: ReadFixture;
+  readReversal: ReadReversal;
+  reversalDb: ReversalReader;
+  resolveSettlement(
+    organizationId: string,
+    settlementId: string,
+  ): Promise<(z.infer<typeof settlementRoute> & { claim: SettlementClaim }) | null>;
+}
+
 const reversalSchema = purchaseSchema.extend({
   status: z.enum(['SETTLED', 'REVERSED']),
   cases: z.array(z.enum(['APPLIED', 'REJECTED'])),
   fullyReversed: z.boolean(),
 });
 
-function postingState(purchase: Purchase, read: ReadReversal): 'CLEAR' | 'REVERSED' | null {
+function postingState(
+  purchase: Purchase,
+  read: ReadReversal,
+  direct?: DirectPurchaseDelivery,
+): 'CLEAR' | 'REVERSED' | null {
   try {
     const row = reversalSchema.parse(read({ ...purchase }));
     if (
@@ -336,7 +361,7 @@ function postingState(purchase: Purchase, read: ReadReversal): 'CLEAR' | 'REVERS
       row.cases.includes('APPLIED') !== row.fullyReversed ||
       (row.status === 'REVERSED') !== row.fullyReversed
     )
-      return null;
+      return unconfirmed(direct);
     return row.fullyReversed ? 'REVERSED' : 'CLEAR';
   } catch {
     return null;
@@ -451,13 +476,13 @@ function trackPosting(
       statement: (scope) => seed.statement(scope),
       balance: (scope) => seed.balance(scope),
       compensationReference: (scope) => seed.compensationReference(scope),
-      simulate: async (scope, id) => {
-        const result = await seed.simulate(scope, id);
+      simulate: async (scope, id, refuse) => {
+        const result = await seed.simulate(scope, id, refuse);
         if (result !== null) current = project();
         return result;
       },
-      reconcile: async (scope) => {
-        const result = await seed.reconcile(scope);
+      reconcile: async (scope, refuse) => {
+        const result = await seed.reconcile(scope, refuse);
         if (result?.status === 'COMPENSATED' || result?.status === 'ALREADY_COMPENSATED')
           current = project();
         return result;
@@ -995,7 +1020,11 @@ export class PurchasePostingFixtureStore {
   }
 
   /** Resolve the posting without accepting buyer or settlement claims from delivery. */
-  async compensate(organizationId: string, reversalId: string): Promise<number | null> {
+  async compensate(
+    organizationId: string,
+    reversalId: string,
+    direct?: DirectPurchaseDelivery,
+  ): Promise<number | null> {
     if (
       !this.reversalDb ||
       !organizationIdSchema.safeParse(organizationId).success ||
@@ -1004,11 +1033,11 @@ export class PurchasePostingFixtureStore {
       return null;
     try {
       const target = await readPurchaseReversalCase(this.reversalDb, organizationId, reversalId);
-      if (target?.status !== 'APPLIED') return null;
+      if (target?.status !== 'APPLIED') return unconfirmed(direct);
       const { orderId, settlementId } = target;
       const key = JSON.stringify([organizationId, orderId]);
       let order = this.orders.get(key);
-      if (order && order.settlementId !== settlementId) return null;
+      if (order && order.settlementId !== settlementId) return unconfirmed(direct);
       if (!order?.posted) {
         // APPLIED describes one case. Verify aggregate coverage and all siblings
         // before retaining a settlement with no posting to compensate.
@@ -1018,8 +1047,9 @@ export class PurchasePostingFixtureStore {
           orderId,
           settlementId,
         );
+        if (!snapshot || snapshot.status === 'REJECTED') return unconfirmed(direct);
         if (
-          snapshot?.status !== 'APPLIED' ||
+          snapshot.status !== 'APPLIED' ||
           snapshot.hasPendingCase ||
           !canAccessPurchaseReservation(organizationId)
         )
@@ -1030,6 +1060,9 @@ export class PurchasePostingFixtureStore {
         order = this.orders.get(key);
         if (order && order.settlementId !== settlementId) return null;
         if (!order?.posted) {
+          // A direct journal delivery cannot acknowledge a volatile marker.
+          // Wait for a durable completion or an explicit non-award outcome.
+          if (direct?.beforeAward === 'RETRY' && order?.outcomePosition === undefined) return null;
           // Block stale credit, but never acknowledge grants without their
           // original posting. Recovery must restore it before compensating.
           const purchaseKey = settlementKey(organizationId, orderId, settlementId);
@@ -1048,8 +1081,10 @@ export class PurchasePostingFixtureStore {
       return order.posting.reversal.simulate(
         { organizationId, orderId, userId, settlementId },
         reversalId,
+        direct?.refuse,
       );
     } catch {
+      direct?.refuse('UPSTREAM_UNAVAILABLE');
       return null;
     }
   }
@@ -1059,6 +1094,7 @@ export class PurchasePostingFixtureStore {
     inputClaim: SettlementClaim,
     readFixture: ReadFixture,
     readReversal: ReadReversal,
+    direct?: DirectPurchaseDelivery,
   ): Promise<number | typeof noRule | null> {
     const authorized = authorizedScope(scope);
     const claim = settlementClaim.safeParse(inputClaim).data;
@@ -1081,12 +1117,13 @@ export class PurchasePostingFixtureStore {
         return null;
       const original = this.completions.get(key);
       if (original && (original.orderId !== orderId || !isDeepStrictEqual(original.claim, claim)))
-        return null;
+        return unconfirmed(direct);
       const prior = this.orders.get(orderKey);
       if (!prior) return 'VERIFY';
-      if (prior.userId !== userId || prior.settlementId !== settlementId) return null;
+      if (prior.userId !== userId || prior.settlementId !== settlementId)
+        return unconfirmed(direct);
       if (!prior.posted) return 'VERIFY';
-      const state = postingState(purchase, readReversal);
+      const state = postingState(purchase, readReversal, direct);
       if (!state) return null;
       if (state === 'CLEAR') return 'VERIFY';
       return original && prior.posting ? prior.posting.reversal : null;
@@ -1101,10 +1138,11 @@ export class PurchasePostingFixtureStore {
       target = route();
       if (target === 'VERIFY') {
         const frozen = frozenEvidence.safeParse(evidence).data;
-        if (!frozen) return null;
+        if (!frozen) return unconfirmed(direct);
         const original = this.completions.get(key);
-        if (original && !isDeepStrictEqual(original.orderOrigin, frozen.orderOrigin)) return null;
-        const added = this.recordFrozen(purchase, frozen, readReversal);
+        if (original && !isDeepStrictEqual(original.orderOrigin, frozen.orderOrigin))
+          return unconfirmed(direct);
+        const added = this.recordFrozen(purchase, frozen, readReversal, direct);
         if (added === null || original) return added;
         const order = this.orders.get(orderKey);
         if (!order || (order.posted && added === 0)) return added;
@@ -1127,7 +1165,7 @@ export class PurchasePostingFixtureStore {
       }
     }
     if (!target) return null;
-    const result = await target.reconcile(purchase);
+    const result = await target.reconcile(purchase, direct?.refuse);
     return result?.status === 'COMPENSATED' || result?.status === 'ALREADY_COMPENSATED' ? 0 : null;
   }
 
@@ -1167,11 +1205,12 @@ export class PurchasePostingFixtureStore {
     purchase: Purchase,
     evidence: z.infer<typeof frozenEvidence>,
     readReversal: ReadReversal,
+    direct?: DirectPurchaseDelivery,
   ): number | typeof noRule | null {
     const { organizationId, orderId, settlementId, userId } = purchase;
     const { decision, details } = evidence;
     const rules = frozenRules(purchase, evidence);
-    if (!rules) return null;
+    if (!rules) return unconfirmed(direct);
     const key = JSON.stringify([organizationId, orderId]);
     const prior = this.orders.get(key);
     if (
@@ -1180,13 +1219,13 @@ export class PurchasePostingFixtureStore {
         prior.settlementId !== settlementId ||
         !matches(prior.rules, details))
     )
-      return null;
+      return unconfirmed(direct);
     if (!decision.eligible) {
       if (!prior) this.retain(purchase, rules, false, null);
       return noRule;
     }
 
-    const state = postingState(purchase, readReversal);
+    const state = postingState(purchase, readReversal, direct);
     if (!state) return null;
     const retained = this.reversedSettlements.get(
       settlementKey(organizationId, orderId, settlementId),
@@ -1363,7 +1402,7 @@ export class PurchasePostingSimulation {
   }
 
   /** Opt-in, in-process delivery only. A replay must pass the owner checks again. */
-  async deliver(input: unknown): Promise<DeliveryResult> {
+  async deliver(input: unknown, direct?: DirectPurchaseDelivery): Promise<DeliveryResult> {
     if (!this.resolveSettlement) return null;
     try {
       const event = fixtureEvent.parse(input);
@@ -1371,7 +1410,7 @@ export class PurchasePostingSimulation {
       if (!canAccessPurchaseReservation(tenantId)) return null;
       if (event.eventName === 'SETTLEMENT_REVERSAL_APPLIED') {
         if (aggregateId !== event.payload.reversalId) return null;
-        const compensatedGrants = await this.compensate(tenantId, aggregateId);
+        const compensatedGrants = await this.store.compensate(tenantId, aggregateId, direct);
         return compensatedGrants === null ? null : { compensatedGrants };
       }
 
@@ -1397,6 +1436,7 @@ export class PurchasePostingSimulation {
         claim,
         this.readFixture,
         this.readReversal,
+        direct,
       );
       return typeof completion === 'number' ? { addedPoints: completion } : completion;
     } catch {

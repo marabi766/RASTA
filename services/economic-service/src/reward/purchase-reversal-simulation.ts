@@ -41,6 +41,11 @@ const compensationReferenceVersion = 'purchase-compensation-v1';
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
+export type PurchaseRefusal = {
+  status: 'REFUSED';
+  reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE';
+};
+type Refuse = (reason: PurchaseRefusal['reason']) => void;
 export type PurchaseReconciliation =
   | { status: 'COMPENSATED'; compensatedGrants: number }
   | { status: 'ALREADY_COMPENSATED' | 'NO_APPLIED_REVERSAL'; compensatedGrants: 0 }
@@ -224,7 +229,8 @@ export class PurchaseReversalSimulation {
     };
   }
 
-  private async confirmed(reversalId: string): Promise<boolean> {
+  /** Partial coverage or a pending sibling needs a retry, unlike a conflicting owner. */
+  private async confirmed(reversalId: string): Promise<boolean | null> {
     const { organizationId, orderId, settlementId, userId } = this.purchase;
     const target = await readPurchaseReversalCase(this.db, organizationId, reversalId);
     if (
@@ -240,9 +246,9 @@ export class PurchaseReversalSimulation {
       orderId,
       settlementId,
     );
+    if (!snapshot || snapshot.status === 'REJECTED') return false;
+    if (snapshot.status !== 'APPLIED' || snapshot.hasPendingCase) return null;
     if (
-      snapshot?.status !== 'APPLIED' ||
-      snapshot.hasPendingCase ||
       snapshot.evaluation?.userId !== userId ||
       snapshot.grants.length !== this.grants.length ||
       snapshot.evaluation.rules.length !== this.reservations.size
@@ -282,7 +288,7 @@ export class PurchaseReversalSimulation {
 
   /** One applied sibling locates a missed delivery. Recheck exact evidence
    * through the delivery path even when this purchase was already offset. */
-  async reconcile(scope: Scope): Promise<PurchaseReconciliation | null> {
+  async reconcile(scope: Scope, refuse?: Refuse): Promise<PurchaseReconciliation | null> {
     if (!this.permits(scope)) return null;
     const { organizationId, orderId, settlementId } = this.purchase;
     try {
@@ -301,23 +307,27 @@ export class PurchaseReversalSimulation {
           ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
           : unresolved;
       }
-      const compensatedGrants = await this.simulate(this.purchase, candidate.reversalId);
+      const compensatedGrants = await this.simulate(this.purchase, candidate.reversalId, refuse);
       if (!this.permits(this.purchase)) return null;
       if (compensatedGrants === null) return unresolved;
       return compensatedGrants === 0
         ? { status: 'ALREADY_COMPENSATED', compensatedGrants }
         : { status: 'COMPENSATED', compensatedGrants };
     } catch {
+      refuse?.('UPSTREAM_UNAVAILABLE');
       return this.permits(this.purchase) ? unresolved : null;
     }
   }
 
   /** Newly compensated grant count, zero for verified replay, null if unresolved. */
-  async simulate(scope: Scope, reversalId: string): Promise<number | null> {
+  async simulate(scope: Scope, reversalId: string, refuse?: Refuse): Promise<number | null> {
     if (!this.permits(scope)) return null;
     try {
-      if (!(await this.confirmed(reversalId)) || !this.permits(this.purchase)) return null;
+      const confirmed = await this.confirmed(reversalId);
+      if (confirmed === false) refuse?.('SOURCE_UNCONFIRMED');
+      if (!confirmed || !this.permits(this.purchase)) return null;
     } catch {
+      refuse?.('UPSTREAM_UNAVAILABLE');
       return null;
     }
     // Applied siblings share the original grants. Publish the entire set in

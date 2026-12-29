@@ -24,6 +24,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import type { RewardFixtureJournal } from '../reward/fixture-journal';
 import type { IssuanceFixture } from '../reward/issuance-dispatcher';
+import { purchaseDelivery, type PurchaseFixture } from '../reward/purchase-dispatcher';
 import {
   RewardGrantError,
   RewardService,
@@ -183,6 +184,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
     private readonly rewards: RewardService,
     private readonly sources: SourceFacts,
     private readonly issuance?: IssuanceFixture & { journal: RewardFixtureJournal },
+    private readonly purchase?: PurchaseFixture & { journal: RewardFixtureJournal },
   ) {
     // Never join the legacy group for module selection alone. Its retained
     // records also come from excluded domains.
@@ -238,6 +240,33 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
         throw RastaError.internal('Issuance evaluation unavailable');
       }
       return result.status === 'REPLAY' ? 'SKIPPED' : undefined;
+    });
+  }
+
+  /** Isolated delivery only. The existing SYSTEM caller supplies the tenant. */
+  handlePurchase(input: unknown): Promise<HandlerOutcome> {
+    return this.run(async () => {
+      const signal = purchaseDelivery.safeParse(input).data;
+      if (!signal)
+        throw new UnprocessableEventError(
+          DLQ_REASONS.VALIDATION_FAILED,
+          'Invalid purchase delivery',
+        );
+      const fixture = this.purchase;
+      const result = await fixture?.journal.dispatchPurchase(signal, fixture);
+      if (!result) throw RastaError.internal('Purchase delivery was not committed');
+      if ('status' in result) {
+        if (result.reason === 'NO_ELIGIBLE_RULE') return 'SKIPPED';
+        if (result.reason === 'UPSTREAM_UNAVAILABLE')
+          throw RastaError.upstreamUnavailable(SERVICE_NAME);
+        throw new UnprocessableEventError(
+          DLQ_REASONS.SOURCE_UNCONFIRMED,
+          'Unconfirmed purchase delivery',
+        );
+      }
+      return ('addedPoints' in result ? result.addedPoints : result.compensatedGrants)
+        ? undefined
+        : 'SKIPPED';
     });
   }
 

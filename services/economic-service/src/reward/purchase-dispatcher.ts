@@ -5,11 +5,18 @@ import { z } from 'zod';
 import { ECONOMIC_TOPIC, type EconomicEnv, moduleSelected } from '../config/env';
 import { resolvePartitionKey } from '../events/routing';
 import {
+  type DirectPurchaseDelivery,
   type PurchaseCompletionResult,
-  type PurchasePostingSimulation,
+  type PurchaseFixture,
+  type PurchasePostingFixtureStore,
+  PurchasePostingSimulation,
   purchaseReversalSignal,
   purchaseSettlementDelivery,
 } from './purchase-posting-simulation';
+import { reversalIdSchema } from './purchase-reversal';
+import type { PurchaseRefusal } from './purchase-reversal-simulation';
+
+export type { PurchaseFixture } from './purchase-posting-simulation';
 
 // The create data emitted by LedgerService.enqueue, before any relay metadata.
 // Cross-check the wrapper as well as the envelope before resolving an owner.
@@ -48,6 +55,83 @@ export function matchesCompletion(source: z.infer<typeof completionRecord>): boo
 
 const reversalRecord = purchaseReversalSignal.strict();
 
+export const purchaseDelivery = z.union([
+  completionRecord
+    .refine(matchesCompletion)
+    .refine(
+      ({ payload: event }) =>
+        event.aggregateId === event.payload.settlementId &&
+        event.tenantId === event.payload.organizationId &&
+        event.tenantId === event.payload.payerOrganizationId,
+    ),
+  reversalRecord
+    .extend({ aggregateId: reversalIdSchema })
+    .refine((event) => !event.anonymous && event.aggregateId === event.payload.reversalId),
+]);
+
+export type PurchaseDelivery =
+  Awaited<ReturnType<PurchasePostingSimulation['deliver']>> | PurchaseRefusal;
+
+/** Bind the entire claim to the owner's record before consulting the frozen award. */
+export async function dispatchVerifiedPurchase(
+  signal: z.infer<typeof purchaseDelivery>,
+  store: PurchasePostingFixtureStore,
+  fixture: PurchaseFixture,
+  env: ConstructorParameters<typeof LocalPurchaseDispatcher>[1],
+): Promise<PurchaseDelivery> {
+  let refusal: PurchaseRefusal | undefined;
+  function refuse(reason: PurchaseRefusal['reason']): null {
+    refusal = { status: 'REFUSED', reason };
+    return null;
+  }
+  const simulation = new PurchasePostingSimulation(
+    async (scope, claim) => {
+      try {
+        const evidence = await fixture.readFixture(scope, claim);
+        if (!evidence || evidence.settlementId !== claim?.settlementId)
+          return refuse('SOURCE_UNCONFIRMED');
+        return evidence;
+      } catch {
+        return refuse('UPSTREAM_UNAVAILABLE');
+      }
+    },
+    (purchase) => {
+      try {
+        return fixture.readReversal(purchase) ?? refuse('SOURCE_UNCONFIRMED');
+      } catch {
+        return refuse('UPSTREAM_UNAVAILABLE');
+      }
+    },
+    store,
+    async (organizationId, settlementId) => {
+      if (!('organizationId' in signal)) return null;
+      const claim = signal.payload.payload;
+      try {
+        const source = await fixture.resolveSettlement(organizationId, settlementId);
+        if (
+          !source ||
+          source.organizationId !== organizationId ||
+          source.settlementId !== settlementId ||
+          source.journalId !== claim.journalId ||
+          source.settledAt !== claim.settledAt ||
+          !isDeepStrictEqual(source.claim, claim)
+        ) {
+          return refuse('SOURCE_UNCONFIRMED');
+        }
+        const { orderId, userId, journalId, settledAt } = source;
+        return { organizationId, settlementId, orderId, userId, journalId, settledAt };
+      } catch {
+        return refuse('UPSTREAM_UNAVAILABLE');
+      }
+    },
+  );
+  const result = await new LocalPurchaseDispatcher(simulation, env).dispatch(signal, {
+    beforeAward: 'RETRY',
+    refuse,
+  });
+  return refusal ?? result;
+}
+
 /** Explicit test harness only. Never subscribes, publishes or establishes a caller context. */
 export class LocalPurchaseDispatcher {
   private readonly enabled: boolean;
@@ -63,23 +147,29 @@ export class LocalPurchaseDispatcher {
       NODE_ENV === 'test' && moduleSelected(profile, 'parts') && moduleSelected(profile, 'rewards');
   }
 
-  async dispatch(input: unknown): ReturnType<PurchasePostingSimulation['deliver']> {
+  async dispatch(
+    input: unknown,
+    direct?: DirectPurchaseDelivery,
+  ): ReturnType<PurchasePostingSimulation['deliver']> {
     if (!this.enabled) return null;
     const reversal = reversalRecord.safeParse(input);
-    if (!reversal.success) return this.dispatchCompletion(input);
+    if (!reversal.success) return this.dispatchCompletion(input, direct);
     // The local signal is only a case pointer. deliver() re-reads the applied
     // case and frozen grants in the ambient SYSTEM tenant, including on replay.
-    return reversal.data.anonymous ? null : this.simulation.deliver(reversal.data);
+    return reversal.data.anonymous ? null : this.simulation.deliver(reversal.data, direct);
   }
 
-  async dispatchCompletion(input: unknown): Promise<PurchaseCompletionResult> {
+  async dispatchCompletion(
+    input: unknown,
+    direct?: DirectPurchaseDelivery,
+  ): Promise<PurchaseCompletionResult> {
     if (!this.enabled) return null;
     const parsed = completionRecord.safeParse(input);
     if (!parsed.success) return null;
     const source = parsed.data;
     if (!matchesCompletion(source)) return null;
 
-    const result = await this.simulation.deliver(source.payload);
+    const result = await this.simulation.deliver(source.payload, direct);
     return result && 'compensatedGrants' in result ? null : result;
   }
 }
