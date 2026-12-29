@@ -142,7 +142,7 @@ const maxPollMs = 500;
 export type PreparedSimulation = {
   request: AttemptKey;
   provider?: NewSaleProvider;
-  beforeClaim?: () => void;
+  beforeClaim?: () => Promise<void>;
   recheckReceipt?: () => Promise<void>;
   beforeDispatch: () => Promise<void>;
 };
@@ -228,7 +228,7 @@ export abstract class FixtureIssuanceAdapter<
     let prior = await this.attempts.read(request);
     if (!prior) {
       if (operation === 'lookup') return unverified;
-      prepared.beforeClaim?.();
+      if (prepared.beforeClaim) await prepared.beforeClaim();
       const token = await this.attempts.claim(request);
       if (token) {
         try {
@@ -340,14 +340,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = await match();
     if (!candidate) return unverified;
     const { key, review: selection } = candidate;
-    const prepared = await this.prepareReview(
-      key,
-      userId,
-      assetId,
-      selection,
-      'lookup',
-      ownershipBinding,
-    );
+    const prepared = await this.prepareReview(key, userId, assetId, selection, ownershipBinding);
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
 
@@ -364,20 +357,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
-  protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
+  protected async prepare(input: unknown): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = newSaleCommand.safeParse(input);
     if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
-    return this.prepareReview(
-      hashRequest({ organizationId, key }),
-      userId,
-      assetId,
-      selection,
-      operation,
-    );
+    return this.prepareReview(hashRequest({ organizationId, key }), userId, assetId, selection);
   }
 
   private async prepareReview(
@@ -385,36 +372,41 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     userId: string,
     assetId: string,
     selection: NewSaleSelection,
-    operation: Operation,
     expectedOwnership?: string,
   ): Promise<PreparedSimulation> {
-    // Reconstruct the original key from the reviewed selection and live ownership
-    // history. A status read must work without obtaining today's offers.
-    const access = (reviewedOwnership?: string) => {
-      if (operation === 'lookup') {
-        return this.insurance.newSaleStatusAccess(assetId, reviewedOwnership);
-      }
-      return reviewedOwnership === undefined
-        ? this.insurance.compareQuotes(assetId, undefined, undefined, false, true)
-        : this.insurance.compareQuotes(assetId, undefined, reviewedOwnership);
-    };
-    const { ownershipBinding, ...initial } = await access(expectedOwnership);
+    // Both issue and status can replay a durable receipt after the quote expires.
+    const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(
+      assetId,
+      expectedOwnership,
+    );
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
     const provider = this.saleAdapters?.[selection.sample];
     const expected = provider && saleAdapterBinding(ownershipBinding, selection.sample, provider);
-    const checkAdapter = ({
-      saleBindings,
-      ...comparison
-    }: InsuranceQuoteResponse | Pick<InsuranceQuoteResponse, 'saleBindings'>) => {
-      if (selection.adapterBinding !== expected || saleBindings?.[selection.sample] !== expected) {
+    const checkAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): void => {
+      if (selection.adapterBinding !== expected || bindings?.[selection.sample] !== expected) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
-      return comparison;
     };
-    const comparison = checkAdapter(initial);
-    const recheck = async () => checkAdapter(await access(ownershipBinding));
+    checkAdapter(saleBindings);
+
+    const recheckReceipt = async (): Promise<void> => {
+      const current = await this.insurance.newSaleStatusAccess(assetId, ownershipBinding);
+      if (current.ownershipBinding !== ownershipBinding)
+        throw RastaError.notFound('Asset', assetId);
+      checkAdapter(current.saleBindings);
+    };
+    // Only a new dispatch needs live prices, on both sides of the durable claim.
+    const validateTerms = async (): Promise<void> => {
+      const { saleBindings: bindings, ...comparison } = await this.insurance.compareQuotes(
+        assetId,
+        undefined,
+        ownershipBinding,
+      );
+      checkAdapter(bindings);
+      this.assertFresh(comparison, selection);
+    };
 
     return {
       ...(provider && { provider }),
@@ -423,12 +415,11 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         key: scope,
         requestHash: newSaleHash(scope, userId, assetId, selection, ownershipBinding),
         recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
-        recheckNewSale: async () => {
-          await recheck();
-        },
+        recheckNewSale: recheckReceipt,
       },
-      beforeClaim: () => this.assertFresh(comparison, selection),
-      beforeDispatch: async () => this.assertFresh(await recheck(), selection),
+      recheckReceipt,
+      beforeClaim: validateTerms,
+      beforeDispatch: validateTerms,
     };
   }
 }
