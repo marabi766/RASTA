@@ -194,7 +194,7 @@ export class NewSaleAttemptStore {
 
   // This insert must commit independently BEFORE dispatch. A process loss
   // leaves an uncertain claim, never a transaction rollback permitting reissue.
-  async claim(request: AttemptKey): Promise<string | null> {
+  async claim(request: AttemptKey, createdAt = new Date()): Promise<string | null> {
     const token = claimToken(request.recoveryTag, randomUUID());
     const { count } = await this.prisma.client.idempotencyKey.createMany({
       data: {
@@ -202,9 +202,9 @@ export class NewSaleAttemptStore {
         requestHash: request.requestHash,
         claimToken: token,
         state: 'IN_PROGRESS',
-        // Use the same UTC clock as the new-sale window checks on both sides
-        // of this insert, including when the database clock crosses midnight.
-        ...('recheckNewSale' in request && { createdAt: new Date() }),
+        // Recovery reconstructs the reviewed window from this exact check time,
+        // even if the insert completes on the next UTC day.
+        ...('recheckNewSale' in request && { createdAt }),
         expiresAt: retainUntil,
       },
       skipDuplicates: true,
