@@ -20,6 +20,7 @@ import {
 import { pageContext } from '@/server/page-context';
 import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
+import { submitClaimReview } from './claim-review-actions';
 import { submitClaimRecord } from './record-actions';
 import { IDLE_RECORD_FORM } from './record-form-state';
 import { DossierScreen } from './DossierScreen';
@@ -124,7 +125,12 @@ function answer(
   claims = [other, selected],
   policies = [policy],
   dossierStatus = 200,
-  files?: { dossier: readonly unknown[]; evidence: readonly unknown[]; assetStatus?: string },
+  files?: {
+    dossier: readonly unknown[];
+    evidence: readonly unknown[];
+    assetStatus?: string;
+    detail?: Record<string, unknown>;
+  },
 ): void {
   gateway.mockClear().mockImplementation(async ({ path }) => {
     const correlationId = 'test';
@@ -160,7 +166,7 @@ function answer(
       const documents = files?.evidence ?? [
         { id: 'CLD-ONE', documentId: 'DOC-ONE', state: 'ATTACHED', documentRemovedAt: null },
       ];
-      return { data: { ...selected, coveragePeriod, documents }, correlationId };
+      return { data: { ...selected, coveragePeriod, documents, ...files?.detail }, correlationId };
     }
     return { data: [], correlationId };
   });
@@ -624,7 +630,7 @@ it('does not echo malformed, ambiguous or differently scoped selections on failu
   expect(claimReads()).toEqual([]);
 });
 
-describe('filing a claim and attaching an existing asset document', () => {
+describe('filing, attaching evidence and reviewing a claim on the dossier', () => {
   const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
   const doc = { id: 'ADR-ONE', documentId: 'DOC-ONE', kind: 'OTHER', title: 'گزارش حادثه' };
   const attachment = {
@@ -700,6 +706,344 @@ describe('filing a claim and attaching an existing asset document', () => {
     );
     return Object.fromEntries(target.searchParams);
   }
+
+  describe('review of an existing claim', () => {
+    const focused = { ctx: pageContext(manager), claimFocus: focus };
+    const start = 'آغاز بررسی خسارت';
+    const decide = 'ثبت تصمیم دربارهٔ خسارت';
+    const readAgain = 'بازخوانی وضعیت پرونده و مدارک';
+    const review = { ...receipt, status: 'UNDER_REVIEW' };
+    const authorized = { ...review, canDecide: true };
+    const approved = {
+      ...review,
+      status: 'APPROVED',
+      approvedAmountMinor: filingBody.claimedAmountMinor,
+      decidedBy: manager.subject,
+      decidedAt: '2026-06-02T00:00:00.000Z',
+      updatedAt: '2026-06-02T00:00:00.000Z',
+      decisionNotes: 'مستندات بررسی شد',
+    };
+    const path = claimsPath + '/' + selected.id;
+    const credential = { accessToken: manager.accessToken, organizationId };
+
+    function serve(
+      detail: Record<string, unknown> & { status: string },
+      evidence: readonly unknown[] = [attachment],
+    ): void {
+      answer(200, [other, { ...selected, status: detail.status }], [policy], 200, {
+        ...files,
+        evidence,
+        detail,
+      });
+    }
+
+    function reviewForm(name: string): HTMLFormElement {
+      return screen.getByRole<HTMLFormElement>('form', { name });
+    }
+
+    function approval(): FormData {
+      const form = new FormData(reviewForm(decide));
+      form.set('decision', 'APPROVED');
+      form.set('approvedAmountMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+      form.set('notes', approved.decisionNotes);
+      return form;
+    }
+
+    it.each(['APPROVED', 'REJECTED'])(
+      'inspects just the focused file, starts review, decides and rereads %s',
+      async (decision) => {
+        serve(receipt);
+        const view = render(await records());
+        expect(screen.queryByRole('form', { name: start })).toBeNull();
+        expect(claimReads()).toEqual([claimsPath]);
+        view.rerender(await records(focused));
+        expect(claimReads()).toEqual([claimsPath, claimsPath, path]);
+        expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeInTheDocument();
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        const form = new FormData(reviewForm(start));
+        form.set('notes', ' بررسی اولیه ');
+        sent.mockResolvedValueOnce({ data: review, correlationId: 'started' });
+        await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          path: path + '/review',
+          credential,
+          method: 'POST',
+        });
+        expect(sent.mock.calls[0]?.[0].body).toEqual({ notes: 'بررسی اولیه' });
+        const first = refresh();
+        serve(authorized);
+        view.rerender(await records(first));
+        expect(screen.getByText(/خسارت ۲ · در حال بررسی/)).toBeInTheDocument();
+        expect(screen.queryByRole('form', { name: start })).toBeNull();
+        expect(view.container.innerHTML).not.toMatch(
+          /CLM-TWO|DOC-ONE|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+        );
+        const data = approval();
+        const isApproval = decision === 'APPROVED';
+        const notes = isApproval ? approved.decisionNotes : 'مدارک کافی نیست';
+        const result = {
+          ...approved,
+          status: decision,
+          decisionNotes: notes,
+          approvedAmountMinor: isApproval ? approved.approvedAmountMinor : null,
+        };
+        data.set('decision', decision);
+        data.set('notes', notes);
+        if (!isApproval) data.set('approvedAmountMinor', '');
+        sent.mockResolvedValueOnce({ data: result, correlationId: 'decided' });
+        await expect(submitClaimReview(null, data)).rejects.toThrow('test redirect');
+        expect(sent.mock.calls[1]?.[0]).toMatchObject({
+          path: path + '/decision',
+          credential,
+          method: 'POST',
+        });
+        expect(sent.mock.calls[1]?.[0].body).toEqual({
+          decision,
+          notes,
+          ...(isApproval ? { approvedAmountMinor: approved.approvedAmountMinor } : {}),
+        });
+        const last = refresh();
+        expect(last.claimRetry).not.toEqual(first.claimRetry);
+        serve(result);
+        view.rerender(await records(last));
+        expect(
+          screen.getByText(isApproval ? /خسارت ۲ · تأیید ثبت شده/ : /خسارت ۲ · رد ثبت شده/),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(screen.queryByRole('form', { name: start })).toBeNull();
+        await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+        expect(sent).toHaveBeenCalledTimes(2);
+        expect(redirect).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('shows only evidence dates and counts to the reviewer and closes an incomplete file to changes', async () => {
+      const removed = {
+        ...attachment,
+        id: 'CLD-OLD',
+        documentId: 'DOC-OLD',
+        state: 'DOCUMENT_REMOVED',
+        documentRemovedAt: approved.updatedAt,
+      };
+      serve(authorized, [attachment, removed]);
+      const view = render(await records(focused));
+      const dates = screen.getByRole('list', { name: 'زمان ثبت و حذف مدارک' });
+      expect(Array.from(dates.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+        attachment.attachedAt,
+        removed.attachedAt,
+        removed.documentRemovedAt,
+      ]);
+      expect(dates).toHaveTextContent(/مدرک ۲.*حذف در/);
+      expect(screen.getByText(/۱ مدرک حذف شده است/)).toBeVisible();
+      expect(view.container.innerHTML).not.toMatch(
+        /CLD-OLD|DOC-OLD|CLD-ONE|DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+      expect(reviewForm(decide)).toBeVisible();
+      serve(authorized, [{ ...attachment, attachedAt: undefined }]);
+      view.rerender(await records(focused));
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(screen.queryByRole('list', { name: 'زمان ثبت و حذف مدارک' })).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('uses the owner decision grant even for a role outside the fixed start-review roles', async () => {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const query = {
+        ctx: pageContext(session),
+        claimFocus: claimHistoryAnchor(session, assetId, selected.id),
+      };
+      serve(receipt);
+      const view = render(await records(query));
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      serve(review);
+      view.rerender(await records(query));
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      serve(authorized);
+      view.rerender(await records(query));
+      const form = approval();
+      serve(review);
+      await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('rechecks scope, state and the actual evidence before submitting', async () => {
+      serve(authorized);
+      render(await records(focused));
+      const form = approval();
+      for (const change of [
+        { organizationId: 'ORG_2' },
+        { assetId: 'AST-OTHER' },
+        { id: other.id },
+        { policyId: 'INS-OTHER' },
+        { canDecide: false },
+        { status: 'REJECTED' },
+        { updatedAt: approved.updatedAt },
+        { claimedAmountMinor: '123' },
+      ]) {
+        serve({ ...authorized, ...change });
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      for (const evidence of [
+        [],
+        [attachment, attachment],
+        [{ ...attachment, documentId: 'DOC-TWO' }],
+        [{ ...attachment, attachedAt: approved.updatedAt }],
+        [{ ...attachment, organizationId: 'ORG_2' }],
+        [{ ...attachment, state: 'DOCUMENT_REMOVED', documentRemovedAt: approved.updatedAt }],
+      ]) {
+        serve(authorized, evidence);
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      answer(200, [review], [policy], 200, {
+        ...files,
+        assetStatus: 'DECOMMISSIONED',
+        detail: authorized,
+      });
+      await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('blocks forged or cross-organization submissions and role loss before any reads', async () => {
+      serve(receipt);
+      render(await records(focused));
+      gateway.mockClear();
+      for (const field of ['csrf', 'submission', 'baseline']) {
+        const form = new FormData(reviewForm(start));
+        form.set(field, 'modified');
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      const valid = new FormData(reviewForm(start));
+      for (const next of [
+        null,
+        session,
+        { ...manager, subject: 'USR_2' },
+        {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValue(next);
+        await expect(submitClaimReview(null, valid)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('refuses ambiguous commands, bidi text, non-rial amounts, and rejection without a reason or with money', async () => {
+      serve(receipt);
+      const view = render(await records(focused));
+      const startForm = new FormData(reviewForm(start));
+      startForm.set('decision', 'APPROVED');
+      await expect(submitClaimReview(null, startForm)).resolves.toMatchObject({ kind: 'INVALID' });
+      serve(authorized);
+      view.rerender(await records(focused));
+      for (const [field, value] of [
+        ['claimId', 'CLM-ONE'],
+        ['decision', 'SETTLED'],
+        ['notes', '\u202eمتن'],
+        ['notes', 'ن'.repeat(1001)],
+        ['approvedAmountMinor', '1.2'],
+        ['approvedAmountMinor', '-1'],
+        ['decision', 'REJECTED'],
+      ] as const) {
+        const form = approval();
+        form.set(field, value);
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'INVALID' });
+      }
+      const duplicated = approval();
+      duplicated.append('approvedAmountMinor', '42');
+      await expect(submitClaimReview(null, duplicated)).resolves.toMatchObject({ kind: 'INVALID' });
+      const rejection = new FormData(reviewForm(decide));
+      rejection.set('decision', 'REJECTED');
+      await expect(submitClaimReview(null, rejection)).resolves.toMatchObject({ kind: 'INVALID' });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('shows a ceiling denial without disclosing the limit or losing the input', async () => {
+      serve(authorized);
+      const view = render(await records(focused));
+      const form = reviewForm(decide);
+      fireEvent.change(within(form).getByRole('combobox'), { target: { value: 'APPROVED' } });
+      const input = within(form).getByLabelText(/مبلغ تأییدشده/);
+      fireEvent.change(input, { target: { value: '۵۰۱' } });
+      sent.mockRejectedValueOnce(
+        new GatewayRequestError(422, 'denied', {
+          code: 'BUSINESS_RULE_VIOLATION',
+          message:
+            'The approved amount is above the ceiling configured for the deciding roles; no higher approval authority is configured for this claim',
+        }),
+      );
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button'));
+      });
+      view.rerender(await records(focused));
+      expect(screen.getByText(/از سقف مجاز نقش شما بیشتر است/)).toBeInTheDocument();
+      expect(input).toHaveValue('۵۰۱');
+      expect(input).toBeInTheDocument();
+      serve(authorized, []);
+      view.rerender(await records(focused));
+      expect(within(reviewForm(decide)).getByLabelText(/مبلغ تأییدشده/)).toHaveValue('');
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['lost response', new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT')],
+      [
+        'stale transition',
+        new GatewayRequestError(409, 'changed', {
+          code: 'INVALID_STATE_TRANSITION',
+          message: 'private value',
+        }),
+      ],
+      [
+        'permission denied',
+        new GatewayRequestError(403, 'denied', {
+          code: 'INSUFFICIENT_ROLE',
+          message: 'private value',
+        }),
+      ],
+    ] as const)('offers a fresh read and no replay after %s', async (_, error) => {
+      serve(receipt);
+      render(await records(focused));
+      sent.mockRejectedValueOnce(error);
+      await act(async () => {
+        fireEvent.click(within(reviewForm(start)).getByRole('button'));
+      });
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      expect(link(readAgain).searchParams.get('claimFocus')).toBe(focus);
+      expect(screen.queryByText(/private value/)).toBeNull();
+      if (error instanceof GatewayOutcomeUnknownError)
+        expect(screen.getByText(/lost/)).toBeInTheDocument();
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('does not confirm a contradictory decision receipt or replay a write', async () => {
+      serve(authorized);
+      render(await records(focused));
+      const changes = [
+        { organizationId: 'ORG_2' },
+        { id: other.id },
+        { status: 'REJECTED' },
+        { approvedAmountMinor: '9007199254740992' },
+        { decidedBy: 'USR_2' },
+        { decisionNotes: null },
+        { settledAt: approved.updatedAt },
+      ];
+      for (const change of changes) {
+        sent.mockResolvedValueOnce({ data: { ...approved, ...change }, correlationId: 'mismatch' });
+        await expect(submitClaimReview(null, approval())).resolves.toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: 'mismatch',
+        });
+      }
+      expect(sent).toHaveBeenCalledTimes(changes.length);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+  });
 
   it('refreshes one claim with one attachment after an ambiguous response and an exact retry', async () => {
     answer(200, [], [policy], 200, files);

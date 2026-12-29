@@ -29,6 +29,7 @@ import {
   type ValidityWindow,
 } from '@/lib/asset-record-fields';
 import { ASSET_STATUSES, INSPECTION_RESULTS } from '@/lib/asset-fields';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import {
   IRR,
   MoneyInputError,
@@ -55,6 +56,8 @@ import {
   type ReadResult,
 } from './assets';
 import { BIDI_CONTROL, localDateFromIso, localDateToIso } from './drivers';
+import { verifyCsrf } from './csrf';
+import { isBoundSubmissionId } from './submission';
 import { webServerEnv } from './env';
 import { moduleEnabled } from './province';
 import { renderableDate, utcInstant } from './instant';
@@ -482,6 +485,7 @@ function insuranceDigest(
     | 'claim'
     | 'claim-document'
     | 'claim-form'
+    | 'claim-review'
     | 'renewal-source',
   session: WebSession,
   assetId: string,
@@ -616,10 +620,12 @@ export interface ClaimFollowUp {
   canStartReview: boolean;
   evidenceHref: string | null;
   attachmentOptions?: ClaimOption[];
+  reviewForm?: ClaimReviewFormData;
   evidence?: ReadResult<{
     coveragePeriod: z.infer<typeof policyCoveragePeriod>;
     attached: number;
     removed: number;
+    dates?: { attachedAt: string; documentRemovedAt: string | null }[];
   }>;
 }
 
@@ -633,6 +639,7 @@ function claimDocumentSchema(organizationId: string, assetId: string, claimId: s
       id: referenceId().min(1).max(64),
       documentId: referenceId().min(1).max(64),
       state: z.enum(['ATTACHED', 'DOCUMENT_REMOVED']),
+      attachedAt: claimInstant.optional(),
       documentRemovedAt: utcInstant.nullable(),
     })
     .refine((row) => (row.state === 'ATTACHED') === (row.documentRemovedAt === null));
@@ -677,26 +684,124 @@ async function readClaimList(session: WebSession, assetId: string, organizationI
   return { path, list, claim };
 }
 
+const CLAIM_REVIEW_PURPOSE = 'insurance-claim-review';
+const reviewBaseline = claimBaselineSchema.extend({
+  claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
+  status: z.enum(['SUBMITTED', 'UNDER_REVIEW']),
+  version: z.string().regex(/^[\w-]{43}$/),
+});
+
+export interface ClaimReviewFormData {
+  status: z.infer<typeof reviewBaseline>['status'];
+  version: string;
+  submissionId: string;
+  csrfToken: string;
+  baseline: string;
+  refreshHref: string;
+}
+
+// Keep the full filing on the server. A partial response can still support the
+// read-only evidence view, but it cannot authorize a transition.
+const reviewFacts = z.object({
+  canDecide: z.boolean().optional(),
+  documents: z.array(
+    z
+      .object({ attachedAt: claimInstant, documentRemovedAt: claimInstant.nullable() })
+      .refine(
+        ({ attachedAt, documentRemovedAt }) =>
+          documentRemovedAt === null || Date.parse(documentRemovedAt) >= Date.parse(attachedAt),
+      ),
+  ),
+  updatedAt: claimInstant,
+  createdAt: claimInstant,
+  submittedBy: z.string().min(1),
+  claimNumber: z.string().nullable(),
+  description: z.string(),
+  claimedAmountMinor: amountMinorSchema.nullable(),
+  approvedAmountMinor: z.null(),
+  decidedAt: z.null(),
+  decidedBy: z.null(),
+  decisionNotes: z.null(),
+  settledAt: z.null(),
+  settlementReference: z.null(),
+});
+
+interface ReviewTarget {
+  id: string;
+  policyId: string;
+  incidentAt: string;
+  status: ClaimReviewFormData['status'];
+  version: string;
+  facts: z.infer<typeof reviewFacts>;
+}
+
+function refreshClaimHref(session: WebSession, assetId: string, anchor: string): string {
+  return pageHref(session, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
+    claimFocus: anchor,
+    claimRetry: randomUUID(),
+  });
+}
+
 export async function fetchInsuranceClaims(
   session: WebSession,
   assetId: string,
   policies: readonly InsurancePolicySummary[],
   focus: unknown,
   dossierDocuments?: readonly AssetDocumentSummary[],
+  reviewSubmissionId?: string,
 ): Promise<InsuranceClaimRead | undefined> {
+  const { read, target } = await readInsuranceClaims(
+    session,
+    assetId,
+    policies,
+    focus,
+    dossierDocuments,
+  );
+  if (read?.kind === 'OK' && target && reviewSubmissionId) {
+    const row = read.data.find(({ anchor }) => anchor === focus);
+    if (row?.evidence?.kind === 'OK') {
+      const { status, version } = target;
+      row.evidence.data.dates = target.facts.documents;
+      row.reviewForm = {
+        status,
+        version,
+        submissionId: reviewSubmissionId,
+        csrfToken: session.csrfToken,
+        baseline: signPayload(
+          session,
+          CLAIM_REVIEW_PURPOSE,
+          { assetId, claimAnchor: row.anchor, status, version, submissionId: reviewSubmissionId },
+          Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
+        ),
+        refreshHref: refreshClaimHref(session, assetId, row.anchor),
+      };
+    }
+  }
+  return read;
+}
+
+async function readInsuranceClaims(
+  session: WebSession,
+  assetId: string,
+  policies: readonly InsurancePolicySummary[],
+  focus: unknown,
+  dossierDocuments?: readonly AssetDocumentSummary[],
+): Promise<{ read?: InsuranceClaimRead; target?: ReviewTarget }> {
   const organizationId = actingOrganizationId(session);
   if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
-    return undefined;
+    return {};
   const { path, list, claim } = await readClaimList(session, assetId, organizationId);
   if (list.kind !== 'OK') {
-    if (!canRetryClaimRead(list)) return list;
+    if (!canRetryClaimRead(list)) return { read: list };
     // A fresh document GET even on repeated outages. Reopen only the list, never a
     // claim detail or a form. Readers without comparison rights need the same scope.
     return {
-      ...list,
-      retryHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#insurance-claims`, {
-        claimRetry: randomUUID(),
-      }),
+      read: {
+        ...list,
+        retryHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#insurance-claims`, {
+          claimRetry: randomUUID(),
+        }),
+      },
     };
   }
 
@@ -709,6 +814,7 @@ export async function fetchInsuranceClaims(
     });
   const canReview = canReviewInsurance(session, assetId);
   const data: ClaimFollowUp[] = [];
+  let target: ReviewTarget | undefined;
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
     const anchor = claimHistoryAnchor(session, assetId, id);
     const policy = history.get(recordedId);
@@ -751,21 +857,53 @@ export async function fetchInsuranceClaims(
       const detail = await readFromGateway(
         session,
         `${path}/${encodeURIComponent(id)}`,
-        claim.extend({
-          id: z.literal(id),
-          policyId: z.literal(recordedId),
-          incidentAt: z.literal(incidentAt),
-          status: z.literal(status),
-          coveragePeriod: policyCoveragePeriod.refine(
-            ({ validFrom, validTo }) =>
-              Date.parse(validFrom) === Date.parse(policy.validFrom) &&
-              Date.parse(validTo) === Date.parse(policy.validTo),
-          ),
-          documents: claimEvidenceSchema(organizationId, assetId, id),
-        }),
+        claim
+          .extend({
+            id: z.literal(id),
+            policyId: z.literal(recordedId),
+            incidentAt: z.literal(incidentAt),
+            status: z.literal(status),
+            coveragePeriod: policyCoveragePeriod.refine(
+              ({ validFrom, validTo }) =>
+                Date.parse(validFrom) === Date.parse(policy.validFrom) &&
+                Date.parse(validTo) === Date.parse(policy.validTo),
+            ),
+            documents: claimEvidenceSchema(organizationId, assetId, id),
+          })
+          .loose()
+          .transform((record) => ({
+            documents: record.documents,
+            facts: reviewFacts.safeParse(record).data,
+          })),
       );
       if (detail.kind === 'OK') {
-        const { documents } = detail.data;
+        const { documents, facts } = detail.data;
+        if (
+          facts &&
+          ((status === 'SUBMITTED' && canReview) ||
+            (status === 'UNDER_REVIEW' &&
+              facts.canDecide === true &&
+              sessionWriteRoles(session) !== null))
+        ) {
+          // Neither the opaque selection nor an unchanged status alone proves
+          // this is the same evidence the reviewer inspected.
+          const version = insuranceDigest(
+            'claim-review',
+            session,
+            assetId,
+            JSON.stringify([
+              id,
+              recordedId,
+              policy.policyNumber,
+              period.data,
+              incidentAt,
+              status,
+              facts,
+              documents,
+            ]),
+          ).toString('base64url');
+          target = { id, policyId: recordedId, incidentAt, status, version, facts };
+        }
         if (canReview && dossierDocuments && canAttachClaimDocument(status)) {
           const held = new Set(documents.map(({ documentId }) => documentId));
           row.attachmentOptions = uniqueAssetDocuments(dossierDocuments)
@@ -788,7 +926,7 @@ export async function fetchInsuranceClaims(
     }
     data.push(row);
   }
-  return { kind: 'OK', data };
+  return { read: { kind: 'OK', data }, ...(target && { target }) };
 }
 
 function insuranceRecoveryKey(
@@ -2447,6 +2585,188 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 // ---------------------------------------------------------------------------
 
 export type WrittenRecord = { id: string };
+
+export type ClaimReviewFailure =
+  { kind: 'REFUSED' | 'INVALID'; message: string } | { kind: 'UNCONFIRMED'; correlationId: string };
+
+type ReviewCommand =
+  | { operation: 'review'; body: { notes?: string } }
+  | {
+      operation: 'decision';
+      body: {
+        decision: 'APPROVED' | 'REJECTED';
+        approvedAmountMinor?: string;
+        notes?: string;
+      };
+    };
+
+const CLAIM_NOTE_LIMIT = 1000;
+const DECISION_NOTE_MINIMUM = 3;
+const REVIEW_STALE = 'وضعیت پرونده، مدارک یا دسترسی شما قابل تأیید نیست. پرونده را دوباره بخوانید.';
+const ABOVE_CEILING = 'مبلغ تأییدشده از سقف مجاز نقش شما بیشتر است. تصمیم ثبت نشد.';
+const reviewFields = [CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD, 'notes'];
+const decisionFields = [...reviewFields, 'decision', 'approvedAmountMinor'];
+
+function parseReviewCommand(
+  status: ReviewTarget['status'],
+  form: FormData,
+): ReviewCommand | { message: string } {
+  const fields = status === 'SUBMITTED' ? reviewFields : decisionFields;
+  if (
+    Array.from(form.keys()).some((key) => !fields.includes(key)) ||
+    fields.some((key) => form.getAll(key).length !== 1 || typeof form.get(key) !== 'string')
+  )
+    return { message: 'فیلدهای فرم معتبر نیست. پرونده را دوباره بخوانید.' };
+
+  const notes = String(form.get('notes')).replace(/\r\n?/g, '\n').trim();
+  if (BIDI_CONTROL.test(notes)) return { message: BIDI_CONTROL_MESSAGE };
+  if (notes.length > CLAIM_NOTE_LIMIT)
+    return { message: `یادداشت حداکثر ${fa(CLAIM_NOTE_LIMIT)} نویسه است.` };
+  const body = notes ? { notes } : {};
+  if (status === 'SUBMITTED') return { operation: 'review', body };
+  const decision = form.get('decision');
+  if (decision !== 'APPROVED' && decision !== 'REJECTED')
+    return { message: 'تأیید یا رد خسارت را انتخاب کنید.' };
+  if ((decision === 'REJECTED' || notes) && notes.length < DECISION_NOTE_MINIMUM)
+    return {
+      message: 'یادداشت تصمیم باید دست‌کم ۳ نویسه داشته باشد. برای رد خسارت، دلیل را بنویسید.',
+    };
+  const raw = String(form.get('approvedAmountMinor'));
+  if (decision === 'REJECTED' && raw.trim())
+    return { message: 'برای رد خسارت، مبلغ تأییدشده را خالی بگذارید.' };
+  const amount = optionalRials('مبلغ تأییدشده').safeParse(raw);
+  if (!amount.success) return { message: amount.error.issues[0]?.message ?? 'مبلغ معتبر نیست.' };
+  return {
+    operation: 'decision',
+    body: {
+      decision,
+      ...body,
+      ...(amount.data === undefined ? {} : { approvedAmountMinor: amount.data }),
+    },
+  };
+}
+
+function reviewReceipt(
+  session: WebSession,
+  organizationId: string,
+  assetId: string,
+  target: ReviewTarget,
+  command: ReviewCommand,
+) {
+  const { facts } = target;
+  const decision = command.operation === 'decision' ? command.body : null;
+  return z
+    .object({
+      id: z.literal(target.id),
+      assetId: z.literal(assetId),
+      organizationId: z.literal(organizationId).optional(),
+      policyId: z.literal(target.policyId),
+      incidentAt: z.literal(target.incidentAt),
+      submittedBy: z.literal(facts.submittedBy),
+      createdAt: z.literal(facts.createdAt),
+      updatedAt: claimInstant.refine((time) => Date.parse(time) >= Date.parse(facts.updatedAt)),
+      claimNumber: z.literal(facts.claimNumber),
+      description: z.literal(facts.description),
+      claimedAmountMinor: z.literal(facts.claimedAmountMinor),
+      status: z.literal(decision?.decision ?? 'UNDER_REVIEW'),
+      approvedAmountMinor: z.literal(decision?.approvedAmountMinor ?? null),
+      decisionNotes: z.literal(decision?.notes ?? null),
+      decidedBy: z.literal(decision ? session.subject : null),
+      decidedAt: decision ? claimInstant : z.null(),
+      settledAt: z.null(),
+      settlementReference: z.null(),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
+/** Re-open the exact filing and attachments before the one allowed transition.
+ * The owner checks authority, the approval ceiling and the atomic status guard.
+ * Neither transition stores an idempotency key. Never replay a lost response. */
+export async function reviewInsuranceClaim(
+  session: WebSession,
+  form: FormData,
+): Promise<ClaimReviewFailure | { kind: 'UPDATED'; href: string }> {
+  const refused = { kind: 'REFUSED', message: REVIEW_STALE } as const;
+  const organizationId = actingOrganizationId(session);
+  if (
+    !insuranceEnabled() ||
+    !organizationId ||
+    sessionWriteRoles(session) === null ||
+    !(form instanceof FormData) ||
+    !verifyCsrf(session, form).ok
+  )
+    return refused;
+  const submissionId = form.get(SUBMISSION_FIELD);
+  if (!isBoundSubmissionId(submissionId, session)) return refused;
+  const baseline = verifyPayload(
+    session,
+    CLAIM_REVIEW_PURPOSE,
+    form.get(BASELINE_FIELD),
+    reviewBaseline,
+  );
+  if (!baseline || submissionId !== baseline.submissionId) return refused;
+  const { assetId, claimAnchor, status, version } = baseline;
+  if (status === 'SUBMITTED' && !canReviewInsurance(session, assetId)) return refused;
+  const command = parseReviewCommand(status, form);
+  if ('message' in command) return { kind: 'INVALID', message: command.message };
+
+  const root = `/v1/assets/${encodeURIComponent(assetId)}`;
+  const dossier = await readFromGateway(
+    session,
+    `${root}/dossier`,
+    z.object({
+      asset: z.object({
+        id: z.literal(assetId),
+        organizationId: z.literal(organizationId),
+        status: z.enum(ASSET_STATUSES),
+      }),
+    }),
+  );
+  if (dossier.kind !== 'OK' || dossier.data.asset.status === 'DECOMMISSIONED') return refused;
+  const policies = await fetchInsurancePolicies(session, assetId);
+  if (policies?.kind !== 'OK') return refused;
+  const { target } = await readInsuranceClaims(session, assetId, policies.data, claimAnchor);
+  if (!target || target.status !== status || target.version !== version) return refused;
+
+  const result = await writeThroughGateway(session, {
+    path: `${root}/insurance-claims/${encodeURIComponent(target.id)}/${command.operation}`,
+    body: command.body,
+    idempotency: 'NONE',
+    schema: reviewReceipt(session, organizationId, assetId, target, command),
+    mapping: {
+      paths: {},
+      messages: {
+        'The approved amount is above the ceiling configured for the deciding roles; no higher approval authority is configured for this claim':
+          ABOVE_CEILING,
+      },
+      byCode: { INVALID_STATE_TRANSITION: REVIEW_STALE },
+      fallback: 'درخواست بررسی خسارت پذیرفته نشد. پرونده را دوباره بخوانید.',
+    },
+  });
+  switch (result.kind) {
+    case 'CREATED':
+      return { kind: 'UPDATED', href: refreshClaimHref(session, assetId, claimAnchor) };
+    case 'IN_PROGRESS':
+    case 'UNKNOWN_OUTCOME':
+      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+    case 'INVALID':
+      return result.message === ABOVE_CEILING
+        ? { kind: 'INVALID', message: ABOVE_CEILING }
+        : { kind: 'REFUSED', message: result.message ?? REVIEW_STALE };
+    case 'FORBIDDEN':
+      return {
+        kind: 'REFUSED',
+        message: 'اجازهٔ ثبت این تغییر را ندارید. دسترسی خود را بررسی کنید.',
+      };
+    case 'NOT_FOUND':
+      return refused;
+    case 'UNAVAILABLE':
+      return {
+        kind: 'REFUSED',
+        message: 'ثبت تغییر در دسترس نیست. کمی بعد پرونده را دوباره بخوانید.',
+      };
+  }
+}
 
 type ClaimWrite = WriteResult<WrittenRecord, ClaimField>;
 

@@ -304,6 +304,9 @@ export default async function AssetDossierPage({
           policies.data,
           claimFocus,
           recordForms ? result.data.documents : undefined,
+          claimFocus && roles !== null && result.data.asset.status !== 'DECOMMISSIONED'
+            ? mintSubmissionId(session)
+            : undefined,
         )
       : undefined,
   ]);

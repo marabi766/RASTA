@@ -21,6 +21,7 @@ import {
 import { contextHref } from '@/lib/page-context';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
+import { ClaimReviewForm } from './ClaimReviewForm';
 import {
   activeOverlaps,
   canCompareAfterExpiry,
@@ -1080,7 +1081,7 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
       </Alert>
     );
   }
-  const { coveragePeriod, attached, removed } = evidence.data;
+  const { coveragePeriod, attached, removed, dates } = evidence.data;
   return (
     <>
       <p>
@@ -1100,11 +1101,31 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
           {fa(removed)} مدرک حذف شده است. امکان ارائهٔ جایگزین را با مسئول پرونده بررسی کنید.
         </Alert>
       )}
-      <p>
-        {claim.canStartReview
-          ? 'با نقش فعلی می‌توانید بررسی پرونده را آغاز کنید.'
-          : CLAIM_STAGES[claim.status][1]}
-      </p>
+      {dates && dates.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <p>زمان پیوست‌ها به وقت تهران است. محتوای مدارک را در سامانهٔ اسناد بررسی کنید.</p>
+          <ol aria-label="زمان ثبت و حذف مدارک" className="flex flex-col gap-1">
+            {dates.map(({ attachedAt, documentRemovedAt }, index) => (
+              <li key={index}>
+                مدرک {fa(index + 1)} · ثبت در <CoverageTime instant={Date.parse(attachedAt)} />
+                {documentRemovedAt && (
+                  <>
+                    {' '}
+                    · حذف در <CoverageTime instant={Date.parse(documentRemovedAt)} />
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {!claim.reviewForm && (
+        <p>
+          {claim.canStartReview
+            ? 'با نقش فعلی می‌توانید بررسی پرونده را آغاز کنید.'
+            : CLAIM_STAGES[claim.status][1]}
+        </p>
+      )}
     </>
   );
 }
@@ -1227,6 +1248,9 @@ function ClaimRows({
                 بیمه‌نامهٔ زمان حادثه <Identifier>{claim.policy.number}</Identifier>
               </a>
               <ClaimEvidence claim={claim} />
+              {claim.evidence?.kind === 'OK' && claim.reviewForm?.status === claim.status && (
+                <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
+              )}
               {claim.evidence?.kind === 'OK' &&
                 attachment?.anchor === claim.anchor &&
                 attachment.form}
