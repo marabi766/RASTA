@@ -22,6 +22,7 @@ import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from '
 import { createInsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
+import { simulationResponseSchema } from './renewal-issuance';
 
 const session = portalSession('ORG_1');
 const assetId = 'AST_01J00000000000000000000000';
@@ -77,6 +78,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   const firstBindings: string[] = [];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
+  const replies: unknown[] = [];
 
   function transferAwayAndBack(): void {
     transfers.push({ id: 'private-outbound' }, { id: 'private-return' });
@@ -141,7 +143,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
 
   beforeEach(async () => {
     freezePortalTime(now);
-    transfers.length = firstBindings.length = bindings.length = posts.length = 0;
+    transfers.length = firstBindings.length = bindings.length = posts.length = replies.length = 0;
     policies = [];
     corruptProof = false;
     replaceOnPost = undefined;
@@ -168,6 +170,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       },
       onSimulation: (response, key, body) => {
         posts.push({ key, body, status: response.status });
+        replies.push(response.body);
         return corruptProof
           ? JSON.stringify({ ...response.body, [corruptProof]: 'x'.repeat(43) })
           : response.text;
@@ -272,11 +275,13 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     selected = offer,
     disclosure: { coverageOverlap?: true } = {},
     adapterBinding = bindings[0],
+    sample: keyof InsuranceComparison['offers'] = 'sampleB',
   ) {
     return {
       selection: {
         kind: 'REVIEWED',
-        ...terms,
+        sample,
+        window,
         offer: selected,
         ...disclosure,
         adapterBinding,
@@ -370,6 +375,71 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         confirmation,
         recoveryReference,
       ]);
+    });
+
+    it('rejects the other reviewed offer under the accepted key and replays the original receipt', async () => {
+      const { tokens, confirmation, recoveryReference } = await reviewSecond();
+      noDispatch();
+      const original = await confirm(confirmation);
+      expect(original).toEqual({ ...simulated, offer: second });
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      const key = z.uuidv4().parse(posts[0]?.key);
+      const receipt = simulationResponseSchema.parse(replies[0]);
+      if (receipt.status !== 'SIMULATED' || !('receiptProof' in receipt))
+        throw new Error('Missing signed sale receipt');
+      const rewrites = jest.spyOn(attempts, 'updateMany');
+
+      // Collide the submission IDs while the portal signs a genuine review of the other offer.
+      const crypto = jest.requireActual<typeof import('node:crypto')>('node:crypto');
+      const uuid = jest
+        .spyOn(crypto, 'randomUUID')
+        .mockReturnValue(key as ReturnType<typeof randomUUID>);
+      const sibling = await reviewToken(tokens.sampleA, first, 'sampleA').finally(() =>
+        uuid.mockRestore(),
+      );
+      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      const diagnostics = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      await expect(confirm(sibling.confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(replies[1]).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: 'NEW_SALE_SIMULATION', status: 'FAILED' }),
+      );
+      expectNotDisclosed(
+        [replies[1], audit.mock.calls, diagnostics.mock.calls],
+        [
+          key,
+          receipt.reference,
+          receipt.receiptProof,
+          ...firstBindings,
+          ...bindings,
+          sampleA.adapterId,
+          sampleB.adapterId,
+          first.premiumMinor,
+          first.deductibleMinor,
+          second.premiumMinor,
+          second.deductibleMinor,
+          session.accessToken,
+          confirmation,
+          recoveryReference,
+          sibling.confirmation,
+          sibling.recoveryReference,
+        ],
+      );
+
+      await expect(confirm(confirmation)).resolves.toEqual(original);
+      const accepted = { key, body: submission(second, disclosure), status: 200 };
+      expect(posts).toEqual([
+        accepted,
+        { key, body: submission(first, disclosure, firstBindings[0], 'sampleA'), status: 409 },
+        accepted,
+      ]);
+      expect(replies[2]).toEqual(receipt);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(rewrites).not.toHaveBeenCalled();
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleA.simulate).not.toHaveBeenCalled();
+      expect(sampleA.lookup).not.toHaveBeenCalled();
+      expect(sampleB.lookup).not.toHaveBeenCalled();
     });
 
     it('requires a fresh review when the second offer is withdrawn before confirmation', async () => {
