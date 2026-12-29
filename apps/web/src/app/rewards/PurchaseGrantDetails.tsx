@@ -81,9 +81,11 @@ export function ReceiptConfirmation({
 export function PurchaseCompensationReceipt({
   reference,
   children,
+  postedRefund = false,
 }: {
   reference: string;
   children: React.ReactNode;
+  postedRefund?: boolean;
 }): React.JSX.Element {
   const [view, setView] = useState<ReceiptView>({ handle: reference });
   const { handle, result } = view;
@@ -118,7 +120,11 @@ export function PurchaseCompensationReceipt({
       {!blocked && children}
       {result?.kind === 'confirmed' ? (
         <ReceiptConfirmation receiptRef={result.receiptRef}>
-          <p>جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.</p>
+          <p>
+            {postedRefund
+              ? 'کسر کامل امتیازهای این خرید با ریز پاداش‌ها، رسید و نتیجهٔ ثبت‌شدهٔ خرید تطبیق دارد.'
+              : 'جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.'}
+          </p>
         </ReceiptConfirmation>
       ) : result ? (
         <p
@@ -139,7 +145,11 @@ export function PurchaseCompensationReceipt({
             if (form) void check(form);
           }}
         >
-          {result ? 'بررسی دوبارهٔ رسید کسر امتیاز' : 'مشاهدهٔ رسید کسر امتیاز'}
+          {result
+            ? 'بررسی دوبارهٔ رسید کسر امتیاز'
+            : postedRefund
+              ? 'بررسی رسید کسر امتیاز'
+              : 'مشاهدهٔ رسید کسر امتیاز'}
         </Button>
       )}
     </section>

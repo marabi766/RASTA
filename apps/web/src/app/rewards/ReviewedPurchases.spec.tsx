@@ -12,11 +12,13 @@ import {
   lookupPurchaseReversals,
   readPendingRefund,
   readPostedRefund,
+  readPurchaseReceipt,
   readPurchaseReceipts,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
   type PurchaseEvaluationsResult,
+  type PurchaseReceiptResult,
   type PurchaseReceiptsResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
@@ -49,6 +51,7 @@ jest.mock('@/server/rewards', () => ({
   lookupPurchaseReversals: jest.fn(),
   readPendingRefund: jest.fn(),
   readPostedRefund: jest.fn(),
+  readPurchaseReceipt: jest.fn(),
   readPurchaseReceipts: jest.fn(),
   readUnpostedRefund: jest.fn(),
 }));
@@ -464,11 +467,11 @@ describe('posted refund history', () => {
       },
     ],
   };
-  const detail: PostedRefundResult = {
+  const detail = {
     kind: 'detail',
     reversal,
     grants: [5, 11].map((points) => ({ points, grantedAt: grant.grantedAt })),
-  };
+  } satisfies PostedRefundResult;
 
   beforeEach(() => {
     read.mockReset();
@@ -516,6 +519,7 @@ describe('posted refund history', () => {
     expect(history().getAllByRole('listitem')).toHaveLength(2);
     expect(history().getByText('۵ امتیاز')).toBeVisible();
     expect(history().getByText('۱۱ امتیاز')).toBeVisible();
+    expect(history().queryByRole('button', { name: 'بررسی رسید کسر امتیاز' })).toBeNull();
     expect(region.querySelector('time')).toHaveAttribute('datetime', grant.grantedAt);
     expect(region).not.toHaveTextContent(/−۷|امتیاز رزرو|هنوز امتیازی/);
     expect(region.innerHTML).not.toContain('older-posted');
@@ -534,6 +538,113 @@ describe('posted refund history', () => {
     ]);
     expect(readUnpostedRefund).not.toHaveBeenCalled();
     expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+  });
+
+  describe('single compensation receipt', () => {
+    const lookup = jest.mocked(readPurchaseReceipt);
+    const check = 'بررسی رسید کسر امتیاز';
+    const retry = 'بررسی دوبارهٔ رسید کسر امتیاز';
+    const receiptRef = 'c'.repeat(64);
+    const confirmed = { kind: 'confirmed', receiptRef, recheckRef: 'pinned' } as const;
+    const selection = 'sealed-posted-selection';
+    const applied = { status: 'APPLIED', hasPendingCase: false } as const;
+    const posted: PostedRefundResult = {
+      kind: 'page',
+      items: [
+        {
+          reversal: applied,
+          lookupRef: 'applied-purchase',
+          totals: { originalPoints: '16', compensationPoints: '-16', netPoints: '0' },
+          lines: detail.grants.map(({ points }) => ({
+            originalPoints: String(points),
+            compensationPoints: String(-points),
+            netPoints: '0',
+          })),
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      lookup.mockReset();
+    });
+
+    async function showDetail(): Promise<void> {
+      read
+        .mockResolvedValueOnce(posted)
+        .mockResolvedValueOnce({ ...detail, reversal: applied, receiptHandle: selection });
+      render(await page(first));
+      await click(open);
+      await click('جزئیات پاداش‌های خرید ۱');
+      expect(await history().findByText(/به‌تنهایی کسر امتیاز را تأیید نمی‌کند/)).toBeVisible();
+    }
+
+    it('checks only on request, pins a confirmed receipt and clears it with the grants on role loss', async () => {
+      lookup.mockResolvedValueOnce(confirmed).mockResolvedValueOnce({ kind: 'forbidden' });
+      await showDetail();
+      const region = screen.getByRole('region', { name });
+      expect(region.innerHTML).not.toContain(selection);
+      expect(history().queryByRole('textbox')).toBeNull();
+      expect(history().queryByText(receiptRef)).toBeNull();
+      expect(history().queryByText(/کسر کامل امتیازهای این خرید/)).toBeNull();
+      expect(lookup).not.toHaveBeenCalled();
+      await click(check);
+      expect(await history().findByText(receiptRef)).toHaveAttribute('dir', 'ltr');
+      expect(history().getByText(/کسر کامل امتیازهای این خرید/)).toBeVisible();
+      expect(history().getByText('۱۱ امتیاز')).toBeVisible();
+      await click(retry);
+      expect(await history().findByRole('alert')).toHaveTextContent('دسترسی به رسید');
+      expect(history().queryByText(receiptRef)).toBeNull();
+      expect(history().queryByRole('list')).toBeNull();
+      expect(history().queryByRole('button', { name: retry })).toBeNull();
+      expect(lookup.mock.calls.map(([, reference]) => reference)).toEqual([selection, 'pinned']);
+      expect(window.location.href).not.toContain(selection);
+    });
+
+    it('keeps missing and unavailable evidence distinct and drops stale confirmation on retry', async () => {
+      lookup
+        .mockResolvedValueOnce({ kind: 'missing' })
+        .mockResolvedValueOnce(confirmed)
+        .mockResolvedValueOnce({ kind: 'unavailable' });
+      await showDetail();
+      await click(check);
+      expect(await history().findByText(/رسید تأییدشده‌ای پیدا نشد/)).toBeVisible();
+      expect(history().queryByText(/کسر کامل امتیازهای این خرید/)).toBeNull();
+      await click(retry);
+      expect(await history().findByText(receiptRef)).toBeVisible();
+      await click(retry);
+      expect(await history().findByRole('alert')).toHaveTextContent('تطبیق رسید');
+      expect(history().queryByText(receiptRef)).toBeNull();
+      expect(history().queryByText(/کسر کامل امتیازهای این خرید/)).toBeNull();
+      expect(history().getByText('۵ امتیاز')).toBeVisible();
+    });
+
+    it('blocks duplicate checks and ignores a late receipt after leaving and reopening a detail', async () => {
+      let finish!: (value: PurchaseReceiptResult) => void;
+      lookup.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      await showDetail();
+      await click(check);
+      expect(await history().findByText('در حال بررسی رسید کسر امتیاز…')).toBeVisible();
+      expect(history().getByRole('button', { name: retry })).toBeDisabled();
+      await click(retry);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      read.mockResolvedValueOnce(last).mockResolvedValueOnce({ ...detail, receiptHandle: 'fresh' });
+      await click(back);
+      await click('جزئیات پاداش‌های خرید ۱');
+      expect(await history().findByRole('button', { name: check })).toBeEnabled();
+      await act(async () => {
+        finish(confirmed);
+      });
+      expect(history().queryByText(receiptRef)).toBeNull();
+      expect(history().queryByText(/کسر کامل امتیازهای این خرید/)).toBeNull();
+      lookup.mockResolvedValueOnce({ kind: 'missing' });
+      await click(check);
+      expect(await history().findByText(/رسید تأییدشده‌ای پیدا نشد/)).toBeVisible();
+      expect(lookup.mock.calls.map(([, reference]) => reference)).toEqual([selection, 'fresh']);
+    });
   });
 
   it('drops a changed grant selection and rechecks the list before showing anything else', async () => {

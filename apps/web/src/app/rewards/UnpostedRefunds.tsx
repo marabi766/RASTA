@@ -18,6 +18,7 @@ import {
   type PurchaseReversalsActionResult,
   type UnpostedRefundActionResult,
 } from './actions';
+import { PurchaseCompensationReceipt } from './PurchaseGrantDetails';
 import { points } from './PurchasePointsOverview';
 import { AppliedReversal, RefundPoints, ReversalResults } from './ReviewedPurchases';
 
@@ -290,6 +291,69 @@ export function PendingRefunds(props: Props): React.JSX.Element {
   return <RefundHistory {...props} history="pending" />;
 }
 
+function RefundDetail({
+  result,
+  number,
+  csrf,
+  submission,
+}: Pick<Props, 'csrf' | 'submission'> & {
+  result: Extract<Result, { kind: 'detail' }>;
+  number: number | undefined;
+}): React.JSX.Element {
+  const detail = (
+    <div role="status" className="space-y-2 rounded-lg bg-surface-base p-3">
+      <h4 className="font-bold">بررسی خرید {number !== undefined && points(number)}</h4>
+      {'evaluatedAt' in result && <EvaluationTime value={result.evaluatedAt} />}
+      <RefundStatus reversal={result.reversal} />
+      {'grants' in result ? (
+        <>
+          <p>امتیازهای اولیه در زمان ثبت پاداش، پیش از هرگونه کسر</p>
+          <ol className="divide-y divide-border">
+            {result.grants.map(({ points: amount, grantedAt }, index) => (
+              <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
+                <strong>{points(amount)} امتیاز</strong>
+                <time dateTime={grantedAt}>{formatJalaliDateTime(grantedAt)}</time>
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        <>
+          <p>
+            برای این خرید {points(result.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شده و
+            هنوز امتیازی ثبت نشده است.
+          </p>
+          <p>
+            {result.outstandingPoints === undefined
+              ? 'مقدار امتیاز رزروشده نامشخص است.'
+              : points(result.outstandingPoints) +
+                ' امتیاز رزرو شده و در موجودی شما محاسبه نشده است.'}
+          </p>
+        </>
+      )}
+    </div>
+  );
+  if (!('receiptHandle' in result) || !result.receiptHandle) return detail;
+
+  return (
+    <form onSubmit={(event) => event.preventDefault()}>
+      <input type="hidden" name={CSRF_FIELD} value={csrf} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
+      <PurchaseCompensationReceipt
+        key={result.receiptHandle}
+        reference={result.receiptHandle}
+        postedRefund
+      >
+        {detail}
+        <p>
+          ثبت برگشت خرید به‌تنهایی کسر امتیاز را تأیید نمی‌کند. رسید آزمایشی باید با ریز پاداش‌ها و
+          نتیجهٔ این خرید مطابقت داشته باشد.
+        </p>
+      </PurchaseCompensationReceipt>
+    </form>
+  );
+}
+
 function RefundHistory({
   csrf,
   submission,
@@ -415,37 +479,12 @@ function RefundHistory({
           </div>
         </>
       ) : result.kind === 'detail' ? (
-        <div role="status" className="space-y-2 rounded-lg bg-surface-base p-3">
-          <h4 className="font-bold">بررسی خرید {selection && points(selection.number)}</h4>
-          {'evaluatedAt' in result && <EvaluationTime value={result.evaluatedAt} />}
-          <RefundStatus reversal={result.reversal} />
-          {'grants' in result ? (
-            <>
-              <p>امتیازهای اولیه در زمان ثبت پاداش، پیش از هرگونه کسر</p>
-              <ol className="divide-y divide-border">
-                {result.grants.map(({ points: amount, grantedAt }, index) => (
-                  <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
-                    <strong>{points(amount)} امتیاز</strong>
-                    <time dateTime={grantedAt}>{formatJalaliDateTime(grantedAt)}</time>
-                  </li>
-                ))}
-              </ol>
-            </>
-          ) : (
-            <>
-              <p>
-                برای این خرید {points(result.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته
-                شده و هنوز امتیازی ثبت نشده است.
-              </p>
-              <p>
-                {result.outstandingPoints === undefined
-                  ? 'مقدار امتیاز رزروشده نامشخص است.'
-                  : points(result.outstandingPoints) +
-                    ' امتیاز رزرو شده و در موجودی شما محاسبه نشده است.'}
-              </p>
-            </>
-          )}
-        </div>
+        <RefundDetail
+          result={result}
+          number={selection?.number}
+          csrf={csrf}
+          submission={submission}
+        />
       ) : (
         <p role="alert">
           {result.kind === 'REFUSED'
