@@ -201,6 +201,7 @@ const records = {
     {
       organizationId,
       id: 'intent-' + i,
+      walletId: 'wallet-' + i,
       simulated: true,
       amountMinor: paymentMinor.toString(),
       currency: 'IRR',
@@ -550,7 +551,7 @@ function assertNoPurchaseOrderDetails(output) {
 function assertNoPaymentDetails(output) {
   assert.doesNotMatch(
     output,
-    /intent-[01]|task-[01]|resolution-[01]|entry-[01]|account-[01]|journal-[01]|accountId|journalId|ORG-DRILL-|detached|USD|synthetic-journal|private synthetic|amountMinor|evidenceReference/,
+    /intent-[01]|wallet-[01]|task-[01]|resolution-[01]|entry-[01]|account-[01]|journal-[01]|walletId|accountId|journalId|ORG-DRILL-|detached|USD|synthetic-journal|private synthetic|amountMinor|evidenceReference/,
   );
   assert.ok(!output.includes(paymentMinor.toString()));
   for (const [, ...hashes] of transactions.rasta_economic)
@@ -629,20 +630,22 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-test('every unselected quotation needs its own tenant’s RFQ even without a purchase order', (t) => {
-  const check = TRANSACTION_CHECKS.get('rasta_procurement');
-  assert.ok(check);
-  const column = check.sql
+/** @param {string} sql @param {'quotation' | 'payment_intent'} table @returns {string} */
+function fixtureAggregate(sql, table) {
+  const column = sql
     .split(/,\s*(?=\(SELECT )/)
-    .find((part) => part.includes('FROM public.quotation t WHERE'));
+    .find((part) => part.includes('FROM public.' + table + ' t WHERE'));
   assert.ok(column);
   // Run the actual correlated check on synthetic IDs only. SQLite MIN over
   // EXISTS (0 or 1) is bool_and. Count rows in place of the PostgreSQL digest.
   const digest = `encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')`;
-  const expression = column
-    .replaceAll('public.', '')
-    .replace('bool_and(', 'min(')
-    .replace(digest, 'count(*)');
+  return column.replaceAll('public.', '').replace('bool_and(', 'min(').replace(digest, 'count(*)');
+}
+
+test('every unselected quotation needs its own tenant’s RFQ even without a purchase order', (t) => {
+  const check = TRANSACTION_CHECKS.get('rasta_procurement');
+  assert.ok(check);
+  const expression = fixtureAggregate(check.sql, 'quotation');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   const readback = db.prepare(`
@@ -699,7 +702,7 @@ async function economicCheck(source) {
   return check;
 }
 
-test('economic SQL checks every task, resolution and ledger leg before hashing tenant rows', async () => {
+test('economic SQL checks every intent, task, resolution and ledger leg before hashing tenant rows', async () => {
   const base = TRANSACTION_CHECKS.get('rasta_economic');
   assert.ok(base);
   for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
@@ -708,6 +711,8 @@ test('economic SQL checks every task, resolution and ledger leg before hashing t
     assert.deepEqual(
       Array.from(guards, ([, condition]) => condition),
       [
+        'SELECT 1 FROM public.wallet w ' +
+          'WHERE w.organization_id = t.organization_id AND w.id = t.wallet_id AND w.currency = t.currency',
         'SELECT 1 FROM public.payment_intent p ' +
           'WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id',
         'SELECT 1 FROM public.payment_reconciliation_task k ' +
@@ -719,6 +724,29 @@ test('economic SQL checks every task, resolution and ledger leg before hashing t
           'WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency',
       ],
     );
+  }
+});
+
+test('one broken wallet link invalidates all intent evidence for just that tenant', async (t) => {
+  const { sql } = await economicCheck(profile);
+  const expression = fixtureAggregate(sql, 'payment_intent');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const readback = db.prepare(`
+    WITH tenants(tenant) AS (VALUES ($a), ($b)),
+         wallet(organization_id, id, currency) AS (
+           VALUES ($a, 'wallet-0', 'IRR'), ($b, 'wallet-1', 'IRR'), ($a, 'other', 'USD')
+         ),
+         payment_intent(organization_id, wallet_id, currency) AS (
+           VALUES ($a, 'wallet-0', 'IRR'), ($a, $link, 'IRR'), ($b, 'wallet-1', 'IRR')
+         )
+    SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
+  /** @param {string} link */
+  const evidence = (link) =>
+    readback.all({ a: tenants[0], b: tenants[1], link }).map((row) => row.evidence);
+  assert.deepEqual(evidence('wallet-0'), [2, 1]);
+  for (const link of ['missing', 'wallet-1', 'other']) {
+    assert.deepEqual(evidence(link), [null, 1]);
   }
 });
 
@@ -1627,6 +1655,43 @@ test('shared journals require an existing header and each leg’s own tenant acc
   }
 });
 
+// Mirror the pinned payment columns without validating any foreign keys.
+/** @param {TestRow[]} tables @returns {string[]} */
+function rawPaymentDigests([intent, task, resolution]) {
+  const row = { ...intent };
+  delete row.wallet;
+  return fingerprints([[row, task, resolution]])[0].slice(1);
+}
+
+test('wallet mutations fail pre-boot and full rechecks with matching payment digests', async (t) => {
+  for (const source of [profile, rewarded]) {
+    const { restored, economicFile } = await offlineRestore(t, source);
+    const {
+      rows,
+      records: [a, b],
+    } = JSON.parse(readFileSync(economicFile, 'utf8'));
+    for (const [i, tables] of [a, b].entries()) {
+      assert.deepEqual(paymentFingerprints(tenants[i], tables), rawPaymentDigests(tables));
+    }
+    await restored.recheck('economic');
+    const { wallet } = a[0];
+    const pinned = rawPaymentDigests(a);
+    for (const changed of [
+      null,
+      { ...wallet, id: 'detached' },
+      { ...wallet, organizationId: b[0].organizationId },
+      { ...wallet, currency: 'USD' },
+    ]) {
+      const damaged = a.with(0, { ...a[0], wallet: changed });
+      assert.deepEqual(rawPaymentDigests(damaged), pinned);
+      assert.equal(paymentFingerprints(tenants[0], damaged)[0], null);
+      writeFileSync(economicFile, JSON.stringify({ rows, records: [damaged, b] }));
+      await assert.rejects(restored.recheck('economic'), reconciliationFailure);
+      await assert.rejects(restored.recheck(), reconciliationFailure);
+    }
+  }
+});
+
 test('offline recovery requires the tenant, task and intent to agree even with the ledger intact', async (t) => {
   for (const source of [profile, rewarded]) {
     const { restored, economicFile } = await offlineRestore(t, source);
@@ -1636,7 +1701,7 @@ test('offline recovery requires the tenant, task and intent to agree even with t
     } = JSON.parse(readFileSync(economicFile, 'utf8'));
     const [intent, task, resolution, ...rest] = a;
     const { organizationId } = intent;
-    const [intentHash, taskHash, resolutionHash] = fingerprints([a])[0].slice(1, 4);
+    const [intentHash, taskHash, resolutionHash] = rawPaymentDigests(a);
     assert.deepEqual(paymentFingerprints(organizationId, a), [
       intentHash,
       taskHash,
@@ -3388,6 +3453,7 @@ test('guarded snapshot CLI rejects payment evidence from the other tenant before
   const result = execute();
   const { report, operations } = result;
   const steps = verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
+  assert.match(steps, /wallet in the same organization and currency/);
   assert.match(steps, /same tenant, task and intent/);
   assert.match(steps, /Never patch restored rows or regenerate fingerprints/);
   assert.equal(report.cleanup.passed, true);
