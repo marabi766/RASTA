@@ -408,6 +408,29 @@ describe('fixture renewal issuance', () => {
     expect(simulate).not.toHaveBeenCalled();
   });
 
+  it('blocks a bound renewal when the policy start changes during the claim', async () => {
+    const { issue, insurance, policy, store, simulate, lookup, record } = setup();
+    const { assetId, renewalPolicyId, idempotencyKey } = command;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    const bound = { assetId, renewalPolicyId, idempotencyKey, ownershipBinding, selection };
+    const finish = jest.spyOn(store, 'finish');
+    const claim = store.claim.bind(store);
+    jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+      const token = await claim(request);
+      policy.validFrom = new Date('2027-03-02T00:00:00Z');
+      return token;
+    });
+    await expect(issue(bound)).rejects.toMatchObject({ status: 404 });
+    expect(finish).toHaveBeenCalledWith(expect.anything(), expect.anything(), {
+      status: 'UNVERIFIED',
+    });
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
   it('blocks a withdrawn offer between review and dispatch', async () => {
     const { issue, status, insurance, simulate, lookup } = setup();
     jest

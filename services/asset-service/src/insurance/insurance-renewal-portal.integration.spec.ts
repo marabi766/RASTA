@@ -292,6 +292,57 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     ]);
   });
 
+  it('requires a fresh renewal when only the source policy start changes', async () => {
+    const old = await review();
+    const reads = jest.spyOn(attempts, 'findFirst');
+    const amended = { ...selected, validFrom: new Date('2027-03-01T00:00:00.001Z') };
+    policies = [sibling, amended];
+
+    // Exercise the API directly so the portal's own source check cannot mask a stale review.
+    const rejected = await submit(old.binding, selected.id, randomUUID()).expect(404);
+    expectNotDisclosed(rejected.body, [
+      old.binding,
+      selected.policyNumber,
+      offer.premiumMinor,
+      amended.validFrom.toISOString(),
+    ]);
+    expect(reads).not.toHaveBeenCalled();
+    expectDispatches(0);
+
+    const fresh = await review();
+    expect(fresh.binding).not.toBe(old.binding);
+    const key = await expectIdempotentRenewal(fresh.confirmation, fresh.binding);
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(status(fresh.recoveryReference)).resolves.toEqual(simulated);
+    expect(posts[2]).toEqual({
+      key,
+      body: { ...submission(fresh.binding), operation: 'RENEWAL_STATUS' },
+      status: 200,
+    });
+    expect(replies[2]).toEqual(replies[0]);
+    await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual(
+      simulated,
+    );
+
+    // Restoring the original dates must not attach the amended policy's receipt to them.
+    policies = [sibling, selected];
+    await expect(status(fresh.recoveryReference)).resolves.toEqual({
+      kind: 'STATUS_TERMS_CHANGED',
+      confirmation: fresh.recoveryReference,
+    });
+    reads.mockClear();
+    const denied = await submit(fresh.binding, selected.id, key)
+      .send({ operation: 'RENEWAL_STATUS' })
+      .expect(404);
+    const { reference, receiptProof } = signedReceiptSchema.parse(replies[0]);
+    expectNotDisclosed(denied.body, [key, reference, receiptProof, fresh.binding]);
+    expect(reads).not.toHaveBeenCalled();
+    await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual({
+      kind: 'UNVERIFIED',
+    });
+    expectDispatches(1);
+  });
+
   it('requires a fresh signed renewal after a transfer away and back with identical terms', async () => {
     const old = await review();
     transferAwayAndBack();
