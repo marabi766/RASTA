@@ -16,6 +16,7 @@ import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { supplierDirectoryHref } from '../supplier-directory';
@@ -122,6 +123,12 @@ export default async function SupplierPage({
     fetchOwnPerformance(session, id, result),
     canReturn ? verifiedBuyerOrderHref(session, query, result.data) : undefined,
   ]);
+  const stock =
+    canReturn &&
+    query.fromStock !== undefined &&
+    (performance?.kind === 'OK' || canRetrySupplierRead(performance))
+      ? supplierStockReturn(session, query, result.data)
+      : undefined;
   const retryRecord = kind === 'valid' && scope !== undefined && canRetrySupplierRead(result);
   const comparison =
     (canReturn || retryRecord) &&
@@ -148,8 +155,9 @@ export default async function SupplierPage({
         { bindPath: true },
       )
     : undefined;
-  // Never reuse order or catalogue selections as supplier directory cursors.
+  // Never reuse stock, order or catalogue selections as supplier directory cursors.
   const directoryLink =
+    query.fromStock === undefined &&
     query.fromOrder === undefined &&
     (query.fromProduct === undefined ||
       query.status !== undefined ||
@@ -171,6 +179,11 @@ export default async function SupplierPage({
     >
       <PageHeader title="پرونده‌ی تأمین‌کننده" description="صلاحیت‌ها، وضعیت و تاریخچه‌ی تعلیق." />
       <div className="mt-2 flex flex-wrap gap-2">
+        {stock ? (
+          <ButtonLink href={stock.href} tone="quiet" referrerPolicy="no-referrer">
+            بازگشت به موجودی محصول
+          </ButtonLink>
+        ) : null}
         {orderHref ? (
           <ButtonLink href={orderHref} tone="quiet" referrerPolicy="no-referrer">
             بازگشت به سفارش خرید
@@ -197,7 +210,7 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
-          retry={{ id, context, origin: comparison ?? retryOrder }}
+          retry={{ id, context, origin: stock?.origin ?? comparison ?? retryOrder }}
           performance={performance}
           notice={readFlash(
             session,

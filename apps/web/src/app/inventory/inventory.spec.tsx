@@ -1562,70 +1562,283 @@ describe('seller offers from warehouse stock', () => {
       }
     }
 
-    it('opens the pinned seller’s panel without losing the signed stock selection or inventing a score', async () => {
-      const stockFocus = stockFocusFor(owner);
+    const balance = { ...ITEM, productId };
+    const returnLabel = 'بازگشت به موجودی محصول';
+    const unavailable = { status: 'UNAVAILABLE', reason: 'NO_ACTIVE_FORMULA' };
+    const measured = {
+      status: 'MEASURED',
+      score: '92.40',
+      formulaVersion: 2,
+      windowStart: '2026-01-01T00:00:00.000Z',
+      windowEnd: '2026-02-01T00:00:00.000Z',
+      calculatedAt: '2026-02-01T00:00:00.000Z',
+      eligibleSampleCount: 12,
+      coverageBp: 10000,
+      components: [
+        {
+          component: 'ON_TIME',
+          configuredWeightBp: 10000,
+          effectiveWeightBp: 10000,
+          componentScoreCentis: 9240,
+          sampleCount: 12,
+        },
+      ],
+    };
+
+    async function openStanding(stockFocus?: string): Promise<URL> {
       gateway.mockResolvedValueOnce({ data: directory, correlationId: 'directory' });
       render(
         await inventoryView(
           {
             ...filtered,
-            selection: selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])),
+            selection: selection(OK_WAREHOUSE, stock([balance])),
             query: { ...filtered.query, context: pageContext(owner), stockFocus },
           },
           owner,
         ),
       );
       const link = screen.getByRole<HTMLAnchorElement>('link', { name: label });
-      expect(link).toHaveAttribute(
-        'href',
-        `/suppliers/SUP_1?ctx=${pageContext(owner)}#supplier-performance`,
-      );
+      const target = new URL(link.href);
+      expect(target.pathname).toBe('/suppliers/SUP_1');
+      expect(target.hash).toBe('#supplier-performance');
+      expect([...target.searchParams.keys()].sort()).toEqual(['ctx', 'fromStock']);
+      expect(target.searchParams.get('ctx')).toBe(pageContext(owner));
+      const body = target.searchParams.get('fromStock')?.split('.')[0] ?? '';
+      expect(JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))).toEqual({
+        sealed: expect.any(String),
+        exp: expect.any(Number),
+      });
       expect(link).toHaveAttribute('target', '_blank');
       expect(link).toHaveAttribute('rel', 'noopener noreferrer');
       clickReadLink(link);
       expect(screen.getByRole('row', { name: new RegExp(productId) })).toBeVisible();
-      expect(screen.getByRole('link', { name: 'بازگشت به پیشنهاد انتخاب‌شده' })).toHaveAttribute(
-        'href',
-        `/marketplace/offers?stockFocus=${stockFocus}&ctx=${pageContext(owner)}`,
-      );
-      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
-      const target = new URL(link.href);
-      async function follow(active: WebSession): Promise<void> {
-        cleanup();
-        jest.mocked(currentSession).mockResolvedValueOnce(active);
-        const page = await SupplierPage({
-          params: Promise.resolve({ id: supplier.id }),
-          searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
-        });
-        render(<>{page.props.children}</>);
+      if (stockFocus) {
+        expect(target.href).not.toContain(stockFocus);
+        expect(screen.getByRole('link', { name: 'بازگشت به پیشنهاد انتخاب‌شده' })).toHaveAttribute(
+          'href',
+          `/marketplace/offers?stockFocus=${stockFocus}&ctx=${pageContext(owner)}`,
+        );
       }
-      await follow({ ...owner, organizationId: other });
-      expect(document.body.innerHTML).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه/);
-      expect(gateway).toHaveBeenCalledTimes(1);
-      gateway
-        .mockResolvedValueOnce({
-          data: { ...supplier, qualifications: [], suspensions: [] },
-          correlationId: 'record',
-        })
-        .mockResolvedValueOnce({
-          data: {
-            supplierId: supplier.id,
-            organizationId,
-            status: 'UNAVAILABLE',
-            reason: 'NO_ACTIVE_FORMULA',
-          },
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
+      return target;
+    }
+
+    async function followStanding(
+      target: URL,
+      active = owner,
+      overrides: Record<string, string | string[]> = {},
+    ): Promise<void> {
+      cleanup();
+      jest.mocked(currentSession).mockResolvedValueOnce(active);
+      const page = await SupplierPage({
+        params: Promise.resolve({ id: target.pathname.split('/').at(-1) ?? '' }),
+        searchParams: Promise.resolve({ ...Object.fromEntries(target.searchParams), ...overrides }),
+      });
+      render(<>{page.props.children}</>);
+    }
+
+    function mockStanding(
+      performance: Record<string, unknown> | Error = unavailable,
+      record = supplier,
+    ): void {
+      gateway.mockResolvedValueOnce({
+        data: { ...record, qualifications: [], suspensions: [] },
+        correlationId: 'record',
+      });
+      if (performance instanceof Error) gateway.mockRejectedValueOnce(performance);
+      else
+        gateway.mockResolvedValueOnce({
+          data: { supplierId: record.id, organizationId: record.organizationId, ...performance },
           correlationId: 'performance',
         });
-      await follow(owner);
-      const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
-      expect(panel.querySelector(target.hash)).toHaveTextContent('عملکرد تأمین‌کننده');
-      expect(panel).toHaveTextContent('هنوز فرمول امتیازدهی فعال نشده است.');
-      expect(panel).not.toHaveTextContent(/[۰-۹0-9]/);
-      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
-        lookup,
-        '/v1/suppliers/SUP_1',
-        '/v1/suppliers/SUP_1/performance',
+    }
+
+    async function returnToBalance(target: URL): Promise<void> {
+      cleanup();
+      const warehouse = { ...WAREHOUSE, organizationId };
+      const empty = { items: [], hasMore: false, nextCursor: null };
+      const responses = new Map<string, unknown>([
+        ['/v1/warehouses', { ...empty, items: [warehouse] }],
+        [`/v1/warehouses/${WAREHOUSE_ID}`, warehouse],
+        ['/v1/stock', { ...empty, items: [{ ...balance, organizationId }] }],
+        ['/v1/stock/movements', empty],
+        ['/v1/shipments', empty],
+        ['/v1/suppliers', directory],
       ]);
+      gateway.mockImplementation(async ({ path }) => {
+        const { pathname } = new URL(path, 'http://gateway.test');
+        return { data: responses.get(pathname), correlationId: 'return' };
+      });
+      jest.mocked(currentSession).mockResolvedValueOnce(owner);
+      const page = await InventoryPage({
+        searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      });
+      const { children } = page.props as {
+        children: [
+          React.ReactNode,
+          React.ReactElement<{ children: React.ReactElement<InventoryScreenProps> }>,
+        ];
+      };
+      const inventory = children[1].props.children;
+      expect(inventory.type).toBe(InventoryScreen);
+      render(await inventoryView(inventory.props, owner));
+      const row = screen.getByRole('row', { name: new RegExp(productId) });
+      expect(document.querySelector(target.hash)).toBe(row);
+      expect(row).toHaveAttribute('tabindex', '-1');
+      const read = gateway.mock.calls.find(([{ path }]) => path.startsWith('/v1/stock?'));
+      expect(read?.[0].path).toContain(`warehouseId=${WAREHOUSE_ID}&productId=${productId}`);
+    }
+
+    it.each([measured, unavailable])(
+      'returns from $status performance to the filtered balance and its original offer',
+      async (performance) => {
+        const stockFocus = stockFocusFor(owner);
+        const target = await openStanding(stockFocus);
+        mockStanding(performance);
+        await followStanding(target);
+        const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+        expect(panel.querySelector(target.hash)).toHaveTextContent('عملکرد تأمین‌کننده');
+        if (performance.status === 'MEASURED') expect(panel).toHaveTextContent('۹۲٫۴۰');
+        else {
+          expect(panel).toHaveTextContent('هنوز فرمول امتیازدهی فعال نشده است.');
+          expect(panel).not.toHaveTextContent(/[۰-۹0-9]/);
+        }
+        expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+          lookup,
+          '/v1/suppliers/SUP_1',
+          '/v1/suppliers/SUP_1/performance',
+        ]);
+        const back = screen.getByRole<HTMLAnchorElement>('link', { name: returnLabel });
+        expect(back).toHaveAttribute(
+          'href',
+          `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&stockFocus=${stockFocus}&ctx=${pageContext(owner)}#stock-row-${ITEM.id}`,
+        );
+        clickReadLink(back);
+        await returnToBalance(new URL(back.href));
+        expect(screen.getByRole('link', { name: 'بازگشت به پیشنهاد انتخاب‌شده' })).toHaveAttribute(
+          'href',
+          `/marketplace/offers?stockFocus=${stockFocus}&ctx=${pageContext(owner)}`,
+        );
+        expectScopedReads(owner);
+      },
+    );
+
+    it('retains the verified balance across a temporary performance outage', async () => {
+      const target = await openStanding();
+      mockStanding(new GatewayRequestError(503, 'unavailable'));
+      await followStanding(target);
+      const retry = screen.getByRole<HTMLAnchorElement>('link', {
+        name: 'تلاش دوباره برای دریافت عملکرد',
+      });
+      const next = new URL(retry.href);
+      expect(next.search).toBe(target.search);
+      clickReadLink(retry);
+      mockStanding();
+      await followStanding(next);
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+        'href',
+        `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&ctx=${pageContext(owner)}#stock-row-${ITEM.id}`,
+      );
+      expectScopedReads(owner);
+    });
+
+    it('does not carry a stock origin across organization, login or role changes', async () => {
+      const target = await openStanding(stockFocusFor(owner));
+      await followStanding(target, { ...owner, organizationId: other });
+      expect(document.body.innerHTML).not.toMatch(
+        /supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه|fromStock|stock-row-/,
+      );
+      expect(gateway).toHaveBeenCalledTimes(1);
+      for (const active of [
+        { ...owner, csrfToken: 'different-test-login' },
+        { ...owner, accessToken: actingAccessToken(organizationId, ['SUPPLIER']) },
+      ]) {
+        mockStanding();
+        await followStanding(target, active);
+        expect(screen.queryByRole('link', { name: returnLabel })).toBeNull();
+        expect(document.body.innerHTML).not.toContain('fromStock');
+      }
+    });
+
+    it('rejects a different supplier in the same organization', async () => {
+      const target = await openStanding();
+      target.pathname = '/suppliers/SUP_2';
+      mockStanding(unavailable, { ...supplier, id: 'SUP_2' });
+      await followStanding(target);
+      expect(screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeVisible();
+      expect(screen.queryByRole('link', { name: returnLabel })).toBeNull();
+      expectScopedReads(owner);
+    });
+
+    it.each([
+      { ...unavailable, organizationId: other },
+      { ...measured, supplierId: 'SUP_2' },
+      new GatewayRequestError(403, 'denied'),
+    ])('omits the stock link for unauthorized or mismatched performance %#', async (result) => {
+      const target = await openStanding();
+      mockStanding(result);
+      await followStanding(target);
+      expect(screen.queryByRole('link', { name: returnLabel })).toBeNull();
+      expect(document.body.innerHTML).not.toMatch(/fromStock|stock-row-|۹۲٫۴۰/);
+      expectScopedReads(owner);
+    });
+
+    it('drops invalid, repeated and mixed origins from the return and the retry', async () => {
+      const target = await openStanding();
+      const token = target.searchParams.get('fromStock') ?? '';
+      const invalid: Record<string, string | string[]>[] = [
+        { fromStock: token + 'x' },
+        { fromStock: [token, token] },
+        { fromOrder: token },
+        { fromProduct: productId },
+        { warehouse: WAREHOUSE_ID },
+      ];
+      for (const params of invalid) {
+        mockStanding(new GatewayRequestError(503, 'unavailable'));
+        await followStanding(target, owner, params);
+        expect(screen.queryByRole('link', { name: returnLabel })).toBeNull();
+        expect(document.body.innerHTML).not.toContain(token);
+      }
+      expectScopedReads(owner);
+    });
+
+    it.each(['/inventory', '/suppliers', '/marketplace/offers'])(
+      'hides the return when %s has been disabled',
+      async (disabled) => {
+        const target = await openStanding(stockFocusFor(owner));
+        await jest.mocked(provincePageEnabled).withImplementation(
+          (path) => path !== disabled,
+          async () => {
+            mockStanding();
+            await followStanding(target);
+            expect(screen.queryByRole('link', { name: returnLabel })).toBeNull();
+            expect(document.body.innerHTML).not.toContain('fromStock');
+            expectScopedReads(owner);
+          },
+        );
+      },
+    );
+
+    it.each([
+      stock([]),
+      stock([ITEM]),
+      stock([{ ...balance, warehouseId: 'WHS_OTHER' }]),
+      stock([{ ...balance, id: 'unsafe#fragment' }]),
+      stock([balance], 'SKI_MORE'),
+      stock([balance, { ...balance, id: 'SKI_2' }]),
+    ])('does not bind an unconfirmed balance to the supplier link %#', async (items) => {
+      gateway.mockResolvedValueOnce({ data: directory, correlationId: 'directory' });
+      render(
+        await inventoryView(
+          {
+            ...filtered,
+            selection: selection(OK_WAREHOUSE, items),
+            query: { ...filtered.query, context: pageContext(owner) },
+          },
+          owner,
+        ),
+      );
+      expect(document.body.innerHTML).not.toContain('fromStock');
       expectScopedReads(owner);
     });
 
@@ -1633,6 +1846,10 @@ describe('seller offers from warehouse stock', () => {
       gateway.mockResolvedValueOnce({ data: directory, correlationId: 'directory' });
       render(await inventoryView(selected, owner));
       expect(screen.getAllByRole('link', { name: label })).toHaveLength(1);
+      expect(screen.getByRole('link', { name: label })).toHaveAttribute(
+        'href',
+        `/suppliers/SUP_1?ctx=${pageContext(owner)}#supplier-performance`,
+      );
       expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
       expectScopedReads(owner);
     });
