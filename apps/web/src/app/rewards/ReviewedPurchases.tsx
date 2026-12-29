@@ -17,10 +17,15 @@ import {
   type PurchaseReversalsActionResult,
 } from './actions';
 import { GrantFacts } from './GrantFacts';
-import { PointTotals } from './PurchaseLookup';
+import {
+  PointTotals,
+  readReversalReceipt,
+  ReversalReceiptResult,
+  type ReversalReceipt,
+} from './PurchaseLookup';
 import { points } from './PurchasePointsOverview';
 
-type LookupState = Lookup | { kind: 'loading' } | null;
+type LookupState = Lookup | ReversalReceipt | { kind: 'loading'; byReceipt: boolean } | null;
 const lookupMessages = {
   invalid: 'شناسهٔ کامل برگشت تسویه را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
   missing: 'برای این شناسه در خریدهای شما برگشت تأییدشده‌ای پیدا نشد.',
@@ -31,7 +36,7 @@ const lookupMessages = {
 function lookupLabel(result: LookupState): string {
   switch (result?.kind) {
     case 'loading':
-      return 'در حال بررسی…';
+      return result.byReceipt ? 'بررسی امتیاز خرید با شناسهٔ برگشت' : 'در حال بررسی…';
     case 'unavailable':
       return 'تلاش دوباره برای بررسی برگشت';
     case 'pending':
@@ -41,6 +46,14 @@ function lookupLabel(result: LookupState): string {
     default:
       return 'بررسی امتیاز خرید با شناسهٔ برگشت';
   }
+}
+
+function receiptLabel(result: LookupState): string {
+  if (result?.kind === 'loading' && result.byReceipt) return 'در حال بررسی رسید…';
+  if (result?.kind !== 'receipt') return 'بررسی رسید کسر امتیاز با شناسهٔ برگشت';
+  return result.result.kind === 'more'
+    ? 'ادامهٔ بررسی رسید کسر امتیاز'
+    : 'بررسی دوبارهٔ رسید کسر امتیاز';
 }
 
 export function AppliedReversal({
@@ -284,32 +297,38 @@ export function ReversalResults({
 export function PurchaseReversalLookup({
   csrf,
   submission,
+  receipts = false,
 }: {
   csrf: string;
   submission: string;
+  receipts?: boolean;
 }): React.JSX.Element {
   const [result, setResult] = useState<LookupState>(null);
   const reference = useRef<HTMLInputElement>(null);
   const busy = result?.kind === 'loading';
+  const evidence = result?.kind === 'receipt' ? result.result : result;
+  const denied =
+    evidence?.kind === 'forbidden' ||
+    (evidence?.kind === 'REFUSED' && evidence.reason !== 'SESSION_UNAVAILABLE');
+  const invalidReceipt = result?.kind === 'receipt' && result.result.kind === 'invalid';
 
   // The signed form can become stale in another tab before the page remounts.
   useEffect(() => {
-    if (
-      reference.current &&
-      (result?.kind === 'forbidden' ||
-        (result?.kind === 'REFUSED' && result.reason !== 'SESSION_UNAVAILABLE'))
-    ) {
-      reference.current.value = '';
-    }
-  }, [result]);
+    if (reference.current && denied) reference.current.value = '';
+  }, [denied]);
 
-  async function lookup(form: HTMLFormElement): Promise<void> {
+  async function lookup(form: HTMLFormElement, byReceipt = false): Promise<void> {
     if (busy) return;
-    const request = { kind: 'loading' } as const;
+    const request = { kind: 'loading', byReceipt } as const;
     setResult(request);
-    let response: Lookup;
+    let response: Lookup | ReversalReceipt;
     try {
-      response = await submitPurchaseReversalLookup(new FormData(form));
+      response = byReceipt
+        ? await readReversalReceipt(
+            new FormData(form),
+            result?.kind === 'receipt' ? result.handle : undefined,
+          )
+        : await submitPurchaseReversalLookup(new FormData(form));
     } catch (error) {
       unstable_rethrow(error);
       response = { kind: 'unavailable' };
@@ -338,8 +357,9 @@ export function PurchaseReversalLookup({
       <p className="text-sm text-content-muted" id="reversal-hint">
         شناسهٔ کامل برگشت تسویه را وارد کنید. وضعیت برگشت را حتی پیش از ثبت امتیاز خرید می‌توانید
         بررسی کنید.
+        {receipts && ' برای بررسی رسید آزمایشی کسر کامل امتیاز، شناسهٔ سفارش لازم نیست.'}
       </p>
-      <div className="flex flex-col gap-2 sm:flex-row">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
         <input
           ref={reference}
           id="reversalId"
@@ -357,18 +377,36 @@ export function PurchaseReversalLookup({
         <Button type="submit" disabled={busy}>
           {lookupLabel(result)}
         </Button>
+        {receipts && !denied && !invalidReceipt && (
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={busy}
+            onClick={(event) => {
+              const form = event.currentTarget.form;
+              if (form?.reportValidity()) void lookup(form, true);
+            }}
+          >
+            {receiptLabel(result)}
+          </Button>
+        )}
         <Button type="reset" tone="quiet">
           پاک کردن شناسه و نتیجه
         </Button>
       </div>
-      {result && result.kind !== 'loading' && (
-        <ReversalResults
-          source={result}
-          csrf={csrf}
-          submission={submission}
-          onDenied={(failure) => setResult((current) => (current === result ? failure : current))}
-        />
-      )}
+      {result?.kind === 'receipt'
+        ? receipts && <ReversalReceiptResult {...result} />
+        : result &&
+          result.kind !== 'loading' && (
+            <ReversalResults
+              source={result}
+              csrf={csrf}
+              submission={submission}
+              onDenied={(failure) =>
+                setResult((current) => (current === result ? failure : current))
+              }
+            />
+          )}
     </form>
   );
 }

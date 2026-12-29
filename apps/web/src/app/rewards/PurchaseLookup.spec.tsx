@@ -7,6 +7,7 @@ import type {
 } from '@/server/rewards';
 import { findPurchasePoints, submitPurchaseReceipt } from './actions';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
+import { PurchaseReversalLookup } from './ReviewedPurchases';
 
 jest.mock('./actions', () => ({ findPurchasePoints: jest.fn(), submitPurchaseReceipt: jest.fn() }));
 
@@ -183,6 +184,121 @@ describe('compensation receipt for a reversed purchase', () => {
     receiptRef: 'c'.repeat(64),
     recheckRef: 'private-recheck',
   } as const;
+
+  describe('by settlement reversal', () => {
+    const reversalId = 'SRV_' + '2'.repeat(26);
+    const receiptButton = 'بررسی رسید کسر امتیاز با شناسهٔ برگشت';
+
+    function inspectReversal(): HTMLInputElement {
+      render(<PurchaseReversalLookup csrf={csrf} submission={submission} receipts />);
+      const input = screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ برگشت تسویه' });
+      fireEvent.change(input, { target: { value: reversalId } });
+      fireEvent.click(screen.getByRole('button', { name: receiptButton }));
+      return input;
+    }
+
+    it('recovers late evidence by reversal alone, then keeps the private handle across outages', async () => {
+      readReceipt
+        .mockResolvedValueOnce({ kind: 'missing' })
+        .mockResolvedValueOnce(confirmed)
+        .mockRejectedValueOnce(new Error('private-error'))
+        .mockResolvedValueOnce(confirmed);
+      const input = inspectReversal();
+      expect(input.form).toHaveAttribute('dir', 'rtl');
+      await screen.findByText(/رسید تأییدشده‌ای پیدا نشد/);
+      const retry = screen.getByRole('button', { name: retryLabel });
+      fireEvent.click(retry);
+      expect(await screen.findByText(confirmed.receiptRef)).toHaveAttribute('dir', 'ltr');
+      expect(input.form).toHaveTextContent('کسر کامل امتیازهای خرید');
+      expect(input.form).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+      fireEvent.click(retry);
+      expect(await screen.findByRole('alert')).toHaveTextContent(/تطبیق رسید/);
+      expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+      expect(document.body.innerHTML).not.toContain('private-error');
+      fireEvent.click(retry);
+      await screen.findByText(confirmed.receiptRef);
+      const proofs = { [CSRF_FIELD]: csrf, [SUBMISSION_FIELD]: submission };
+      const initial = { ...proofs, reversalId };
+      const pinned = { ...proofs, receiptHandle: confirmed.recheckRef };
+      expect(readReceipt.mock.calls.map(([form]) => Object.fromEntries(form))).toEqual([
+        initial,
+        initial,
+        pinned,
+        pinned,
+      ]);
+      expect(document.body.innerHTML).not.toContain(confirmed.recheckRef);
+      expect(window.location.href).not.toContain(reversalId);
+      expect(window.location.href).not.toContain(confirmed.recheckRef);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('continues a partial search privately and retries the same position after session unavailability', async () => {
+      const position = 'private-position';
+      readReceipt
+        .mockResolvedValueOnce({ kind: 'more', recheckRef: position })
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+        .mockResolvedValueOnce(confirmed);
+      inspectReversal();
+      const next = await screen.findByRole('button', { name: 'ادامهٔ بررسی رسید کسر امتیاز' });
+      expect(screen.getByRole('status')).toHaveTextContent('هنوز همهٔ خریدهای شما بررسی نشده‌اند');
+      expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+      expect(document.body.innerHTML).not.toContain(position);
+      fireEvent.click(next);
+      await screen.findByRole('alert');
+      fireEvent.click(screen.getByRole('button', { name: retryLabel }));
+      await screen.findByText(confirmed.receiptRef);
+      const resume = {
+        [CSRF_FIELD]: csrf,
+        [SUBMISSION_FIELD]: submission,
+        receiptHandle: position,
+      };
+      expect(readReceipt.mock.calls.slice(1).map(([form]) => Object.fromEntries(form))).toEqual([
+        resume,
+        resume,
+      ]);
+    });
+
+    it.each(['edit', 'reset'])(
+      'blocks duplicate reads and discards a late result after %s',
+      async (change) => {
+        let finish!: (value: typeof confirmed) => void;
+        readReceipt.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+        const input = inspectReversal();
+        const pending = screen.getByRole('button', { name: /در حال بررسی رسید/ });
+        expect(pending).toBeDisabled();
+        fireEvent.click(pending);
+        expect(readReceipt).toHaveBeenCalledTimes(1);
+        if (change === 'edit') fireEvent.change(input, { target: { value: reversalId + '3' } });
+        else fireEvent.reset(input.form!);
+        await act(async () => {
+          finish(confirmed);
+        });
+        expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+        expect(screen.queryByRole('button', { name: retryLabel })).toBeNull();
+        expect(screen.getByRole('button', { name: receiptButton })).toBeEnabled();
+      },
+    );
+
+    it.each([
+      { kind: 'forbidden' },
+      { kind: 'REFUSED', reason: 'NO_SESSION' },
+      { kind: 'invalid' },
+    ] as const)('retires the pinned receipt on $kind', async (failure) => {
+      readReceipt.mockResolvedValueOnce(confirmed).mockResolvedValueOnce(failure);
+      const input = inspectReversal();
+      await screen.findByText(confirmed.receiptRef);
+      fireEvent.click(screen.getByRole('button', { name: retryLabel }));
+      await screen.findByRole('alert');
+      expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+      expect(screen.queryByRole('button', { name: retryLabel })).toBeNull();
+      expect(screen.queryByRole('button', { name: receiptButton })).toBeNull();
+      if (failure.kind !== 'invalid') expect(input).toHaveValue('');
+    });
+  });
 
   async function openReceipt(): Promise<void> {
     const button = await screen.findByRole('button', { name: openLabel });

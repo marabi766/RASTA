@@ -1464,6 +1464,7 @@ export default async function RewardsPage({
         key={'reversal-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
+        receipts={statements}
       />
       <PurchaseReversalLookups
         key={'reversals-' + lookupSubmission}

@@ -46,13 +46,37 @@ type ReceiptView = {
   result?: PurchaseReceiptActionResult | { kind: 'loading' };
 };
 
+export const receiptSearchMessage =
+  'هنوز همهٔ خریدهای شما بررسی نشده‌اند. برای تطبیق رسید، بررسی را ادامه دهید.';
 const receiptMessages = {
   loading: 'در حال بررسی رسید کسر امتیاز…',
+  more: receiptSearchMessage,
   missing: 'برای این خرید رسید تأییدشده‌ای پیدا نشد. کمی بعد دوباره بررسی کنید.',
   unavailable: 'تطبیق رسید با ریز پاداش‌های این خرید ممکن نشد. دوباره تلاش کنید.',
   invalid: 'مهلت بررسی یا اعتبار درخواست پایان یافته است. ریز پاداش‌ها را دوباره بگیرید.',
   forbidden: 'دسترسی به رسید این خرید تأیید نشد. صفحه را دوباره باز کنید.',
 };
+
+export function ReceiptConfirmation({
+  receiptRef,
+  children,
+}: {
+  receiptRef: string;
+  children: React.ReactNode;
+}): React.JSX.Element {
+  return (
+    <div role="status" className="space-y-1 rounded-md border border-border p-3">
+      <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
+      {children}
+      <p className="text-sm">
+        شناسهٔ رسید{' '}
+        <bdi dir="ltr" className="select-all break-all font-mono">
+          {receiptRef}
+        </bdi>
+      </p>
+    </div>
+  );
+}
 
 export function PurchaseCompensationReceipt({
   reference,
@@ -84,7 +108,7 @@ export function PurchaseCompensationReceipt({
     }
     setView((current) =>
       current === request
-        ? { handle: response.kind === 'confirmed' ? response.recheckRef : handle, result: response }
+        ? { handle: 'recheckRef' in response ? response.recheckRef : handle, result: response }
         : current,
     );
   }
@@ -93,18 +117,13 @@ export function PurchaseCompensationReceipt({
     <section aria-label="بررسی رسید کسر امتیاز خرید" className="space-y-3">
       {!blocked && children}
       {result?.kind === 'confirmed' ? (
-        <div role="status" className="space-y-1 rounded-md border border-border p-3">
-          <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
+        <ReceiptConfirmation receiptRef={result.receiptRef}>
           <p>جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.</p>
-          <p className="text-sm">
-            شناسهٔ رسید{' '}
-            <bdi dir="ltr" className="select-all break-all font-mono">
-              {result.receiptRef}
-            </bdi>
-          </p>
-        </div>
+        </ReceiptConfirmation>
       ) : result ? (
-        <p role={loading || result.kind === 'missing' ? 'status' : 'alert'}>
+        <p
+          role={loading || result.kind === 'missing' || result.kind === 'more' ? 'status' : 'alert'}
+        >
           {result.kind === 'REFUSED'
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : receiptMessages[result.kind]}

@@ -123,6 +123,7 @@ const owner = { organizationId: admin.organizationId, userId: 'USR-A' };
 const statementLabel = 'صورت‌حساب امتیاز آزمایشی';
 const outcomeLabel = 'نتیجهٔ آزمایشی خرید';
 const breakdownLabel = 'ریز پاداش‌های آزمایشی';
+const reversalReceiptLabel = 'بررسی رسید کسر امتیاز با شناسهٔ برگشت';
 const reversalId = 'SRV_' + '2'.repeat(26);
 
 function reversalForm(session = member(), reference = reversalId): FormData {
@@ -193,6 +194,9 @@ async function purchasesPage(): Promise<string> {
     false,
   );
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase/outcome'))).toBe(false);
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/compensation-receipt'))).toBe(
+    false,
+  );
   gateway.mockReset();
   return html;
 }
@@ -203,6 +207,7 @@ it('keeps ordinary admin lookup usable without a fixture and refuses forged stat
   expect(html).not.toContain(statementLabel);
   expect(html).not.toContain(outcomeLabel);
   expect(html).not.toContain(breakdownLabel);
+  expect(html).not.toContain(reversalReceiptLabel);
   const forged = submission(admin);
   forged.set('fixture', 'true');
   await expect(findPurchasePoints(forged, 'statement')).resolves.toEqual({ kind: 'forbidden' });
@@ -223,6 +228,7 @@ it('offers the fixture to an authorized admin and rechecks availability on submi
   expect(html).toContain(statementLabel);
   expect(html).toContain(outcomeLabel);
   expect(html).toContain(breakdownLabel);
+  expect(html).toContain(reversalReceiptLabel);
   gateway.mockResolvedValueOnce(Response.json(fixture));
   await expect(findPurchasePoints(submission(admin), 'statement')).resolves.toEqual({
     kind: 'found',
@@ -658,9 +664,16 @@ describe('personal purchase compensation receipts', () => {
   const evidence = { ...settled, receiptRef, status: 'COMPENSATED' };
   const receipt = { ...evidence, lines: [large, firstLine] };
   const outcome = { ...evidence, eligible: true, grantCount: 2 };
+  const history = { items: [{ orderId, outcome }] };
+  const statement = { ...settled, lines: [firstLine, large] };
+  const pageSize = 100;
+  const windowSize = 10 * pageSize;
+  const otherOrders = Array.from({ length: windowSize + 1 }, (_, index) => ({
+    orderId: 'ORD_' + String(index).padStart(26, '0'),
+    outcome: { status: 'NO_ELIGIBLE_RULE', eligible: false, addedPoints: '0' },
+  }));
 
   async function openReceipt(): Promise<string> {
-    const statement = { ...settled, lines: [firstLine, large] };
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement }));
     const result = await findPurchasePoints(submission(), 'breakdown');
     if (result.kind !== 'found' || !result.receiptHandle)
@@ -687,6 +700,228 @@ describe('personal purchase compensation receipts', () => {
   function respond(value: Record<string, unknown>): void {
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...value }));
   }
+
+  it('recovers a late offset from a reversal alone, then privately rechecks that settlement without posting', async () => {
+    const form = reversalForm();
+    respond({ receipt: null });
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'missing' });
+    const items = otherOrders.slice(0, pageSize);
+    const cursor = items.at(-1)!.orderId;
+    respond({ receipt });
+    respond({ items, nextCursor: cursor });
+    respond(history);
+    respond({ statement });
+    respond({ outcome });
+    const result = await submitPurchaseReceipt(form);
+    expect(result).toEqual({ kind: 'confirmed', receiptRef, recheckRef: expect.any(String) });
+    if (result.kind !== 'confirmed') throw new Error('Missing receipt');
+    for (const value of [
+      orderId,
+      reversalId,
+      firstLine.lineRef,
+      large.lineRef,
+      receiptRef,
+      'ORG-A',
+      'USR-A',
+    ])
+      expect(result.recheckRef).not.toContain(value);
+
+    const recheck = formFor(result.recheckRef);
+    respond({ receipt: { ...receipt, receiptRef: foreignRef } });
+    await expect(submitPurchaseReceipt(recheck)).resolves.toEqual({ kind: 'unavailable' });
+    respond({ receipt });
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    await expect(submitPurchaseReceipt(recheck)).resolves.toEqual({ kind: 'unavailable' });
+    respond({ receipt });
+    respond({ statement });
+    respond({ outcome });
+    await expect(submitPurchaseReceipt(recheck)).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+
+    const read = ['compensation-receipt', { reversalId }];
+    const lines = ['breakdown', { orderId, includeLineRefs: true }];
+    const order = ['outcome', { orderId }];
+    expect(
+      gateway.mock.calls.map(([url, init]) => {
+        expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+        expect(headers.get('x-organization-id')).toBe(member().organizationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+        return [
+          String(url).replace('http://gateway.test:3000/v1/rewards/me/purchase/', ''),
+          JSON.parse(String(init?.body)),
+        ];
+      }),
+    ).toEqual([
+      read,
+      read,
+      ['outcomes', { limit: 100 }],
+      ['outcomes', { limit: 100, cursor }],
+      lines,
+      order,
+      read,
+      read,
+      lines,
+      read,
+      lines,
+      order,
+    ]);
+  });
+
+  async function continueSearch(earlyMatch: boolean): Promise<string> {
+    respond({ receipt });
+    const orders = earlyMatch ? [...history.items, ...otherOrders.slice(1)] : otherOrders;
+    for (let start = 0; start < windowSize; start += pageSize) {
+      const items = orders.slice(start, start + pageSize);
+      respond({ items, nextCursor: items.at(-1)!.orderId });
+    }
+    const result = await submitPurchaseReceipt(reversalForm());
+    expect(result).toEqual({ kind: 'more', recheckRef: expect.any(String) });
+    if (result.kind !== 'more') throw new Error('Expected private continuation');
+    expect(gateway).toHaveBeenCalledTimes(1 + windowSize / pageSize);
+    for (const value of [receiptRef, orderId, reversalId, otherOrders[windowSize - 1]!.orderId])
+      expect(result.recheckRef).not.toContain(value);
+    return result.recheckRef;
+  }
+
+  it('resumes a long history at the sealed position for the same owner and settlement only', async () => {
+    const handle = await continueSearch(false);
+    const foreign = member('ORG-B');
+    jest.mocked(currentSession).mockResolvedValueOnce(foreign);
+    await expect(submitPurchaseReceipt(formFor(handle, foreign))).resolves.toEqual({
+      kind: 'invalid',
+    });
+    await expect(submitPurchaseReceipt(formFor(handle + 'x'))).resolves.toEqual({
+      kind: 'invalid',
+    });
+    expect(gateway).toHaveBeenCalledTimes(1 + windowSize / pageSize);
+    respond({ receipt: { ...receipt, receiptRef: foreignRef } });
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind: 'unavailable' });
+    [{ receipt }, history, { statement }, { outcome }].forEach(respond);
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+    expect(gateway.mock.calls.slice(-4).map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { reversalId },
+      { limit: pageSize, cursor: otherOrders[windowSize - 1]!.orderId },
+      { orderId, includeLineRefs: true },
+      { orderId },
+    ]);
+  });
+
+  it('withholds an early candidate until a complete, unambiguous history and fresh checks', async () => {
+    const form = formFor(await continueSearch(true));
+    for (const items of [
+      [],
+      [otherOrders[windowSize - 1]],
+      history.items,
+      [{ orderId: otherOrders[windowSize]!.orderId, outcome }],
+    ]) {
+      respond({ receipt });
+      respond({ items });
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+    }
+    [{ receipt }, { items: otherOrders.slice(windowSize) }, { statement }, { outcome }].forEach(
+      respond,
+    );
+    await expect(submitPurchaseReceipt(form)).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+  });
+
+  it.each([
+    [{ receipt: { ...receipt, organizationId: 'ORG-B' } }],
+    [{ receipt }, { items: [] }],
+    [{ receipt }, { items: [{ orderId, outcome: { ...outcome, receiptRef: foreignRef } }] }],
+    [{ receipt }, { items: [{ orderId, outcome: { ...outcome, grantCount: 1 } }] }],
+    [{ receipt }, { items: [...history.items, { orderId: 'ORD_' + '2'.repeat(26), outcome }] }],
+    [{ receipt }, { ...history, nextCursor: orderId }, history],
+    [{ receipt }, history, { statement: null }],
+    [
+      { receipt },
+      history,
+      {
+        statement: {
+          ...statement,
+          lines: [
+            { ...large, lineRef: firstLine.lineRef },
+            { ...firstLine, lineRef: large.lineRef },
+          ],
+        },
+      },
+    ],
+    [{ receipt }, history, { statement }, { outcome: null }],
+    [{ receipt }, history, { statement }, { outcome: { ...outcome, receiptRef: foreignRef } }],
+  ])(
+    'withholds incomplete, duplicate, foreign or mismatched reversal evidence %#',
+    async (...responses) => {
+      responses.forEach(respond);
+      await expect(submitPurchaseReceipt(reversalForm())).resolves.toEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(responses.length);
+    },
+  );
+
+  it.each([0, 1, 2, 3])(
+    'stops immediately on role loss at reversal evidence read %i',
+    async (index) => {
+      [{ receipt }, history, { statement }].slice(0, index).forEach(respond);
+      gateway.mockResolvedValueOnce(
+        Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+      );
+      await expect(submitPurchaseReceipt(reversalForm())).resolves.toEqual({ kind: 'forbidden' });
+      expect(gateway).toHaveBeenCalledTimes(index + 1);
+    },
+  );
+
+  it('requires a single exact reference, both proofs and the current owner on a reversal or recheck', async () => {
+    for (const field of [
+      'reversalId',
+      'receiptHandle',
+      'orderId',
+      'organizationId',
+      'userId',
+      'lineRef',
+    ]) {
+      const form = reversalForm();
+      form.append(field, reversalId);
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'invalid' });
+    }
+    await expect(submitPurchaseReceipt(reversalForm(member(), orderId))).resolves.toEqual({
+      kind: 'invalid',
+    });
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+      const form = reversalForm();
+      form.set(field, 'forged');
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    const auditor = member('ORG-A', ['AUDITOR']);
+    jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+    await expect(submitPurchaseReceipt(reversalForm(auditor))).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    [{ receipt }, history, { statement }, { outcome }].forEach(respond);
+    const result = await submitPurchaseReceipt(reversalForm());
+    if (result.kind !== 'confirmed') throw new Error('Missing receipt');
+    for (const session of [member('ORG-B'), { ...member(), issuedAt: member().issuedAt + 1 }]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      await expect(submitPurchaseReceipt(formFor(result.recheckRef, session))).resolves.toEqual({
+        kind: 'invalid',
+      });
+    }
+    jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+    await expect(submitPurchaseReceipt(formFor(result.recheckRef, auditor))).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'false';
+    await expect(submitPurchaseReceipt(reversalForm())).resolves.toEqual({ kind: 'forbidden' });
+    expect(gateway).toHaveBeenCalledTimes(4);
+  });
 
   it('confirms reordered lines exactly and binds subsequent checks to the same reversal using only private reads', async () => {
     const handle = await openReceipt();
