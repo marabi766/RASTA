@@ -1,13 +1,19 @@
 'use server';
 
+import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
 import { readShipmentOrder } from '@/app/orders/[id]/OrderDetailScreen';
-import { FLASH_PARAM, REPLAY_FIELD } from '@/lib/form-fields';
+import { CSRF_FIELD, FLASH_PARAM, REPLAY_FIELD } from '@/lib/form-fields';
+import { toLatinDigits } from '@/lib/format';
 import {
   CONSIGNEE_FIELD,
   CONSIGNEE_PATTERN,
+  INVENTORY_FORM_MESSAGES,
   ORDER_FIELD,
+  QUANTITY_FIELD,
+  STOCK_ITEM_ID_PATTERN,
   hasFields,
   inventoryFormValues,
   parseInventoryForm,
@@ -17,6 +23,7 @@ import {
   type InventoryFormValues,
   type InventoryScope,
 } from '@/lib/inventory-commands';
+import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
@@ -24,14 +31,31 @@ import { mintFlash } from '@/server/flash';
 import { pageHref } from '@/server/page-context';
 import { verifyInventoryStamp, type VerifiedInventoryStamp } from '@/server/inventory-replay';
 import {
+  inventoryCallerOf,
   inventoryRequestOf,
   issueInventoryCommand,
+  mayOperateInventory,
   type InventoryWriteResult,
 } from '@/server/inventory-commands';
+import {
+  fetchReservation,
+  issueReservation,
+  mintReservationSubmission,
+  releaseReservation,
+  reserveStock,
+  type StockReservation,
+} from '@/server/inventory-reservations';
 import type { WebSession } from '@/server/session';
+import { verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 
 import { afterRetry, type InventoryFormState } from './inventory-form-state';
+import {
+  RESERVATION_ACTION_FIELD,
+  RESERVATION_ID_FIELD,
+  RESERVATION_TARGET,
+  type ReservationResult,
+} from './reservation-form-state';
 
 /**
  * The server action behind every inventory form on `/inventory` (a warehouse,
@@ -244,4 +268,140 @@ export async function submitInventoryCommand(
     );
   });
   return previous.kind === 'UNCONFIRMED' ? afterRetry(previous, state) : state;
+}
+
+const reservationTarget = z.object({
+  warehouseId: z.string().refine(isWarehouseId),
+  stock: z
+    .strictObject({
+      stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
+      availableQuantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
+      submission: z.string().min(1),
+    })
+    .optional(),
+});
+const invalidReservationForm = {
+  kind: 'REFUSED',
+  message: 'دسترسی یا فرم رزرو معتبر نیست. صفحه را تازه کنید.',
+} as const;
+const unavailableReservation = {
+  kind: 'REFUSED',
+  message: 'بررسی این رزرو در انبار انتخاب‌شده ممکن نیست.',
+} as const;
+
+function single(form: FormData, name: string): string | null {
+  const values = form.getAll(name);
+  return values.length === 1 && typeof values[0] === 'string' ? values[0] : null;
+}
+
+function reservationFailure(
+  result: Exclude<Awaited<ReturnType<typeof issueReservation>>, { kind: 'CREATED' }>,
+): ReservationResult {
+  switch (result.kind) {
+    case 'IN_PROGRESS':
+      return { kind: 'UNCONFIRMED', retryAfterSeconds: result.retryAfterSeconds };
+    case 'UNKNOWN_OUTCOME':
+      return { kind: 'UNCONFIRMED' };
+    case 'INVALID':
+    case 'INVALID_INPUT':
+      // Only the adapter's closed Persian messages, never gateway details.
+      return { kind: 'REFUSED', message: result.message ?? unavailableReservation.message };
+    case 'INVALID_SUBMISSION':
+      return invalidReservationForm;
+    case 'FORBIDDEN':
+    case 'NOT_FOUND':
+    case 'UNAVAILABLE':
+      return unavailableReservation;
+  }
+}
+
+function reservationView(
+  session: WebSession,
+  row: StockReservation,
+  verified = true,
+): ReservationResult {
+  const { id, stockItemId, quantity } = row;
+  const status = verified ? row.status : 'UNVERIFIED';
+  const active = status === 'ACTIVE';
+  const issue = active && mintReservationSubmission(session, { action: 'issue', reservation: row });
+  const release =
+    active && mintReservationSubmission(session, { action: 'release', reservation: row });
+  return {
+    kind: 'CONFIRMED',
+    id,
+    stockItemId,
+    quantity,
+    status,
+    ends: issue && release ? { issue, release } : null,
+  };
+}
+
+/** End commands take the adapter's signed hold and version only. The service
+ * checks expiry under lock and can replay a committed operation after expiry. */
+export async function submitStockReservation(form: FormData): Promise<ReservationResult> {
+  const session = await currentSession();
+  if (
+    !session ||
+    !(form instanceof FormData) ||
+    !single(form, CSRF_FIELD) ||
+    !verifyCsrf(session, form).ok ||
+    !mayOperateInventory(inventoryCallerOf(session))
+  )
+    return invalidReservationForm;
+  const action = single(form, RESERVATION_ACTION_FIELD);
+  const token = single(form, REPLAY_FIELD);
+  const allowed = [CSRF_FIELD, RESERVATION_ACTION_FIELD, REPLAY_FIELD];
+  if (action === 'reserve') allowed.push(QUANTITY_FIELD);
+  if (action === 'lookup') allowed.push(RESERVATION_ID_FIELD);
+  if (!token || Array.from(form.keys()).some((field) => !allowed.includes(field)))
+    return invalidReservationForm;
+  if (action === 'issue' || action === 'release') {
+    const end = action === 'issue' ? issueReservation : releaseReservation;
+    const result = await end(session, token);
+    if (result.kind !== 'CREATED') return reservationFailure(result);
+    revalidatePath('/inventory');
+    return reservationView(session, result.data);
+  }
+
+  const target = verifyPayload(session, RESERVATION_TARGET, token, reservationTarget);
+  if (!target) return invalidReservationForm;
+  const { warehouseId, stock } = target;
+  if (action === 'lookup' && !stock) {
+    const id = single(form, RESERVATION_ID_FIELD);
+    if (!id) return invalidReservationForm;
+    const result = await fetchReservation(session, toLatinDigits(id).trim().toUpperCase());
+    return result.kind === 'OK' && result.data.warehouseId === warehouseId
+      ? reservationView(session, result.data)
+      : unavailableReservation;
+  }
+  if (action !== 'reserve' || !stock) return invalidReservationForm;
+  const typed = toLatinDigits(single(form, QUANTITY_FIELD) ?? '').trim();
+  const quantity = Number(typed);
+  if (!/^[0-9]{1,10}$/.test(typed) || quantity < 1)
+    return { kind: 'REFUSED', message: INVENTORY_FORM_MESSAGES.quantity };
+  if (quantity > stock.availableQuantity)
+    return { kind: 'REFUSED', message: 'تعداد رزرو از موجودی آزاد این کالا بیشتر است.' };
+
+  const result = await reserveStock(
+    session,
+    { lines: [{ stockItemId: stock.stockItemId, quantity }] },
+    stock.submission,
+  );
+  if (result.kind !== 'CREATED') return reservationFailure(result);
+  const [receipt] = result.data.reservations;
+  if (!receipt || receipt.warehouseId !== warehouseId) return { kind: 'UNCONFIRMED' };
+  revalidatePath('/inventory');
+
+  // A replay gives the original receipt. Keep its id if the current read fails,
+  // but never mint an issue/release from that potentially stale receipt.
+  const current = await fetchReservation(session, receipt.id).catch(() => null);
+  return current?.kind === 'OK' &&
+    current.data.warehouseId === warehouseId &&
+    current.data.stockItemId === receipt.stockItemId &&
+    current.data.quantity === receipt.quantity &&
+    current.data.createdAt === receipt.createdAt &&
+    current.data.expiresAt === receipt.expiresAt &&
+    current.data.orderReference === receipt.orderReference
+    ? reservationView(session, current.data)
+    : reservationView(session, receipt, false);
 }
