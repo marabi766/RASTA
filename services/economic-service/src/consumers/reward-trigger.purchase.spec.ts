@@ -13,11 +13,14 @@ import {
   rows,
   system,
 } from '../../test/reward-fixture-recovery.fixture';
+import type { EconomicEnv } from '../config/env';
+import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { SourceFacts } from '../provenance/source-facts.client';
 import { RewardFixtureJournal } from '../reward/fixture-journal';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from '../reward/fixture-store';
-import type { RewardService } from '../reward/reward.service';
+import { RewardService } from '../reward/reward.service';
+import type { WalletService } from '../wallet/wallet.service';
 import { RewardTriggerConsumer } from './reward-trigger.consumer';
 
 const { purchase, reversalId } = rows[0];
@@ -38,8 +41,10 @@ const credited = {
 };
 const offset = { ...credited, compensationPoints: String(-points), netPoints: '0' };
 const otherTenant = 'ORG-OTHER';
+const otherUser = 'USR-OTHER';
 const privateValue = 'private-fixture-value';
 const unconfirmed = { reason: DLQ_REASONS.SOURCE_UNCONFIRMED };
+const forbidden = expect.objectContaining({ code: ERROR_CODES.FORBIDDEN });
 const uncommitted = {
   code: ERROR_CODES.INTERNAL_ERROR,
   message: 'Purchase delivery was not committed',
@@ -55,15 +60,27 @@ function fixture(directory: string, facts = missedAwards()) {
   function restart(config: ConstructorParameters<typeof RewardFixtureJournal>[1] = fixtureEnv) {
     const store = openPendingFixtureStore(directory);
     const journal = new RewardFixtureJournal(store, config);
+    const prisma = {} as PrismaService;
+    const rewards = new RewardService(
+      prisma,
+      {} as LedgerService,
+      {} as WalletService,
+      config as EconomicEnv,
+    );
     const consumer = new RewardTriggerConsumer(
       broker,
-      {} as PrismaService,
-      { grantsEnabled: false } as RewardService,
+      prisma,
+      rewards,
       {} as SourceFacts,
       undefined,
       { ...purchaseFixture, resolveSettlement, readFixture, journal },
     );
-    return { consumer, store, journal };
+    return { consumer, store, journal, rewards };
+  }
+  function withStatements() {
+    const worker = restart();
+    worker.rewards.restoreFixtureStatements(worker.store, { purchases: facts.db });
+    return worker;
   }
   function restored() {
     return facts.reopenPurchases(restart().journal);
@@ -80,7 +97,51 @@ function fixture(directory: string, facts = missedAwards()) {
     await consumer.stop();
     await expect(consumer.handlePurchase(signal)).rejects.toBeInstanceOf(WorkerAbandonedError);
   }
-  return { facts, resolveSettlement, readFixture, broker, restart, restored, interrupt };
+  return {
+    facts,
+    resolveSettlement,
+    readFixture,
+    broker,
+    restart,
+    withStatements,
+    restored,
+    interrupt,
+  };
+}
+
+// Supply the owner query's evidence independently of the journal's compensation.
+function reversalLookup(query: jest.Mock, grant: { id: string; ruleId: string; points: number }) {
+  const applied = {
+    organizationId,
+    userId: purchase.userId,
+    reversalId,
+    caseStatus: 'APPLIED',
+    fullyReversed: true,
+    hasPendingCase: false,
+    grantCount: 1,
+    grantId: grant.id,
+    ruleId: grant.ruleId,
+    points: grant.points,
+    compensationPoints: null,
+  };
+  return async function lookup(
+    rewards: RewardService,
+    overrides: Partial<typeof applied> = {},
+    reader = owner,
+  ): ReturnType<RewardService['myPurchaseCompensationReceiptByReversal']> {
+    const calls = query.mock.calls.length;
+    query.mockResolvedValueOnce([{ ...applied, ...overrides }]);
+    const receipt = await runWithContext(reader, () =>
+      rewards.myPurchaseCompensationReceiptByReversal(reversalId),
+    );
+    expect(query).toHaveBeenCalledTimes(calls + 1);
+    expect(query).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        values: expect.arrayContaining([reader.organizationId, reader.userId, reversalId]),
+      }),
+    );
+    return receipt;
+  };
 }
 
 describe('reward trigger local purchase delivery', () => {
@@ -89,6 +150,89 @@ describe('reward trigger local purchase delivery', () => {
     directory = createPendingFixtureDirectory();
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  it('recovers the same owner receipt by reversal ID after refund and duplicate delivery', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const first = f.withStatements();
+      await expect(first.consumer.handlePurchase(completed)).resolves.toBeUndefined();
+      await first.consumer.stop();
+      const opening = f.restored().checkpoint(purchase);
+      expect(opening).toMatchObject({
+        purchase,
+        grants: [{ ruleId: detail.ruleId, points }],
+        offsets: [],
+      });
+      const grant = opening?.grants[0];
+      if (!grant) throw new Error('Missing frozen purchase grant');
+      const lookup = reversalLookup(f.facts.query, grant);
+
+      runWithContext(owner, () => {
+        expect(first.rewards.myPurchaseStatement(orderId)).toStrictEqual(credited);
+        expect(first.rewards.myPurchaseCompensationReceipt(orderId)).toBeNull();
+      });
+      // Even confirmed reversal evidence cannot manufacture a missing journal offset.
+      await expect(lookup(first.rewards)).resolves.toBeNull();
+      const refundWorker = f.restart();
+      await expect(refundWorker.consumer.handlePurchase(refund)).resolves.toBeUndefined();
+      await refundWorker.consumer.stop();
+      const committed = first.store.readPurchases(organizationId);
+      const receipt = await lookup(first.rewards);
+      expect(receipt).toStrictEqual({
+        ...offset,
+        status: 'COMPENSATED',
+        receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+        lines: [{ ...offset, lineRef: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+      });
+
+      const replay = f.withStatements();
+      const save = jest.spyOn(replay.store, 'savePurchase');
+      await expect(replay.consumer.handlePurchase(refund)).resolves.toBe('SKIPPED');
+      await expect(replay.consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+      expect(f.restored().checkpointTenant({ organizationId })?.postings).toMatchObject([
+        { purchase, grants: [grant], offsets: [{ grantId: grant.id, points: String(-points) }] },
+      ]);
+      for (const rewards of [first.rewards, replay.rewards]) {
+        runWithContext(owner, () => {
+          expect(rewards.myPurchaseStatement(orderId)).toStrictEqual(offset);
+          expect(rewards.myPurchaseCompensationReceipt(orderId)).toStrictEqual(receipt);
+        });
+      }
+      for (const mismatch of [
+        { organizationId: otherTenant },
+        { userId: otherUser },
+        { reversalId: rows[1].reversalId },
+        { grantId: `RWD_${'3'.repeat(26)}` },
+        { grantCount: 2 },
+        { fullyReversed: false },
+        { hasPendingCase: true },
+        { points: points + 1 },
+      ]) {
+        await expect(lookup(replay.rewards, mismatch)).resolves.toBeNull();
+      }
+      const stranger = { ...owner, userId: otherUser };
+      await expect(lookup(replay.rewards, {}, stranger)).resolves.toBeNull();
+      expect(
+        runWithContext(stranger, () => replay.rewards.myPurchaseStatement(orderId)),
+      ).toBeNull();
+      const calls = f.facts.query.mock.calls.length;
+      for (const { reader, code } of [
+        { reader: { ...owner, organizationId: otherTenant }, code: ERROR_CODES.FORBIDDEN },
+        { reader: { ...owner, roles: [] }, code: ERROR_CODES.INSUFFICIENT_ROLE },
+      ]) {
+        runWithContext(reader, () => {
+          const denied = expect.objectContaining({ code });
+          expect(() => replay.rewards.myPurchaseStatement(orderId)).toThrow(denied);
+          expect(() => replay.rewards.myPurchaseCompensationReceiptByReversal(reversalId)).toThrow(
+            denied,
+          );
+        });
+      }
+      expect(f.facts.query).toHaveBeenCalledTimes(calls);
+      await expect(lookup(replay.rewards)).resolves.toStrictEqual(receipt);
+      expect(save).not.toHaveBeenCalled();
+      expect(replay.store.readPurchases(organizationId)).toBe(committed);
+    }));
 
   it('restarts after failed writes and lost replies with one frozen grant and one offset', () =>
     runWithContext(system, async () => {
@@ -184,9 +328,18 @@ describe('reward trigger local purchase delivery', () => {
         { ...fixtureEnv, RASTA_PROVINCE_PROFILE: { ...profile, modules: ['rewards'] as const } },
         { ...fixtureEnv, RASTA_PROVINCE_PROFILE: { ...profile, modules: ['parts'] as const } },
       ]) {
-        await expect(f.restart(config).consumer.handlePurchase(completed)).rejects.toMatchObject(
+        const disabled = f.restart(config);
+        const readPurchases = jest.spyOn(disabled.store, 'readPurchases');
+        await expect(disabled.consumer.handlePurchase(completed)).rejects.toMatchObject(
           uncommitted,
         );
+        expect(disabled.journal.restorePurchases({ organizationId }, f.facts.db)).toBeNull();
+        expect(readPurchases).not.toHaveBeenCalled();
+        expect(disabled.store.readPurchases(organizationId)).toBeNull();
+        expect(disabled.rewards.purchasePostingAvailable).toBe(false);
+        expect(() =>
+          runWithContext(owner, () => disabled.rewards.myPurchaseStatement(orderId)),
+        ).toThrow(forbidden);
       }
     });
     expect(read).not.toHaveBeenCalled();
@@ -246,15 +399,20 @@ describe('reward trigger local purchase delivery', () => {
   it('refuses another beneficiary’s frozen evidence even for the correct settlement', () =>
     runWithContext(system, async () => {
       const f = fixture(directory);
-      const { consumer, store } = f.restart();
+      const { consumer, store, rewards } = f.withStatements();
       const frozen = await f.facts.purchaseFixture.readFixture(purchase, completed.payload.payload);
       if (!frozen?.decision.eligible) throw new Error('Missing synthetic award');
       f.readFixture.mockResolvedValueOnce({
         ...frozen,
-        decision: { ...frozen.decision, userId: 'USR-OTHER' },
+        decision: { ...frozen.decision, userId: otherUser },
       });
       await expect(consumer.handlePurchase(completed)).rejects.toMatchObject(unconfirmed);
       expect(store.readPurchases(organizationId)).toBeNull();
+      await expect(consumer.handlePurchase(sibling)).resolves.toBeUndefined();
+      runWithContext(owner, () => {
+        expect(rewards.myPurchaseStatement(orderId)).toBeNull();
+        expect(rewards.myPurchaseStatement(rows[1].purchase.orderId)).toStrictEqual(credited);
+      });
     }));
 
   it('rejects a foreign reversal snapshot and retries a failed clearance lookup', () =>
@@ -323,7 +481,7 @@ describe('reward trigger local purchase delivery', () => {
         details: [],
       });
       await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
-      const { consumer, store } = f.restart();
+      const { consumer, store, rewards } = f.withStatements();
       const save = jest.spyOn(store, 'savePurchase');
       await expect(consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
       expect(save).not.toHaveBeenCalled();
@@ -333,6 +491,10 @@ describe('reward trigger local purchase delivery', () => {
         excluded: [{ purchase, status: 'NO_ELIGIBLE_RULE' }],
       });
       expect(runWithContext(owner, () => saved.myStatement(orderId))).toBeNull();
+      runWithContext(owner, () => {
+        expect(rewards.myPurchaseStatement(orderId)).toBeNull();
+        expect(rewards.myPurchaseCompensationReceipt(orderId)).toBeNull();
+      });
     }));
 
   it('preserves a concurrent sibling and leaves pending recovery in control', () =>
