@@ -538,6 +538,72 @@ test('enabling RFQ exports a new selection on the existing procurement bundle', 
   assert.deepEqual(await provinceBundlePlan(active), preview.target);
 });
 
+test('adding rewards to parts and rolling back keeps the economic database in place', async (t) => {
+  const { partsOnly: current, partsWithRewards: enabled } = activation;
+  const original = fixture(t, current, retained);
+  const before = await prepareBundle(original.env);
+  assert.ok(!('error' in before));
+  const proposal = JSON.stringify({
+    ...example,
+    source: before.digest,
+    modules: enabled.modules,
+  });
+
+  // Pin both profile exports consumed by the gateway bootstrap test.
+  const profile = offline([script], proposal, { ...original.env, ...forwardMode });
+  assert.equal(profile, JSON.stringify(enabled) + '\n');
+  const reverse = offline([script], proposal, { ...original.env, ...exportMode });
+  assert.equal(
+    reverse,
+    JSON.stringify({ ...example, source: profileDigest(enabled), modules: current.modules }) + '\n',
+  );
+  const evidence = offline([script], proposal, { ...original.env, ...evidenceMode });
+  assert.deepEqual(await verifyChangeEvidence(evidence, original.env), { error: mismatch });
+
+  // Identical database names do not make a parts-only backup valid for the new selection.
+  const selection = { RASTA_PROVINCE_PROFILE: profile };
+  assert.deepEqual(
+    await checkProvinceChange(reverse, { ...original.env, ...selection }),
+    invalidBackup,
+  );
+  const active = { ...fixture(t, enabled, retained).env, ...selection };
+  assert.deepEqual(await verifyChangeEvidence(evidence, active), { kind: 'active-profile-match' });
+  for (const { change, env, enable, disable, modules } of [
+    {
+      change: proposal,
+      env: original.env,
+      enable: ['rewards'],
+      disable: [],
+      modules: enabled.modules,
+    },
+    { change: reverse, env: active, enable: [], disable: ['rewards'], modules: current.modules },
+  ]) {
+    const preview = await checkProvinceChange(change, env);
+    assert.ok(!('error' in preview));
+    assert.deepEqual(preview.enable, enable);
+    assert.deepEqual(preview.disable, disable);
+    assert.deepEqual(preview.start, []);
+    assert.deepEqual(preview.retireCandidates, []);
+    assert.deepEqual(preview.target, { ...before.plan, modules });
+    assert.deepEqual(preview.databases, { retained, newlyRequired: [], retiring: [] });
+    assert.deepEqual(preview.operatorActions, [
+      { action: 'protect-in-place', databases: retained, onRollback: 'reuse-compatible-live-data' },
+    ]);
+    assert.equal(preview.rollbackBackup, 'verified');
+  }
+
+  const previous = offline([script], reverse, {
+    ...active,
+    RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
+    RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
+    RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
+  });
+  assert.equal(previous, JSON.stringify(current) + '\n');
+  const restored = { RASTA_PROVINCE_PROFILE: previous };
+  assert.deepEqual(await provinceBundlePlan(restored), before.plan);
+  assert.deepEqual(await verifyChangeEvidence(evidence, restored), { error: mismatch });
+});
+
 test('forward export rejects stale or invalid proposals without emitting a profile', (t) => {
   const { env } = fixture(t);
   const source = { ...env, ...forwardMode };

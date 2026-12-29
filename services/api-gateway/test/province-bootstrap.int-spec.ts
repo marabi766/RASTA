@@ -222,3 +222,114 @@ it('opens RFQ on the existing procurement upstream only after activating the exp
   expect(active.upstreams).toStrictEqual(current.upstreams);
   await checkAccess(active, true);
 });
+
+it('keeps wallet access through rewards activation and rollback on the parts upstream', async () => {
+  const { partsOnly, partsWithRewards } = activation;
+  const current = loadGatewayEnv({
+    ...testGatewaySource(),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(partsOnly),
+  });
+  // Bootstrap each planner export with only the URLs available to the parts deployment.
+  jest.replaceProperty(process, 'env', { ...testGatewayBase, ...current.upstreams });
+  const owner = {
+    authorization: 'Bearer test-owner',
+    'x-user-id': 'USR_OTHER',
+    'x-user-roles': 'SYSTEM_ADMIN',
+  };
+  jest.spyOn(TokenVerifier.prototype, 'verifyUserToken').mockImplementation(async (token) => {
+    if (token !== 'test-owner') throw RastaError.unauthenticated('Unknown test token');
+    return {
+      sub: 'subject-owner',
+      rastaUserId: 'USR_OWNER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:DRIVER'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    };
+  });
+  const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    if (init?.method === 'GET') return new Response(null, { status: 204 });
+    // The read-only statement can still be refused by the economic service.
+    return Response.json(
+      {
+        code: 'FORBIDDEN',
+        message: 'Statement unavailable',
+        correlationId: 'test-statement-refused',
+        timestamp: '2026-01-01T00:00:00Z',
+      },
+      { status: 403 },
+    );
+  });
+
+  const admin = { organization: 'ORG_A', role: 'ORGANIZATION_ADMIN' };
+  const driver = { organization: 'ORG_B', role: 'DRIVER' };
+  const wallet = '/v1/wallets/me?currency=IRR';
+  const reads: {
+    path: string;
+    organization: string;
+    role: string;
+    body?: { orderId: string };
+  }[] = [
+    { path: wallet, ...admin },
+    { path: '/v1/rewards/me', ...admin },
+    { path: '/v1/rewards/me/participation', ...driver },
+    {
+      path: '/v1/rewards/me/purchase/statement',
+      body: { orderId: 'ORD_00000000000000000000000001' },
+      ...driver,
+    },
+  ];
+
+  async function checkAccess(profile: typeof partsOnly, rewardsEnabled: boolean): Promise<void> {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(profile) + '\n';
+    const env = loadGatewayEnv();
+    expect(env.upstreams).toStrictEqual(current.upstreams);
+    const app = await NestFactory.create(AppModule.forRoot(env), {
+      logger: false,
+      abortOnError: false,
+    });
+    try {
+      await app.init();
+      const api = request(app.getHttpServer());
+      for (const { path, organization, role, body: payload } of reads) {
+        const read = (): request.Test => (payload ? api.post(path).send(payload) : api.get(path));
+        await read().expect(401);
+        await read().set('authorization', 'Bearer test-invalid').expect(401);
+        await read()
+          .set(owner)
+          .set('x-organization-id', 'ORG_C')
+          .expect(403)
+          .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+        expect(transport).not.toHaveBeenCalled();
+
+        const authorized = read().set(owner).set('x-organization-id', organization);
+        if (path !== wallet && !rewardsEnabled) {
+          await authorized.expect(403).expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+          expect(transport).not.toHaveBeenCalled();
+          continue;
+        }
+        await authorized.expect(payload ? 403 : 204);
+        expect(transport).toHaveBeenCalledTimes(1);
+        const [url, init] = transport.mock.calls[0]!;
+        expect(url).toBe('http://economic:3000' + path);
+        expect(init?.method).toBe(payload ? 'POST' : 'GET');
+        expect(init?.body).toBe(JSON.stringify(payload));
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe(owner.authorization);
+        expect(headers.get('x-user-id')).toBe('USR_OWNER');
+        expect(headers.get('x-organization-id')).toBe(organization);
+        expect(headers.get('x-user-roles')).toBe(role);
+        expect(headers.has('x-internal-token')).toBe(true);
+        expect(headers.has('idempotency-key')).toBe(false);
+        transport.mockClear();
+      }
+    } finally {
+      await app.close();
+    }
+  }
+
+  await checkAccess(partsOnly, false);
+  await checkAccess(partsWithRewards, true);
+  await checkAccess(partsOnly, false);
+});
