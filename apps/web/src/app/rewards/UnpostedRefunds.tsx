@@ -105,7 +105,8 @@ const batchMessages = {
 export function PurchaseReversalLookups({
   csrf,
   submission,
-}: Pick<Props, 'csrf' | 'submission'>): React.JSX.Element {
+  statements = false,
+}: Pick<Props, 'csrf' | 'submission'> & { statements?: boolean }): React.JSX.Element {
   const [view, setView] = useState<BatchView>({ rows: [] });
   const { rows, result } = view;
   const selected = rows.filter((row) => row.checked);
@@ -256,6 +257,7 @@ export function PurchaseReversalLookups({
             <p>چند برگشت ممکن است برای یک خرید باشند. امتیاز ردیف‌ها را با هم جمع نکنید.</p>
             <ReversalResults
               source={result}
+              statements={statements}
               csrf={csrf}
               submission={submission}
               numbers={selected.map((row) => row.number)}

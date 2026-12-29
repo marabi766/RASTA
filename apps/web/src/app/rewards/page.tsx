@@ -1478,6 +1478,7 @@ export default async function RewardsPage({
         key={'reversals-' + lookupSubmission}
         csrf={session.csrfToken}
         submission={lookupSubmission}
+        statements={statements}
       />
       {pendingStart && (
         <PendingRefunds
