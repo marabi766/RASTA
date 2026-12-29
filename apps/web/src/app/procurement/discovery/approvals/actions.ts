@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import { CSRF_FIELD, verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import { approverTransportFor } from '@/server/rfq-approval-bindings';
 import {
   decideApproval,
   reviewForDecision,
@@ -11,7 +12,6 @@ import {
   type ReviewResult,
 } from '@/server/rfq-approver-decision';
 import { approvalFilters, readApproverContinuation } from '@/server/rfq-approver-inbox';
-import { approverTransport } from '@/server/rfq-approver-transport';
 import { sessionAuthority } from '@/server/session-organization';
 
 const PAGE_LIMIT = 3;
@@ -66,13 +66,13 @@ export async function submitNextMatch(form: FormData): Promise<MatchResult> {
 export async function submitReview(form: FormData): Promise<ReviewResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  return reviewForDecision(session, form, approverTransport());
+  return reviewForDecision(session, form, approverTransportFor(session));
 }
 
 async function decision(form: FormData, mode: 'DECIDE' | 'RECEIPT'): Promise<DecisionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  return decideApproval(session, form, mode, approverTransport());
+  return decideApproval(session, form, mode, approverTransportFor(session));
 }
 
 export async function submitDecision(form: FormData): Promise<DecisionResult> {

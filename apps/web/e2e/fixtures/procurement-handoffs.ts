@@ -66,7 +66,8 @@ const withdrawal = 'withdrawing POST ' + rfq + '/quotations/mine/withdraw';
 const revision = 'withdrawing PUT ' + rfq + '/quotations/mine';
 const openingRequest = 'requester POST ' + rfq + '/open-quotations';
 const finalize = 'requester POST ' + rfq + '/evaluate';
-const preview = 'requester POST ' + rfq + '/purchase-order/approval-preview';
+const purchaseOrder = rfq + '/purchase-order';
+const preview = 'requester POST ' + purchaseOrder + '/approval-preview';
 const quotationId = 'QOT_02H00000000000000000000000';
 const approvalId = 'POA_03H00000000000000000000000';
 const inbox = '/v1/purchase-order-approvals';
@@ -164,6 +165,7 @@ type Status = keyof typeof versions;
 // close a pending round. A refusal has a decision receipt but no purchase order.
 export class ProcurementHandoffs {
   private readonly sessions = new Map<string, Actor>();
+  private selection?: { key?: string };
   private observedKey?: string;
   private completed?: { body: unknown; decision: 'APPROVED' | 'REJECTED' };
   interruptNextReceipt = false;
@@ -172,7 +174,7 @@ export class ProcurementHandoffs {
   get issuanceCount(): number {
     return this.orders.length;
   }
-  readonly aggregationId = aggregationId;
+  aggregationId: string = aggregationId;
   readonly approvalId = approvalId;
   readonly purchaseOrderId = purchaseOrderId;
   readonly steps = steps;
@@ -201,6 +203,15 @@ export class ProcurementHandoffs {
   readonly finalize = finalize;
   readonly writes: string[] = [];
   readonly keys: string[] = [];
+
+  // Only this isolated scenario accepts a selection. The browser fixture
+  // continues to flag any unexpected buyer command, even a well-formed one.
+  static evaluatedGroup(): ProcurementHandoffs {
+    const protocol = new ProcurementHandoffs();
+    Object.assign(protocol.snapshot, { status: 'EVALUATED', submitted: true, withdrawn: true });
+    protocol.selection = {};
+    return protocol;
+  }
 
   private readonly commands = new Map<
     string,
@@ -276,6 +287,12 @@ export class ProcurementHandoffs {
     } catch {
       // A malformed command must fail the test without logging a sealed payload.
     }
+    if (
+      this.selection &&
+      method === 'POST' &&
+      (path === purchaseOrder || path === purchaseOrder + '/receipt')
+    )
+      return this.handleSelection(actor, path, key, payload);
     if (method === 'POST' && path?.startsWith(stepPath + '/'))
       return this.handleApproval(actor, path, key, payload);
     const valid =
@@ -308,6 +325,33 @@ export class ProcurementHandoffs {
       this.writes.push('unexpected or invalid command');
     }
     return { status: 409, data: { code: 'OPTIMISTIC_LOCK_FAILED', message: 'Stale version' } };
+  }
+
+  private handleSelection(
+    actor: Actor | undefined,
+    path: string,
+    key: string | string[] | undefined,
+    body: unknown,
+  ): Reply {
+    if (!this.selection || actor !== 'requester' || typeof key !== 'string' || !key) return missing;
+    const lookup = path !== purchaseOrder;
+    const expected = {
+      expectedVersion: terms.rfqVersion,
+      expectedRevision: terms.revision,
+      quotationId,
+      justification: reason,
+    };
+    if (!isDeepStrictEqual(body, expected)) return lookup ? missing : conflict;
+    if (lookup) return this.selection.key === key ? { status: 200, data: { approvalId } } : missing;
+    if (this.selection.key)
+      return this.selection.key === key ? { status: 202, data: { approvalId } } : conflict;
+    const { status, history, submitted, withdrawn } = this.snapshot;
+    if (status !== 'EVALUATED' || history !== 'none' || !submitted || !withdrawn) return conflict;
+    this.selection.key = key;
+    this.snapshot.history = 'pending';
+    this.writes.push(actor + ' POST ' + path);
+    this.keys.push(key);
+    return { status: 202, data: { approvalId } };
   }
 
   // Exercise the HTTP contracts without registering a production transport.
@@ -415,7 +459,7 @@ export class ProcurementHandoffs {
       return {
         id: rfqId,
         organizationId,
-        aggregationId,
+        aggregationId: this.aggregationId,
         productId,
         procurementNature: 'INQUIRY',
         status,
