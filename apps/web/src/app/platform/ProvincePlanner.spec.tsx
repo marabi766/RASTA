@@ -2696,6 +2696,107 @@ it.each([
   expect(getPlan()).toBeNull();
 });
 
+function expectProjectedVisibility(profile: string, insurance: boolean): void {
+  // The server caches the deployment profile on first use. Check each projection in isolation.
+  const settings = jest.replaceProperty(process, 'env', {
+    NODE_ENV: 'test',
+    RASTA_PROVINCE_PROFILE: profile,
+  });
+  try {
+    jest.isolateModules(() => {
+      const gates = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+      expect(gates.provincePageEnabled('/insurance')).toBe(insurance);
+      expect(gates.provincePageEnabled('/assets/asset-1/insurance-policies')).toBe(insurance);
+      expect(gates.provinceApiEnabled('/v1/assets/asset-1/insurance-policies')).toBe(insurance);
+      expect(gates.provinceApiEnabled('/v1/assets/asset-1')).toBe(true);
+      expect(gates.provincePageEnabled('/orders')).toBe(true);
+      expect(gates.provincePageEnabled('/procurement/discovery')).toBe(true);
+      expect(gates.provincePageEnabled('/procurement/discovery?view=buyer')).toBe(true);
+      expect(gates.provincePageEnabled('/inventory')).toBe(false);
+      expect(gates.transactionScope()).toEqual({
+        types: ['WALLET_TOP_UP', 'MARKETPLACE_ORDER', 'PROCUREMENT_ORDER'],
+        lines: ['PARTS', 'PROCUREMENT', ...(insurance ? ['INSURANCE'] : [])],
+      });
+    });
+  } finally {
+    settings.restore();
+  }
+}
+
+it.each([
+  { insurance: true, warning: 'ماژول‌های مقصد که فعال نیستند' },
+  { insurance: false, warning: 'ماژول‌های فعال خارج از طرح' },
+])(
+  'projects the planner download through the CLI with insurance=$insurance',
+  async ({ insurance, warning }) => {
+    const insured: ProvinceModule[] = ['insurance', ...targetModules];
+    const modules = insurance ? targetModules : insured;
+    const { rerender, container } = boot(modules);
+    const env = { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }) };
+    const current: { services: string[]; databaseSettings: unknown } = JSON.parse(
+      runPlannerCli([bundlePlan], Buffer.alloc(0), env),
+    );
+    const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+    try {
+      await expectLocalOnly(async () => {
+        toggle('بیمه');
+        expect(getPlan()).toHaveAttribute('download', 'rasta-province-change.json');
+        const input = Buffer.from(download(), 'utf8');
+        const source = { ...env, ...syntheticBackup(root, current.services, env) };
+        const forward = { ...source, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };
+        const foreign = { provinceId: 'other-test-province', modules };
+        runPlannerCli(
+          [changePlan],
+          input,
+          { ...forward, RASTA_PROVINCE_PROFILE: JSON.stringify(foreign) },
+          'The proposal does not match this deployment selection.',
+        );
+        const profile = runPlannerCli([changePlan], input, forward);
+        const proof = runPlannerCli([changePlan], input, {
+          ...source,
+          RASTA_PROVINCE_CHANGE_OUTPUT: 'evidence',
+        });
+        const active = { RASTA_PROVINCE_PROFILE: profile };
+        const projected = loadProvinceProfile(active);
+        expect(projected).toEqual({ provinceId, modules: insurance ? insured : targetModules });
+        expect(JSON.parse(runPlannerCli([bundlePlan], Buffer.alloc(0), active))).toEqual({
+          modules: projected.modules,
+          services: current.services,
+          databaseSettings: current.databaseSettings,
+          ...(insurance ? { notificationAssetSetting: 'ASSET_SERVICE_URL' } : {}),
+        });
+        expectProjectedVisibility(profile, insurance);
+
+        // Matching the draft alone must never confirm activation.
+        pick(file(proof));
+        const alert = within(await fileReview().findByRole('alert'));
+        expect(alert.getByText(warning).parentElement).toHaveTextContent('بیمه');
+        expect(fileReview().queryByRole('status')).toBeNull();
+        expect(draftEvidence()).toHaveTextContent(draftMatch);
+        expect(download()).toBe(input.toString('utf8'));
+
+        jest.mocked(provinceProfile).mockReturnValue(projected);
+        rerender(<ProvinceConfiguration />);
+        fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+        expect(checkedModules()).toEqual([
+          'سفارش مستقیم قطعات',
+          'تجمیع تقاضاها',
+          'استعلام محرمانهٔ قیمت',
+          ...(insurance ? ['بیمه'] : []),
+        ]);
+        pick(file(proof));
+        expect(await fileReview().findByText(matchTitle)).toBeInTheDocument();
+        expect(fileReview().getByRole('status')).toHaveTextContent('سلامت سرویس‌ها بررسی نشده است');
+        expect(getPlan()).toBeNull();
+        expect(container.innerHTML).not.toContain(provinceId);
+        expect(container.innerHTML).not.toContain(JSON.parse(proof).targetDigest);
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 it('verifies selective activation against the active web profile without replacing a different draft', async () => {
   const { container } = boot(['rfq', 'parts', 'procurement']);
   toggle('مدیریت موجودی انبار');
