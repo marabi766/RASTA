@@ -56,6 +56,7 @@ import { withContext } from '@/lib/page-context';
 
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
 
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
