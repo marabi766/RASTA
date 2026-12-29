@@ -75,9 +75,15 @@ export interface ResolutionView {
   decisionReason: string | null;
 }
 
+export const resolutionReceiptStatus = {
+  propose: 'PENDING_APPROVAL',
+  approve: 'APPROVED',
+  reject: 'REJECTED',
+} as const satisfies Record<string, ResolutionView['status']>;
+
 export interface ResolutionReceipt {
   submissionId: string;
-  operation: 'propose' | 'reject';
+  operation: keyof typeof resolutionReceiptStatus;
   paymentIntentId: string;
   resolutionId: string;
   recordedAt: string;
@@ -89,8 +95,7 @@ export function resolutionReceipt(
   operation: ResolutionReceipt['operation'],
   view: ResolutionView,
 ): ResolutionReceipt {
-  const proposing = operation === 'propose';
-  if (!view.fourEyes || view.status !== (proposing ? 'PENDING_APPROVAL' : 'REJECTED')) {
+  if (!view.fourEyes || view.status !== resolutionReceiptStatus[operation]) {
     throw RastaError.notFound('Receipt');
   }
   return {
@@ -98,7 +103,7 @@ export function resolutionReceipt(
     operation,
     paymentIntentId: view.paymentIntentId,
     resolutionId: view.id,
-    recordedAt: historicalTime(proposing ? view.proposedAt : view.decidedAt),
+    recordedAt: historicalTime(operation === 'propose' ? view.proposedAt : view.decidedAt),
   };
 }
 
