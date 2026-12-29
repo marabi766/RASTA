@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
+import { Test } from '@nestjs/testing';
 import { ulid } from 'ulid';
 import { runUnscoped, runWithContext, type EventConsumer } from '@rasta/nest-common';
 import type { EventEnvelope } from '@rasta/contracts';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
+import { LedgerService } from '../src/ledger/ledger.service';
+import { PrismaService } from '../src/prisma/prisma.service';
 import { recordCutoverIfMissing } from '../src/reward/evaluation-cutover';
 import { RewardFixtureJournal } from '../src/reward/fixture-journal';
 import { recoverPendingFixtures, RewardFixtureRecovery } from '../src/reward/fixture-recovery';
@@ -18,7 +21,9 @@ import {
   IssuancePostingSimulation,
 } from '../src/reward/issuance-posting-simulation';
 import { PurchasePostingFixtureStore } from '../src/reward/purchase-posting-simulation';
-import type { PrismaService } from '../src/prisma/prisma.service';
+import { RewardService } from '../src/reward/reward.service';
+import { ENV } from '../src/tokens';
+import { WalletService } from '../src/wallet/wallet.service';
 import type { CreateRewardRuleDto } from '../src/reward/dto';
 import {
   asActor,
@@ -856,6 +861,197 @@ describe('issuance checkpoint recovery', () => {
     expect((await pending)?.scopes[0].stopReason).toBe('FAILED');
     return result;
   }
+
+  it('retains the same owner’s issuance while a split purchase refund completes across restarts', () =>
+    runWithContext(system, async () => {
+      const [row] = rows;
+      const { purchase, reversalId } = row;
+      const { orderId } = purchase;
+      // Different frozen amounts make a cross-source debit visible even in the total.
+      const issuanceOpening = 2;
+      const earned = points - issuanceOpening;
+      const initial = missedAwards(new Set(), [row], undefined, issuanceOpening);
+      initial.readIssuance.mockResolvedValue(active);
+      const { purchases, issuances } = initial.batch;
+      const settled = purchases[0].payload;
+      const delivery = { organizationId, purchases, issuances };
+      const beforeRefund = new Date(settled.payload.settledAt);
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      expect(journal.stage(delivery, beforeRefund)).toBe(true);
+      expect(await journal.resume(tenant, initial.recovery)).toMatchObject({
+        acknowledged: true,
+        retry: false,
+        purchases: [{ addedPoints: points }],
+        issuances: [{ addedPoints: earned }],
+      });
+      expect(initial.resolveSettlement).toHaveBeenCalledWith(organizationId, purchase.settlementId);
+      expect(initial.readIssuance).toHaveBeenCalledWith(organizationId, issuanceId);
+      expect(open().read(organizationId)).toBeNull();
+      const issued = open().readIssuances(organizationId);
+      expect(issued).toEqual(expect.any(String));
+      const posted = journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase);
+      if (!posted) throw new Error('Missing posted purchase');
+      expect(posted.grants).toHaveLength(1);
+      expect(posted.offsets).toStrictEqual([]);
+      const receiptRef = expectedCompensationRef(purchase, posted.grants);
+      const compensated = {
+        ...posted,
+        offsets: [{ grantId: posted.grants[0].id, points: String(-points) }],
+        compensationRef: receiptRef,
+      };
+
+      function checkStatements(service: RewardService, refunded: boolean): void {
+        const order = () => service.myPurchaseStatement(orderId);
+        const receipt = () => service.myPurchaseCompensationReceipt(orderId);
+        const issuance = () => service.myIssuanceStatement(issuanceId);
+        const cancellation = () => service.myIssuanceCompensationReceipt(issuanceId);
+        runWithContext(owner, () => {
+          const totals = {
+            originalPoints: String(points),
+            compensationPoints: refunded ? String(-points) : '0',
+            netPoints: refunded ? '0' : String(points),
+          };
+          const parts = order();
+          const insurance = issuance();
+          expect(parts).toStrictEqual(totals);
+          expect(insurance).toStrictEqual({
+            originalPoints: String(earned),
+            compensationPoints: '0',
+            remainingPoints: String(earned),
+          });
+          if (!parts || !insurance) throw new Error('Missing owner statement');
+          expect(BigInt(parts.netPoints) + BigInt(insurance.remainingPoints)).toBe(
+            BigInt(earned) + (refunded ? 0n : BigInt(points)),
+          );
+          expect(receipt()).toStrictEqual(
+            refunded
+              ? {
+                  ...totals,
+                  status: 'COMPENSATED',
+                  receiptRef,
+                  lines: [{ ...totals, lineRef: expect.any(String) }],
+                }
+              : null,
+          );
+          expect(cancellation()).toBeNull();
+        });
+        const reads = [order, receipt, issuance, cancellation];
+        runWithContext({ ...owner, userId: 'USR-OTHER' }, () => {
+          for (const read of reads) expect(read()).toBeNull();
+        });
+        runWithContext({ ...owner, organizationId: other }, () => {
+          for (const read of reads)
+            expect(read).toThrow(expect.objectContaining({ code: 'FORBIDDEN' }));
+        });
+      }
+
+      for (const phase of ['partial', 'unavailable', 'foreign', 'confirmed', 'replay']) {
+        // Discovery always returns the original 40 of 100. Only the aggregate
+        // can confirm the remaining refund. Rebuild both stores from disk.
+        const partial = new Set([orderId]);
+        const fresh = missedAwards(partial, [row], undefined, issuanceOpening);
+        if (phase !== 'partial') partial.clear();
+        fresh.readIssuance.mockResolvedValue(active);
+        if (phase === 'unavailable') fresh.query.mockRejectedValueOnce(new Error('Unavailable'));
+        if (phase === 'foreign') {
+          fresh.query
+            .mockResolvedValueOnce([{ reversalId, grossMinor: 40n }])
+            .mockResolvedValueOnce([
+              {
+                reversalId,
+                orderId: rows[1].purchase.orderId,
+                settlementId: purchase.settlementId,
+                status: 'APPLIED',
+              },
+            ]);
+        }
+        const reopened = new RewardFixtureJournal(open(), fixtureEnv);
+        const store = fresh.reopenPurchases(reopened);
+        const { owner: reader } = fresh.issuanceStore;
+        const saved = reopened.restoreIssuances(tenant, reader, asOf, fresh.resolveFixture);
+        if (!saved) throw new Error('Missing posted issuance');
+        const recovery = new RewardFixtureRecovery(
+          fresh.purchases,
+          new IssuancePostingSimulation(saved),
+        );
+        const module = await Test.createTestingModule({
+          providers: [
+            RewardService,
+            { provide: ENV, useValue: fixtureEnv },
+            { provide: PrismaService, useValue: {} },
+            { provide: LedgerService, useValue: {} },
+            { provide: WalletService, useValue: {} },
+            { provide: RewardFixtureRecovery, useValue: recovery },
+          ],
+        }).compile();
+        try {
+          const service = module.get(RewardService);
+          expect(service.grantsEnabled).toBe(false);
+          expect(service.purchasePostingAvailable).toBe(false);
+          expect(
+            await service.grantFor({
+              organizationId,
+              userId,
+              triggerEvent: 'ORDER_COMPLETED',
+              sourceReference: rows[1].purchase.orderId,
+              occurredAt: beforeRefund,
+              payload: {},
+            }),
+          ).toStrictEqual([]);
+          const previous = open().readPurchases(organizationId);
+          if (phase === 'replay') {
+            expect(store.checkpoint(purchase)).toStrictEqual(compensated);
+            // Both completed sources are already in the durable histories.
+            expect(reopened.stage(delivery, beforeRefund)).toBe(false);
+            expect(open().read(organizationId)).toBeNull();
+            expect(await fresh.purchases.deliver(settled)).toStrictEqual({ addedPoints: 0 });
+            const refund = {
+              ...settled,
+              eventId: 'test-split-refund',
+              eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+              aggregateType: 'SettlementReversal',
+              aggregateId: reversalId,
+              payload: { reversalId, status: 'APPLIED' },
+            };
+            const duplicate = () => fresh.purchases.deliver(refund);
+            expect(await Promise.all([duplicate(), duplicate()])).toStrictEqual([
+              { compensatedGrants: 0 },
+              { compensatedGrants: 0 },
+            ]);
+            expect(store.checkpoint(purchase)).toStrictEqual(compensated);
+          }
+          const result = await service.restartLocalFixtures(
+            open(),
+            1,
+            { asOf, purchaseLimit: 1, issuanceLimit: 1 },
+            { purchases: fresh.db, issuances: { owner: reader, asOf } },
+          );
+          const refunded = phase === 'confirmed' || phase === 'replay';
+          const stopReason = refunded ? 'EXHAUSTED' : 'RETRY';
+          expect(result).toStrictEqual({
+            scopes: [
+              {
+                organizationId,
+                provinceId: fixtureEnv.RASTA_PROVINCE_PROFILE.provinceId,
+                stopReason,
+                streams: { purchases: stopReason, issuances: 'EXHAUSTED' },
+              },
+            ],
+            unavailable: 0,
+          });
+          expect(fresh.query).toHaveBeenCalled();
+          if (phase === 'foreign') expect(fresh.query).toHaveBeenCalledTimes(2);
+          expect(fresh.db.$executeRaw).not.toHaveBeenCalled();
+          expect(open().read(organizationId)).toEqual(refunded ? null : expect.any(String));
+          expect(store.checkpoint(purchase)).toStrictEqual(refunded ? compensated : posted);
+          if (phase !== 'confirmed') expect(open().readPurchases(organizationId)).toBe(previous);
+          expect(open().readIssuances(organizationId)).toBe(issued);
+          checkStatements(service, refunded);
+        } finally {
+          await module.close();
+        }
+      }
+    }));
 
   it('uses the committed purchase offsets when binding a revocation to a mixed page', () =>
     runWithContext(system, async () => {
