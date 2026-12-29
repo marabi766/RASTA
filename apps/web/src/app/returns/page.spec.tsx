@@ -14,6 +14,7 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
 import { useUnresolvedStore } from '@/server/unresolved-request';
+import { MAX_REQUEST_TIMEOUT_MS } from '@/server/unresolved-request-policy';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import {
   AUTHORIZED,
@@ -1495,6 +1496,12 @@ describe('resolved return to payer settlement', () => {
     const unavailable = /بازپرداختی برای این پرداخت قابل تأیید نیست/;
     const sibling = { ...request, id: second.id, returnShipmentId: 'RSP_' + 'D'.repeat(26) };
     const siblingReversalId = 'SRV_' + 'D'.repeat(26);
+    const siblingCredit = { ...reversal.outcome, reversalId: siblingReversalId };
+    const postingReads = reviewReads.slice(3);
+    const pairReads = [
+      ...postingReads.slice(0, -2),
+      ...postingReads.slice(-2).flatMap((path) => [path.replace(RETURN_ID, sibling.id), path]),
+    ];
 
     beforeEach(() => {
       jest.mocked(callGatewayWrite).mockClear();
@@ -1539,14 +1546,11 @@ describe('resolved return to payer settlement', () => {
       );
     }
 
-    async function showPair(
-      url: URL,
+    function pairEvidence(
       siblingOutcome: typeof reversal.outcome | typeof pending.outcome,
-    ): Promise<void> {
-      respond(
-        wallet,
-        empty,
-        provider,
+      record: unknown = reversal,
+    ): unknown[] {
+      return [
         transaction,
         settlement,
         { items: [sibling, request] },
@@ -1564,31 +1568,48 @@ describe('resolved return to payer settlement', () => {
           returnRequestId: sibling.id,
           outcome: siblingOutcome,
         },
-        reversal,
-      );
+        record,
+      ];
+    }
+
+    async function showPair(
+      url: URL,
+      siblingOutcome: typeof reversal.outcome | typeof pending.outcome,
+    ): Promise<void> {
+      respond(wallet, empty, provider, ...pairEvidence(siblingOutcome));
       await showWallet(url);
-      expectScopedReads(payer, [
-        ...reviewReads.slice(0, -2),
-        ...reviewReads.slice(-2).flatMap((path) => [path.replace(RETURN_ID, sibling.id), path]),
-      ]);
+      expectScopedReads(payer, [walletPath, holdsPath, providerPath, ...pairReads]);
       gateway.mockClear();
     }
 
-    async function start(items: unknown[] = [original]): Promise<void> {
-      respond(wallet, empty, { items, nextCursor: null, hasMore: false }, provider, empty);
+    async function start(
+      items: unknown[] = [original],
+      reads: readonly string[] = [],
+      ...proof: unknown[]
+    ): Promise<void> {
+      respond(wallet, empty, { items, nextCursor: null, hasMore: false }, provider);
+      for (const data of proof) {
+        if (data instanceof GatewayRequestError) gateway.mockRejectedValueOnce(data);
+        else respond(data);
+      }
+      respond(empty);
       await showWallet();
       expectScopedReads(payer, [
         walletPath,
         holdsPath,
         '/v1/transactions?limit=20',
         providerPath,
+        ...reads,
         '/v1/payment-intents?limit=11',
       ]);
       gateway.mockClear();
     }
 
     async function fromPayment(posted = false): Promise<URL> {
-      await start([posted ? transaction : original]);
+      if (posted)
+        await start([transaction], [transactionPath], new GatewayRequestError(503, 'unavailable'));
+      else await start();
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
       const url = follow(openReview, '/wallet');
       respond(
         wallet,
@@ -1697,12 +1718,110 @@ describe('resolved return to payer settlement', () => {
       },
     );
 
+    it('opens the single posted return directly from the wallet and rechecks its origin', async () => {
+      await start([transaction], pairReads, ...pairEvidence(pending.outcome));
+      const target = follow(openReturn, `/returns/${RETURN_ID}`);
+      expect(target.hash).toBe('#return-summary');
+      expect(target.searchParams.get('walletRefund')).not.toBe(
+        follow(openReview, '/wallet').searchParams.get('walletRefund'),
+      );
+      expectNotDisclosed(document.body.innerHTML, [
+        sibling.id,
+        reversalId,
+        siblingReversalId,
+        transaction.disputeReason,
+      ]);
+      expect(document.body).not.toHaveTextContent(credit);
+
+      respond(request, order, shipments, reversal, transaction, settlement, wallet, provider);
+      await detail(payer, target);
+      expectScopedReads(payer, [...detailReads, walletPath, providerPath]);
+      expect(document.body).toHaveTextContent(credit);
+      expect(follow(back, '/wallet').searchParams.get('walletRefund')).toBe(
+        target.searchParams.get('walletRefund'),
+      );
+    });
+
+    it('links the other return when only its own journal was posted', async () => {
+      await start([transaction], pairReads, ...pairEvidence(siblingCredit, pending));
+      follow(openReturn, `/returns/${sibling.id}`);
+      expect(document.body.innerHTML).not.toContain(RETURN_ID);
+    });
+
+    it('never infers a posted return from a reversed payment with two pending decisions', async () => {
+      await start([transaction], pairReads, ...pairEvidence(pending.outcome, pending));
+      follow(openReview, '/wallet');
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+    });
+
+    it('keeps the verified row isolated and skips further batches after a gateway timeout', async () => {
+      const full = { ...transaction, status: 'REVERSED' };
+      const items = [
+        { ...transaction, id: 'TXN-2', sourceReference: 'ORD_' + 'B'.repeat(26) },
+        full,
+        { ...transaction, id: 'TXN-3', sourceReference: 'ORD_' + 'C'.repeat(26) },
+      ];
+      const now = jest.spyOn(performance, 'now').mockReturnValue(0);
+      try {
+        respond(wallet, empty, { items, nextCursor: null, hasMore: false }, provider);
+        gateway.mockImplementationOnce(async () => {
+          now.mockReturnValue(MAX_REQUEST_TIMEOUT_MS);
+          throw new GatewayRequestError(504, 'timeout');
+        });
+        respond(full, ...pairEvidence(pending.outcome).slice(1), empty);
+        await showWallet();
+      } finally {
+        now.mockRestore();
+      }
+      expectScopedReads(payer, [
+        walletPath,
+        holdsPath,
+        '/v1/transactions?limit=20',
+        providerPath,
+        '/v1/transactions/TXN-2',
+        ...pairReads,
+        '/v1/payment-intents?limit=11',
+      ]);
+      const reviews = screen.getAllByRole('link', { name: openReview });
+      expect(reviews).toHaveLength(items.length);
+      follow(openReturn, `/returns/${RETURN_ID}`);
+      expect(reviews[1]?.closest('tr')).toContainElement(
+        screen.getByRole('link', { name: openReturn }),
+      );
+    });
+
+    it.each([
+      ['a shared journal', reversal],
+      ['a legacy credit', { ...reversal, outcome: { status: 'APPLIED', grossMinor: '1' } }],
+      ['a foreign buyer', { ...pending, payerOrganizationId: SUPPLIER }],
+      ['a foreign transaction', { ...pending, transactionId: 'TXN-2' }],
+      ['another return', { ...pending, returnRequestId: sibling.id }],
+      ['a denied reversal', new GatewayRequestError(403, 'denied')],
+      ['an unavailable reversal', new GatewayRequestError(503, 'unavailable')],
+    ])('keeps only the order review when a sibling has %s', async (_, record) => {
+      await start([transaction], pairReads, ...pairEvidence(reversal.outcome, record));
+      follow(openReview, '/wallet');
+      expect(document.querySelector('a[href^="/returns/"]')).toBeNull();
+      expectNotDisclosed(document.body.innerHTML, [sibling.id, RETURN_ID, reversalId]);
+      expect(document.body).not.toHaveTextContent(credit);
+    });
+
+    it.each([
+      { status: 'REVERSED' },
+      { id: 'TXN-2' },
+      { organizationId: SUPPLIER },
+      { counterpartyOrganizationId: BUYER },
+      { sourceReference: 'other-order' },
+    ])('stops at a mismatched posting %j and preserves the order review', async (different) => {
+      await start([transaction], [transactionPath], { ...transaction, ...different });
+      follow(openReview, '/wallet');
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+    });
+
     it('round-trips two equal wallet credits on one payment to their own returns', async () => {
-      await start([transaction]);
-      await showPair(follow(openReview, '/wallet'), {
-        ...reversal.outcome,
-        reversalId: siblingReversalId,
-      });
+      await start([transaction], pairReads, ...pairEvidence(siblingCredit));
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      await showPair(follow(openReview, '/wallet'), siblingCredit);
       expect(screen.getAllByRole('link', { name: transactionName })).toHaveLength(2);
       expect(document.body).toHaveTextContent('پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست');
       expectNotDisclosed(document.body.innerHTML, [
@@ -1726,7 +1845,7 @@ describe('resolved return to payer settlement', () => {
     });
 
     it('keeps the posted credit and its transaction off the pending sibling row', async () => {
-      await start([transaction]);
+      await start([transaction], pairReads, ...pairEvidence(pending.outcome));
       await showPair(follow(openReview, '/wallet'), pending.outcome);
       const row = refundRow(sibling.id);
       expect(row).toHaveTextContent('بازپرداخت در انتظار تصمیم است');
@@ -1750,12 +1869,7 @@ describe('resolved return to payer settlement', () => {
     });
 
     it('keeps a legacy credit visible without inferring a transaction from the amount', async () => {
-      await start([transaction]);
-      const review = follow(openReview, '/wallet');
-      respond(
-        wallet,
-        empty,
-        provider,
+      const legacy = [
         transaction,
         settlement,
         { items: [request] },
@@ -1765,7 +1879,11 @@ describe('resolved return to payer settlement', () => {
           ...reversal,
           outcome: { status: 'APPLIED', grossMinor: reversal.outcome.grossMinor },
         },
-      );
+      ];
+      await start([transaction], postingReads, ...legacy);
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      const review = follow(openReview, '/wallet');
+      respond(wallet, empty, provider, ...legacy);
       await showWallet(review);
       expectScopedReads(payer, reviewReads);
       expect(document.body).toHaveTextContent(credit);
