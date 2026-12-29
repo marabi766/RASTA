@@ -41,7 +41,7 @@ import type { Offer } from '@/server/marketplace';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { submitThroughSlot, useSlotActionState } from '@/lib/fenced-submission';
 import { setAsideOnOpen } from '@/lib/set-aside-link';
-import { ownText } from '@/lib/own-key';
+import { ownText, ownValue } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
 import {
@@ -103,17 +103,18 @@ export function SortQuantity(): React.JSX.Element | null {
   return <input type="hidden" name="quantity" value={checkout.count} />;
 }
 
+export interface SupplierReview {
+  readonly href: string;
+  readonly context: string;
+  readonly comparison?: SupplierComparison;
+}
+
 export function SupplierComparisonLink({
   href,
   context,
   comparison,
   children,
-}: {
-  href: string;
-  context: string;
-  comparison?: SupplierComparison;
-  children: ReactNode;
-}): React.JSX.Element {
+}: SupplierReview & { children: ReactNode }): React.JSX.Element {
   const checkout = useContext(ActiveCheckout);
   // A cleared or invalid edit must also clear the count from the original URL.
   const quantity = checkout?.choices.size ? checkout.count : comparison?.quantity;
@@ -247,6 +248,8 @@ export interface PlaceOrderFormProps {
   readonly offers: readonly Offer[];
   readonly product?: { readonly name: string; readonly sku: string; readonly unit: string };
   readonly supplierNames?: Readonly<Record<string, string>>;
+  /** Only readable supplier records with a return target for this exact offer. */
+  readonly supplierReviews?: Readonly<Record<string, SupplierReview>>;
   /** The signed stamp of each drawn offer's version, by offer id (`server/offer-stamp.ts`). */
   readonly offerStamps: Readonly<Record<string, string>>;
   readonly csrfToken: string;
@@ -337,6 +340,7 @@ function OrderForm({
   offerStamps,
   product,
   supplierNames,
+  supplierReviews,
   csrfToken,
   submissionId,
   context,
@@ -481,6 +485,7 @@ function OrderForm({
       offerStamps={offerStamps}
       product={product}
       supplierNames={supplierNames}
+      supplierReviews={supplierReviews}
       csrfToken={csrfToken}
       submissionId={currentSubmissionId}
     />
@@ -500,6 +505,7 @@ function OrderEntry({
   offerStamps,
   product,
   supplierNames,
+  supplierReviews,
   csrfToken,
   submissionId,
 }: {
@@ -515,6 +521,7 @@ function OrderEntry({
   offerStamps: Readonly<Record<string, string>>;
   product?: PlaceOrderFormProps['product'];
   supplierNames?: PlaceOrderFormProps['supplierNames'];
+  supplierReviews?: PlaceOrderFormProps['supplierReviews'];
   csrfToken: string;
   submissionId: string;
 }) {
@@ -537,12 +544,9 @@ function OrderEntry({
   const quantityError =
     offerId === values.offerId && quantity === values.quantity ? errors.quantity : undefined;
   const rangeError = !quantityError && quantity !== '' && !inRange ? rangeHint : undefined;
-  const ready =
-    !needsRefresh &&
-    inRange &&
-    priceValid &&
-    !!stamp &&
-    stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max;
+  const hasStamp = !!stamp && stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max;
+  const ready = !needsRefresh && inRange && priceValid && hasStamp;
+  const review = !pending && hasStamp ? ownValue(supplierReviews, offerId) : undefined;
   const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
   const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
@@ -734,6 +738,11 @@ function OrderEntry({
               </IsolatedText>{' '}
               — شناسه: <Identifier>{offer.supplierOrganizationId}</Identifier>
             </p>
+            {review ? (
+              <p>
+                <SupplierComparisonLink {...review}>بررسی تأمین‌کننده</SupplierComparisonLink>
+              </p>
+            ) : null}
             <p>
               قیمت واحد پیشنهاد:{' '}
               {priceValid ? formatMoney(offer.unitPriceMinor) : 'نامعتبر یا در دسترس نیست'}
