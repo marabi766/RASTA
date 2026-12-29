@@ -116,6 +116,10 @@ function issuanceRegion(): HTMLElement {
   return screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
 }
 
+const statements = { name: 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده' };
+const statementList = { name: 'صورت‌حساب صدورهای انتخاب‌شده' };
+const refreshStatements = { name: 'به‌روزرسانی صورت‌حساب‌ها' };
+
 describe('selected issuance reads', () => {
   const check = { name: 'بررسی صدورهای انتخاب‌شده' };
   const retry = { name: 'تلاش دوباره برای بررسی گروهی' };
@@ -123,8 +127,6 @@ describe('selected issuance reads', () => {
   const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
   const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
   const reply = { source: 'FIXTURE', items: [first, second] };
-  const statements = { name: 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده' };
-  const statementList = { name: 'صورت‌حساب صدورهای انتخاب‌شده' };
   const firstStatement = { name: 'مشاهدهٔ صورت‌حساب صدور ۱' };
   const secondStatement = { name: 'مشاهدهٔ صورت‌حساب صدور ۲' };
   const posted = { issuanceId: issued.issuanceId, statement: issuedStatement };
@@ -596,6 +598,7 @@ describe('all personal issuance outcomes', () => {
   const previous = { name: 'صفحهٔ قبلی نتایج صدور' };
   const retry = { name: 'دریافت دوبارهٔ فهرست نتایج صدور' };
   const recheck = { name: 'بررسی دوبارهٔ نتیجهٔ صدور ۱' };
+  const selectPosted = { name: 'انتخاب ردیف ۱ برای صورت‌حساب' };
   const continuation = issuanceOutcomesUrl + '&cursor=' + firstIssuanceOutcomes.nextCursor;
 
   it('shows retained, compensated and zero awards together and retries the same private page', async () => {
@@ -718,6 +721,114 @@ describe('all personal issuance outcomes', () => {
     expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱/);
   });
 
+  it('reads mixed statements in page order, checks only compensated receipts and refreshes a later offset', async () => {
+    const view = render(await page(empty));
+    const region = screen.getByRole('region', outcomes);
+    const list = within(region);
+    const items = firstIssuanceOutcomes.items.slice(0, 3);
+    const [posted, offset, before] = items.map(({ issuanceId }) => issuanceId);
+    const receipt = { ...reversedBreakdown, receiptRef: 'ab'.repeat(32) };
+    const reply = (statement: typeof issuedStatement): Response =>
+      json({
+        source: 'FIXTURE',
+        items: [
+          { issuanceId: posted, statement },
+          { issuanceId: offset, statement: reversedStatement },
+          { issuanceId: before, statement: null },
+        ],
+      });
+    const evidence = { source: 'FIXTURE', items: [items[2]] };
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', items }))
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [{ issuanceId: offset, receipt }] }))
+      .mockResolvedValueOnce(reply(issuedStatement))
+      .mockResolvedValueOnce(json(evidence))
+      .mockResolvedValueOnce(
+        reply({ ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' }),
+      )
+      .mockResolvedValueOnce(json(evidence));
+
+    fireEvent.click(list.getByRole('button', open));
+    fireEvent.click(await list.findByRole('button', { name: 'انتخاب ردیف ۳ برای صورت‌حساب' }));
+    fireEvent.click(list.getByRole('button', selectPosted));
+    expect(list.getByRole('button', checkReceipts)).toBeDisabled();
+    fireEvent.click(list.getByRole('checkbox', { name: 'انتخاب رسید کسر امتیاز ردیف ۲' }));
+    fireEvent.click(list.getByRole('button', checkReceipts));
+    expect(await list.findByText(receipt.receiptRef)).toBeVisible();
+    fireEvent.click(list.getByRole('button', statements));
+    const result = await list.findByRole('list', statementList);
+    const rows = within(result).getAllByRole('listitem');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent(
+      /ردیف ۱.*۱۲٬۳۴۵.*اصلاح بابت ابطال.*۰.*امتیاز باقی‌مانده.*۱۲٬۳۴۵/,
+    );
+    expect(rows[1]).toHaveTextContent(/ردیف ۲.*۲٬۰۰۱.*−۲٬۰۰۱.*امتیاز باقی‌مانده.*۰/);
+    expect(rows[2]).toHaveTextContent(/ردیف ۳.*پیش از ثبت امتیاز باطل شد و امتیازی اضافه نشد/);
+    expect(region).toHaveTextContent(/شبیه‌سازی.*قابل خرج یا تبدیل به اعتبار نیستند/);
+    expect(region).not.toHaveTextContent(/۱۵٬۰۰۰|۵٬۰۰۰|۲٬۶۵۵|۲٬۹۹۹/);
+    for (const secret of ['private-active', 'private-revoked', 'recheckRef', receipt.receiptRef])
+      expect(view.container.innerHTML + window.location.href).not.toContain(secret);
+
+    fireEvent.click(list.getByRole('button', refreshStatements));
+    expect(result).not.toBeInTheDocument();
+    const refreshed = await list.findByRole('list', statementList);
+    expect(within(refreshed).getAllByRole('listitem')[0]).toHaveTextContent(
+      /ردیف ۱.*۱۲٬۳۴۵.*−۱۲٬۳۴۵.*امتیاز باقی‌مانده.*۰/,
+    );
+    const statementReads = [
+      [issuanceUrl + '/statements', JSON.stringify({ issuanceIds: [posted, offset, before] })],
+      [issuanceUrl + '/outcomes', JSON.stringify({ issuanceIds: [before] })],
+    ];
+    expect(gateway.mock.calls.slice(1).map(([url, init]) => [String(url), init.body])).toEqual([
+      [issuanceUrl + '/compensation-receipts', JSON.stringify({ issuanceIds: [offset] })],
+      ...statementReads,
+      ...statementReads,
+    ]);
+  });
+
+  it.each(['denied', 'expired'])(
+    'clears posted totals when a statement refresh is %s',
+    async (failure) => {
+      render(await page(empty));
+      const region = screen.getByRole('region', outcomes);
+      const list = within(region);
+      const posted = firstIssuanceOutcomes.items[0]!;
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [posted] }))
+        .mockResolvedValueOnce(
+          json({
+            source: 'FIXTURE',
+            items: [{ issuanceId: posted.issuanceId, statement: issuedStatement }],
+          }),
+        );
+      fireEvent.click(list.getByRole('button', open));
+      fireEvent.click(await list.findByRole('button', selectPosted));
+      fireEvent.click(list.getByRole('button', statements));
+      expect(await list.findByRole('list', statementList)).toHaveTextContent('۱۲٬۳۴۵');
+      gateway.mockClear();
+      const clock = jest.spyOn(Date, 'now');
+      try {
+        if (failure === 'expired') clock.mockReturnValue(Date.now() + 61 * 60 * 1000);
+        else
+          gateway.mockResolvedValueOnce(
+            json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }),
+          );
+        fireEvent.click(list.getByRole('button', refreshStatements));
+        expect(region).not.toHaveTextContent('۱۲٬۳۴۵');
+        expect(await list.findByRole('alert')).toHaveTextContent(
+          failure === 'expired' ? 'از صفحهٔ اول شروع کنید' : 'دسترسی به فهرست نتایج صدور تأیید نشد',
+        );
+        expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۱۵٬۰۰۰|۲٬۶۵۵/);
+        expect(list.queryByRole('button', refreshStatements)).toBeNull();
+        expect(gateway).toHaveBeenCalledTimes(failure === 'expired' ? 0 : 1);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it('only offers a posted row for receipt review after its offset is verified', async () => {
     render(await page(empty));
     const list = within(screen.getByRole('region', outcomes));
@@ -732,10 +843,16 @@ describe('all personal issuance outcomes', () => {
       );
     fireEvent.click(list.getByRole('button', open));
     const refresh = await list.findByRole('button', recheck);
+    fireEvent.click(list.getByRole('button', selectPosted));
+    expect(list.getByRole('button', statements)).toBeEnabled();
     expect(list.queryByRole('checkbox')).toBeNull();
     expect(list.queryByRole('button', checkReceipts)).toBeNull();
     fireEvent.click(refresh);
-    fireEvent.click(await list.findByRole('checkbox'));
+    const box = await list.findByRole('checkbox');
+    expect(box).not.toBeChecked();
+    expect(list.getByRole('button', checkReceipts)).toBeDisabled();
+    expect(list.getByRole('button', statements)).toBeDisabled();
+    fireEvent.click(box);
     fireEvent.click(list.getByRole('button', checkReceipts));
     expect(await list.findByText(receipt.receiptRef)).toBeVisible();
     expect(list.getByRole('listitem')).toHaveTextContent(/۱۲٬۳۴۵.*−۱۲٬۳۴۵.*۰/);
@@ -747,7 +864,7 @@ describe('all personal issuance outcomes', () => {
     );
   });
 
-  it.each(['page', 'recheck', 'receipt', 'batch'])(
+  it.each(['page', 'recheck', 'receipt', 'batch', 'statements'] as const)(
     'ignores a late %s after changing tenants',
     async (request) => {
       const view = render(await page(empty));
@@ -756,6 +873,14 @@ describe('all personal issuance outcomes', () => {
       fireEvent.click(list.getByRole('button', open));
       const first = await list.findByRole('button', recheck);
       if (request === 'batch') fireEvent.click(list.getAllByRole('checkbox')[0]!);
+      if (request === 'statements') fireEvent.click(list.getByRole('button', selectPosted));
+      const buttons = {
+        page: next,
+        recheck,
+        receipt: { name: 'مشاهدهٔ رسید کسر امتیاز ۲' },
+        batch: checkReceipts,
+        statements,
+      };
       let finish!: (response: Response) => void;
       gateway.mockImplementationOnce(
         () =>
@@ -764,15 +889,7 @@ describe('all personal issuance outcomes', () => {
           }),
       );
       await act(async () => {
-        fireEvent.click(
-          request === 'page'
-            ? list.getByRole('button', next)
-            : request === 'batch'
-              ? list.getByRole('button', checkReceipts)
-              : request === 'receipt'
-                ? list.getByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز ۲' })
-                : first,
-        );
+        fireEvent.click(list.getByRole('button', buttons[request]));
       });
       view.rerender(await page(empty, member('ORG-B')));
       const other = within(screen.getByRole('region', outcomes));
@@ -783,31 +900,27 @@ describe('all personal issuance outcomes', () => {
       const emptyResult = await other.findByText(
         /برای شما نتیجه‌ای از صدور بیمه‌نامه ثبت نشده است/,
       );
+      const receipt = { ...reversedBreakdown, receiptRef: 'ab'.repeat(32) };
+      const replies = {
+        page: lastRevokedOutcomes,
+        recheck: { source: 'FIXTURE', outcome: issuedAfterCompensation },
+        receipt: { source: 'FIXTURE', receipt },
+        batch: {
+          source: 'FIXTURE',
+          items: [{ issuanceId: firstIssuanceOutcomes.items[1]!.issuanceId, receipt }],
+        },
+        statements: {
+          source: 'FIXTURE',
+          items: [
+            { issuanceId: firstIssuanceOutcomes.items[0]!.issuanceId, statement: issuedStatement },
+          ],
+        },
+      };
       await act(async () => {
-        finish(
-          json(
-            request === 'page'
-              ? lastRevokedOutcomes
-              : request === 'batch'
-                ? {
-                    source: 'FIXTURE',
-                    items: [
-                      {
-                        issuanceId: firstIssuanceOutcomes.items[1]!.issuanceId,
-                        receipt: { ...reversedBreakdown, receiptRef: 'ab'.repeat(32) },
-                      },
-                    ],
-                  }
-                : request === 'receipt'
-                  ? {
-                      source: 'FIXTURE',
-                      receipt: { ...reversedBreakdown, receiptRef: 'ab'.repeat(32) },
-                    }
-                  : { source: 'FIXTURE', outcome: issuedAfterCompensation },
-          ),
-        );
+        finish(json(replies[request]));
       });
       expect(emptyResult).toBeVisible();
+      expect(view.container).not.toHaveTextContent('۱۲٬۳۴۵');
       expect(view.container.innerHTML).not.toContain('ab'.repeat(32));
       expect(other.queryByRole('list', { hidden: true })).toBeNull();
       expect(other.queryByRole('button', previous)).toBeNull();
@@ -830,9 +943,6 @@ describe('receipt review on the revocation page', () => {
     receipt: { ...issuedAfterCompensation, receiptRef: 'cd'.repeat(32) },
   };
   const complete = { source: 'FIXTURE', items: [first, second] };
-  const statements = { name: 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده' };
-  const statementList = { name: 'صورت‌حساب صدورهای انتخاب‌شده' };
-  const refreshStatements = { name: 'به‌روزرسانی صورت‌حساب‌ها' };
   const reviewedStatement = { issuanceId: offset.issuanceId, statement: reversedStatement };
 
   it('reads current statements in page order and distinguishes confirmed pre-award from a private miss', async () => {

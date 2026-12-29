@@ -874,13 +874,12 @@ function issuanceRecheckRef(
         ? previous.receipt
         : undefined;
   const reviewPage = previous?.reviewPage;
-  // An individual detail proves its posting. On a review page only a
-  // revocation qualifies. A pre-award revocation has no posting.
+  // Both retained and compensated statements must match the original posting.
+  // A pre-award revocation has no posting. Only a compensation proves receipt eligibility.
   let reviewPosting: string | null | undefined;
   if (evidence && 'status' in evidence) {
     if (evidence.status === 'REVOKED_BEFORE_AWARD') reviewPosting = null;
-    else if (!reviewPage || evidence.status === 'COMPENSATED')
-      reviewPosting = issuancePosting(issuanceId, evidence.originalPoints);
+    else reviewPosting = issuancePosting(issuanceId, evidence.originalPoints);
   }
   const sealed = seal(
     {
@@ -963,7 +962,7 @@ function reviewedIssuances(
       selection = {
         pageId: target.reviewPage,
         posting: target.reviewPosting,
-        compensated: target.reviewPosting !== null,
+        compensated: !!target.compensation,
         cappedOnly: false,
       };
     }

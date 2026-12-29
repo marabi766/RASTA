@@ -1494,10 +1494,13 @@ describe('personal issuance revocation pages', () => {
       return submitIssuanceReceipt(form, 'reviewed');
     }
 
-    async function reviewedRefs(): Promise<string[]> {
-      gateway.mockResolvedValueOnce(Response.json(firstRevokedOutcomes));
-      const result = await submitIssuanceRevocations(mixedForm());
-      if (result.kind !== 'found') throw new Error('Expected mixed revocations');
+    async function reviewedRefs(view: 'all' | 'outcomes' = 'all'): Promise<string[]> {
+      const outcomes = view === 'outcomes';
+      gateway.mockResolvedValueOnce(
+        Response.json(outcomes ? firstIssuanceOutcomes : firstRevokedOutcomes),
+      );
+      const result = await submitIssuanceRevocations(outcomes ? outcomesForm() : mixedForm());
+      if (result.kind !== 'found') throw new Error('Expected reviewed issuances');
       gateway.mockClear();
       return result.revocations.map(({ recheckRef }) => recheckRef);
     }
@@ -1771,10 +1774,34 @@ describe('personal issuance revocation pages', () => {
       }
     });
 
-    it('rejects duplicate, excessive, unreviewed, active, pre-award and cross-page targets before transport', async () => {
+    it('withholds mixed statements when the posted issuance or original points do not match', async () => {
+      const refs = await reviewedRefs('outcomes');
+      const form = selection([refs[0]!, refs[1]!]);
+      const posted = {
+        issuanceId: firstIssuanceOutcomes.items[0]!.issuanceId,
+        statement: issuedStatement,
+      };
+      const offset = { issuanceId: first.issuanceId, statement: reversedStatement };
+      for (const invalid of [
+        { ...posted, issuanceId: 'private-active-other' },
+        {
+          ...posted,
+          statement: { ...issuedStatement, originalPoints: '12346', remainingPoints: '12346' },
+        },
+        { ...posted, statement: reversedStatement },
+      ]) {
+        gateway.mockResolvedValueOnce(
+          Response.json({ source: 'FIXTURE', items: [invalid, offset] }),
+        );
+        expect(await submitIssuanceStatements(form)).toStrictEqual({ kind: 'unavailable' });
+      }
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+
+    it('rejects duplicate, excessive, unreviewed and cross-page targets before transport', async () => {
       const refs = await reviewedRefs();
       const another = await reviewedRefs();
-      const active = await outcomesPage();
+      const active = await reviewedRefs('outcomes');
       gateway.mockResolvedValueOnce(
         Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }),
       );
@@ -1788,7 +1815,7 @@ describe('personal issuance revocation pages', () => {
         [first.issuanceId],
         [refs[1]! + 'x'],
         [direct.recheckRef],
-        [active.ref],
+        [active[0]!, refs[1]!],
         [refs[1]!, another[3]!],
       ]) {
         expect(await readSelectedReceipts(selection(candidates))).toStrictEqual({
@@ -1801,9 +1828,23 @@ describe('personal issuance revocation pages', () => {
           kind: 'invalid',
         });
       }
-      const mixed = selection([refs[0]!, refs[1]!]);
-      expect(await readSelectedReceipts(mixed)).toStrictEqual({ kind: 'invalid' });
-      expect(await submitIssuanceOutcomes(mixed)).toStrictEqual({ kind: 'invalid' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('restricts posted and pre-award review targets to statements even alongside a compensation', async () => {
+      const refs = await reviewedRefs('outcomes');
+      for (const ref of [refs[0]!, refs[2]!]) {
+        expect(await submitIssuanceReceipt(selection([ref]))).toStrictEqual({ kind: 'forbidden' });
+        expect(await submitIssuanceStatements(selection([ref]), 'single')).toStrictEqual({
+          kind: 'forbidden',
+        });
+        for (const targets of [[ref], [refs[1]!, ref]]) {
+          expect(await readSelectedReceipts(selection(targets))).toStrictEqual({ kind: 'invalid' });
+          expect(await submitIssuanceOutcomes(selection(targets))).toStrictEqual({
+            kind: 'invalid',
+          });
+        }
+      }
       expect(gateway).not.toHaveBeenCalled();
     });
 
@@ -1812,9 +1853,9 @@ describe('personal issuance revocation pages', () => {
       { name: 'statements', read: submitIssuanceStatements },
     ])(
       '$name requires an intact submission, CSRF, login, owner, organization and role for every selection',
-      async ({ read }) => {
-        const refs = await reviewedRefs();
-        const selected = [refs[1]!, refs[3]!];
+      async ({ name, read }) => {
+        const refs = await reviewedRefs(name === 'statements' ? 'outcomes' : 'all');
+        const selected = name === 'statements' ? refs.slice(0, 3) : [refs[1]!, refs[3]!];
         for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
           const form = selection(selected);
           form.delete(field);
