@@ -166,10 +166,13 @@ function policyRecordHref(
 }
 
 function renewalSource({
+  coverage,
+  validFrom,
   premiumMinor,
   validTo,
-}: InsurancePolicySummary): Pick<InsurancePolicySummary, 'premiumMinor' | 'validTo'> {
-  return { premiumMinor, validTo };
+  insuredValueMinor,
+}: InsurancePolicySummary): NonNullable<InsuranceReviewForm['preview']>['current'] {
+  return { coverage, validFrom, validTo, premiumMinor, insuredValueMinor };
 }
 
 function matchesRenewalPreview(

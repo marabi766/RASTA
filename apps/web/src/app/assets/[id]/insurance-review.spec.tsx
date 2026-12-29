@@ -6962,6 +6962,21 @@ describe('saved renewal simulation against its source policy', () => {
     describe('comparing two manually recovered renewal receipts', () => {
       const firstLabel = 'رسید بازیابی‌شدهٔ اول';
       const secondLabel = 'رسید بازیابی‌شدهٔ دوم';
+      const compareFresh = { name: 'مقایسهٔ هر دو رسید تمدید با پیشنهادهای تازه' };
+      const freshRegion = { name: 'مقایسه با انتخاب قبلی' };
+      const fresh = {
+        kind: 'COMPARISON',
+        current: preview.current,
+        quote: {
+          source: 'FIXTURE',
+          window: { ...coverageWindow, validFrom: '2027-01-11T00:00:00.000Z' },
+          offers: {
+            sampleA: { ...offer, premiumMinor: '480000', deductibleMinor: '35001' },
+            sampleB: { ...offer, premiumMinor: '9223372036854775807' },
+          },
+        },
+        tokens: { sampleA: 'fresh-private-a', sampleB: 'fresh-private-b' },
+      } as const;
 
       beforeEach(() => {
         sessionStorage.removeItem(slot);
@@ -6982,6 +6997,237 @@ describe('saved renewal simulation against its source policy', () => {
         expect(screen.queryByRole('button', withoutReference)).toBeNull();
         return view;
       }
+
+      async function recoverPair(
+        element = page(source.validTo, source.premiumMinor, true),
+        second: Extract<
+          InsuranceActions.InsuranceReviewState,
+          { kind: 'SIMULATED' }
+        > = otherReceipt,
+      ): Promise<ReturnType<typeof render>> {
+        const view = render(element);
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(second);
+        findReceipt(missing);
+        await compareManual();
+        await screen.findByRole('button', compareFresh);
+        expect(refreshOffers).not.toHaveBeenCalled();
+        return view;
+      }
+
+      it('compares each recovered simulation to its own fresh sample with one read-only request', async () => {
+        const { container } = await recoverPair();
+        refreshOffers.mockResolvedValueOnce(fresh);
+        fireEvent.click(screen.getByRole('button', compareFresh));
+        const region = within(await screen.findByRole('region', freshRegion));
+        const first = within(region.getByRole('group', { name: 'انتخاب ' + firstLabel }));
+        const second = within(region.getByRole('group', { name: 'انتخاب ' + secondLabel }));
+        expect(first.getByRole('table')).toHaveAccessibleName(
+          expect.stringContaining(samples.sampleB),
+        );
+        expect(first.getByRole('table')).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(first.getByRole('table')).toHaveTextContent(
+          formatMoney(fresh.quote.offers.sampleB.premiumMinor),
+        );
+        expect(first.getByRole('table')).toHaveTextContent('۱ ریال افزایش');
+        expect(first.getByRole('table')).toHaveTextContent('بدون تغییر');
+        expect(second.getByRole('table')).toHaveAccessibleName(
+          expect.stringContaining(samples.sampleA),
+        );
+        expect(second.getByRole('table')).toHaveTextContent('۲۰٬۰۰۰ ریال کاهش');
+        expect(second.getByRole('table')).toHaveTextContent('۱ ریال افزایش');
+        expect(region.queryByRole('button')).toBeNull();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expect(screen.getByRole('link', compareAgain)).toBeVisible();
+        expect(
+          refreshOffers.mock.calls.map(([asset, policy, key, form]) => [
+            asset,
+            policy,
+            key,
+            ...form.entries(),
+          ]),
+        ).toEqual([
+          [review.assetId, source.id, source.renewalRecoveryKey, [CSRF_FIELD, review.csrfToken]],
+        ]);
+        expectStatusRequests(missing, missing, otherReference);
+        expectPrivateReferences(container);
+        expect(container.innerHTML).not.toContain('fresh-private');
+        expect(sessionStorage).toHaveLength(0);
+      });
+
+      it.each(['same', 'different'])(
+        'preserves saved tab numbers and allows a fresh comparison only for matching windows (%s)',
+        async (windows) => {
+          sessionStorage.setItem(slot, saved);
+          action
+            .mockResolvedValueOnce(receipt)
+            .mockResolvedValueOnce(receipt)
+            .mockResolvedValueOnce(
+              windows === 'same' ? otherReceipt : { ...otherReceipt, window: shiftedWindow },
+            );
+          const { container } = render(page(source.validTo, source.premiumMinor, true));
+          await openRenewalPair();
+          expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+          expect(refreshOffers).not.toHaveBeenCalled();
+          if (windows === 'same') {
+            refreshOffers.mockResolvedValueOnce(fresh);
+            fireEvent.click(screen.getByRole('button', compareFresh));
+            const region = within(await screen.findByRole('region', freshRegion));
+            expect(region.getByRole('group', { name: 'انتخاب رسید شمارهٔ ۲' })).toHaveTextContent(
+              '۱ ریال افزایش',
+            );
+            expect(region.getByRole('group', { name: 'انتخاب رسید شمارهٔ ۱' })).toHaveTextContent(
+              '۲۰٬۰۰۰ ریال کاهش',
+            );
+          } else {
+            expect(screen.queryByRole('button', compareFresh)).toBeNull();
+          }
+          expectStatusRequests(otherReference, otherReference, reference);
+          expect(sessionStorage.getItem(slot)).toBe(saved);
+          expectPrivateReferences(container);
+        },
+      );
+
+      it('clears fresh amounts on transport failure for a recovered and a saved receipt', async () => {
+        sessionStorage.setItem(slot, saved);
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(otherReceipt);
+        const { container } = render(page(source.validTo, source.premiumMinor, true));
+        findReceipt(missing);
+        fireEvent.click(await screen.findByRole('button', { name: /^مقایسه با رسید شمارهٔ ۲/ }));
+        const button = await screen.findByRole('button', compareFresh);
+        expect(refreshOffers).not.toHaveBeenCalled();
+        refreshOffers.mockResolvedValueOnce(fresh).mockRejectedValueOnce(new Error(missing));
+        fireEvent.click(button);
+        const region = within(await screen.findByRole('region', freshRegion));
+        expect(region.getByRole('group', { name: 'انتخاب رسید بازیابی‌شده' })).toHaveTextContent(
+          '۱ ریال افزایش',
+        );
+        expect(region.getByRole('group', { name: 'انتخاب رسید شمارهٔ ۲' })).toHaveTextContent(
+          '۲۰٬۰۰۰ ریال کاهش',
+        );
+        fireEvent.click(button);
+        expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+        expect(screen.queryByRole('region', freshRegion)).toBeNull();
+        expect(screen.getByRole('button', compareFresh)).toBeEnabled();
+        expectStatusRequests(missing, missing, otherReference);
+        expect(sessionStorage.getItem(slot)).toBe(saved);
+        expectPrivateReferences(container);
+      });
+
+      it('keeps distinct historical amounts for the same sample and clears both on refusal', async () => {
+        const { container } = await recoverPair(undefined, {
+          ...receipt,
+          offer: fresh.quote.offers.sampleB,
+        });
+        refreshOffers
+          .mockResolvedValueOnce(fresh)
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        fireEvent.click(screen.getByRole('button', compareFresh));
+        const region = within(await screen.findByRole('region', freshRegion));
+        const first = region.getByRole('group', { name: 'انتخاب ' + firstLabel });
+        const second = region.getByRole('group', { name: 'انتخاب ' + secondLabel });
+        expect(first).toHaveTextContent('۱ ریال افزایش');
+        expect(second).toHaveTextContent('بدون تغییر');
+        expect(second).not.toHaveTextContent('۱ ریال افزایش');
+        fireEvent.click(screen.getByRole('button', compareFresh));
+        expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+        expect(screen.queryByRole('button', compareFresh)).toBeNull();
+        expect(screen.queryByRole('region', freshRegion)).toBeNull();
+        expectStatusRequests(missing, missing, otherReference);
+        expectPrivateReferences(container);
+      });
+
+      it.each([
+        ['missing source', { kind: 'COMPARISON', quote: fresh.quote, tokens: fresh.tokens }],
+        [
+          'changed policy',
+          { ...fresh, current: { ...preview.current, insuredValueMinor: '1000000' } },
+        ],
+        ['shifted window', { ...fresh, quote: { ...fresh.quote, window: shiftedWindow } }],
+        ['overlap', { ...fresh, quote: { ...fresh.quote, coverageOverlap: true } }],
+        ['second token missing', { ...fresh, tokens: { sampleB: fresh.tokens.sampleB } }],
+      ] as const)(
+        'rejects the entire fresh result on %s and permits an explicit retry',
+        async (_, result) => {
+          const { container } = await recoverPair();
+          refreshOffers.mockResolvedValueOnce(result).mockResolvedValueOnce(fresh);
+          fireEvent.click(screen.getByRole('button', compareFresh));
+          expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+          expect(screen.queryByRole('region', freshRegion)).toBeNull();
+          expect(container).not.toHaveTextContent(
+            formatMoney(fresh.quote.offers.sampleA.premiumMinor),
+          );
+          expect(container).not.toHaveTextContent(
+            formatMoney(fresh.quote.offers.sampleB.premiumMinor),
+          );
+          expect(screen.getByRole('table', savedComparison)).toBeVisible();
+          fireEvent.click(screen.getByRole('button', compareFresh));
+          expect(await screen.findByRole('region', freshRegion)).toBeVisible();
+          expect(refreshOffers).toHaveBeenCalledTimes(2);
+          expectStatusRequests(missing, missing, otherReference);
+          expectPrivateReferences(container);
+          expect(sessionStorage).toHaveLength(0);
+        },
+      );
+
+      it.each(['policy', 'holder', 'terms', 'history', 'pending', 'dismissal'])(
+        'drops a late fresh comparison after a change to %s',
+        async (change) => {
+          const history = (
+            policy = source,
+            key = policy.renewalRecoveryKey,
+            current = preview.current,
+          ): React.ReactElement => (
+            <HistoryReceipt
+              allowPending={false}
+              review={{ ...review, renewalPolicyId: policy.id }}
+              source={current}
+              recoveryKey={key}
+              policyNumber={policy.policyNumber}
+              renewalHref={renewalHref}
+              renewalComparisonHref={freshRenewal}
+              samples={samples}
+            />
+          );
+          const { container, rerender } = await recoverPair(history());
+          let finish!: (value: InsuranceActions.ComparisonState) => void;
+          refreshOffers.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finish = resolve;
+              }),
+          );
+          fireEvent.click(screen.getByRole('button', compareFresh));
+          expect(screen.getByRole('button', compareFresh)).toBeDisabled();
+          if (change === 'policy') rerender(history(other, source.renewalRecoveryKey));
+          if (change === 'holder') rerender(history(source, 'another-holder'));
+          if (change === 'terms')
+            rerender(
+              history(source, source.renewalRecoveryKey, {
+                ...preview.current,
+                premiumMinor: '430000',
+              }),
+            );
+          if (change === 'history') sessionStorage.setItem(slot, saved);
+          if (change === 'pending') sessionStorage.setItem(pendingSlot, pending);
+          if (change === 'dismissal')
+            fireEvent.click(screen.getByRole('button', { name: 'بستن مقایسهٔ رسیدها' }));
+          await act(async () => finish(fresh));
+          expect(screen.queryByRole('region', freshRegion)).toBeNull();
+          expect(screen.queryByRole('button', compareFresh)).toBeNull();
+          expect(container).not.toHaveTextContent(
+            formatMoney(fresh.quote.offers.sampleB.premiumMinor),
+          );
+          expect(refreshOffers).toHaveBeenCalledTimes(1);
+          expectStatusRequests(missing, missing, otherReference);
+          expectPrivateReferences(container);
+        },
+      );
 
       it('rechecks both references for the selected asset and policy with no saved history', async () => {
         const { container } = render(page(source.validTo, null, true));
@@ -7033,6 +7279,8 @@ describe('saved renewal simulation against its source policy', () => {
           await screen.findByText(/نوع و دورهٔ پوشش باید با رسید بازیابی‌شده یکسان باشد/),
         ).toBeVisible();
         expectNoTerms(container);
+        expect(screen.queryByRole('button', compareFresh)).toBeNull();
+        expect(refreshOffers).not.toHaveBeenCalled();
         expectStatusRequests(missing, missing, ...(first ? [] : [otherReference]));
         expect(sessionStorage).toHaveLength(0);
       });
