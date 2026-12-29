@@ -25,7 +25,11 @@ import {
 } from '@/lib/order-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
-import { PRODUCT_ID_PATTERN, shipmentStatusLabel } from '@/lib/inventory-commands';
+import {
+  PICKING_GROUP_PATTERN,
+  PRODUCT_ID_PATTERN,
+  shipmentStatusLabel,
+} from '@/lib/inventory-commands';
 import { formatQuantity } from '@/lib/inventory-fields';
 import { contextTagFor } from '@/server/context-tag';
 import { currentSession } from '@/server/current-session';
@@ -292,7 +296,7 @@ const PICKING_PURPOSE = 'seller-picking-stock';
 const PICKING_SECONDS = 55 * 60;
 const pickingFocus = z.strictObject({
   productId: z.string().regex(PRODUCT_ID_PATTERN),
-  group: z.string().regex(/^pick-[A-Za-z0-9_-]{16}$/),
+  group: z.string().regex(PICKING_GROUP_PATTERN),
   status: z.string().optional(),
   cursor: z.string().optional(),
 });
