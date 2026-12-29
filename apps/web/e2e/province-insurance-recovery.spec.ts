@@ -525,7 +525,13 @@ test('provincial insurance | verified issuance contract | only the owner sees th
         await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
         await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
         await checkNoPurchaseRewards(page);
-        await expect(history.getByText(/قابل خرج یا تبدیل به اعتبار نیستند/)).toBeVisible();
+        // The separate revocation panels have their own non-spendable notices.
+        // Verify the issuance notice, including its separation from purchase points.
+        const issuanceNotice = history.getByText(
+          'این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند.',
+          { exact: true },
+        );
+        await expect(issuanceNotice).toBeVisible();
         await expect(summary).toHaveText([points, '۰', points]);
         await history.getByText('جزئیات ۱ مورد صدور', { exact: true }).click();
         await expect(row.getByRole('heading', { name: 'صدور ۱', exact: true })).toBeVisible();
@@ -540,6 +546,7 @@ test('provincial insurance | verified issuance contract | only the owner sees th
         expect(reloaded?.status()).toBe(200);
         await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
         const corrected = [points, '−' + points, '۰'];
+        await expect(issuanceNotice).toBeVisible();
         await expect(summary).toHaveText(corrected);
         await history.getByText('جزئیات ۱ مورد صدور', { exact: true }).click();
         await expect(row.getByRole('heading', { name: 'صدور ۱ (باطل‌شده)' })).toBeVisible();

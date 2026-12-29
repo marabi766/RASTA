@@ -173,9 +173,9 @@ async function openProvincePlanner(page: Page): Promise<{
   expect((await page.goto('/platform'))?.status()).toBe(200);
   await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
   return {
-    inventory: page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' }),
-    returns: page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' }),
-    insurance: page.getByRole('checkbox', { name: 'بیمه' }),
+    inventory: page.getByRole('checkbox', { name: 'مدیریت موجودی انبار', exact: true }),
+    returns: page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات', exact: true }),
+    insurance: page.getByRole('checkbox', { name: 'بیمه', exact: true }),
     comparison: page.getByRole('region', { name: 'مقایسه با وضعیت فعلی' }),
     link: page.getByRole('link', { name: 'دریافت فایل طرح' }),
   };
@@ -422,7 +422,10 @@ async function checkBuyerCatalogue(
 
     await retry.click();
     await expect(table.locator('tbody tr')).toHaveCount(1);
-    const matched = new URL((await table.getByRole('link').getAttribute('href')) ?? '', LAYOUT_ORIGIN);
+    const matched = new URL(
+      (await table.getByRole('link').getAttribute('href')) ?? '',
+      LAYOUT_ORIGIN,
+    );
     expect(matched.origin + matched.pathname).toBe(LAYOUT_ORIGIN + '/marketplace/' + PRODUCT);
     expect(matched.username + matched.password + matched.hash).toBe('');
     const filters = { ...search, quantity: '15', ctx };
@@ -588,17 +591,26 @@ for (const width of [390, 1280]) {
           await expect(replacement).toHaveCount(0);
           await expectDraft();
         };
+        const keepInsurance = replacement.getByRole('checkbox', { name: 'حفظ بیمه', exact: true });
         const requestReplacement = async (): Promise<void> => {
           await previewRepair();
           await apply.click();
           await expect(replacement).toBeFocused();
+          await expect(keepInsurance).not.toBeChecked();
+          // Replacement restores inventory and return shipments to the draft.
+          // Only insurance is removed compared with the active profile.
+          await expect(
+            replacement.getByText('تفاوت پیش‌نویس جایگزین با وضعیت فعلی', { exact: true }),
+          ).toBeVisible();
           await expect(replacement.locator('dt')).toHaveText([
             'حذف از پیش‌نویس',
             'افزودن به پیش‌نویس',
+            'غیرفعال‌سازی',
           ]);
           await expect(replacement.locator('dd')).toHaveText([
             'بیمه',
             'مدیریت موجودی انبار، حمل مرجوعی قطعات',
+            'بیمه',
           ]);
           await expect(apply).toHaveCount(0);
           await expect(confirm).toBeEnabled();
@@ -617,6 +629,11 @@ for (const width of [390, 1280]) {
         await review.getByRole('button', { name: 'کنار گذاشتن فایل' }).click();
         await expectCancelled();
         await requestReplacement();
+        // Keeping insurance changes the preview but must not edit the draft.
+        await keepInsurance.check();
+        await expect(keepInsurance).toBeChecked();
+        await expect(replacement.getByText('غیرفعال‌سازی', { exact: true })).toHaveCount(0);
+        await expectDraft();
         await replacement.getByRole('button', { name: 'انصراف' }).click();
         await expectCancelled();
         await expectDownload(plan);
