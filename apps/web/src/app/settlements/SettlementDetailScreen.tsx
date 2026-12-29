@@ -15,8 +15,10 @@ import { formatJalaliDateLong, formatMoney, IRR } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { SETTLEMENT_SIMULATION_NOTICE } from '@/lib/settlement-fields';
 import { formatOrderAmount } from '@/app/orders/OrdersScreen';
-import type { ReadResult, Settlement } from '@/server/settlements';
+import type { ReadResult, Settlement, SettlementListQuery } from '@/server/settlements';
 import type { ReturnRefund } from '@/server/return-refund';
+
+import { SETTLEMENT_LIST_ORIGIN } from './settlement-href';
 
 export const RETURN_ID_PATTERN = /^RET_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -25,6 +27,7 @@ const SETTLEMENT_NAVIGATION = { from: 'settlement' } as const;
 
 interface RefundLookup {
   readonly context: string;
+  readonly list: SettlementListQuery | undefined;
   readonly stamp: string;
   readonly invalid: boolean;
   readonly evidence: { returnId: string; refund: ReturnRefund } | undefined;
@@ -38,7 +41,7 @@ const refundMessages = {
 };
 
 function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): React.JSX.Element {
-  const { evidence } = lookup;
+  const { evidence, list } = lookup;
   return (
     <Section headingId="return-refund" title="پیگیری بازپرداخت کالا">
       <form
@@ -48,6 +51,13 @@ function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): Re
         className="flex flex-wrap items-end gap-2"
       >
         <ContextField context={lookup.context} />
+        {list && (
+          <>
+            <input type="hidden" name="from" value={SETTLEMENT_LIST_ORIGIN} />
+            <input type="hidden" name="view" value={list.view} />
+            {list.cursor && <input type="hidden" name="cursor" value={list.cursor} />}
+          </>
+        )}
         <input type="hidden" name="lookup" value={lookup.stamp} />
         <label htmlFor="settlement-return" className="flex w-full max-w-sm flex-col gap-1 text-sm">
           <span id="settlement-return-label" className="font-medium">

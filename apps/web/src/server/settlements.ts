@@ -23,7 +23,7 @@ import {
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
-import { SETTLEMENT_READ_ROLES, type SettlementView } from '@/lib/settlement-fields';
+import { SETTLEMENT_READ_ROLES, SETTLEMENT_VIEWS } from '@/lib/settlement-fields';
 
 export type { ReadResult };
 
@@ -106,10 +106,12 @@ export interface SettlementPage {
 
 export const SETTLEMENTS_PER_PAGE = 20;
 
-export interface SettlementListQuery {
-  readonly view: SettlementView;
-  readonly cursor?: string;
-}
+// A cursor belongs to one side of the list. Discard an invalid position as a unit.
+export const settlementListQuerySchema = z.object({
+  view: z.enum(SETTLEMENT_VIEWS),
+  cursor: settlementIdSchema.optional(),
+});
+export type SettlementListQuery = Readonly<z.infer<typeof settlementListQuerySchema>>;
 
 async function read<S extends z.ZodTypeAny>(
   session: WebSession,
