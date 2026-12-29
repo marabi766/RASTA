@@ -7,8 +7,9 @@ import { useFormStatus } from 'react-dom';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import type {
+  PurchaseLookupIntent,
+  PurchaseLookupResult,
   PurchasePoints,
-  PurchaseStatementIntent,
   PurchaseStatementResult,
 } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
@@ -22,6 +23,20 @@ const messages = {
   forbidden: 'به صورت‌حساب آزمایشی دسترسی ندارید.',
   unavailable: 'دریافت صورت‌حساب آزمایشی انجام نشد. کمی بعد دوباره تلاش کنید.',
 };
+const outcomeMessages = {
+  invalid: messages.invalid,
+  missing: 'برای این شناسه در خریدهای شما نتیجهٔ آزمایشی پیدا نشد.',
+  forbidden: 'به نتیجهٔ آزمایشی خرید دسترسی ندارید.',
+  unavailable: 'دریافت نتیجهٔ آزمایشی خرید انجام نشد. کمی بعد دوباره تلاش کنید.',
+};
+const outcomeDescriptions = {
+  POSTED: 'ثبت امتیاز این خرید تأیید شد.',
+  COMPENSATED: 'کسر امتیاز این خرید تأیید شد.',
+  NO_ELIGIBLE_RULE: 'هیچ قاعدهٔ امتیازدهی شامل این خرید نشد. امتیازی ثبت نشد.',
+  REVERSED_BEFORE_AWARD: 'تسویهٔ این سفارش پیش از ثبت پاداش برگشت خورد. امتیازی ثبت نشد.',
+};
+const fixtureNotice =
+  'این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.';
 
 function points(value: string): string {
   return value.startsWith('-')
@@ -32,23 +47,27 @@ function points(value: string): string {
 type FoundStatement = Extract<PurchaseStatementResult, { kind: 'found' }>;
 type Totals = FoundStatement['totals'];
 type Statement = {
-  intent: PurchaseStatementIntent;
-  result: PurchaseStatementResult | { kind: 'loading' };
+  intent: PurchaseLookupIntent;
+  result: PurchaseLookupResult | { kind: 'loading' };
   previous: FoundStatement | null;
 };
 
-function statementLabel(intent: PurchaseStatementIntent, statement: Statement | null): string {
+function statementLabel(intent: PurchaseLookupIntent, statement: Statement | null): string {
   const breakdown = intent === 'breakdown';
   switch (statement?.intent === intent ? statement.result.kind : undefined) {
     case 'loading':
       return 'در حال دریافت…';
     case 'unavailable':
+      if (intent === 'outcome') return 'تلاش دوباره برای دریافت نتیجهٔ خرید';
       return breakdown
         ? 'تلاش دوباره برای دریافت ریز پاداش‌ها'
         : 'تلاش دوباره برای دریافت صورت‌حساب';
     case 'found':
+    case 'unposted':
+      if (intent === 'outcome') return 'بررسی دوبارهٔ نتیجهٔ خرید';
       return breakdown ? 'بررسی دوبارهٔ ریز پاداش‌ها' : 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
     default:
+      if (intent === 'outcome') return 'نتیجهٔ آزمایشی خرید';
       return breakdown ? 'ریز پاداش‌های آزمایشی' : 'صورت‌حساب امتیاز آزمایشی';
   }
 }
@@ -126,17 +145,32 @@ export function PointTotals({
   );
 }
 
-function PurchaseStatement({ result, previous }: Statement): React.JSX.Element | null {
+function PurchaseStatement({ intent, result, previous }: Statement): React.JSX.Element | null {
   if (result.kind === 'loading') return null;
-  if (result.kind !== 'found')
-    return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{messages[result.kind]}</p>;
+  if ('status' in result)
+    return (
+      <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
+        <h3 className="font-bold">نتیجهٔ آزمایشی این سفارش</h3>
+        <p>{outcomeDescriptions[result.status]}</p>
+        {result.kind === 'found' && (
+          <>
+            <p>تعداد پاداش‌های ثبت‌شده: {points(String(result.grantCount))}</p>
+            <p className="text-sm">{fixtureNotice}</p>
+            {previous && <p className="font-bold">{comparison(previous.totals, result.totals)}</p>}
+            <PointTotals totals={result.totals} />
+          </>
+        )}
+      </div>
+    );
+  if (result.kind !== 'found') {
+    const errors = intent === 'outcome' ? outcomeMessages : messages;
+    return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{errors[result.kind]}</p>;
+  }
   const previousLines = new Map(previous?.lines?.map((line) => [line.lineRef, line]));
   const details = (
     <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
       <h3 className="font-bold">صورت‌حساب امتیاز آزمایشی این سفارش</h3>
-      <p className="text-sm">
-        این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.
-      </p>
+      <p className="text-sm">{fixtureNotice}</p>
       {previous && !result.lines && (
         <p className="font-bold">{comparison(previous.totals, result.totals)}</p>
       )}
@@ -182,14 +216,14 @@ export function PurchaseLookup({
   const [statement, setStatement] = useState<Statement | null>(null);
   const busy = statement?.result.kind === 'loading' || pending;
 
-  async function readStatement(form: FormData, intent: PurchaseStatementIntent): Promise<void> {
+  async function readStatement(form: FormData, intent: PurchaseLookupIntent): Promise<void> {
     if (busy) return;
     const prior = statement?.intent === intent ? statement : null;
     const previous = prior?.result.kind === 'found' ? prior.result : (prior?.previous ?? null);
     const request: Statement = { intent, result: { kind: 'loading' }, previous };
     setStatement(request);
     setEdited(true);
-    let result: PurchaseStatementResult;
+    let result: PurchaseLookupResult;
     try {
       result = await findPurchasePoints(form, intent);
       if (intent === 'breakdown' && result.kind === 'found')
@@ -213,7 +247,7 @@ export function PurchaseLookup({
       <p id="order-hint" className="text-sm text-content-muted">
         شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر می‌گیرد.
       </p>
-      <div className={statements ? 'grid gap-2 sm:grid-cols-3' : 'flex flex-col gap-2 sm:flex-row'}>
+      <div className={statements ? 'grid gap-2 sm:grid-cols-2' : 'flex flex-col gap-2 sm:flex-row'}>
         <input
           id="orderId"
           name="orderId"
@@ -223,7 +257,7 @@ export function PurchaseLookup({
           spellCheck={false}
           aria-labelledby="order-label"
           aria-describedby="order-hint"
-          className={`${controlClassName} sm:col-span-3`}
+          className={`${controlClassName} col-span-full`}
           readOnly={busy}
           onChange={() => {
             setStatement(null);
@@ -234,7 +268,7 @@ export function PurchaseLookup({
           جست‌وجوی امتیاز خرید
         </Button>
         {statements &&
-          (['statement', 'breakdown'] as const).map((intent) => (
+          (['outcome', 'statement', 'breakdown'] as const).map((intent) => (
             <Button
               key={intent}
               type="button"

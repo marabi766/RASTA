@@ -1412,11 +1412,28 @@ const compensatedPurchase = {
 };
 // Nonnegative line balances must each be zero when their validated sum is zero.
 const purchaseReceipt = purchaseBreakdown.safeExtend(compensatedPurchase);
-const confirmedOutcome = statementTotals.safeExtend({
-  ...compensatedPurchase,
+const purchaseOutcomePath = '/v1/rewards/me/purchase/outcome';
+const awardedPurchase = statementTotals.safeExtend({
   eligible: z.literal(true),
   grantCount: positiveCount,
 });
+const confirmedOutcome = awardedPurchase.safeExtend(compensatedPurchase);
+const purchaseOutcome = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('NO_ELIGIBLE_RULE'),
+    eligible: z.literal(false),
+    addedPoints: z.literal('0'),
+  }),
+  z.strictObject({
+    status: z.literal('REVERSED_BEFORE_AWARD'),
+    eligible: z.literal(true),
+    addedPoints: z.literal('0'),
+  }),
+  awardedPurchase.safeExtend({ status: z.literal('POSTED'), compensationPoints: z.literal('0') }),
+  awardedPurchase
+    .safeExtend({ status: z.literal('COMPENSATED'), receiptRef: purchaseEvidenceRef.optional() })
+    .refine((row) => row.compensationPoints !== '0'),
+]);
 
 function purchaseLineDigest(lines: z.infer<typeof purchaseStatementLine>[]): string {
   // Match by grant even when the response order changes or two awards are equal.
@@ -1437,6 +1454,7 @@ const purchaseStatementReads = {
 } as const;
 
 export type PurchaseStatementIntent = keyof typeof purchaseStatementReads;
+export type PurchaseLookupIntent = PurchaseStatementIntent | 'outcome';
 type StatementTotals = z.infer<typeof statementTotals>;
 export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 export type PurchaseStatementResult =
@@ -1447,6 +1465,11 @@ export type PurchaseStatementResult =
       receiptHandle?: string;
     }
   | HistoryReadFailure;
+type PurchaseOutcomeResult =
+  | { kind: 'unposted'; status: 'NO_ELIGIBLE_RULE' | 'REVERSED_BEFORE_AWARD' }
+  | { kind: 'found'; status: 'POSTED' | 'COMPENSATED'; grantCount: number; totals: StatementTotals }
+  | HistoryReadFailure;
+export type PurchaseLookupResult = PurchaseStatementResult | PurchaseOutcomeResult;
 export type PurchaseReceiptResult =
   { kind: 'confirmed'; receiptRef: string; recheckRef: string } | HistoryReadFailure;
 
@@ -2230,6 +2253,36 @@ export async function lookupPurchaseStatement(
   return { ...result, receiptHandle };
 }
 
+export async function lookupPurchaseOutcome(
+  session: WebSession,
+  orderId: unknown,
+): Promise<PurchaseOutcomeResult> {
+  if (!purchaseStatementOwner(session)) return { kind: 'forbidden' };
+  const parsed = purchaseOrderId.safeParse(orderId);
+  if (!parsed.success) return { kind: 'invalid' };
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: purchaseOutcomePath,
+    idempotency: 'NONE',
+    body: { orderId: parsed.data },
+    schema: z.strictObject({ source: z.literal('FIXTURE'), outcome: purchaseOutcome.nullable() }),
+    mapping: { paths: {}, fallback: 'دریافت نتیجهٔ امتیاز خرید انجام نشد.' },
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  const outcome = reply.data.outcome;
+  if (!outcome) return { kind: 'missing' };
+  if ('addedPoints' in outcome) return { kind: 'unposted', status: outcome.status };
+  // Receipt evidence stays private until the signed breakdown is independently matched.
+  const { status, grantCount, originalPoints, compensationPoints, netPoints } = outcome;
+  return {
+    kind: 'found',
+    status,
+    grantCount,
+    totals: { originalPoints, compensationPoints, netPoints },
+  };
+}
+
 export async function readPurchaseReceipt(
   session: WebSession,
   reference: string,
@@ -2263,7 +2316,7 @@ export async function readPurchaseReceipt(
   // A matching breakdown alone cannot identify the confirmed settlement reversal.
   const outcome = await writeThroughGateway(session, {
     ...read,
-    path: '/v1/rewards/me/purchase/outcome',
+    path: purchaseOutcomePath,
     schema: z.strictObject({ source: z.literal('FIXTURE'), outcome: confirmedOutcome.nullable() }),
   });
   if (personalReadDenied(outcome)) return { kind: 'forbidden' };

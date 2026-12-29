@@ -1,16 +1,20 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import type { PurchaseStatementIntent, PurchaseStatementResult } from '@/server/rewards';
+import type {
+  PurchaseLookupIntent,
+  PurchaseLookupResult,
+  PurchaseStatementResult,
+} from '@/server/rewards';
 import { findPurchasePoints, submitPurchaseReceipt } from './actions';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 
 jest.mock('./actions', () => ({ findPurchasePoints: jest.fn(), submitPurchaseReceipt: jest.fn() }));
 
-const statementAction: (
+const lookupAction: (
   form: FormData,
-  intent: PurchaseStatementIntent,
-) => Promise<PurchaseStatementResult> = findPurchasePoints;
-const lookup = jest.mocked(statementAction);
+  intent: PurchaseLookupIntent,
+) => Promise<PurchaseLookupResult> = findPurchasePoints;
+const lookup = jest.mocked(lookupAction);
 const readReceipt = jest.mocked(submitPurchaseReceipt);
 const orderId = 'ORD_' + '1'.repeat(26);
 const label = 'صورت‌حساب امتیاز آزمایشی';
@@ -78,6 +82,91 @@ function openStatement(): HTMLElement {
 beforeEach(() => {
   lookup.mockReset();
   readReceipt.mockReset();
+});
+
+describe('personal purchase outcome', () => {
+  const open = 'نتیجهٔ آزمایشی خرید';
+  const refresh = 'بررسی دوبارهٔ نتیجهٔ خرید';
+  const posted = { ...award, status: 'POSTED', grantCount: 1 } as const;
+  const reversed = { ...compensated, status: 'COMPENSATED', grantCount: 1 } as const;
+
+  it('clears stale points on failure and counts a late offset only once across retries', async () => {
+    lookup
+      .mockResolvedValueOnce(posted)
+      .mockResolvedValueOnce({ kind: 'unavailable' })
+      .mockResolvedValue(reversed);
+    const input = enterOrder();
+    fireEvent.click(screen.getByRole('button', { name: open }));
+    const result = await screen.findByRole('status');
+    expect(result).toHaveTextContent('نتیجهٔ آزمایشی این سفارش');
+    expect(result).toHaveTextContent('ثبت امتیاز این خرید تأیید شد');
+    expect(result).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+    expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۵$/);
+    fireEvent.click(screen.getByRole('button', { name: refresh }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'دریافت نتیجهٔ آزمایشی خرید انجام نشد',
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
+    const retry = await screen.findByRole('status');
+    expect(retry).toHaveTextContent('کسر امتیاز این خرید تأیید شد');
+    expect(retry).toHaveTextContent('۵ امتیاز آزمایشی بابت اصلاح');
+    expect(screen.getByText('−۵')).toHaveAttribute('dir', 'ltr');
+    expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+    fireEvent.click(screen.getByRole('button', { name: refresh }));
+    expect(await screen.findByRole('status')).toHaveTextContent('تغییری نکرده‌اند');
+    expect(screen.queryByText(/بابت اصلاح/)).toBeNull();
+    expect(lookup).toHaveBeenCalledTimes(4);
+    for (const [form, intent] of lookup.mock.calls) {
+      expectOrderForm(form);
+      expect(intent).toBe('outcome');
+    }
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(window.location.href).not.toContain(orderId);
+  });
+
+  it.each([
+    ['NO_ELIGIBLE_RULE', 'هیچ قاعدهٔ امتیازدهی شامل این خرید نشد'],
+    ['REVERSED_BEFORE_AWARD', 'پیش از ثبت پاداش برگشت خورد'],
+  ] as const)('shows %s without inferring an award', async (status, message) => {
+    lookup.mockResolvedValueOnce({ kind: 'unposted', status });
+    enterOrder();
+    fireEvent.click(screen.getByRole('button', { name: open }));
+    const result = await screen.findByRole('status');
+    expect(result).toHaveTextContent('آزمایشی');
+    expect(result).toHaveTextContent(message);
+    expect(result).toHaveTextContent('امتیازی ثبت نشد');
+    expect(result).not.toHaveTextContent(/امتیاز خالص|POSTED|ELIGIBLE|REVERSED/);
+  });
+
+  it('drops late and duplicate responses when the organization changes', async () => {
+    let finish: (result: PurchaseLookupResult) => void;
+    lookup
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ kind: 'missing' });
+    const view = render(lookupForm());
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: orderId } });
+    const button = screen.getByRole('button', { name: open });
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    view.rerender(lookupForm('new-organization'));
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: orderId } });
+    fireEvent.click(screen.getByRole('button', { name: open }));
+    expect(await screen.findByRole('status')).toHaveTextContent('نتیجهٔ آزمایشی پیدا نشد');
+    await act(async () => {
+      finish(posted);
+    });
+    expect(screen.getByRole('status')).toHaveTextContent('نتیجهٔ آزمایشی پیدا نشد');
+    expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  });
 });
 
 describe('compensation receipt for a reversed purchase', () => {
