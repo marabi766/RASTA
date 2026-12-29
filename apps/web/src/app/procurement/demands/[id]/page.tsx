@@ -1,12 +1,12 @@
 import { notFound, redirect } from 'next/navigation';
 
 import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { DEMAND_NOTICES, isDemandStatus } from '@/lib/demand-commands';
+import { DEMAND_NOTICES } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
+import { demandListNavigation } from '@/server/demand-list-navigation';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
-import { discoveryCursorSchema } from '@/server/rfq-links';
 import { fetchAggregation, fetchDemand, fetchDemandAggregation } from '@/server/demands';
 import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
@@ -46,12 +46,7 @@ export default async function DemandPage({
   if (!views.includes('aggregations')) notFound();
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
   const context = pageContext(session);
-  const status = typeof query.status === 'string' ? query.status.trim() : undefined;
-  const cursor = typeof query.cursor === 'string' ? query.cursor.trim() : undefined;
-  const list = {
-    status: isDemandStatus(status) ? status : undefined,
-    cursor: discoveryCursorSchema.safeParse(cursor).data,
-  };
+  const { query: list } = demandListNavigation(session, query);
   const backHref = demandsHref({ context, ...list });
 
   const result =

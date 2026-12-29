@@ -242,7 +242,7 @@ describe('the list', () => {
     { page: 'empty follow-up', position: 2, items: [] },
     { page: 'last allowed empty page', position: DEMAND_LIST_MAX_PAGES, items: [] },
   ])('$page', ({ position, items }) => {
-    it.each([' \t', ' C', 'C\u00a0'])(
+    it.each([' \t', ' C', 'C\u00a0', 'x'.repeat(513), 'C\ud800', '\udfffC'])(
       'rejects %j before returning or following it',
       async (nextCursor) => {
         const before = Array.from({ length: position - 1 }, (_, index) =>
