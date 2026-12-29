@@ -5,14 +5,17 @@ import { actingAccessToken } from '@/test/session-token';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import {
+  fetchActiveReservations,
   fetchReservation,
   issueReservation,
   mintReservationSubmission,
   releaseReservation,
+  RESERVATIONS_PER_PAGE,
   reserveStock,
   type StockReservation,
 } from './inventory-reservations';
 import type { WebSession } from './session';
+import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
 import { isBoundSubmissionId } from './submission';
 
 const OWNER = 'ORG-OWNER';
@@ -93,6 +96,193 @@ function gateway(...responses: Response[]): Request[] {
 const receipt = (row = held): Response => Response.json({ reservations: [row] }, { status: 201 });
 const route = (call: Request): string => `${call.method} ${new URL(call.url).pathname}`;
 const key = (call: Request): string | null => call.headers.get('idempotency-key');
+
+describe('active reservations by stock item', () => {
+  const second = { ...held, id: `SRV_${ULID}2`, expiresAt: expiry };
+  const items = Array.from({ length: RESERVATIONS_PER_PAGE }, (_, index) => ({
+    ...held,
+    id: `SRV_${String(RESERVATIONS_PER_PAGE + 2 - index).padStart(26, '0')}`,
+  }));
+  const firstPage = { items, hasMore: true, nextCursor: items.at(-1)?.id };
+  const lastPage = { items: [second, held], hasMore: false, nextCursor: null };
+
+  it('recovers the next page and submits fresh owner-bound issue and release forms', async () => {
+    const issued = { ...consumed, id: second.id, expiresAt: expiry };
+    const released = { ...consumed, status: 'RELEASED' };
+    const calls = gateway(
+      Response.json(firstPage),
+      Response.json({
+        ...lastPage,
+        items: [{ ...second, createdBy: 'private' }, held],
+        extra: 'private',
+      }),
+      Response.json(issued),
+      Response.json(released),
+    );
+    const first = await fetchActiveReservations(session, item.stockItemId);
+    if (first.kind !== 'OK' || !first.data.nextCursor) throw new Error(first.kind);
+    expect(first.data).toEqual(firstPage);
+    const page = await fetchActiveReservations(session, item.stockItemId, first.data.nextCursor);
+    if (page.kind !== 'OK') throw new Error(page.kind);
+    expect(page.data).toEqual(lastPage);
+    const query = {
+      status: 'ACTIVE',
+      stockItemId: item.stockItemId,
+      limit: String(RESERVATIONS_PER_PAGE),
+    };
+    expect(calls.map((call) => Object.fromEntries(new URL(call.url).searchParams))).toEqual([
+      query,
+      { ...query, cursor: firstPage.nextCursor },
+    ]);
+
+    const [toIssue, toRelease] = page.data.items;
+    if (!toIssue || !toRelease) throw new Error('Missing recovered holds');
+    const issue = mint({ action: 'issue', reservation: toIssue });
+    const release = mint({ action: 'release', reservation: toRelease });
+    expect(mint({ action: 'issue', reservation: toIssue })).not.toBe(issue);
+    const other = { ...session, organizationId: OTHER, accessToken: actingAccessToken(OTHER) };
+    expect(await issueReservation(other, issue)).toEqual({ kind: 'INVALID_SUBMISSION' });
+    expect(await releaseReservation(other, release)).toEqual({ kind: 'INVALID_SUBMISSION' });
+    expect(await issueReservation(session, issue)).toMatchObject({ kind: 'CREATED', data: issued });
+    expect(await releaseReservation(session, release)).toMatchObject({
+      kind: 'CREATED',
+      data: released,
+    });
+    expect(calls.map(route)).toEqual([
+      `GET ${PATH}`,
+      `GET ${PATH}`,
+      `POST ${PATH}/${second.id}/issue`,
+      `POST ${PATH}/${held.id}/release`,
+    ]);
+    for (const call of calls) {
+      expect(call.headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+      expect(call.headers.get('x-organization-id')).toBe(OWNER);
+      expect(call.headers.get('x-correlation-id')).toBeTruthy();
+      if (call.method === 'GET') {
+        expect(key(call)).toBeNull();
+      } else {
+        expect(isBoundSubmissionId(key(call), session)).toBe(true);
+        expect(isBoundSubmissionId(key(call), other)).toBe(false);
+        expect(await call.json()).toEqual({ expectedVersion: held.version });
+      }
+    }
+    expect(new Set(calls.slice(2).map(key)).size).toBe(2);
+  });
+
+  it('allows owner readers to see holds and rechecks expiry before signing either action', async () => {
+    const reader = { ...session, accessToken: actingAccessToken(OWNER, ['ORGANIZATION_ADMIN']) };
+    gateway(Response.json(lastPage));
+    const page = await fetchActiveReservations(reader, item.stockItemId);
+    if (page.kind !== 'OK' || !page.data.items[0]) throw new Error(page.kind);
+    const reservation = page.data.items[0];
+    for (const action of ['issue', 'release'] as const) {
+      expect(mintReservationSubmission(reader, { action, reservation })).toBeNull();
+    }
+    jest.mocked(Date.now).mockReturnValue(Date.parse(expiry));
+    for (const action of ['issue', 'release'] as const) {
+      expect(mintReservationSubmission(session, { action, reservation })).toBeNull();
+    }
+  });
+
+  it('never sends a recovery query without the pinned organization', async () => {
+    const calls = gateway();
+    const none = { ...session, organizationId: null, accessToken: actingAccessToken(null) };
+    const revoked = { ...session, accessToken: actingAccessToken(OTHER) };
+    await expect(fetchActiveReservations(none, item.stockItemId)).rejects.toThrow(
+      NoActingOrganization,
+    );
+    await expect(fetchActiveReservations(revoked, item.stockItemId)).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('rejects invalid stock filters and cursors before dispatch', async () => {
+    const calls = gateway();
+    for (const [stockItemId, cursor] of [
+      ['', undefined],
+      [`${item.stockItemId}&status=RELEASED`, undefined],
+      [item.stockItemId, ''],
+      [item.stockItemId, item.stockItemId],
+      [item.stockItemId, `${held.id}&stockItemId=other`],
+    ] as const) {
+      expect(await fetchActiveReservations(session, stockItemId, cursor)).toEqual({
+        kind: 'NOT_FOUND',
+      });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['foreign owner', foreign],
+    ['foreign holder', { ...held, holderOrganizationId: OTHER }],
+    ['wrong stock item', { ...held, stockItemId: `SKI_${ULID}2` }],
+    ['different warehouse', { ...held, warehouseId: `WHS_${ULID}2` }],
+    ['wrong version', { ...held, version: 2 }],
+    ['consumed', consumed],
+    ['expired', { ...consumed, status: 'EXPIRED', expiresAt: expiry, endedAt: expiry }],
+    ['due before sweep', { ...held, expiresAt: expiry }],
+  ])('withholds the entire page when a hold is invalid (%s)', async (_, row) => {
+    jest.mocked(Date.now).mockReturnValue(Date.parse(expiry));
+    gateway(Response.json({ ...lastPage, items: [{ ...second, expiresAt: null }, row] }));
+    expect(await fetchActiveReservations(session, item.stockItemId)).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['malformed cursor', { ...firstPage, nextCursor: 'private' }],
+    ['missing cursor field', { ...lastPage, nextCursor: undefined }],
+    ['non-boolean hasMore', { ...lastPage, hasMore: 'false' }],
+    ['wrong last ID', { ...firstPage, nextCursor: held.id }],
+    ['missing continuation', { ...firstPage, nextCursor: null }],
+    ['unexpected continuation', { ...lastPage, nextCursor: held.id }],
+    ['short continuation', { ...lastPage, nextCursor: held.id, hasMore: true }],
+    ['oversized page', { ...lastPage, items: [...items, held] }],
+    ['duplicate', { ...lastPage, items: [held, held] }],
+    ['ascending', { ...lastPage, items: [held, second] }],
+  ])('does not expose rows with invalid pagination (%s)', async (_, page) => {
+    gateway(Response.json(page));
+    expect(await fetchActiveReservations(session, item.stockItemId)).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([second.id, held.id])(
+    'requires rows strictly below the requested cursor %s',
+    async (cursor) => {
+      gateway(Response.json(lastPage));
+      expect(await fetchActiveReservations(session, item.stockItemId, cursor)).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('distinguishes an empty final page from failures without leaking gateway details', async () => {
+    const empty = { ...lastPage, items: [] };
+    const problem = (status: number): Response => Response.json({ message: 'private' }, { status });
+    gateway(
+      Response.json(empty),
+      problem(403),
+      problem(404),
+      problem(503),
+      new Response('private'),
+    );
+    const read = () => fetchActiveReservations(session, item.stockItemId, held.id);
+    expect(await read()).toEqual({ kind: 'OK', data: empty });
+    expect(await read()).toEqual({ kind: 'FORBIDDEN' });
+    expect(await read()).toEqual({ kind: 'NOT_FOUND' });
+    expect(await read()).toEqual({
+      kind: 'UNAVAILABLE',
+      status: 503,
+      correlationId: expect.any(String),
+    });
+    expect(await read()).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+});
 
 it('issues a freshly retrieved reservation in one request and cannot reissue the receipt', async () => {
   const calls = gateway(receipt(), Response.json(held), Response.json(consumed));
@@ -388,6 +578,7 @@ it('rechecks roles on use and limits reads to the owner-side roles', async () =>
     expect(mintReservationSubmission(changed, { action: 'reserve' })).toBeNull();
     expect(await issueReservation(changed, token)).toMatchObject({ kind: 'FORBIDDEN' });
     expect(await fetchReservation(changed, held.id)).toEqual({ kind: 'FORBIDDEN' });
+    expect(await fetchActiveReservations(changed, item.stockItemId)).toEqual({ kind: 'FORBIDDEN' });
   }
   const reader = { ...session, accessToken: actingAccessToken(OWNER, ['ORGANIZATION_ADMIN']) };
   expect(mintReservationSubmission(reader, { action: 'reserve' })).toBeNull();
