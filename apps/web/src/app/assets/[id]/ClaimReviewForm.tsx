@@ -4,7 +4,7 @@ import { useActionState, useState, type ReactNode } from 'react';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { ClaimReviewFormData } from '@/server/asset-records';
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, Field, IsolatedText, controlClassName } from '@/ui';
 import { submitClaimReview } from './claim-review-actions';
 
 const NOTE_LIMIT = 1000;
@@ -45,6 +45,14 @@ export function ClaimReviewForm({ form }: { form: ClaimReviewFormData }): ReactN
       {state && <Alert tone="warning">{state.message}</Alert>}
       {deciding && (
         <>
+          {form.description !== null && (
+            <dl className="min-w-0">
+              <dt className="font-medium">شرح حادثه</dt>
+              <dd className="whitespace-pre-wrap break-words">
+                <IsolatedText>{form.description}</IsolatedText>
+              </dd>
+            </dl>
+          )}
           <p>
             پیش از تصمیم، مدارک پرونده را بررسی کنید. ثبت تصمیم به معنی تأیید بیمه‌گر یا پرداخت
             نیست.

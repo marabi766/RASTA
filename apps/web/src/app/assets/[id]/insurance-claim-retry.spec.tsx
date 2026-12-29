@@ -991,7 +991,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       evidence: readonly unknown[] = [attachment],
       dossier: readonly unknown[] = files.dossier,
     ): void {
-      answer(200, [other, { ...selected, status: detail.status }], [policy], 200, {
+      const unrelated = { ...other, description: 'شرح محرمانهٔ پروندهٔ دیگر' };
+      answer(200, [unrelated, { ...selected, status: detail.status }], [policy], 200, {
         dossier,
         evidence,
         detail: {
@@ -1016,6 +1017,99 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const photo = { id: 'ADR-TWO', documentId: 'DOC-TWO', kind: 'PHOTO', title: 'تصویر خسارت' };
     const sameTime = { ...attachment, id: 'CLD-TWO', documentId: photo.documentId };
     const evidenceList = 'زمان ثبت و حذف مدارک';
+
+    it('shows only the matched narrative as text and keeps it out of links and action fields', async () => {
+      const description = 'هنگام گردش به چپ،\nآینهٔ خودرو با <b>مانع</b> برخورد کرد.';
+      serve({ ...authorized, description });
+      const view = render(await records(focused));
+      const form = reviewForm(decide);
+      expect(within(form).getByText('شرح حادثه')).toBeVisible();
+      const narrative = within(form).getByText(/هنگام گردش به چپ/);
+      expect(narrative).toBeVisible();
+      expect(narrative.textContent).toBe(description);
+      expect(narrative).toHaveAttribute('dir', 'auto');
+      expect(narrative.children).toHaveLength(0);
+      expect(screen.getByRole('list', { name: evidenceList })).toHaveTextContent(doc.title);
+      expect(view.container.innerHTML).not.toMatch(/محرمانه|PRIV-CLAIM-TEST|9007199254740993/);
+      for (const link of screen.getAllByRole<HTMLAnchorElement>('link')) {
+        expect(decodeURIComponent(link.href)).not.toContain('آینه');
+      }
+
+      const data = new FormData(form);
+      expect(Array.from(data.keys()).sort()).toEqual([
+        'approvedAmountMinor',
+        'baseline',
+        'csrf',
+        'decision',
+        'notes',
+        'submission',
+      ]);
+      expect(Array.from(data.values()).join('')).not.toContain('آینه');
+      const body = String(data.get('baseline')).split('.')[0] ?? '';
+      expect(JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))).toEqual({
+        assetId,
+        claimAnchor: focus,
+        status: 'UNDER_REVIEW',
+        version: expect.stringMatching(/^[\w-]{43}$/),
+        submissionId: data.get('submission'),
+        exp: expect.any(Number),
+      });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('refuses a decision when only the narrative changed and resets the draft on reread', async () => {
+      serve(authorized);
+      const view = render(await records(focused));
+      const form = reviewForm(decide);
+      expect(within(form).getByText(filingBody.description)).toBeVisible();
+      fireEvent.change(within(form).getByRole('combobox'), { target: { value: 'APPROVED' } });
+      fireEvent.change(within(form).getByLabelText(/مبلغ تأییدشده/), { target: { value: '۵۰۱' } });
+      const description = 'شرح اصلاح‌شدهٔ حادثه پس از بازدید';
+      serve({ ...authorized, description });
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button'));
+      });
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(view.container.innerHTML).not.toContain(description);
+      const retry = link(readAgain);
+      expect(decodeURIComponent(retry.href)).not.toMatch(/محرمانه|اصلاح/);
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+      view.rerender(await records(Object.fromEntries(retry.searchParams)));
+      const fresh = within(reviewForm(decide));
+      expect(fresh.getByText(description)).toBeVisible();
+      expect(fresh.getByRole('combobox')).toHaveValue('');
+      expect(fresh.getByLabelText(/مبلغ تأییدشده/)).toHaveValue('');
+    });
+
+    it('withholds the narrative and refuses a held decision on invalid evidence or lost scope', async () => {
+      serve(authorized);
+      const view = render(await records(focused));
+      const held = approval();
+      for (const change of [
+        { canDecide: false },
+        { organizationId: 'ORG_2' },
+        { assetId: 'AST-OTHER' },
+        { description: 'شرح کوتاه' },
+        { description: 'ن'.repeat(2001) },
+        { description: '\u200c'.repeat(10) },
+        { description: filingBody.description + '\u061c' },
+        { description: filingBody.description + '\u0000' },
+        { description: filingBody.description + '\ud800' },
+        { description: ' ' + filingBody.description },
+      ]) {
+        serve({ ...authorized, ...change });
+        view.rerender(await records(focused));
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(filingBody.description);
+        if ('description' in change) {
+          expect(view.container.textContent).not.toContain(change.description);
+        }
+        await expect(submitClaimReview(null, held)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
 
     it('identifies same-time evidence by file ID and tolerates a reordered dossier', async () => {
       const unrelated = { ...doc, id: 'ADR-THREE', documentId: 'DOC-THREE', title: 'برگهٔ دیگر' };
@@ -1115,6 +1209,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         expect(screen.queryByRole('form', { name: decide })).toBeNull();
         expect(screen.queryByRole('list', { name: evidenceList })).toBeNull();
         expect(view.container.innerHTML).not.toContain(foreign.title);
+        expect(view.container.innerHTML).not.toContain(filingBody.description);
         await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
       }
       expect(link('تلاش دوباره برای بررسی مدارک پرونده').searchParams.get('claimFocus')).toBe(
@@ -1148,7 +1243,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     it.each(['APPROVED', 'REJECTED'])(
       'inspects just the focused file, starts review, decides and rereads %s',
       async (decision) => {
-        serve(receipt);
+        const incident = { description: 'خودرو هنگام بازگشت از کارگاه با مانع برخورد کرد.' };
+        serve({ ...receipt, ...incident });
         const view = render(await records());
         expect(screen.queryByRole('form', { name: start })).toBeNull();
         expect(claimReads()).toEqual([claimsPath]);
@@ -1156,9 +1252,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         expect(claimReads()).toEqual([claimsPath, claimsPath, path]);
         expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeInTheDocument();
         expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(incident.description);
         const form = new FormData(reviewForm(start));
         form.set('notes', ' بررسی اولیه ');
-        sent.mockResolvedValueOnce({ data: review, correlationId: 'started' });
+        sent.mockResolvedValueOnce({ data: { ...review, ...incident }, correlationId: 'started' });
         await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
         expect(sent.mock.calls[0]?.[0]).toMatchObject({
           path: path + '/review',
@@ -1170,10 +1267,11 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
           documentSetVersion: filedVersion,
         });
         const first = refresh();
-        serve(authorized);
+        serve({ ...authorized, ...incident });
         view.rerender(await records(first));
         expect(screen.getByText(/خسارت ۲ · در حال بررسی/)).toBeInTheDocument();
         expect(screen.queryByRole('form', { name: start })).toBeNull();
+        expect(within(reviewForm(decide)).getByText(incident.description)).toBeVisible();
         expect(view.container.innerHTML).not.toMatch(
           /CLM-TWO|DOC-ONE|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
         );
@@ -1183,6 +1281,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         const notes = isApproval ? approved.decisionNotes : 'مدارک کافی نیست';
         const result = {
           ...approved,
+          ...incident,
           status: decision,
           decisionNotes: notes,
           approvedAmountMinor: isApproval ? approved.approvedAmountMinor : null,
@@ -1212,6 +1311,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         ).toBeInTheDocument();
         expect(screen.queryByRole('form', { name: decide })).toBeNull();
         expect(screen.queryByRole('form', { name: start })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(incident.description);
         await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
         expect(sent).toHaveBeenCalledTimes(2);
         expect(redirect).toHaveBeenCalledTimes(2);
@@ -1318,9 +1418,11 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       view.rerender(await records(query));
       expect(screen.queryByRole('form', { name: decide })).toBeNull();
       expect(screen.queryByRole('list', { name: evidenceList })).toBeNull();
+      expect(view.container.innerHTML).not.toContain(filingBody.description);
       serve(authorized);
       view.rerender(await records(query));
       expect(screen.getByRole('list', { name: evidenceList })).toHaveTextContent(doc.title);
+      expect(within(reviewForm(decide)).getByText(filingBody.description)).toBeVisible();
       const form = approval();
       serve(review);
       await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
@@ -1436,6 +1538,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       for (const [field, value] of [
         ['claimId', 'CLM-ONE'],
         ['documentSetVersion', reviewedVersion],
+        ['description', filingBody.description],
         ['decision', 'SETTLED'],
         ['notes', '\u202eمتن'],
         ['notes', 'ن'.repeat(1001)],
