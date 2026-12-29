@@ -10,6 +10,8 @@ import { Alert, Button, ButtonLink } from '@/ui';
 
 import { checkFinalization, submitFinalization } from './evaluation-actions';
 
+const FINALIZE_LABEL = 'نهایی کردن ارزیابی';
+
 export function RfqFinalizeForm({
   csrfToken,
   baseline,
@@ -17,19 +19,28 @@ export function RfqFinalizeForm({
 }: Pick<EvaluationFields, 'csrfToken' | 'baseline'> & { refreshHref: string }): React.JSX.Element {
   const confirmationId = useId();
   const [state, action, pending] = useActionState(submitFinalization, null);
-  if (state?.kind === 'RELOAD' || state?.kind === 'UNCONFIRMED') {
+  if (state?.kind === 'RELOAD' || state?.kind === 'UNCONFIRMED' || state?.kind === 'REFUSED') {
     return (
       <div dir="rtl" className="flex flex-col items-start gap-4">
-        {state.kind === 'UNCONFIRMED' ? (
+        {state.kind === 'UNCONFIRMED' && (
           <FinalizationStatus
             csrfToken={csrfToken}
             baseline={state.baseline ?? ''}
             correlationId={state.correlationId}
           />
-        ) : (
+        )}
+        {state.kind === 'RELOAD' && (
           <Alert tone="warning">
             نهایی شدن ارزیابی تأیید نشد. پیش از هر اقدام، وضعیت و رتبه‌ها را دوباره بررسی کنید.
           </Alert>
+        )}
+        {state.kind === 'REFUSED' && (
+          <>
+            <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
+            <Button type="button" disabled>
+              {FINALIZE_LABEL}
+            </Button>
+          </>
         )}
         <ButtonLink href={refreshHref}>تازه‌سازی وضعیت ارزیابی</ButtonLink>
       </div>
@@ -58,12 +69,9 @@ export function RfqFinalizeForm({
         نهایی شدن ارزیابی را تأیید می‌کنم. این کار برنده تعیین نمی‌کند و سفارش خرید یا پرداختی در پی
         ندارد.
       </label>
-      {state?.kind === 'REFUSED' && (
-        <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
-      )}
       <div>
         <Button type="submit" disabled={pending || state !== null}>
-          {pending ? 'در حال ارسال…' : 'نهایی کردن ارزیابی'}
+          {pending ? 'در حال ارسال…' : FINALIZE_LABEL}
         </Button>
       </div>
     </form>
