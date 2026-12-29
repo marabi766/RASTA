@@ -437,9 +437,32 @@ describe('one deadline covers the response body too (#502 r1 F1)', () => {
     });
     expect(await outcomeCount('UNREACHABLE')).toBe(before + 1);
 
+    // Keep the real stalled-body timeout above. For the success boundary,
+    // avoid counting unrelated CPU scheduling against our 30 ms transport.
     const { impl } = stubFetch({ status: 200, body: { id: 'TXN_1' } });
-    globalThis.fetch = impl as typeof fetch;
-    await expect(client.refund(refundInput)).resolves.toEqual({ id: 'TXN_1' });
+    const limit = TIMEOUT_ENV.ECONOMIC_REQUEST_TIMEOUT_MS;
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
+    });
+    try {
+      const at = (elapsed: number) => {
+        globalThis.fetch = (async (url: string, init: RequestInit) => {
+          const response = await impl(url, init);
+          jest.advanceTimersByTime(elapsed);
+          return response;
+        }) as typeof fetch;
+      };
+      at(limit - 1);
+      await expect(client.refund(refundInput)).resolves.toEqual({ id: 'TXN_1' });
+      expect(await outcomeCount('UNREACHABLE')).toBe(before + 1);
+      at(limit);
+      await expect(client.refund(refundInput)).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(await outcomeCount('UNREACHABLE')).toBe(before + 2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
