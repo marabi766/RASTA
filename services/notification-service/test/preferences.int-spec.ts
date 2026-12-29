@@ -121,6 +121,7 @@ describe('preferences decide who is told', () => {
         returnReceipts(buyer, supplier, 'REQUESTED').requested,
     },
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
+    { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
     {
       scenario: 'physical return resolution',
@@ -369,7 +370,6 @@ describe('preferences decide who is told', () => {
     orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     ...returnDecisions,
-    { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();

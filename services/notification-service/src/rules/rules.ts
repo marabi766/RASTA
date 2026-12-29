@@ -1183,19 +1183,41 @@ export const RETURN_IN_TRANSIT_RULE: NotificationRule<ReturnInTransitPayload> = 
   },
 };
 
-export const RETURN_RECEIVED_RULE: NotificationRule<ReturnReceivedPayload> = {
+const returnReceipt = {
   ...buyerReturnRule,
-  ruleKey: 'return.received',
   eventName: RETURN_REQUEST_EVENTS.RETURN_RECEIVED,
   payloadSchema: returnReceivedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'received',
+} as const;
+
+const returnReceiptTemplate = {
+  ...returnTemplate,
+  body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
+} as const;
+
+export const RETURN_RECEIVED_SUPPLIER_RULE: AdditionalRecipient<ReturnReceivedPayload> = {
+  ...returnReceipt,
+  ...supplierReceipt,
+  ruleKey: 'return.received-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   template: {
-    ...returnTemplate,
+    ...returnReceiptTemplate,
+    key: 'return.received-supplier.in-app',
+    title: 'دریافت مرسولهٔ مرجوعی ثبت شد',
+  },
+};
+
+export const RETURN_RECEIVED_RULE: NotificationRule<ReturnReceivedPayload> = {
+  ...returnReceipt,
+  ruleKey: 'return.received',
+  additionalRecipient: RETURN_RECEIVED_SUPPLIER_RULE,
+  template: {
+    ...returnReceiptTemplate,
     key: 'return.received.in-app',
     title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
-    body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
   },
 };
 

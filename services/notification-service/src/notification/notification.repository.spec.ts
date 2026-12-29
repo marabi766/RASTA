@@ -707,6 +707,7 @@ describe('notification dedupe window', () => {
   const supplierReturns = [
     'RETURN_REQUESTED',
     'RETURN_IN_TRANSIT',
+    'RETURN_RECEIVED',
     'RETURN_INSPECTED',
     'RETURN_RESOLVED',
   ] as const;
@@ -714,6 +715,7 @@ describe('notification dedupe window', () => {
     RETURN_REQUESTED: 'return.requested',
     RETURN_CANCELLED: 'return.cancelled',
     RETURN_IN_TRANSIT: 'return.in-transit',
+    RETURN_RECEIVED: 'return.received',
     RETURN_INSPECTED: 'return.inspected',
     RETURN_RESOLVED: 'return.resolved',
   } as const;
@@ -938,6 +940,7 @@ describe('notification dedupe window', () => {
     if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
     if (name === 'RETURN_CANCELLED') return returnReceipts(buyer, supplier, 'AUTHORIZED').cancelled;
     if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
+    if (name === 'RETURN_RECEIVED') return returnReceived(buyer, supplier);
     if (name === 'RETURN_INSPECTED') return returnInspected(buyer, supplier);
     if (name === 'RETURN_RESOLVED') return returnResolved(buyer, supplier);
     if (name === 'ORDER_RECEIPT_CONFIRMED')
@@ -2202,10 +2205,11 @@ describe('notification dispatch transaction', () => {
   });
 
   it.each([
+    { makeEvent: returnReceived, buyerRule: 'return.received' },
     { makeEvent: returnInspected, buyerRule: 'return.inspected' },
     { makeEvent: returnResolved, buyerRule: 'return.resolved' },
   ])(
-    'requires supplier consent for $buyerRule despite other opt-ins',
+    'requires supplier consent for $buyerRule and excludes auditors even with consent',
     async ({ makeEvent, buyerRule }) => {
       const organizationId = 'ORG_' + ulid();
       const event = makeEvent('ORG-BUYER', organizationId);
@@ -2218,6 +2222,10 @@ describe('notification dispatch transaction', () => {
       h.recipients[0]!.role = 'SUPPLIER';
       h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
       h.recipients[2]!.role = 'SUPPLIER';
+      h.recipients.push(
+        { userId: 'mixed', role: 'SUPPLIER', email: null },
+        { userId: 'mixed', role: 'AUDITOR', email: null },
+      );
       const consent = { scope: 'RULE', channel: 'IN_APP', enabled: true };
       const ruleKey = buyerRule + '-supplier';
       h.preferences.length = 0;
@@ -2225,8 +2233,22 @@ describe('notification dispatch transaction', () => {
         { ...consent, userId: 'one', scope: 'GLOBAL', scopeKey: null },
         { ...consent, userId: 'two', scopeKey: ruleKey },
         { ...consent, userId: 'three', scopeKey: buyerRule },
+        { ...consent, userId: 'mixed', scopeKey: ruleKey },
       );
       await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId,
+          fresh: true,
+          roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+          excludedRoles: ['AUDITOR'],
+        }),
+      );
+      expect(h.findPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { organizationId, userId: { in: ['one', 'two', 'three'] } },
+        }),
+      );
       expect(h.inbox).toHaveBeenCalledTimes(1);
       expect(h.inbox).toHaveBeenCalledWith({
         data: [
@@ -2938,6 +2960,7 @@ describe('provincial notification claims', () => {
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',
+        'return.received-supplier',
         'return.inspected',
         'return.inspected-supplier',
         'return.resolved',
@@ -2992,6 +3015,7 @@ describe('provincial notification claims', () => {
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',
+        'return.received-supplier',
         'return.inspected',
         'return.inspected-supplier',
         'return.resolved',
