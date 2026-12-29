@@ -374,6 +374,14 @@ function paging(html: string): { ctx: string; cursor: string; awaitingReview?: s
   return { ...formParams(html, 'صفحهٔ بعد'), cursor };
 }
 
+it('gives each queue row a distinct signed selection without exposing task IDs to the table', async () => {
+  const result = await fetchRefundQueue(actor, { kind: 'valid', params: {} });
+  if (result.kind !== 'OK') throw new Error('Expected the refund queue');
+  expect(new Set(result.items.map((row) => row.selection)).size).toBe(items.length);
+  const rows = JSON.stringify(result.items);
+  expect(items.some(({ id }) => rows.includes(id))).toBe(false);
+});
+
 it('reads both refund kinds and advances using only the signed task boundary', async () => {
   const html = await render();
   expect(html).toContain('dir="rtl"');

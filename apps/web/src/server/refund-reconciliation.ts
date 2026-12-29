@@ -265,7 +265,9 @@ const reconciliation = z.strictObject({
 });
 
 type Escalation = z.infer<typeof escalation>;
-type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
+type QueueItem = Pick<Escalation, 'paymentIntentId' | 'kind' | 'attempts' | 'escalatedAt'> & {
+  selection: string;
+};
 export type RefundDetail = {
   paymentIntentId: string;
   proposalTarget: {
@@ -776,7 +778,6 @@ export async function fetchRefundQueue(
       kind: 'OK',
       detail,
       items: items.map((row) => ({
-        id: row.id,
         paymentIntentId: row.paymentIntentId,
         kind: row.kind,
         attempts: row.attempts,
