@@ -12,6 +12,7 @@ import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { mintDisputeSubmission } from '@/server/dispute-replay';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { readRefundTransactionOrigin } from '@/server/return-refund';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
@@ -20,6 +21,12 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { TransactionDetailScreen } from './TransactionDetailScreen';
+
+const LINK_ERRORS = {
+  context: 'این پیوند برای سازمان فعلی معتبر نیست. تراکنش را از فهرست تراکنش‌های کیف پول باز کنید.',
+  refund:
+    'پیوند بازپرداخت معتبر نیست یا اعتبار آن پایان یافته است. تراکنش را دوباره از درخواست مرجوعی باز کنید.',
+};
 
 /**
  * The `/transactions/[id]` route — one transaction and its dispute (EXP-003).
@@ -51,7 +58,10 @@ export default async function TransactionPage({
 
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
   // Both parties can read this transaction. Only the original organization may follow a tagged link.
-  if (kind === 'rejected') return renderTransactionPage(session, null);
+  if (kind === 'rejected') return renderTransactionPage(session, 'context');
+  const origin =
+    query.returnOrigin === undefined ? undefined : readRefundTransactionOrigin(session, id, query);
+  if (origin === null) return renderTransactionPage(session, 'refund');
   const flash = query[FLASH_PARAM];
   const notice = readFlash(
     session,
@@ -61,6 +71,11 @@ export default async function TransactionPage({
   );
 
   const result = await fetchTransaction(session, id);
+  const returnHref = result.kind === 'OK' ? origin?.returnHrefFor(result.data) : undefined;
+  if (origin && result.kind === 'OK' && !returnHref)
+    return renderTransactionPage(session, 'refund');
+  const settlementEvidence =
+    result.kind === 'OK' ? await readSettlementEvidence(session, result.data) : undefined;
 
   const context = pageContext(session);
   const filters = query.from === 'wallet' ? walletFilters(query) : undefined;
@@ -71,11 +86,17 @@ export default async function TransactionPage({
   // Keep the retry tagged even for a bare detail URL. Never replay a flash or arbitrary query.
   const retryHref =
     result.kind === 'UNAVAILABLE'
-      ? contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
-          from: filters ? 'wallet' : 'transaction',
-          ...filters,
-          paymentReturn: payment?.retry,
-        })
+      ? contextHref(
+          context,
+          `/transactions/${encodeURIComponent(id)}`,
+          origin
+            ? { returnOrigin: origin.token }
+            : {
+                from: filters ? 'wallet' : 'transaction',
+                ...filters,
+                paymentReturn: payment?.retry,
+              },
+        )
       : undefined;
 
   // Only a verified transaction can supply a dispute target.
@@ -94,9 +115,7 @@ export default async function TransactionPage({
       result={result}
       context={context}
       retryHref={retryHref}
-      settlementEvidence={
-        result.kind === 'OK' ? await readSettlementEvidence(session, result.data) : undefined
-      }
+      settlementEvidence={settlementEvidence}
       commands={commands}
       csrfToken={session.csrfToken}
       mintSubmission={(target) => mintDisputeSubmission(session, target)}
@@ -105,13 +124,15 @@ export default async function TransactionPage({
       notice={notice}
     />,
     payment ?? { href: contextHref(context, '/wallet', filters) },
+    settlementEvidence === 'VERIFIED' ? returnHref : undefined,
   );
 }
 
 function renderTransactionPage(
   session: WebSession,
-  detail: ReactElement | null,
+  detail: ReactElement | keyof typeof LINK_ERRORS,
   back: { href: string; selected?: boolean; retry?: string } = { href: '/wallet' },
+  returnHref?: string,
 ): ReactElement {
   return (
     <AppShell
@@ -127,12 +148,17 @@ function renderTransactionPage(
       <PageHeader
         title="جزئیات تراکنش"
         description={
-          detail
-            ? 'وضعیت این تراکنش و اعتراض آن، همان‌طور که سامانهٔ مالی ثبت کرده است.'
-            : 'این پیوند برای سازمان فعلی معتبر نیست. تراکنش را از فهرست تراکنش‌های کیف پول باز کنید.'
+          typeof detail === 'string'
+            ? LINK_ERRORS[detail]
+            : 'وضعیت این تراکنش و اعتراض آن، همان‌طور که سامانهٔ مالی ثبت کرده است.'
         }
       />
       <div className="mt-2" dir="rtl">
+        {returnHref && (
+          <ButtonLink href={returnHref} tone="quiet" referrerPolicy="no-referrer">
+            بازگشت به درخواست مرجوعی
+          </ButtonLink>
+        )}
         {back.selected === false && !back.retry && (
           <Alert>پیوند بازگشت به پرداخت معتبر نیست. پرداخت را دوباره از سوابق انتخاب کنید.</Alert>
         )}
@@ -144,7 +170,7 @@ function renderTransactionPage(
               : 'بازگشت به سوابق پرداخت'}
         </ButtonLink>
       </div>
-      {detail ? <div className="mt-4">{detail}</div> : null}
+      {typeof detail !== 'string' && <div className="mt-4">{detail}</div>}
     </AppShell>
   );
 }
