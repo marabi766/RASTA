@@ -1674,6 +1674,147 @@ it.each([
   },
 );
 
+const keepCurrentName = 'انتخاب ماژول‌های فعلی برای حفظ';
+
+async function reviewReplacement(contents: string): Promise<HTMLElement> {
+  pick(file(contents));
+  fireEvent.click(await fileReview().findByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+  return comparison();
+}
+
+it('retains grouped demands and confidential RFQ alongside imported parts only after a valid review', async () => {
+  const { container } = boot(['insurance']);
+  toggle('تجمیع تقاضاها');
+  toggle('استعلام محرمانهٔ قیمت');
+  toggle('مدیریت موجودی انبار');
+  const before = download();
+  await expectLocalOnly(async () => {
+    const region = await reviewReplacement(raw);
+    const diff = within(region);
+    const apply = diff.getByRole('button', { name: replaceName });
+    expect(diff.getAllByRole('checkbox', { checked: false })).toHaveLength(4);
+    expect(diff.queryByRole('checkbox', { name: 'حفظ سفارش مستقیم قطعات' })).toBeNull();
+    const rfq = diff.getByRole('checkbox', { name: 'حفظ استعلام محرمانهٔ قیمت' });
+    rfq.focus();
+    fireEvent.click(rfq);
+    expect(rfq).toHaveFocus();
+    expect(region).toHaveTextContent(rfqPrerequisite);
+    expect(diff.queryByText('سرویس‌های موردنیاز جدید')).toBeNull();
+    expect(apply).toBeDisabled();
+    fireEvent.click(apply);
+    expect(download()).toBe(before);
+    expect(undo()).toBeNull();
+
+    const demand = diff.getByRole('checkbox', { name: 'حفظ تجمیع تقاضاها' });
+    fireEvent.click(demand);
+    expect(region).not.toHaveTextContent(rfqPrerequisite);
+    expect(
+      diff.getByText('انتخاب‌های خارج از فایل که حفظ می‌شوند').nextElementSibling,
+    ).toHaveTextContent(/^تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/);
+    expect(diff.getByText('حذف از پیش‌نویس').nextElementSibling).toHaveTextContent(
+      /^مدیریت موجودی انبار، بیمه$/,
+    );
+    expect(diff.getByText('فعال‌سازی').nextElementSibling).toHaveTextContent(
+      /^سفارش مستقیم قطعات، تجمیع تقاضاها، استعلام محرمانهٔ قیمت$/,
+    );
+    expect(diff.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+      'تدارکات',
+    );
+    expect(apply).toBeEnabled();
+    fireEvent.click(demand);
+    expect(apply).toBeDisabled();
+    fireEvent.click(demand);
+    expect(download()).toBe(before);
+    expect(await axe(container)).toHaveNoViolations();
+
+    confirmReplacement();
+    expect(download()).toBe(JSON.stringify({ ...plan, modules: targetModules }));
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+    expect(screen.getByText('فعال').closest('li')).toContainElement(screen.getByText('بیمه'));
+    for (const label of ['سفارش مستقیم قطعات', 'تجمیع تقاضاها', 'استعلام محرمانهٔ قیمت']) {
+      expect(screen.getByText(label).closest('li')).toHaveTextContent('غیرفعال');
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    fireEvent.click(screen.getByRole('button', { name: undoName }));
+    expect(download()).toBe(before);
+    expect(undo()).toBeNull();
+  });
+});
+
+it('offers retention on a clean draft only after the file prerequisites are reviewed', async () => {
+  boot(['inventory', 'insurance']);
+  const source = createHash('sha256')
+    .update(JSON.stringify([provinceId, ['insurance', 'inventory']]))
+    .digest('hex');
+  pick(file(JSON.stringify({ ...plan, source, modules: ['rfq'] })));
+  const repair = await fileReview().findByRole('button', { name: reviewDependencies });
+  expect(fileReview().queryByRole('button', { name: keepCurrentName })).toBeNull();
+  fireEvent.click(repair);
+  fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
+  const diff = within(comparison());
+  const retired = 'سرویس‌هایی که دیگر لازم نیستند';
+  expect(diff.getByText(retired).nextElementSibling).toHaveTextContent('انبار');
+  fireEvent.click(diff.getByRole('checkbox', { name: 'حفظ مدیریت موجودی انبار' }));
+  expect(diff.queryByText(retired)).toBeNull();
+  expect(diff.getByText('غیرفعال‌سازی').nextElementSibling).toHaveTextContent(/^بیمه$/);
+  expect(getPlan()).toBeNull();
+  confirmReplacement();
+  expect(download()).toBe(
+    JSON.stringify({ ...plan, source, modules: ['inventory', 'procurement', 'rfq'] }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(checkedModules()).toEqual(['مدیریت موجودی انبار', 'بیمه']);
+  expect(getPlan()).toBeNull();
+});
+
+it('explains a missing prerequisite even when retaining one module would recreate the invalid draft', async () => {
+  boot(['insurance']);
+  toggle('بیمه');
+  toggle('سفارش مستقیم قطعات');
+  toggle('استعلام محرمانهٔ قیمت');
+  const region = await reviewReplacement(raw);
+  const diff = within(region);
+  expect(diff.queryByRole('checkbox', { name: 'حفظ تجمیع تقاضاها' })).toBeNull();
+  const keep = diff.getByRole('checkbox', { name: 'حفظ استعلام محرمانهٔ قیمت' });
+  fireEvent.click(keep);
+  expect(region).toHaveTextContent('با این انتخاب‌ها پیش‌نویس تغییری نمی‌کند.');
+  expect(region).toHaveTextContent(rfqPrerequisite);
+  expect(diff.getByRole('button', { name: replaceName })).toBeDisabled();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(keep);
+  expect(region).not.toHaveTextContent(rfqPrerequisite);
+  expect(diff.getByRole('button', { name: replaceName })).toBeEnabled();
+  expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'استعلام محرمانهٔ قیمت']);
+});
+
+it('keeps prior undo on a no-op and never transfers retention choices to another file or draft', async () => {
+  boot(['insurance']);
+  const before = JSON.stringify({ ...plan, modules: targetModules });
+  await applyFile(before);
+  const region = await reviewReplacement(raw);
+  const diff = within(region);
+  expect(diff.getAllByRole('checkbox')).toHaveLength(2);
+  fireEvent.click(diff.getByRole('checkbox', { name: 'حفظ تجمیع تقاضاها' }));
+  fireEvent.click(diff.getByRole('checkbox', { name: 'حفظ استعلام محرمانهٔ قیمت' }));
+  expect(region).toHaveTextContent('با این انتخاب‌ها پیش‌نویس تغییری نمی‌کند.');
+  expect(diff.getByRole('button', { name: replaceName })).toBeDisabled();
+  expect(download()).toBe(before);
+  expect(undo()).toBeEnabled();
+
+  pick(file(JSON.stringify({ ...plan, source: evidence.targetDigest })));
+  expect(await fileReview().findByRole('alert')).toBeInTheDocument();
+  expectReadOnlyFile();
+  expect(screen.queryByRole('checkbox', { name: /^حفظ / })).toBeNull();
+  expect(download()).toBe(before);
+  const fresh = within(await reviewReplacement(raw));
+  expect(fresh.queryByRole('checkbox', { checked: true })).toBeNull();
+  fireEvent.click(fresh.getByRole('checkbox', { name: 'حفظ تجمیع تقاضاها' }));
+  toggle('مدیریت موجودی انبار');
+  expect(screen.queryByRole('button', { name: replaceName })).toBeNull();
+  fireEvent.click(fileReview().getByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+  expect(within(comparison()).getAllByRole('checkbox', { checked: false })).toHaveLength(3);
+});
+
 it('invalidates a replacement on a draft edit or a new invalid file', async () => {
   boot(['insurance']);
   toggle('بیمه');
@@ -2432,7 +2573,7 @@ it('rejects unchanged plans and clears an earlier review even when the new file 
   expect(getPlan()).toBeNull();
 });
 
-it('fails closed if a required module is missing from the available options', async () => {
+function openIncompleteCatalog(): void {
   render(
     <ProvincePlanner
       source={plan.source}
@@ -2460,6 +2601,32 @@ it('fails closed if a required module is missing from the available options', as
     </ProvincePlanner>,
   );
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+}
+
+it('blocks unavailable transitive dependencies only while retaining the dependent local module', async () => {
+  openIncompleteCatalog();
+  toggle('وابسته');
+  toggle('مجزا');
+  const region = await reviewReplacement(raw);
+  const diff = within(region);
+  const keepDependent = diff.getByRole('checkbox', { name: 'حفظ وابسته' });
+  fireEvent.click(keepDependent);
+  fireEvent.click(diff.getByRole('checkbox', { name: 'حفظ مجزا' }));
+  expect(region).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(diff.getByRole('button', { name: replaceName })).toBeDisabled();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(keepDependent);
+  expect(region).not.toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(diff.getByRole('button', { name: replaceName })).toBeEnabled();
+  confirmReplacement();
+  expect(download()).toBe(JSON.stringify({ ...plan, modules: ['parts', 'return-shipments'] }));
+  fireEvent.click(screen.getByRole('button', { name: undoName }));
+  expect(checkedModules()).toEqual(['بیمه', 'وابسته', 'مجزا']);
+  expect(getPlan()).toBeNull();
+});
+
+it('fails closed if a required module is missing from the available options', async () => {
+  openIncompleteCatalog();
   for (const label of ['وابسته', 'استعلام محرمانهٔ قیمت']) {
     expect(screen.getByRole('checkbox', { name: label })).toHaveAccessibleDescription(
       'فهرست پیش‌نیازهای این ماژول ناقص است.',
