@@ -11,6 +11,7 @@ import { providerNotice } from '@/lib/wallet-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext, pageParams } from '@/server/page-context';
+import { paymentHistoryNavigation } from '@/server/payment-intents';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import type {
@@ -538,12 +539,14 @@ describe('wallet collection recovery after payment return', () => {
     const gateway = jest.mocked(callGateway);
     let walletFailure: number | 'malformed' | undefined;
     let providerFailure: number | 'malformed' | undefined;
+    let transactionsDown: boolean;
     let failureReason: string | null;
 
     beforeEach(() => {
       jest.clearAllMocks();
       walletFailure = 503;
       providerFailure = undefined;
+      transactionsDown = false;
       failureReason = null;
       gateway.mockImplementation(async ({ path, credential }) => {
         const { pathname } = new URL(path, document.baseURI);
@@ -559,6 +562,7 @@ describe('wallet collection recovery after payment return', () => {
             if (providerFailure) throw new GatewayRequestError(providerFailure, 'COR_PROVIDER');
             return { data: PROVIDER, correlationId };
           case '/v1/transactions':
+            if (transactionsDown) throw new GatewayRequestError(503, 'COR_TXNS');
             return { data: { ...TRANSACTIONS, items: [] }, correlationId };
           case '/v1/wallets/WLT-A/holds':
           case '/v1/payment-intents':
@@ -741,6 +745,72 @@ describe('wallet collection recovery after payment return', () => {
         expect(view.container.innerHTML).not.toMatch(/PAY-A|PAY-OLD|paymentView|walletRetry/);
         expect(view.queryByRole('button', { name: /افزایش موجودی/ })).toBeNull();
       }
+    });
+
+    it('keeps both filtered pages and the verified payment trail on transaction retry', async () => {
+      const { view, open } = scenario();
+      walletFailure = undefined;
+      transactionsDown = true;
+      failureReason = 'REFUND_UNKNOWN';
+      const position = paymentHistoryNavigation(
+        buyer,
+        { ...WALLET, id: payment.walletId, organizationId: BUYER },
+        'pendingRefund',
+        { cursor: 'PAY-NEW', nextCursor: selected.paymentCursor },
+        undefined,
+      ).next;
+      expect(position?.paymentTrail).toBeDefined();
+      const expected = { ...selected, pendingRefund: 'true', paymentTrail: position!.paymentTrail };
+      await open({
+        ...expected,
+        paymentView: 'reversal',
+        paymentRefresh: 'true',
+        callback: 'success',
+        amountMinor: payment.amountMinor,
+        providerReference: payment.providerReference,
+        release: 'stale',
+      });
+      expect(view.getByText('COR_TXNS')).toBeVisible();
+      const fields = retryFields(view.getByRole('button', { name: transactionsRetry }));
+      expect(fields).toEqual(expected);
+      expect(await pageParams({ ...buyer, organizationId: SUPPLIER }, fields)).toEqual({});
+
+      transactionsDown = false;
+      const reads = await open(fields);
+      const listParams = (path: string): Record<string, string> =>
+        Object.fromEntries(
+          new URL(
+            reads.find((read) => read.startsWith(path + '?'))!,
+            document.baseURI,
+          ).searchParams,
+        );
+      expect(listParams('/v1/transactions')).toEqual({
+        status: selected.status,
+        transactionType: selected.transactionType,
+        cursor: selected.cursor,
+        limit: '20',
+      });
+      expect(listParams('/v1/payment-intents')).toEqual({
+        pendingRefund: 'true',
+        cursor: selected.paymentCursor,
+        limit: '11',
+      });
+      expect(reads).toContain('/v1/payment-intents/PAY-A');
+      expect(view.queryByRole('button', { name: transactionsRetry })).toBeNull();
+      expect(view.getByText('نتیجهٔ بازپرداخت هنوز مشخص نیست')).toBeVisible();
+      expect(view.queryByText(creditPosted)).toBeNull();
+      const previous = new URL(
+        view.getByRole('link', { name: 'صفحهٔ قبلی پرداخت‌ها' }).getAttribute('href')!,
+        document.baseURI,
+      );
+      expect(Object.fromEntries(previous.searchParams)).toEqual({
+        ctx: selected.ctx,
+        status: selected.status,
+        transactionType: selected.transactionType,
+        cursor: selected.cursor,
+        pendingRefund: 'true',
+        paymentCursor: 'PAY-NEW',
+      });
     });
 
     it('does not retry unscoped, ambiguous or invalid selections or permanent read failures', async () => {
