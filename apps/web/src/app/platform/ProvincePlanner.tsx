@@ -35,6 +35,11 @@ const undoMessages = {
       'پیش‌نیازها فقط به پیش‌نویس افزوده شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
     label: 'لغو تکمیل پیش‌نیازها',
   },
+  addition: {
+    description:
+      'ماژول و پیش‌نیازهایش فقط به پیش‌نویس افزوده شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
+    label: 'لغو افزودن ماژول و پیش‌نیازها',
+  },
   removal: {
     description:
       'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.',
@@ -57,11 +62,14 @@ interface Draft {
   };
 }
 
-interface Removal {
-  readonly prerequisite: ModuleOption;
-  readonly dependents: readonly ModuleOption[];
-  readonly remaining: ReadonlySet<ProvinceModule>;
-}
+type ModulePreview =
+  | { readonly kind: 'addition'; readonly id: ProvinceModule }
+  | {
+      readonly kind: 'removal';
+      readonly id: ProvinceModule;
+      readonly dependents: readonly ModuleOption[];
+      readonly remaining: ReadonlySet<ProvinceModule>;
+    };
 
 function count(value: number): string {
   return toPersianDigits(String(value));
@@ -209,12 +217,12 @@ function missingPrerequisitesFor(
   selected: ReadonlySet<ProvinceModule>,
   item: ModuleOption,
 ): readonly ModuleOption[] | null {
-  if (!selected.has(item.id) || !item.requires.length) return [];
+  if (!item.requires.length) return [];
   // Follow even the prerequisites already selected, but never offer an incomplete chain.
   const chain = dependencyClosure(options, new Set([item.id]));
   const known = options.filter((option) => chain.has(option.id));
   if (known.length !== chain.size) return null;
-  return known.filter((option) => !selected.has(option.id));
+  return known.filter((option) => option.id !== item.id && !selected.has(option.id));
 }
 
 function serviceNames(items: readonly ModuleOption[]): Set<string> {
@@ -476,20 +484,22 @@ function DraftEvidenceResult({
   panelId,
   link,
   difference,
-  pendingRemoval,
+  pendingChange,
 }: {
   panelId: string;
   link: ModuleRenderer | undefined;
   difference: ReturnType<typeof selectionChanges> | null;
-  pendingRemoval: boolean;
+  pendingChange: ModulePreview['kind'] | undefined;
 }): ReactElement {
   return (
     <DraftComparison id={panelId + '-evidence'} title="مقایسهٔ پیش‌نویس با مقصد طرح">
       {!difference ? (
         <p>
-          {pendingRemoval
+          {pendingChange === 'removal'
             ? 'برای ادامهٔ مقایسه، حذف از پیش‌نویس را تأیید یا لغو کنید.'
-            : 'برای مقایسه، دست‌کم یک ماژول را همراه با همهٔ پیش‌نیازهایش انتخاب کنید.'}
+            : pendingChange === 'addition'
+              ? 'برای ادامهٔ مقایسه، افزودن به پیش‌نویس را تأیید یا لغو کنید.'
+              : 'برای مقایسه، دست‌کم یک ماژول را همراه با همهٔ پیش‌نیازهایش انتخاب کنید.'}
         </p>
       ) : difference.changed ? (
         <>
@@ -680,7 +690,7 @@ export function ProvincePlanner({
   // ProvinceConfiguration keys this draft by province and active modules.
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active }));
   const { selected, previous } = draft;
-  const [removal, setRemoval] = useState<Removal | null>(null);
+  const [pending, setPending] = useState<ModulePreview | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
@@ -732,23 +742,41 @@ export function ProvincePlanner({
         </PlannerLink>
       )
     : undefined;
-  const proposed = removal?.remaining ?? selected;
+  const rows = open
+    ? options.map((item) => ({
+        item,
+        missingForRow: missingPrerequisitesFor(options, selected, item),
+      }))
+    : [];
+  const pendingRow = pending && rows.find(({ item }) => item.id === pending.id);
+  const removal = pending?.kind === 'removal' ? pending : null;
+  const prerequisites = pending?.kind === 'addition' ? pendingRow?.missingForRow : null;
+  const proposed = removal
+    ? removal.remaining
+    : pendingRow && prerequisites?.length
+      ? new Set([...selected, pendingRow.item.id, ...prerequisites.map((dep) => dep.id)])
+      : selected;
   const plan = compare(options, proposed);
   const { missing, nextServices, changed, valid } = plan;
+  // An independent incomplete chain still blocks export, but not a complete local addition.
+  const canConfirm = removal ? Boolean(pendingRow) && valid : Boolean(prerequisites?.length);
   // A known prerequisite can itself require a module absent from the catalog.
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
-  const canEditPrerequisites = !removal && !confirmation;
+  const canEditPrerequisites = !pending && !confirmation;
   const canComplete = completion?.valid && canEditPrerequisites;
-  // An unconfirmed removal changes the preview, but reset must save the checked draft.
-  const draftChanged = removal ? selectionChanges(options, active, selected).changed : changed;
-  const moduleUndo = previous?.change === 'removal' || previous?.change === 'prerequisites';
+  // Reset must save the checked draft, never an unconfirmed preview.
+  const draftChanged = pending ? selectionChanges(options, active, selected).changed : changed;
+  const moduleUndo =
+    previous?.change === 'removal' ||
+    previous?.change === 'addition' ||
+    previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
-  const validatedDraft = !removal && valid ? selected : null;
+  const validatedDraft = !pending && valid ? selected : null;
   const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
 
   useEffect(() => {
-    if (removal) preview.current?.focus();
-  }, [removal]);
+    if (pending) preview.current?.focus();
+  }, [pending]);
 
   useEffect(() => {
     if (candidate?.stage === 'corrected') fileSummary.current?.focus();
@@ -773,7 +801,7 @@ export function ProvincePlanner({
   }
 
   function updateDraft(next: ReadonlySet<ProvinceModule>, change?: DraftChange): void {
-    setRemoval(null);
+    setPending(null);
     // Keep only the selection before this action, never an older undo chain.
     setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
   }
@@ -792,7 +820,7 @@ export function ProvincePlanner({
   function resetDraft(): void {
     clearReview();
     if (canResetDraft) updateDraft(active, draftChanged ? 'reset' : undefined);
-    else setRemoval(null);
+    else setPending(null);
     preview.current?.focus();
   }
 
@@ -836,7 +864,7 @@ export function ProvincePlanner({
     }
     for (const dependent of dependents) next.delete(dependent.id);
     clearReviewForDraftChange();
-    setRemoval({ prerequisite: item, dependents, remaining: next });
+    setPending({ kind: 'removal', id: item.id, dependents, remaining: next });
   }
 
   async function readFile(file: File | undefined): Promise<void> {
@@ -852,7 +880,7 @@ export function ProvincePlanner({
   }
 
   function selectFile(event: ChangeEvent<HTMLInputElement>): void {
-    setRemoval(null);
+    setPending(null);
     const { files } = event.currentTarget;
     const file = files?.length === 1 ? files[0] : undefined;
     event.currentTarget.value = '';
@@ -891,7 +919,7 @@ export function ProvincePlanner({
           aria-controls={panelId}
           onClick={() => {
             clearReview();
-            setRemoval(null);
+            setPending(null);
             setOpen(!open);
           }}
         >
@@ -949,7 +977,7 @@ export function ProvincePlanner({
                   <EvidenceResult review={evidence} />
                   <DraftEvidenceResult
                     panelId={panelId}
-                    pendingRemoval={removal !== null}
+                    pendingChange={pending?.kind}
                     link={linkToControl}
                     difference={
                       validatedDraft
@@ -1096,7 +1124,7 @@ export function ProvincePlanner({
                 panelId={panelId}
                 options={options}
                 comparison={staleComparison}
-                link={staleComparison.completeCatalog && !removal ? linkToControl : undefined}
+                link={staleComparison.completeCatalog && !pending ? linkToControl : undefined}
               />
             )}
             <fieldset className="min-w-0" aria-describedby={helpId}>
@@ -1104,15 +1132,14 @@ export function ProvincePlanner({
               <p className="mb-3 mt-1 text-sm leading-6 text-content-muted" id={helpId}>
                 تغییرها فقط در همین پیش‌نمایش هستند. تنظیمات فعال استان تغییر نمی‌کند.
               </p>
-              {options.map((item) => {
+              {rows.map(({ item, missingForRow }) => {
                 const checked = selected.has(item.id);
                 const changedRow = checked !== item.selected;
-                const missingForRow = missingPrerequisitesFor(options, selected, item);
                 const needsId = panelId + '-needs-' + item.id;
                 const needs =
                   missingForRow === null
                     ? 'فهرست پیش‌نیازهای این ماژول ناقص است.'
-                    : missingForRow.length > 0
+                    : checked && missingForRow.length > 0
                       ? 'نیازمند ' + missingForRow.map((dep) => dep.label).join(' و ')
                       : null;
                 const control = (
@@ -1121,7 +1148,7 @@ export function ProvincePlanner({
                     className="flex min-h-12 cursor-pointer items-center gap-3 border-t border-border py-3 text-sm text-content transition-colors hover:bg-surface-sunken focus-within:outline focus-within:outline-2 focus-within:outline-focus"
                   >
                     <input
-                      ref={removal?.prerequisite.id === item.id ? trigger : undefined}
+                      ref={pending?.id === item.id ? trigger : undefined}
                       id={panelId + '-' + item.id}
                       type="checkbox"
                       className="size-5 shrink-0 accent-accent"
@@ -1162,17 +1189,26 @@ export function ProvincePlanner({
                   <Fragment key={item.id}>
                     {control}
                     {canEditPrerequisites &&
-                      !draft.prerequisitesDismissed &&
+                      (!checked || !draft.prerequisitesDismissed) &&
                       missingForRow &&
                       missingForRow.length > 0 && (
                         <Button
                           type="button"
                           tone="secondary"
                           className="mb-3 min-h-11 max-w-full"
-                          aria-describedby={needsId}
-                          onClick={() => completePrerequisites(missingForRow)}
+                          aria-describedby={needs ? needsId : undefined}
+                          onClick={() => {
+                            if (checked) {
+                              completePrerequisites(missingForRow);
+                              return;
+                            }
+                            clearReviewForDraftChange();
+                            setPending({ kind: 'addition', id: item.id });
+                          }}
                         >
-                          تکمیل پیش‌نیازهای {item.label}
+                          {checked
+                            ? 'تکمیل پیش‌نیازهای ' + item.label
+                            : 'پیش‌نمایش افزودن ' + item.label + ' با پیش‌نیازها'}
                         </Button>
                       )}
                     {stale?.visiting === item.id && (
@@ -1197,7 +1233,7 @@ export function ProvincePlanner({
                 className="mt-2"
                 type="button"
                 tone="quiet"
-                disabled={!removal && !canResetDraft && review === null}
+                disabled={!pending && !canResetDraft && review === null}
                 onClick={resetDraft}
               >
                 <RotateCcw size={16} aria-hidden />
@@ -1214,7 +1250,7 @@ export function ProvincePlanner({
                 <Layers3 size={20} className="text-accent-on-surface" aria-hidden />
                 مقایسه با وضعیت فعلی
               </div>
-              {previous && !removal && (
+              {previous && !pending && (
                 <div className="mb-3 space-y-2">
                   <p className="text-sm leading-7 text-content">
                     {undoMessages[previous.change].description}
@@ -1233,18 +1269,23 @@ export function ProvincePlanner({
                   </Button>
                 </div>
               )}
-              {removal && (
+              {pending && (
                 <Alert
                   className="mb-3"
-                  tone="warning"
-                  title={'حذف «' + removal.prerequisite.label + '» از پیش‌نویس؟'}
+                  tone={removal ? 'warning' : 'info'}
+                  title={
+                    pendingRow &&
+                    (removal
+                      ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
+                      : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
+                  }
                   actions={
                     <>
                       <Button
                         type="button"
                         tone="secondary"
                         onClick={() => {
-                          setRemoval(null);
+                          setPending(null);
                           trigger.current?.focus();
                         }}
                       >
@@ -1252,24 +1293,41 @@ export function ProvincePlanner({
                       </Button>
                       <Button
                         type="button"
-                        disabled={!valid}
+                        disabled={!canConfirm}
                         onClick={() => {
-                          if (valid) updateDraft(removal.remaining, 'removal');
+                          if (canConfirm) updateDraft(proposed, pending.kind);
                           preview.current?.focus();
                         }}
                       >
-                        تأیید حذف از پیش‌نویس
+                        {removal
+                          ? 'تأیید حذف از پیش‌نویس'
+                          : 'افزودن ماژول و پیش‌نیازها به پیش‌نویس'}
                       </Button>
                     </>
                   }
                 >
-                  با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
-                  <ul className="mt-1 list-inside list-disc">
-                    {removal.dependents.map((item) => (
-                      <li key={item.id}>{item.label}</li>
-                    ))}
-                  </ul>
-                  {!valid && <p>برای تأیید حذف، ابتدا انتخاب‌های خود را اصلاح کنید.</p>}
+                  {removal ? (
+                    <>
+                      با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
+                      <ul className="mt-1 list-inside list-disc">
+                        {removal.dependents.map((item) => (
+                          <li key={item.id}>{item.label}</li>
+                        ))}
+                      </ul>
+                      {!valid && <p>برای تأیید حذف، ابتدا انتخاب‌های خود را اصلاح کنید.</p>}
+                    </>
+                  ) : prerequisites?.length ? (
+                    <>
+                      با تأیید شما، این ماژول و پیش‌نیازهای زیر فقط به پیش‌نویس افزوده می‌شوند.
+                      <PrerequisiteList
+                        options={options}
+                        selected={proposed}
+                        missing={prerequisites}
+                      />
+                    </>
+                  ) : (
+                    'ماژول یا پیش‌نیازهای آن در فهرست موجود نیست.'
+                  )}
                 </Alert>
               )}
               <p role="status" className="mb-3 text-sm leading-7 text-content">

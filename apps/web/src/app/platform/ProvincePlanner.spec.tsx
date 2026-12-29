@@ -31,6 +31,13 @@ const completionTitle = 'پیش‌نمایش تکمیل پیش‌نیازها';
 const completion = (): HTMLElement => screen.getByRole('region', { name: completionTitle });
 const completionFor = (label: string): HTMLElement =>
   screen.getByRole('button', { name: 'تکمیل پیش‌نیازهای ' + label });
+const additionName = (label: string): string => 'پیش‌نمایش افزودن ' + label + ' با پیش‌نیازها';
+const confirmAddition = 'افزودن ماژول و پیش‌نیازها به پیش‌نویس';
+const undoAddition = 'لغو افزودن ماژول و پیش‌نیازها';
+function previewModule(label: string): HTMLElement {
+  fireEvent.click(screen.getByRole('button', { name: additionName(label) }));
+  return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+}
 function expectNoModuleCompletion(): void {
   expect(screen.queryByRole('button', { name: /^تکمیل پیش‌نیازهای / })).toBeNull();
 }
@@ -1881,6 +1888,97 @@ function openTransitivePlanner(): void {
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
 }
 
+it('previews an unchecked module and its whole chain, then cancels or undoes one local edit', async () => {
+  openTransitivePlanner();
+  await expectLocalOnly(async () => {
+    const finish = pickPendingFile();
+    const impact = previewModule('اول');
+    await act(finish);
+    expect(preview()).toBeNull();
+    expect(impact).toHaveFocus();
+    expect(
+      within(impact)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent),
+    ).toEqual(['پایه برای میانی', 'میانی برای اول']);
+    expect(
+      within(impact).getByText('سرویس‌های موردنیاز جدید').nextElementSibling,
+    ).toHaveTextContent(/^مشترک$/);
+    expect(checkedModules()).toEqual(['مستقل']);
+    expect(getPlan()).toBeNull();
+    fireEvent.click(within(impact).getByRole('button', { name: 'انصراف' }));
+    expect(screen.getByRole('checkbox', { name: 'اول' })).toHaveFocus();
+    expect(checkedModules()).toEqual(['مستقل']);
+    expect(screen.queryByRole('button', { name: undoAddition })).toBeNull();
+    expect(screen.queryByRole('button', { name: confirmAddition })).toBeNull();
+
+    previewModule('اول');
+    fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+    expect(checkedModules()).toEqual(['پایه', 'میانی', 'اول', 'مستقل']);
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      modules: ['insurance', 'parts', 'procurement', 'rfq'],
+    });
+    fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+    expect(checkedModules()).toEqual(['مستقل']);
+    expect(screen.queryByRole('button', { name: undoAddition })).toBeNull();
+    expect(getPlan()).toBeNull();
+  });
+});
+
+it('traverses a checked intermediate without adding it twice or removing it on undo', () => {
+  openTransitivePlanner();
+  toggle('میانی');
+  const impact = previewModule('دوم');
+  expect(within(impact).getByRole('listitem')).toHaveTextContent('پایه برای میانی');
+  fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+  expect(checkedModules()).toEqual(['پایه', 'میانی', 'دوم', 'مستقل']);
+  fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+  expect(checkedModules()).toEqual(['میانی', 'مستقل']);
+  expect(completionFor('میانی')).toBeEnabled();
+  expect(getPlan()).toBeNull();
+});
+
+it('adds only the RFQ chain and keeps export blocked by unrelated missing prerequisites', () => {
+  boot(['insurance']);
+  const rfq = 'استعلام محرمانهٔ قیمت';
+  const returns = 'حمل مرجوعی قطعات';
+  toggle(returns);
+  const impact = previewModule(rfq);
+  expect(within(impact).getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+  fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+  expect(checkedModules()).toEqual(['تجمیع تقاضاها', rfq, returns, 'بیمه']);
+  expect(getPlan()).toBeNull();
+  expect(completionFor(returns)).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+  expect(checkedModules()).toEqual([returns, 'بیمه']);
+});
+
+it('restores export and undo on cancel and invalidates a pending addition on manual edits', async () => {
+  const { container } = boot(['insurance']);
+  const rfq = 'استعلام محرمانهٔ قیمت';
+  const returns = 'حمل مرجوعی قطعات';
+  previewModule(rfq);
+  fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+  const draft = download();
+  expect(JSON.parse(draft).modules).toEqual(['insurance', 'procurement', 'rfq']);
+  pick(file(exportedEvidence));
+  await fileReview().findByRole('region', { name: draftEvidenceTitle });
+  const impact = previewModule(returns);
+  expect(draftEvidence()).toHaveTextContent('افزودن به پیش‌نویس را تأیید یا لغو کنید');
+  expect(getPlan()).toBeNull();
+  expect(screen.queryByRole('button', { name: undoAddition })).toBeNull();
+  expect(await axe(container)).toHaveNoViolations();
+  fireEvent.click(within(impact).getByRole('button', { name: 'انصراف' }));
+  expect(download()).toBe(draft);
+  expect(screen.getByRole('button', { name: undoAddition })).toBeEnabled();
+  previewModule(returns);
+  toggle('سفارش مستقیم قطعات');
+  expect(screen.queryByRole('button', { name: confirmAddition })).toBeNull();
+  expect(screen.queryByRole('button', { name: undoAddition })).toBeNull();
+  expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'تجمیع تقاضاها', rfq, 'بیمه']);
+});
+
 it('completes independent chains in either order and exports only a fully valid draft', async () => {
   boot(['insurance']);
   const rfq = 'استعلام محرمانهٔ قیمت';
@@ -2271,6 +2369,13 @@ it('fails closed if a required module is missing from the available options', as
     </ProvincePlanner>,
   );
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  for (const label of ['وابسته', 'استعلام محرمانهٔ قیمت']) {
+    expect(screen.getByRole('checkbox', { name: label })).toHaveAccessibleDescription(
+      'فهرست پیش‌نیازهای این ماژول ناقص است.',
+    );
+    expect(screen.queryByRole('button', { name: additionName(label) })).toBeNull();
+  }
+  expect(screen.getByRole('button', { name: additionName('مجزا') })).toBeEnabled();
   pick(file(JSON.stringify({ ...plan, source: evidence.targetDigest, modules: ['inventory'] })));
   const stale = await fileReview().findByRole('alert');
   expect(stale).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
