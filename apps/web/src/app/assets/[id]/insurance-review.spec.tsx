@@ -12,7 +12,7 @@ import {
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { actingAccessToken } from '@/test/session-token';
 import { AssetRecords } from './AssetRecords';
 import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
@@ -50,7 +50,7 @@ jest.mock('@/server/asset-records', () => ({
 }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(async () => ({})),
-  missingSessionReason: async () => 'NO_SESSION',
+  missingSessionReason: jest.fn(async () => 'NO_SESSION'),
 }));
 jest.mock('@/server/csrf', () => ({ verifyCsrf: jest.fn() }));
 jest.mock('@/server/page-context', () => ({ pageContext: jest.fn() }));
@@ -13051,6 +13051,43 @@ describe('saved new-sale simulation in policy history', () => {
       await followChoice(view, recentChoice, reference, [reference], [0]);
     }
 
+    const retrySale = { name: 'بررسی دوبارهٔ رسید برای مقایسه' };
+    const comparisonSlot = slot + ':comparison';
+
+    function sessionOutage(): void {
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+    }
+
+    async function pauseSingle(): Promise<ReturnType<typeof render>> {
+      await chooseSingle();
+      jest.mocked(currentSession).mockClear();
+      sessionOutage();
+      const view = render(refreshed(changedOffer));
+      expect(await screen.findByText(/نشست شما فعلاً در دسترس نیست/)).toBeVisible();
+      expect(screen.getByRole('button', retrySale)).toHaveAttribute('type', 'button');
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(action).toHaveBeenCalledTimes(2);
+      expect([...reviewCall(1)[3].entries()]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+        [NEW_SALE_STATUS_FIELD, reference],
+      ]);
+      expect(currentSession).toHaveBeenCalledTimes(1);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect({ ...sessionStorage }).toEqual({
+        [saved]: reference,
+        [comparisonSlot]: JSON.stringify({
+          href: location.pathname + location.search + location.hash,
+          references: [reference],
+          positions: [0],
+          retryOnly: true,
+        }),
+      });
+      expect(localStorage).toHaveLength(0);
+      return view;
+    }
+
     function expectStatusOnly(...rechecks: string[]): void {
       expectStatusReads(reference, reference, older, ...rechecks);
     }
@@ -13084,6 +13121,212 @@ describe('saved new-sale simulation in policy history', () => {
         /opaque-history-status|older-reference|verified-lookup/,
       );
     }
+
+    it.each(['same page', 'refreshed credentials'])(
+      'rechecks only the chosen status after an explicit session retry (%s)',
+      async (where) => {
+        const view = await pauseSingle();
+        const csrfToken = where === 'same page' ? scope.csrfToken : 'refreshed-csrf';
+        const updated = page({
+          kind: 'OK',
+          data: currentOffers.quote,
+          review: { ...scope, tokens: currentOffers.tokens, csrfToken },
+        });
+        if (where === 'refreshed credentials') view.rerender(updated);
+        const retry = screen.getByRole('button', retrySale);
+        expect(currentSession).toHaveBeenCalledTimes(1);
+        expect(action).toHaveBeenCalledTimes(2);
+        const owner = {
+          subject: 'USR_1',
+          username: 'owner',
+          organizationId: 'ORG_1',
+          accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']),
+          accessTokenExpiresAt: 2_000_000_000,
+          refreshToken: 'test-refresh',
+          csrfToken,
+          issuedAt: 1_900_000_000,
+        };
+        jest.mocked(currentSession).mockResolvedValueOnce(owner);
+        csrf.mockReturnValueOnce({ ok: true });
+        check.mockResolvedValueOnce(receipt);
+        fireEvent.click(retry);
+        expect(screen.queryByRole('button', retrySale)).toBeNull();
+        const prior = await screen.findByRole('region', previousComparison);
+        expect(prior).toHaveFocus();
+        expect(prior).toHaveTextContent('انتخاب رسید شمارهٔ ۱');
+        for (const terms of [receipt.offer, changedOffer]) {
+          expect(prior).toHaveTextContent(formatMoney(terms.premiumMinor));
+          expect(prior).toHaveTextContent(formatMoney(terms.deductibleMinor));
+        }
+        expect(currentSession).toHaveBeenCalledTimes(2);
+        expect(csrf).toHaveBeenLastCalledWith(owner, reviewCall(2)[3]);
+        expect([...reviewCall(2)[3]]).toEqual([
+          [CSRF_FIELD, csrfToken],
+          [NEW_SALE_STATUS_FIELD, reference],
+        ]);
+        expect(check).toHaveBeenCalledTimes(2);
+        expect(check).toHaveBeenLastCalledWith(
+          owner,
+          scope.assetId,
+          null,
+          reference,
+          'NEW_SALE_STATUS',
+        );
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+        expect(localStorage).toHaveLength(0);
+        expect(document.body.innerHTML).not.toMatch(/opaque-history-status|verified-lookup/);
+        expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        view.unmount();
+        render(updated);
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(screen.queryByRole('button', retrySale)).toBeNull();
+        expect(action).toHaveBeenCalledTimes(3);
+        expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+        expect(submitNewSaleRecovery).not.toHaveBeenCalled();
+        expect(refreshOffers).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['replaced receipt', 'pending sale', 'different link', 'newer choice', 'pageshow'])(
+      'discards the paused retry before reading a stale status (%s)',
+      async (change) => {
+        await pauseSingle();
+        if (change === 'replaced receipt') sessionStorage.setItem(saved, older);
+        if (change === 'pending sale') sessionStorage.setItem(slot, 'pending-sale');
+        if (change === 'different link') window.history.replaceState(null, '', originalUrl);
+        if (change === 'newer choice') sessionStorage.setItem(comparisonSlot, 'new-choice');
+        if (change === 'pageshow') {
+          act(() => {
+            sessionStorage.setItem(saved, older);
+            window.dispatchEvent(new Event('pageshow'));
+            sessionStorage.setItem(saved, reference);
+          });
+        } else {
+          fireEvent.click(screen.getByRole('button', retrySale));
+        }
+        expect(await screen.findByText(/رسید دوباره تأیید نشد/)).toBeVisible();
+        expect(screen.queryByRole('button', retrySale)).toBeNull();
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(sessionStorage.getItem(comparisonSlot)).toBe(
+          change === 'newer choice' ? 'new-choice' : null,
+        );
+        expect(currentSession).toHaveBeenCalledTimes(1);
+        expect(action).toHaveBeenCalledTimes(2);
+        expect(check).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(['before retry', 'during retry', 'history replaced and restored', 'newer choice'])(
+      'never shows a stale choice across organization or history changes (%s)',
+      async (when) => {
+        const view = await pauseSingle();
+        let finish!: (value: typeof receipt) => void;
+        if (when !== 'before retry') {
+          csrf.mockReturnValueOnce({ ok: true });
+          check.mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          );
+          fireEvent.click(screen.getByRole('button', retrySale));
+          await waitFor(() => expect(check).toHaveBeenCalledTimes(2));
+        }
+        if (when === 'newer choice') {
+          sessionStorage.setItem(comparisonSlot, 'new-choice');
+        } else if (when === 'history replaced and restored') {
+          act(() => {
+            sessionStorage.setItem(saved, older);
+            window.dispatchEvent(new Event('pageshow'));
+            sessionStorage.setItem(saved, reference);
+            window.dispatchEvent(new Event('pageshow'));
+          });
+        } else {
+          view.rerender(
+            page(
+              {
+                kind: 'OK',
+                data: currentOffers.quote,
+                review: { ...scope, tokens: currentOffers.tokens, recoveryKey: 'other-org' },
+              },
+              'org-b',
+            ),
+          );
+        }
+        if (when !== 'before retry') await act(async () => finish(receipt));
+        if (when === 'newer choice') {
+          expect(sessionStorage.getItem(comparisonSlot)).toBe('new-choice');
+        }
+        expect(screen.queryByRole('button', retrySale)).toBeNull();
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(action).toHaveBeenCalledTimes(when === 'before retry' ? 2 : 3);
+        expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+      },
+    );
+
+    it('drops changed terms on retry without keeping a dispatch credential', async () => {
+      await pauseSingle();
+      const confirmation = 'dispatch.' + 'x'.repeat(43);
+      csrf.mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation });
+      fireEvent.click(screen.getByRole('button', retrySale));
+      expect(await screen.findByText(/رسید دوباره تأیید نشد/)).toBeVisible();
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expect(screen.queryByRole('button', retrySale)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(document.body.innerHTML).not.toContain(confirmation);
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      expect(localStorage).toHaveLength(0);
+      expect(action).toHaveBeenCalledTimes(3);
+      expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+    });
+
+    it('never copies a signed confirmation from history into a comparison', async () => {
+      const confirmation = 'dispatch.' + 'x'.repeat(43);
+      sessionStorage.setItem(saved, confirmation);
+      openHistory(receipt);
+      fireEvent.click(history().getByRole('button', show));
+      const link = await history().findByRole('link', recentChoice);
+      expect(fireEvent.click(link)).toBe(false);
+      expect(await screen.findByText(/انتخاب رسید در این برگه ذخیره نشد/)).toBeVisible();
+      expect(sessionStorage.getItem(comparisonSlot)).toBeNull();
+      expect(localStorage).toHaveLength(0);
+      expect(document.body.innerHTML).not.toContain(confirmation);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+    });
+
+    it('requires a new click for each outage and retires the retry on CSRF refusal', async () => {
+      await pauseSingle();
+      sessionOutage();
+      fireEvent.click(screen.getByRole('button', retrySale));
+      const retry = await screen.findByRole('button', retrySale);
+      expect(action).toHaveBeenCalledTimes(3);
+      csrf.mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+      fireEvent.click(retry);
+      expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+      expect(screen.queryByRole('button', retrySale)).toBeNull();
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      expect(action).toHaveBeenCalledTimes(4);
+      expect(check).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not resume a pair as a single receipt after a session outage', async () => {
+      await choose();
+      sessionOutage();
+      render(refreshed(changedOffer));
+      expect(await screen.findByText(/نشست شما فعلاً در دسترس نیست/)).toBeVisible();
+      expect(screen.queryByRole('button', retrySale)).toBeNull();
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+      expect(action).toHaveBeenCalledTimes(4);
+      expect(check).toHaveBeenCalledTimes(3);
+    });
 
     it('rechecks one saved sale after a quote outage and compares both amounts only once', async () => {
       await chooseSingle();
