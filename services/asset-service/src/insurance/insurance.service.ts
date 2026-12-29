@@ -113,6 +113,43 @@ interface ComparisonPolicy {
   validTo: Date;
 }
 
+const comparisonPolicySelect = {
+  id: true,
+  organizationId: true,
+  assetId: true,
+  deletedAt: true,
+  ownershipGeneration: true,
+  coverage: true,
+  status: true,
+  validFrom: true,
+  validTo: true,
+} as const;
+
+// Include both sides of an amendment. Either interval can affect a renewal.
+function coverageChanges(
+  before: readonly ComparisonPolicy[],
+  after: readonly ComparisonPolicy[],
+): ComparisonPolicy[] {
+  const previous = new Map(before.map((row) => [row.id, row]));
+  const changes: ComparisonPolicy[] = [];
+  for (const row of after) {
+    const original = previous.get(row.id);
+    if (
+      original &&
+      original.ownershipGeneration === row.ownershipGeneration &&
+      original.coverage === row.coverage &&
+      original.status === row.status &&
+      original.validFrom.getTime() === row.validFrom.getTime() &&
+      original.validTo.getTime() === row.validTo.getTime()
+    ) {
+      previous.delete(row.id);
+    } else {
+      changes.push(row);
+    }
+  }
+  return [...previous.values(), ...changes];
+}
+
 // Coverage periods are half-open. Adjacent policies do not overlap.
 function overlapsActiveCoverage(window: InsuranceWindow): (row: ComparisonPolicy) => boolean {
   const start = new Date(window.validFrom);
@@ -517,17 +554,7 @@ export class InsuranceService {
                     { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
                   ],
                 },
-                select: {
-                  id: true,
-                  organizationId: true,
-                  assetId: true,
-                  deletedAt: true,
-                  ownershipGeneration: true,
-                  coverage: true,
-                  status: true,
-                  validFrom: true,
-                  validTo: true,
-                },
+                select: comparisonPolicySelect,
               },
       },
     });
@@ -644,8 +671,10 @@ export class InsuranceService {
     policy: ComparisonPolicy,
     policies: readonly ComparisonPolicy[],
     now: Date,
+    changes: readonly ComparisonPolicy[] = [],
   ): RenewalDecision | undefined {
     if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
+    if (changes.some((row) => row.id === policy.id)) return undefined;
     if (policy.status === 'EXPIRED' || now >= policy.validTo) {
       return { eligible: false, reason: 'EXPIRED' };
     }
@@ -670,12 +699,13 @@ export class InsuranceService {
 
     const window = fixtureWindow(policy.validTo);
     const overlaps = overlapsActiveCoverage(window);
-    const blockers = policies.filter(
-      (row) =>
-        row.id !== policy.id &&
-        overlaps(row) &&
-        this.assets.policyCountsForCurrentOwner(generation, row),
-    );
+    const blocksRenewal = (row: ComparisonPolicy): boolean =>
+      row.id !== policy.id &&
+      overlaps(row) &&
+      this.assets.policyCountsForCurrentOwner(generation, row);
+    // A changed blocker cannot be linked reliably in the original dossier.
+    if (changes.some(blocksRenewal)) return undefined;
+    const blockers = policies.filter(blocksRenewal);
     if (blockers.length) {
       // Q-66 may carry coverage across a transfer. Never link records across owners.
       const blockingPolicyIds =
@@ -751,14 +781,17 @@ export class InsuranceService {
       throw RastaError.notFound('Asset', assetId);
     }
 
+    const where = { assetId, organizationId, deletedAt: null };
     const rows = await this.repository.client.insurancePolicy.findMany({
-      where: { assetId, organizationId, deletedAt: null },
+      where,
       orderBy: { validTo: 'desc' },
     });
 
     // Validate the whole dossier before projecting premiums. A transfer updates
     // the tenant but preserves the generation in which a policy was recorded (Q-66).
-    for (const row of rows) {
+    const assertScope = (
+      row: Pick<(typeof rows)[number], 'assetId' | 'organizationId' | 'deletedAt'>,
+    ): void => {
       if (
         !row ||
         row.assetId !== assetId ||
@@ -767,7 +800,8 @@ export class InsuranceService {
       ) {
         throw RastaError.notFound('Asset', assetId);
       }
-    }
+    };
+    rows.forEach(assertScope);
     // History is broader than comparison access. Never consult evidence for a prior owner.
     const mayVerify = status !== 'DECOMMISSIONED' && this.canCompare();
     const checks = await Promise.all(
@@ -781,10 +815,20 @@ export class InsuranceService {
       ),
     );
 
+    const checked = checks.some(Boolean);
     const selected =
-      check && checks.some(Boolean)
-        ? await this.selectedDocument(organizationId, assetId, check)
-        : undefined;
+      check && checked ? await this.selectedDocument(organizationId, assetId, check) : undefined;
+    // Keep evidence bound to the rows it verified. Refresh only coverage metadata
+    // after all lookups, before the final ownership check.
+    let changes: ComparisonPolicy[] = [];
+    if (checked) {
+      const coverage = await this.repository.client.insurancePolicy.findMany({
+        where,
+        select: comparisonPolicySelect,
+      });
+      coverage.forEach(assertScope);
+      changes = coverageChanges(rows, coverage);
+    }
     // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
     const current = await this.ownedAsset(assetId);
     if (
@@ -802,7 +846,7 @@ export class InsuranceService {
           ? documentLinkResult(selected, row.documentId)
           : undefined;
       const decision = canCompare
-        ? this.renewalDecision(ownershipGeneration, row, rows, now)
+        ? this.renewalDecision(ownershipGeneration, row, rows, now, changes)
         : undefined;
       return {
         ...toPolicyView(row, now.getTime()),

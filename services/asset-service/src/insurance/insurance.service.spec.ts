@@ -233,7 +233,7 @@ describe('InsuranceService', () => {
         { findById, client: { insurancePolicy: { findMany } } },
         { profile: enabled, verification: { lookup } },
       );
-      return { findById, lookup, read: () => run(() => service.listPolicies(ASSET_ID)) };
+      return { findById, findMany, lookup, read: () => run(() => service.listPolicies(ASSET_ID)) };
     }
 
     // Record consecutive terms through the normal write path. Simulation receipts
@@ -274,7 +274,7 @@ describe('InsuranceService', () => {
       const second = await run(() =>
         h.service.recordPolicy(ASSET_ID, { ...next, premiumMinor: '9007199254740994' }),
       );
-      findMany.mockResolvedValue(
+      findMany.mockImplementation(async () =>
         h.createPolicy.mock.calls.map(([{ data }]) => ({ ...data, deletedAt: null })).reverse(),
       );
       const issued = { ...scope, ...initial, id: first.id };
@@ -394,6 +394,119 @@ describe('InsuranceService', () => {
         unavailable,
         match,
       ]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      ['overlapping', '2029-03-01T00:00:00.000Z', false],
+      ['overlapping by one millisecond', '2030-02-28T23:59:59.999Z', false],
+      ['adjacent', '2030-03-01T00:00:00.000Z', true],
+    ] as const)(
+      'rechecks renewal eligibility when %s coverage is recorded during verification',
+      async (_relation, validFrom, eligible) => {
+        const { h, read, renewed, issued, verification, lookup, findMany } =
+          await recordedHistory();
+        jest.setSystemTime(new Date('2029-02-27T12:00:00.000Z'));
+        let finish!: () => void;
+        verification.evidence.set(
+          renewed.id,
+          new Promise((resolve) => {
+            finish = () => resolve(renewed);
+          }),
+        );
+        const pending = read();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(lookup).toHaveBeenCalledWith({ ...scope, id: renewed.id });
+        expect(findMany).toHaveBeenCalledTimes(1);
+
+        const next = await run(() =>
+          h.service.recordPolicy(ASSET_ID, {
+            ...terms,
+            policyNumber: 'POL-3',
+            validFrom,
+            validTo: '2031-03-01T00:00:00.000Z',
+            premiumMinor: '9007199254740995',
+          }),
+        );
+        expect(h.createPolicy.mock.calls.at(-1)?.[0].data).toMatchObject({ ...scope, id: next.id });
+        finish();
+        const history = await pending;
+        expect(findMany).toHaveBeenLastCalledWith({
+          where: { assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
+          select: {
+            id: true,
+            organizationId: true,
+            assetId: true,
+            deletedAt: true,
+            ownershipGeneration: true,
+            coverage: true,
+            status: true,
+            validFrom: true,
+            validTo: true,
+          },
+        });
+        expect(history).toMatchObject([
+          {
+            id: renewed.id,
+            verification: match,
+            premiumMinor: '9007199254740994',
+            renewalEligible: eligible,
+          },
+          { id: issued.id, verification: match, premiumMinor: '9007199254740993' },
+        ]);
+        expect(history[0]).not.toHaveProperty('renewalBlockingPolicyIds');
+        expect(history[0]).not.toHaveProperty('renewalUnavailableReason');
+        if (!eligible) expect(history[0]).not.toHaveProperty('renewalOpensAt');
+        expect(lookup).toHaveBeenCalledTimes(2);
+
+        const fresh = await read();
+        expect(fresh).toMatchObject([
+          { id: next.id, verification: unavailable, premiumMinor: '9007199254740995' },
+          { id: renewed.id, verification: match, renewalEligible: eligible },
+          { id: issued.id, verification: match },
+        ]);
+        if (eligible) {
+          expect(fresh[1]).not.toHaveProperty('renewalBlockingPolicyIds');
+        } else {
+          expect(fresh[1]).toMatchObject({
+            renewalUnavailableReason: 'OVERLAP',
+            renewalBlockingPolicyIds: [next.id],
+          });
+        }
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it('drops the old blocker link when coverage is cancelled during verification', async () => {
+      const { h, read, findMany } = await recordedHistory();
+      const [source, blocker] = h.createPolicy.mock.calls.map(([{ data }]) => ({
+        ...data,
+        deletedAt: null,
+      }));
+      findMany
+        .mockResolvedValueOnce([blocker, source])
+        .mockResolvedValueOnce([source, { ...blocker, status: 'CANCELLED' }]);
+      const history = await read();
+      for (const policy of history) {
+        expect(policy.renewalEligible).toBe(false);
+        expect(policy).not.toHaveProperty('renewalUnavailableReason');
+        expect(policy).not.toHaveProperty('renewalBlockingPolicyIds');
+      }
+    });
+
+    it.each([
+      { organizationId: 'ORG-B' },
+      { assetId: 'AST-OTHER' },
+      { deletedAt: new Date('2028-02-28T12:00:00.000Z') },
+    ])('rejects an out-of-scope row on the coverage refresh %#', async (invalid) => {
+      const { read, findMany, lookup } = dossier();
+      const pending = read();
+      await jest.advanceTimersByTimeAsync(0);
+      findMany.mockResolvedValue([row, { ...row, id: 'INS-OTHER', ...invalid }]);
+      const denied = expect(pending).rejects.toMatchObject({ status: 404 });
+      await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+      await denied;
+      expect(lookup).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
     });
 
