@@ -73,10 +73,11 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
   let policies: (typeof selected)[];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
+  const replies: unknown[] = [];
 
   beforeEach(async () => {
     freezePortalTime(now);
-    bindings.length = posts.length = 0;
+    bindings.length = posts.length = replies.length = 0;
     // Both rows are eligible. A first-match lookup by terms would choose the wrong one.
     policies = [sibling, selected];
     sampleA = adapter('offline-a', fixtureOffers.sampleA);
@@ -133,6 +134,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       },
       onSimulation: (response, key, body) => {
         posts.push({ key, body, status: response.status });
+        replies.push(response.body);
         return response.text;
       },
     });
@@ -207,12 +209,12 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       .send(submission(binding, id));
   }
 
-  function expectDispatches(count: 0 | 1): void {
+  function expectDispatches(count: 0 | 1, lookups = 0): void {
     expect(attempts.createMany).toHaveBeenCalledTimes(count);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     expect(sampleB.simulate).toHaveBeenCalledTimes(count);
     expect(sampleA.lookup).not.toHaveBeenCalled();
-    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleB.lookup).toHaveBeenCalledTimes(lookups);
   }
 
   it('replays the reviewed policy and exact rial terms with one claim and one selected dispatch', async () => {
@@ -253,6 +255,88 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       offer.premiumMinor,
       offer.deductibleMinor,
     ]);
+  });
+
+  it('recovers a lost renewal completion only by signed status after an unavailable lookup', async () => {
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const { confirmation, binding, recoveryReference } = await review();
+    const writeFailure = new Error('receipt write interrupted');
+    const lookupFailure = new Error('fixture lookup unavailable');
+    const writes = jest.spyOn(attempts, 'updateMany').mockRejectedValueOnce(writeFailure);
+    sampleB.lookup.mockRejectedValueOnce(lookupFailure);
+
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
+    const [failure] = replies;
+    expectDispatches(1);
+    const [dispatch] = sampleB.simulate.mock.results;
+    if (dispatch?.type !== 'return') throw new Error('Missing fixture acknowledgement');
+    const { binding: requestHash, reference } = await dispatch.value;
+    const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+    expect(writes).toHaveBeenCalledTimes(1);
+    const [completion] = writes.mock.calls[0]!;
+    expect(completion).toMatchObject({
+      where: { organizationId: session.organizationId, requestHash, state: 'IN_PROGRESS' },
+      data: { state: 'COMPLETED', responseBody: receipt },
+    });
+
+    await expect(status(confirmation)).resolves.toEqual({ kind: 'UNVERIFIED', confirmation });
+    expectDispatches(1, 1);
+    expect(sampleB.lookup).toHaveBeenCalledWith(requestHash);
+    expect(writes).toHaveBeenCalledTimes(1);
+    await expect(status(confirmation, sibling.id)).resolves.toBeUndefined();
+
+    const recovered = await status(confirmation);
+    expect(recovered).toEqual(simulated);
+    expect(sampleB.lookup).toHaveBeenNthCalledWith(2, requestHash);
+    expect(writes.mock.calls).toEqual([[completion], [completion]]);
+    const { receiptProof } = z.object({ receiptProof: z.string() }).parse(replies.at(-1));
+    await expect(status(recoveryReference)).resolves.toEqual(recovered);
+    const key = z.uuid().parse(posts[0]?.key);
+    const body = submission(binding);
+    const lookup = { key, body: { ...body, operation: 'RENEWAL_STATUS' }, status: 200 };
+    expect(posts).toEqual([{ key, body, status: 500 }, lookup, lookup, lookup]);
+    await expect(portal.recoverInsuranceRenewal(session, assetId, sibling.id)).resolves.toEqual({
+      kind: 'UNVERIFIED',
+    });
+    const unresolved = { status: 'UNVERIFIED' };
+    const signedReceipt = { ...receipt, receiptProof };
+    expect(replies).toEqual([failure, unresolved, signedReceipt, signedReceipt, unresolved]);
+    expectDispatches(1, 2);
+    expect(writes).toHaveBeenCalledTimes(2);
+
+    for (const [operation, outcome] of [
+      ['RENEWAL_SIMULATION', 'FAILED'],
+      ['RENEWAL_STATUS', 'UNVERIFIED'],
+      ['RENEWAL_STATUS', 'SIMULATED'],
+    ]) {
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'insurance.renewal.simulation',
+          operation,
+          status: outcome,
+        }),
+      );
+    }
+    expectNotDisclosed(
+      [audit.mock.calls, failure],
+      [
+        writeFailure.message,
+        lookupFailure.message,
+        key,
+        confirmation,
+        recoveryReference,
+        binding,
+        requestHash,
+        reference,
+        receiptProof,
+        session.accessToken,
+        session.csrfToken,
+        selected.policyNumber,
+        sibling.policyNumber,
+        offer.premiumMinor,
+        offer.deductibleMinor,
+      ],
+    );
   });
 
   it('rejects a sibling with identical terms before even reading or submitting the substituted policy', async () => {
