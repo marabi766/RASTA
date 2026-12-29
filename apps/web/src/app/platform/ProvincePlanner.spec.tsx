@@ -1,5 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, webcrypto } from 'node:crypto';
-import { parseProvinceProfile, type ProvinceModule } from '@rasta/config';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parseProvinceProfile, type ProvinceModule, type ProvinceProfile } from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
@@ -22,6 +25,52 @@ function toggle(name: string) {
 }
 const getPlan = () => screen.queryByRole('link', { name: 'دریافت فایل طرح' });
 const download = () => decodeURIComponent(getPlan()?.getAttribute('href')?.split(',')[1] ?? '');
+const webRoot = resolve(__dirname, '../../..');
+const repositoryRoot = resolve(webRoot, '../..');
+const changePlan = 'scripts/province-change-plan.mjs';
+const bundlePlan = 'scripts/province-bundle-plan.mjs';
+const cliTimeoutMs = 15_000;
+
+function runPlannerCli(
+  args: string[],
+  input: Buffer,
+  env: Record<string, string>,
+  refusal?: string,
+): string {
+  // Only synthetic settings reach the child. No inherited deployment or backup configuration.
+  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', ...args], {
+    cwd: repositoryRoot,
+    env: { ...env, NODE_ENV: 'test' },
+    input,
+    encoding: 'utf8',
+    timeout: cliTimeoutMs,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.stderr).toBe(refusal ? refusal + '\n' : '');
+  expect(result.status).toBe(refusal ? 1 : 0);
+  if (refusal) expect(result.stdout).toBe('');
+  return result.stdout;
+}
+
+function syntheticBackup(
+  root: string,
+  services: string[],
+  env: Record<string, string>,
+): Record<string, string> {
+  const trusted = join(root, 'trusted');
+  const dumps = join(root, 'dumps');
+  mkdirSync(trusted, { mode: 0o700 });
+  mkdirSync(dumps, { mode: 0o700 });
+  const databases = services.map((name) => 'rasta_' + name);
+  for (const name of databases) writeFileSync(join(dumps, name + '.dump'), 'synthetic-' + name);
+  const names = Buffer.from(JSON.stringify(databases));
+  const restore = runPlannerCli([bundlePlan, '--create-restore-manifest'], names, env);
+  const dump = runPlannerCli([bundlePlan, '--create-dump-manifest', dumps], names, env);
+  writeFileSync(join(trusted, 'restore-manifest.json'), restore, { mode: 0o600 });
+  writeFileSync(join(trusted, 'dump-manifest.json'), dump, { mode: 0o600 });
+  return { RASTA_PROVINCE_TRUSTED_MANIFESTS: trusted, RASTA_PROVINCE_DUMPS: dumps };
+}
+
 const file = (contents: BlobPart): File =>
   new File([contents], 'private-file-name.json', { type: 'application/json' });
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
@@ -135,6 +184,68 @@ it('completes dependencies explicitly, previews actual service deltas and export
   }
   expect(await axe(container)).toHaveNoViolations();
 });
+
+it('binds the unchanged planner download to its source before exporting a dependency-closed bundle', () => {
+  const active = { provinceId, modules: ['inventory'] } satisfies ProvinceProfile;
+  boot(active.modules);
+  toggle('حمل مرجوعی قطعات');
+  toggle('استعلام محرمانهٔ قیمت');
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن پیش‌نیازها' }));
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
+  expect(getPlan()).toHaveAttribute('download', 'rasta-province-change.json');
+  // Decode the data URL once. Never parse, normalize or re-serialize the proposal.
+  const input = Buffer.from(download(), 'utf8');
+  const env = { RASTA_PROVINCE_PROFILE: JSON.stringify(active) };
+  const retained = [
+    'asset',
+    'audit',
+    'document',
+    'identity',
+    'inventory',
+    'notification',
+    'organization',
+  ];
+  const start = ['economic', 'marketplace', 'procurement', 'supplier'];
+  const modules = ['inventory', 'parts', 'procurement', 'return-shipments', 'rfq'];
+  const target = { modules, services: [...retained, ...start].sort() };
+  expect(JSON.parse(runPlannerCli([changePlan], input, env))).toMatchObject({
+    kind: 'change-preview',
+    enable: ['parts', 'procurement', 'return-shipments', 'rfq'],
+    disable: [],
+    start,
+    retireCandidates: [],
+    rollbackBackup: 'unchecked',
+    target,
+  });
+
+  const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+  try {
+    const backup = syntheticBackup(root, retained, env);
+    const forward = { ...env, ...backup, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };
+    const profile = runPlannerCli([changePlan], input, forward);
+    expect(JSON.parse(profile)).toEqual({ provinceId, modules });
+    const bundle = runPlannerCli([bundlePlan], Buffer.alloc(0), {
+      RASTA_PROVINCE_PROFILE: profile,
+    });
+    expect(JSON.parse(bundle)).toMatchObject(target);
+
+    for (const source of [
+      { ...active, provinceId: 'other-test-province' },
+      // Insurance uses a shared service. A service-only comparison would miss this change.
+      { ...active, modules: ['inventory', 'insurance'] },
+    ]) {
+      const current = { RASTA_PROVINCE_PROFILE: JSON.stringify(source) };
+      const mismatch = 'The proposal does not match this deployment selection.';
+      runPlannerCli([changePlan], input, current, mismatch);
+      runPlannerCli([changePlan], input, { ...forward, ...current }, mismatch);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('keeps the original selection, prevents an empty plan and makes removal impact explicit', () => {
   boot(['parts', 'inventory']);
   toggle('سفارش مستقیم قطعات');
