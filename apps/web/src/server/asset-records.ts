@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   amountMinorSchema,
   assetIdSchema,
+  displayText as contractDisplayText,
   ID_PREFIXES,
   legacyParse,
   referenceId,
@@ -19,6 +20,7 @@ import {
   type InsuranceComparison,
 } from '@rasta/contracts/dist/common/insurance-quotes';
 
+import { DOCUMENT_KINDS } from '@/lib/asset-document-fields';
 import {
   POLICY_COVERAGES,
   RECORD_INSPECTION_FIELDS,
@@ -662,9 +664,16 @@ function canAttachClaimDocument(status: z.infer<typeof claimStatus>): boolean {
 
 // Asset timestamps have millisecond precision. Date.parse would hide finer differences.
 const claimInstant = utcInstant.refine((value) => !/\.\d{3}0*[1-9]/.test(value));
+const exactDocumentId = z.string().refine(validDocumentId);
 const policyCoveragePeriod = z
   .strictObject({ validFrom: claimInstant, validTo: claimInstant })
   .refine(({ validFrom, validTo }) => Date.parse(validFrom) < Date.parse(validTo));
+
+interface ReviewAttachment {
+  attachedAt: string;
+  documentRemovedAt: string | null;
+  document: Pick<AssetDocumentSummary, 'kind' | 'title'> | null;
+}
 
 export interface ClaimFollowUp {
   anchor: string;
@@ -679,7 +688,8 @@ export interface ClaimFollowUp {
     coveragePeriod: z.infer<typeof policyCoveragePeriod>;
     attached: number;
     removed: number;
-    dates?: { attachedAt: string; documentRemovedAt: string | null }[];
+    reviewUnavailable?: boolean;
+    attachments?: ReviewAttachment[];
   }>;
 }
 
@@ -690,8 +700,8 @@ function claimDocumentSchema(organizationId: string, assetId: string, claimId: s
       organizationId: z.literal(organizationId).optional(),
       assetId: z.literal(assetId).optional(),
       claimId: z.literal(claimId).optional(),
-      id: referenceId().min(1).max(64),
-      documentId: referenceId().min(1).max(64),
+      id: exactDocumentId,
+      documentId: exactDocumentId,
       state: z.enum(['ATTACHED', 'DOCUMENT_REMOVED']),
       attachedAt: claimInstant.optional(),
       documentRemovedAt: utcInstant.nullable(),
@@ -761,7 +771,11 @@ const reviewFacts = z.object({
   documentSetVersion: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   documents: z.array(
     z
-      .object({ attachedAt: claimInstant, documentRemovedAt: claimInstant.nullable() })
+      .object({
+        documentId: exactDocumentId,
+        attachedAt: claimInstant,
+        documentRemovedAt: claimInstant.nullable(),
+      })
       .refine(
         ({ attachedAt, documentRemovedAt }) =>
           documentRemovedAt === null || Date.parse(documentRemovedAt) >= Date.parse(attachedAt),
@@ -790,6 +804,85 @@ interface ReviewTarget {
   facts: z.infer<typeof reviewFacts>;
 }
 
+function readClaimDossier(session: WebSession, organizationId: string, assetId: string) {
+  const scope = { organizationId: z.literal(organizationId), assetId: z.literal(assetId) };
+  const schema = z.object({
+    asset: z.object({
+      id: scope.assetId,
+      organizationId: scope.organizationId,
+      status: z.enum(ASSET_STATUSES),
+    }),
+    documents: z
+      .array(
+        assetDocumentSchema.extend({
+          organizationId: scope.organizationId.optional(),
+          assetId: scope.assetId.optional(),
+          deletedAt: z.null().optional(),
+          removedAt: z.null().optional(),
+          documentRemovedAt: z.null().optional(),
+          state: z.literal('ATTACHED').optional(),
+        }),
+      )
+      .prefault([]),
+  });
+  return readFromGateway(session, `/v1/assets/${encodeURIComponent(assetId)}/dossier`, schema);
+}
+
+const reviewDocumentInstant = claimInstant
+  .transform((time) => new Date(time).toISOString())
+  .nullable();
+const reviewDocument = assetDocumentSchema.extend({
+  id: exactDocumentId,
+  documentId: exactDocumentId,
+  kind: z.enum(DOCUMENT_KINDS),
+  title: contractDisplayText(2, 200).refine((title) => /[^\s\p{M}\p{Cf}]/u.test(title)),
+  issuedAt: reviewDocumentInstant,
+  expiresAt: reviewDocumentInstant,
+});
+
+function uniqueDossierIndex(
+  dossier: readonly AssetDocumentSummary[],
+  keyOf: (file: AssetDocumentSummary) => string,
+): Map<string, AssetDocumentSummary | null> {
+  const index = new Map<string, AssetDocumentSummary | null>();
+  for (const file of dossier) {
+    const key = keyOf(file);
+    index.set(key, index.has(key) ? null : file);
+  }
+  return index;
+}
+
+// A dossier link and a claim attachment have different IDs. Only the exact file ID
+// joins them. Never resolve a tombstone, even if the file was linked again.
+function matchReviewDocuments(
+  references: ReviewTarget['facts']['documents'],
+  dossier: readonly AssetDocumentSummary[],
+): { files: AssetDocumentSummary[]; attachments: ReviewAttachment[] } | null {
+  // The reviewer sees kind and title, never opaque document or link IDs.
+  const label = ({ kind, title }: AssetDocumentSummary): string =>
+    JSON.stringify([kind, normalizePersianText(title.normalize('NFC').replaceAll('\u200c', ''))]);
+  // Count padded aliases as collisions. A selected record still needs exact IDs.
+  const byFile = uniqueDossierIndex(dossier, (file) => file.documentId.trim());
+  const byLink = uniqueDossierIndex(dossier, (file) => file.id.trim());
+  const byLabel = uniqueDossierIndex(dossier, label);
+  const files: AssetDocumentSummary[] = [];
+  const attachments: ReviewAttachment[] = [];
+  for (const { documentId, attachedAt, documentRemovedAt } of references) {
+    if (documentRemovedAt !== null) {
+      attachments.push({ attachedAt, documentRemovedAt, document: null });
+      continue;
+    }
+    const file = byFile.get(documentId);
+    if (!file || !byLink.get(file.id) || !byLabel.get(label(file))) return null;
+    const parsed = reviewDocument.safeParse(file);
+    if (!parsed.success || parsed.data.title !== file.title) return null;
+    const { kind, title } = parsed.data;
+    files.push(parsed.data);
+    attachments.push({ attachedAt, documentRemovedAt, document: { kind, title } });
+  }
+  return { files, attachments };
+}
+
 function refreshClaimHref(session: WebSession, assetId: string, anchor: string): string {
   return pageHref(session, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
     claimFocus: anchor,
@@ -811,12 +904,12 @@ export async function fetchInsuranceClaims(
     policies,
     focus,
     dossierDocuments,
+    reviewSubmissionId ? 'display' : undefined,
   );
   if (read?.kind === 'OK' && target && reviewSubmissionId) {
     const row = read.data.find(({ anchor }) => anchor === focus);
     if (row?.evidence?.kind === 'OK') {
       const { status, version } = target;
-      row.evidence.data.dates = target.facts.documents;
       row.reviewForm = {
         status,
         version,
@@ -841,6 +934,7 @@ async function readInsuranceClaims(
   policies: readonly InsurancePolicySummary[],
   focus: unknown,
   dossierDocuments?: readonly AssetDocumentSummary[],
+  review?: 'display' | 'submit',
 ): Promise<{ read?: InsuranceClaimRead; target?: ReviewTarget }> {
   const organizationId = actingOrganizationId(session);
   if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
@@ -933,13 +1027,45 @@ async function readInsuranceClaims(
       );
       if (detail.kind === 'OK') {
         const { documents, facts } = detail.data;
+        let availableDocuments = dossierDocuments;
+        const attached = documents.filter((document) => document.state === 'ATTACHED').length;
+        row.evidence = {
+          kind: 'OK',
+          data: { coveragePeriod: period.data, attached, removed: documents.length - attached },
+        };
         if (
+          review &&
           facts &&
           ((status === 'SUBMITTED' && canReview) ||
             (status === 'UNDER_REVIEW' &&
               facts.canDecide === true &&
               sessionWriteRoles(session) !== null))
         ) {
+          // The page projection drops row scope and is absent for some delegated
+          // decision roles. Verify the raw dossier before showing any file name.
+          if (review === 'display') {
+            const dossier = await readClaimDossier(session, organizationId, assetId);
+            availableDocuments =
+              dossier.kind === 'OK' && dossier.data.asset.status !== 'DECOMMISSIONED'
+                ? dossier.data.documents
+                : undefined;
+          }
+          const matches =
+            availableDocuments && matchReviewDocuments(facts.documents, availableDocuments);
+          if (
+            !matches ||
+            (review === 'display' &&
+              dossierDocuments &&
+              JSON.stringify(matches.files) !==
+                JSON.stringify(matchReviewDocuments(facts.documents, dossierDocuments)?.files))
+          ) {
+            row.evidence.data.reviewUnavailable = true;
+            row.evidenceHref = refreshClaimHref(session, assetId, anchor);
+            row.canStartReview = false;
+            data.push(row);
+            continue;
+          }
+          row.evidence.data.attachments = matches.attachments;
           // Neither the opaque selection nor an unchanged status alone proves
           // this is the same evidence the reviewer inspected.
           const version = insuranceDigest(
@@ -955,24 +1081,20 @@ async function readInsuranceClaims(
               status,
               facts,
               documents,
+              matches.files,
             ]),
           ).toString('base64url');
           target = { id, policyId: recordedId, incidentAt, status, version, facts };
         }
-        if (canReview && dossierDocuments && canAttachClaimDocument(status)) {
+        if (canReview && dossierDocuments && availableDocuments && canAttachClaimDocument(status)) {
           const held = new Set(documents.map(({ documentId }) => documentId));
-          row.attachmentOptions = uniqueAssetDocuments(dossierDocuments)
+          row.attachmentOptions = uniqueAssetDocuments(availableDocuments)
             .filter(({ documentId }) => !held.has(documentId))
             .map(({ documentId, title }) => ({
               value: claimDocumentChoice(session, assetId, anchor, documentId),
               label: title,
             }));
         }
-        const attached = documents.filter((document) => document.state === 'ATTACHED').length;
-        row.evidence = {
-          kind: 'OK',
-          data: { coveragePeriod: period.data, attached, removed: documents.length - attached },
-        };
       } else {
         row.evidence = detail;
         // A link to the current query and fragment only scrolls, even on repeated failures.
@@ -2769,22 +2891,25 @@ export async function reviewInsuranceClaim(
   if ('message' in command) return { kind: 'INVALID', message: command.message };
 
   const root = `/v1/assets/${encodeURIComponent(assetId)}`;
-  const dossier = await readFromGateway(
-    session,
-    `${root}/dossier`,
-    z.object({
-      asset: z.object({
-        id: z.literal(assetId),
-        organizationId: z.literal(organizationId),
-        status: z.enum(ASSET_STATUSES),
-      }),
-    }),
-  );
+  const dossier = await readClaimDossier(session, organizationId, assetId);
   if (dossier.kind !== 'OK' || dossier.data.asset.status === 'DECOMMISSIONED') return refused;
   const policies = await fetchInsurancePolicies(session, assetId);
   if (policies?.kind !== 'OK') return refused;
-  const { target } = await readInsuranceClaims(session, assetId, policies.data, claimAnchor);
-  if (!target || target.status !== status || target.version !== version) return refused;
+  const { target } = await readInsuranceClaims(
+    session,
+    assetId,
+    policies.data,
+    claimAnchor,
+    dossier.data.documents,
+    'submit',
+  );
+  if (
+    !target ||
+    target.status !== status ||
+    target.version !== version ||
+    target.facts.documents.some(({ documentRemovedAt }) => documentRemovedAt !== null)
+  )
+    return refused;
 
   const result = await writeThroughGateway(session, {
     path: `${root}/insurance-claims/${encodeURIComponent(target.id)}/${command.operation}`,
@@ -2855,26 +2980,7 @@ export async function recordInsuranceClaim(
   if (!organizationId) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
   const root = `/v1/assets/${encodeURIComponent(assetId)}`;
   const missing = { kind: 'NOT_FOUND', correlationId: randomUUID() } as const;
-  const scope = { organizationId: z.literal(organizationId), assetId: z.literal(assetId) };
-  const dossier = await readFromGateway(
-    session,
-    `${root}/dossier`,
-    z.object({
-      asset: z.object({
-        id: scope.assetId,
-        organizationId: scope.organizationId,
-        status: z.enum(ASSET_STATUSES),
-      }),
-      documents: z
-        .array(
-          assetDocumentSchema.extend({
-            organizationId: scope.organizationId.optional(),
-            assetId: scope.assetId.optional(),
-          }),
-        )
-        .prefault([]),
-    }),
-  );
+  const dossier = await readClaimDossier(session, organizationId, assetId);
   if (dossier.kind !== 'OK') return claimReadFailure(dossier);
   if (dossier.data.asset.status === 'DECOMMISSIONED') return missing;
 

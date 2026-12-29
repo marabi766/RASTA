@@ -988,9 +988,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     function serve(
       detail: Record<string, unknown> & { status: string },
       evidence: readonly unknown[] = [attachment],
+      dossier: readonly unknown[] = files.dossier,
     ): void {
       answer(200, [other, { ...selected, status: detail.status }], [policy], 200, {
-        ...files,
+        dossier,
         evidence,
         detail: {
           documentSetVersion: detail.status === 'SUBMITTED' ? filedVersion : reviewedVersion,
@@ -1010,6 +1011,138 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       form.set('notes', approved.decisionNotes);
       return form;
     }
+
+    const photo = { id: 'ADR-TWO', documentId: 'DOC-TWO', kind: 'PHOTO', title: 'تصویر خسارت' };
+    const sameTime = { ...attachment, id: 'CLD-TWO', documentId: photo.documentId };
+    const evidenceList = 'زمان ثبت و حذف مدارک';
+
+    it('identifies same-time evidence by file ID and tolerates a reordered dossier', async () => {
+      const unrelated = { ...doc, id: 'ADR-THREE', documentId: 'DOC-THREE', title: 'برگهٔ دیگر' };
+      serve(
+        authorized,
+        [attachment, sameTime],
+        [{ ...photo, issuedAt: '2026-01-01T00:00:00.000Z' }, unrelated, doc],
+      );
+      const view = render(await records(focused));
+      const list = screen.getByRole('list', { name: evidenceList });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(2);
+      expect(items[0]).toHaveTextContent(/مدرک ۱.*گزارش حادثه.*سایر/);
+      expect(items[1]).toHaveTextContent(/مدرک ۲.*تصویر خسارت.*عکس/);
+      expect(Array.from(list.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+        attachment.attachedAt,
+        attachment.attachedAt,
+      ]);
+      expect(list).not.toHaveTextContent(unrelated.title);
+      expect(view.container.innerHTML).not.toMatch(
+        /(CLD|DOC|ADR)-(ONE|TWO|THREE)|9007199254740993/,
+      );
+      expect(reviewForm(decide)).toHaveTextContent(/به معنی تأیید بیمه‌گر یا پرداخت نیست/);
+      const form = approval();
+      serve(
+        authorized,
+        [attachment, sameTime],
+        [doc, { ...photo, issuedAt: '2026-01-01T03:30:00+03:30' }],
+      );
+      sent.mockResolvedValueOnce({ data: approved, correlationId: 'decided' });
+      await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0].body).toEqual({
+        decision: 'APPROVED',
+        notes: approved.decisionNotes,
+        approvedAmountMinor: approved.approvedAmountMinor,
+        documentSetVersion: reviewedVersion,
+      });
+    });
+
+    it('refuses changes to either matched dossier link even with an unchanged claim version', async () => {
+      serve(authorized, [attachment, sameTime], [photo, doc]);
+      render(await records(focused));
+      const form = approval();
+      for (const change of [
+        { title: 'تصویر جایگزین' },
+        { kind: 'OTHER' },
+        { id: 'ADR-NEW' },
+        { issuedAt: selected.incidentAt },
+        { expiresAt: approved.updatedAt },
+      ]) {
+        serve(authorized, [attachment, sameTime], [doc, { ...photo, ...change }]);
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      serve(
+        authorized,
+        [attachment, sameTime],
+        [
+          { ...doc, documentId: photo.documentId },
+          { ...photo, documentId: doc.documentId },
+        ],
+      );
+      await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('suppresses missing, ambiguous or out-of-scope evidence on display and submission', async () => {
+      serve(authorized);
+      const view = render(await records(focused));
+      const form = approval();
+      const foreign = { ...doc, title: 'عنوان خارج از پرونده' };
+      for (const dossier of [
+        [],
+        [{ ...foreign, documentId: doc.id }],
+        [{ ...foreign, documentId: ' ' + doc.documentId }],
+        [{ ...foreign, organizationId: 'ORG_2' }],
+        [{ ...foreign, assetId: 'AST-OTHER' }],
+        [{ ...foreign, deletedAt: approved.updatedAt }],
+        [{ ...foreign, removedAt: approved.updatedAt }],
+        [{ ...foreign, documentRemovedAt: approved.updatedAt }],
+        [{ ...foreign, state: 'DOCUMENT_REMOVED' }],
+        [{ ...foreign, kind: 'UNKNOWN' }],
+        [{ ...foreign, title: '\u200c\u200c' }],
+        [{ ...foreign, title: foreign.title + '\u202e' }],
+        [{ ...foreign, issuedAt: '2026-01-02T00:00:00.000001Z' }],
+        [doc, { ...foreign, id: photo.id }],
+        [doc, { ...foreign, id: photo.id, documentId: ' ' + doc.documentId }],
+        [doc, { ...foreign, id: doc.id + ' ', documentId: photo.documentId }],
+        [doc, { ...foreign, documentId: photo.documentId }],
+        [doc, { ...doc, id: photo.id, documentId: photo.documentId }],
+        [doc, { ...photo, kind: doc.kind, title: 'گزارش  حادثه\u200c' }],
+      ]) {
+        serve(authorized, [attachment], dossier);
+        view.rerender(await records(focused));
+        expect(screen.getByText(/تطبیق پیوست‌ها با مدارک این دارایی ممکن نشد/)).toBeVisible();
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(screen.queryByRole('list', { name: evidenceList })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(foreign.title);
+        await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      }
+      expect(link('تلاش دوباره برای بررسی مدارک پرونده').searchParams.get('claimFocus')).toBe(
+        focus,
+      );
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('does not open a review if the page and the scoped dossier disagree', async () => {
+      serve(receipt);
+      const view = render(await records(focused));
+      const form = new FormData(reviewForm(start));
+      serve(receipt, [attachment], [{ ...doc, title: 'نسخهٔ جدید گزارش' }]);
+      await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
+      const readPage = jest.mocked(fetchDossier);
+      readPage.mockImplementationOnce(async (...args) => {
+        const page = await jest
+          .requireActual<typeof import('@/server/assets')>('@/server/assets')
+          .fetchDossier(...args);
+        if (page.kind === 'OK') page.data.documents = [{ ...doc, issuedAt: null, expiresAt: null }];
+        return page;
+      });
+      view.rerender(await records(focused));
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      expect(screen.queryByRole('list', { name: evidenceList })).toBeNull();
+      expect(view.container.innerHTML).not.toContain('نسخهٔ جدید گزارش');
+      expect(sent).not.toHaveBeenCalled();
+    });
 
     it.each(['APPROVED', 'REJECTED'])(
       'inspects just the focused file, starts review, decides and rereads %s',
@@ -1126,6 +1259,11 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       );
       expect(screen.queryByText(attachTitle + '…')).toBeNull();
       expect(reviewForm(decide)).toBeVisible();
+      expect(dates).not.toHaveTextContent(doc.title);
+      expect(within(reviewForm(decide)).getByRole('button', { name: decide })).toBeDisabled();
+      // Removing the client-side guard cannot turn a tombstone into reviewable evidence.
+      reviewForm(decide).closest('fieldset')?.removeAttribute('disabled');
+      await expect(submitClaimReview(null, approval())).resolves.toMatchObject({ kind: 'REFUSED' });
       await expect(submitClaimReview(null, staleDecision)).resolves.toMatchObject({
         kind: 'REFUSED',
       });
@@ -1135,7 +1273,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).toHaveBeenCalledTimes(2);
     });
 
-    it('shows only evidence dates and counts to the reviewer and closes an incomplete file to changes', async () => {
+    it('shows live file names and removal dates and closes an incomplete file to changes', async () => {
       const removed = {
         ...attachment,
         id: 'CLD-OLD',
@@ -1152,6 +1290,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         removed.documentRemovedAt,
       ]);
       expect(dates).toHaveTextContent(/مدرک ۲.*حذف در/);
+      expect(dates).toHaveTextContent(doc.title);
+      expect(within(reviewForm(decide)).getByRole('button', { name: decide })).toBeDisabled();
       expect(screen.getByText(/۱ مدرک حذف شده است/)).toBeVisible();
       expect(view.container.innerHTML).not.toMatch(
         /CLD-OLD|DOC-OLD|CLD-ONE|DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
@@ -1176,8 +1316,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       serve(review);
       view.rerender(await records(query));
       expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(screen.queryByRole('list', { name: evidenceList })).toBeNull();
       serve(authorized);
       view.rerender(await records(query));
+      expect(screen.getByRole('list', { name: evidenceList })).toHaveTextContent(doc.title);
       const form = approval();
       serve(review);
       await expect(submitClaimReview(null, form)).resolves.toMatchObject({ kind: 'REFUSED' });
@@ -1235,6 +1377,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       for (const evidence of [
         [],
         [attachment, attachment],
+        [{ ...attachment, id: ' ' + attachment.id }],
+        [{ ...attachment, documentId: ' ' + attachment.documentId }],
         [{ ...attachment, documentId: 'DOC-TWO' }],
         [{ ...attachment, attachedAt: approved.updatedAt }],
         [{ ...attachment, organizationId: 'ORG_2' }],
