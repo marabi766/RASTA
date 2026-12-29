@@ -124,16 +124,26 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const ownership =
       'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration;
     const boundLookup = operation === 'lookup' && typeof ownership === 'string';
-    const checkPolicy = (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> =>
-      this.insurance.assertRenewalStatusAccess(
+    // The signed review binds adapter IDs across requests. Within this request,
+    // a replacement using the same ID cannot authorize the old adapter's reply.
+    const checkAdapter = (): void => {
+      if (this.insurance.renewalAdapters?.[selection.sample] !== provider) {
+        throw RastaError.notFound('Asset', assetId);
+      }
+    };
+    const checkPolicy = async (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> => {
+      await this.insurance.assertRenewalStatusAccess(
         assetId,
         renewalPolicyId,
         ownership,
         selection,
         purpose,
       );
+      checkAdapter();
+    };
     const validateTerms = async (): Promise<void> => {
       const current = await this.insurance.compareQuotes(assetId, renewalPolicyId, ownership);
+      checkAdapter();
       this.assertFresh(current, selection);
     };
     // Only explicit bound status can outlive policy eligibility. On a retry the

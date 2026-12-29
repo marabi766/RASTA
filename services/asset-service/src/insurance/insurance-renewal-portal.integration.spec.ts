@@ -80,6 +80,7 @@ function submission(ownershipBinding: string, renewalPolicyId = selected.id) {
 
 describe('insurance renewal through the portal and asset HTTP API', () => {
   let app: INestApplication;
+  let insurance: ReturnType<typeof createInsuranceService>;
   let attempts: ReturnType<typeof attemptDelegate>;
   let sampleA: Adapter;
   let sampleB: Adapter;
@@ -141,7 +142,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
         idempotencyKey: attempts,
       },
     } as unknown as AssetRepository;
-    const insurance = createInsuranceService(
+    insurance = createInsuranceService(
       repository,
       new AssetService(repository),
       { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
@@ -448,6 +449,112 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
         offer.deductibleMinor,
       ],
     );
+  });
+
+  it.each(['different', 'same'])(
+    'withholds the receipt on adapter replacement during signed lookup (%s ID) and recovers once',
+    async (id) => {
+      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      const { confirmation, binding, recoveryReference } = await review();
+      const fixture = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+      sampleB.simulate.mockImplementationOnce(fixture.simulate.bind(fixture));
+      sampleB.lookup.mockImplementation(fixture.lookup.bind(fixture));
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNVERIFIED', confirmation });
+      const [requestHash] = sampleB.simulate.mock.calls[0]!;
+      const writes = jest.spyOn(attempts, 'updateMany');
+      const original = insurance.renewalAdapters!;
+      const replacement = adapter(id === 'same' ? sampleB.adapterId : 'replacement-b', offer);
+      const adapters = jest.replaceProperty(insurance, 'renewalAdapters', original);
+      sampleB.lookup.mockImplementationOnce(async (hash) => {
+        const reply = await fixture.lookup(hash);
+        adapters.replaceValue({ ...original, sampleB: replacement });
+        return reply;
+      });
+
+      await expect(status(recoveryReference)).resolves.toBeUndefined();
+      expectDispatches(1, 1);
+      expect(writes).not.toHaveBeenCalled();
+      expect(posts.at(-1)?.status).toBe(404);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ...simulationAudit,
+          operation: 'RENEWAL_STATUS',
+          status: 'FAILED',
+        }),
+      );
+      expect(audit).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'SIMULATED' }));
+      const denied = replies.at(-1);
+      const { reference } = z
+        .object({ reference: z.string() })
+        .parse(await sampleB.lookup.mock.results[0]!.value);
+
+      adapters.restore();
+      const recovered = await status(recoveryReference);
+      expect(recovered).toEqual(simulated);
+      const receipt = signedReceiptSchema.parse(replies.at(-1));
+      expect(receipt.reference).toBe(`SIM-${reference}`);
+      await expect(status(recoveryReference)).resolves.toEqual(recovered);
+      expect(replies.at(-1)).toEqual(receipt);
+      expectDispatches(1, 2);
+      expect(sampleB.lookup.mock.calls).toEqual([[requestHash], [requestHash]]);
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(writes.mock.calls[0]?.[0]).toMatchObject({
+        where: { organizationId: session.organizationId, requestHash, state: 'COMPLETED' },
+        data: {
+          state: 'COMPLETED',
+          responseBody: { status: receipt.status, reference: receipt.reference },
+        },
+      });
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      expect(replacement.lookup).not.toHaveBeenCalled();
+      expect(replacement.quote).not.toHaveBeenCalled();
+      const { policyLookup } = z.object({ policyLookup: z.string() }).parse(recovered);
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, sibling.id, policyLookup),
+      ).resolves.toBeUndefined();
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, selected.id, policyLookup),
+      ).resolves.toMatchObject({ kind: 'POLICIES', policies: [] });
+      expectNotDisclosed(
+        [denied, audit.mock.calls],
+        [
+          z.uuid().parse(posts[0]?.key),
+          confirmation,
+          binding,
+          requestHash,
+          reference,
+          receipt.receiptProof,
+          recoveryReference,
+          sampleB.adapterId,
+          replacement.adapterId,
+          session.accessToken,
+          session.csrfToken,
+          selected.policyNumber,
+          sibling.policyNumber,
+          offer.premiumMinor,
+          offer.deductibleMinor,
+        ],
+      );
+    },
+  );
+
+  it('withholds a saved receipt when the selected adapter is replaced during replay', async () => {
+    const { confirmation, recoveryReference } = await review();
+    await expect(confirm(confirmation)).resolves.toEqual(simulated);
+    const original = insurance.renewalAdapters!;
+    const adapters = jest.replaceProperty(insurance, 'renewalAdapters', original);
+    const read = attempts.findFirst.bind(attempts);
+    jest.spyOn(attempts, 'findFirst').mockImplementationOnce((query) => {
+      adapters.replaceValue({ ...original, sampleB: adapter(sampleB.adapterId, offer) });
+      return read(query);
+    });
+
+    await expect(status(recoveryReference)).resolves.toBeUndefined();
+    expect(posts.at(-1)?.status).toBe(404);
+    adapters.restore();
+    await expect(status(recoveryReference)).resolves.toEqual(simulated);
+    expect(replies.at(-1)).toEqual(replies[0]);
+    expectDispatches(1);
   });
 
   it('rejects a sibling with identical terms before even reading or submitting the substituted policy', async () => {
