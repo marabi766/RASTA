@@ -169,6 +169,44 @@ it('evaluating, to an evaluator: the tender, the matrix and the bids; the evalua
   expect(offered(tree)).toEqual(['SCORE', 'QUALIFY', 'DISQUALIFY']);
 });
 
+it('restores evaluation controls only when both the role and matrix access return', async () => {
+  const tender = { kind: 'OK', data: fixtures.EVALUATING_TENDER };
+  const matrix = { kind: 'OK', data: fixtures.EVALUATING_MATRIX };
+  const controls = ['SCORE', 'QUALIFY', 'DISQUALIFY'];
+  const evaluatorRoles = ['OPERATOR', 'ORGANIZATION_ADMIN'];
+  mockAnswers.fetchTender = tender;
+  mockAnswers.fetchEvaluation = matrix;
+  mockSession.current = signedInWith(evaluatorRoles, fixtures.EVALUATOR);
+  const authorized = await run('own');
+  expect(mockFetched).toContain('fetchEvaluation');
+  expect(offered(authorized)).toEqual(controls);
+
+  // The tender read still succeeds after the evaluator role is removed.
+  mockFetched.length = 0;
+  mockSession.current = signedInWith(['OPERATOR'], fixtures.EVALUATOR);
+  const reader = await run('own');
+  expect(mockFetched).toEqual(['fetchTender', 'fetchTenderCriteria']);
+  expect(ofType(reader, OwnTenderDetailScreen)).toMatchObject([{ props: { result: tender } }]);
+  expect(ofType(reader, EvaluationSection)).toHaveLength(0);
+  expect(offered(reader)).toEqual([]);
+
+  mockFetched.length = 0;
+  mockSession.current = signedInWith(evaluatorRoles, fixtures.EVALUATOR);
+  const forbidden = { kind: 'FORBIDDEN' };
+  mockAnswers.fetchEvaluation = forbidden;
+  const denied = await run('own');
+  expect(mockFetched).toContain('fetchEvaluation');
+  expect(ofType(denied, EvaluationSection)).toMatchObject([{ props: { matrix: forbidden } }]);
+  expect(offered(denied)).toEqual([]);
+
+  mockFetched.length = 0;
+  mockAnswers.fetchEvaluation = matrix;
+  const restored = await run('own');
+  expect(mockFetched).toContain('fetchEvaluation');
+  expect(ofType(restored, EvaluationSection)).toMatchObject([{ props: { matrix } }]);
+  expect(offered(restored)).toEqual(controls);
+});
+
 it('evaluated, to an awarder who took no part: the award’s request read, a form per ranked bid', async () => {
   mockSession.current = signedInWith(['ORGANIZATION_ADMIN'], fixtures.AWARDER);
   mockAnswers.fetchTender = { kind: 'OK', data: fixtures.EVALUATED_TENDER };
