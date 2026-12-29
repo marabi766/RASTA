@@ -26,7 +26,8 @@ const actor: RequestContext = {
   organizationId: 'ORG-A',
   organizationIds: ['ORG-A', 'ORG-B'],
 };
-const window = fixtureSaleWindow(new Date('2028-02-28T23:59:59Z'));
+const reviewedAt = new Date('2028-02-28T23:59:59Z');
+const window = fixtureSaleWindow(reviewedAt);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: fixtureOffers.sampleA };
 const sale = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const renewal = { ...sale, renewalPolicyId: 'INS-A', ownershipBinding: 'a'.repeat(43) };
@@ -45,6 +46,7 @@ describe('opt-in local insurance fixture evidence', () => {
     snapshot = join(directory, 'acknowledgements.json');
   });
   afterEach(async () => {
+    jest.useRealTimers();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -115,6 +117,19 @@ describe('opt-in local insurance fixture evidence', () => {
   ] as const)(
     'recovers only the original %s receipt after a lost reply and restart',
     async (_, Adapter, command) => {
+      // Dispatch rechecks the UTC sale day. Keep IO timeouts and the monotonic deadline real.
+      jest.useFakeTimers({
+        now: reviewedAt,
+        doNotFake: [
+          'clearImmediate',
+          'clearTimeout',
+          'nextTick',
+          'performance',
+          'queueMicrotask',
+          'setImmediate',
+          'setTimeout',
+        ],
+      });
       const saleBindings = {
         sampleA: saleAdapterBinding(renewal.ownershipBinding, 'sampleA', undefined),
         sampleB: saleAdapterBinding(renewal.ownershipBinding, 'sampleB', undefined),
