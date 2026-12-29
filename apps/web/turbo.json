@@ -36,6 +36,14 @@
         "$TURBO_ROOT$/packages/testing/**",
         "$TURBO_ROOT$/tests/e2e/playwright.config.ts",
         "$TURBO_ROOT$/scripts/authored-source-inventory.cjs",
+        // ProvincePlanner runs the offline CLIs, including their Prisma service discovery.
+        "$TURBO_ROOT$/scripts/province-*-plan.mjs",
+        "$TURBO_ROOT$/scripts/province-start.mjs",
+        "$TURBO_ROOT$/scripts/database-services.mjs",
+        "$TURBO_ROOT$/scripts/restore-targets.mjs",
+        "$TURBO_ROOT$/scripts/backup-restore-drill-lib.mjs",
+        "$TURBO_ROOT$/scripts/backup-restore-drill-recovery.mjs",
+        "$TURBO_ROOT$/services/*-service/prisma/schema.prisma",
         // write-classifier.guard.spec runs ESLint, whose config loads these rules (FU-219).
         "$TURBO_ROOT$/scripts/*-rule.mjs",
         "$TURBO_ROOT$/scripts/internal-token-parser.mjs",
@@ -77,6 +85,14 @@
         "$TURBO_ROOT$/packages/testing/**",
         "$TURBO_ROOT$/tests/e2e/playwright.config.ts",
         "$TURBO_ROOT$/scripts/authored-source-inventory.cjs",
+        // ProvincePlanner runs the offline CLIs, including their Prisma service discovery.
+        "$TURBO_ROOT$/scripts/province-*-plan.mjs",
+        "$TURBO_ROOT$/scripts/province-start.mjs",
+        "$TURBO_ROOT$/scripts/database-services.mjs",
+        "$TURBO_ROOT$/scripts/restore-targets.mjs",
+        "$TURBO_ROOT$/scripts/backup-restore-drill-lib.mjs",
+        "$TURBO_ROOT$/scripts/backup-restore-drill-recovery.mjs",
+        "$TURBO_ROOT$/services/*-service/prisma/schema.prisma",
         // write-classifier.guard.spec runs ESLint, whose config loads these rules (FU-219).
         "$TURBO_ROOT$/scripts/*-rule.mjs",
         "$TURBO_ROOT$/scripts/internal-token-parser.mjs",
