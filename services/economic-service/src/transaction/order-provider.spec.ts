@@ -875,14 +875,24 @@ describe('settlement receipt', () => {
           organizationId: payer,
           amountMinor: 1000n,
           currency: 'IRR',
-          account: { purpose: 'ESCROW', organizationId: payer, currency: 'IRR' },
+          account: {
+            purpose: 'ESCROW',
+            accountType: 'LIABILITY',
+            organizationId: payer,
+            currency: 'IRR',
+          },
         },
         {
           direction: 'CREDIT',
           organizationId: payee,
           amountMinor: 900n,
           currency: 'IRR',
-          account: { purpose: 'WALLET', organizationId: payee, currency: 'IRR' },
+          account: {
+            purpose: 'WALLET',
+            accountType: 'LIABILITY',
+            organizationId: payee,
+            currency: 'IRR',
+          },
         },
         {
           direction: 'CREDIT',
@@ -891,6 +901,7 @@ describe('settlement receipt', () => {
           currency: 'IRR',
           account: {
             purpose: 'COMMISSION_REVENUE',
+            accountType: 'REVENUE',
             organizationId: 'ORG-PLATFORM',
             currency: 'IRR',
           },
