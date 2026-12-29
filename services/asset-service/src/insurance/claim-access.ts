@@ -26,20 +26,25 @@ export interface ClaimAuthority {
   readonly approvalCeilingMinor: bigint | null;
 }
 
+/** For the authenticated detail view. The command still checks the caller and amount. */
+export function mayDecideClaim(authority: ClaimAuthority): boolean {
+  const { authType, roles } = getContext();
+  return (
+    authType === 'USER' &&
+    (roles.includes(RolesGuard.SUPER_ROLE) ||
+      authority.decisionRoles.some((role) => roles.includes(role)))
+  );
+}
+
 export function assertMayDecideClaim(authority: ClaimAuthority): void {
+  if (mayDecideClaim(authority)) return;
   const context = getContext();
 
   if (context.authType !== 'USER') {
     throw RastaError.forbidden('Only a signed-in user may decide an insurance claim');
   }
 
-  // Honoured everywhere the platform checks a role (RolesGuard.SUPER_ROLE).
-  if (context.roles.includes(RolesGuard.SUPER_ROLE)) return;
-
-  const granted = authority.decisionRoles.some((role) => context.roles.includes(role));
-  if (!granted) {
-    throw RastaError.insufficientRole(authority.decisionRoles, context.roles);
-  }
+  throw RastaError.insufficientRole(authority.decisionRoles, context.roles);
 }
 
 export function assertWithinApprovalCeiling(

@@ -295,7 +295,11 @@ export class AssetController {
   }
 
   @Get(':id/insurance-claims/:claimId')
-  @ApiOperation({ summary: 'One claim, with the history of every status it has been in' })
+  @ApiOperation({
+    summary: 'One claim with its history, coverage and document references',
+    description:
+      'Optional canDecide is present and true only during review for a user with decision authority. The decision endpoint rechecks authority and the configured approval ceiling.',
+  })
   claim(@Param('id') id: string, @Param('claimId') claimId: string) {
     return this.claims.getClaim(id, claimId);
   }
