@@ -879,20 +879,20 @@ export function reconciliationFingerprints(organizationId, [intent, task, resolu
   ];
 }
 
-// Only the leg bytes are pinned. A missing header or a detached account
-// must invalidate even an otherwise unchanged set of legs.
+// Both tenants' legs can reference the payer's journal. Pin each referenced
+// header once, including its owner, alongside the tenant's own entries.
 /** @param {readonly unknown[]} ledgers @returns {(string | null)[]} */
 export function ledgerFingerprints(ledgers) {
-  const journals = new Set(
-    ledgers.flatMap((ledger, index) =>
-      ledger &&
-      typeof ledger === 'object' &&
-      'journal' in ledger &&
-      tenantRow(ledger.journal, TENANTS[index])
-        ? [ledger.journal.id]
-        : [],
-    ),
+  const journals = ledgers.flatMap((ledger, index) =>
+    ledger &&
+    typeof ledger === 'object' &&
+    'journal' in ledger &&
+    tenantRow(ledger.journal, TENANTS[index])
+      ? [ledger.journal]
+      : [],
   );
+  const byId = new Map(journals.map((journal) => [journal.id, journal]));
+  if (byId.size !== journals.length) return ledgers.map(() => null);
   return ledgers.map((ledger, index) => {
     const organizationId = TENANTS[index];
     if (
@@ -912,15 +912,21 @@ export function ledgerFingerprints(ledgers) {
       !entries.length
     )
       return null;
-    const linked = entries.every(
-      (leg) =>
-        tenantRow(leg, organizationId) &&
-        nonempty(leg.journalId) &&
-        journals.has(leg.journalId) &&
-        leg.accountId === account.id &&
-        leg.currency === account.currency,
-    );
-    return linked ? rowDigest(entries) : null;
+    /** @type {Set<string>} */
+    const referenced = new Set();
+    for (const leg of entries) {
+      if (
+        !tenantRow(leg, organizationId) ||
+        !nonempty(leg.journalId) ||
+        !byId.has(leg.journalId) ||
+        leg.accountId !== account.id ||
+        leg.currency !== account.currency
+      )
+        return null;
+      referenced.add(leg.journalId);
+    }
+    const headers = [...referenced].sort().map((id) => byId.get(id));
+    return rowDigest([entries, headers]);
   });
 }
 
