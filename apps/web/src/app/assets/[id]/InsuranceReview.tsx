@@ -770,6 +770,15 @@ function ScopedReview(props: ReviewProps): ReactElement {
   return choice ? <ReopenSale {...props} choice={choice} /> : <OfferSession {...props} />;
 }
 
+function readFreshOffers(
+  { assetId, renewalPolicyId, csrfToken }: ReceiptScope,
+  recoveryKey: string,
+): Promise<ComparisonState> {
+  const form = new FormData();
+  form.set(CSRF_FIELD, csrfToken);
+  return refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
+}
+
 function OfferSession({
   initial,
   ...props
@@ -847,7 +856,7 @@ function OfferSession({
     select(EMPTY_LIMITS);
   }
   async function refreshOffers(request: RefreshRequest): Promise<void> {
-    const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
+    const { renewalPolicyId, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading || (request.origin === 'RENEWAL' && !renewalWindow))
       return;
     const slot = recoverySlot(recoveryKey);
@@ -861,11 +870,9 @@ function OfferSession({
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
     setRead(request);
-    const form = new FormData();
-    form.set(CSRF_FIELD, csrfToken);
     let result: ComparisonState;
     try {
-      result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
+      result = await readFreshOffers(props.review, recoveryKey);
     } catch {
       result = { kind: 'UNAVAILABLE' };
     }
@@ -2685,9 +2692,87 @@ function SaleComparisonActions({
   );
 }
 
+type RenewalPairContext = { current: Preview['current']; recoveryKey: string };
+
+function RecoveredRenewalComparison({
+  review,
+  context,
+  slot,
+  references,
+  first,
+  second,
+  samples,
+}: {
+  review: ReceiptScope;
+  context: RenewalPairContext;
+  slot: string;
+  references: string[];
+  first: ReceiptChoice;
+  second: ReceiptChoice;
+  samples: Labels;
+}): ReactElement {
+  const isActive = useReceiptScopeActive();
+  const [result, setResult] = useState<ComparisonState | { kind: 'LOADING' }>();
+  async function compare(): Promise<void> {
+    const current = (): boolean => isActive() && checkComparisonHistory(slot, references);
+    if (result?.kind === 'LOADING' || !current()) return;
+    setResult({ kind: 'LOADING' });
+    let fresh: ComparisonState;
+    try {
+      fresh = await readFreshOffers(review, context.recoveryKey);
+    } catch {
+      fresh = { kind: 'UNAVAILABLE' };
+    }
+    if (!current()) return;
+    if (fresh.kind !== 'COMPARISON') {
+      setResult(fresh);
+      return;
+    }
+    const valid = [first, second].every(
+      ({ receipt }) =>
+        matchesRenewalTerms({ current: context.current, window: receipt.window }, fresh) &&
+        (fresh.quote.offers[receipt.sample].status !== 'AVAILABLE' ||
+          !!fresh.tokens[receipt.sample]),
+    );
+    // History is read-only. Never retain credentials for selecting or confirming an offer here.
+    setResult(
+      valid ? { kind: 'COMPARISON', quote: fresh.quote, tokens: {} } : { kind: 'UNAVAILABLE' },
+    );
+  }
+  return (
+    <>
+      {result?.kind !== 'REFUSED' && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={result?.kind === 'LOADING'}
+          onClick={() => void compare()}
+        >
+          مقایسهٔ هر دو رسید تمدید با پیشنهادهای تازه
+        </Button>
+      )}
+      {result?.kind === 'LOADING' ? (
+        <p role="status">در حال دریافت پیشنهادهای تازهٔ تمدید…</p>
+      ) : result?.kind === 'COMPARISON' ? (
+        <PreviousComparison
+          previous={displayedTerms(first.receipt)}
+          receiptLabel={first.label}
+          second={{ label: second.label, previous: displayedTerms(second.receipt) }}
+          samples={samples}
+          result={result}
+          choices={SAMPLES.filter((id) => result.quote.offers[id].status === 'AVAILABLE')}
+        />
+      ) : (
+        result && <FreshOfferDetails result={result} samples={samples} />
+      )}
+    </>
+  );
+}
+
 function ReceiptPairResult({
   comparison,
   saleContext,
+  renewalContext,
   slot,
   references,
   recoveredReference,
@@ -2701,6 +2786,7 @@ function ReceiptPairResult({
 }: ReceiptViewProps & {
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
   saleContext?: SaleContext | undefined;
+  renewalContext?: RenewalPairContext | undefined;
   slot: string;
   references: string[];
   recoveredReference?: string | undefined;
@@ -2796,6 +2882,18 @@ function ReceiptPairResult({
       <RenewalRecordLink href={renewalHref} />
       {renewalComparisonHref && sameReceiptWindow(...comparison.receipts) && (
         <>
+          {renewalContext && (
+            <RecoveredRenewalComparison
+              key={JSON.stringify([renewalContext, references, comparison.references])}
+              review={review}
+              context={renewalContext}
+              slot={slot}
+              references={references}
+              first={numbered(comparison.receipts[0], first)}
+              second={numbered(comparison.receipts[1], second)}
+              samples={samples}
+            />
+          )}
           <p>
             برای شبیه‌سازی تمدید، یک پیشنهاد تازه را انتخاب و بررسی کنید و سپس جداگانه تأیید کنید.
             رسیدهای قبلی تغییر نمی‌کنند.
@@ -2823,6 +2921,7 @@ type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 type RecoveredReceipt = { reference: string; receipt: SavedReceipt };
 type ReceiptRecoveryActions = {
   onBack: () => void;
+  renewalContext?: RenewalPairContext | undefined;
   saveReceipt?: ((reference: string, replace?: string) => boolean) | undefined;
   saleContext?: SaleContext | undefined;
 };
@@ -3334,6 +3433,7 @@ function ReadOnlyReceiptList({
         <ReceiptPairResult
           comparison={lookup}
           saleContext={saleContext}
+          renewalContext={recovered?.renewalContext}
           slot={slot}
           references={references}
           recoveredReference={recoveredReference}
@@ -3594,6 +3694,7 @@ function KnownReceipt({
   renewalHref,
   renewalComparisonHref,
   saleContext,
+  renewalContext,
   freshSaleComparison,
   slot,
   references,
@@ -3675,6 +3776,7 @@ function KnownReceipt({
             saveReceipt:
               pending || SIGNED_PAYLOAD_PATTERN.test(result.reference) ? undefined : saveReceipt,
             saleContext: pending ? undefined : saleContext,
+            renewalContext: pending ? undefined : renewalContext,
           }}
         />
       ) : (
@@ -3736,7 +3838,7 @@ type HistoryProps = RenewalLinks & {
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
-  source?: RenewalSource;
+  source?: Preview['current'];
   samples: Labels;
   newSale?: Quote | undefined;
   saleComparisonHref?: string | undefined;
@@ -4078,13 +4180,18 @@ function ReceiptHistoryContent({
     ? { href: saleContext.comparisonHref, recoveryKey, references }
     : null;
   const freshSaleComparison = saleNavigation && <FreshSaleComparison {...saleNavigation} />;
+  const renewalContext =
+    renewal && source && renewalComparisonHref && matchesReceiptScope(review, refresh)
+      ? { recoveryKey, current: source }
+      : undefined;
   let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
     manualLookup = (
       <KnownReceipt
-        key={JSON.stringify([historyKey, renewalComparisonHref])}
+        key={JSON.stringify([historyKey, renewalComparisonHref, renewalContext])}
         review={review}
         saleContext={saleContext}
+        renewalContext={renewalContext}
         freshSaleComparison={freshSaleComparison}
         refresh={refresh}
         renewalHref={renewalHref}
@@ -4134,6 +4241,7 @@ function ReceiptHistoryContent({
         <ReceiptPairResult
           comparison={comparison}
           saleContext={saleContext}
+          renewalContext={renewalContext}
           slot={slot}
           references={references}
           review={review}
