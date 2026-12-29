@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
+import type { DemandStatus } from '@/lib/demand-commands';
 import { webServerEnv } from './env';
 import type { DiscoveryView } from './rfq-capability';
 import { discoveryCursorSchema } from './rfq-links';
@@ -20,8 +21,8 @@ export type DiscoveryPagination = { previous?: Position; nextHistory?: string };
 // authenticate the trail, so moving it to another list resets the read to page one.
 export function discoveryPosition(
   session: WebSession,
-  view: DiscoveryView,
-  status: RfqDiscovery['status'] | 'OPEN' | undefined,
+  view: DiscoveryView | 'demands',
+  status: RfqDiscovery['status'] | DemandStatus | 'OPEN' | undefined,
   cursor: string | undefined,
   history: unknown,
 ): Position & { pagination: (nextCursor: string | null) => DiscoveryPagination } {

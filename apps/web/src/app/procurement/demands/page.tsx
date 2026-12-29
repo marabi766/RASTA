@@ -1,24 +1,14 @@
 import { CatalogueSearchField } from '@/app/CatalogueSearchFields';
 import { notFound, redirect } from 'next/navigation';
 
-import {
-  Alert,
-  AppShell,
-  Button,
-  ButtonLink,
-  PageHeader,
-  TopBar,
-} from '@/ui';
-import {
-  PENDING_UNCHECKED_MESSAGE,
-  PRODUCT_ID_PATTERN,
-  isDemandStatus,
-} from '@/lib/demand-commands';
+import { Alert, AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { PENDING_UNCHECKED_MESSAGE, PRODUCT_ID_PATTERN } from '@/lib/demand-commands';
 import { toPersianDigits } from '@/lib/format';
 import type { InContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
+import { demandListNavigation, type DemandListNavigation } from '@/server/demand-list-navigation';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-replay';
-import { fetchAggregation, fetchDemands, type DemandListQuery } from '@/server/demands';
+import { fetchAggregation, fetchDemands } from '@/server/demands';
 import { catalogueQuery, MAX_CATALOGUE_QUERY, searchCatalogueChoices } from '@/server/marketplace';
 import { moduleEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
@@ -48,17 +38,11 @@ import { contributionHref, contributionOrigin, signContribution } from './contri
  */
 export const dynamic = 'force-dynamic';
 
-function one(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 // Only a fresh submission may choose a new product. Keep the GET separate so the
 // demand's note, quantity, CSRF token and replay credentials never enter a URL.
 async function newDemand(
   session: WebSession,
-  list: InContext<DemandListQuery>,
+  list: InContext<DemandListNavigation>,
   params: PageParams,
   recoveryHref: string,
 ): Promise<React.JSX.Element> {
@@ -120,6 +104,7 @@ async function newDemand(
         <ContextField context={list.context} />
         {list.status && <input type="hidden" name="status" value={list.status} />}
         {list.cursor && <input type="hidden" name="cursor" value={list.cursor} />}
+        {list.history && <input type="hidden" name="history" value={list.history} />}
         <CatalogueSearchField
           name="q"
           label="نام یا کد کالا"
@@ -178,17 +163,13 @@ export default async function DemandsPage({
   // Parameters drawn for another organization are dropped (`page-context.ts`):
   // a switch of organization starts from the first page, unfiltered.
   const params = await pageParams(session, searchParams);
-  const status = one(params.status);
-  const query: DemandListQuery = {
-    // A status the service would not accept is dropped, not forwarded to earn a 400.
-    status: isDemandStatus(status) ? status : undefined,
-    cursor: one(params.cursor),
-  };
+  const { query, pagination } = demandListNavigation(session, params);
+  const { status, cursor } = query;
   const context = pageContext(session);
   const recoveryHref = demandsHref({ context });
 
   const [result, pending] = await Promise.all([
-    fetchDemands(session, query),
+    fetchDemands(session, { status, cursor }),
     readUnresolved(session, DEMAND_SUBMIT_UNRESOLVED),
   ]);
 
@@ -223,6 +204,7 @@ export default async function DemandsPage({
         <DemandsScreen
           result={result}
           query={{ ...query, context }}
+          pagination={result.kind === 'OK' ? pagination(result.data.nextCursor) : undefined}
           create={
             <div className="flex flex-col gap-4">
               <ReleaseFeedback

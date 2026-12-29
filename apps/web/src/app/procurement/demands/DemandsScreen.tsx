@@ -14,7 +14,9 @@ import { DEMAND_STATUSES, type DemandStatus } from '@/lib/demand-commands';
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { demandStatusLabel } from '@/lib/labels';
 import { contextHref, type InContext } from '@/lib/page-context';
-import type { DemandListQuery, DemandPage, DemandRecord, ReadResult } from '@/server/demands';
+import type { DemandListNavigation } from '@/server/demand-list-navigation';
+import type { DemandPage, DemandRecord, ReadResult } from '@/server/demands';
+import type { DiscoveryPagination } from '@/server/rfq-discovery-history';
 import { formatCount } from '../ProcurementFacts';
 
 const DEMANDS_PATH = '/procurement/demands';
@@ -25,7 +27,7 @@ const SERVER_ERROR_MAX = 599;
 /**
  * The organization's demands (`/procurement/demands`), newest first. A pure
  * function of what the server read, like `SuppliersScreen`; the filter and the
- * cursor live in the URL.
+ * cursor history live in the URL.
  *
  * An empty page is "none" only when it is the end of the list: a page that came
  * back empty with a `nextCursor`, after `DEMAND_LIST_MAX_PAGES` were followed,
@@ -35,33 +37,34 @@ const SERVER_ERROR_MAX = 599;
 
 export interface DemandsScreenProps {
   readonly result: ReadResult<DemandPage>;
-  readonly query: InContext<DemandListQuery>;
+  readonly query: InContext<DemandListNavigation>;
+  readonly pagination?: DiscoveryPagination;
   /** The create form with its notices, when the page found the person may submit. */
   readonly create?: ReactNode;
 }
 
 export function demandsHref(
-  query: InContext<DemandListQuery>,
-  changes: Partial<DemandListQuery> = {},
+  query: InContext<DemandListNavigation>,
+  changes: Partial<DemandListNavigation> = {},
 ): string {
   return demandNavigationHref(DEMANDS_PATH, { ...query, ...changes });
 }
 
 function demandNavigationHref(
   path: string,
-  { context, status, cursor }: InContext<DemandListQuery>,
+  { context, status, cursor, history }: InContext<DemandListNavigation>,
 ): string {
-  return status || cursor ? contextHref(context, path, { status, cursor }) : path;
+  return status || cursor ? contextHref(context, path, { status, cursor, history }) : path;
 }
 
-function StatusFilter({ query }: { query: InContext<DemandListQuery> }) {
+function StatusFilter({ query }: { query: InContext<DemandListNavigation> }) {
   const items: readonly (DemandStatus | undefined)[] = [undefined, ...DEMAND_STATUSES];
   return (
     <nav aria-label="وضعیت نیاز" className="flex flex-wrap gap-2">
       {items.map((status) => (
         <Link
           key={status ?? 'ALL'}
-          href={demandsHref(query, { status, cursor: undefined })}
+          href={demandsHref(query, { status, cursor: undefined, history: undefined })}
           aria-current={status === query.status ? 'page' : undefined}
           className={
             status === query.status
@@ -81,7 +84,7 @@ function DemandRow({
   query,
 }: {
   demand: DemandRecord;
-  query: InContext<DemandListQuery>;
+  query: InContext<DemandListNavigation>;
 }): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4 wrap-anywhere">
@@ -105,7 +108,12 @@ function DemandRow({
   );
 }
 
-export function DemandsScreen({ result, query, create = null }: DemandsScreenProps) {
+export function DemandsScreen({
+  result,
+  query,
+  pagination,
+  create = null,
+}: DemandsScreenProps): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       {create ? (
@@ -114,12 +122,16 @@ export function DemandsScreen({ result, query, create = null }: DemandsScreenPro
         </Section>
       ) : null}
       <StatusFilter query={query} />
-      <DemandsBody result={result} query={query} />
+      <DemandsBody result={result} query={query} pagination={pagination} />
     </div>
   );
 }
 
-function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'query'>) {
+function DemandsBody({
+  result,
+  query,
+  pagination,
+}: Pick<DemandsScreenProps, 'result' | 'query' | 'pagination'>) {
   if (result.kind === 'FORBIDDEN') {
     // A refusal is not an empty list: whether any demand exists is unknown here.
     return <NoAccessState description="نیازهای این سازمان برای نقش شما در دسترس نیست." />;
@@ -156,6 +168,7 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
   }
 
   const page = result.data;
+  const previous = pagination?.previous;
   return (
     <Section headingId="demands" title="نیازهای سازمان">
       {page.items.length > 0 ? (
@@ -179,7 +192,9 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
           title="نیازی نیست"
           description={
             query.cursor
-              ? 'در این صفحه نیازی نیست؛ ممکن است ردیف‌های صفحه‌های پیشین از آن زمان تغییر کرده باشند. فهرست را از ابتدا ببینید.'
+              ? previous
+                ? 'در این صفحه نیازی نیست. می‌توانید به صفحه قبل برگردید.'
+                : 'در این صفحه نیازی نیست. فهرست را از ابتدا ببینید.'
               : query.status
                 ? 'نیازی با این وضعیت ثبت نشده است.'
                 : 'هنوز نیازی برای این سازمان ثبت نشده است.'
@@ -187,12 +202,35 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
         />
       )}
 
-      {page.nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink href={demandsHref(query, { cursor: page.nextCursor })} tone="secondary">
-            صفحه بعد
-          </ButtonLink>
-        </div>
+      {previous || query.cursor || page.nextCursor ? (
+        <nav aria-label="صفحه‌های فهرست" className="mt-4 flex flex-wrap gap-2">
+          {previous ? (
+            <ButtonLink
+              href={demandsHref(query, { cursor: previous.cursor, history: previous.history })}
+              tone="secondary"
+            >
+              صفحه قبل
+            </ButtonLink>
+          ) : query.cursor ? (
+            <ButtonLink
+              href={demandsHref(query, { cursor: undefined, history: undefined })}
+              tone="secondary"
+            >
+              از ابتدای فهرست
+            </ButtonLink>
+          ) : null}
+          {page.nextCursor ? (
+            <ButtonLink
+              href={demandsHref(query, {
+                cursor: page.nextCursor,
+                history: pagination?.nextHistory,
+              })}
+              tone="secondary"
+            >
+              صفحه بعد
+            </ButtonLink>
+          ) : null}
+        </nav>
       ) : null}
     </Section>
   );
