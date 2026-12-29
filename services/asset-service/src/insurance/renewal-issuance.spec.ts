@@ -193,6 +193,46 @@ describe('fixture renewal issuance', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  it('replays a completed renewal after withdrawal but still checks a new key', async () => {
+    const { issue, status, insurance, simulate, lookup, store, record } = setup();
+    const saved = await issue();
+    expect(saved.status).toBe('SIMULATED');
+    const claim = jest.spyOn(store, 'claim');
+    const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValue({
+      source: 'FIXTURE',
+      window,
+      offers: { ...offers, sampleA: { status: 'UNAVAILABLE' } },
+    });
+
+    await expect(issue()).resolves.toEqual(saved);
+    await expect(status()).resolves.toEqual(saved);
+    expect(compare).not.toHaveBeenCalled();
+    await expect(issue({ ...command, idempotencyKey: 'another-key' })).rejects.toMatchObject({
+      status: 422,
+    });
+    expect(compare).toHaveBeenCalledTimes(1);
+    expect(claim).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('withholds a stored receipt if the policy window changes during the read', async () => {
+    const { issue, policy, store, simulate, lookup, insurance } = setup();
+    await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+    const compare = jest.spyOn(insurance, 'compareQuotes');
+    const read = store.read.bind(store);
+    jest.spyOn(store, 'read').mockImplementationOnce(async (request) => {
+      const prior = await read(request);
+      policy.validTo = new Date('2028-03-02T00:00:00Z');
+      return prior;
+    });
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(compare).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it('separates the renewal key from the new-sale key', async () => {
     const { issue, insurance, provider, store } = setup();
     const sale = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
@@ -654,13 +694,15 @@ describe('fixture renewal issuance', () => {
   it.each([{ premiumMinor: '1' }, { deductibleMinor: '0' }])(
     'refuses changed monetary terms %#',
     async (change) => {
-      const { issue, simulate } = setup();
+      const { issue, simulate, store } = setup();
+      const read = jest.spyOn(store, 'read');
       await expect(
         issue({
           ...command,
           selection: { ...selection, offer: { ...selection.offer, ...change } },
         }),
       ).rejects.toMatchObject({ status: 422 });
+      expect(read).not.toHaveBeenCalled();
       expect(simulate).not.toHaveBeenCalled();
     },
   );

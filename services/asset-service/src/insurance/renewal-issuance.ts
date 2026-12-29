@@ -111,28 +111,25 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const { assetId, renewalPolicyId, selection } = review;
     const requestHash = renewalHash(scope, userId, review);
 
-    const recheck = async (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> => {
-      // Only a bound lookup can use the exact selection hashed into the durable
-      // attempt. Every dispatch and legacy replay still needs a fresh offer.
-      if (operation === 'lookup' && 'ownershipBinding' in review) {
-        return this.insurance.assertRenewalStatusAccess(
-          assetId,
-          renewalPolicyId,
-          review.ownershipBinding,
-          selection.window,
-          purpose,
-        );
-      }
-      const current = await this.insurance.compareQuotes(
+    const ownership =
+      'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration;
+    const boundLookup = operation === 'lookup' && typeof ownership === 'string';
+    const checkPolicy = (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> =>
+      this.insurance.assertRenewalStatusAccess(
         assetId,
         renewalPolicyId,
-        'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration,
+        ownership,
+        selection,
+        purpose,
       );
+    const validateTerms = async (): Promise<void> => {
+      const current = await this.insurance.compareQuotes(assetId, renewalPolicyId, ownership);
       this.assertFresh(current, selection);
     };
-    // Only reading a bound receipt can outlive eligibility. Provider lookup
-    // and completion of an unresolved attempt still use the strict recheck.
-    const recheckReceipt = (): Promise<void> => recheck('RECEIPT');
+    // Only explicit bound status can outlive policy eligibility. On a retry the
+    // stored request hash proves the original terms, never current ownership.
+    const recheckReceipt = (): Promise<void> => checkPolicy(boundLookup ? 'RECEIPT' : 'RECONCILE');
+    const recheck = boundLookup ? checkPolicy : validateTerms;
     await recheckReceipt();
     return {
       request: {
@@ -149,6 +146,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         }),
         recheckRenewal: recheck,
       },
+      ...(!boundLookup && { validateWithoutReceipt: validateTerms }),
       beforeDispatch: recheck,
       recheckReceipt,
     };

@@ -142,6 +142,7 @@ const maxPollMs = 500;
 export type PreparedSimulation = {
   request: AttemptKey;
   provider?: NewSaleProvider;
+  validateWithoutReceipt?: () => Promise<void>;
   beforeClaim?: () => Promise<void>;
   recheckReceipt?: () => Promise<void>;
   beforeDispatch: () => Promise<void>;
@@ -226,6 +227,9 @@ export abstract class FixtureIssuanceAdapter<
   ): Promise<Simulation> {
     const { request } = prepared;
     let prior = await this.attempts.read(request);
+    if (prepared.validateWithoutReceipt && prior?.outcome?.status !== 'SIMULATED') {
+      await prepared.validateWithoutReceipt();
+    }
     if (!prior) {
       if (operation === 'lookup') return unverified;
       if (prepared.beforeClaim) await prepared.beforeClaim();

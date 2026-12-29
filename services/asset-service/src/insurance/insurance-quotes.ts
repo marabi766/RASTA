@@ -98,13 +98,22 @@ function fixture(offer: z.infer<typeof insuranceOfferSchema>): InsuranceProvider
   return { quote: (window) => ({ window, offer }) };
 }
 
+const fixedSampleA = fixture(fixtureOffers.sampleA);
+const fixedSampleB = fixture(fixtureOffers.sampleB);
+
 export class FixtureInsuranceComparison extends InsuranceQuoteComparison {
+  readonly fixedOffers: Partial<typeof fixtureOffers>;
+
   constructor(
-    sampleA: LocalQuoteAdapter = fixture(fixtureOffers.sampleA),
-    sampleB: LocalQuoteAdapter = fixture(fixtureOffers.sampleB),
+    sampleA: LocalQuoteAdapter = fixedSampleA,
+    sampleB: LocalQuoteAdapter = fixedSampleB,
     timeoutMs: number = FIXTURE_QUOTE_TIMEOUT_MS,
   ) {
     super('FIXTURE', { sampleA, sampleB }, timeoutMs);
+    this.fixedOffers = Object.freeze({
+      ...(sampleA === fixedSampleA && { sampleA: fixtureOffers.sampleA }),
+      ...(sampleB === fixedSampleB && { sampleB: fixtureOffers.sampleB }),
+    });
   }
 
   static forProfile(

@@ -17,6 +17,7 @@ import {
   fixtureSaleWindow,
   fixtureWindow,
   type InsuranceQuoteResponse,
+  type NewSaleSelection,
 } from './insurance-quotes';
 import {
   insurancePolicyReceiptProof,
@@ -36,6 +37,7 @@ import { AssetService } from '../asset/asset.service';
 import {
   RECORD_INSPECTION_ENDPOINT,
   RECORD_POLICY_ENDPOINT,
+  hashRequest,
   responseBinding,
   type ClaimFence,
 } from '../asset/idempotency';
@@ -387,18 +389,19 @@ export class InsuranceService {
   async assertRenewalStatusAccess(
     assetId: string,
     renewalPolicyId: string,
-    reviewedOwnership: string,
-    window: InsuranceWindow,
+    reviewedOwnership: number | string,
+    selection: NewSaleSelection,
     purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE',
   ): Promise<void> {
     this.assertInsuranceEnabled();
-    const { organizationId } = this.comparisonAccess();
+    const { organizationId, quotes } = this.comparisonAccess();
+    const { window } = selection;
     const current = await this.comparisonContext({
       organizationId,
       assetId,
       renewalPolicyId,
       reviewedOwnership,
-      purpose,
+      purpose: typeof reviewedOwnership === 'string' ? purpose : 'RECONCILE',
       includeOverlap: false,
       bindOwnership: false,
     });
@@ -408,6 +411,14 @@ export class InsuranceService {
       current.window.validTo !== window.validTo
     ) {
       throw RastaError.businessRule('Insurance comparison window changed.');
+    }
+    // Reject impossible legacy prices before an attempt read. Injected adapters
+    // can reprice, so their original terms are established by the request hash.
+    if (typeof reviewedOwnership === 'number' && quotes instanceof FixtureInsuranceComparison) {
+      const fixed = quotes.fixedOffers[selection.sample];
+      if (fixed && hashRequest(selection.offer) !== hashRequest(fixed)) {
+        throw RastaError.businessRule('Insurance offer changed or unavailable');
+      }
     }
   }
 
