@@ -74,6 +74,16 @@ const assetPath = `/v1/assets/${assetId}`;
 const now = new Date('2028-02-28T23:59:30Z');
 const tomorrow = new Date('2028-02-29T00:00:01Z');
 const window = fixtureSaleWindow(now);
+const policyScope = { organizationId: session.organizationId, assetId, deletedAt: null };
+const overlappingPolicy = {
+  ...policyScope,
+  id: 'INS_01J00000000000000000000000',
+  ownershipGeneration: 0,
+  status: 'ACTIVE',
+  coverage: window.coverage,
+  validFrom: new Date(window.validFrom),
+  validTo: new Date(window.validTo),
+};
 const offer = fixtureOffers.sampleB;
 const highPremium = { ...offer, premiumMinor: '9007199254740993' };
 const terms = { sample: 'sampleB', window, offer };
@@ -100,6 +110,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let sampleB: Adapter;
   let corruptProof: false | 'receiptProof' | 'saleAdapterProof';
   let replaceOnPost: Adapter | undefined;
+  let policies: (typeof overlappingPolicy)[];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
 
@@ -109,8 +120,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         asset: {
           findFirst: ({
             where,
+            select,
           }: {
             where: { id: string; organizationId: string; deletedAt: null };
+            select: { policies?: false | { where: typeof policyScope } };
           }) =>
             where.id === assetId &&
             where.organizationId === session.organizationId &&
@@ -120,7 +133,13 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
                   status: 'ACTIVE',
                   ownershipGeneration: 0,
                   transfers: [],
-                  policies: [],
+                  policies:
+                    select.policies &&
+                    select.policies.where.organizationId === where.organizationId &&
+                    select.policies.where.assetId === where.id &&
+                    select.policies.where.deletedAt === null
+                      ? [...policies]
+                      : [],
                 }
               : null,
         },
@@ -175,6 +194,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       ],
     });
     bindings.length = posts.length = 0;
+    policies = [];
     corruptProof = false;
     replaceOnPost = undefined;
     attempts = attemptDelegate();
@@ -239,7 +259,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     await app?.close();
   });
 
-  async function quote(selected = offer) {
+  async function quote(selected = offer, disclosure: { coverageOverlap?: true } = {}) {
     const result = await portal.fetchInsuranceQuotes(session, assetId);
     expect(result).toEqual({
       kind: 'OK',
@@ -247,6 +267,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         source: 'FIXTURE',
         window,
         offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: selected },
+        ...disclosure,
       },
       review: {
         assetId,
@@ -258,6 +279,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     });
     expectNotDisclosed(result, [
       ...bindings,
+      ...policies.map((policy) => policy.id),
       sampleA.adapterId,
       sampleB.adapterId,
       'private outage',
@@ -310,11 +332,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(attempts.createMany).not.toHaveBeenCalled();
   }
 
-  it('reviews only the available offer and binds the simulated receipt to a single dispatch', async () => {
-    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-    const { confirmation } = await review();
-    expect(sampleA.quote).toHaveBeenCalled();
-    expect(bindings).toHaveLength(2);
+  async function expectIdempotentSimulation(confirmation: string): Promise<void> {
     noDispatch();
     await expect(confirm(confirmation)).resolves.toEqual(simulated);
     await expect(confirm(confirmation)).resolves.toEqual(simulated);
@@ -325,6 +343,14 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+  }
+
+  it('reviews only the available offer and binds the simulated receipt to a single dispatch', async () => {
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const { confirmation } = await review();
+    expect(sampleA.quote).toHaveBeenCalled();
+    expect(bindings).toHaveLength(2);
+    await expectIdempotentSimulation(confirmation);
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({
         operation: 'NEW_SALE_SIMULATION',
@@ -402,6 +428,23 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       { key: expect.any(String), body: submission(highPremium), status: 200 },
     ]);
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires fresh review when coverage starts overlapping at the same price and dates', async () => {
+    const { tokens, confirmation } = await review();
+    policies.push(overlappingPolicy);
+
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    await expect(
+      portal.reviewInsuranceQuote(session, assetId, null, tokens.sampleB),
+    ).resolves.toEqual({ kind: 'CHANGED' });
+    expect(posts).toHaveLength(0);
+    noDispatch();
+
+    const fresh = await quote(offer, { coverageOverlap: true });
+    const reviewed = await reviewToken(fresh.tokens.sampleB, offer);
+    expect(new Set(bindings).size).toBe(1);
+    await expectIdempotentSimulation(reviewed.confirmation);
   });
 
   it('requires a new review after the quoted UTC window rolls over', async () => {
