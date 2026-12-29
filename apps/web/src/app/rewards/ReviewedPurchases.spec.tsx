@@ -14,6 +14,7 @@ import {
   readPostedRefund,
   readPurchaseReceipt,
   readPurchaseReceipts,
+  readPurchaseReversalReceipts,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -53,6 +54,7 @@ jest.mock('@/server/rewards', () => ({
   readPostedRefund: jest.fn(),
   readPurchaseReceipt: jest.fn(),
   readPurchaseReceipts: jest.fn(),
+  readPurchaseReversalReceipts: jest.fn(),
   readUnpostedRefund: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -1081,6 +1083,119 @@ describe('private reversal investigation', () => {
     if (!form) throw new Error('Missing reversal form');
     return { form, input, view: within(form) };
   }
+
+  describe('receipts for the manual selection', () => {
+    const read = jest.mocked(readPurchaseReversalReceipts);
+    const settled = {
+      ...snapshot,
+      reversal: { status: 'APPLIED', hasPendingCase: false },
+    } as const;
+    const start = 'بررسی رسید کسر امتیاز برگشت‌ها';
+    const retry = 'بررسی دوبارهٔ رسید برگشت‌ها';
+    const missing = 'برای این برگشت رسید کسر کامل امتیاز تأیید نشد.';
+    const receipt = 'f'.repeat(64);
+    const receiptHandle = 'sealed-reversal-selection';
+    const confirmed = { kind: 'batch', receipts: [receipt], recheckRef: 'sealed-retry' } as const;
+    beforeEach(() => {
+      read.mockReset();
+    });
+
+    it('places receipts beside the correct reversal and clears stale evidence before retrying', async () => {
+      const ids = [
+        reference,
+        sibling,
+        'SRV_' + '3'.repeat(26),
+        'SRV_' + '4'.repeat(26),
+        'SRV_' + '5'.repeat(26),
+      ].join('\n');
+      const references = ids.split('\n').map((_, i) => 'sealed-slot-' + i);
+      batch.mockResolvedValueOnce({
+        kind: 'batch',
+        references,
+        receiptHandle,
+        items: [{ kind: 'pending', hasGrant: true }, settled, snapshot, unposted, settled],
+      });
+      read
+        .mockResolvedValueOnce({ ...confirmed, receipts: [null, receipt] })
+        .mockRejectedValueOnce(new Error(reference))
+        .mockResolvedValueOnce({ ...confirmed, receipts: [receipt, null] })
+        .mockResolvedValueOnce({ kind: 'forbidden' });
+      render(await page(first));
+      const { form, input, view } = groupForm();
+      fireEvent.change(input, { target: { value: ids } });
+      fireEvent.submit(form);
+      const button = await view.findByRole('button', { name: start });
+      expect(button).toHaveAttribute('type', 'button');
+      expect(read).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(await view.findByText(receipt)).toHaveAttribute('dir', 'ltr');
+      expect(view.getByText(receipt).closest('li')).toHaveTextContent('نتیجهٔ برگشت ۵');
+      expect(view.getByText(missing).closest('li')).toHaveTextContent('نتیجهٔ برگشت ۲');
+      expect(view.getByText('نتیجهٔ برگشت ۱').closest('li')).toHaveTextContent('در دست بررسی است');
+      expect(view.getByText('نتیجهٔ برگشت ۳').closest('li')).toHaveTextContent('−۷');
+      expectPrivateBatch(form, ids, [...references, receiptHandle, confirmed.recheckRef]);
+      fireEvent.click(view.getByRole('button', { name: retry }));
+      expect(await view.findByRole('alert')).toHaveTextContent('تطبیق رسیدهای این نوبت ممکن نشد');
+      expect(form).not.toHaveTextContent(receipt);
+      expect(form).not.toHaveTextContent(missing);
+      fireEvent.click(view.getByRole('button', { name: retry }));
+      expect((await view.findByText(receipt)).closest('li')).toHaveTextContent('نتیجهٔ برگشت ۲');
+      expect(view.getByText(missing).closest('li')).toHaveTextContent('نتیجهٔ برگشت ۵');
+      fireEvent.click(view.getByRole('button', { name: retry }));
+      expect(await view.findByRole('alert')).toHaveTextContent('دسترسی به سابقهٔ خرید تأیید نشد');
+      expect(form).not.toHaveTextContent(/−۷|نتیجهٔ برگشت/);
+      expect(form).not.toHaveTextContent(receipt);
+      expect(view.queryByRole('checkbox')).toBeNull();
+      expect(read.mock.calls).toEqual([
+        [session, receiptHandle],
+        [session, confirmed.recheckRef],
+        [session, confirmed.recheckRef],
+        [session, confirmed.recheckRef],
+      ]);
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(details).not.toHaveBeenCalled();
+    });
+
+    it('continues a private single lookup and retires it if the input changes during retry', async () => {
+      let finish!: (value: PurchaseReceiptsResult) => void;
+      lookup.mockResolvedValueOnce({ ...settled, receiptHandle });
+      read
+        .mockResolvedValueOnce({ kind: 'more', recheckRef: 'sealed-next' })
+        .mockResolvedValueOnce({ ...confirmed, receipts: [null] })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        );
+      render(await page(first));
+      const { form, input, view } = investigation();
+      fireEvent.change(input, { target: { value: reference } });
+      fireEvent.submit(form);
+      fireEvent.click(await view.findByRole('button', { name: start }));
+      fireEvent.click(await view.findByRole('button', { name: 'ادامهٔ بررسی رسید برگشت‌ها' }));
+      expect(await view.findByText(missing)).toBeVisible();
+      expect(form).not.toHaveTextContent('−۷');
+      expect(form).not.toHaveTextContent('تطبیق داده شد');
+      await act(async () => {
+        fireEvent.click(view.getByRole('button', { name: retry }));
+      });
+      expect(view.getByRole('button', { name: 'در حال بررسی رسید برگشت‌ها…' })).toBeDisabled();
+      fireEvent.change(input, { target: { value: sibling } });
+      await act(async () => {
+        finish({ ...confirmed, receipts: [receipt] });
+      });
+      expect(form).not.toHaveTextContent(receipt);
+      expect(form).not.toHaveTextContent(missing);
+      expect(view.queryByRole('button', { name: retry })).toBeNull();
+      expect(read.mock.calls).toEqual([
+        [session, receiptHandle],
+        [session, 'sealed-next'],
+        [session, confirmed.recheckRef],
+      ]);
+      expect(lookup).toHaveBeenCalledTimes(1);
+    });
+  });
 
   describe('details of posted awards', () => {
     const open = 'نمایش جزئیات پاداش خرید';

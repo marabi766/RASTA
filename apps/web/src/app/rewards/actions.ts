@@ -15,6 +15,7 @@ import {
   readPurchaseHistory,
   readPurchaseReceipt,
   readPurchaseReceipts,
+  readPurchaseReversalReceipts,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -199,14 +200,16 @@ export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseRec
 
 export async function submitPurchaseReceipts(
   form: FormData,
-  visibleGrants: number[][],
+  selection: number[][] | 'reversals',
 ): Promise<PurchaseReceiptsActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
   const reference = receiptReference(form, false);
   if (reference === undefined) return { kind: 'invalid' };
-  return readPurchaseReceipts(session, reference, visibleGrants);
+  return selection === 'reversals'
+    ? readPurchaseReversalReceipts(session, reference)
+    : readPurchaseReceipts(session, reference, selection);
 }
 
 export type PurchaseEvaluationsActionResult =
