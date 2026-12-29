@@ -98,6 +98,7 @@ const EXPIRY_BATCH_SIZE = 200;
 /** How many held policies the sweep's error names; the gauge has the full count. */
 const HELD_POLICIES_LOGGED = 20;
 const POLICY_DOCUMENT_CLASS = 'INSURANCE_POLICY';
+const DOCUMENT_AMBIGUITY_THRESHOLD = 2;
 // Private claim metadata. A legacy completion has no unambiguous snapshot time.
 const recordedPolicySchema = insurancePolicyCompletionSchema.extend({
   recordedAt: z.iso.datetime(),
@@ -760,16 +761,25 @@ export class InsuranceService {
     assetId: string,
     check: DocumentCheck,
   ): Promise<string | undefined> {
-    const refs = await this.repository.client.assetDocumentRef.findMany({
-      where: { organizationId, assetId, deletedAt: null },
-      select: {
-        documentId: true,
-        kind: true,
-        organizationId: true,
-        assetId: true,
-        deletedAt: true,
-      },
-    });
+    const where = { organizationId, assetId, deletedAt: null };
+    const select = {
+      documentId: true,
+      kind: true,
+      organizationId: true,
+      assetId: true,
+      deletedAt: true,
+    } as const;
+    const refs = await this.repository.client.assetDocumentRef.findMany({ where, select });
+    const uniquePolicyDocument = (candidates: typeof refs): string | undefined => {
+      const ref = candidates[0];
+      return candidates.length === 1 &&
+        ref?.organizationId === organizationId &&
+        ref.assetId === assetId &&
+        ref.deletedAt === null &&
+        ref.kind === POLICY_DOCUMENT_CLASS
+        ? ref.documentId
+        : undefined;
+    };
     const supplied = Buffer.from(check.documentCheck);
     const matches = refs.filter(({ documentId }) => {
       const expected = createHmac('sha256', check.bearer)
@@ -785,29 +795,28 @@ export class InsuranceService {
         .digest('base64url');
       return timingSafeEqual(Buffer.from(expected), supplied);
     });
-    const ref = matches[0];
-    if (
-      !ref ||
-      matches.length !== 1 ||
-      ref.organizationId !== organizationId ||
-      ref.assetId !== assetId ||
-      ref.deletedAt !== null ||
-      ref.kind !== POLICY_DOCUMENT_CLASS
-    )
-      return undefined;
-    const parsed = documentReference.safeParse(ref.documentId);
-    if (!parsed.success || parsed.data !== ref.documentId) return undefined;
+    const documentId = uniquePolicyDocument(matches);
+    if (!documentId) return undefined;
+    const parsed = documentReference.safeParse(documentId);
+    if (!parsed.success || parsed.data !== documentId) return undefined;
     try {
       const document = await this.assets.assertDocumentIsTheirs(
         organizationId,
         assetId,
-        ref.documentId,
+        documentId,
       );
-      return document.documentClass === POLICY_DOCUMENT_CLASS ? ref.documentId : undefined;
+      if (document.documentClass !== POLICY_DOCUMENT_CLASS) return undefined;
     } catch (error) {
       if (error instanceof RastaError) return undefined;
       throw error;
     }
+    // The local association may have disappeared or become ambiguous during the lookup.
+    const current = await this.repository.client.assetDocumentRef.findMany({
+      where: { ...where, documentId },
+      select,
+      take: DOCUMENT_AMBIGUITY_THRESHOLD,
+    });
+    return uniquePolicyDocument(current) === documentId ? documentId : undefined;
   }
 
   async listPolicies(assetId: string, check?: DocumentCheck): Promise<ListedPolicy[]> {
@@ -854,16 +863,19 @@ export class InsuranceService {
     const checked = checks.some(Boolean);
     const selected =
       check && checked ? await this.selectedDocument(organizationId, assetId, check) : undefined;
-    // Recheck the source identity and coverage after all evidence lookups,
-    // before the final ownership check.
+    // Recheck the source and any requested document association after all evidence lookups.
     let changes: ComparisonPolicy[] = [];
+    let currentDocuments: ReadonlyMap<string, string | null> | undefined;
     if (checked) {
       const coverage = await this.repository.client.insurancePolicy.findMany({
         where,
-        select: comparisonPolicySelect,
+        select: { ...comparisonPolicySelect, ...(selected && { documentId: true }) },
       });
       coverage.forEach(assertScope);
       changes = coverageChanges(rows, coverage);
+      if (selected) {
+        currentDocuments = new Map(coverage.map(({ id, documentId }) => [id, documentId]));
+      }
     }
     // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
     const current = await this.ownedAsset(assetId);
@@ -882,8 +894,11 @@ export class InsuranceService {
       if (!canCompare || changedIds.has(row.id)) return { ...history, renewalEligible: false };
 
       const [verification, issuance] = checks[index] ?? [];
+      // A changed attachment invalidates only this comparison, independently of coverage.
       const result =
-        verification && selected ? documentLinkResult(selected, row.documentId) : undefined;
+        verification && selected && currentDocuments?.get(row.id) === row.documentId
+          ? documentLinkResult(selected, row.documentId)
+          : undefined;
       const decision = this.renewalDecision(ownershipGeneration, row, rows, now, changes);
       return {
         ...history,
