@@ -13,8 +13,10 @@ import { ReceiptIdentifier } from '@/ui/text/Identifier';
 import {
   type IssuanceLookupActionResult,
   type IssuanceReceiptActionResult,
+  type IssuanceStatementActionResult,
   submitIssuanceLookup,
   submitIssuanceReceipt,
+  submitIssuanceStatements,
 } from './actions';
 import { IssuancePoints } from './IssuancePoints';
 import { IssuanceRefreshButton, useIssuanceRefreshPending } from './IssuanceRefresh';
@@ -26,11 +28,14 @@ const messages = {
   unavailable: 'دریافت امتیاز صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
   receiptMissing: 'برای این صدور در سابقهٔ شما رسید کسر امتیاز پیدا نشد.',
   receiptUnavailable: 'رسید کسر امتیاز تأیید نشد. کمی بعد دوباره تلاش کنید.',
+  statementMissing: 'برای این صدور در سابقهٔ شما صورت‌حساب پیدا نشد.',
+  statementUnavailable: 'دریافت صورت‌حساب صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
 };
 
 type Result =
   | IssuanceLookupActionResult
   | IssuanceReceiptActionResult
+  | IssuanceStatementActionResult
   | { kind: 'unavailable'; retryHref?: never };
 export type IssuanceReview = Result & { offsetChanged?: boolean };
 type RecheckTarget = { recheckRef: string; compensationPoints?: string };
@@ -76,18 +81,13 @@ function canRetry(result: Result | null): boolean {
     result?.kind === 'unavailable' ||
     result?.kind === 'receiptUnavailable' ||
     result?.kind === 'receiptMissing' ||
+    result?.kind === 'statementUnavailable' ||
+    result?.kind === 'statementMissing' ||
     (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE')
   );
 }
 
-export function IssuanceLookup({
-  csrf,
-  submission,
-  navigation,
-  historyRetry,
-  initialResult,
-  row,
-}: {
+type IssuanceLookupProps = {
   csrf: string;
   submission: string;
   navigation?: IssuanceNavigation;
@@ -105,9 +105,36 @@ export function IssuanceLookup({
       ) => void;
     };
   };
-}): React.JSX.Element {
+};
+
+export function IssuanceLookup(props: IssuanceLookupProps): React.JSX.Element {
+  // Lists already key each row by its source. Its proof rotates on successful reads.
+  if (props.row) return <IssuanceLookupForm {...props} />;
+  const { csrf, submission, navigation, initialResult } = props;
+  const source =
+    initialResult && 'recheckRef' in initialResult ? initialResult.recheckRef : initialResult?.kind;
+  // Retire both the private result and any in-flight read when the owner or source changes.
+  const key = JSON.stringify([
+    csrf,
+    submission,
+    navigation?.context,
+    navigation?.issuance,
+    navigation?.issuancePage,
+    source,
+  ]);
+  return <IssuanceLookupForm key={key} {...props} />;
+}
+
+function IssuanceLookupForm({
+  csrf,
+  submission,
+  navigation,
+  historyRetry,
+  initialResult,
+  row,
+}: IssuanceLookupProps): React.JSX.Element {
   const [lastResult, setResult] = useState<IssuanceReview | null>(initialResult ?? null);
-  const [pending, setPending] = useState<'lookup' | 'receipt' | null>(null);
+  const [pending, setPending] = useState<'lookup' | 'receipt' | 'statement' | null>(null);
   const refreshing = useIssuanceRefreshPending();
   // The old tree stays mounted while a new session-scoped read is in flight.
   const result = refreshing ? null : lastResult;
@@ -117,9 +144,9 @@ export function IssuanceLookup({
     initialResult && !canRetry(initialResult) ? recheckTarget(initialResult) : (row ?? null),
   );
 
-  async function lookup(request?: HTMLFormElement | 'receipt'): Promise<void> {
+  async function lookup(request?: HTMLFormElement | 'receipt' | 'statement'): Promise<void> {
     if (busy) return;
-    const form = request === 'receipt' ? undefined : request;
+    const form = typeof request === 'string' ? undefined : request;
     const data = new FormData(form);
     const previous = form ? null : target;
     if (form) setTarget(null);
@@ -128,13 +155,15 @@ export function IssuanceLookup({
     data.set(CSRF_FIELD, csrf);
     data.set(SUBMISSION_FIELD, submission);
     setResult(null);
-    setPending(request === 'receipt' ? 'receipt' : 'lookup');
+    setPending(typeof request === 'string' ? request : 'lookup');
     row?.listing?.onReview?.('pending');
     try {
       const response =
         request === 'receipt'
           ? await submitIssuanceReceipt(data)
-          : await submitIssuanceLookup(data);
+          : request === 'statement'
+            ? await submitIssuanceStatements(data, 'single')
+            : await submitIssuanceLookup(data);
       if (row?.listing) {
         const { outcome, onFailure } = row.listing;
         if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
@@ -144,9 +173,11 @@ export function IssuanceLookup({
         if (outcome && (response.kind === 'unavailable' || response.kind === 'receiptUnavailable'))
           return onFailure({ kind: 'unavailable' });
       }
-      if (!canRetry(response)) setTarget(recheckTarget(response));
+      if (response.kind !== 'statement' && !canRetry(response)) setTarget(recheckTarget(response));
       let offsetChanged: boolean | undefined;
       if (response.kind === 'receiptConfirmed') offsetChanged = lastResult?.offsetChanged;
+      else if (response.kind === 'statement')
+        offsetChanged = previous?.compensationPoints !== response.statement.compensationPoints;
       else if (response.kind === 'found' && previous?.compensationPoints !== undefined)
         offsetChanged = previous.compensationPoints !== response.points.compensationPoints;
       const review = offsetChanged === undefined ? response : { ...response, offsetChanged };
@@ -158,7 +189,13 @@ export function IssuanceLookup({
     } catch (error) {
       unstable_rethrow(error);
       if (row?.listing?.outcome) return row.listing.onFailure({ kind: 'unavailable' });
-      setResult(request === 'receipt' ? { kind: 'receiptUnavailable' } : { kind: 'unavailable' });
+      setResult(
+        request === 'receipt'
+          ? { kind: 'receiptUnavailable' }
+          : request === 'statement'
+            ? { kind: 'statementUnavailable' }
+            : { kind: 'unavailable' },
+      );
     } finally {
       setPending(null);
     }
@@ -204,6 +241,20 @@ export function IssuanceLookup({
             این بررسی فقط برای همین صدور است. برای دیدن تغییرات در فهرست و جمع امتیازها،
             «به‌روزرسانی سابقهٔ صدور» را بزنید.
           </p>
+        )}
+      </div>
+    ) : result?.kind === 'statement' ? (
+      <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
+        <p>صورت‌حساب آزمایشی این صدور</p>
+        <p>
+          {result.statement.compensationPoints === '0'
+            ? 'امتیاز ثبت‌شده باقی مانده است.'
+            : 'امتیاز ثبت‌شده بابت ابطال بیمه‌نامه به‌طور کامل کسر شده است.'}
+        </p>
+        <IssuancePoints values={result.statement} statement />
+        <p>این امتیازها اعتبار قابل خرج ایجاد نمی‌کنند.</p>
+        {result.offsetChanged && (
+          <p>برای مشاهدهٔ رسید کسر امتیاز، امتیاز همین صدور را دوباره بررسی کنید.</p>
         )}
       </div>
     ) : result?.kind === 'revokedBeforeAward' ? (
@@ -334,6 +385,20 @@ export function IssuanceLookup({
       {feedback}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {recheck}
+        {target?.compensationPoints !== undefined && (
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={busy}
+            onClick={() => void lookup('statement')}
+          >
+            {pending === 'statement'
+              ? 'در حال دریافت صورت‌حساب…'
+              : result?.kind === 'statementUnavailable' || result?.kind === 'statementMissing'
+                ? 'تلاش دوباره برای دریافت صورت‌حساب صدور'
+                : 'مشاهدهٔ صورت‌حساب صدور'}
+          </Button>
+        )}
         {receipt}
         {refreshHistory}
         {!busy && links.history && (
