@@ -1376,6 +1376,26 @@ it('drops failed and pending drill retries on inventory changes and rechecks the
   expect(failed.text).toHaveBeenCalledTimes(1);
 });
 
+it('checks the byte limit again on retry before calling the local report reader', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  const picker = await screen.findByLabelText(reportLabel);
+  const text = jest.fn().mockRejectedValueOnce(new Error('private-report-error'));
+  const report = { size: MAX_LIST_BYTES, text };
+  select(picker, report);
+  const retry = await screen.findByRole('button', retryDrill);
+  expect(text).toHaveBeenCalledTimes(1);
+
+  // A failed read must not carry its previous size check into a new attempt.
+  report.size = MAX_LIST_BYTES + 1;
+  fireEvent.click(retry);
+  expect(text).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(/شواهد تأیید نشد/)).toBeVisible();
+  expect(screen.queryByRole('button', retryDrill)).toBeNull();
+  expect(screen.queryByText(matching)).toBeNull();
+  expect(container.innerHTML).not.toContain('private-report-error');
+});
+
 it('rejects oversize reports before reading and suppresses reader errors', async () => {
   const { input, container } = open();
   select(input, file(manifest));
