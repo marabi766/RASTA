@@ -255,6 +255,72 @@ describe('buyer approval preview', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('drops a late submission receipt and requires a fresh review after switching buyers', async () => {
+    const selection = {
+      ...draft,
+      approvalHref: '/procurement/discovery/RFQ-1?side=BUYER&approvals=1#rfq-approvals',
+    };
+    const approvalId = 'POA_01J00000000000000000000000';
+    let finish!: () => void;
+    submit.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ kind: 'PENDING', approvalId });
+      }),
+    );
+    request.mockResolvedValueOnce({ ...reply, confirmation: 'signed-review' });
+    render(<TopBar logoutCsrfToken="synthetic-csrf" />);
+    const { rerender } = render(<RfqSelectionDraft {...selection} />);
+    preview(reason);
+    check();
+    fireEvent.click(await screen.findByRole('checkbox', { name: /شرایط ثابت پیشنهاد/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'ارسال درخواست تأیید خرید' }));
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0]?.[0].get('context')).toBe(draft.context);
+    expect(editor()).toBeDisabled();
+
+    const nextBuyer = { ...selection, context: 'tenant-B' };
+    rerender(<RfqSelectionDraft {...nextBuyer} />);
+    expect(editor()).toBeEnabled();
+    expect(editor()).toHaveValue('');
+    await act(async () => finish());
+    expect(editor()).toHaveValue('');
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+    for (const previous of [
+      approvalId,
+      reason,
+      data.quotationId,
+      data.supplierOrganizationId,
+      formatMoney(data.unitPriceMinor),
+      formatMoney(data.amountMinor),
+    ]) {
+      expect(document.body.textContent).not.toContain(previous);
+    }
+    expect(screen.queryByText(/در انتظار تأیید|نتیجه ارسال مشخص نیست/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /پیگیری مراحل تأیید/ })).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /ارسال درخواست/ })).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(recover).not.toHaveBeenCalled();
+
+    const newReason = 'زمان تحویل مناسب';
+    preview(newReason);
+    expect(screen.queryByRole('button', { name: /ارسال درخواست/ })).toBeNull();
+    request.mockResolvedValueOnce({ ...reply, confirmation: 'new-review' });
+    check();
+    const box = await screen.findByRole('checkbox', { name: /شرایط ثابت پیشنهاد/ });
+    const send = screen.getByRole('button', { name: 'ارسال درخواست تأیید خرید' });
+    expect(box).not.toBeChecked();
+    expect(send).toBeDisabled();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1]?.[0].get('context')).toBe(nextBuyer.context);
+    expect(request.mock.calls[1]?.[0].get('justification')).toBe(newReason);
+    fireEvent.click(box);
+    expect(send).toBeEnabled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(recover).not.toHaveBeenCalled();
+  });
+
   it('checks only the frozen submission after a lost reply and reports registration alone', async () => {
     const send = await reviewTerms();
     submit.mockRejectedValueOnce(new Error('private'));
