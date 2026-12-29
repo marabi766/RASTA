@@ -14,5 +14,9 @@
   "partsOnly": {
     "provinceId": "test-only-organization-setting",
     "modules": ["parts"]
+  },
+  "partsWithRewards": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["parts", "rewards"]
   }
 }
