@@ -147,12 +147,14 @@ const completedIssuances = completedPurchases.extend({
     .extend({
       awards: z.array(z.looseObject({ grant: issuanceKey })),
       retained: z.array(issuanceKey),
+      excluded: z.array(issuanceKey).nonempty().optional(),
     })
     .refine(
-      ({ organizationId, awards, retained }) =>
-        (awards.length > 0 || retained.length > 0) &&
+      ({ organizationId, awards, retained, excluded = [] }) =>
+        (awards.length > 0 || retained.length > 0 || excluded.length > 0) &&
         awards.every(({ grant }) => grant.organizationId === organizationId) &&
-        retained.every((signal) => signal.organizationId === organizationId),
+        retained.every((signal) => signal.organizationId === organizationId) &&
+        excluded.every((signal) => signal.organizationId === organizationId),
     ),
 });
 type Delivery = { batch: z.infer<typeof stagedSignals>; cutoff: number };
@@ -554,7 +556,8 @@ export class RewardFixtureJournal {
           ? serialize(purchase)
           : null;
       const issuanceRecord =
-        issuance && (issuance.awards.length || issuance.retained.length)
+        issuance &&
+        (issuance.awards.length || issuance.retained.length || issuance.excluded?.length)
           ? serialize(issuance)
           : null;
       if (
@@ -625,6 +628,7 @@ export class RewardFixtureJournal {
           ? [
               ...issuances.checkpoint.awards.map(({ grant }) => grant.issuanceId),
               ...issuances.checkpoint.retained.map(({ issuanceId }) => issuanceId),
+              ...(issuances.checkpoint.excluded ?? []).map(({ issuanceId }) => issuanceId),
             ]
           : [],
       });

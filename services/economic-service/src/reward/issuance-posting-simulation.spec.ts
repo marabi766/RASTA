@@ -697,6 +697,211 @@ describe('SYSTEM issuance delivery', () => {
   const disabled = { status: 'REFUSED', reason: 'DISABLED' };
   const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
 
+  it.each([
+    ['missing rule', null],
+    ['outside the validity window', { rule: { ...rule, validFrom: revoked.revokedAt }, usage }],
+  ] as const)(
+    'keeps a delivery excluded for %s across restart, rule changes and late revocation',
+    (_reason, terms) =>
+      runWithContext(principal(), async () => {
+        const resolve = jest.fn().mockReturnValueOnce(terms).mockReturnValue(fixture);
+        const { simulation, store, simulate, readIssuance } = setup(undefined, resolve);
+        const tenant = { organizationId };
+        await expect(simulation.deliverPendingIssuance(key, asOf)).resolves.toStrictEqual(
+          exhausted,
+        );
+        const saved = store.checkpoint(tenant);
+        expect(saved).toStrictEqual({ ...tenant, awards: [], retained: [], excluded: [issued] });
+        await expect(simulate()).resolves.toStrictEqual(exhausted);
+        await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(exhausted);
+        expect(setup().simulation.checkpointTenant(tenant, 'test', saved)).toBeNull();
+
+        const restored = IssuancePostingFixtureStore.restore(
+          store.owner,
+          tenant,
+          saved,
+          asOf,
+          resolve,
+        );
+        if (!restored) throw new Error('restore failed');
+        const deliver = () => restored.deliverIssuance(key, asOf);
+        await expect(deliver()).resolves.toStrictEqual(exhausted);
+        for (const changed of [
+          { beneficiaryUserId: otherUser },
+          { organizationId: otherTenant },
+          { kind: 'RENEWAL' },
+          { issuedAt: revoked.revokedAt },
+        ]) {
+          readIssuance.mockResolvedValueOnce({ ...issued, ...changed });
+          await expect(deliver()).resolves.toStrictEqual(refused);
+        }
+        readIssuance.mockRejectedValueOnce(new Error('private owner failure'));
+        await expect(deliver()).resolves.toStrictEqual(unavailable);
+        readIssuance.mockResolvedValueOnce({ ...revoked, beneficiaryUserId: otherUser });
+        await expect(deliver()).resolves.toStrictEqual(refused);
+        expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+        readIssuance.mockResolvedValueOnce(revoked);
+        await expect(deliver()).resolves.toStrictEqual(refused);
+        await expect(deliver()).resolves.toStrictEqual(refused);
+        const after = { ...tenant, awards: [], retained: [revoked], excluded: [issued] };
+        expect(restored.checkpoint(tenant)).toStrictEqual(after);
+        expect(
+          IssuancePostingFixtureStore.restore(
+            store.owner,
+            tenant,
+            after,
+            asOf,
+            resolve,
+          )?.checkpoint(tenant),
+        ).toStrictEqual(after);
+        expect(resolve).toHaveBeenCalledTimes(1);
+      }),
+  );
+
+  it('rejects duplicate, invalid, foreign or conflicting exclusion checkpoints', () =>
+    runWithContext(principal(), async () => {
+      const { store, simulate } = setup();
+      const tenant = { organizationId };
+      const restore = (snapshot: unknown) =>
+        IssuancePostingFixtureStore.restore(store.owner, tenant, snapshot, asOf);
+      const empty = store.checkpoint(tenant);
+      for (const excluded of [
+        [],
+        [issued, issued],
+        [revoked],
+        [{ ...issued, verified: false }],
+        [{ ...issued, organizationId: otherTenant }],
+        [{ ...issued, issuedAt: '2027-01-01T00:00:00Z' }],
+      ])
+        expect(restore({ ...empty, excluded })).toBeNull();
+      expect(
+        restore({
+          ...empty,
+          excluded: [issued],
+          retained: [{ ...revoked, beneficiaryUserId: otherUser }],
+        }),
+      ).toBeNull();
+      await expect(simulate()).resolves.toStrictEqual(first);
+      expect(restore({ ...store.checkpoint(tenant), excluded: [issued] })).toBeNull();
+    }));
+
+  it('keeps excluded delivery keys local to the authenticated tenant', () =>
+    runWithContext(principal(), async () => {
+      const foreign = { organizationId: otherTenant };
+      const resolve = jest
+        .fn()
+        .mockReturnValueOnce(null)
+        .mockReturnValue({
+          rule: { ...rule, ...foreign },
+          usage: { ...usage, ...foreign },
+        });
+      const { store, readIssuance } = setup(undefined, resolve);
+      await expect(store.deliverIssuance(key, asOf)).resolves.toStrictEqual(exhausted);
+      const otherKey = { ...key, ...foreign };
+      await expect(store.deliverIssuance(otherKey, asOf)).resolves.toStrictEqual(refused);
+      expect(store.checkpoint(foreign)).toBeNull();
+      await runWithContext(principal(otherTenant), async () => {
+        readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+        await expect(store.deliverIssuance(otherKey, asOf)).resolves.toStrictEqual(first);
+        expect(store.checkpoint({ organizationId })).toBeNull();
+      });
+      await expect(store.deliverIssuance(key, asOf)).resolves.toStrictEqual(exhausted);
+      expect(resolve).toHaveBeenCalledTimes(2);
+    }));
+
+  it('keeps resolver outages and invalid terms retryable without recording an exclusion', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest
+        .fn()
+        .mockImplementationOnce(() => {
+          throw new Error('private failure');
+        })
+        .mockReturnValueOnce({ rule, usage: { ...usage, organizationId: otherTenant } })
+        .mockReturnValueOnce({ rule, usage: { ...usage, beneficiaryUserId: otherUser } })
+        .mockReturnValueOnce({ rule, usage: { ...usage, periodKey: '2026-04' } })
+        .mockReturnValueOnce({ rule })
+        .mockReturnValue(fixture);
+      const { simulation, store } = setup(undefined, resolve);
+      const deliver = () => simulation.deliverPendingIssuance(key, asOf);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await expect(deliver()).resolves.toStrictEqual({
+          status: 'REFUSED',
+          reason: 'RULE_UNAVAILABLE',
+        });
+        expect(store.checkpoint({ organizationId })).toStrictEqual({
+          organizationId,
+          awards: [],
+          retained: [],
+        });
+      }
+      await expect(deliver()).resolves.toStrictEqual(first);
+      await expect(deliver()).resolves.toStrictEqual(replay);
+    }));
+
+  it('keeps the first committed decision when competing delivery previews finish later', () =>
+    runWithContext(principal(), async () => {
+      const outside = { rule: { ...rule, validFrom: revoked.revokedAt }, usage };
+      const resolve = jest
+        .fn()
+        .mockReturnValueOnce(fixture)
+        .mockReturnValueOnce(null)
+        .mockReturnValueOnce(fixture)
+        .mockReturnValueOnce(outside);
+      const { store } = setup(undefined, resolve);
+      const deliver = (id: string) =>
+        store.deliverIssuance({ organizationId, issuanceId: id }, asOf);
+      // The confirmed missing rule commits while the eligible preview awaits its snapshot.
+      await expect(Promise.all([deliver(issuanceId), deliver(issuanceId)])).resolves.toStrictEqual([
+        exhausted,
+        exhausted,
+      ]);
+      // With two pending previews, the first commits an award before the exclusion returns.
+      const next = nextIssuance.issuanceId;
+      await expect(Promise.all([deliver(next), deliver(next)])).resolves.toStrictEqual([
+        first,
+        replay,
+      ]);
+      const saved = store.checkpoint({ organizationId });
+      expect(saved?.excluded).toStrictEqual([issued]);
+      expect(saved?.awards).toHaveLength(1);
+    }));
+
+  it('keeps both opening and accumulated cap exclusions when a new rule is available', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest
+        .fn()
+        .mockReturnValueOnce({ rule, usage: { ...usage, usedPoints: rule.periodCap } })
+        .mockReturnValue(fixture);
+      const { store } = setup(undefined, resolve);
+      const capped = { ...key, issuanceId: 'test-capped' };
+      const deliver = (issuanceId: string) =>
+        store.deliverIssuance({ organizationId, issuanceId }, asOf);
+      await expect(deliver(issuanceId)).resolves.toStrictEqual(exhausted);
+      await expect(deliver(nextIssuance.issuanceId)).resolves.toStrictEqual(first);
+      await expect(deliver('test-partial')).resolves.toStrictEqual(partial);
+      await expect(deliver(capped.issuanceId)).resolves.toStrictEqual(exhausted);
+      const tenant = { organizationId };
+      const saved = store.checkpoint(tenant);
+      expect(saved?.excluded).toStrictEqual([issued, { ...issued, ...capped }]);
+      const replacement = { ruleId: 'test-replacement' };
+      resolve.mockReturnValue({
+        rule: { ...rule, ...replacement },
+        usage: { ...usage, ...replacement },
+      });
+      const restored = IssuancePostingFixtureStore.restore(
+        store.owner,
+        tenant,
+        saved,
+        asOf,
+        resolve,
+      );
+      if (!restored) throw new Error('restore failed');
+      for (const input of [key, capped])
+        await expect(restored.deliverIssuance(input, asOf)).resolves.toStrictEqual(exhausted);
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+      expect(resolve).toHaveBeenCalledTimes(4);
+    }));
+
   it('retains the capped breakdown through restoration and replay under changed terms', () =>
     runWithContext(principal(), async () => {
       const terms = { rule: { ...rule }, usage: { ...usage, usedPoints: 70 } };

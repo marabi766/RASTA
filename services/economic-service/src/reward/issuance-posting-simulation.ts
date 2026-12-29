@@ -12,7 +12,7 @@ import {
   type PostingEvidence,
   type PostingRange,
 } from './fixture-posting-evidence';
-import { previewIssuancePoints } from './issuance-preview';
+import { evaluateIssuancePoints, previewIssuancePoints } from './issuance-preview';
 import {
   canReadIssuanceHistory,
   type ConfirmedRevocation,
@@ -27,6 +27,10 @@ import { periodKeyFor } from './rule-engine';
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
 type Owner = Pick<Dependencies, 'profile' | 'readIssuance'>;
 type Issued = Extract<ReturnType<typeof parseIssuanceEvidence>, { status: 'ISSUED' }>;
+type IssuanceIdentity = Pick<
+  Issued,
+  'organizationId' | 'issuanceId' | 'beneficiaryUserId' | 'kind' | 'issuedAt'
+>;
 type ResolveFixture = (record: Readonly<Issued>) => Pick<Dependencies, 'rule' | 'usage'> | null;
 type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
 type DeliveryResult = ReturnType<typeof IssuanceReversalSimulation.deliverRevocation>;
@@ -69,11 +73,13 @@ const tenantScope = issuanceReversalScope.pick({ organizationId: true });
 const storeCheckpoint = tenantScope.extend({
   awards: z.array(z.strictObject({ grant: frozenIssuanceGrantSchema, evidence: z.unknown() })),
   retained: z.array(insuranceIssuanceEvidenceSchema),
+  excluded: z.array(insuranceIssuedEvidenceSchema).nonempty().optional(),
 });
 interface StoreCheckpoint {
   organizationId: string;
   awards: { grant: FrozenGrant; evidence: ReversalEvidence }[];
   retained: ConfirmedRevocation[];
+  excluded?: Issued[];
 }
 
 interface Period {
@@ -242,11 +248,18 @@ function frozenAwardPoints(
 
 const conflict = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const exhausted = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const);
+const unavailable = Object.freeze({ status: 'REFUSED', reason: 'RULE_UNAVAILABLE' } as const);
 
-function replayAward(
-  prior: Award,
-  source: Pick<Issued, 'organizationId' | 'issuanceId' | 'beneficiaryUserId' | 'kind' | 'issuedAt'>,
-): SimulationResult {
+// Callers look up both records by tenant and immutable issuance ID.
+function sameIssuance(prior: IssuanceIdentity, source: IssuanceIdentity): boolean {
+  return (
+    prior.beneficiaryUserId === source.beneficiaryUserId &&
+    prior.kind === source.kind &&
+    Date.parse(prior.issuedAt) === Date.parse(source.issuedAt)
+  );
+}
+
+function replayAward(prior: Award, source: IssuanceIdentity): SimulationResult {
   const { organizationId, issuanceId, beneficiaryUserId, kind, issuedAt } = source;
   if (
     prior.beneficiaryUserId !== beneficiaryUserId ||
@@ -268,6 +281,7 @@ export class IssuancePostingFixtureStore {
   private readonly issuanceIdsByOrganization = new Map<string, string[]>();
   private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
   private readonly revokedBeforeAward = new Map<string, Map<string, RetainedRevocation>>();
+  private readonly excludedByOrganization = new Map<string, Map<string, Issued>>();
   private readonly revokedIdsByBeneficiary = new Map<string, string[]>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
@@ -331,7 +345,11 @@ export class IssuancePostingFixtureStore {
       this.revokedBeforeAward.get(organizationId)?.values() ?? [],
       ({ record }) => ({ ...record }),
     );
-    return { organizationId, awards, retained };
+    const excluded = Array.from(
+      this.excludedByOrganization.get(organizationId)?.values() ?? [],
+      (record) => ({ ...record }),
+    );
+    return { organizationId, awards, retained, ...(excluded.length && { excluded }) };
   }
 
   /** Construct privately so a bad row cannot publish a partially restored store.
@@ -349,6 +367,19 @@ export class IssuancePostingFixtureStore {
     if (!scope || !store.canAccess(scope.organizationId) || !Number.isFinite(cutoff)) return null;
     const saved = storeCheckpoint.safeParse(snapshot).data;
     if (!saved || saved.organizationId !== scope.organizationId) return null;
+    if (saved.excluded) {
+      const excluded = new Map<string, Issued>();
+      for (const record of saved.excluded) {
+        if (
+          record.organizationId !== scope.organizationId ||
+          !parseIssuanceEvidence(record, record, cutoff) ||
+          excluded.has(record.issuanceId)
+        )
+          return null;
+        excluded.set(record.issuanceId, record);
+      }
+      store.excludedByOrganization.set(scope.organizationId, excluded);
+    }
     for (const record of saved.retained) {
       if (
         record.organizationId !== scope.organizationId ||
@@ -389,13 +420,13 @@ export class IssuancePostingFixtureStore {
 
   private retain(record: ConfirmedRevocation): 'RETAINED' | 'REPLAY' | null {
     const { organizationId, issuanceId } = record;
+    const excluded = this.excludedByOrganization.get(organizationId)?.get(issuanceId);
+    if (excluded && !sameIssuance(excluded, record)) return null;
     const retained =
       this.revokedBeforeAward.get(organizationId) ?? new Map<string, RetainedRevocation>();
     const prior = retained.get(issuanceId)?.record;
     if (prior)
-      return prior.beneficiaryUserId === record.beneficiaryUserId &&
-        prior.kind === record.kind &&
-        Date.parse(prior.issuedAt) === Date.parse(record.issuedAt) &&
+      return sameIssuance(prior, record) &&
         Date.parse(prior.revokedAt) === Date.parse(record.revokedAt)
         ? 'REPLAY'
         : null;
@@ -776,7 +807,11 @@ export class IssuancePostingFixtureStore {
 
   /** SYSTEM delivery is opt-in. Only authenticated owner evidence can select
    * the beneficiary and the local rule/usage snapshot (ADR-061). */
-  async deliverIssuance(input: unknown, asOf: Date): Promise<IssuanceDeliveryResult> {
+  async deliverIssuance(
+    input: unknown,
+    asOf: Date,
+    purpose: 'DELIVERY' | 'SIMULATION' = 'DELIVERY',
+  ): Promise<IssuanceDeliveryResult> {
     const key = issuanceDelivery.safeParse(input).data;
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!key || !Number.isFinite(cutoff) || !canAccessPurchaseReservation(key.organizationId))
@@ -794,35 +829,68 @@ export class IssuancePostingFixtureStore {
     if (record.status === 'REFUSED') return record;
     // A verified revocation has already been retained or applied. It can never
     // authorize an issuance, including a replay of the compensated award.
-    if (record.status !== 'ISSUED' || !this.canAccess(organizationId)) return conflict;
+    if (record.status !== 'ISSUED') return conflict;
 
-    // A late ISSUED read cannot reopen a retained revocation. Looking up
-    // terms here could stall the rest of the batch on a resolver outage.
-    if (this.revokedBeforeAward.get(organizationId)?.has(key.issuanceId)) return conflict;
-
-    // Only a new award needs terms. Recheck the owner on every delivery, but
-    // never reprice a frozen award against a later rule or usage snapshot.
-    const prior = this.awardsByOrganization.get(organizationId)?.get(key.issuanceId);
-    if (prior) return replayAward(prior, record);
+    // Recheck the owner on every delivery. Existing decisions need no resolver.
+    const prior = this.#priorDecision(record);
+    if (prior) return prior;
 
     const issued = Object.freeze(record);
+    const exclude = (): SimulationResult =>
+      purpose === 'DELIVERY' ? this.#exclude(issued) : exhausted;
     let terms: z.infer<typeof fixtureSchema> | undefined;
     try {
-      terms = fixtureSchema.safeParse(this.resolveFixture(issued)).data;
+      const resolved = this.resolveFixture(issued);
+      if (resolved === null) return exclude();
+      terms = fixtureSchema.safeParse(resolved).data;
     } catch {
       // No rule decision was made. Never expose the resolver's error or consume the cap.
-      return { status: 'REFUSED', reason: 'RULE_UNAVAILABLE' };
+      return unavailable;
     }
-    if (!terms) return exhausted;
+    if (!terms) return unavailable;
     // Reuse the same verified snapshot for preview. A second owner read could
     // change the beneficiary or kind after the rule has been selected.
-    const preview = await previewIssuancePoints(
+    const preview = await evaluateIssuancePoints(
       { ...key, beneficiaryUserId: issued.beneficiaryUserId },
       { ...terms, profile: this.owner.profile, readIssuance: async () => issued },
       new Date(cutoff),
     );
-    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
-    return this.#record(preview, terms);
+    if (!preview.eligible)
+      return preview.reason === 'NO_ELIGIBLE_RULE'
+        ? exclude()
+        : { status: 'REFUSED', reason: preview.reason };
+    const result = this.#record(preview, terms);
+    return result.status === 'REFUSED' && result.reason === 'NO_ELIGIBLE_RULE' ? exclude() : result;
+  }
+
+  #refusal(record: IssuanceIdentity): typeof conflict | typeof exhausted | undefined {
+    const { organizationId, issuanceId } = record;
+    if (
+      !this.canAccess(organizationId) ||
+      this.revokedBeforeAward.get(organizationId)?.has(issuanceId)
+    )
+      return conflict;
+    const excluded = this.excludedByOrganization.get(organizationId)?.get(issuanceId);
+    if (excluded) return sameIssuance(excluded, record) ? exhausted : conflict;
+    return undefined;
+  }
+
+  #priorDecision(record: Issued): SimulationResult | undefined {
+    const refusal = this.#refusal(record);
+    if (refusal) return refusal;
+    const prior = this.awardsByOrganization.get(record.organizationId)?.get(record.issuanceId);
+    return prior ? replayAward(prior, record) : undefined;
+  }
+
+  #exclude(record: Issued): SimulationResult {
+    // A concurrent delivery may have won while previewing the rule.
+    const prior = this.#priorDecision(record);
+    if (prior) return prior;
+    const excluded =
+      this.excludedByOrganization.get(record.organizationId) ?? new Map<string, Issued>();
+    excluded.set(record.issuanceId, record);
+    this.excludedByOrganization.set(record.organizationId, excluded);
+    return exhausted;
   }
 
   async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
@@ -894,9 +962,9 @@ export class IssuancePostingFixtureStore {
   ): SimulationResult {
     const { organizationId, issuanceId, ruleId, beneficiaryUserId, periodKey, kind, issuedAt } =
       grant;
-    if (!this.canAccess(organizationId)) return conflict;
     // No await from the first state read through the award.
-    if (this.revokedBeforeAward.get(organizationId)?.has(issuanceId)) return conflict;
+    const refusal = this.#refusal(grant);
+    if (refusal) return refusal;
     const awards = this.awardsByOrganization.get(organizationId) ?? new Map<string, Award>();
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
@@ -962,14 +1030,17 @@ export class IssuancePostingSimulation {
         : new IssuancePostingFixtureStore(fixture);
   }
 
-  /** A retry may have added grants, revocations or a first offset. Never
-   * replace a durable grant, undo an offset or forget a retained revocation. */
+  /** A retry can append decisions and revocations or apply a first offset.
+   * Never replace a durable decision, undo an offset or forget a revocation. */
   checkpointTenant(scope: unknown, provinceId: string, previous?: unknown): StoreCheckpoint | null {
     const current = this.store.checkpoint(scope);
     if (!current || !this.store.matchesProvince(provinceId)) return null;
     if (previous === undefined) return current;
     const saved = storeCheckpoint.safeParse(previous).data;
     if (!saved || saved.organizationId !== current.organizationId) return null;
+    const excluded = saved.excluded ?? [];
+    if (!isDeepStrictEqual(excluded, (current.excluded ?? []).slice(0, excluded.length)))
+      return null;
     for (const [index, record] of saved.retained.entries()) {
       if (!isDeepStrictEqual(record, current.retained[index])) return null;
     }
@@ -1059,7 +1130,9 @@ export class IssuancePostingSimulation {
   /** Direct simulations retain their original refusal contract. Dispatchers
    * need the precise outcome before acknowledging a pending signal. */
   async deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
-    const result = await this.deliverPendingIssuance(input, asOf);
+    // Standalone simulations can try another fixture. Only pending deliveries
+    // acknowledge exclusions, and all entry points honor them once recorded.
+    const result = await this.store.deliverIssuance(input, asOf, 'SIMULATION');
     return result.status === 'REFUSED' && result.reason === 'RULE_UNAVAILABLE' ? exhausted : result;
   }
 

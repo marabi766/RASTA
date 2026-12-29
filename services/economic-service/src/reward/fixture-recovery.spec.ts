@@ -1149,6 +1149,75 @@ describe('pending local reward deliveries', () => {
       expect(store.read(organizationId)).toBeNull();
     }));
 
+  it('persists an exclusion-only batch across journal restart and direct redelivery', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, issued, issuanceStore, readIssuance, resolveFixture } =
+        retainedFixture();
+      const delivery = { ...batch, purchases: [] };
+      const refusal = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      resolveFixture.mockReturnValueOnce(null);
+      const journal = new RewardFixtureJournal(openStore(), env);
+      expect(journal.stage(delivery, asOf)).toBe(true);
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        issuances: [refusal],
+        retry: false,
+        acknowledged: true,
+      });
+
+      const reopened = new RewardFixtureJournal(openStore(), env);
+      const { owner } = issuanceStore;
+      expect(
+        reopened.restoreIssuances(scope, owner, asOf, resolveFixture)?.checkpoint(scope),
+      ).toStrictEqual({ ...scope, awards: [], retained: [], excluded: [issued] });
+      expect(reopened.stage(delivery, asOf)).toBe(false);
+      await expect(
+        reopened.dispatchIssuance(batch.issuances[0], asOf, { owner, resolveFixture }),
+      ).resolves.toStrictEqual(refusal);
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+      const revocation = { ...issued, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' };
+      readIssuance.mockResolvedValueOnce(revocation);
+      await expect(
+        reopened.dispatchIssuance({ ...batch.issuances[0], status: 'REVOKED' }, asOf, {
+          owner,
+          resolveFixture,
+        }),
+      ).resolves.toStrictEqual({ status: 'RETAINED', addedPoints: 0 });
+      expect(
+        reopened.restoreIssuances(scope, owner, asOf, resolveFixture)?.checkpoint(scope),
+      ).toStrictEqual({ ...scope, awards: [], retained: [revocation], excluded: [issued] });
+      expect(resolveFixture).toHaveBeenCalledTimes(1);
+    }));
+
+  it('retries a direct resolver outage after restart and persists only the confirmed exclusion', () =>
+    runWithContext(system, async () => {
+      const { batch, issuanceStore, issued, resolveFixture } = retainedFixture();
+      const { owner } = issuanceStore;
+      const dispatch = () =>
+        new RewardFixtureJournal(openStore(), env).dispatchIssuance(batch.issuances[0], asOf, {
+          owner,
+          resolveFixture,
+        });
+      resolveFixture
+        .mockImplementationOnce(() => {
+          throw new Error('private fixture error');
+        })
+        .mockReturnValueOnce(null);
+      await expect(dispatch()).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'RULE_UNAVAILABLE',
+      });
+      expect(openStore().readIssuances(organizationId)).toBeNull();
+      const excluded = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      await expect(dispatch()).resolves.toStrictEqual(excluded);
+      await expect(dispatch()).resolves.toStrictEqual(excluded);
+      expect(resolveFixture).toHaveBeenCalledTimes(2);
+      expect(
+        new RewardFixtureJournal(openStore(), env)
+          .restoreIssuances(scope, owner, asOf, resolveFixture)
+          ?.checkpoint(scope),
+      ).toStrictEqual({ ...scope, awards: [], retained: [], excluded: [issued] });
+    }));
+
   it('advances past a confirmed missing rule without consuming the next issuance’s capacity', () =>
     runWithContext(system, async () => {
       const { batch, recovery, resolveFixture, readIssuance, issued, issuances } =
