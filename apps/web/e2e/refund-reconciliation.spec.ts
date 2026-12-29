@@ -438,7 +438,8 @@ const returnToPayment = 'بازگشت به همین پرداخت';
 const settled = 'تسویه‌شده';
 
 // A closed case is not proof of a reversal. Only a separate read of this wallet's
-// payment may supply the posting. The transaction and reversal controls stay in the wallet.
+// payment may supply the posting. Only its opaque link belongs on the case;
+// the transaction, reversal region and monetary controls stay in the wallet.
 async function expectCasePosting(page: Page, portal: Portal, mark: number): Promise<void> {
   const journal = page.locator('dd').filter({ hasText: reversalPosted });
   await expect(journal).toHaveCount(1);
@@ -454,7 +455,6 @@ async function expectCasePosting(page: Page, portal: Portal, mark: number): Prom
     posted,
     originalCredit,
     creditId,
-    openReversal,
     'بستن جزئیات سند برگشت',
     'زمان ثبت سند برگشت',
     'id="payment-reversal"',
@@ -463,6 +463,26 @@ async function expectCasePosting(page: Page, portal: Portal, mark: number): Prom
   }
   expect(completionTime.test(html)).toBe(false);
   await expect(page.locator('input[name=ticket]')).toHaveCount(0);
+
+  const link = page.getByRole('link', { name: openReversal, exact: true });
+  await expect(link).toHaveCount(1);
+  await expect(link).toBeVisible();
+  await expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const here = new URL(page.url());
+  const current = here.searchParams.get('refundCase');
+  assertOpaqueSelection(current);
+  const context = here.searchParams.get('ctx');
+  expect(context).toBeTruthy();
+  const destination = new URL((await link.getAttribute('href')) ?? '', here);
+  expect(destination.origin).toBe(here.origin);
+  expect(destination.pathname).toBe('/wallet');
+  expect(destination.hash).toBe('#payment-reversal');
+  expect([...destination.searchParams.keys()].sort()).toEqual(['ctx', 'paymentView', 'refundCase']);
+  expect(destination.searchParams.get('paymentView')).toBe('reversal');
+  expect(destination.searchParams.get('ctx') === context).toBe(true);
+  expect(destination.searchParams.get('refundCase') === current).toBe(true);
+  expect(destination.href.includes(payment)).toBe(false);
+  assertPrivate(destination.href);
 }
 
 async function openRefundCase(page: Page, portal: Portal): Promise<string> {
@@ -629,8 +649,12 @@ test('refund case returns through the posted credit and rechecks the same revers
   await expect(page.getByText('بسته شدن پرونده به معنی تأیید تسویه نیست.')).toBeVisible();
   expect(new URL(page.url()).searchParams.get('refundCase') === refundCase).toBe(true);
   await expectCasePosting(page, portal, freshRead);
-  await page.getByRole('link', { name: 'بازگشت به کیف پول', exact: true }).click();
+  // Follow the case's new shortcut too. The plain wallet link is used in openRefundCase.
+  const start = portal.paymentReads.length;
+  await page.getByRole('link', { name: openReversal, exact: true }).click();
+  await expectReversal(page);
   await expectConfirmedRefund(page);
+  expect(portal.paymentReads.slice(start)).toEqual([walletPath, paymentPath, creditPath]);
   await expectOriginalCreditLink(page, { refundCase });
   expectOnlyRequeue(portal);
 });
