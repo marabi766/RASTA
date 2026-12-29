@@ -1,76 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
-import { Test } from '@nestjs/testing';
-import request from 'supertest';
+import { Logger, type INestApplication } from '@nestjs/common';
 import { z } from 'zod';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
-import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
-import { recordTestContext } from '../../test/record-context';
-import { AssetController } from '../asset/asset.controller';
-import { AssetRepository } from '../asset/asset.repository';
-import { AssetService } from '../asset/asset.service';
-import { IdempotencyStore } from '../asset/idempotency';
-import { assetEnvSchema } from '../config/env';
-import { ClaimService } from './claim.service';
+import {
+  connectInsurancePortal,
+  createInsurancePortalApp,
+  env,
+  freezePortalTime,
+  portal,
+  portalSession,
+  profile,
+} from '../../test/insurance-portal';
+import type { AssetRepository } from '../asset/asset.repository';
+import type { AssetService } from '../asset/asset.service';
 import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from './insurance-quotes';
-import { createInsuranceService, InsuranceService } from './insurance.service';
+import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
 
-// Resolve Next's source aliases inside this test only. Run the actual portal signing,
-// gateway and receipt verification code without importing the web tree into the service build.
-const web = join(__dirname, '../../../../apps/web/src');
-for (const name of [
-  'app/assets/[id]/insurance-form-fields',
-  'lib/asset-fields',
-  'lib/asset-form-fields',
-  'lib/asset-record-fields',
-  'lib/driver-fields',
-  'lib/form-fields',
-  'lib/form-issues',
-  'lib/format',
-  'lib/own-key',
-  'lib/page-context',
-  'lib/place-order-fields',
-  'lib/release-messages',
-  'lib/repair-order-fields',
-  'lib/usage-fields',
-]) {
-  jest.doMock(`@/${name}`, () => jest.requireActual(join(web, name)), { virtual: true });
-}
-const env = {
-  API_GATEWAY_URL: 'http://127.0.0.1:3100',
-  WEB_SESSION_SECRET: randomUUID(),
-  WEB_SESSION_MAX_AGE_SECONDS: 3600,
-};
-jest.doMock(join(web, 'server/env'), () => ({ webServerEnv: () => env }));
-const { actingAccessToken } = jest.requireActual<{
-  actingAccessToken: (organizationId: string, roles: readonly string[]) => string;
-}>(join(web, 'test/session-token'));
-const session = {
-  subject: 'USR_1',
-  username: 'manager',
-  organizationId: 'ORG_1',
-  accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']),
-  csrfToken: String(randomUUID()),
-};
-type PortalAction<Args extends unknown[]> = (
-  actor: typeof session,
-  id: string,
-  ...args: Args
-) => Promise<unknown>;
-const portal = jest.requireActual<{
-  fetchInsuranceQuotes: PortalAction<[]>;
-  reviewInsuranceQuote: PortalAction<[null, string]>;
-  confirmInsuranceSimulation: PortalAction<[null, string, 'NEW_SALE_STATUS'?]>;
-  recoverInsuranceNewSale: PortalAction<[string]>;
-}>(join(web, 'server/asset-records'));
-
+const session = portalSession('ORG_1');
 const assetId = 'AST_01J00000000000000000000000';
-const assetPath = `/v1/assets/${assetId}`;
 const now = new Date('2028-02-28T23:59:30Z');
 const tomorrow = new Date('2028-02-29T00:00:01Z');
 const window = fixtureSaleWindow(now);
@@ -88,10 +38,6 @@ const offer = fixtureOffers.sampleB;
 const highPremium = { ...offer, premiumMinor: '9007199254740993' };
 const terms = { sample: 'sampleB', window, offer };
 const simulated = { kind: 'SIMULATED', ...terms, policyLookup: expect.any(String) };
-const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
-  '{"provinceId":"sample","modules":["insurance"]}',
-);
-
 function adapter(adapterId: string) {
   const provider = new FixtureNewSaleProvider();
   return {
@@ -155,23 +101,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       undefined,
       { sampleA, sampleB: selected },
     );
-    const moduleRef = await Test.createTestingModule({
-      controllers: [AssetController],
-      providers: [
-        { provide: AssetRepository, useValue: repository },
-        { provide: AssetService, useValue: {} },
-        { provide: InsuranceService, useValue: insurance },
-        { provide: ClaimService, useValue: {} },
-        { provide: IdempotencyStore, useValue: {} },
-      ],
-    }).compile();
-    app = moduleRef.createNestApplication();
-    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-    app.use(recordTestContext);
-    app.useGlobalGuards(new RolesGuard(new Reflector()));
-    const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
-    app.useGlobalFilters(new AllExceptionsFilter(logger as never));
-    await app.init();
+    app = await createInsurancePortalApp(repository, insurance);
   }
 
   async function replace(selected: Adapter): Promise<void> {
@@ -180,19 +110,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   }
 
   beforeEach(async () => {
-    jest.useFakeTimers({
-      now,
-      doNotFake: [
-        'nextTick',
-        'setImmediate',
-        'clearImmediate',
-        'setTimeout',
-        'clearTimeout',
-        'performance',
-        'hrtime',
-        'queueMicrotask',
-      ],
-    });
+    freezePortalTime(now);
     bindings.length = posts.length = 0;
     policies = [];
     corruptProof = false;
@@ -204,52 +122,21 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     sampleB = adapter('selected-b');
     await start(sampleB);
 
-    // Only the two authenticated routes below can reach the in-process HTTP fixture.
-    jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = new URL(String(input));
-      const path = url.pathname + url.search;
-      const headers = new Headers(init?.headers);
-      const method = init?.method ?? 'GET';
-      const post = method === 'POST';
-      if (
-        url.origin !== env.API_GATEWAY_URL ||
-        headers.get('authorization') !== `Bearer ${session.accessToken}` ||
-        !init ||
-        !('cache' in init) ||
-        init.cache !== 'no-store' ||
-        (post
-          ? path !== `${assetPath}/insurance-simulations`
-          : method !== 'GET' || path !== `${assetPath}/insurance-quotes?includeOverlap=true`)
-      )
-        throw new Error('Unexpected portal request');
-      if (post && replaceOnPost) await replace(replaceOnPost);
-      const http = request(app.getHttpServer());
-      const req = post ? http.post(path) : http.get(path);
-      req
-        .set(Object.fromEntries(headers.entries()))
-        .set('test-org', session.organizationId)
-        .set('test-user', session.subject);
-      if (typeof init?.body === 'string') req.send(init.body);
-      const response = await req;
-      if (post) {
-        posts.push({
-          key: headers.get('idempotency-key'),
-          body: JSON.parse(String(init?.body)),
-          status: response.status,
-        });
-      } else {
+    connectInsurancePortal(session, assetId, () => app, {
+      beforePost: async () => {
+        if (replaceOnPost) await replace(replaceOnPost);
+      },
+      onQuote: (response) => {
         const { saleBindings } = insuranceQuoteResponseSchema.parse(response.body);
         if (!saleBindings) throw new Error('Missing adapter bindings');
         bindings.push(saleBindings.sampleB);
-      }
-      const text =
-        post && corruptProof
+      },
+      onSimulation: (response, key, body) => {
+        posts.push({ key, body, status: response.status });
+        return corruptProof
           ? JSON.stringify({ ...response.body, [corruptProof]: 'x'.repeat(43) })
           : response.text;
-      return new Response(text, {
-        status: response.status,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      },
     });
   });
 
@@ -547,14 +434,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     const { tokens, confirmation, recoveryReference, recoveryKey } = await review();
     const reads = bindings.length;
     for (const actor of [
-      {
-        ...session,
-        organizationId: 'ORG_2',
-        accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
-      },
+      { ...portalSession('ORG_2'), csrfToken: session.csrfToken },
       { ...session, subject: 'USR_2' },
       { ...session, csrfToken: randomUUID() },
-      { ...session, accessToken: actingAccessToken(session.organizationId, ['DRIVER']) },
+      { ...portalSession(session.organizationId, 'DRIVER'), csrfToken: session.csrfToken },
     ]) {
       await expect(
         portal.reviewInsuranceQuote(actor, assetId, null, tokens.sampleB),
