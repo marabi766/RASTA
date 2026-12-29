@@ -98,7 +98,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -467,6 +467,10 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds
 // asset, then hash each referenced asset once even if multiple policies use it.
 // A broken link invalidates the entire child digest. Include document_removed_at
 // on retained references to deleted files.
+// Bind both fixture endpoints to the tenant's policy digest. A missing endpoint
+// or unbound attempt makes the scalar subquery NULL and invalidates the pin.
+// Hash whole rows in primary-key order so even a well-formed swapped recovery
+// tag, seal or outcome changes the pin without disclosing any of them.
 const INSURANCE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -476,7 +480,18 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        SELECT 1 FROM public.asset a
        WHERE a.organization_id = t.organization_id AND a.id = t.asset_id
          AND a.ownership_generation = t.ownership_generation
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text || (
+       SELECT jsonb_agg(to_jsonb(i) ORDER BY i.endpoint COLLATE "C", i.key COLLATE "C")::text
+       FROM public.idempotency_key i
+       WHERE i.organization_id = tenant
+         AND i.endpoint IN ('insurance:new-sale:fixture:v1', 'insurance:renewal:fixture:v1')
+       HAVING count(DISTINCT i.endpoint) = 2 AND bool_and((
+         i.key ~ '^[0-9a-f]{64}$' AND i.request_hash ~ '^[0-9a-f]{64}$'
+         AND i.claim_token ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
+         AND i.state = 'COMPLETED' AND i.response_status = 200
+         AND i.response_body->>'status' IN ('SIMULATED', 'TIMED_OUT', 'UNVERIFIED')
+       ) IS TRUE)
+     ), 'UTF8')), 'hex') END
      FROM public.insurance_policy t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.insurance_policy p

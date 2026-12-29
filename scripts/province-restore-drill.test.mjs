@@ -270,9 +270,24 @@ function fingerprints(rows) {
     return evidence;
   });
 }
-/** @param {typeof records} tables @returns {Record<string, string[][]>} */
-function transactionEvidence(tables) {
-  return Object.fromEntries(Object.entries(tables).map(([db, rows]) => [db, fingerprints(rows)]));
+/** @param {typeof records} tables @param {ReturnType<typeof insuranceAttempts>} [attempts] @returns {Record<string, string[][]>} */
+function transactionEvidence(tables, attempts) {
+  const evidence = Object.fromEntries(
+    Object.entries(tables).map(([db, rows]) => [db, fingerprints(rows)]),
+  );
+  // Pin independently of the readback SQL, before any archive can be changed.
+  if (attempts) {
+    for (const [index, row] of evidence.rasta_asset.entries()) {
+      const scoped = attempts
+        .filter((attempt) => attempt.organization_id === row[0])
+        .sort((a, b) => a.endpoint.localeCompare(b.endpoint) || a.key.localeCompare(b.key));
+      row[1] = createHash('sha256')
+        .update(JSON.stringify([tables.rasta_asset[index][0]]))
+        .update(JSON.stringify(scoped))
+        .digest('hex');
+    }
+  }
+  return evidence;
 }
 const transactions = transactionEvidence(records);
 const databases = [
@@ -317,6 +332,8 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, 'archives');
   mkdirSync(directory);
+  const attempts = tables.rasta_asset && insuranceAttempts();
+  const trusted = versioned && transactionEvidence(tables, attempts);
   for (const db of databases) {
     const rows = [
       ['ORG-DRILL-A', db + '/ORG-DRILL-A'],
@@ -328,7 +345,9 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
       if (markers === 'missing') rows.pop();
     }
     if (versioned) for (const row of rows) row[1] += '/' + revision;
-    const data = versioned ? { rows, records: tables[db] } : rows;
+    const data = versioned
+      ? { rows, records: tables[db], attempts: db === 'rasta_asset' ? attempts : undefined }
+      : rows;
     writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(data)));
   }
   const bundle = {
@@ -343,7 +362,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
       revision,
       dumpManifestSha256: createHash('sha256').update(bundle.dumpManifest).digest('hex'),
       restoreManifest: bundle.restoreManifest,
-      transactions: transactionEvidence(tables),
+      transactions: trusted,
     });
 
   // Only an offline gzip fixture transport runs. The real drill runner pipes
@@ -410,6 +429,8 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
           ? await economicCheck(source)
           : TRANSACTION_CHECKS.get(database);
       assert.equal(input, check?.sql);
+      if (database === 'rasta_asset')
+        return JSON.stringify([database, insuranceReadback(input, data.records, data.attempts)]);
       return JSON.stringify([database, fingerprints(data.records)]);
     }
     assert.match(input, markerReadback);
@@ -1409,6 +1430,99 @@ test('purchase reward readback stops at the economic database when only one tena
   );
 });
 
+function insuranceAttempts() {
+  /** @param {unknown} value */
+  const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const endpoints = ['insurance:new-sale:fixture:v1', 'insurance:renewal:fixture:v1'];
+  return tenants.flatMap((organizationId, tenant) =>
+    endpoints.flatMap((endpoint, renewal) =>
+      ['SIMULATED', 'TIMED_OUT'].map((status) => {
+        // Reuse the same input key across both tenants and endpoints. Only the
+        // scoped digests and sealed results belong in the persisted fixtures.
+        const key = hash({ key: 'drill-' + status, organizationId });
+        const requestHash = hash({ endpoint, key });
+        const recoveryTag = hash({
+          assetId: 'asset-' + tenant,
+          key,
+          ownershipBinding: 'generation-' + tenant,
+          renewalPolicyId: renewal ? 'policy-' + tenant : undefined,
+          userId: 'user-' + tenant,
+        });
+        const outcome =
+          status === 'SIMULATED'
+            ? { reference: 'SIM-00000000-0000-4000-8000-0000000000' + tenant + renewal, status }
+            : { status };
+        const seal = hash({
+          endpoint,
+          key,
+          organizationId,
+          outcome,
+          recoveryTag,
+          ...(renewal ? { renewal: true } : {}),
+          requestHash,
+          responseStatus: 200,
+        });
+        return {
+          organization_id: organizationId,
+          endpoint,
+          key,
+          request_hash: requestHash,
+          claim_token: 'v2.' + recoveryTag + '.' + seal,
+          state: 'COMPLETED',
+          response_status: 200,
+          response_body: outcome,
+          created_at: '2026-12-01T00:00:00.000Z',
+          expires_at: '9999-12-31T23:59:59.999Z',
+        };
+      }),
+    ),
+  );
+}
+
+/** @param {string} sql @param {TestRow[][]} rows @param {unknown[]} attempts */
+function insuranceReadback(sql, rows, attempts) {
+  // Run the correlated attempt query with SQLite's equivalents for PostgreSQL
+  // JSON, collation, regex and bool_and. Supply the pre-aggregated policy rows.
+  const start = sql.indexOf('encode(sha256(');
+  const end = sql.indexOf(' END\n     FROM public.insurance_policy t', start);
+  assert.ok(start >= 0 && end > start);
+  const expression = sql
+    .slice(start, end)
+    .replace(
+      'encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text',
+      'sha256($policies',
+    )
+    .replace(", 'UTF8')), 'hex')", ')')
+    .replaceAll(/i\.(\w+)/g, "(i.value ->> '$1')")
+    .replace('public.idempotency_key i', 'json_each($attempts) i')
+    .replace('jsonb_agg(to_jsonb(i)', 'json_group_array(json(i.value)')
+    .replace('::text', '')
+    .replaceAll('COLLATE "C"', 'COLLATE BINARY')
+    .replace('bool_and(', 'min(')
+    .replaceAll(' ~ ', ' REGEXP ');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.function('sha256', (value) =>
+      typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null,
+    );
+    db.function('regexp', (pattern, value) =>
+      Number(typeof value === 'string' && new RegExp(String(pattern)).test(value)),
+    );
+    const query = db.prepare(`SELECT ${expression} AS pin FROM (SELECT $org AS tenant)`);
+    return fingerprints(rows).map(([org, , ...others], index) => {
+      const pin = query.get({
+        org,
+        policies: JSON.stringify([rows[index][0]]),
+        attempts: JSON.stringify(attempts),
+      })?.pin;
+      assert.ok(typeof pin === 'string' || pin === null);
+      return [org, pin, ...others];
+    });
+  } finally {
+    db.close();
+  }
+}
+
 const insuranceFailure = {
   message: 'Province restore drill failed during insurance evidence check.',
   provinceFailure: provinceRestoreFailure({
@@ -1470,7 +1584,7 @@ test('insurance preflight requires trusted policy, claim, document and asset evi
   assert.equal(state.calls, 0);
 });
 
-test('intact insurance passes both readbacks and swapped policy, claim, document or asset fingerprints stop the first with private guidance', async (t) => {
+function insuranceTables() {
   const policies = tenants.map((organizationId, i) => [
     {
       organizationId,
@@ -1491,7 +1605,113 @@ test('intact insurance passes both readbacks and swapped policy, claim, document
     },
     { organizationId, id: 'asset-' + i, ownershipGeneration: 0, name: 'machine-' + i },
   ]);
-  const tables = { ...records, rasta_asset: policies };
+  return { ...records, rasta_asset: policies };
+}
+
+test('insurance pins cover ordered sale and renewal attempts only for the matching tenant', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_asset');
+  assert.ok(check);
+  const tables = insuranceTables();
+  const attempts = insuranceAttempts();
+  const trusted = transactionEvidence(tables, attempts).rasta_asset;
+  /** @param {unknown[]} rows */
+  const read = (rows) => insuranceReadback(check.sql, tables.rasta_asset, rows);
+  assert.deepEqual(
+    read([
+      ...attempts.toReversed(),
+      { ...attempts[0], organization_id: 'unrelated', claim_token: null },
+      { ...attempts[4], endpoint: 'POST /v1/assets', claim_token: null },
+    ]),
+    trusted,
+  );
+
+  for (const [index, attempt] of attempts.entries()) {
+    const tenant = tenants.indexOf(attempt.organization_id);
+    const other = 1 - tenant;
+    const reduced = read(attempts.toSpliced(index, 1));
+    assert.notEqual(reduced[tenant][1], trusted[tenant][1]);
+    assert.deepEqual(reduced[other], trusted[other]);
+    const remaining = attempts.filter(
+      (row) => row.organization_id !== attempt.organization_id || row.endpoint !== attempt.endpoint,
+    );
+    assert.equal(read(remaining)[tenant][1], null);
+    for (const change of [
+      { claim_token: null },
+      { claim_token: attempt.claim_token.split('.')[2] },
+      { claim_token: attempt.claim_token.slice(0, -1) },
+      { key: '' },
+      { request_hash: null },
+      { response_status: null },
+      { response_body: {} },
+      { state: 'IN_PROGRESS' },
+    ]) {
+      const damaged = read(attempts.map((row) => (row === attempt ? { ...row, ...change } : row)));
+      assert.equal(damaged[tenant][1], null);
+      assert.deepEqual(damaged[other], trusted[other]);
+    }
+  }
+});
+
+test('policy-only pins cannot authorize a restore with unverified insurance attempts', async (t) => {
+  const tables = insuranceTables();
+  const source = fixture(t, 'clean', insured, true, tables);
+  const trusted = JSON.parse(source.bundle.restoreManifest);
+  trusted.transactions.rasta_asset = fingerprints(tables.rasta_asset);
+  source.bundle.restoreManifest = JSON.stringify(trusted);
+  await assert.rejects(disposable(source).restore(recoveryPlan(insured)), insuranceFailure);
+  assert.deepEqual(source.state.restores, ['rasta_asset']);
+});
+
+test('insurance rechecks reject missing or swapped recovery bindings privately without redispatch', async (t) => {
+  const source = fixture(t, 'clean', insured, true, insuranceTables());
+  const restored = await disposable(source).restore(recoveryPlan(insured));
+  const file = join(source.root, 'rasta_asset');
+  const original = JSON.parse(readFileSync(file, 'utf8'));
+  const attempts = insuranceAttempts();
+  /** @param {number} left @param {number} right */
+  function swapTags(left, right) {
+    const rows = structuredClone(attempts);
+    const a = rows[left].claim_token.split('.');
+    const b = rows[right].claim_token.split('.');
+    [a[1], b[1]] = [b[1], a[1]];
+    rows[left].claim_token = a.join('.');
+    rows[right].claim_token = b.join('.');
+    return rows;
+  }
+  for (const changed of [
+    attempts.toSpliced(1, 1),
+    attempts.with(6, { ...attempts[6], claim_token: '' }),
+    swapTags(0, 2), // simulated sale and renewal with the same key
+    swapTags(1, 5), // timed-out sales across tenants
+    swapTags(3, 7), // timed-out renewals across tenants
+    attempts.with(4, { ...attempts[4], request_hash: attempts[5].request_hash }),
+    attempts.with(2, { ...attempts[2], response_body: attempts[6].response_body }),
+    attempts.with(7, { ...attempts[7], response_body: attempts[6].response_body }),
+  ]) {
+    const raw = JSON.stringify({ ...original, attempts: changed });
+    writeFileSync(file, raw);
+    const before = source.state.calls;
+    for (const scope of /** @type {const} */ (['insurance', undefined])) {
+      await assert.rejects(restored.recheck(scope), (error) => {
+        assert.ok(error instanceof Error && 'provinceFailure' in error);
+        assert.equal(error.message, insuranceFailure.message);
+        assert.deepEqual(error.provinceFailure, insuranceFailure.provinceFailure);
+        assert.doesNotMatch(
+          error.message + JSON.stringify(error),
+          /ORG-DRILL-|SIM-|TIMED_OUT|[0-9a-f]{64}/,
+        );
+        return true;
+      });
+    }
+    // Both passes stop at the first database after inventory, markers and the private SELECT.
+    assert.equal(source.state.calls - before, 6);
+    assert.deepEqual(source.state.restores, databases);
+    assert.ok(readFileSync(file, 'utf8') === raw);
+  }
+});
+
+test('intact insurance passes both readbacks and swapped policy, claim, document or asset fingerprints stop the first with private guidance', async (t) => {
+  const tables = insuranceTables();
   const intact = fixture(t, 'clean', insured, true, tables);
   const restored = await disposable(intact).restore(recoveryPlan(insured));
   await restored.recheck();
@@ -1513,6 +1733,8 @@ test('intact insurance passes both readbacks and swapped policy, claim, document
   assert.equal(database, 'rasta_asset');
   const guidance = steps.join(' ');
   assert.match(guidance, /missing or swapped insurance policy and claim/);
+  assert.match(guidance, /sale and renewal idempotency records and recovery bindings/);
+  assert.match(guidance, /Never resubmit a request, even after a timeout/);
   assert.match(guidance, /claim document fingerprints, including removal timestamps/);
   assert.match(guidance, /referenced asset fingerprints, owners and ownership generations/);
   assert.match(guidance, /same tenant and asset/);
