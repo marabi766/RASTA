@@ -17,6 +17,7 @@ import {
   submitIssuanceLookup,
   submitIssuanceOutcomes,
   submitIssuanceReceipt,
+  submitIssuanceStatements,
   type IssuanceReceiptsActionResult,
 } from './actions';
 import {
@@ -25,6 +26,7 @@ import {
   issued,
   issuedStatement,
   revoked,
+  reversedStatement,
   summary,
   fixture,
   mixed,
@@ -1058,10 +1060,14 @@ describe('owner issuance compensation receipt', () => {
   });
 });
 
-describe('owner issuance outcome batches', () => {
+describe('owner issuance batches', () => {
   const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
   const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
   const reply = { source: 'FIXTURE', items: [first, second] };
+  const readers = [
+    { name: 'outcomes', submit: submitIssuanceOutcomes },
+    { name: 'statements', submit: submitIssuanceStatements },
+  ];
 
   async function references(filter?: 'retained' | 'cappedOnly'): Promise<[string, string]> {
     const session = member();
@@ -1108,36 +1114,42 @@ describe('owner issuance outcome batches', () => {
     expect(gateway).toHaveBeenCalledTimes(1);
   });
 
-  it('requires exactly one CSRF token and login-bound submission, rejecting extra fields and missing sessions', async () => {
+  it.each(readers)('$name requires exact form fields and session proofs', async ({ submit }) => {
     const refs = await references();
     gateway.mockClear();
     for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
       const form = selection(refs);
       form.append(field, String(form.get(field)));
-      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      expect(await submit(form)).toEqual({ kind: 'forbidden' });
       form.delete(field);
-      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      expect(await submit(form)).toEqual({ kind: 'forbidden' });
       form.set(field, 'wrong');
-      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      expect(await submit(form)).toEqual({ kind: 'forbidden' });
     }
     const foreign = selection(refs);
     foreign.set(SUBMISSION_FIELD, mintSubmissionId(member('ORG-B')));
-    expect(await submitIssuanceOutcomes(foreign)).toEqual({ kind: 'forbidden' });
-    for (const field of ['organizationId', 'beneficiaryUserId', 'issuanceIds', 'grantPoints']) {
+    expect(await submit(foreign)).toEqual({ kind: 'forbidden' });
+    for (const field of [
+      'organizationId',
+      'beneficiaryUserId',
+      'issuanceIds',
+      'grantPoints',
+      'statement',
+    ]) {
       const form = selection(refs);
       form.append(field, 'untrusted');
-      expect(await submitIssuanceOutcomes(form)).toEqual({ kind: 'forbidden' });
+      expect(await submit(form)).toEqual({ kind: 'forbidden' });
     }
     jest.mocked(currentSession).mockResolvedValue(null);
     jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
-    expect(await submitIssuanceOutcomes(selection(refs))).toEqual({
+    expect(await submit(selection(refs))).toEqual({
       kind: 'REFUSED',
       reason: 'SESSION_UNAVAILABLE',
     });
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('cannot replay a selection as another tenant, actor or login or with denied privileges', async () => {
+  it.each(readers)('$name binds the tenant, actor, login and privileges', async ({ submit }) => {
     const refs = await references();
     gateway.mockClear();
     for (const session of [
@@ -1153,15 +1165,15 @@ describe('owner issuance outcome batches', () => {
       { ...member(), issuedAt: member().issuedAt + 1 },
     ]) {
       jest.mocked(currentSession).mockResolvedValue(session);
-      expect(await submitIssuanceOutcomes(selection(refs, session))).toEqual({ kind: 'invalid' });
+      expect(await submit(selection(refs, session))).toEqual({ kind: 'invalid' });
     }
     const auditor = member('ORG-A', ['DRIVER', 'AUDITOR']);
     jest.mocked(currentSession).mockResolvedValue(auditor);
-    expect(await submitIssuanceOutcomes(selection(refs, auditor))).toEqual({ kind: 'forbidden' });
+    expect(await submit(selection(refs, auditor))).toEqual({ kind: 'forbidden' });
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('rejects empty, duplicate, raw, tampered, hidden, mixed-read, lookup and expired references locally', async () => {
+  it.each(readers)('$name accepts only unique visible refs from one read', async ({ submit }) => {
     const [active, hidden] = await references('retained');
     const [, otherRead] = await references();
     const individual = await awardReference();
@@ -1176,19 +1188,19 @@ describe('owner issuance outcome batches', () => {
       [active, otherRead],
       [individual],
     ]) {
-      expect(await submitIssuanceOutcomes(selection(refs))).toEqual({ kind: 'invalid' });
+      expect(await submit(selection(refs))).toEqual({ kind: 'invalid' });
     }
     const later = Date.now() + 61 * 60 * 1000;
     const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
     try {
-      expect(await submitIssuanceOutcomes(selection([active]))).toEqual({ kind: 'invalid' });
+      expect(await submit(selection([active]))).toEqual({ kind: 'invalid' });
     } finally {
       clock.mockRestore();
     }
     expect(gateway).not.toHaveBeenCalled();
   });
 
-  it('refuses six unique visible rows even if the client bypasses the selection limit', async () => {
+  it.each(readers)('$name refuses six unique visible rows server-side', async ({ submit }) => {
     const session = member();
     jest.mocked(currentSession).mockResolvedValue(session);
     const history = Array.from({ length: 6 }, (_, index) => ({
@@ -1208,10 +1220,63 @@ describe('owner issuance outcome batches', () => {
     const read = await fetchMyIssuance(session);
     if (read?.kind !== 'OK') throw new Error('Expected issuance history');
     gateway.mockClear();
-    expect(
-      await submitIssuanceOutcomes(selection(read.data.history.map((row) => row.recheckRef))),
-    ).toEqual({ kind: 'invalid' });
+    expect(await submit(selection(read.data.history.map((row) => row.recheckRef)))).toEqual({
+      kind: 'invalid',
+    });
     expect(gateway).not.toHaveBeenCalled();
+  });
+
+  describe('statements', () => {
+    const posted = { issuanceId: issued.issuanceId, statement: issuedStatement };
+    const offset = { issuanceId: revoked.issuanceId, statement: reversedStatement };
+
+    function withOffset(overrides: Record<string, unknown>): unknown[] {
+      return [posted, { ...offset, statement: { ...reversedStatement, ...overrides } }];
+    }
+
+    it('returns only ordered point triples or a private miss, including for capped selections', async () => {
+      const form = selection(await references('cappedOnly'));
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(
+          Response.json({ source: 'FIXTURE', items: [{ ...posted, statement: null }, offset] }),
+        );
+      expect(await submitIssuanceStatements(form)).toStrictEqual({
+        kind: 'statements',
+        statements: [null, reversedStatement],
+      });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['partial', [posted]],
+      ['extra', [posted, offset, posted]],
+      ['duplicate', [posted, posted]],
+      ['reordered', [offset, posted]],
+      ['foreign miss', [posted, { issuanceId: 'private-other', statement: null }]],
+      ['extra identity', [posted, { ...offset, beneficiaryUserId: 'other' }]],
+      ['eligibility', withOffset({ eligible: true })],
+      ['changed posting', [{ ...posted, statement: reversedStatement }, offset]],
+      ['lost offset', withOffset({ compensationPoints: '0', remainingPoints: '2001' })],
+      ['numeric points', withOffset({ remainingPoints: 0 })],
+      ['partial offset', withOffset({ compensationPoints: '-2000', remainingPoints: '1' })],
+      ['incorrect balance', withOffset({ remainingPoints: '1' })],
+      ['unsigned deduction', withOffset({ compensationPoints: '2001' })],
+    ])('discards all statements on %s', async (_label, items) => {
+      const form = selection(await references());
+      gateway.mockClear().mockResolvedValueOnce(Response.json({ source: 'FIXTURE', items }));
+      expect(await submitIssuanceStatements(form)).toStrictEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it('withholds statements from an unexpected source', async () => {
+      const form = selection(await references());
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(Response.json({ source: 'LIVE', items: [posted, offset] }));
+      expect(await submitIssuanceStatements(form)).toStrictEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
   });
 
   it.each([
@@ -1286,11 +1351,13 @@ describe('owner issuance outcome batches', () => {
     'does not disclose upstream errors or retry access denial (%i)',
     async (status, code) => {
       const form = selection(await references());
-      gateway
-        .mockClear()
-        .mockResolvedValueOnce(Response.json({ code, message: 'private-error' }, { status }));
-      expect(await submitIssuanceOutcomes(form)).toStrictEqual({ kind: 'forbidden' });
-      expect(gateway).toHaveBeenCalledTimes(1);
+      for (const { submit } of readers) {
+        gateway
+          .mockClear()
+          .mockResolvedValueOnce(Response.json({ code, message: 'private-error' }, { status }));
+        expect(await submit(form)).toStrictEqual({ kind: 'forbidden' });
+        expect(gateway).toHaveBeenCalledTimes(1);
+      }
     },
   );
 
