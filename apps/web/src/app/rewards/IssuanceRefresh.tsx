@@ -69,14 +69,16 @@ export function IssuanceSelection(): React.JSX.Element | null {
   return useContext(RefreshAction)?.selection ?? null;
 }
 
-function BatchFeedback({
+export function IssuanceBatchFeedback({
   mode,
   result,
   targets,
+  review = false,
 }: {
   mode: Batch['mode'];
   result: Batch['result'];
-  targets: readonly Award[];
+  targets: readonly { number: string; compensationPoints?: number }[];
+  review?: boolean;
 }): React.JSX.Element | null {
   if (!result) return null;
   const statements = mode === 'statements';
@@ -112,7 +114,11 @@ function BatchFeedback({
       ) : (
         <p>نتیجهٔ بررسی گروهی (شبیه‌سازی)؛ امتیازها قابل خرج یا تبدیل به اعتبار نیستند.</p>
       )}
-      <p>برای مشاهدهٔ تغییرات در فهرست و جمع امتیازها، سابقهٔ صدور را به‌روز کنید.</p>
+      <p>
+        {review
+          ? 'برای انتخاب دوباره، فهرست را به‌روزرسانی کنید.'
+          : 'برای مشاهدهٔ تغییرات در فهرست و جمع امتیازها، سابقهٔ صدور را به‌روز کنید.'}
+      </p>
       <ul
         aria-label={statements ? 'صورت‌حساب صدورهای انتخاب‌شده' : 'نتیجهٔ بررسی صدورهای انتخاب‌شده'}
         className="divide-y divide-border"
@@ -122,7 +128,9 @@ function BatchFeedback({
             result.kind === 'statements' ? result.statements[index] : result.outcomes[index];
           return (
             <li key={number} className="space-y-2 py-3">
-              <h4 className="font-medium">صدور {number}</h4>
+              <h4 className="font-medium">
+                {review ? 'ردیف' : 'صدور'} {number}
+              </h4>
               {!outcome ? (
                 <p>
                   {statements
@@ -133,9 +141,10 @@ function BatchFeedback({
                 <p>این صدور پیش از ثبت امتیاز باطل شد و امتیازی اضافه نشد.</p>
               ) : (
                 <>
-                  {outcome.compensationPoints !== String(compensationPoints) && (
-                    <p>اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.</p>
-                  )}
+                  {compensationPoints !== undefined &&
+                    outcome.compensationPoints !== String(compensationPoints) && (
+                      <p>اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.</p>
+                    )}
                   <IssuancePoints values={outcome} statement={statements} />
                 </>
               )}
@@ -289,7 +298,7 @@ export function IssuanceRefresh({
           </Button>
           <span>{toPersianDigits(String(targets.length))} صدور انتخاب شده است.</span>
         </div>
-        <BatchFeedback mode={batch.mode} result={result} targets={targets} />
+        <IssuanceBatchFeedback mode={batch.mode} result={result} targets={targets} />
       </div>
     ) : null;
 

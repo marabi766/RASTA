@@ -786,6 +786,10 @@ function issuanceOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   return owner;
 }
 
+function issuanceRoles(session: WebSession): string[] {
+  return [...new Set(sessionAuthority(session)?.roles)].sort();
+}
+
 function issuanceScope(
   session: WebSession,
   owner: NonNullable<ReturnType<typeof rewardOwner>>,
@@ -799,6 +803,7 @@ function issuanceScope(
         session.issuedAt,
         owner.organizationId.value,
         owner.userId.value,
+        issuanceRoles(session),
       ]),
     )
     .digest('base64url');
@@ -812,7 +817,11 @@ function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, s
   );
 }
 
-const issuancePurpose = 'reward-personal-issuance-statement';
+function issuancePurpose(session: WebSession): string {
+  // Even a switch between two eligible roles must retire the previous review.
+  return 'reward-personal-issuance-statement:' + JSON.stringify(issuanceRoles(session));
+}
+
 const issuanceRecheckSeconds = 60 * 60;
 export const ISSUANCE_OUTCOME_LIMIT = 5;
 
@@ -863,11 +872,28 @@ function issuanceRecheckRef(
         ? previous.receipt
         : undefined;
   const reviewPage = previous?.reviewPage;
+  // Only a reviewed revocation can supply a statement target. A pre-award
+  // revocation has no posting, and a receipt also needs its full grant proof.
+  let reviewPosting: string | null | undefined;
+  if (reviewPage && evidence && 'status' in evidence) {
+    if (evidence.status === 'COMPENSATED')
+      reviewPosting = issuancePosting(issuanceId, evidence.originalPoints);
+    if (evidence.status === 'REVOKED_BEFORE_AWARD') reviewPosting = null;
+  }
   const sealed = seal(
-    { actor, issuedAt: session.issuedAt, issuanceId, selection, compensation, receipt, reviewPage },
+    {
+      actor,
+      issuedAt: session.issuedAt,
+      issuanceId,
+      selection,
+      compensation,
+      receipt,
+      reviewPage,
+      reviewPosting,
+    },
     webServerEnv().WEB_SESSION_SECRET,
   );
-  return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
+  return signPayload(session, issuancePurpose(session), { sealed }, issuanceRecheckSeconds);
 }
 
 type IssuanceTarget = {
@@ -876,6 +902,7 @@ type IssuanceTarget = {
   compensation?: string | undefined;
   receipt?: string | undefined;
   reviewPage?: string | undefined;
+  reviewPosting?: string | null | undefined;
 };
 
 function openIssuanceTarget(
@@ -883,7 +910,7 @@ function openIssuanceTarget(
   actor: string,
   reference: unknown,
 ): IssuanceTarget | null {
-  const link = verifyPayload(session, issuancePurpose, reference, comparisonReference);
+  const link = verifyPayload(session, issuancePurpose(session), reference, comparisonReference);
   return (
     link &&
     open(
@@ -897,43 +924,67 @@ function openIssuanceTarget(
         compensation: issuanceDigest.optional(),
         receipt: issuanceDigest.optional(),
         reviewPage: z.uuid().optional(),
+        reviewPosting: issuanceDigest.nullish(),
       }),
     )
   );
 }
 
+type BatchSelection = Omit<IssuanceSelection, 'posting'> & { posting: string | null };
+
 function reviewedIssuances(
   session: WebSession,
   references: readonly unknown[],
-): { issuanceIds: string[]; selections: IssuanceSelection[] } | { kind: 'forbidden' | 'invalid' } {
+  read: 'statements' | 'outcomes',
+):
+  | { issuanceIds: string[]; selections: BatchSelection[]; fromReview: boolean }
+  | { kind: 'forbidden' | 'invalid' } {
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
   if (!references.length || references.length > ISSUANCE_OUTCOME_LIMIT) return { kind: 'invalid' };
   const issuanceIds: string[] = [];
-  const selections: IssuanceSelection[] = [];
+  const selections: BatchSelection[] = [];
+  const receipts = new Set<string>();
+  let fromReview = false;
   for (const reference of references) {
     const target = openIssuanceTarget(session, actor, reference);
-    if (
-      !target?.selection?.pageId ||
-      (selections[0] && selections[0].pageId !== target.selection.pageId) ||
-      issuanceIds.includes(target.issuanceId)
-    )
+    if (!target || issuanceIds.includes(target.issuanceId)) return { kind: 'invalid' };
+    if (!selections.length) fromReview = !!target.reviewPage;
+    if (fromReview !== !!target.reviewPage) return { kind: 'invalid' };
+    let selection: BatchSelection | undefined = target.selection;
+    if (target.reviewPage) {
+      if (read !== 'statements' || target.reviewPosting === undefined) return { kind: 'invalid' };
+      if (target.receipt) {
+        if (receipts.has(target.receipt)) return { kind: 'invalid' };
+        receipts.add(target.receipt);
+      }
+      selection = {
+        pageId: target.reviewPage,
+        posting: target.reviewPosting,
+        compensated: target.reviewPosting !== null,
+        cappedOnly: false,
+      };
+    }
+    if (!selection?.pageId || (selections[0] && selections[0].pageId !== selection.pageId))
       return { kind: 'invalid' };
     issuanceIds.push(target.issuanceId);
-    selections.push(target.selection);
+    selections.push(selection);
   }
-  return { issuanceIds, selections };
+  return { issuanceIds, selections, fromReview };
 }
 
+type StatementEvidence =
+  z.infer<typeof issuanceStatement> | z.infer<typeof preAwardRevocation> | null;
+
 export type IssuanceStatementsResult =
-  | { kind: 'statements'; statements: (z.infer<typeof issuanceStatement> | null)[] }
+  | { kind: 'statements'; statements: StatementEvidence[] }
   | { kind: 'forbidden' | 'invalid' | 'unavailable' };
 
 export async function refreshIssuanceStatements(
   session: WebSession,
   references: readonly unknown[],
 ): Promise<IssuanceStatementsResult> {
-  const reviewed = reviewedIssuances(session, references);
+  const reviewed = reviewedIssuances(session, references, 'statements');
   if ('kind' in reviewed) return reviewed;
   const { issuanceIds, selections } = reviewed;
   // This POST is a private read. A null slot discloses no posting or reason.
@@ -968,7 +1019,25 @@ export async function refreshIssuanceStatements(
   });
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') return { kind: 'unavailable' };
-  return { kind: 'statements', statements: result.data.items.map(({ statement }) => statement) };
+  const statements: StatementEvidence[] = result.data.items.map(({ statement }) => statement);
+  // A missing statement alone cannot distinguish an absent record from a
+  // pre-award revocation. Ask the owner only about those slots, in one read.
+  const missing = statements.flatMap((statement, index) =>
+    reviewed.fromReview && !statement ? [index] : [],
+  );
+  if (missing.length) {
+    const evidence = await readIssuanceOutcomes(
+      session,
+      missing.map((index) => issuanceIds[index]!),
+      missing.map((index) => selections[index]!),
+    );
+    if (evidence.kind !== 'batch') return evidence;
+    for (const [index, outcome] of evidence.outcomes.entries()) {
+      if (outcome && outcome.status !== 'REVOKED_BEFORE_AWARD') return { kind: 'unavailable' };
+      statements[missing[index]!] = outcome;
+    }
+  }
+  return { kind: 'statements', statements };
 }
 
 export type IssuanceOutcomesResult =
@@ -979,9 +1048,16 @@ export async function refreshIssuanceOutcomes(
   session: WebSession,
   references: readonly unknown[],
 ): Promise<IssuanceOutcomesResult> {
-  const reviewed = reviewedIssuances(session, references);
+  const reviewed = reviewedIssuances(session, references, 'outcomes');
   if ('kind' in reviewed) return reviewed;
-  const { issuanceIds, selections } = reviewed;
+  return readIssuanceOutcomes(session, reviewed.issuanceIds, reviewed.selections);
+}
+
+async function readIssuanceOutcomes(
+  session: WebSession,
+  issuanceIds: string[],
+  selections: BatchSelection[],
+): Promise<IssuanceOutcomesResult> {
   // This owner read is ordered. Validate the entire reply before stripping
   // its identifiers. A posted award can be compensated, never un-compensated.
   const result = await writeThroughGateway(session, {
