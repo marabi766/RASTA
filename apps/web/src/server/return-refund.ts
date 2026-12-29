@@ -271,7 +271,8 @@ export interface ReturnRefundEvidence {
   readonly posting?: Pick<Transaction, 'settledAt' | 'netAmountMinor'>;
 }
 
-async function readVerifiedReversal(
+/** Server-side evidence only. Project the permitted fields before rendering a refund. */
+export async function readVerifiedReversal(
   session: WebSession,
   id: string,
   request: ReturnRequest,
@@ -401,7 +402,11 @@ export function settlementReturnPurpose(settlementId: string): string {
   return `settlement-return/${settlementId}`;
 }
 
-function settlementReturnHref(session: WebSession, settlementId: string, returnId: string): string {
+export function settlementReturnHref(
+  session: WebSession,
+  settlementId: string,
+  returnId: string,
+): string {
   const lookup = signPayload(
     session,
     settlementReturnPurpose(settlementId),

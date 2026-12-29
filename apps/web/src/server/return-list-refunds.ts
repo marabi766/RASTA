@@ -1,6 +1,11 @@
 import type { ReturnListSide } from '@/lib/return-fields';
 import { fetchReturnOrder } from './orders';
-import { canReadReturnCredit, readReturnRefund, type ReturnRefund } from './return-refund';
+import {
+  canReadReturnCredit,
+  readVerifiedReversal,
+  settlementReturnHref,
+  type ReturnRefund,
+} from './return-refund';
 import {
   assessShipments,
   fetchReturnShipments,
@@ -10,14 +15,16 @@ import {
 } from './returns';
 import type { WebSession } from './session';
 
-// Keep the received-value ceiling and all settlement references off the list.
+// Only a below-value credit carries a signed destination. Keep the ceiling and journal private.
 export type ListRefund =
   | Exclude<ReturnRefund, { status: 'APPLIED' }>
-  | {
+  | ({
       readonly status: 'APPLIED';
       readonly grossMinor: string;
-      readonly belowReceivedValue: boolean;
-    };
+    } & (
+      | { readonly belowReceivedValue: false }
+      | { readonly belowReceivedValue: true; readonly settlementHref: string }
+    ));
 
 const BATCH_SIZE = 4;
 const SHIPMENT_PAGES = 1;
@@ -43,6 +50,7 @@ export async function readReturnListRefunds(
   for (const row of resolved) refunds.set(row.id, unverified);
   // Share an order only within this page read. A recheck must verify its parties again.
   const orders = new Map<string, ReturnType<typeof fetchReturnOrder>>();
+  const returnByReversal = new Map<string, string>();
   async function verify(row: ReturnRequest): Promise<void> {
     if (
       !row.resolvedAt ||
@@ -61,23 +69,40 @@ export async function readReturnListRefunds(
       return;
     const listed = await fetchReturnShipments(session, row.id, SHIPMENT_PAGES);
     if (listed.kind !== 'OK' || listed.data.items.length !== 1) return;
-    const refund = await readReturnRefund(
+    const checked = await readVerifiedReversal(
       session,
       row.id,
       row,
       order.data,
       assessShipments(row, listed),
     );
-    if (!refund) return;
+    if (!checked || checked === 'UNVERIFIED') return;
+    const { outcome, settlementId } = checked.record;
+    if (outcome.status !== 'APPLIED') {
+      refunds.set(row.id, { status: outcome.status });
+      return;
+    }
+
+    // A single posting cannot verify two returns, even across batches.
+    const { grossMinor, reversalId } = outcome;
+    if (reversalId) {
+      const previous = returnByReversal.get(reversalId);
+      if (previous) {
+        refunds.set(previous, unverified);
+        return;
+      }
+      returnByReversal.set(reversalId, row.id);
+    }
     refunds.set(
       row.id,
-      refund.status === 'APPLIED'
+      BigInt(grossMinor) < checked.ceiling
         ? {
-            status: refund.status,
-            grossMinor: refund.grossMinor,
-            belowReceivedValue: BigInt(refund.grossMinor) < BigInt(refund.receivedValueMinor),
+            status: outcome.status,
+            grossMinor,
+            belowReceivedValue: true,
+            settlementHref: settlementReturnHref(session, settlementId, row.id),
           }
-        : { status: refund.status },
+        : { status: outcome.status, grossMinor, belowReceivedValue: false },
     );
   }
 
