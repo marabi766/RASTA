@@ -237,6 +237,7 @@ export interface ReversalReview {
   readonly evidence?: z.infer<typeof reviewEvidence>[];
   readonly priorEvidence?: z.infer<typeof reviewEvidence>[];
   readonly refreshRef?: string;
+  readonly receiptsHandle?: string;
 }
 
 export interface PurchaseComparison {
@@ -1532,6 +1533,33 @@ function purchaseLineDigest(lines: z.infer<typeof purchaseStatementLine>[]): str
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
+// Bind the points already displayed on the page without growing the signed
+// handle with the number of grants awarded to each order.
+function grantPointsDigest(points: number[]): string {
+  return createHash('sha256').update(JSON.stringify(points)).digest('hex');
+}
+
+function matchesReviewedGrants(
+  grants: number[],
+  lines: z.infer<typeof purchaseStatementLine>[],
+  filtered: boolean,
+): boolean {
+  // Filters may hide grants. Each visible grant still needs its own line,
+  // even when several grants have the same value.
+  if (!filtered && lines.length !== grants.length) return false;
+  const remaining = new Map<string, number>();
+  for (const { originalPoints } of lines) {
+    remaining.set(originalPoints, (remaining.get(originalPoints) ?? 0) + 1);
+  }
+  return grants.every((points) => {
+    const key = String(points);
+    const count = remaining.get(key);
+    if (!count) return false;
+    remaining.set(key, count - 1);
+    return true;
+  });
+}
+
 const purchaseStatementReads = {
   statement: {
     path: '/v1/rewards/me/purchase/statement',
@@ -1571,6 +1599,8 @@ export type PurchaseReceiptResult =
   | { kind: 'confirmed'; receiptRef: string; recheckRef: string }
   | { kind: 'more'; recheckRef: string }
   | HistoryReadFailure;
+export type PurchaseReceiptsResult =
+  { kind: 'batch'; receipts: (string | null)[]; recheckRef: string } | PurchaseReadFailure;
 
 function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   const owner = rewardOwner(session);
@@ -1679,6 +1709,25 @@ const purchaseReceiptLinks = refundLinks(
     }),
   ]),
 );
+
+const reviewedOrders = z
+  .array(
+    z.strictObject({
+      orderId: purchaseOrderId,
+      pointsDigest: purchaseEvidenceRef,
+      filtered: z.boolean(),
+      confirmed: z
+        .strictObject({
+          receiptRef: purchaseEvidenceRef,
+          lineDigest: purchaseEvidenceRef,
+        })
+        .optional(),
+    }),
+  )
+  .min(1)
+  .max(reviewBatchSize)
+  .refine((rows) => new Set(rows.map(({ orderId }) => orderId)).size === rows.length);
+const purchaseReceiptsLinks = refundLinks('reward-reviewed-purchase-receipts', reviewedOrders);
 
 const evaluationItem = z.union([
   z.strictObject({ grantId: grantCursor, reversal: purchaseReversal.optional() }),
@@ -2685,10 +2734,17 @@ export type PurchaseStatementsResult =
 export type PurchaseOutcomesResult =
   { kind: 'batch'; outcomes: PurchaseOutcomeRow[] } | PurchaseReadFailure;
 
+type PurchaseBatchRead<T> = {
+  path: string;
+  item: z.ZodType<T>;
+  fallback: string;
+  includeLineRefs?: true;
+};
+
 async function readHistoryBatch<T extends { orderId: string }>(
   session: WebSession,
   form: FormData,
-  { path, item, fallback }: { path: string; item: z.ZodType<T>; fallback: string },
+  request: PurchaseBatchRead<T>,
 ): Promise<{ kind: 'batch'; items: T[] } | PurchaseReadFailure> {
   const actor = historyActor(session, form, 'refreshRef');
   if (!actor) return { kind: 'forbidden' };
@@ -2707,12 +2763,19 @@ async function readHistoryBatch<T extends { orderId: string }>(
     pageId = target.pageId;
     orderIds.push(target.orderId);
   }
+  return readPurchaseBatch(session, orderIds, request);
+}
 
+async function readPurchaseBatch<T extends { orderId: string }>(
+  session: WebSession,
+  orderIds: string[],
+  { path, item, fallback, includeLineRefs }: PurchaseBatchRead<T>,
+): Promise<{ kind: 'batch'; items: T[] } | PurchaseReadFailure> {
   const reply = await writeThroughGateway(session, {
     method: 'POST',
     path,
     idempotency: 'NONE',
-    body: { orderIds },
+    body: { orderIds, ...(includeLineRefs && { includeLineRefs }) },
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
       // Check every association before stripping the private IDs for the browser.
@@ -2726,6 +2789,113 @@ async function readHistoryBatch<T extends { orderId: string }>(
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   return { kind: 'batch', items: reply.data.items };
+}
+
+export async function readPurchaseReceipts(
+  session: WebSession,
+  reference: string,
+  visibleGrants: unknown,
+): Promise<PurchaseReceiptsResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const orders = purchaseReceiptsLinks.read(session, owner.userId, reference)?.target;
+  if (!orders) return { kind: 'invalid' };
+  const grants = z
+    .array(z.array(positiveCount).min(1))
+    .length(orders.length)
+    .safeParse(visibleGrants);
+  if (
+    !grants.success ||
+    grants.data.some((points, index) => grantPointsDigest(points) !== orders[index]?.pointsDigest)
+  )
+    return { kind: 'invalid' };
+
+  const fallback = 'تطبیق رسیدهای کسر امتیاز خریدها انجام نشد.';
+  const result = await readPurchaseBatch(
+    session,
+    orders.map(({ orderId }) => orderId),
+    {
+      path: '/v1/rewards/me/purchase/compensation-receipts',
+      item: z.strictObject({ orderId: purchaseOrderId, receipt: purchaseReceipt.nullable() }),
+      fallback,
+    },
+  );
+  if (result.kind !== 'batch') return result;
+
+  // A missing receipt is not evidence that a previous confirmation has changed.
+  // Retain its identity across retries, without returning stale evidence to the page.
+  const seenReceipts = new Set<string>();
+  const seenLines = new Set<string>();
+  const confirmed: {
+    orderId: string;
+    lineDigest: string;
+    expected: z.infer<typeof confirmedOutcome>;
+  }[] = [];
+  for (const [index, { orderId, receipt }] of result.items.entries()) {
+    const order = orders[index];
+    if (!order) return { kind: 'unavailable' };
+    if (receipt) {
+      const { lines, ...summary } = receipt;
+      const identity = { receiptRef: receipt.receiptRef, lineDigest: purchaseLineDigest(lines) };
+      const visible = grants.data[index];
+      if (
+        !visible ||
+        !matchesReviewedGrants(visible, lines, order.filtered) ||
+        (order.confirmed && !isDeepStrictEqual(order.confirmed, identity))
+      )
+        return { kind: 'unavailable' };
+      for (const { lineRef } of lines) {
+        if (seenLines.has(lineRef)) return { kind: 'unavailable' };
+        seenLines.add(lineRef);
+      }
+      order.confirmed = identity;
+      confirmed.push({
+        orderId,
+        lineDigest: identity.lineDigest,
+        expected: { ...summary, eligible: true, grantCount: lines.length },
+      });
+    }
+    if (order.confirmed) {
+      if (seenReceipts.has(order.confirmed.receiptRef)) return { kind: 'unavailable' };
+      seenReceipts.add(order.confirmed.receiptRef);
+    }
+  }
+
+  // Only confirmed slots need corroboration. Preserve their order across both reads.
+  if (confirmed.length) {
+    const ids = confirmed.map(({ orderId }) => orderId);
+    const breakdowns = await readPurchaseBatch(session, ids, {
+      path: '/v1/rewards/me/purchase/breakdowns',
+      includeLineRefs: true,
+      item: z.strictObject({ orderId: purchaseOrderId, statement: purchaseBreakdown.nullable() }),
+      fallback,
+    });
+    if (breakdowns.kind !== 'batch') return breakdowns;
+    for (const [index, { statement }] of breakdowns.items.entries()) {
+      if (
+        statement?.netPoints !== '0' ||
+        purchaseLineDigest(statement.lines) !== confirmed[index]?.lineDigest
+      )
+        return { kind: 'unavailable' };
+    }
+    const outcomes = await readPurchaseBatch(session, ids, {
+      path: '/v1/rewards/me/purchase/outcomes/batch',
+      item: z.strictObject({ orderId: purchaseOrderId, outcome: confirmedOutcome.nullable() }),
+      fallback,
+    });
+    if (outcomes.kind !== 'batch') return outcomes;
+    if (
+      outcomes.items.some(
+        ({ outcome }, index) => !isDeepStrictEqual(outcome, confirmed[index]?.expected),
+      )
+    )
+      return { kind: 'unavailable' };
+  }
+  return {
+    kind: 'batch',
+    receipts: result.items.map(({ receipt }) => receipt?.receiptRef ?? null),
+    recheckRef: purchaseReceiptsLinks.issue(session, owner.userId.value, orders),
+  };
 }
 
 export async function refreshHistoryStatements(
@@ -3966,12 +4136,28 @@ export async function fetchMyRewards(
         reply.kind === 'CREATED'
           ? reply.data.items.map(({ reversal }) => reversal ?? 'UNAVAILABLE')
           : grantIds.map(() => 'UNAVAILABLE');
+      const receiptOwner = purchaseStatementOwner(session);
+      const orders = reviewedOrders.safeParse(
+        batch.map(({ grants }, index) => ({
+          orderId: rewards.find(({ id }) => id === grantIds[index])?.sourceReference,
+          pointsDigest: grantPointsDigest(grants.map(({ points }) => points)),
+          filtered: Boolean(selected || grantedFrom || grantedThrough),
+        })),
+      );
       reversalReview = {
         ...reversalReview,
         ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
         ...(start + batch.length < purchaseGroups.length && { next: sign(start + batch.length) }),
         evidence,
         refreshRef: signReview(session, reviewRefreshPurpose + reversalReview.token, evidence),
+        ...(receiptOwner &&
+          orders.success && {
+            receiptsHandle: purchaseReceiptsLinks.issue(
+              session,
+              receiptOwner.userId.value,
+              orders.data,
+            ),
+          }),
       };
     }
   }

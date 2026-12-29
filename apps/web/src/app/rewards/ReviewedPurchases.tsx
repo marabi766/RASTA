@@ -2,7 +2,7 @@
 
 import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
@@ -10,13 +10,16 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
 import { controlClassName } from '@/ui/form/Field';
 import {
+  submitPurchaseReceipts,
   submitPurchaseReversalDetails,
   submitPurchaseReversalLookup,
+  type PurchaseReceiptsActionResult,
   type PurchaseReversalDetailsActionResult as Details,
   type PurchaseReversalLookupActionResult as Lookup,
   type PurchaseReversalsActionResult,
 } from './actions';
 import { GrantFacts } from './GrantFacts';
+import { ReceiptConfirmation } from './PurchaseGrantDetails';
 import {
   PointTotals,
   readReversalReceipt,
@@ -411,10 +414,41 @@ export function PurchaseReversalLookup({
   );
 }
 
+export type ReviewedReceiptsRequest = {
+  csrf: string;
+  submission: string;
+  handle: string;
+  visibleGrants: number[][];
+};
+
+const ReviewedReceipts = createContext<readonly (string | null)[]>([]);
+const receiptMessages = {
+  loading: 'در حال تطبیق رسیدهای کسر امتیاز…',
+  invalid: 'اعتبار این درخواست پایان یافته است. خریدها را دوباره بررسی کنید.',
+  forbidden: 'دسترسی به رسیدهای این خریدها تأیید نشد. صفحه را دوباره باز کنید.',
+  unavailable: 'تطبیق رسیدهای این نوبت ممکن نشد. دوباره تلاش کنید.',
+};
+
+export function ReviewedPurchaseReceipt({ offset }: { offset: number }): React.JSX.Element | null {
+  // Use the original review position even when a reversal filter hides other rows.
+  const receipt = useContext(ReviewedReceipts)[offset];
+  if (receipt === undefined) return null;
+  return receipt === null ? (
+    <p className="mt-2 text-sm text-content-muted">برای این خرید رسید تأییدشده‌ای پیدا نشد.</p>
+  ) : (
+    <ReceiptConfirmation receiptRef={receipt}>
+      <p className="text-sm">
+        کسر کامل امتیازهای این خرید با ریز پاداش‌ها و نتیجهٔ خرید تطبیق داده شد.
+      </p>
+    </ReceiptConfirmation>
+  );
+}
+
 export function ReviewedPurchases({
   heading,
   context,
   refreshFields,
+  receipts,
   pageSummary,
   options,
   navigation,
@@ -423,6 +457,7 @@ export function ReviewedPurchases({
   heading: React.ReactNode;
   context: string;
   refreshFields: React.ReactNode;
+  receipts?: ReviewedReceiptsRequest;
   pageSummary: string;
   options: { label: string; indices: number[]; summary: string }[];
   navigation: React.ReactNode;
@@ -431,11 +466,67 @@ export function ReviewedPurchases({
   const [selected, setSelected] = useState<number | null>(null);
   const active = selected === null ? undefined : options[selected];
   const visible = active ? children.filter((_, index) => active.indices.includes(index)) : children;
+  const [result, setResult] = useState<PurchaseReceiptsActionResult | { kind: 'loading' }>();
+  const handle = useRef(receipts?.handle);
+  const busy = result?.kind === 'loading';
+  const blocked =
+    result?.kind === 'invalid' ||
+    result?.kind === 'forbidden' ||
+    (result?.kind === 'REFUSED' && result.reason !== 'SESSION_UNAVAILABLE');
+
+  async function checkReceipts(): Promise<void> {
+    if (!receipts || !handle.current || busy || blocked) return;
+    const form = new FormData();
+    form.set(CSRF_FIELD, receipts.csrf);
+    form.set(SUBMISSION_FIELD, receipts.submission);
+    form.set('receiptHandle', handle.current);
+    setResult({ kind: 'loading' });
+    try {
+      const response = await submitPurchaseReceipts(form, receipts.visibleGrants);
+      if (response.kind === 'batch') {
+        if (response.receipts.length !== receipts.visibleGrants.length) {
+          setResult({ kind: 'unavailable' });
+          return;
+        }
+        handle.current = response.recheckRef;
+      }
+      setResult(response);
+    } catch (error) {
+      unstable_rethrow(error);
+      setResult({ kind: 'unavailable' });
+    }
+  }
 
   return (
     <>
       <section className="mb-3 space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
         {heading}
+        {receipts && (
+          <div dir="rtl" className="space-y-2" aria-busy={busy}>
+            <Button
+              type="button"
+              tone="secondary"
+              className="min-h-11"
+              disabled={busy || blocked}
+              onClick={() => void checkReceipts()}
+            >
+              {result ? 'بررسی دوبارهٔ رسیدهای کسر امتیاز' : 'دریافت رسیدهای کسر امتیاز این نوبت'}
+            </Button>
+            <p className="text-content-muted">
+              رسیدهای آزمایشی همهٔ خریدهای این نوبت، حتی خریدهای پنهان‌شده با فیلتر، بررسی می‌شوند.
+              این بررسی امتیازی ثبت یا کسر نمی‌کند و اعتبار قابل‌خرج ایجاد نمی‌کند.
+            </p>
+            {result && (
+              <p role="status" aria-atomic="true">
+                {result.kind === 'batch'
+                  ? `برای ${points(result.receipts.filter(Boolean).length)} خرید از ${points(receipts.visibleGrants.length)} خرید این نوبت رسید تأییدشده پیدا شد.`
+                  : result.kind === 'REFUSED'
+                    ? SESSION_REFUSAL_MESSAGES[result.reason]
+                    : receiptMessages[result.kind]}
+              </p>
+            )}
+          </div>
+        )}
         {refreshFields && (
           <form
             method="get"
@@ -492,7 +583,9 @@ export function ReviewedPurchases({
         </p>
         {navigation}
       </section>
-      {visible.length > 0 && <ol className="space-y-3">{visible}</ol>}
+      <ReviewedReceipts.Provider value={result?.kind === 'batch' ? result.receipts : []}>
+        {visible.length > 0 && <ol className="space-y-3">{visible}</ol>}
+      </ReviewedReceipts.Provider>
     </>
   );
 }

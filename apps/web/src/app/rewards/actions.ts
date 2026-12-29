@@ -14,6 +14,7 @@ import {
   readPostedRefund,
   readPurchaseHistory,
   readPurchaseReceipt,
+  readPurchaseReceipts,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -41,6 +42,7 @@ import {
   type PurchaseLookupResult,
   type PurchaseOutcomesResult,
   type PurchaseReceiptResult,
+  type PurchaseReceiptsResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
@@ -164,16 +166,14 @@ export async function submitPurchaseDetails(form: FormData): Promise<PurchaseDet
 
 export type PurchaseReceiptActionResult =
   PurchaseReceiptResult | { kind: 'REFUSED'; reason: SessionRefusal };
+export type PurchaseReceiptsActionResult =
+  PurchaseReceiptsResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
 const reversalReferenceField = 'reversalId';
 const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, reversalReferenceField]);
 const receiptFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'receiptHandle']);
 
-export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseReceiptActionResult> {
-  const session = await currentSession();
-  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  const byReversal = form.has(reversalReferenceField);
+function receiptReference(form: FormData, byReversal: boolean): string | undefined {
   const fields = byReversal ? reversalFields : receiptFields;
   const references = form.getAll(byReversal ? reversalReferenceField : 'receiptHandle');
   if (
@@ -181,8 +181,30 @@ export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseRec
     typeof references[0] !== 'string' ||
     Array.from(form.keys()).some((field) => !fields.has(field))
   )
-    return { kind: 'invalid' };
-  return readPurchaseReceipt(session, byReversal ? { reversalId: references[0] } : references[0]);
+    return undefined;
+  return references[0];
+}
+
+export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseReceiptActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const byReversal = form.has(reversalReferenceField);
+  const reference = receiptReference(form, byReversal);
+  if (reference === undefined) return { kind: 'invalid' };
+  return readPurchaseReceipt(session, byReversal ? { reversalId: reference } : reference);
+}
+
+export async function submitPurchaseReceipts(
+  form: FormData,
+  visibleGrants: number[][],
+): Promise<PurchaseReceiptsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const reference = receiptReference(form, false);
+  if (reference === undefined) return { kind: 'invalid' };
+  return readPurchaseReceipts(session, reference, visibleGrants);
 }
 
 export type PurchaseEvaluationsActionResult =

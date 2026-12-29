@@ -23,6 +23,7 @@ import {
   submitPurchaseDetails,
   submitPurchaseEvaluations,
   submitPurchaseReceipt,
+  submitPurchaseReceipts,
   submitPurchaseReversalDetails,
   submitPurchaseReversalLookup,
   submitPurchaseReversalLookups,
@@ -700,6 +701,308 @@ describe('personal purchase compensation receipts', () => {
   function respond(value: Record<string, unknown>): void {
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...value }));
   }
+
+  describe('receipts for the current purchase review', () => {
+    const pending = 'ORD_' + '2'.repeat(26);
+    const last = 'ORD_' + '3'.repeat(26);
+    const orderIds = [orderId, pending, last];
+    const confirmed = { ...totals, status: 'COMPENSATED', receiptRef, lines: [firstLine] };
+    const missing = { orderId: pending, receipt: null };
+    const items = [{ orderId, receipt: confirmed }, missing, { orderId: last, receipt: null }];
+    const visible = orderIds.map(() => [5]);
+    const check = (
+      reference: string,
+      grants = visible,
+    ): ReturnType<typeof submitPurchaseReceipts> =>
+      submitPurchaseReceipts(formFor(reference), grants);
+
+    async function reviewHandle(ids = orderIds, range = {}): Promise<string> {
+      const rewards = ids.map((sourceReference, index) => ({
+        ...owner,
+        triggerEvent: 'ORDER_COMPLETED',
+        grantedAt: '2026-04-04T10:00:00.000Z',
+        id: 'RWD_' + String(ids.length - index).repeat(26),
+        points: 5,
+        sourceReference,
+        ruleId: 'private-rule-' + index,
+      }));
+      const page = {
+        balance: { ...owner, totalPoints: 7, lifetimeCreditMinor: '990001' },
+        rewards,
+        purchaseSummary: {
+          ...owner,
+          triggerEvent: 'ORDER_COMPLETED',
+          grossPoints: ids.length * 5,
+          orderCount: new Set(ids).size,
+          byRule: rewards.map(({ id, points }) => ({
+            ruleGrantId: id,
+            grossPoints: points,
+            grantCount: 1,
+          })),
+        },
+      };
+      gateway.mockResolvedValueOnce(Response.json(page));
+      const history = await fetchMyRewards(
+        member(),
+        undefined,
+        undefined,
+        'purchases',
+        undefined,
+        range,
+      );
+      if (history.kind !== 'OK' || !history.data.review) throw new Error('Missing review');
+      expect(history.data.review.receiptsHandle).toBeUndefined();
+      gateway.mockResolvedValueOnce(Response.json(page)).mockResolvedValueOnce(
+        Response.json({
+          ...owner,
+          items: rewards
+            .filter(({ sourceReference }, index) => ids.indexOf(sourceReference) === index)
+            .map(({ id }) => ({ grantId: id })),
+        }),
+      );
+      const reviewed = await fetchMyRewards(
+        member(),
+        undefined,
+        undefined,
+        'purchases',
+        undefined,
+        range,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        history.data.review.token,
+      );
+      if (reviewed.kind !== 'OK' || !reviewed.data.review?.receiptsHandle)
+        throw new Error('Missing receipt selection');
+      gateway.mockClear();
+      return reviewed.data.review.receiptsHandle;
+    }
+
+    it('matches confirmed and late offsets to their orders without exposing IDs or posting points', async () => {
+      const handle = await reviewHandle();
+      const other = { ...firstLine, lineRef: secondLine.lineRef };
+      respond({ items });
+      respond({ items: [{ orderId, statement: { ...totals, lines: [firstLine] } }] });
+      respond({ items: [{ orderId, outcome: compensatedOutcome }] });
+      const result = await check(handle);
+      if (result.kind !== 'batch') throw new Error(result.kind);
+      expect(result.receipts).toEqual([receiptRef, null, null]);
+      for (const value of [...orderIds, firstLine.lineRef, receiptRef, 'ORG-A', 'USR-A']) {
+        expect(handle).not.toContain(value);
+        expect(result.recheckRef).not.toContain(value);
+      }
+      const later = { ...confirmed, receiptRef: foreignRef, lines: [other] };
+      respond({ items: [items[0], missing, { orderId: last, receipt: later }] });
+      respond({
+        items: [
+          { orderId, statement: { ...totals, lines: [firstLine] } },
+          { orderId: last, statement: { ...totals, lines: [other] } },
+        ],
+      });
+      respond({
+        items: [
+          { orderId, outcome: compensatedOutcome },
+          { orderId: last, outcome: { ...compensatedOutcome, receiptRef: foreignRef } },
+        ],
+      });
+      await expect(check(result.recheckRef)).resolves.toEqual({
+        kind: 'batch',
+        receipts: [receiptRef, null, foreignRef],
+        recheckRef: expect.any(String),
+      });
+      expect(
+        gateway.mock.calls.map(([url, init]) => {
+          expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+          const headers = new Headers(init?.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+          expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+          expect(headers.has('idempotency-key')).toBe(false);
+          return [
+            String(url).replace('http://gateway.test:3000/v1/rewards/me/purchase/', ''),
+            JSON.parse(String(init?.body)),
+          ];
+        }),
+      ).toEqual(
+        [[orderId], [orderId, last]].flatMap((ids) => [
+          ['compensation-receipts', { orderIds }],
+          ['breakdowns', { orderIds: ids, includeLineRefs: true }],
+          ['outcomes/batch', { orderIds: ids }],
+        ]),
+      );
+    });
+
+    it('rejects duplicate, foreign, reordered, short or inconsistent evidence as a whole', async () => {
+      const handle = await reviewHandle();
+      const other = { ...firstLine, lineRef: secondLine.lineRef };
+      const invalidBatches = [
+        [items[0], missing, missing],
+        [items[0], missing, { orderId: 'ORD_' + '9'.repeat(26), receipt: null }],
+        [...items].reverse(),
+        items.slice(0, 2),
+        [items[0], { orderId: pending, receipt: confirmed }, items[2]],
+        [items[0], { orderId: pending, receipt: { ...confirmed, lines: [other] } }, items[2]],
+        [
+          items[0],
+          { orderId: pending, receipt: { ...confirmed, receiptRef: foreignRef } },
+          items[2],
+        ],
+        [{ orderId, receipt }, missing, items[2]],
+        [{ orderId, receipt: { ...confirmed, netPoints: '1' } }, missing, items[2]],
+      ];
+      for (const invalid of invalidBatches) {
+        respond({ items: invalid });
+        await expect(check(handle)).resolves.toEqual({ kind: 'unavailable' });
+      }
+      expect(gateway).toHaveBeenCalledTimes(invalidBatches.length);
+      respond({ items });
+      respond({
+        items: [
+          {
+            orderId,
+            statement: { ...totals, lines: [{ ...firstLine, lineRef: secondLine.lineRef }] },
+          },
+        ],
+      });
+      await expect(check(handle)).resolves.toEqual({ kind: 'unavailable' });
+      respond({ items });
+      respond({ items: [{ orderId, statement: { ...totals, lines: [firstLine] } }] });
+      respond({ items: [{ orderId, outcome: { ...compensatedOutcome, receiptRef: foreignRef } }] });
+      await expect(check(handle)).resolves.toEqual({ kind: 'unavailable' });
+    });
+
+    it('matches a date-filtered grant to the complete offset without rounding hidden points', async () => {
+      const handle = await reviewHandle([orderId], { grantedFrom: '2026-04-04' });
+      respond({ items: [{ orderId, receipt }] });
+      respond({ items: [{ orderId, statement }] });
+      respond({ items: [{ orderId, outcome }] });
+      await expect(check(handle, [[5]])).resolves.toMatchObject({
+        kind: 'batch',
+        receipts: [receiptRef],
+      });
+    });
+
+    it('requires a separate offset for each visible grant even when filters hide other awards', async () => {
+      const handle = await reviewHandle([orderId, orderId], { grantedFrom: '2026-04-04' });
+      const grants = [[5, 5]];
+      const totals = { originalPoints: '15', compensationPoints: '-15', netPoints: '0' };
+      const different = [
+        firstLine,
+        {
+          ...firstLine,
+          lineRef: secondLine.lineRef,
+          originalPoints: '4',
+          compensationPoints: '-4',
+        },
+        { ...firstLine, lineRef: 'e'.repeat(64), originalPoints: '6', compensationPoints: '-6' },
+      ];
+      respond({ items: [{ orderId, receipt: { ...confirmed, ...totals, lines: different } }] });
+      await expect(check(handle, grants)).resolves.toEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const lines = different.map(({ lineRef }) => ({ ...firstLine, lineRef }));
+      respond({ items: [{ orderId, receipt: { ...confirmed, ...totals, lines } }] });
+      respond({ items: [{ orderId, statement: { ...totals, lines } }] });
+      respond({
+        items: [{ orderId, outcome: { ...compensatedOutcome, ...totals, grantCount: 3 } }],
+      });
+      await expect(check(handle, grants)).resolves.toMatchObject({
+        kind: 'batch',
+        receipts: [receiptRef],
+      });
+    });
+
+    it('can recheck every confirmation in a full five-order review', async () => {
+      const ids = [...orderIds, 'ORD_' + '4'.repeat(26), 'ORD_' + '5'.repeat(26)];
+      const handle = await reviewHandle(ids);
+      const grants = ids.map(() => [5]);
+      const all = ids.map((orderId, index) => ({
+        orderId,
+        receipt: {
+          ...confirmed,
+          receiptRef: String(index).repeat(64),
+          lines: [{ ...firstLine, lineRef: String(index + 5).repeat(64) }],
+        },
+      }));
+      respond({ items: all });
+      respond({
+        items: all.map(({ orderId, receipt }) => ({
+          orderId,
+          statement: { ...totals, lines: receipt.lines },
+        })),
+      });
+      respond({
+        items: all.map(({ orderId, receipt }) => ({
+          orderId,
+          outcome: { ...compensatedOutcome, receiptRef: receipt.receiptRef },
+        })),
+      });
+      const result = await check(handle, grants);
+      if (result.kind !== 'batch') throw new Error(result.kind);
+      expect(result.receipts).toEqual(all.map(({ receipt }) => receipt.receiptRef));
+      respond({ items: ids.map((orderId) => ({ orderId, receipt: null })) });
+      await expect(check(result.recheckRef, grants)).resolves.toMatchObject({
+        kind: 'batch',
+        receipts: ids.map(() => null),
+      });
+    });
+
+    it('retries an outage and retains a prior confirmation across a missing snapshot', async () => {
+      const handle = await reviewHandle();
+      respond({ items });
+      respond({ items: [{ orderId, statement: { ...totals, lines: [firstLine] } }] });
+      respond({ items: [{ orderId, outcome: compensatedOutcome }] });
+      const first = await check(handle);
+      if (first.kind !== 'batch') throw new Error(first.kind);
+      gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      await expect(check(first.recheckRef)).resolves.toEqual({ kind: 'unavailable' });
+      respond({ items: orderIds.map((orderId) => ({ orderId, receipt: null })) });
+      const retry = await check(first.recheckRef);
+      if (retry.kind !== 'batch') throw new Error(retry.kind);
+      expect(retry.receipts).toEqual([null, null, null]);
+      respond({
+        items: [{ orderId, receipt: { ...confirmed, receiptRef: foreignRef } }, missing, items[2]],
+      });
+      await expect(check(retry.recheckRef)).resolves.toEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(6);
+    });
+
+    it('rechecks roles, tenant, login, CSRF, submission and selection before every read', async () => {
+      const handle = await reviewHandle();
+      for (const other of [member('ORG-B'), { ...member(), issuedAt: member().issuedAt + 1 }]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(other);
+        await expect(submitPurchaseReceipts(formFor(handle, other), visible)).resolves.toEqual({
+          kind: 'invalid',
+        });
+      }
+      const auditor = member('ORG-A', ['AUDITOR']);
+      jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+      await expect(submitPurchaseReceipts(formFor(handle, auditor), visible)).resolves.toEqual({
+        kind: 'forbidden',
+      });
+      for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+        const form = formFor(handle);
+        form.delete(field);
+        await expect(submitPurchaseReceipts(form, visible)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      for (const field of ['receiptHandle', 'orderId', 'reversalId']) {
+        const form = formFor(handle);
+        form.append(field, orderId);
+        await expect(submitPurchaseReceipts(form, visible)).resolves.toEqual({ kind: 'invalid' });
+      }
+      for (const grants of [[], [[0], [5], [5]], [[6], [5], [5]], [[5], [5], [5, 5]]]) {
+        await expect(check(handle, grants)).resolves.toEqual({ kind: 'invalid' });
+      }
+      await expect(check(handle + 'x')).resolves.toEqual({ kind: 'invalid' });
+      expect(gateway).not.toHaveBeenCalled();
+      gateway.mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      await expect(check(handle)).resolves.toEqual({ kind: 'unavailable' });
+      gateway.mockResolvedValueOnce(
+        Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+      );
+      await expect(check(handle)).resolves.toEqual({ kind: 'forbidden' });
+    });
+  });
 
   it('recovers a late offset from a reversal alone, then privately rechecks that settlement without posting', async () => {
     const form = reversalForm();

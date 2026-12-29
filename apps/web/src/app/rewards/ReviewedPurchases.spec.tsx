@@ -12,10 +12,12 @@ import {
   lookupPurchaseReversals,
   readPendingRefund,
   readPostedRefund,
+  readPurchaseReceipts,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
   type PurchaseEvaluationsResult,
+  type PurchaseReceiptsResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
@@ -47,6 +49,7 @@ jest.mock('@/server/rewards', () => ({
   lookupPurchaseReversals: jest.fn(),
   readPendingRefund: jest.fn(),
   readPostedRefund: jest.fn(),
+  readPurchaseReceipts: jest.fn(),
   readUnpostedRefund: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -1413,6 +1416,124 @@ function select(name: string, numbers: string[], summary: string): void {
   );
   expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
 }
+
+describe('reviewed purchase receipts', () => {
+  const original = process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+  const lookup = jest.mocked(readPurchaseReceipts);
+  const review = { ...first, receiptsHandle: 'private-selection' };
+  const receipt = 'a'.repeat(64);
+  const confirmed = {
+    kind: 'batch' as const,
+    receipts: [null, null, receipt, null, null],
+    recheckRef: 'private-recheck',
+  };
+  const start = 'دریافت رسیدهای کسر امتیاز این نوبت';
+  const retry = 'بررسی دوبارهٔ رسیدهای کسر امتیاز';
+  const missing = 'برای این خرید رسید تأییدشده‌ای پیدا نشد.';
+  const button = (name: string): HTMLElement => screen.getByRole('button', { name });
+
+  beforeEach(() => {
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    lookup.mockReset();
+  });
+  afterEach(() => {
+    if (original === undefined) delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+    else process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = original;
+  });
+
+  it('keeps receipt positions across filters and clears stale evidence on outage or role loss', async () => {
+    lookup
+      .mockResolvedValueOnce(confirmed)
+      .mockRejectedValueOnce(new Error('private upstream failure'))
+      .mockResolvedValueOnce(confirmed)
+      .mockResolvedValueOnce({ kind: 'forbidden' });
+    const { container } = render(await page(review));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(button(start)).toHaveAttribute('type', 'button');
+    expect(screen.getByText(/اعتبار قابل‌خرج ایجاد نمی‌کند/)).toBeVisible();
+    select('برگشت ثبت‌شده (۲)', ['۲', '۳'], '۲ خرید متمایز در فهرست فعلی، ۵۰ امتیاز ناخالص');
+    fireEvent.click(button(start));
+    expect(await screen.findByText(receipt)).toHaveAttribute('dir', 'ltr');
+    expect(screen.getByText(missing).closest('li')).toHaveTextContent('جمع امتیازهای خرید ۲');
+    expect(screen.getByText(receipt).closest('li')).toHaveTextContent('جمع امتیازهای خرید ۳');
+    select(all, ['۱', '۲', '۳', '۴', '۵', '۶'], '۶ خرید متمایز در فهرست فعلی، ۲۱۵ امتیاز ناخالص');
+    expect(screen.getAllByText(missing)).toHaveLength(4);
+    expect(screen.getByText(/برای ۱ خرید از ۵ خرید/)).toBeVisible();
+    expect(container.innerHTML).not.toContain('private-');
+    fireEvent.click(button(retry));
+    expect(await screen.findByText(/تطبیق رسیدهای این نوبت ممکن نشد/)).toBeVisible();
+    expect(screen.queryByText(receipt)).toBeNull();
+    expect(container).not.toHaveTextContent('private upstream failure');
+    fireEvent.click(button(retry));
+    expect(await screen.findByText(receipt)).toBeVisible();
+    fireEvent.click(button(retry));
+    expect(await screen.findByText(/دسترسی به رسیدهای این خریدها تأیید نشد/)).toBeVisible();
+    expect(button(retry)).toBeDisabled();
+    expect(screen.queryByText(receipt)).toBeNull();
+    expect(screen.queryByText(missing)).toBeNull();
+    const visible = [[10, 5], [20], [30], [40], [50]];
+    expect(lookup.mock.calls).toEqual([
+      [session, review.receiptsHandle, visible],
+      [session, confirmed.recheckRef, visible],
+      [session, confirmed.recheckRef, visible],
+      [session, confirmed.recheckRef, visible],
+    ]);
+  });
+
+  it('ignores a late response from the previous review and uses the next batch offset', async () => {
+    let finish!: (value: PurchaseReceiptsResult) => void;
+    lookup.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(await page(review));
+    await act(async () => {
+      fireEvent.click(button(start));
+    });
+    expect(button(retry)).toBeDisabled();
+    rerender(
+      await page({
+        token: 'last',
+        start: 5,
+        size: 1,
+        evidence: ['UNAVAILABLE'],
+        receiptsHandle: 'new-selection',
+      }),
+    );
+    await act(async () => {
+      finish(confirmed);
+    });
+    expect(screen.queryByText(receipt)).toBeNull();
+    lookup.mockResolvedValueOnce({ ...confirmed, receipts: [receipt] });
+    fireEvent.click(button(start));
+    expect((await screen.findByText(receipt)).closest('li')).toHaveTextContent(
+      'جمع امتیازهای خرید ۶',
+    );
+    expect(lookup).toHaveBeenLastCalledWith(session, 'new-selection', [[60]]);
+  });
+
+  it('requires an enabled fixture and a reviewed selection, and stops on sign-out', async () => {
+    const { rerender } = render(await page(first));
+    expect(screen.queryByRole('button', { name: start })).toBeNull();
+    delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+    rerender(await page(review));
+    expect(screen.queryByRole('button', { name: start })).toBeNull();
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    rerender(await page(review));
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest
+      .mocked(missingSessionReason)
+      .mockResolvedValueOnce('SESSION_UNAVAILABLE')
+      .mockResolvedValueOnce('NO_SESSION');
+    fireEvent.click(button(start));
+    await screen.findByText(/نشست شما همین حالا در دسترس نیست/);
+    fireEvent.click(button(retry));
+    await screen.findByText(/نشست شما پایان یافته است/);
+    expect(button(retry)).toBeDisabled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
 
 it('refreshes the original batch with one current context even when a local filter hides rows', async () => {
   const refreshRef = 'opaque-test';
