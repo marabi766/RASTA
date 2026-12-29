@@ -8,6 +8,7 @@ import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { actor, buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
 import { responseSchemaOf, validateBody } from './openapi-body';
+import { exerciseCompetitiveRoutes } from './openapi-competition';
 import { kekEnvironment, stubIssuerMembership } from './rfq-helpers';
 import { startSupplierStub, type SupplierStub } from './supplier-stub';
 
@@ -86,6 +87,16 @@ describe('the published OpenAPI contract (real application)', () => {
       );
   };
 
+  it('enforces array limits and still checks the individual items', () => {
+    const page = { type: 'array', minItems: 1, maxItems: 2, items: { type: 'string' } };
+    expect(validateBody(document, page, [])).toContain('$: fewer than 1 items');
+    expect(validateBody(document, page, ['first', 'second'])).toStrictEqual([]);
+    expect(validateBody(document, page, ['first', 'second', false])).toStrictEqual([
+      '$: more than 2 items',
+      '$[2]: not a string',
+    ]);
+  });
+
   it('is exactly the committed document', () => {
     const committedPath = join(
       __dirname,
@@ -124,6 +135,16 @@ describe('the published OpenAPI contract (real application)', () => {
         problems.push(`${at}: ${problem}`);
       }
       return response;
+    };
+
+    // A read proves the same durable receipt under a distinct operation and fresh credential.
+    const expectRecovered = (read: request.Response, write: request.Response) => {
+      expect(write.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
+      expect(read.body).toStrictEqual({
+        ...write.body,
+        receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      expect(read.body.receiptTag).not.toBe(write.body.receiptTag);
     };
 
     const SUBMIT = '/v1/demand-requests';
@@ -402,6 +423,12 @@ describe('the published OpenAPI contract (real application)', () => {
     ).body.id as string;
     supplier.set(down!, 'DOWN');
     supplier.set(slow!, 'SLOW');
+    // The missing RFQ is hidden before a replay is considered. Reuse a key on
+    // a second *visible* RFQ for a genuine conflict, without closing either again.
+    const conflict = documentedAs('POST', CLOSE, await issuer.closeRfq(quotedRfq, closeKey));
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+
     const quotationPath = `${RFQS}/${quotedRfq}/quotations/mine`;
     const readAs = (organizationId: string, roles = ['SUPPLIER']) =>
       anonymous()
@@ -441,8 +468,19 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('PUT', QUOTATION_PATH, await putAs(down!, quotation()));
     documentedAs('PUT', QUOTATION_PATH, await putAs(slow!, quotation()));
     const submitted = documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
-    expect((await readAs(quoting!)).body).toEqual(submitted.body);
-    expect((await readAs(quoting!, ['FLEET_MANAGER'])).status).toBe(403);
+    expectRecovered(documentedAs('GET', QUOTATION_PATH, await readAs(quoting!)), submitted);
+    // A missing supplier grant is visible only to the buyer of this RFQ. Even an
+    // invited organization must not learn of a private receipt without that role.
+    expect(documentedAs('GET', QUOTATION_PATH, await readAs(a, ['FLEET_MANAGER'])).status).toBe(
+      403,
+    );
+    const concealed = documentedAs(
+      'GET',
+      QUOTATION_PATH,
+      await readAs(quoting!, ['FLEET_MANAGER']),
+    );
+    expect(concealed.status).toBe(404);
+    expect(concealed.text).not.toContain(submitted.body.receiptTag);
     expect((await readAs(supplier.organization())).status).toBe(404);
     documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
 
@@ -493,11 +531,12 @@ describe('the published OpenAPI contract (real application)', () => {
     }
     const recovered = documentedAs('GET', QUOTATION_PATH, await readAs(quoting!));
     expect(recovered.status).toBe(200);
-    expect(recovered.body).toEqual(withdrawn.body);
+    expectRecovered(recovered, withdrawn);
     expect(recovered.headers['cache-control']).toContain('no-store');
     expect((await readAs(down!)).status).toBe(204);
     clock.set(null);
 
+    await exerciseCompetitiveRoutes(documentedAs);
     expect(problems).toEqual([]);
     // The verified pending detail is validated with its frozen RFQ in approver-inbox-flow.int-spec.ts.
     const documented = Object.entries(document.paths ?? {}).flatMap(([path, item]) =>

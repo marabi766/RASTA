@@ -19,6 +19,8 @@ const KNOWN = new Set([
   'required',
   'additionalProperties',
   'items',
+  'minItems',
+  'maxItems',
   'enum',
   'const',
   'format',
@@ -129,6 +131,12 @@ function check(
       if (!Array.isArray(value)) {
         problems.push(`${at}: not an array`);
         return;
+      }
+      if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+        problems.push(`${at}: fewer than ${schema.minItems} items`);
+      }
+      if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
+        problems.push(`${at}: more than ${schema.maxItems} items`);
       }
       value.forEach((item, index) =>
         check(document, (schema.items ?? {}) as Schema, item, `${at}[${index}]`, problems),

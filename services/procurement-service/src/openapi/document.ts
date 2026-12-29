@@ -511,7 +511,11 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
           };
           continue;
         }
-        // 503 and 504 are a command's that asks another service first.
+        // Opening checks identity and audit evidence. Finalizing evaluation
+        // checks identity and local evidence. Both treat an unverified result
+        // as unavailable (503); neither requests supplier standing (504).
+        if (status === '504' && (key === OPEN_ENDPOINT || key === EVALUATE_ENDPOINT)) continue;
+        // Commands consulting another service can fail before the first write.
         if ((status === '503' || status === '504') && !UPSTREAM_COMMANDS.has(key)) continue;
         // 422 is a business rule's: a command with no closed refusal reason has none to answer
         // (recording a setting: its bounds are 400, a stale version 409).
@@ -557,11 +561,18 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
  * repository config applies exactly as `pnpm format:check` sees it.
  */
 export function formatDocument(document: OpenAPIObject, filePath: string): string {
+  // Nest discovers static and profile-dependent controllers in different orders.
+  // Keep every operation and its schema byte-for-byte comparable in both builds.
+  const paths = Object.fromEntries(
+    Object.keys(document.paths)
+      .sort()
+      .map((path) => [path, document.paths[path]]),
+  );
   const cli = require.resolve('prettier/bin/prettier.cjs');
   const result = spawnSync(
     process.execPath,
     [cli, '--parser', 'json', '--stdin-filepath', filePath],
-    { input: JSON.stringify(document, null, 2), encoding: 'utf8' },
+    { input: JSON.stringify({ ...document, paths }, null, 2), encoding: 'utf8' },
   );
   if (result.status !== 0) {
     throw new Error(`prettier failed to format the OpenAPI document: ${result.stderr}`);

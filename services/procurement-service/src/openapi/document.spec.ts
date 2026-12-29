@@ -48,6 +48,22 @@ describe('the committed OpenAPI document', () => {
     expect(field.safeParse('   ').success).toBe(false);
   });
 
+  it('distinguishes verification unavailability from a supplier standing timeout', () => {
+    const { paths } = buildProcurementOpenApiDocument(app);
+    for (const suffix of [
+      'open-quotations',
+      'evaluate',
+      'evaluations',
+      'purchase-order/approval-preview',
+    ]) {
+      const responses = paths['/v1/rfqs/{id}/' + suffix]!.post!.responses;
+      expect(responses['503']).toBeDefined();
+      expect(Object.hasOwn(responses, '504')).toBe(
+        suffix === 'evaluations' || suffix === 'purchase-order/approval-preview',
+      );
+    }
+  });
+
   it('publishes strict qualification, score and recusal commands and receipts', () => {
     const operation =
       buildProcurementOpenApiDocument(app).paths['/v1/rfqs/{id}/evaluations']!.post!;

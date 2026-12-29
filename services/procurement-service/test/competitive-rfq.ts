@@ -46,9 +46,24 @@ export function startCompetitiveRfqApi(): Promise<RfqHarness> {
   });
 }
 
+interface Stage {
+  organizationId: string;
+  id: string;
+  version: number;
+  bid: QuotationSubmittedPayload;
+}
+
+interface ContractChecks {
+  response(response: request.Response): void;
+  sealed(stage: Stage): Promise<void>;
+  confirm(stage: Stage, send: () => Promise<request.Response>): Promise<request.Response>;
+  scoring(stage: Stage): Promise<void>;
+}
+
 export async function competitiveRfq(
   h: RfqHarness,
   suppliers: string[],
+  checks?: ContractChecks,
 ): Promise<{
   organizationId: string;
   id: string;
@@ -193,7 +208,10 @@ export async function competitiveRfq(
   // PostgreSQL independently enforces the closing time.
   while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
   const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
+  const stage = { organizationId, id, version: closed.version, bid: rival };
+  await checks?.sealed(stage);
   const proposal = await first.openQuotations(id, { expectedVersion: closed.version }).expect(202);
+  checks?.response(proposal);
   const confirmation = { expectedVersion: closed.version, proposal: proposal.body };
   const self = await first.openQuotations(id, confirmation).expect(403);
   const sealed = await first
@@ -211,18 +229,23 @@ export async function competitiveRfq(
     [early.body, proposal.body, self.body, sealed.body],
     [...suppliers, original.quotationId, rival.quotationId, ...confidential],
   );
-  await h
-    .admin(organizationId, 'U2')
-    .openQuotations(id, confirmation)
-    .expect(200, {
-      rfqId: id,
-      status: 'EVALUATING',
-      version: closed.version + 1,
-    });
+  const confirm = async () =>
+    h
+      .admin(organizationId, 'U2')
+      .openQuotations(id, confirmation)
+      .expect(200, {
+        rfqId: id,
+        status: 'EVALUATING',
+        version: closed.version + 1,
+      });
+  const confirmed = checks ? await checks.confirm(stage, confirm) : await confirm();
+  checks?.response(confirmed);
   const opened = await first
     .quotations(id)
     .expect('Cache-Control', 'private, no-store')
     .expect(200);
+  checks?.response(sealed);
+  checks?.response(opened);
   const reviewed = quotationListSchema.parse(opened.body);
   expect(reviewed).toMatchObject({ rfqId: id, opened: true, count: 2 });
   expect(reviewed.items).toHaveLength(2);
@@ -240,11 +263,13 @@ export async function competitiveRfq(
   }
   const evaluatorToken = actor(organizationId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U3' });
   const evaluator = client(api, evaluatorToken);
+  await checks?.scoring({ ...stage, version: closed.version + 1 });
   for (const { quotationId } of submitted) {
-    await evaluator
+    const qualified = await evaluator
       .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
       .expect(201);
-    await evaluator
+    checks?.response(qualified);
+    const scored = await evaluator
       .recordEvaluation(id, {
         kind: 'SCORE',
         quotationId,
@@ -252,17 +277,18 @@ export async function competitiveRfq(
         scoreScaled: quotationId === revised.quotationId ? 100 : 50,
       })
       .expect(201);
+    checks?.response(scored);
   }
-  const evaluated = rfqViewSchema.parse(
-    (await evaluator.evaluate(id, { expectedVersion: closed.version + 1 }).expect(200)).body,
-  );
+  const final = await evaluator.evaluate(id, { expectedVersion: closed.version + 1 }).expect(200);
+  checks?.response(final);
+  const evaluated = rfqViewSchema.parse(final.body);
   expect(evaluated).toMatchObject({
     id,
     aggregationId: aggregation.id,
     status: 'EVALUATED',
     totalQuantity: MIN_QUANTITY,
   });
-  await evaluator
+  const matrix = await evaluator
     .evaluation(id)
     .expect('Cache-Control', 'private, no-store')
     .expect(200, {
@@ -275,6 +301,7 @@ export async function competitiveRfq(
         { quotationId: rival.quotationId, totalScaled: '500000', rank: 2, tied: false },
       ],
     });
+  checks?.response(matrix);
   return {
     organizationId,
     id,
