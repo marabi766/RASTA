@@ -12289,6 +12289,7 @@ describe('saved new-sale simulation in policy history', () => {
 
   const recentChoice = { name: /مقایسهٔ انتخاب رسید شمارهٔ ۱ / };
   const olderChoice = { name: /مقایسهٔ انتخاب رسید شمارهٔ ۲ / };
+  const bothChoice = { name: /^مقایسهٔ هر دو رسید با پیشنهادهای تازه$/ };
   const changedOffer = { ...offer, premiumMinor: '510001', deductibleMinor: '35001' };
   const currentOffers = {
     kind: 'COMPARISON',
@@ -12328,6 +12329,7 @@ describe('saved new-sale simulation in policy history', () => {
     const view = render(refreshed(preview.offers.sampleB));
     await compareSaved();
     const verified = missing === 'recent' ? olderChoice : recentChoice;
+    expect(history().queryByRole('button', bothChoice)).toBeNull();
     expect(history().getByRole('button', verified)).toHaveTextContent(
       missing === 'recent' ? samples.sampleA : samples.sampleB,
     );
@@ -12442,7 +12444,10 @@ describe('saved new-sale simulation in policy history', () => {
     await openPartialSale('recent');
     const choice = history().getByRole('button', olderChoice);
     sessionStorage.setItem(saved, JSON.stringify(['older-reference']));
-    fireEvent.click(choice);
+    await act(async () => {
+      fireEvent.click(choice);
+    });
+    expect(history().queryByRole('button', olderChoice)).toBeNull();
     expect(refreshOffers).not.toHaveBeenCalled();
     expect(action).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole('region', previousComparison)).toBeNull();
@@ -12469,14 +12474,14 @@ describe('saved new-sale simulation in policy history', () => {
     expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
   });
 
-  it('reopens the first sale at fresh prices and requires a separate review and explicit simulation confirmation', async () => {
+  async function confirmFreshSale(choice: typeof recentChoice): Promise<void> {
     const view = await openSaleComparison();
     const original = history().getByRole('table', savedComparison).textContent;
     refreshOffers.mockResolvedValueOnce(currentOffers);
     action
       .mockResolvedValueOnce({ ...freshSecond, offer: changedOffer })
       .mockResolvedValueOnce({ ...receipt, offer: changedOffer });
-    fireEvent.click(history().getByRole('button', recentChoice));
+    fireEvent.click(history().getByRole('button', choice));
     const select = await screen.findByRole('button', selectFreshSecond);
     expect(
       refreshOffers.mock.calls.map(([asset, policy, key, form]) => [asset, policy, key, ...form]),
@@ -12485,6 +12490,18 @@ describe('saved new-sale simulation in policy history', () => {
     expect(prior).toHaveFocus();
     expect(prior).toHaveTextContent('انتخاب رسید شمارهٔ ۱');
     expect(prior).toHaveTextContent('مبالغ پیشنهاد تازه با رسید تفاوت دارند');
+    if (choice === bothChoice) {
+      const recent = within(prior).getByRole('group', { name: 'انتخاب رسید شمارهٔ ۱' });
+      const older = within(prior).getByRole('group', { name: 'انتخاب رسید شمارهٔ ۲' });
+      expect(recent).toHaveTextContent(formatJalaliDateTime(coverageWindow.validFrom));
+      expect(within(recent).getByRole('table')).toBeVisible();
+      expect(older).toHaveTextContent(formatJalaliDateTime(earlierWindow.validFrom));
+      expect(older).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expect(older).toHaveTextContent(formatMoney(offer.premiumMinor));
+      expect(older).toHaveTextContent('مبالغ این دو پوشش را نمی‌توان مستقیم مقایسه کرد');
+      expect(within(older).queryByRole('table')).toBeNull();
+      expect(within(prior).getByText(/پوشش تازهٔ پیشنهادی/)).toBeVisible();
+    }
     expect(
       within(prior)
         .getAllByRole('cell')
@@ -12527,6 +12544,131 @@ describe('saved new-sale simulation in policy history', () => {
       [saved]: JSON.stringify([freshSecond.recoveryReference, reference, 'older-reference']),
     });
     expect(screen.queryByRole('button', confirm)).toBeNull();
+  }
+
+  it('reopens the first sale at fresh prices and requires a separate review and explicit simulation confirmation', () =>
+    confirmFreshSale(recentChoice));
+
+  it('compares both receipts with one fresh quote, then requires selection, review and confirmation', () =>
+    confirmFreshSale(bothChoice));
+
+  it('keeps both baselines through expiry and a failed refresh, discarding the old selection and tokens', async () => {
+    const view = await openSaleComparison();
+    refreshOffers
+      .mockResolvedValueOnce(currentOffers)
+      .mockRejectedValueOnce(new Error('private-error'))
+      .mockResolvedValueOnce({
+        ...currentOffers,
+        tokens: { sampleA: 'replacement-a', sampleB: 'replacement-b' },
+      });
+    action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce({
+      ...freshSecond,
+      sample: 'sampleA',
+      offer,
+      confirmation: 'fresh-a',
+    });
+    fireEvent.click(history().getByRole('button', bothChoice));
+    fireEvent.click(await screen.findByRole('button', selectFreshSecond));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeVisible();
+    expect([...reviewCall(3)[3]]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [BASELINE_FIELD, currentOffers.tokens.sampleB],
+    ]);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+    const prior = screen.getByRole('region', previousComparison);
+    expect(prior).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+    expect(prior).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(prior).not.toHaveTextContent(formatMoney(changedOffer.premiumMinor));
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(view.container.innerHTML).not.toMatch(/private-error|current-b|baseline-a|baseline-b/);
+    expect(action).toHaveBeenCalledTimes(4);
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    const chooseFirst = await screen.findByRole('button', {
+      name: 'انتخاب پیشنهاد تازهٔ ' + samples.sampleA + ' برای بررسی',
+    });
+    const retried = within(screen.getByRole('region', previousComparison));
+    expect(retried.getByRole('group', { name: 'انتخاب رسید شمارهٔ ۱' })).toHaveTextContent(
+      formatMoney(receipt.offer.premiumMinor),
+    );
+    expect(retried.getByRole('group', { name: 'انتخاب رسید شمارهٔ ۲' })).toHaveTextContent(
+      formatMoney(olderReceipt.offer.premiumMinor),
+    );
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(chooseFirst);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect([...reviewCall(4)[3]]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [BASELINE_FIELD, 'replacement-a'],
+    ]);
+    expect(refreshOffers).toHaveBeenCalledTimes(3);
+    expect(action).toHaveBeenCalledTimes(5);
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+  });
+
+  it('offers one fresh choice for two receipts from the same insurer', async () => {
+    sessionStorage.setItem(saved, twoReferences);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({ ...olderReceipt, sample: 'sampleB', window: coverageWindow });
+    refreshOffers.mockResolvedValueOnce(currentOffers);
+    render(refreshed(preview.offers.sampleB));
+    await compareSaved();
+    fireEvent.click(await history().findByRole('button', bothChoice));
+    expect(await screen.findByRole('button', selectFreshSecond)).toBeEnabled();
+    const prior = within(screen.getByRole('region', previousComparison));
+    expect(prior.getAllByRole('table')).toHaveLength(2);
+    expect(prior.getAllByRole('button')).toHaveLength(1);
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(refreshOffers).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps both receipts when a repriced offer leads to fresh alternative terms', async () => {
+    await openSaleComparison();
+    refreshOffers.mockResolvedValueOnce(currentOffers).mockResolvedValueOnce(currentOffers);
+    action.mockResolvedValueOnce({
+      kind: 'CHANGED',
+      restartToken: 'changed-b',
+      repricing: { sample: 'sampleB', original: changedOffer, fresh: receipt.offer },
+    });
+    fireEvent.click(history().getByRole('button', bothChoice));
+    fireEvent.click(await screen.findByRole('button', selectFreshSecond));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'دریافت شرایط تازهٔ پیشنهاد جایگزین ' + samples.sampleA,
+      }),
+    );
+    expect(await screen.findByRole('button', selectFreshSecond)).toBeEnabled();
+    const prior = screen.getByRole('region', previousComparison);
+    expect(prior).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+    expect(prior).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(within(prior).getAllByRole('button')).toHaveLength(2);
+    expect(screen.queryByText(/بررسی پیشنهاد تازهٔ .* در دسترس نیست/)).toBeNull();
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(4);
+    expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+  });
+
+  it('rejects a reordered receipt list before reading fresh terms for both', async () => {
+    await openSaleComparison();
+    const compare = history().getByRole('button', bothChoice);
+    sessionStorage.setItem(saved, JSON.stringify(['older-reference', reference]));
+    await act(async () => {
+      fireEvent.click(compare);
+    });
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(screen.queryByRole('table', savedComparison)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
   });
 
   it('retries the older sale without old tokens and lets the buyer review an alternative after withdrawal', async () => {
@@ -12650,7 +12792,10 @@ describe('saved new-sale simulation in policy history', () => {
     expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
     const link = history().getByRole('link', olderChoice);
     sessionStorage.setItem(saved, reference);
-    expect(fireEvent.click(link)).toBe(false);
+    await act(async () => {
+      expect(fireEvent.click(link)).toBe(false);
+    });
+    expect(history().queryByRole('table', savedComparison)).toBeNull();
     expect({ ...sessionStorage }).toEqual({ [saved]: reference });
   });
 
@@ -12664,22 +12809,31 @@ describe('saved new-sale simulation in policy history', () => {
       window.history.replaceState(null, '', originalUrl);
     });
 
-    it('discards the verified pair if saved receipt numbers change before choosing', async () => {
-      sessionStorage.setItem(saved, twoReferences);
-      action
-        .mockResolvedValueOnce(receipt)
-        .mockResolvedValueOnce(receipt)
-        .mockResolvedValueOnce(olderReceipt);
-      render(page());
-      await compareSaved();
-      expect(await history().findByRole('link', olderChoice)).toBeVisible();
-      sessionStorage.setItem(saved, JSON.stringify([older, reference]));
-      await act(async () => {
-        window.dispatchEvent(new Event('pageshow'));
-      });
-      expect(history().queryByRole('link', olderChoice)).toBeNull();
-      expect(history().queryByRole('link', recentChoice)).toBeNull();
-    });
+    it.each(['pageshow', 'click'])(
+      'discards the verified pair if saved receipt numbers change before choosing (%s)',
+      async (trigger) => {
+        sessionStorage.setItem(saved, twoReferences);
+        action
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(olderReceipt);
+        render(page());
+        await compareSaved();
+        expect(await history().findByRole('link', olderChoice)).toBeVisible();
+        const both = history().getByRole('link', bothChoice);
+        const reordered = JSON.stringify([older, reference]);
+        sessionStorage.setItem(saved, reordered);
+        await act(async () => {
+          if (trigger === 'click') expect(fireEvent.click(both)).toBe(false);
+          else window.dispatchEvent(new Event('pageshow'));
+        });
+        expect(history().queryByRole('link', olderChoice)).toBeNull();
+        expect(history().queryByRole('link', recentChoice)).toBeNull();
+        expect(history().queryByRole('link', bothChoice)).toBeNull();
+        expect(history().queryByRole('table', savedComparison)).toBeNull();
+        expect({ ...sessionStorage }).toEqual({ [saved]: reordered });
+      },
+    );
 
     function openHistory(
       ...results: (typeof receipt | typeof olderReceipt)[]
@@ -12731,6 +12885,7 @@ describe('saved new-sale simulation in policy history', () => {
           href: url.pathname + url.search + url.hash,
           references,
           positions,
+          ...(linkName === bothChoice && { both: true }),
         }),
       });
       expect(localStorage).toHaveLength(0);
@@ -12747,7 +12902,7 @@ describe('saved new-sale simulation in policy history', () => {
         linkName,
         twoReferences,
         [reference, older],
-        linkName === recentChoice ? [0, 1] : [1, 0],
+        linkName === olderChoice ? [1, 0] : [0, 1],
       );
     }
 
@@ -12906,6 +13061,26 @@ describe('saved new-sale simulation in policy history', () => {
       },
     );
 
+    it('rechecks both saved terms once on reopening and uses the verified amounts and dates', async () => {
+      await choose(bothChoice);
+      for (const result of [receipt, { ...olderReceipt, window: coverageWindow }]) {
+        csrf.mockReturnValueOnce({ ok: true });
+        check.mockResolvedValueOnce(result);
+      }
+      const view = render(refreshed(changedOffer));
+      const prior = await screen.findByRole('region', previousComparison);
+      expectStatusOnly(reference, older);
+      expect(within(prior).getAllByRole('table')).toHaveLength(2);
+      expect(within(prior).getByRole('group', { name: 'انتخاب رسید شمارهٔ ۲' })).toHaveTextContent(
+        formatMoney('9223372036854275807') + ' کاهش',
+      );
+      expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+      view.unmount();
+      render(refreshed(changedOffer));
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expectStatusOnly(reference, older);
+    });
+
     it.each([
       [recentChoice, '۱', reference, older, receipt, olderReceipt],
       [olderChoice, '۲', older, reference, olderReceipt, receipt],
@@ -12995,18 +13170,23 @@ describe('saved new-sale simulation in policy history', () => {
       expectStatusOnly(older);
     });
 
-    it('drops the first status if the other receipt is refused', async () => {
-      await choose();
-      csrf.mockReturnValueOnce({ ok: true }).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
-      check.mockResolvedValueOnce(olderReceipt);
-      render(refreshed(changedOffer));
-      expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
-      expect(screen.queryByRole('region', previousComparison)).toBeNull();
-      expect(document.body).not.toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
-      expect(check).toHaveBeenCalledTimes(4);
-      expect(action).toHaveBeenCalledTimes(5);
-      expect(screen.queryByRole('button', confirm)).toBeNull();
-    });
+    it.each([olderChoice, bothChoice])(
+      'drops the first status if the other receipt is refused (%o)',
+      async (choice) => {
+        await choose(choice);
+        csrf
+          .mockReturnValueOnce({ ok: true })
+          .mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+        check.mockResolvedValueOnce(olderReceipt);
+        render(refreshed(changedOffer));
+        expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(document.body).not.toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+        expect(check).toHaveBeenCalledTimes(4);
+        expect(action).toHaveBeenCalledTimes(5);
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+      },
+    );
   });
 
   it('discards an existing confirmation when the buyer chooses the other saved sale', async () => {
@@ -13056,9 +13236,17 @@ describe('saved new-sale simulation in policy history', () => {
     expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
   });
 
-  it.each(['session', 'organization', 'receipts'])(
-    'drops an outstanding sale comparison when the %s changes',
-    async (change) => {
+  it.each([
+    ['session', olderChoice],
+    ['organization', olderChoice],
+    ['receipts', olderChoice],
+    ['session', bothChoice],
+    ['organization', bothChoice],
+    ['receipts', bothChoice],
+    ['silent receipt list', bothChoice],
+  ] as const)(
+    'drops an outstanding sale comparison when the %s changes (%o)',
+    async (change, choice) => {
       let resolve!: (value: InsuranceActions.ComparisonState) => void;
       refreshOffers.mockImplementationOnce(
         () =>
@@ -13067,14 +13255,22 @@ describe('saved new-sale simulation in policy history', () => {
           }),
       );
       const view = await openSaleComparison();
-      fireEvent.click(history().getByRole('button', olderChoice));
+      fireEvent.click(history().getByRole('button', choice));
       expect(screen.getByText('در حال دریافت پیشنهادهای تازه…')).toBeVisible();
+      if (choice === bothChoice) {
+        expect(
+          within(screen.getByRole('region', previousComparison)).getAllByRole('group'),
+        ).toHaveLength(2);
+      }
       expect(history().queryByRole('button', recentChoice)).toBeNull();
-      if (change === 'receipts') {
+      const changedList = change === 'receipts' || change === 'silent receipt list';
+      if (changedList) {
         sessionStorage.setItem(saved, reference);
-        act(() => {
-          window.dispatchEvent(new Event('pageshow'));
-        });
+        if (change === 'receipts') {
+          act(() => {
+            window.dispatchEvent(new Event('pageshow'));
+          });
+        }
       } else if (change === 'session') {
         view.rerender(
           page({
@@ -13096,7 +13292,7 @@ describe('saved new-sale simulation in policy history', () => {
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(action).toHaveBeenCalledTimes(3);
       expect(refreshOffers).toHaveBeenCalledTimes(1);
-      expect(sessionStorage.getItem(saved)).toBe(change === 'receipts' ? reference : twoReferences);
+      expect(sessionStorage.getItem(saved)).toBe(changedList ? reference : twoReferences);
     },
   );
 
