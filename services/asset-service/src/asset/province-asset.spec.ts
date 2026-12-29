@@ -399,6 +399,8 @@ describe('insurance-enabled asset HTTP surface', () => {
         id: row.id,
         ownershipGeneration: row.ownershipGeneration,
         coverage: row.coverage,
+        insurerName: row.insurerName,
+        policyNumber: row.policyNumber,
         status: row.status,
         validFrom: row.validFrom,
         validTo: row.validTo,
@@ -1264,8 +1266,18 @@ describe('asset registration replay', () => {
   let claim: Record<string, unknown> | undefined;
   let original: Record<string, unknown>;
   let row: Record<string, unknown>;
-  const create = jest.fn(({ data }: { data: object }) => {
-    row = { ...data, version: 1, createdAt, updatedAt: createdAt, deletedAt: null };
+  // Prisma materializes Json inputs before either the registration row or
+  // its completed receipt can be read. Preserve Date objects in other columns.
+  const storedJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+  const create = jest.fn(({ data }: { data: { specifications: unknown } }) => {
+    row = {
+      ...data,
+      specifications: storedJson(data.specifications),
+      version: 1,
+      createdAt,
+      updatedAt: createdAt,
+      deletedAt: null,
+    };
     return row;
   });
   const idempotencyKey = {
@@ -1273,8 +1285,12 @@ describe('asset registration replay', () => {
       if (claim) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
       claim = { ...data };
     }),
-    updateMany: jest.fn(({ data }: { data: object }) => {
-      claim = { ...claim, ...data };
+    updateMany: jest.fn(({ data }: { data: { responseBody?: unknown } }) => {
+      claim = {
+        ...claim,
+        ...data,
+        ...('responseBody' in data ? { responseBody: storedJson(data.responseBody) } : {}),
+      };
       return { count: 1 };
     }),
     findFirst: jest.fn(() => claim),
@@ -1355,8 +1371,11 @@ describe('asset registration replay', () => {
   );
 
   it('rechecks tenant ownership and deletion, including transfer away', async () => {
+    expect(row.specifications).toStrictEqual(registration.specifications);
+    expect(claim?.responseBody).toStrictEqual(original);
     findById.mockResolvedValueOnce(null);
     await post().expect(404);
+    expect(findById).toHaveBeenCalledWith(original.id);
     row = { ...row, organizationId: 'org-b' };
     await post().expect(404);
     row = { ...row, organizationId: 'org-a', deletedAt: createdAt };
