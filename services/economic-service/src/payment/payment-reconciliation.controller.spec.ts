@@ -144,14 +144,18 @@ function fixture(
     submittedReason = reason,
     userId = 'user-sample',
   }: { role?: Role; requestKey?: string; submittedReason?: string; userId?: string } = {}) =>
-    asResolver(role, userId, () =>
-      route === 'propose'
-        ? controller.proposalReceipt(id, requestKey, {
-            ...reviewedProposal,
-            reason: submittedReason,
-          })
-        : controller.rejectionReceipt(id, resolutionId, requestKey, { reason: submittedReason }),
-    );
+    asResolver(role, userId, () => {
+      if (route === 'propose') {
+        return controller.proposalReceipt(id, requestKey, {
+          ...reviewedProposal,
+          reason: submittedReason,
+        });
+      }
+      const decision = { reason: submittedReason };
+      return route === 'approve'
+        ? controller.approvalReceipt(id, resolutionId, requestKey, decision)
+        : controller.rejectionReceipt(id, resolutionId, requestKey, decision);
+    });
 
   function expectNoStoreAccess(): void {
     expect(client.idempotencyKey.findUnique).not.toHaveBeenCalled();
@@ -474,7 +478,9 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
   return { ...test, original, replay };
 }
 
-async function lostResponse(route: 'propose' | 'reject', fourEyes = true) {
+const receiptRoutes = ['propose', 'approve', 'reject'] as const;
+
+async function lostResponse(route: (typeof receiptRoutes)[number], fourEyes = true) {
   const test = await committed(route, fourEyes);
   const { claim, replay, client } = test;
   const [endpoint, , body] = claim.mock.calls[0]!;
@@ -498,13 +504,13 @@ async function lostResponse(route: 'propose' | 'reject', fourEyes = true) {
     expect(test.transaction).toHaveBeenCalledTimes(1);
     expect(client.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     expect(test.release).not.toHaveBeenCalled();
-    expect(test.apply).not.toHaveBeenCalled();
-    expect(test.enqueue).toHaveBeenCalledTimes(1);
+    expect(test.apply).toHaveBeenCalledTimes(route === 'approve' ? 1 : 0);
+    expect(test.enqueue).toHaveBeenCalledTimes(route === 'approve' ? 0 : 1);
   }
   return { ...test, row, endpoint, expectNoRepeat };
 }
 
-describe.each(['propose', 'reject'] as const)('%s read-only receipt lookup', (route) => {
+describe.each(receiptRoutes)('%s read-only receipt lookup', (route) => {
   it('recovers only the original receipt under the tenant, endpoint and key', async () => {
     const f = await lostResponse(route);
     if (route === 'propose') {
@@ -584,11 +590,14 @@ describe.each(['propose', 'reject'] as const)('%s read-only receipt lookup', (ro
   });
 });
 
-it('cannot recover a rejection for a resolution under another intent', async () => {
-  const f = fixture('reject', 'fresh', intent, { ...resolution, paymentIntentId: 'another' });
-  await expect(f.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-  f.expectNoStoreAccess();
-});
+it.each(['approve', 'reject'] as const)(
+  'cannot recover %s for a resolution under another intent',
+  async (route) => {
+    const f = fixture(route, 'fresh', intent, { ...resolution, paymentIntentId: 'another' });
+    await expect(f.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    f.expectNoStoreAccess();
+  },
+);
 
 it('does not present a single-actor approval as a pending proposal receipt', async () => {
   const f = await lostResponse('propose', false);
