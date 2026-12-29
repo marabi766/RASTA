@@ -6,6 +6,7 @@ import { hashRequest } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
+import type { LocalInsuranceQuoteAdapters, SaleAdapters } from './insurance-quote-comparison';
 import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
@@ -63,6 +64,7 @@ function delayRead(store: NewSaleAttemptStore, wait: Promise<void>): void {
 function setup(
   scenario?: FixtureDispatchScenario,
   acknowledgements = new InMemoryFixtureAcknowledgements(),
+  adapters?: LocalInsuranceQuoteAdapters & SaleAdapters,
 ) {
   const findFirst = jest.fn().mockResolvedValue(originalAsset);
   const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
@@ -80,12 +82,14 @@ function setup(
     },
     undefined,
     provider,
+    undefined,
+    adapters,
   );
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
   const store = new NewSaleAttemptStore(repository);
-  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store, adapters);
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
@@ -102,6 +106,38 @@ function setup(
     provider,
     acknowledgements,
   };
+}
+
+function offlineAdapter(adapterId: string, offer: typeof offers.sampleA) {
+  const provider = new FixtureNewSaleProvider();
+  return {
+    adapterId,
+    quote: jest.fn(async () => ({ window, offer })),
+    simulate: jest.fn(provider.simulate.bind(provider)),
+    lookup: jest.fn(provider.lookup.bind(provider)),
+  };
+}
+
+async function pairedSale() {
+  const sampleA = offlineAdapter('offline-a', offers.sampleA);
+  const sampleB = offlineAdapter('offline-b', offers.sampleB);
+  const adapters = { sampleA, sampleB };
+  const fixture = setup(undefined, undefined, adapters);
+  const review = await runWithContext(actor, () =>
+    fixture.insurance.compareQuotes(command.assetId),
+  );
+  if (!review.saleBindings) throw new Error('Missing fixture adapter bindings');
+  const input = {
+    ...command,
+    selection: {
+      ...selection,
+      window: review.window,
+      offer: review.offers.sampleA,
+      adapterBinding: review.saleBindings.sampleA,
+    },
+  };
+  const compare = jest.spyOn(fixture.insurance, 'compareQuotes');
+  return { ...fixture, adapters, input, compare };
 }
 
 async function timedOutSale() {
@@ -133,18 +169,125 @@ describe('isolated new-sale simulation', () => {
   });
 
   it('coalesces concurrent and subsequent retries without disclosing the request', async () => {
-    const { issue, simulate, findFirst } = setup();
+    const { issue, status, simulate, findFirst, insurance } = setup();
+    const access = jest.spyOn(insurance, 'newSaleStatusAccess');
+    const compare = jest.spyOn(insurance, 'compareQuotes');
     const [first, retry] = await Promise.all([issue(), issue()]);
     expect(first).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
     expect(retry).toEqual(first);
     expect(await issue({ ...command, idempotencyKey: ' sample-key ' })).toEqual(first);
     expect(simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
-    // Three callers check access on entry and disclosure, one also checks dispatch.
-    const comparisons = 7;
+    // Each caller checks entry and disclosure. Only the dispatching caller checks prices.
+    const comparisons = 2;
     const ownershipReadsPerComparison = 2;
-    expect(findFirst).toHaveBeenCalledTimes(comparisons * ownershipReadsPerComparison);
+    const issuanceCalls = 3;
+    expect(access).toHaveBeenCalledTimes(issuanceCalls * 2);
+    expect(findFirst).toHaveBeenCalledTimes(
+      issuanceCalls * 2 + comparisons * ownershipReadsPerComparison,
+    );
+    await expect(Promise.all([status(), status()])).resolves.toEqual([first, first]);
+    const callers = issuanceCalls + 2;
+    expect(access).toHaveBeenCalledTimes(callers * 2);
+    expect(compare).toHaveBeenCalledTimes(comparisons);
+    expect(findFirst).toHaveBeenCalledTimes(
+      callers * 2 + comparisons * ownershipReadsPerComparison,
+    );
     expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
   });
+
+  it('requires the selected quote before claiming and again before dispatch', async () => {
+    const { issue, status, input, store, adapters, compare, simulate } = await pairedSale();
+    const claim = store.claim.bind(store);
+    const outage = new Error('private quote outage');
+    const claims = jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+      const token = await claim(request);
+      adapters.sampleA.quote.mockRejectedValueOnce(outage);
+      return token;
+    });
+
+    adapters.sampleA.quote.mockRejectedValueOnce(outage);
+    await expect(issue(input)).rejects.toMatchObject({ status: 422 });
+    expect(claims).not.toHaveBeenCalled();
+    expect(compare).toHaveBeenCalledTimes(1);
+
+    await expect(issue(input)).rejects.toMatchObject({ status: 422 });
+    await expect(issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(compare).toHaveBeenCalledTimes(3);
+    expect(adapters.sampleA.simulate).not.toHaveBeenCalled();
+    expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+    expect(adapters.sampleB.simulate).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('discloses and recovers the same receipt when pricing fails after dispatch', async () => {
+    const { issue, insurance, provider, store, adapters, input, compare, simulate } =
+      await pairedSale();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const reference = randomUUID();
+    adapters.sampleA.simulate.mockImplementationOnce(async (binding) => {
+      compare.mockRejectedValue(new Error('private quote outage'));
+      jest.setSystemTime(new Date(window.validFrom));
+      return { source: 'FIXTURE', binding, reference };
+    });
+    const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+    await expect(Promise.all([issue(input), issue(input)])).resolves.toEqual([receipt, receipt]);
+    const restarted = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store, adapters);
+    await expect(runWithContext(actor, () => restarted.issue(input))).resolves.toEqual(receipt);
+    await expect(runWithContext(actor, () => restarted.status(input))).resolves.toEqual(receipt);
+    await expect(runWithContext(actor, () => restarted.recover(input.assetId))).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: receipt.reference,
+      selection,
+      ownershipBinding: expect.any(String),
+    });
+    expect(compare).toHaveBeenCalledTimes(2);
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+    expect(adapters.sampleB.simulate).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it.each(['owner', 'adapter'])(
+    'withholds completion and replay after a change of %s',
+    async (change) => {
+      const { issue, input, adapters, insurance, compare, findFirst, store } = await pairedSale();
+      const access = jest.spyOn(insurance, 'newSaleStatusAccess');
+      const replacement = offlineAdapter('offline-c', offers.sampleA);
+      const other = setup(undefined, undefined, { ...adapters, sampleA: replacement }).insurance;
+      const invalidate = () => {
+        if (change === 'owner') findFirst.mockResolvedValueOnce(returnedAsset);
+        else access.mockImplementationOnce(other.newSaleStatusAccess.bind(other));
+      };
+      const reference = randomUUID();
+      adapters.sampleA.simulate.mockImplementationOnce(async (binding) => {
+        compare.mockRejectedValue(new Error('private quote outage'));
+        invalidate();
+        return { source: 'FIXTURE', binding, reference };
+      });
+      const error = { status: change === 'owner' ? 404 : 422 };
+      await expect(issue(input)).rejects.toMatchObject(error);
+      const delay = gate();
+      delayRead(store, delay.wait);
+      const replay = issue(input);
+      await jest.advanceTimersByTimeAsync(0);
+      invalidate();
+      delay.release();
+      await expect(replay).rejects.toMatchObject(error);
+      await expect(issue(input)).resolves.toEqual({
+        status: 'SIMULATED',
+        reference: `SIM-${reference}`,
+      });
+      expect(compare).toHaveBeenCalledTimes(2);
+      expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+      expect(replacement.quote).not.toHaveBeenCalled();
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      expect(replacement.lookup).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ['transfer', 404],
