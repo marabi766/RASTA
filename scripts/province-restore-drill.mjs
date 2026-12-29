@@ -540,8 +540,9 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds
 // on retained references to deleted files.
 // Bind both fixture endpoints to the tenant's policy digest. A missing endpoint
 // or unbound attempt makes the scalar subquery NULL and invalidates the pin.
-// Hash whole rows in primary-key order so even a well-formed swapped recovery
-// tag, seal or outcome changes the pin without disclosing any of them.
+// Only reviewed-price sales carry a v3 claim with an opaque 44-byte offer.
+// Hash whole rows in primary-key order so swapping a well-formed recovery tag,
+// offer, seal or outcome changes the pin without disclosing any of them.
 const INSURANCE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -558,7 +559,11 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
          AND i.endpoint IN ('insurance:new-sale:fixture:v1', 'insurance:renewal:fixture:v1')
        HAVING count(DISTINCT i.endpoint) = 2 AND bool_and((
          i.key ~ '^[0-9a-f]{64}$' AND i.request_hash ~ '^[0-9a-f]{64}$'
-         AND i.claim_token ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
+         AND (
+           i.claim_token COLLATE "C" ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
+           OR (i.endpoint = 'insurance:new-sale:fixture:v1'
+               AND i.claim_token COLLATE "C" ~ '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{59}[.][0-9a-f]{64}$')
+         )
          AND i.state = 'COMPLETED' AND i.response_status = 200
          AND i.response_body->>'status' IN ('SIMULATED', 'TIMED_OUT', 'UNVERIFIED')
        ) IS TRUE)

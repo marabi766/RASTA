@@ -1869,15 +1869,25 @@ test('purchase reward readback stops at the economic database when only one tena
 });
 
 function insuranceAttempts() {
+  return [...insuranceAttemptsFor('v2'), ...insuranceAttemptsFor('v3')];
+}
+
+/** @param {'v2' | 'v3'} version */
+function insuranceAttemptsFor(version) {
   /** @param {unknown} value */
   const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-  const endpoints = ['insurance:new-sale:fixture:v1', 'insurance:renewal:fixture:v1'];
+  const reviewed = version === 'v3';
+  const endpoints = ['insurance:new-sale:fixture:v1'];
+  if (!reviewed) endpoints.push('insurance:renewal:fixture:v1');
   return tenants.flatMap((organizationId, tenant) =>
     endpoints.flatMap((endpoint, renewal) =>
-      ['SIMULATED', 'TIMED_OUT'].map((status) => {
+      ['SIMULATED', 'TIMED_OUT'].map((status, index) => {
         // Reuse the same input key across both tenants and endpoints. Only the
         // scoped digests and sealed results belong in the persisted fixtures.
-        const key = hash({ key: 'drill-' + status, organizationId });
+        const key = hash({ key: (reviewed ? 'reviewed-' : 'drill-') + status, organizationId });
+        const offer = reviewed
+          ? Buffer.alloc(44, Buffer.from([0xfb, 0xff, tenant, index])).toString('base64url')
+          : undefined;
         const requestHash = hash({ endpoint, key });
         const recoveryTag = hash({
           assetId: 'asset-' + tenant,
@@ -1888,11 +1898,16 @@ function insuranceAttempts() {
         });
         const outcome =
           status === 'SIMULATED'
-            ? { reference: 'SIM-00000000-0000-4000-8000-0000000000' + tenant + renewal, status }
+            ? {
+                reference:
+                  'SIM-00000000-0000-4000-8000-0000000000' + tenant + (reviewed ? 2 : renewal),
+                status,
+              }
             : { status };
         const seal = hash({
           endpoint,
           key,
+          offer,
           organizationId,
           outcome,
           recoveryTag,
@@ -1905,7 +1920,7 @@ function insuranceAttempts() {
           endpoint,
           key,
           request_hash: requestHash,
-          claim_token: 'v2.' + recoveryTag + '.' + seal,
+          claim_token: offer ? `v3.${recoveryTag}.${offer}.${seal}` : `v2.${recoveryTag}.${seal}`,
           state: 'COMPLETED',
           response_status: 200,
           response_body: outcome,
@@ -2090,6 +2105,48 @@ test('insurance pins cover ordered sale and renewal attempts only for the matchi
   }
 });
 
+test('only sealed reviewed-price sales can accompany legacy sale and renewal claims', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_asset');
+  assert.ok(check);
+  const tables = insuranceTables();
+  const legacy = insuranceAttemptsFor('v2');
+  const [sale, otherSale] = insuranceAttemptsFor('v3');
+  const [, tag, offer, seal] = sale.claim_token.split('.');
+  /** @param {typeof legacy} rows */
+  const read = (rows) => insuranceReadback(check.sql, tables.rasta_asset, rows);
+  assert.deepEqual(read(legacy), transactionEvidence(tables, legacy).rasta_asset);
+  const mixed = [...legacy, sale];
+  const trusted = transactionEvidence(tables, mixed).rasta_asset;
+  assert.deepEqual(read(mixed), trusted);
+
+  // A different well-formed offer passes the shape check but must change the pin.
+  const swapped = sale.claim_token.replace(offer, otherSale.claim_token.split('.')[2]);
+  const altered = read([...legacy, { ...sale, claim_token: swapped }]);
+  assert.match(altered[0][1] ?? '', /^[0-9a-f]{64}$/);
+  assert.notEqual(altered[0][1], trusted[0][1]);
+  assert.deepEqual(altered[1], trusted[1]);
+
+  for (const change of [
+    { endpoint: 'insurance:renewal:fixture:v1' },
+    { claim_token: seal },
+    { claim_token: `v4.${tag}.${offer}.${seal}` },
+    { claim_token: `v3.${tag.slice(1)}.${offer}.${seal}` },
+    { claim_token: `v3.G${tag.slice(1)}.${offer}.${seal}` },
+    { claim_token: `v3.${tag}.${seal}` },
+    { claim_token: `v3.${tag}.${offer.slice(1)}.${seal}` },
+    { claim_token: `v3.${tag}.${offer}A.${seal}` },
+    { claim_token: `v3.${tag}./${offer.slice(1)}.${seal}` },
+    { claim_token: `v3.${tag}.${offer.slice(1)}=.${seal}` },
+    { claim_token: `v3.${tag}.${offer}.00000000-0000-4000-8000-000000000000` },
+    { claim_token: `v3.${tag}.${offer}.g${seal.slice(1)}` },
+    { claim_token: `${sale.claim_token}.extra` },
+  ]) {
+    const damaged = read([...legacy, { ...sale, ...change }]);
+    assert.equal(damaged[0][1], null);
+    assert.deepEqual(damaged[1], trusted[1]);
+  }
+});
+
 test('policy-only pins cannot authorize a restore with unverified insurance attempts', async (t) => {
   const tables = insuranceTables();
   const source = fixture(t, 'clean', insured, true, tables);
@@ -2106,6 +2163,9 @@ test('insurance rechecks reject missing or swapped recovery bindings privately w
   const file = join(source.root, 'rasta_asset');
   const original = JSON.parse(readFileSync(file, 'utf8'));
   const attempts = insuranceAttempts();
+  const reviewed = attempts.findIndex((row) => row.claim_token.startsWith('v3.'));
+  const sale = attempts[reviewed];
+  const offer = sale.claim_token.split('.')[2];
   /** @param {number} left @param {number} right */
   function swapTags(left, right) {
     const rows = structuredClone(attempts);
@@ -2122,6 +2182,15 @@ test('insurance rechecks reject missing or swapped recovery bindings privately w
     swapTags(0, 2), // simulated sale and renewal with the same key
     swapTags(1, 5), // timed-out sales across tenants
     swapTags(3, 7), // timed-out renewals across tenants
+    attempts.with(reviewed, { ...sale, endpoint: 'insurance:renewal:fixture:v1' }),
+    attempts.with(reviewed, {
+      ...sale,
+      claim_token: sale.claim_token.replace(offer, offer.slice(1)),
+    }),
+    attempts.with(reviewed, {
+      ...sale,
+      claim_token: sale.claim_token.replace(offer, 'A'.repeat(59)),
+    }),
     attempts.with(4, { ...attempts[4], request_hash: attempts[5].request_hash }),
     attempts.with(2, { ...attempts[2], response_body: attempts[6].response_body }),
     attempts.with(7, { ...attempts[7], response_body: attempts[6].response_body }),
@@ -2136,7 +2205,7 @@ test('insurance rechecks reject missing or swapped recovery bindings privately w
         assert.deepEqual(error.provinceFailure, insuranceFailure.provinceFailure);
         assert.doesNotMatch(
           error.message + JSON.stringify(error),
-          /ORG-DRILL-|SIM-|TIMED_OUT|[0-9a-f]{64}/,
+          /ORG-DRILL-|SIM-|TIMED_OUT|[0-9a-f]{64}|[A-Za-z0-9_-]{58}/,
         );
         return true;
       });
