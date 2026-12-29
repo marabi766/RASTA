@@ -218,7 +218,14 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
         const { window, offers: quoted } = renew ? renewal : sale;
         const offer = quoted[sample];
         const terms = {
-          selection: { kind: 'REVIEWED', sample, window, offer },
+          // Only a sale carries the overlap the buyer reviewed. Check it on confirmation and recovery.
+          selection: {
+            kind: 'REVIEWED',
+            sample,
+            window,
+            offer,
+            ...(!renew && sale.coverageOverlap && { coverageOverlap: true }),
+          },
           receipt: 'BOUND_V1',
           ...(renew && { renewalPolicyId: policyId, ownershipBinding }),
         };
@@ -263,6 +270,7 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
               offer.currency,
               offer.premiumMinor,
               offer.deductibleMinor,
+              ...(!renew && sale.coverageOverlap ? [true] : []),
               ...(renew ? [policyId, ownershipBinding] : []),
             ]),
           )
