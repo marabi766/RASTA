@@ -271,6 +271,12 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     readIssuances(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.issuances);
     },
+    readIdlePostings(organizationId) {
+      return access(organizationId, null, (db) => {
+        const { row } = load(db, organizationId);
+        return row.pending === null ? { purchases: row.purchases, issuances: row.issuances } : null;
+      });
+    },
     savePurchase(organizationId, advance) {
       return update(
         organizationId,

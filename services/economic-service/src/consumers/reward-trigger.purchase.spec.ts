@@ -1,6 +1,6 @@
 import { rmSync } from 'node:fs';
 import { DLQ_REASONS, ERROR_CODES } from '@rasta/contracts';
-import { runWithContext, WorkerAbandonedError } from '@rasta/nest-common';
+import { runWithContext, WorkerAbandonedError, WorkerBoundary } from '@rasta/nest-common';
 import {
   asOf,
   detail,
@@ -85,6 +85,16 @@ function fixture(directory: string, facts = missedAwards()) {
   function restored() {
     return facts.reopenPurchases(restart().journal);
   }
+  function raceInsurancePosting(): void {
+    const { batch, readIssuance, resolveFixture } = facts;
+    readFixture.mockImplementationOnce(async (...args) => {
+      await restart().journal.dispatchIssuance(batch.issuances[0], asOf, {
+        owner: { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance },
+        resolveFixture,
+      });
+      return purchaseFixture.readFixture(...args);
+    });
+  }
   async function interrupt(signal: unknown, afterCommit: boolean): Promise<void> {
     const { consumer, store } = restart();
     const save = store.savePurchase;
@@ -105,6 +115,7 @@ function fixture(directory: string, facts = missedAwards()) {
     restart,
     withStatements,
     restored,
+    raceInsurancePosting,
     interrupt,
   };
 }
@@ -497,6 +508,67 @@ describe('reward trigger local purchase delivery', () => {
       });
     }));
 
+  it('leaves a delayed duplicate unacknowledged when a refund commits first', () =>
+    runWithContext(system, async () => {
+      const current = fixture(directory);
+      await current.restart().consumer.handlePurchase(completed);
+      expect(current.restored().checkpoint(purchase)?.offsets).toEqual([]);
+      // This reader still has the pre-refund settlement and clearance.
+      const delayed = fixture(directory);
+      const { consumer, store } = delayed.restart();
+      const save = jest.spyOn(store, 'savePurchase');
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      delayed.resolveSettlement.mockImplementationOnce(async (...args) => {
+        const earlier = await delayed.facts.purchaseFixture.resolveSettlement(...args);
+        await held;
+        return earlier;
+      });
+      const replay = consumer.handlePurchase(completed);
+      expect(delayed.resolveSettlement).toHaveBeenCalledTimes(1);
+      await expect(current.restart().consumer.handlePurchase(refund)).resolves.toBeUndefined();
+      const committed = store.readPurchases(organizationId);
+      release();
+      await expect(replay).rejects.toMatchObject(uncommitted);
+      expect(save).not.toHaveBeenCalled();
+
+      const retry = current.restart();
+      const write = jest.spyOn(retry.store, 'savePurchase');
+      await expect(retry.consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+      await expect(retry.consumer.handlePurchase(refund)).resolves.toBe('SKIPPED');
+      expect(write).not.toHaveBeenCalled();
+      expect(store.readPurchases(organizationId)).toBe(committed);
+      const saved = current.restored();
+      expect(saved.checkpointTenant({ organizationId })?.postings).toMatchObject([
+        { purchase, offsets: [{ points: String(-points) }] },
+      ]);
+      expect(runWithContext(owner, () => saved.myStatement(orderId))).toEqual(offset);
+    }));
+
+  it('refuses an unchanged purchase checkpoint after the worker loses ownership', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const { consumer, journal, store } = f.restart();
+      await consumer.handlePurchase(completed);
+      const worker = new WorkerBoundary(jest.fn());
+      const save = jest.spyOn(store, 'savePurchase');
+      const source = f.facts.purchaseFixture;
+      f.readFixture.mockImplementationOnce(async (...args) => {
+        const earlier = await source.readFixture(...args);
+        worker.abandon();
+        return earlier;
+      });
+      await expect(
+        worker.run(() =>
+          journal.dispatchPurchase(completed, { ...source, readFixture: f.readFixture }),
+        ),
+      ).resolves.toBeNull();
+      expect(worker.abandoned).toBe(true);
+      expect(save).not.toHaveBeenCalled();
+    }));
+
   it('preserves a concurrent sibling and leaves pending recovery in control', () =>
     runWithContext(system, async () => {
       const f = fixture(directory);
@@ -523,14 +595,8 @@ describe('reward trigger local purchase delivery', () => {
     runWithContext(system, async () => {
       const f = fixture(directory);
       const { consumer, store } = f.restart();
-      const { batch, readIssuance, resolveFixture } = f.facts;
-      f.readFixture.mockImplementationOnce(async (...args) => {
-        await f.restart().journal.dispatchIssuance(batch.issuances[0], asOf, {
-          owner: { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance },
-          resolveFixture,
-        });
-        return f.facts.purchaseFixture.readFixture(...args);
-      });
+      const { readIssuance } = f.facts;
+      f.raceInsurancePosting();
       await expect(consumer.handlePurchase(completed)).rejects.toMatchObject(uncommitted);
       const saved = store.readIssuances(organizationId);
       expect(saved).not.toBeNull();
@@ -541,6 +607,35 @@ describe('reward trigger local purchase delivery', () => {
       expect(store.readIssuances(organizationId)).toBe(saved);
       expect(readIssuance).toHaveBeenCalledTimes(1);
     }));
+
+  it.each([true, false])(
+    'compares the insurance history on purchase replay only when enabled (insurance %s)',
+    (insurance) =>
+      runWithContext(system, async () => {
+        const f = fixture(directory);
+        const profile = fixtureEnv.RASTA_PROVINCE_PROFILE;
+        const { consumer, store } = f.restart({
+          ...fixtureEnv,
+          RASTA_PROVINCE_PROFILE: insurance
+            ? profile
+            : { ...profile, modules: ['parts', 'rewards'] },
+        });
+        await consumer.handlePurchase(completed);
+        const before = store.readPurchases(organizationId);
+        const save = jest.spyOn(store, 'savePurchase');
+        f.raceInsurancePosting();
+        const duplicate = consumer.handlePurchase(completed);
+        if (insurance) await expect(duplicate).rejects.toMatchObject(uncommitted);
+        else await expect(duplicate).resolves.toBe('SKIPPED');
+        const saved = store.readIssuances(organizationId);
+        expect(saved).toEqual(expect.any(String));
+        await expect(consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+        expect(save).not.toHaveBeenCalled();
+        expect(store.readPurchases(organizationId)).toBe(before);
+        expect(store.readIssuances(organizationId)).toBe(saved);
+        expect(f.facts.readIssuance).toHaveBeenCalledTimes(1);
+      }),
+  );
 
   it('abandons an in-flight owner lookup on shutdown before any commit', () =>
     runWithContext(system, async () => {

@@ -71,6 +71,8 @@ export interface PendingFixtureStore {
   /** null means no history. An unreadable store returns undefined. */
   readPurchases(organizationId: string): string | null | undefined;
   readIssuances(organizationId: string): string | null | undefined;
+  /** Confirm a direct replay in one read. Pending, denied or unreadable means no snapshot. */
+  readIdlePostings?(organizationId: string): PostingSnapshot | null;
   /** Apply a direct delivery against the current histories of an idle tenant. */
   savePurchase?(
     organizationId: string,
@@ -294,7 +296,7 @@ export class RewardFixtureJournal {
       if (this.store.read(organizationId) !== null) return null;
       const histories = this.#postingHistories(organizationId, provinceId);
       if (!histories) return null;
-      const { purchases, purchaseBytes, insurance, issuanceBytes } = histories;
+      const { purchases, insurance, matches } = histories;
       const scope = { organizationId };
       const store = purchases
         ? PurchasePostingFixtureStore.restoreTenant(fixture.reversalDb, scope, purchases.checkpoint)
@@ -315,14 +317,13 @@ export class RewardFixtureJournal {
       // A late completion can discover an offset even when it adds zero points.
       const checkpoint = store.checkpointTenant(scope, purchases?.checkpoint);
       if (!checkpoint || (!checkpoint.postings.length && !checkpoint.excluded?.length)) return null;
-      if (purchases && isDeepStrictEqual(purchases.checkpoint, checkpoint)) return result;
+      if (purchases && isDeepStrictEqual(purchases.checkpoint, checkpoint))
+        return this.#confirmReplay(organizationId, matches) ? result : null;
       const record = postingRecord(provinceId, checkpoint);
       if (Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
       assertWorkerActive();
       const saved = this.store.savePurchase(organizationId, (snapshot) =>
-        snapshot.purchases === purchaseBytes && (!insurance || snapshot.issuances === issuanceBytes)
-          ? record
-          : null,
+        matches(snapshot) ? record : null,
       );
       return saved ? result : null;
     } catch {
@@ -350,7 +351,7 @@ export class RewardFixtureJournal {
       if (this.store.read(organizationId) !== null) return null;
       const histories = this.#postingHistories(organizationId, provinceId);
       if (!histories) return null;
-      const { issuances, issuanceBytes, parts, purchaseBytes } = histories;
+      const { issuances, parts, matches } = histories;
       const scope = { organizationId };
       const instant = new Date(cutoff);
       const store = issuances
@@ -383,7 +384,8 @@ export class RewardFixtureJournal {
       const checkpoint = simulation.checkpointTenant(scope, provinceId, issuances?.checkpoint);
       if (!checkpoint) return null;
       const previous = issuances?.checkpoint ?? { organizationId, awards: [], retained: [] };
-      if (isDeepStrictEqual(previous, checkpoint)) return result;
+      if (isDeepStrictEqual(previous, checkpoint))
+        return this.#confirmReplay(organizationId, matches) ? result : null;
       const serialize = (next: unknown): string | null => {
         const record = postingRecord(provinceId, next);
         return Buffer.byteLength(record) <= maxPendingFixtureBytes ? record : null;
@@ -391,8 +393,7 @@ export class RewardFixtureJournal {
       assertWorkerActive();
       let claimed = false;
       const saved = this.store.saveIssuance(organizationId, (snapshot) => {
-        claimed =
-          snapshot.issuances === issuanceBytes && (!parts || snapshot.purchases === purchaseBytes);
+        claimed = matches(snapshot);
         if (claimed) return serialize(checkpoint);
 
         // A competing grant may need the revocation we just verified. Preserve
@@ -413,6 +414,16 @@ export class RewardFixtureJournal {
       // A store error may contain a private path or a posting. Leave it unacknowledged.
       return null;
     }
+  }
+
+  // Owner reads can outlive the worker or a competing commit. A replay needs
+  // the same idle tenant and enabled histories as a write, without saving.
+  #confirmReplay(organizationId: string, matches: (snapshot: PostingSnapshot) => boolean): boolean {
+    assertWorkerActive();
+    const current = this.store.readIdlePostings?.(organizationId);
+    const unchanged = !!current && matches(current);
+    assertWorkerActive();
+    return unchanged;
   }
 
   #histories(saved: ScopedHead) {
@@ -452,7 +463,10 @@ export class RewardFixtureJournal {
           issuances.checkpoint.organizationId !== organizationId))
     )
       return null;
-    return { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes };
+    const matches = (current: PostingSnapshot): boolean =>
+      (!parts || current.purchases === purchaseBytes) &&
+      (!insurance || current.issuances === issuanceBytes);
+    return { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes, matches };
   }
 
   /** Refuse an empty or stale live store before dispatch. Commit both
