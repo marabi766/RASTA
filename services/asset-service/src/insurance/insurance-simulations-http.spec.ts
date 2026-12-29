@@ -554,6 +554,38 @@ describe('POST insurance-simulations', () => {
       return body;
     }
 
+    it('replays a generation-bound renewal at its reviewed local price after withdrawal', async () => {
+      const offer = { ...offers.sampleA, premiumMinor: '12000001' };
+      const quotes: LocalInsuranceQuoteAdapters = {
+        sampleA: { quote: (window) => ({ window, offer }) },
+        sampleB: { quote: (window) => ({ window, offer: offers.sampleB }) },
+      };
+      await restart(service(enabled, undefined, { quotes }));
+      const { operation, selection } = await review();
+      const body = {
+        operation,
+        renewalPolicyId,
+        selection,
+        ownershipGeneration: asset.ownershipGeneration,
+      };
+      const { body: saved } = await submit().send(body).expect(200);
+      expect(saved.status).toBe('SIMULATED');
+
+      const compare = jest
+        .spyOn(insurance, 'compareQuotes')
+        .mockRejectedValue(new Error('offline'));
+      await submit().send(body).expect(200, saved);
+      await submit()
+        .send({ ...body, operation: 'RENEWAL_STATUS' })
+        .expect(200, saved);
+      await submit()
+        .send({ ...body, selection: { ...selection, offer: offers.sampleA } })
+        .expect(409);
+      expect(compare).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
     it('refuses renewal recovery across mixed prices without redispatch', async () => {
       let offer = offers.sampleA;
       const quotes: LocalInsuranceQuoteAdapters = {
@@ -566,6 +598,8 @@ describe('POST insurance-simulations', () => {
       expect(first.body.status).toBe('SIMULATED');
       offer = { ...offer, premiumMinor: '12000001' };
       const changed = await review();
+      await submit().send(original).expect(200, first.body);
+      await submit().send(changed).expect(409);
       const second = await submit()
         .set('Idempotency-Key', 'second-renewal-key')
         .send(changed)
@@ -573,6 +607,11 @@ describe('POST insurance-simulations', () => {
       expect(second.body.status).toBe('SIMULATED');
 
       await restart(service(enabled, undefined, { quotes }));
+      offer = offers.sampleA;
+      await submit()
+        .set('Idempotency-Key', 'second-renewal-key')
+        .send(changed)
+        .expect(200, second.body);
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
       expect(simulate).toHaveBeenCalledTimes(2);
       expect(lookup).not.toHaveBeenCalled();
@@ -960,6 +999,47 @@ describe('POST insurance-simulations', () => {
       expect(JSON.stringify(audit.mock.calls)).not.toContain(body.ownershipBinding);
     });
 
+    it('replays only the exact completed renewal after restart and quote withdrawal', async () => {
+      const body = await review();
+      const saved = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
+      expect(saved).toMatchObject({ status: 'SIMULATED', receiptProof: expect.any(String) });
+      await restart(service(enabled));
+      const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValue({
+        source: 'FIXTURE',
+        window: body.selection.window,
+        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB },
+      });
+
+      await submit().send(body).expect('Cache-Control', 'private, no-store').expect(200, saved);
+      await submit().set('test-role', 'DRIVER').send(body).expect(403);
+      await submit().set('test-org', 'org-b').send(body).expect(404);
+      await submit().set('test-user', 'another').send(body).expect(404);
+      await submit()
+        .send({ ...body, selection: undefined })
+        .expect(400);
+      await submit()
+        .send({ ...body, renewalPolicyId: undefined })
+        .expect(400);
+      await submit()
+        .send({ ...body, renewalPolicyId: 'INS_01J0000000000000000000000B' })
+        .expect(404);
+      const { selection } = body;
+      for (const replacement of [
+        { sample: 'sampleB', offer: offers.sampleB },
+        { offer: { ...selection.offer, premiumMinor: '1' } },
+        { offer: { ...selection.offer, deductibleMinor: '0' } },
+      ]) {
+        await submit()
+          .send({ ...body, selection: { ...selection, ...replacement } })
+          .expect(409);
+      }
+      expect(compare).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    });
+
     it('recovers a lost bound reply after withdrawal without accepting a stale confirmation', async () => {
       const body = await review();
       const status = { ...body, operation: 'RENEWAL_STATUS' };
@@ -995,6 +1075,7 @@ describe('POST insurance-simulations', () => {
 
       const result = simulationResponseSchema.parse((await submit().send(status).expect(200)).body);
       expect(result).toEqual({ status: 'SIMULATED', reference, receiptProof: expect.any(String) });
+      await submit().send(body).expect(200, result);
       expect(compare).not.toHaveBeenCalled();
       await restart(service(enabled));
       await submit().send(status).expect(200, result);
