@@ -4222,10 +4222,13 @@ describe('renewal comparison with local limits', () => {
     expect(sessionStorage.length).toBe(0);
   }
 
-  describe('fresh comparison from a single reopened renewal receipt', () => {
+  describe('fresh comparison from a reopened renewal receipt', () => {
     const slot = 'rasta:insurance:' + recoveryKey;
     const receiptSlot = slot + ':receipt';
     const reference = 'saved-renewal';
+    const sibling = 'latest-renewal';
+    const savedPair = JSON.stringify([sibling, reference]);
+    const secondReceipt = { name: 'بررسی رسید تمدید شمارهٔ ۲' };
     const compare = { name: 'مقایسهٔ رسید تمدید با پیشنهادهای تازه' };
     const receipt = {
       kind: 'SIMULATED',
@@ -4239,11 +4242,12 @@ describe('renewal comparison with local limits', () => {
       result: InsuranceActions.InsuranceReviewState = receipt,
       saved = reference,
       element = page({ complete: true }),
+      button = reopen,
     ): ReturnType<typeof render> {
       sessionStorage.setItem(receiptSlot, saved);
       action.mockResolvedValueOnce(result);
       const view = render(element);
-      fireEvent.click(screen.getByRole('button', reopen));
+      fireEvent.click(screen.getByRole('button', button));
       return view;
     }
 
@@ -4256,6 +4260,141 @@ describe('renewal comparison with local limits', () => {
       expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
       expect(screen.queryByRole('button', confirm)).toBeNull();
     }
+
+    it('compares the second saved receipt without promoting it or submitting a simulation', async () => {
+      refreshOffers.mockResolvedValueOnce(fresh);
+      const { container } = openSaved(receipt, savedPair, undefined, secondReceipt);
+      const compareReceipt = await screen.findByRole('button', compare);
+      expect(action).toHaveBeenCalledWith(
+        review.assetId,
+        originalId,
+        { kind: 'IDLE' },
+        expect.any(FormData),
+      );
+      expectStatusOnly();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(container.innerHTML).not.toContain(reference);
+      expect(container.innerHTML).not.toContain(sibling);
+      fireEvent.click(compareReceipt);
+      expect(await screen.findByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+      expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+      const previous = screen.getByRole('region', previousComparison);
+      expect(previous).toHaveFocus();
+      expect(previous).toHaveTextContent('رسید شبیه‌سازی تمدید شمارهٔ ۲ از ' + samples.sampleB);
+      expect(previous).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(previous).toHaveTextContent(formatMoney(receipt.offer.deductibleMinor));
+      expect(refreshOffers).toHaveBeenCalledWith(
+        review.assetId,
+        originalId,
+        recoveryKey,
+        expect.any(FormData),
+      );
+      expect(Array.from(refreshOffers.mock.calls[0]![3])).toEqual([[CSRF_FIELD, review.csrfToken]]);
+      expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(savedPair);
+      expectStatusOnly();
+    });
+
+    it('keeps a second receipt with a stale window out of fresh comparison', async () => {
+      openSaved({ ...receipt, window: shiftedWindow }, savedPair, undefined, secondReceipt);
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', compare)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(savedPair);
+      expectStatusOnly();
+    });
+
+    it('withholds receipt selection when the signed review belongs to a different policy', () => {
+      const policy = {
+        ...original,
+        id: 'INS_01J00000000000000000000002',
+        historyAnchor: 'policy-source',
+      };
+      sessionStorage.setItem(receiptSlot, savedPair);
+      render(page({ complete: true, policies: { kind: 'OK', data: [policy] }, renewal: policy }));
+      expect(screen.queryByRole('button', secondReceipt)).toBeNull();
+      expect(screen.queryByRole('button', compare)).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(savedPair);
+    });
+
+    it.each([
+      [
+        'different policy terms',
+        { ...fresh, current: { ...fresh.current, premiumMinor: '420001' } },
+      ],
+      ['a stale window', { ...fresh, quote: { ...fresh.quote, window: shiftedWindow } }],
+    ] as const)('rejects fresh offers with %s for the chosen receipt', async (_, result) => {
+      refreshOffers.mockResolvedValueOnce(result);
+      openSaved(receipt, savedPair, undefined, secondReceipt);
+      fireEvent.click(await screen.findByRole('button', compare));
+      expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+      expect(screen.queryByRole('button', selectFreshSecond)).toBeNull();
+      expectNoOfferChoices();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(savedPair);
+      expectStatusOnly();
+    });
+
+    it('removes only the selected receipt when its status has expired', async () => {
+      openSaved({ kind: 'UNAVAILABLE' }, savedPair, undefined, secondReceipt);
+      expect(
+        await screen.findByText(/رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است/),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', compare)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(JSON.stringify([sibling]));
+      expectStatusOnly();
+    });
+
+    it.each(['organization', 'policy'])(
+      'discards a chosen status after the %s changes',
+      async (scope) => {
+        let finish!: (value: InsuranceActions.InsuranceReviewState) => void;
+        action.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+        sessionStorage.setItem(receiptSlot, savedPair);
+        const { rerender } = render(page({ complete: true }));
+        fireEvent.click(screen.getByRole('button', secondReceipt));
+        expect(screen.getByRole('button', secondReceipt)).toBeDisabled();
+        const change =
+          scope === 'organization'
+            ? { context: 'org-b' }
+            : { id: 'INS_01J00000000000000000000002' };
+        rerender(page({ complete: true, ...change }));
+        await act(async () => finish(receipt));
+        expect(
+          screen.queryByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+        ).toBeNull();
+        expect(screen.queryByRole('button', compare)).toBeNull();
+        expect(refreshOffers).not.toHaveBeenCalled();
+        expect(sessionStorage.getItem(receiptSlot)).toBe(savedPair);
+        expectStatusOnly();
+      },
+    );
+
+    it('discards a late status when only the sibling receipt changed', async () => {
+      const changed = JSON.stringify(['replacement', reference]);
+      action.mockImplementationOnce(async () => {
+        sessionStorage.setItem(receiptSlot, changed);
+        return receipt;
+      });
+      sessionStorage.setItem(receiptSlot, savedPair);
+      render(page({ complete: true }));
+      fireEvent.click(screen.getByRole('button', secondReceipt));
+      expect(await screen.findByText(/فهرست رسیدها یا شرایط تمدید تغییر کرده است/)).toBeVisible();
+      expect(screen.queryByRole('button', compare)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(changed);
+      expectStatusOnly();
+    });
 
     it('carries signed receipt terms and requires explicit reselection and a new review', async () => {
       const updated = { ...receipt.offer, premiumMinor: '521000', deductibleMinor: '38000' };

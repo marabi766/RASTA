@@ -1056,6 +1056,10 @@ function matchesReceiptList(slot: string, references: string[], pendingReference
   const raw = receiptSnapshot(slot, pendingReference);
   if (raw === null) return false;
   const saved = receiptReferences(raw).filter((ref) => ref !== pendingReference);
+  return sameReceiptList(saved, references);
+}
+
+function sameReceiptList(saved: string[], references: string[]): boolean {
   return (
     saved.length === references.length && saved.every((ref, index) => references[index] === ref)
   );
@@ -4208,14 +4212,38 @@ function ReceiptHistoryContent({
   );
 }
 
+type RenewalReceiptChoice = {
+  reference: string;
+  references: string[];
+  preview: Preview;
+};
+type OfferReviewState = LocalState & { renewalReceipt?: RenewalReceiptChoice };
+
 async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
   isActive: () => boolean,
   refreshedQuote: Quote | undefined,
-  previous: LocalState,
-  form: FormData,
-): Promise<LocalState> {
+  previous: OfferReviewState,
+  form: FormData | RenewalReceiptChoice,
+): Promise<OfferReviewState> {
+  if ('references' in form) {
+    if (
+      !slot ||
+      !review.renewalPolicyId ||
+      (previous.kind !== 'SAVED_RECEIPT' && previous.kind !== 'RECEIPT_RETRY') ||
+      !form.references.includes(form.reference)
+    )
+      return { kind: 'RECEIPT_UNAVAILABLE' };
+    // Keep ordinals tied to the list the operator saw, including across a slow status read.
+    const current = (): boolean => isActive() && checkComparisonHistory(slot, form.references);
+    const result = await reopenReceipt(review, slot, form.reference, current);
+    return result.kind === 'SIMULATED' ||
+      result.kind === 'RECEIPT_RETRY' ||
+      result.kind === 'RENEWAL_CHANGED'
+      ? { ...result, renewalReceipt: form }
+      : result;
+  }
   const submit = () =>
     submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
   const sending = form.has(SUBMISSION_FIELD);
@@ -4365,12 +4393,12 @@ function OfferReview({
   const isActive = useReceiptScopeActive();
   const refreshedQuote =
     refreshed?.result.kind === 'COMPARISON' ? refreshed.result.quote : undefined;
-  const [state, action, pending] = useActionState(
-    submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote),
-    initial,
-  );
+  const [state, action, pending] = useActionState<
+    OfferReviewState,
+    FormData | RenewalReceiptChoice
+  >(submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote), initial);
   const groupId = useId();
-  // Once superseded, even a reference that returns to the front needs a fresh status check.
+  // Once superseded, even a reference that returns to its position needs a fresh status check.
   const [invalidated, setInvalidated] = useState(false);
   const { assetId, csrfToken, recoveryKey } = review;
   const canStartComparison =
@@ -4397,17 +4425,29 @@ function OfferReview({
       saleReviewListeners.forEach((notify) => notify());
     };
   }, [assetId, csrfToken, recoveryKey, saleQuote, canStartComparison, refreshOffers]);
+  const { preview } = review;
+  const chosen = state.renewalReceipt;
+  const expectedReference = chosen?.reference ?? saved[0];
   if (
     invalidated ||
-    (state.kind === 'RENEWAL_CHANGED' && state.reference !== saved[0]) ||
+    (chosen &&
+      (!renewalWindow ||
+        !sameRenewalSource(chosen.preview.current, preview?.current) ||
+        !sameCoverageWindow(chosen.preview.window, renewalWindow) ||
+        !sameReceiptList(saved, chosen.references))) ||
+    (state.kind === 'RENEWAL_CHANGED' && state.reference !== expectedReference) ||
     (state.kind === 'SIMULATED' &&
       state.reopened &&
-      (!state.recoveryReference || state.recoveryReference !== saved[0]))
+      (!state.recoveryReference || state.recoveryReference !== expectedReference))
   ) {
     if (!invalidated) setInvalidated(true);
     return (
       <div dir="rtl" className="flex flex-col gap-2">
-        <Alert tone="info">آخرین رسید این زبانه تغییر کرده یا دیگر در دسترس نیست.</Alert>
+        <Alert tone="info">
+          {chosen
+            ? 'فهرست رسیدها یا شرایط تمدید تغییر کرده است. رسید را دوباره انتخاب کنید.'
+            : 'آخرین رسید این زبانه تغییر کرده یا دیگر در دسترس نیست.'}
+        </Alert>
         <Button type="button" tone="secondary" onClick={() => select('LEAVE_RECEIPT')}>
           بازگشت به بررسی بیمه
         </Button>
@@ -4415,7 +4455,6 @@ function OfferReview({
     );
   }
   const message = reviewMessage(state);
-  const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
   const quote = renewal ? preview : newSale;
   const receiptComparison =
@@ -4459,12 +4498,16 @@ function OfferReview({
   const choices = comparison.matches.filter((id) => review.tokens[id]);
   const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
+  const chosenLabel = chosen
+    ? 'رسید شبیه‌سازی تمدید شمارهٔ ' + toPersianDigits(String(saved.indexOf(chosen.reference) + 1))
+    : undefined;
   const receiptRequest: RefreshRequest | undefined =
     !pending &&
     reopened &&
     initial.kind === 'SAVED_RECEIPT' &&
-    initial.reference === state.recoveryReference &&
-    saved.length === 1 &&
+    (chosen
+      ? matchesQuote(chosen.preview, state)
+      : saved.length === 1 && initial.reference === state.recoveryReference) &&
     renewalWindow &&
     preview &&
     review.tokens[state.sample] &&
@@ -4474,7 +4517,7 @@ function OfferReview({
           previous: displayedTerms(state),
           savedChoice: {
             references: saved,
-            label: 'رسید شبیه‌سازی تمدید',
+            label: chosenLabel ?? 'رسید شبیه‌سازی تمدید',
             renewal: preview.current,
           },
         }
@@ -4513,7 +4556,7 @@ function OfferReview({
   const restored = initial.kind === 'RETRY' || reopened;
   const canReopen =
     (state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY') &&
-    state.reference === saved[0];
+    state.reference === expectedReference;
   const simulated =
     state.kind === 'SIMULATED' &&
     (restored || choices.includes(state.sample)) &&
@@ -4800,14 +4843,37 @@ function OfferReview({
           ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
           : 'بررسی آزمایشی تمدید بیمه‌نامه'}
       </h3>
+      {chosenLabel && <p className="text-sm text-content-muted">{chosenLabel}</p>}
       {canReopen && (
         <form action={action} className="flex flex-col gap-2">
           {state.kind === 'RECEIPT_RETRY' && !pending && (
             <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
           )}
-          <Button type="submit" tone="secondary" disabled={pending}>
-            نمایش آخرین رسید شبیه‌سازی در این زبانه
-          </Button>
+          {!chosen && (
+            <Button type="submit" tone="secondary" disabled={pending}>
+              نمایش آخرین رسید شبیه‌سازی در این زبانه
+            </Button>
+          )}
+          {renewalWindow && preview && saved.length > 1 && (
+            <fieldset disabled={pending} className="flex min-w-0 flex-wrap gap-2 text-sm">
+              <legend>انتخاب رسید تمدید برای مقایسه با پیشنهادهای تازه</legend>
+              <p className="w-full text-content-muted">
+                رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین
+              </p>
+              {saved.map((reference, index) => (
+                <Button
+                  key={reference}
+                  type="button"
+                  tone="secondary"
+                  onClick={() =>
+                    startTransition(() => action({ reference, references: saved, preview }))
+                  }
+                >
+                  بررسی رسید تمدید شمارهٔ {toPersianDigits(String(index + 1))}
+                </Button>
+              ))}
+            </fieldset>
+          )}
         </form>
       )}
       {state.kind === 'RECEIPT_UNAVAILABLE' && (
@@ -4973,6 +5039,9 @@ function OfferReview({
           />
         ) : null}
         {reviewed && refreshControl}
+        {chosen && reopened && !pending && !receiptRequest && (
+          <Alert tone="info">این رسید با شرایط فعلی تمدید قابل مقایسه نیست.</Alert>
+        )}
         {receiptRequest && (
           <Button type="button" tone="secondary" onClick={() => refreshOffers(receiptRequest)}>
             مقایسهٔ رسید تمدید با پیشنهادهای تازه
