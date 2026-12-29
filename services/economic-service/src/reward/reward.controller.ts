@@ -49,6 +49,7 @@ import {
   type PersonalPurchaseCompensationReceipt,
   type PersonalPurchaseHistory,
   personalPurchaseHistoryRequest,
+  type PersonalPurchaseOutcome,
   type PersonalPurchaseOutcomePage,
   type PersonalPurchaseStatement,
   purchaseBreakdownRequest,
@@ -1411,6 +1412,39 @@ export class RewardController {
       rewards: result.rewards.map(toRewardView),
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     };
+  }
+
+  @Post('me/purchase/outcome')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s confirmed purchase reward outcome for one order',
+    description:
+      'Read only. Requires parts, rewards and a fixture. Returns the current outcome from the caller’s purchase history, including any confirmed offset. Missing, foreign and unconfirmed orders return null. Points are decimal strings with no spendable credit.',
+  })
+  @ApiBody({ schema: purchaseStatementBody })
+  @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'outcome'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        outcome: {
+          oneOf: [...purchaseOutcomeVariants, { type: 'object', nullable: true, enum: [null] }],
+        },
+      },
+    },
+  })
+  myPurchaseOutcome(
+    @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; outcome: PersonalPurchaseOutcome | null } {
+    return { source: 'FIXTURE', outcome: this.rewards.myPurchaseOutcome(body.orderId) };
   }
 
   @Post('me/purchase/outcomes')

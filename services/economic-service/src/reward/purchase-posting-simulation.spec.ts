@@ -334,8 +334,14 @@ describe('isolated purchase posting simulation', () => {
         details: [{ ruleId, points: 15, periodKey: '2026-03' }],
       });
       expect(await duplicate()).toBeNull();
-      const outcomes = (target: Pick<PurchasePostingSimulation, 'myOutcomeHistory'>) =>
-        runWithContext(buyer, () => target.myOutcomeHistory({}));
+      const outcomes = (
+        target: Pick<PurchasePostingSimulation, 'myOutcomeHistory' | 'myOutcome'>,
+      ) =>
+        runWithContext(buyer, () => {
+          const history = target.myOutcomeHistory({});
+          expect(target.myOutcome(first.orderId)).toStrictEqual(history.items[0]?.outcome ?? null);
+          return history;
+        });
       expect(outcomes(simulation)).toStrictEqual({ items: [] });
       expect(await duplicate()).toStrictEqual({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' });
       expect(simulation.reversal(purchase)).toBeNull();
@@ -362,6 +368,12 @@ describe('isolated purchase posting simulation', () => {
         status: 'REFUSED',
         reason: 'NO_ELIGIBLE_RULE',
       });
+      expect(outcomes(restored)).toStrictEqual(page);
+      expect(
+        runWithContext({ ...buyer, organizationId: supplier }, () =>
+          restored.myOutcome(first.orderId),
+        ),
+      ).toBeNull();
       expect(restored.checkpointTenant(tenantScope, saved)).toStrictEqual(saved);
       expect(reversalDb.$queryRaw).not.toHaveBeenCalled();
     }));
@@ -512,7 +524,7 @@ describe('isolated purchase posting simulation', () => {
     };
   }
 
-  it('pages frozen outcomes in buyer order through a late offset, duplicate and restart', () =>
+  it('matches each order to buyer history through a late offset, duplicate and restart', () =>
     runWithContext(principal, async () => {
       const { store, db, handler } = await postedSettlement();
       const excluded = settlementFor(second);
@@ -524,10 +536,19 @@ describe('isolated purchase posting simulation', () => {
         async (_tenant, id) =>
           [excluded, last].find((row) => row.purchase.settlementId === id)?.route ?? null,
       );
+      expect(await simulation.simulate(second)).toBe(0);
+      expect(runWithContext(buyer, () => simulation.myOutcome(second.orderId))).toBeNull();
+      expect(await simulation.deliver(excluded.settled)).toStrictEqual({ addedPoints: 0 });
       expect(await simulation.deliver(excluded.settled)).toStrictEqual({ addedPoints: 0 });
       expect(await simulation.deliver(last.settled)).toStrictEqual({ addedPoints: 5 });
       const page = (target: PurchasePostingFixtureStore, cursor?: string) =>
-        runWithContext(buyer, () => target.myOutcomeHistory({ cursor, limit: 2 }));
+        runWithContext(buyer, () => {
+          const history = target.myOutcomeHistory({ cursor, limit: 2 });
+          for (const { orderId, outcome } of history.items) {
+            expect(target.myOutcome(orderId)).toStrictEqual(outcome);
+          }
+          return history;
+        });
       const posted = {
         eligible: true,
         status: 'POSTED',
@@ -584,6 +605,8 @@ describe('isolated purchase posting simulation', () => {
         { ...buyer, organizationId: supplier },
       ]) {
         runWithContext(other, () => {
+          expect(fresh.myOutcome(first.orderId)).toBeNull();
+          expect(fresh.myOutcome(second.orderId)).toBeNull();
           expect(fresh.myOutcomeHistory({})).toStrictEqual({ items: [] });
           expect(() => fresh.myOutcomeHistory({ cursor: second.orderId })).toThrow();
         });
@@ -1466,6 +1489,7 @@ describe('isolated purchase posting simulation', () => {
         expect(await handler.simulate(first)).toBe(0);
         expect(handler.postedPoints(first, ruleId)).toBeUndefined();
         expect(await handler.deliver(settled)).toBeNull();
+        expect(runWithContext(buyer, () => handler.myOutcome(first.orderId))).toBeNull();
         expect(runWithContext(buyer, () => handler.myOutcomeHistory({}))).toStrictEqual({
           items: [],
         });
@@ -2357,6 +2381,7 @@ describe('isolated purchase posting simulation', () => {
       expect(ledger.postedPoints(first, ruleId)).toBe(15);
       expect(ledger.postedPoints(second, ruleId)).toBe(5);
       // This fixture has no grant identities for verifying offsets.
+      expect(runWithContext(buyer, () => ledger.myOutcome(second.orderId))).toBeNull();
       expect(runWithContext(buyer, () => ledger.myStatement(second.orderId))).toBeNull();
       expect(runWithContext(buyer, () => ledger.myBreakdown(second.orderId))).toBeNull();
       expect(runWithContext(buyer, () => ledger.myHistory({}))).toStrictEqual({ items: [] });
