@@ -182,6 +182,7 @@ const records = {
       organizationId,
       id: 'rfq-' + i,
       aggregationId: 'group-' + i,
+      productId: 'product-' + i,
       status: 'AWARDED',
       totalQuantity: i + 2,
     },
@@ -445,6 +446,8 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
       assert.equal(input, check?.sql);
       if (database === 'rasta_asset')
         return JSON.stringify([database, insuranceReadback(input, data.records, data.attempts)]);
+      if (database === 'rasta_procurement')
+        return JSON.stringify([database, procurementReadback(input, data.records)]);
       return JSON.stringify([database, fingerprints(data.records)]);
     }
     assert.match(input, markerReadback);
@@ -621,6 +624,7 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     raw.replace('{', '{"revision":"duplicate",'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[0][1]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][2]), 'null'),
+    raw.replace(JSON.stringify(transactions.rasta_procurement[0][3]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[0][5]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][6]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[0][7]), 'null'),
@@ -672,7 +676,7 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'demand_request' | 'quotation' | 'quotation_receipt' | 'payment_intent' | 'payment_reconciliation_task' | 'payment_reconciliation_resolution' | 'ledger_entry' | 'return_line'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'rfq' | 'quotation' | 'quotation_receipt' | 'payment_intent' | 'payment_reconciliation_task' | 'payment_reconciliation_resolution' | 'ledger_entry' | 'return_line'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
@@ -741,6 +745,108 @@ for (const [scenario, link, product, expected] of /** @type {const} */ ([
     );
   });
 }
+
+// Run the actual RFQ predicate on restored rows. The source manifest pins the
+// raw fingerprints independently, even when the source itself has a bad link.
+/** @param {string} sql @param {TestRow[][]} rows @returns {(string | null)[][]} */
+function procurementReadback(sql, rows) {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const query = db.prepare(`
+      WITH demand_aggregation AS (
+             SELECT value ->> 'organizationId' AS organization_id, value ->> 'id' AS id,
+                    value ->> 'productId' AS product_id FROM json_each($groups)
+           ),
+           rfq AS (
+             SELECT value ->> 'organizationId' AS organization_id, value ->> 'id' AS id,
+                    value ->> 'aggregationId' AS aggregation_id, value ->> 'productId' AS product_id
+             FROM json_each($rfqs)
+           )
+      SELECT ${fixtureAggregate(sql, 'rfq')} AS evidence FROM (SELECT $org AS tenant)`);
+    const groups = JSON.stringify(rows.map(([, group]) => group));
+    const rfqs = JSON.stringify(rows.map(([, , rfq]) => rfq));
+    return fingerprints(rows).map(([org, demand, group, rfq, ...others]) => {
+      const evidence = query.get({ org, groups, rfqs })?.evidence;
+      return [org, demand, group, evidence ? rfq : null, ...others];
+    });
+  } finally {
+    db.close();
+  }
+}
+
+test('a grouped purchase restores with the same buyer, product and source aggregation', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const restored = await disposable(source).restore(recoveryPlan(profile));
+  const file = join(source.root, 'rasta_procurement');
+  const { records: purchases } = JSON.parse(readFileSync(file, 'utf8'));
+  for (const [i, org] of tenants.entries()) {
+    const [demand, group, rfq, quotation, order, line] = purchases[i];
+    for (const row of [demand, group, rfq, quotation, order, line])
+      assert.equal(row.organizationId, org);
+    assert.equal(group.id, 'group-' + i);
+    assert.equal(group.productId, 'product-' + i);
+    assert.equal(demand.productId, group.productId);
+    assert.equal(demand.aggregationId, group.id);
+    assert.equal(rfq.aggregationId, group.id);
+    assert.equal(rfq.productId, group.productId);
+    assert.equal(rfq.totalQuantity, group.quantity);
+    assert.equal(quotation.rfqId, rfq.id);
+    assert.equal(order.rfqId, rfq.id);
+    assert.equal(order.quotationId, quotation.id);
+    assert.equal(line.purchaseOrderId, order.id);
+    assert.equal(line.quantity, group.quantity);
+  }
+  await restored.recheck();
+});
+
+for (const [fault, change] of /** @type {const} */ ([
+  ['missing aggregation', { aggregationId: null }],
+  ['orphaned aggregation', { aggregationId: 'missing' }],
+  ['another buyer’s aggregation', { aggregationId: 'group-1', productId: 'product-1' }],
+  ['different product', { productId: 'product-1' }],
+])) {
+  test(`RFQ with ${fault} stops restore despite matching quotation fingerprints`, async (t) => {
+    const tables = structuredClone(records);
+    const database = 'rasta_procurement';
+    Object.assign(tables[database][0][2], change);
+    const source = fixture(t, 'clean', profile, true, tables);
+    const trusted = JSON.parse(source.bundle.restoreManifest).transactions[database];
+    assert.deepEqual(trusted[0].slice(4), transactions.rasta_procurement[0].slice(4));
+    const check = TRANSACTION_CHECKS.get(database);
+    assert.ok(check);
+    const actual = procurementReadback(check.sql, tables[database]);
+    assert.deepEqual(actual[0], trusted[0].with(3, null));
+    assert.deepEqual(actual[1], trusted[1]);
+    await assert.rejects(disposable(source).restore(recoveryPlan(profile)), {
+      message: 'Province restore drill failed during transaction check.',
+      provinceFailure: provinceRestoreFailure({ phase: 'transaction check', database }),
+    });
+    assert.deepEqual(source.state.restores, databases.slice(0, databases.indexOf(database) + 1));
+  });
+}
+
+test('one unquoted RFQ with a broken link invalidates only its buyer’s RFQ evidence', (t) => {
+  const check = TRANSACTION_CHECKS.get('rasta_procurement');
+  assert.ok(check);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const readback = db.prepare(`
+    WITH tenants(tenant) AS (VALUES ($a), ($b)),
+         demand_aggregation(organization_id, id, product_id) AS (
+           VALUES ($a, 'first', 'other'), ($a, 'group-a', 'part'), ($b, 'group-b', 'part')
+         ),
+         rfq(organization_id, id, aggregation_id, product_id) AS (
+           VALUES ($a, 'awarded', 'first', 'other'), ($a, 'open-a', $link, 'part'),
+                  ($b, 'open-b', 'group-b', 'part')
+         )
+    SELECT ${fixtureAggregate(check.sql, 'rfq')} AS evidence FROM tenants ORDER BY tenant`);
+  /** @param {string} link */
+  const evidence = (link) =>
+    readback.all({ a: tenants[0], b: tenants[1], link }).map((row) => row.evidence);
+  assert.deepEqual(evidence('group-a'), [2, 1]);
+  assert.deepEqual(evidence('group-b'), [null, 1]);
+  assert.deepEqual(evidence('missing'), [null, 1]);
+});
 
 test('every unselected quotation needs its own tenant’s RFQ even without a purchase order', (t) => {
   const check = TRANSACTION_CHECKS.get('rasta_procurement');
@@ -961,18 +1067,20 @@ test('receipt SQL follows RFQ sequence across suppliers, per-quotation revisions
 
 test('a rejected demand digest stops restore without disclosing demand or bid details', (t) =>
   assertRejectedProcurementDigest(t, 'demand'));
+test('a rejected RFQ digest stops restore without disclosing group or bid details', (t) =>
+  assertRejectedProcurementDigest(t, 'rfq'));
 test('a rejected quotation digest stops restore without disclosing sealed terms', (t) =>
   assertRejectedProcurementDigest(t, 'quotation'));
 test('a rejected receipt digest stops restore without disclosing receipt details', (t) =>
   assertRejectedProcurementDigest(t, 'receipt'));
 
-/** @param {import('node:test').TestContext} t @param {'demand' | 'quotation' | 'receipt'} table */
+/** @param {import('node:test').TestContext} t @param {'demand' | 'rfq' | 'quotation' | 'receipt'} table */
 async function assertRejectedProcurementDigest(t, table) {
   const source = fixture(t, 'clean', profile, true);
   const database = 'rasta_procurement';
   const { run } = source.drill;
   const [a, b] = transactions.rasta_procurement;
-  const column = { demand: 1, quotation: 4, receipt: 7 }[table];
+  const column = { demand: 1, rfq: 3, quotation: 4, receipt: 7 }[table];
   let privateReadback = false;
   source.drill.run = async (command, args, options) => {
     if (options.database !== database || options.input !== TRANSACTION_CHECKS.get(database)?.sql)

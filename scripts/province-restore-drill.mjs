@@ -330,8 +330,14 @@ const LINK_SQL = quotationHashSql(
   't.content_commitment',
 );
 
-// Hash ungrouped demands too. Every linked demand must match its tenant's
-// aggregation for the same product before we accept the demand digest.
+// Demands may be ungrouped. Every RFQ, including one without bids, requires
+// a source aggregation for the same buyer and product.
+const MATCHING_AGGREGATION_SQL = `EXISTS (
+       SELECT 1 FROM public.demand_aggregation a
+       WHERE a.organization_id = t.organization_id AND a.id = t.aggregation_id
+         AND a.product_id = t.product_id
+     )`;
+
 // Check every quotation against its buyer's RFQ and its latest receipt,
 // including bids with no PO. Rank all receipts before looking up their owners:
 // an orphan must invalidate the digest, never disappear through an inner join.
@@ -342,15 +348,13 @@ SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET bytea_output = 'hex';
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
-  (SELECT CASE WHEN bool_and(t.aggregation_id IS NULL OR EXISTS (
-       SELECT 1 FROM public.demand_aggregation a
-       WHERE a.organization_id = t.organization_id AND a.id = t.aggregation_id
-         AND a.product_id = t.product_id
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+  (SELECT CASE WHEN bool_and(t.aggregation_id IS NULL OR ${MATCHING_AGGREGATION_SQL})
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.demand_request t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.demand_aggregation t WHERE t.organization_id = tenant),
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(${MATCHING_AGGREGATION_SQL})
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.rfq t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.rfq r
