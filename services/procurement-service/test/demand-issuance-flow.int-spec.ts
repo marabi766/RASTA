@@ -11,6 +11,7 @@ import {
 import { demandIdsDigest } from '../src/events/events';
 import { authenticatedQuotationReceiptSchema, quotationListSchema } from '../src/quotation/dto';
 import { rfqViewSchema, type RfqView } from '../src/rfq/dto';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import { actor, buyer, client, key } from './api-helpers';
 import { newProductId } from './helpers';
@@ -242,7 +243,7 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
     return { issued, first, supplier, rival };
   }
 
-  it('accepts one sealed bid on reinstatement and reveals it only after authorized opening', async () => {
+  it('opens the reinstated supplier’s sealed bid once, after a distinct confirmer regains authority', async () => {
     const { api, clock } = h;
     const { issued, first, supplier, rival } = await issueGroupedRfq();
     const { id, organizationId } = issued;
@@ -324,6 +325,7 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
     const late = await put(actor(rival, ['SUPPLIER'])).expect(422);
     expect(late.body.details[0].code).toBe('QUOTATION_WINDOW_CLOSED');
     const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
+    expect(closed).toMatchObject({ status: 'CLOSED', version: issued.version + 1 });
     const revision = await put(token, key(), receipt.revision).expect(422);
     expect(revision.body.details[0].code).toBe('QUOTATION_WINDOW_CLOSED');
     expect(await h.events(organizationId, 'QUOTATION_SUBMITTED')).toEqual(events);
@@ -347,6 +349,8 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
         },
       ],
     });
+    const confirmer = h.admin(organizationId, CONFIRMER);
+    await confirmer.quotations(id).expect(200, sealed);
     const proposal = await first
       .openQuotations(id, { expectedVersion: closed.version })
       .expect(202);
@@ -355,18 +359,42 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
     const self = await first.openQuotations(id, confirmation).expect(403);
     await first.quotations(id).expect(200, sealed);
     expect(await h.events(organizationId, 'QUOTATIONS_OPENED')).toEqual([]);
-    expectNotDisclosed(
-      [early.body, proposal.body, self.body],
-      [supplier, bid.quotationId, ...confidential],
-    );
-    await h
-      .admin(organizationId, CONFIRMER)
-      .openQuotations(id, confirmation)
-      .expect(200, {
+
+    // Keep the bearer, signed proposal and key fixed. Only the confirmer's live role changes.
+    const identity = api.get(OpeningMemberships);
+    const read = identity.read.bind(identity);
+    let revokedConfirmer = true;
+    jest.spyOn(identity, 'read').mockImplementation(async (userId) => {
+      const snapshot = await read(userId);
+      if (userId !== CONFIRMER || !revokedConfirmer) return snapshot;
+      return { ...snapshot, memberships: [{ organizationId, roles: ['PROCUREMENT_USER'] }] };
+    });
+    const confirmationKey = key();
+    const confirm = (): request.Test => confirmer.openQuotations(id, confirmation, confirmationKey);
+    fetchChain.mockClear();
+    const deniedOpening = await confirm().expect(403);
+    expect(deniedOpening.body.code).toBe('FORBIDDEN');
+    expect(fetchChain).not.toHaveBeenCalled();
+    await first.rfq(id).expect(200, closed);
+    await first.quotations(id).expect('Cache-Control', 'private, no-store').expect(200, sealed);
+    expect(await h.events(organizationId, 'QUOTATIONS_OPENED')).toEqual([]);
+    const decisions = await h.events(organizationId, 'RFQ_OPENING');
+    expect(decisions.filter((event) => event.actorId === CONFIRMER)).toEqual([
+      {
         rfqId: id,
-        status: 'EVALUATING',
-        version: closed.version + 1,
-      });
+        organizationId,
+        rfqVersion: closed.version,
+        actorId: CONFIRMER,
+        outcome: 'DENIED',
+        refusalCode: 'FORBIDDEN',
+      },
+    ]);
+
+    revokedConfirmer = false;
+    const result = { rfqId: id, status: 'EVALUATING', version: closed.version + 1 };
+    await confirm().expect(200, result);
+    const evaluating = { ...closed, status: result.status, version: result.version };
+    await first.rfq(id).expect(200, evaluating);
     const opened = await first
       .quotations(id)
       .expect('Cache-Control', 'private, no-store')
@@ -397,6 +425,28 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
         outcome: 'OPENED',
       },
     ]);
+
+    // Revocation also blocks the cached confirmation and the now-readable bid.
+    revokedConfirmer = true;
+    const deniedReplay = await confirm().expect(403);
+    expect(deniedReplay.body.code).toBe('FORBIDDEN');
+    const deniedReview = await confirmer.quotations(id).expect(403);
+    expect(deniedReview.body.code).toBe('FORBIDDEN');
+    revokedConfirmer = false;
+    await confirm().expect(200, result);
+    const stale = await confirmer.openQuotations(id, confirmation).expect(409);
+    expect(stale.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+    await first.rfq(id).expect(200, evaluating);
+    await confirmer
+      .quotations(id)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, opened.body);
+    expect(await h.events(organizationId, 'QUOTATIONS_OPENED')).toEqual(opening);
+    const openingRefusals = [early, self, deniedOpening, deniedReplay, deniedReview, stale];
+    expectNotDisclosed(
+      [proposal.body, ...openingRefusals.map((response) => response.body)],
+      [supplier, rival, bid.quotationId, ...confidential],
+    );
     const reader = await client(api, buyer(organizationId)).quotations(id).expect(403);
     const other = await h.admin(h.org()).quotations(id).expect(404);
     const invited = await invitee.quotations(id).expect(404);
@@ -407,6 +457,7 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
       duplicate,
       late,
       revision,
+      ...openingRefusals,
       reader,
       other,
       invited,
