@@ -290,9 +290,9 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 }
-// One immutable line per issued PO. Check the buyer, winning bid and exact
-// terms without opening the sealed quotation. Hash every row, including the
-// order's issuance metadata. A broken link must invalidate the whole tenant.
+// Check every quotation against its buyer's RFQ, including bids with no PO.
+// Each issued PO also needs its winning bid and one immutable line with the
+// exact terms. A broken link invalidates the tenant without opening sealed bids.
 const PROCUREMENT_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -304,7 +304,10 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      FROM public.demand_aggregation t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.rfq t WHERE t.organization_id = tenant),
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.rfq r
+       WHERE r.organization_id = t.organization_id AND r.id = t.rfq_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.quotation t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.quotation q
