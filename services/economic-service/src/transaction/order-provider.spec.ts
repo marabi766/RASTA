@@ -1305,7 +1305,7 @@ describe('settlement receipt', () => {
 
   it('refuses missing payer escrow even with enough spendable funds', async () => {
     const { setup } = settlementWithoutPayerHold();
-    const { tx, walletRepository, wallets, ledger, commissions, repository } = setup;
+    const { tx, walletRepository } = setup;
     await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
       code: 'BUSINESS_RULE_VIOLATION',
       message: 'The held funds are not on this transaction’s wallet',
@@ -1316,20 +1316,74 @@ describe('settlement receipt', () => {
       reference: id,
       referenceType: 'TRANSACTION',
     });
+    expectNoSettlementEffects(setup);
+  });
+
+  it.each([true, false])(
+    'rejects equal amounts in different escrow currencies then settles once on retry (fundsHeld=%s)',
+    async (fundsHeld) => {
+      const { setup, transaction, journal, settlement, commission, replay } = freshSettlement();
+      const { walletRepository, wallets, ledger, commissions, tx, repository } = setup;
+      transaction.fundsHeld = fundsHeld;
+      expect(setup.hold.amountMinor).toBe(transaction.grossAmountMinor);
+      expect(setup.hold.currency).toBe(transaction.currency);
+      walletRepository.findActiveHold.mockResolvedValueOnce({ ...setup.hold, currency: 'USD' });
+      await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'The held currency does not match the transaction currency',
+      });
+      expectNoSettlementEffects(setup);
+
+      // The same key can be claimed again once the lookup returns matching escrow.
+      setup.claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'retry-token' });
+      const result = await runWithContext(saga, setup.settle);
+      const { responseBody, claimToken } = tx.idempotencyKey.updateMany.mock.calls[0]![0].data;
+      Object.assign(settlement, tx.settlement.create.mock.calls[0]![0].data);
+      journal.postedAt = commission.appliedAt = settlement.settledAt;
+      Object.assign(transaction, {
+        status: 'SETTLED',
+        settlement,
+        commission,
+        settledAt: settlement.settledAt,
+      });
+      await expect(replay(responseBody, 201, claimToken)).resolves.toStrictEqual(result);
+      expect(ledger.post.mock.calls[0]![1].entries).toEqual(
+        journal.entries.map(({ account, ...entry }) => ({ ...entry, accountId: account.purpose })),
+      );
+      expect(walletRepository.recomputeFromLedger).toHaveBeenCalledTimes(2);
+      for (const effect of [
+        commissions.chargeFor,
+        commissions.record,
+        wallets.markHoldReleased,
+        ledger.post,
+        ledger.enqueue,
+        tx.settlement.create,
+        repository.transition,
+        tx.idempotencyKey.updateMany,
+        setup.release,
+      ])
+        expect(effect).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  function expectNoSettlementEffects(setup: ReturnType<typeof freshSettlement>['setup']): void {
+    const { tx, walletRepository, wallets, ledger, commissions, repository } = setup;
     for (const effect of [
       commissions.chargeFor,
       commissions.record,
+      ledger.resolveAccount,
       ledger.post,
       ledger.enqueue,
       wallets.markHoldReleased,
       walletRepository.recomputeFromLedger,
       tx.settlement.create,
       repository.transition,
+      tx.transaction.updateMany,
       tx.idempotencyKey.updateMany,
     ])
       expect(effect).not.toHaveBeenCalled();
     expect(setup.release).toHaveBeenCalledTimes(1);
-  });
+  }
 
   it.each([{ settlementAuthorised: false }, { settlementBarred: true }])(
     'checks settlement authority before reporting missing escrow for %j',

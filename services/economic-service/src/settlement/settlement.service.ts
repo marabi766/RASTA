@@ -565,6 +565,10 @@ export class SettlementService {
         'The held amount does not match the transaction amount; settle it manually',
         { transactionId, holdId: hold.id },
       );
+    } else if (hold.currency !== transaction.currency) {
+      throw RastaError.businessRule('The held currency does not match the transaction currency', {
+        transactionId,
+      });
     }
 
     // What was decided when the source fact was recorded (docs/23 D-057);
