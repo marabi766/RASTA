@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import {
+  claimHistoryAnchor,
+  recordClaimFormValues,
   fetchInspections,
   fetchInsurancePolicies,
   policyHistoryAnchor,
@@ -8,19 +10,37 @@ import {
 import { fetchDossier } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { fetchAvailability, fetchAvailabilityWindows } from '@/server/fleet-availability';
-import { callGateway, GatewayRequestError } from '@/server/gateway';
+import { redirect } from 'next/navigation';
+import {
+  callGateway,
+  callGatewayWrite,
+  GatewayOutcomeUnknownError,
+  GatewayRequestError,
+} from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
+import { submitClaimRecord } from './record-actions';
+import { IDLE_RECORD_FORM } from './record-form-state';
 import { DossierScreen } from './DossierScreen';
 import AssetDossierPage from './page';
 
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual('next/navigation'),
+  redirect: jest.fn(() => {
+    throw new Error('test redirect');
+  }),
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
 }));
-jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
+jest.mock('@/server/write', () => {
+  const actual = jest.requireActual<typeof import('@/server/write')>('@/server/write');
+  return { ...actual, writeThroughGateway: jest.fn(actual.writeThroughGateway) };
+});
 jest.mock('@/server/assets', () => {
   const actual = jest.requireActual<typeof import('@/server/assets')>('@/server/assets');
   return { ...actual, fetchDossier: jest.fn(actual.fetchDossier) };
@@ -51,6 +71,7 @@ jest.mock('@/server/province', () => ({
 }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
     WEB_SESSION_SECRET: 'test-only'.repeat(5),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
@@ -103,6 +124,7 @@ function answer(
   claims = [other, selected],
   policies = [policy],
   dossierStatus = 200,
+  files?: { dossier: readonly unknown[]; evidence: readonly unknown[]; assetStatus?: string },
 ): void {
   gateway.mockClear().mockImplementation(async ({ path }) => {
     const correlationId = 'test';
@@ -114,11 +136,12 @@ function answer(
           asset: {
             id: assetId,
             organizationId,
-            status: 'ACTIVE',
+            status: files?.assetStatus ?? 'ACTIVE',
             name: 'لودر نمونه',
             type: 'LOADER',
           },
           compliance: { operable: true },
+          documents: files?.dossier ?? [],
           costs: {
             totalMinor: '0',
             maintenanceMinor: '0',
@@ -134,7 +157,7 @@ function answer(
     }
     if (path === claimsPath) return { data: claims, correlationId };
     if (path === `${claimsPath}/${selected.id}`) {
-      const documents = [
+      const documents = files?.evidence ?? [
         { id: 'CLD-ONE', documentId: 'DOC-ONE', state: 'ATTACHED', documentRemovedAt: null },
       ];
       return { data: { ...selected, coveragePeriod, documents }, correlationId };
@@ -599,4 +622,474 @@ it('does not echo malformed, ambiguous or differently scoped selections on failu
   expect(screen.queryByRole('link', { name: retryName })).toBeNull();
   expect(container.innerHTML).not.toContain(focus);
   expect(claimReads()).toEqual([]);
+});
+
+describe('filing a claim and attaching an existing asset document', () => {
+  const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
+  const doc = { id: 'ADR-ONE', documentId: 'DOC-ONE', kind: 'OTHER', title: 'گزارش حادثه' };
+  const attachment = {
+    id: 'CLD-ONE',
+    documentId: doc.documentId,
+    attachedBy: manager.subject,
+    attachedAt: selected.incidentAt,
+    state: 'ATTACHED',
+    documentRemovedAt: null,
+  };
+  const focus = claimHistoryAnchor(manager, assetId, selected.id);
+  const title = 'ثبت درخواست خسارت';
+  const attachTitle = 'افزودن مدرک به پروندهٔ خسارت';
+  const sent = jest.mocked(callGatewayWrite);
+  const filingBody = {
+    policyId: policy.id,
+    incidentAt: selected.incidentAt,
+    description: 'شرح محرمانهٔ حادثه برای ثبت پرونده',
+    claimNumber: 'PRIV-CLAIM-TEST',
+    claimedAmountMinor: '9007199254740993',
+  };
+  const receipt = {
+    ...selected,
+    ...filingBody,
+    submittedBy: manager.subject,
+    approvedAmountMinor: null,
+    decidedAt: null,
+    decidedBy: null,
+    decisionNotes: null,
+    settledAt: null,
+    settlementReference: null,
+    createdAt: selected.incidentAt,
+    updatedAt: selected.incidentAt,
+  };
+  const files = { dossier: [doc], evidence: [] };
+
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(manager);
+    jest.mocked(redirect).mockClear();
+    sent.mockReset();
+    answer(200, [selected], [policy], 200, files);
+  });
+
+  function selectFirstOption(label: string): HTMLFormElement {
+    fireEvent.click(screen.getByText(label + '…'));
+    const form = screen.getByRole<HTMLFormElement>('form', { name: label });
+    const select = within(form).getByRole<HTMLSelectElement>('combobox');
+    const option = select.options[1];
+    if (!option) throw new Error('Missing scoped option');
+    fireEvent.change(select, { target: { value: option.value } });
+    return form;
+  }
+
+  function filing(): FormData {
+    const form = new FormData(selectFirstOption(title));
+    form.set('incidentAt', '2026-06-01T03:30');
+    form.set('description', filingBody.description);
+    form.set('claimNumber', filingBody.claimNumber);
+    form.set('claimedAmountMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+    return form;
+  }
+
+  function refresh(): Record<string, string> {
+    const url = jest.mocked(redirect).mock.calls.at(-1)?.[0];
+    if (!url) throw new Error('Missing redirect');
+    const target = new URL(url, 'http://portal.test');
+    expect(target.pathname).toBe('/assets/' + assetId);
+    expect(target.hash).toBe('#' + focus);
+    expect(target.searchParams.get('claimFocus')).toBe(focus);
+    expect(target.searchParams.get('claimRetry')).toBeTruthy();
+    expect(decodeURIComponent(url)).not.toMatch(
+      /CLM-TWO|INS-OLD|DOC-ONE|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+    );
+    return Object.fromEntries(target.searchParams);
+  }
+
+  it('refreshes one claim with one attachment after an ambiguous response and an exact retry', async () => {
+    answer(200, [], [policy], 200, files);
+    const view = render(await records());
+    const claim = filing();
+    sent.mockResolvedValueOnce({ data: receipt, correlationId: 'filed' });
+    await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, claim)).rejects.toThrow(
+      'test redirect',
+    );
+    const first = refresh();
+    answer(200, [selected], [policy], 200, files);
+    view.rerender(await records(first));
+    const documentForm = new FormData(selectFirstOption(attachTitle));
+    expect(documentForm.get('selection')).not.toBe(doc.documentId);
+    sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+    const held = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, documentForm);
+    expect(held).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: documentForm.get('submission'),
+    });
+    expect(redirect).toHaveBeenCalledTimes(1);
+
+    documentForm.set('claimIntent', 'retry');
+    sent.mockResolvedValueOnce({ data: attachment, correlationId: 'attached' });
+    await expect(submitClaimRecord(assetId, focus, held, documentForm)).rejects.toThrow(
+      'test redirect',
+    );
+    const second = refresh();
+    expect(second.claimRetry).not.toBe(first.claimRetry);
+    const credential = { accessToken: manager.accessToken, organizationId };
+    expect(sent).toHaveBeenCalledTimes(3);
+    expect(sent.mock.calls[0]?.[0]).toMatchObject({
+      method: 'POST',
+      path: claimsPath,
+      credential,
+      idempotencyKey: claim.get('submission'),
+    });
+    expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+    const attach = sent.mock.calls[1]?.[0];
+    expect(attach).toMatchObject({
+      method: 'POST',
+      path: claimsPath + '/' + selected.id + '/documents',
+      credential,
+      idempotencyKey: documentForm.get('submission'),
+    });
+    expect(attach?.body).toEqual({ documentId: doc.documentId });
+    expect(sent.mock.calls[2]?.[0]).toEqual(attach);
+    expect(claim.get('submission')).not.toBe(documentForm.get('submission'));
+
+    answer(200, [selected], [policy], 200, { ...files, evidence: [attachment] });
+    view.rerender(await records(second));
+    expect(claimReads()).toEqual([claimsPath, claimsPath + '/' + selected.id]);
+    const rows = screen.getAllByRole('listitem', { name: /خسارت [۰-۹]/ });
+    expect(rows).toHaveLength(1);
+    const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+    expect(within(row).getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeVisible();
+    expect(row.innerHTML).not.toMatch(/DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/);
+    expect(screen.queryByText(attachTitle + '…')).toBeNull();
+  });
+
+  it('renders only the identical attachment on retry, even after losing its response twice', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const form = selectFirstOption(attachTitle);
+    const original = Object.fromEntries(new FormData(form));
+    sent.mockRejectedValue(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+    for (const name of [attachTitle, 'ارسال دوبارهٔ همین درخواست']) {
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name }));
+      });
+      expect(within(form).queryByRole('combobox')).toBeNull();
+      expect(Object.fromEntries(new FormData(form))).toEqual({ ...original, claimIntent: 'retry' });
+    }
+    expect(sent).toHaveBeenCalledTimes(2);
+    expect(sent.mock.calls[0]?.[0]).toEqual(sent.mock.calls[1]?.[0]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['lost role', session],
+    [
+      'changed organization',
+      {
+        ...manager,
+        organizationId: 'ORG_2',
+        accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+      },
+    ],
+  ] as const)(
+    'refuses both signed commands before any read or write after a %s',
+    async (_, next) => {
+      render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+      const claim = filing();
+      const attach = new FormData(selectFirstOption(attachTitle));
+      gateway.mockClear();
+      jest.mocked(currentSession).mockResolvedValue(next);
+      for (const [anchor, form] of [
+        [null, claim],
+        [focus, attach],
+      ] as const) {
+        expect(await submitClaimRecord(assetId, anchor, IDLE_RECORD_FORM, form)).toMatchObject({
+          kind: 'REFUSED',
+        });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not offer filing or attachment to an operator', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    render(
+      await records({
+        ctx: pageContext(session),
+        claimFocus: claimHistoryAnchor(session, assetId, selected.id),
+      }),
+    );
+    expect(screen.queryByText(title + '…')).toBeNull();
+    expect(screen.queryByText(attachTitle + '…')).toBeNull();
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('binds CSRF, asset, claim and operation, and rejects duplicate or raw reference fields', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const claim = filing();
+    const form = selectFirstOption(attachTitle);
+    const attach = new FormData(form);
+    const duplicate = new FormData(form);
+    duplicate.append('selection', String(attach.get('selection')));
+    const injected = new FormData(form);
+    injected.append('documentId', 'DOC-FOREIGN');
+    const invalid = new FormData(form);
+    invalid.set('selection', 'DOC-FOREIGN');
+    gateway.mockClear();
+    for (const [target, anchor, body] of [
+      ['AST-FOREIGN', null, claim],
+      [assetId, claimHistoryAnchor(manager, assetId, other.id), attach],
+      [assetId, null, attach],
+      [assetId, focus, claim],
+      [assetId, focus, duplicate],
+      [assetId, focus, injected],
+    ] as const) {
+      expect(await submitClaimRecord(target, anchor, IDLE_RECORD_FORM, body)).toMatchObject({
+        kind: 'REFUSED',
+      });
+    }
+    expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, invalid)).toMatchObject({
+      kind: 'INVALID',
+    });
+    claim.set('csrf', 'invalid');
+    expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, claim)).toMatchObject({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(sent).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('rejects future incidents, short descriptions and fractional rials before calling the service', async () => {
+    render(await records());
+    const form = filing();
+    form.set('incidentAt', '2099-06-01T04:30');
+    form.set('description', 'شرح');
+    form.set('claimedAmountMinor', '۱۲.۵');
+    gateway.mockClear();
+    expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).toMatchObject({
+      kind: 'INVALID',
+      fieldErrors: {
+        incidentAt: expect.any(String),
+        description: expect.any(String),
+        claimedAmountMinor: expect.any(String),
+      },
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['foreign organization', [{ ...doc, organizationId: 'ORG_2' }], 'INVALID'],
+    ['foreign asset', [{ ...doc, assetId: 'AST-FOREIGN' }], 'INVALID'],
+    ['missing', [], 'NOT_FOUND'],
+    ['ambiguous', [doc, { ...doc, id: 'ADR-TWO' }], 'NOT_FOUND'],
+  ] as const)(
+    'rechecks the document against the current dossier (%s)',
+    async (_, dossier, kind) => {
+      render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+      const form = new FormData(selectFirstOption(attachTitle));
+      answer(200, [selected], [policy], 200, { dossier, evidence: [] });
+      expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, form)).toMatchObject({
+        kind,
+      });
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps an owner-side document refusal indistinguishable from a missing document', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const form = new FormData(selectFirstOption(attachTitle));
+    sent.mockRejectedValueOnce(
+      new GatewayRequestError(404, 'missing', { code: 'NOT_FOUND', message: 'unavailable' }),
+    );
+    expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, form)).toEqual({
+      kind: 'NOT_FOUND',
+      correlationId: 'missing',
+    });
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('omits empty optional fields and respects the service authorization decision', async () => {
+    render(await records());
+    const form = filing();
+    form.set('claimedAmountMinor', '');
+    form.set('claimNumber', '');
+    sent.mockRejectedValueOnce(
+      new GatewayRequestError(403, 'denied', { code: 'INSUFFICIENT_ROLE', message: 'unavailable' }),
+    );
+    expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).toEqual({
+      kind: 'FORBIDDEN',
+      correlationId: 'denied',
+    });
+    expect(sent.mock.calls[0]?.[0].body).toEqual({
+      policyId: policy.id,
+      description: filingBody.description,
+      incidentAt: filingBody.incidentAt,
+    });
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('does not confirm a mismatched receipt, change the held filing or reveal it after losing access', async () => {
+    render(await records());
+    const form = filing();
+    sent.mockResolvedValueOnce({
+      data: { ...receipt, claimedAmountMinor: '9007199254740992' },
+      correlationId: 'wrong-amount',
+    });
+    const held = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.set('claimIntent', 'retry');
+    form.set('description', 'تغییر شرح در تلاش دوباره');
+    expect(await submitClaimRecord(assetId, null, held, form)).toEqual(held);
+    form.set('description', filingBody.description);
+    jest.mocked(currentSession).mockResolvedValue(session);
+    expect(await submitClaimRecord(assetId, null, held, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: 'wrong-amount',
+    });
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('expires before the shortest owner retention even after an unknown filing', async () => {
+    render(await records());
+    const form = filing();
+    sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+    const held = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+    form.set('claimIntent', 'retry');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 59 * 60 * 1000);
+    try {
+      expect(await submitClaimRecord(assetId, null, held, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: 'lost',
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('replays the same multiline filing across HTML line endings', async () => {
+    render(await records());
+    const form = filing();
+    const description = 'شرح حادثه در دو سطر\nو شرح خسارت وارده';
+    form.set('description', description.replace('\n', '\r\n'));
+    sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+    const held = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+    form.set('description', description);
+    form.set('claimIntent', 'retry');
+    sent.mockResolvedValueOnce({ data: { ...receipt, description }, correlationId: 'filed' });
+    await expect(submitClaimRecord(assetId, null, held, form)).rejects.toThrow('test redirect');
+    expect(sent.mock.calls[0]?.[0].body).toEqual({ ...filingBody, description });
+    expect(sent.mock.calls[1]?.[0]).toEqual(sent.mock.calls[0]?.[0]);
+  });
+
+  it('checks asset retirement again before filing and attachment', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const claim = filing();
+    const attach = new FormData(selectFirstOption(attachTitle));
+    answer(200, [selected], [policy], 200, { ...files, assetStatus: 'DECOMMISSIONED' });
+    for (const [anchor, form] of [
+      [null, claim],
+      [focus, attach],
+    ] as const) {
+      expect(await submitClaimRecord(assetId, anchor, IDLE_RECORD_FORM, form)).toMatchObject({
+        kind: 'NOT_FOUND',
+      });
+    }
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('checks claim status again before attaching a document', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const attach = new FormData(selectFirstOption(attachTitle));
+    answer(200, [{ ...selected, status: 'SETTLED' }], [policy], 200, files);
+    expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, attach)).toMatchObject({
+      kind: 'NOT_FOUND',
+    });
+    expect(sent).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stale, cancelled or out-of-scope policy at submission', async () => {
+    render(await records());
+    const form = filing();
+    for (const candidate of [
+      { ...policy, id: 'INS-OTHER' },
+      { ...policy, assetId: 'AST-OTHER' },
+      { ...policy, organizationId: 'ORG_2' },
+      { ...policy, status: 'CANCELLED' },
+    ]) {
+      answer(200, [selected], [candidate], 200, files);
+      await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+    }
+    expect(sent).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('holds an attachment if the owner echoes another document', async () => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const attach = new FormData(selectFirstOption(attachTitle));
+    sent.mockResolvedValueOnce({
+      data: { ...attachment, documentId: 'DOC-OTHER' },
+      correlationId: 'mismatch',
+    });
+    const result = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, attach);
+    expect(result.kind).toBe('UNCONFIRMED');
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each(['login', 'receipt'])('isolates a held filing on a new %s', async (change) => {
+    const view = render(await records());
+    const form = selectFirstOption(title);
+    const ui = within(form);
+    fireEvent.change(ui.getByLabelText(/تاریخ و ساعت حادثه/), {
+      target: { value: '۱۴۰۵/۰۳/۱۱ ۰۳:۳۰' },
+    });
+    fireEvent.change(ui.getByLabelText(/شرح حادثه/), { target: { value: filingBody.description } });
+    fireEvent.change(ui.getByLabelText(/شمارهٔ پرونده/), {
+      target: { value: filingBody.claimNumber },
+    });
+    fireEvent.change(ui.getByLabelText(/مبلغ درخواستی/), { target: { value: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' } });
+    sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+    await act(async () => {
+      fireEvent.click(ui.getByRole('button', { name: title }));
+    });
+    expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+    view.rerender(await records());
+    expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeVisible();
+    const heldForm = new FormData(screen.getByRole<HTMLFormElement>('form', { name: title }));
+    view.rerender(
+      await records({
+        ctx: pageContext(manager),
+        claimFocus: focus,
+        claimRetry: '33e955ed-7b08-46c9-839c-a0695b0d1db9',
+      }),
+    );
+    expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeVisible();
+    let query: Record<string, string> = {};
+    if (change === 'login') {
+      jest.mocked(currentSession).mockResolvedValue({ ...manager, csrfToken: 'next-login' });
+    } else {
+      const held = {
+        kind: 'UNCONFIRMED' as const,
+        submissionId: String(heldForm.get('submission')),
+        correlationId: 'lost',
+        values: recordClaimFormValues(heldForm),
+      };
+      sent.mockResolvedValueOnce({ data: receipt, correlationId: 'filed' });
+      await expect(submitClaimRecord(assetId, null, held, heldForm)).rejects.toThrow(
+        'test redirect',
+      );
+      query = refresh();
+    }
+    view.rerender(await records(query));
+    expect(screen.queryByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeNull();
+    expect(view.container.innerHTML).not.toContain(filingBody.description);
+    expect(sent).toHaveBeenCalledTimes(change === 'login' ? 1 : 2);
+    expect(redirect).toHaveBeenCalledTimes(change === 'login' ? 0 : 1);
+  });
 });

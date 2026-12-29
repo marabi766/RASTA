@@ -8,6 +8,10 @@ import { fetchDossier, type AssetSummary, type ReadResult } from '@/server/asset
 import { fetchDemoMode } from '@/server/demo-mode';
 import {
   canRecordAssetCompliance,
+  claimFormKey,
+  claimPolicyOptions,
+  sealClaimBaseline,
+  type ClaimOption,
   fetchInspections,
   fetchInsuranceClaims,
   fetchInsurancePolicies,
@@ -50,7 +54,7 @@ import { DossierScreen } from './DossierScreen';
 import { UpdateAssetForm } from './UpdateAssetForm';
 import { LifecycleControls, type LifecycleToken } from './LifecycleControls';
 import { AssetRecords } from './AssetRecords';
-import { RecordInspectionForm, RecordPolicyForm } from './AssetRecordForms';
+import { RecordClaimForm, RecordInspectionForm, RecordPolicyForm } from './AssetRecordForms';
 import { AssetDocuments } from './AssetDocuments';
 import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
@@ -294,9 +298,42 @@ export default async function AssetDossierPage({
   const [quotes, claims] = await Promise.all([
     quoteLinks && renewal !== null ? fetchInsuranceQuotes(session, id, renewal) : undefined,
     result.kind === 'OK' && policies?.kind === 'OK' && policies.data.length > 0
-      ? fetchInsuranceClaims(session, id, policies.data, claimFocus)
+      ? fetchInsuranceClaims(
+          session,
+          id,
+          policies.data,
+          claimFocus,
+          recordForms ? result.data.documents : undefined,
+        )
       : undefined,
   ]);
+
+  const focusedClaim =
+    claims?.kind === 'OK' ? claims.data.find(({ anchor }) => anchor === claimFocus) : undefined;
+  const claimForm = (
+    claimAnchor: string | null,
+    options: readonly ClaimOption[],
+  ): JSX.Element | undefined => {
+    if (!insuranceEnabled || !recordForms || claims?.kind !== 'OK' || !options.length) return;
+    const submissionId = mintSubmissionId(session);
+    return (
+      <RecordClaimForm
+        key={claimFormKey(session, id, claimAnchor)}
+        submitKey={claimFormKey(session, id, claimAnchor, submissionId)}
+        refreshKey={
+          typeof query.claimRetry === 'string' && ANCHOR_DIGEST.test(query.claimRetry)
+            ? query.claimRetry
+            : undefined
+        }
+        assetId={id}
+        claimAnchor={claimAnchor}
+        options={options}
+        csrfToken={session.csrfToken}
+        submissionId={submissionId}
+        baseline={sealClaimBaseline(session, { assetId: id, claimAnchor, submissionId })}
+      />
+    );
+  };
 
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
@@ -356,6 +393,19 @@ export default async function AssetDossierPage({
           <AssetRecords
             policies={policies}
             claims={claims}
+            claimForm={
+              recordForms && policies?.kind === 'OK'
+                ? claimForm(null, claimPolicyOptions(policies.data))
+                : undefined
+            }
+            claimAttachment={
+              focusedClaim?.attachmentOptions
+                ? {
+                    anchor: focusedClaim.anchor,
+                    form: claimForm(focusedClaim.anchor, focusedClaim.attachmentOptions),
+                  }
+                : undefined
+            }
             policyRetryHref={policyRetryHref}
             claimRetryHref={claimRetryHref}
             quotes={quotes}

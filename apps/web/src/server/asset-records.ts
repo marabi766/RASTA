@@ -28,7 +28,7 @@ import {
   type RecordPolicyFormValues as BasePolicyValues,
   type ValidityWindow,
 } from '@/lib/asset-record-fields';
-import { INSPECTION_RESULTS } from '@/lib/asset-fields';
+import { ASSET_STATUSES, INSPECTION_RESULTS } from '@/lib/asset-fields';
 import {
   IRR,
   MoneyInputError,
@@ -48,6 +48,7 @@ import {
   readFields,
 } from './asset-commands';
 import {
+  assetDocumentSchema,
   fetchDossier,
   readFromGateway,
   type AssetDocumentSummary,
@@ -63,6 +64,7 @@ import type { WebSession } from './session';
 import { pageContext, pageHref, type PageParamsResult } from './page-context';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
+import { localDateTimeToIso } from './usage';
 import { formMessage } from '@/lib/form-issues';
 
 /**
@@ -472,7 +474,15 @@ const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
 // Separate both public identifiers from the server-only status encryption key.
 function insuranceDigest(
-  purpose: 'slot' | 'status' | 'history' | 'verification' | 'claim' | 'renewal-source',
+  purpose:
+    | 'slot'
+    | 'status'
+    | 'history'
+    | 'verification'
+    | 'claim'
+    | 'claim-document'
+    | 'claim-form'
+    | 'renewal-source',
   session: WebSession,
   assetId: string,
   recordId: string | null,
@@ -497,6 +507,45 @@ export function policyHistoryAnchor(session: WebSession, assetId: string, id: st
   return `policy-${insuranceDigest('history', session, assetId, id).toString('base64url')}`;
 }
 
+export function claimHistoryAnchor(session: WebSession, assetId: string, id: string): string {
+  return `claim-${insuranceDigest('claim', session, assetId, id).toString('base64url')}`;
+}
+
+/** An opaque React identity per login and target. A submission-specific key
+ * matches its own redirect only. Neither key confirms or authorizes a write. */
+export function claimFormKey(
+  session: WebSession,
+  assetId: string,
+  anchor: string | null,
+  submissionId?: string,
+): string {
+  const target = JSON.stringify([anchor, submissionId ?? null]);
+  return insuranceDigest('claim-form', session, assetId, target).toString('base64url');
+}
+
+function claimDocumentChoice(
+  session: WebSession,
+  assetId: string,
+  anchor: string,
+  documentId: string,
+): string {
+  const pair = JSON.stringify([anchor, documentId]);
+  return insuranceDigest('claim-document', session, assetId, pair).toString('base64url');
+}
+
+export interface ClaimOption {
+  value: string;
+  label: string;
+}
+
+export function claimPolicyOptions(policies: readonly InsurancePolicySummary[]): ClaimOption[] {
+  return policies.flatMap(({ id, historyAnchor, status, policyNumber, insurerName }) =>
+    historyAnchor && status !== 'CANCELLED' && policyId.safeParse(id).success
+      ? [{ value: historyAnchor, label: `${policyNumber} — ${insurerName}` }]
+      : [],
+  );
+}
+
 function canReviewInsurance(session: WebSession, assetId: string): boolean {
   return (
     assetIdSchema.safeParse(assetId).success &&
@@ -504,7 +553,55 @@ function canReviewInsurance(session: WebSession, assetId: string): boolean {
   );
 }
 
+const CLAIM_BASELINE_PURPOSE = 'insurance-claim-record';
+// The shortest asset-service idempotency window is an hour. Allow five minutes for transit and clock skew.
+const CLAIM_FORM_MAX_AGE_SECONDS = 55 * 60;
+const claimBaselineSchema = z.object({
+  assetId: assetIdSchema,
+  submissionId: z.string(),
+  claimAnchor: z
+    .string()
+    .regex(/^claim-[\w-]{43}$/)
+    .nullable(),
+});
+
+/** Filing and attaching have separate keys. An attachment can never switch to a filing. */
+export function sealClaimBaseline(
+  session: WebSession,
+  baseline: z.infer<typeof claimBaselineSchema>,
+): string {
+  return signPayload(
+    session,
+    CLAIM_BASELINE_PURPOSE,
+    baseline,
+    Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
+  );
+}
+
+export function openClaimBaseline(
+  session: WebSession,
+  token: unknown,
+  submissionId: string,
+  claimAnchor: string | null,
+): { assetId: string } | null {
+  const payload = verifyPayload(session, CLAIM_BASELINE_PURPOSE, token, claimBaselineSchema);
+  if (
+    !payload ||
+    payload.submissionId !== submissionId ||
+    payload.claimAnchor !== claimAnchor ||
+    !insuranceEnabled() ||
+    !actingOrganizationId(session) ||
+    !canReviewInsurance(session, payload.assetId)
+  )
+    return null;
+  return payload;
+}
+
 const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
+function canAttachClaimDocument(status: z.infer<typeof claimStatus>): boolean {
+  return status === 'SUBMITTED' || status === 'UNDER_REVIEW';
+}
+
 // Asset timestamps have millisecond precision. Date.parse would hide finer differences.
 const claimInstant = utcInstant.refine((value) => !/\.\d{3}0*[1-9]/.test(value));
 const policyCoveragePeriod = z
@@ -518,6 +615,7 @@ export interface ClaimFollowUp {
   policy: { number: string; href: string } | null;
   canStartReview: boolean;
   evidenceHref: string | null;
+  attachmentOptions?: ClaimOption[];
   evidence?: ReadResult<{
     coveragePeriod: z.infer<typeof policyCoveragePeriod>;
     attached: number;
@@ -526,8 +624,8 @@ export interface ClaimFollowUp {
 }
 
 /** A missing or inconsistent detail is never an empty file. */
-function claimEvidenceSchema(organizationId: string, assetId: string, claimId: string) {
-  const document = z
+function claimDocumentSchema(organizationId: string, assetId: string, claimId: string) {
+  return z
     .object({
       organizationId: z.literal(organizationId).optional(),
       assetId: z.literal(assetId).optional(),
@@ -538,8 +636,11 @@ function claimEvidenceSchema(organizationId: string, assetId: string, claimId: s
       documentRemovedAt: utcInstant.nullable(),
     })
     .refine((row) => (row.state === 'ATTACHED') === (row.documentRemovedAt === null));
+}
+
+function claimEvidenceSchema(organizationId: string, assetId: string, claimId: string) {
   return z
-    .array(document)
+    .array(claimDocumentSchema(organizationId, assetId, claimId))
     .refine(
       (rows) =>
         new Set(rows.map((row) => row.id)).size === rows.length &&
@@ -558,15 +659,7 @@ export function canRetryClaimRead(result: ReadResult<unknown>): boolean {
   );
 }
 
-export async function fetchInsuranceClaims(
-  session: WebSession,
-  assetId: string,
-  policies: readonly InsurancePolicySummary[],
-  focus: unknown,
-): Promise<InsuranceClaimRead | undefined> {
-  const organizationId = actingOrganizationId(session);
-  if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
-    return undefined;
+async function readClaimList(session: WebSession, assetId: string, organizationId: string) {
   const claim = z.object({
     id: seedIdSchema(ID_PREFIXES.insuranceClaim),
     organizationId: z.literal(organizationId).optional(),
@@ -581,6 +674,20 @@ export async function fetchInsuranceClaims(
     path,
     z.array(claim).refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
   );
+  return { path, list, claim };
+}
+
+export async function fetchInsuranceClaims(
+  session: WebSession,
+  assetId: string,
+  policies: readonly InsurancePolicySummary[],
+  focus: unknown,
+  dossierDocuments?: readonly AssetDocumentSummary[],
+): Promise<InsuranceClaimRead | undefined> {
+  const organizationId = actingOrganizationId(session);
+  if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
+    return undefined;
+  const { path, list, claim } = await readClaimList(session, assetId, organizationId);
   if (list.kind !== 'OK') {
     if (!canRetryClaimRead(list)) return list;
     // A fresh document GET even on repeated outages. Reopen only the list, never a
@@ -603,7 +710,7 @@ export async function fetchInsuranceClaims(
   const canReview = canReviewInsurance(session, assetId);
   const data: ClaimFollowUp[] = [];
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
-    const anchor = `claim-${insuranceDigest('claim', session, assetId, id).toString('base64url')}`;
+    const anchor = claimHistoryAnchor(session, assetId, id);
     const policy = history.get(recordedId);
     const period = policyCoveragePeriod.safeParse({
       validFrom: policy?.validFrom,
@@ -659,6 +766,15 @@ export async function fetchInsuranceClaims(
       );
       if (detail.kind === 'OK') {
         const { documents } = detail.data;
+        if (canReview && dossierDocuments && canAttachClaimDocument(status)) {
+          const held = new Set(documents.map(({ documentId }) => documentId));
+          row.attachmentOptions = uniqueAssetDocuments(dossierDocuments)
+            .filter(({ documentId }) => !held.has(documentId))
+            .map(({ documentId, title }) => ({
+              value: claimDocumentChoice(session, assetId, anchor, documentId),
+              label: title,
+            }));
+        }
         const attached = documents.filter((document) => document.state === 'ATTACHED').length;
         row.evidence = {
           kind: 'OK',
@@ -2028,16 +2144,19 @@ function validDocumentId(id: string): boolean {
 }
 
 /** Only the document id identifies a file. The dossier row id identifies its link. */
+function uniqueAssetDocuments(documents: readonly AssetDocumentSummary[]): AssetDocumentSummary[] {
+  const counts = new Map<string, number>();
+  for (const { documentId } of documents) counts.set(documentId, (counts.get(documentId) ?? 0) + 1);
+  return documents.filter(
+    ({ documentId }) => counts.get(documentId) === 1 && validDocumentId(documentId),
+  );
+}
+
 export function policyDocumentOptions(
   documents: readonly AssetDocumentSummary[],
 ): PolicyDocumentOption[] {
-  const counts = new Map<string, number>();
-  for (const { documentId } of documents) counts.set(documentId, (counts.get(documentId) ?? 0) + 1);
-  return documents
-    .filter(
-      ({ kind, documentId }) =>
-        kind === 'INSURANCE_POLICY' && counts.get(documentId) === 1 && validDocumentId(documentId),
-    )
+  return uniqueAssetDocuments(documents)
+    .filter(({ kind }) => kind === 'INSURANCE_POLICY')
     .map(({ documentId, title }) => ({ documentId, title }));
 }
 
@@ -2161,6 +2280,85 @@ export type ParsedRecordForm<B, F extends string> =
   | { readonly ok: true; readonly body: B }
   | { readonly ok: false; readonly fieldErrors: Partial<Record<F, string>> };
 
+export const CLAIM_FIELDS = [
+  'selection',
+  'incidentAt',
+  'description',
+  'claimNumber',
+  'claimedAmountMinor',
+] as const;
+export type ClaimField = (typeof CLAIM_FIELDS)[number];
+export type ClaimFormValues = Record<ClaimField | 'baseline', string>;
+
+export function recordClaimFormValues(form: FormData): ClaimFormValues {
+  const fields = readFields(form, ['baseline', ...CLAIM_FIELDS]);
+  // Browser multipart text and a hidden retry field can use different newlines.
+  return { ...fields, description: fields.description.replace(/\r\n?/g, '\n') };
+}
+
+const claimFiling = z.object({
+  selection: z.string().regex(/^policy-[\w-]{43}$/, formMessage('بیمه‌نامه را انتخاب کنید.')),
+  incidentAt: z
+    .string()
+    .regex(
+      /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/,
+      formMessage('تاریخ و ساعت حادثه را وارد کنید.'),
+    )
+    .transform((raw, ctx) => {
+      const iso = localDateTimeToIso(raw);
+      if (iso) return iso;
+      ctx.addIssue({
+        code: 'custom',
+        message: formMessage('تاریخ و ساعت حادثه معتبر نیست.'),
+      });
+      return z.NEVER;
+    })
+    .refine(
+      (iso) => Date.parse(iso) <= Date.now(),
+      formMessage('زمان حادثه نمی‌تواند در آینده باشد.'),
+    ),
+  description: documentNumber('شرح حادثه', 10, 2000),
+  claimNumber: z
+    .string()
+    .trim()
+    .transform((value) => value || undefined)
+    .pipe(documentNumber('شمارهٔ پرونده', 1, 64).optional()),
+  claimedAmountMinor: optionalRials('مبلغ درخواستی'),
+});
+const claimAttachment = z.object({
+  selection: z
+    .string()
+    .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.')),
+});
+type ClaimCommand =
+  | (z.output<typeof claimFiling> & { claimAnchor: null })
+  | (z.output<typeof claimAttachment> & { claimAnchor: string });
+
+export function parseClaimForm(
+  values: ClaimFormValues,
+  claimAnchor: string | null,
+): ParsedRecordForm<ClaimCommand, ClaimField> {
+  if (claimAnchor === null) {
+    const parsed = legacyParse(claimFiling, values);
+    if (parsed.success) return { ok: true, body: { ...parsed.data, claimAnchor } };
+    return {
+      ok: false,
+      fieldErrors: firstIssuePerField(parsed.refusal, (value): value is ClaimField =>
+        (CLAIM_FIELDS as readonly string[]).includes(value),
+      ),
+    };
+  }
+  const parsed = legacyParse(claimAttachment, values);
+  if (parsed.success) return { ok: true, body: { ...parsed.data, claimAnchor } };
+  return {
+    ok: false,
+    fieldErrors: firstIssuePerField(
+      parsed.refusal,
+      (value): value is ClaimField => value === 'selection',
+    ),
+  };
+}
+
 export function parseRecordPolicyForm(
   values: RecordPolicyFormValues,
 ): ParsedRecordForm<RecordPolicyBody, RecordPolicyField> {
@@ -2249,6 +2447,150 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 // ---------------------------------------------------------------------------
 
 export type WrittenRecord = { id: string };
+
+type ClaimWrite = WriteResult<WrittenRecord, ClaimField>;
+
+function claimReadFailure(read: Exclude<ReadResult<unknown>, { kind: 'OK' }>): ClaimWrite {
+  if (read.kind === 'FORBIDDEN' || read.kind === 'NOT_FOUND')
+    return { kind: read.kind, correlationId: randomUUID() };
+  return {
+    kind: 'INVALID',
+    correlationId: read.correlationId,
+    fieldErrors: {},
+    message: 'بررسی پروندهٔ دارایی ممکن نشد. کمی بعد دوباره تلاش کنید.',
+  };
+}
+
+/** Re-resolve every opaque choice against the authenticated owner's current records.
+ * Only the claim endpoint can file. Retrying an attachment posts the same reference
+ * to the selected claim, including when a previous response was lost. */
+export async function recordInsuranceClaim(
+  session: WebSession,
+  assetId: string,
+  command: ClaimCommand,
+  submissionId: string,
+): Promise<ClaimWrite> {
+  const organizationId =
+    insuranceEnabled() && canReviewInsurance(session, assetId)
+      ? actingOrganizationId(session)
+      : null;
+  if (!organizationId) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+  const root = `/v1/assets/${encodeURIComponent(assetId)}`;
+  const missing = { kind: 'NOT_FOUND', correlationId: randomUUID() } as const;
+  const scope = { organizationId: z.literal(organizationId), assetId: z.literal(assetId) };
+  const dossier = await readFromGateway(
+    session,
+    `${root}/dossier`,
+    z.object({
+      asset: z.object({
+        id: scope.assetId,
+        organizationId: scope.organizationId,
+        status: z.enum(ASSET_STATUSES),
+      }),
+      documents: z
+        .array(
+          assetDocumentSchema.extend({
+            organizationId: scope.organizationId.optional(),
+            assetId: scope.assetId.optional(),
+          }),
+        )
+        .prefault([]),
+    }),
+  );
+  if (dossier.kind !== 'OK') return claimReadFailure(dossier);
+  if (dossier.data.asset.status === 'DECOMMISSIONED') return missing;
+
+  if (command.claimAnchor === null) {
+    const policies = await readPolicyList(
+      session,
+      assetId,
+      scopedPolicies(organizationId, assetId),
+    );
+    if (policies.kind !== 'OK') return claimReadFailure(policies);
+    const policy = policies.data.find(
+      ({ id }) => policyHistoryAnchor(session, assetId, id) === command.selection,
+    );
+    if (!policy || !policyId.safeParse(policy.id).success || policy.status === 'CANCELLED')
+      return missing;
+    const { incidentAt, description, claimNumber, claimedAmountMinor } = command;
+    const body = {
+      policyId: policy.id,
+      description,
+      incidentAt,
+      ...(claimNumber === undefined ? {} : { claimNumber }),
+      ...(claimedAmountMinor === undefined ? {} : { claimedAmountMinor }),
+    };
+    return writeThroughGateway(session, {
+      path: `${root}/insurance-claims`,
+      body,
+      submissionId,
+      // The service replays the original submission. Only a fresh GET can tell
+      // the person what has since happened to this claim.
+      schema: z
+        .object({
+          id: seedIdSchema(ID_PREFIXES.insuranceClaim),
+          organizationId: z.literal(organizationId).optional(),
+          assetId: z.literal(assetId),
+          policyId: z.literal(policy.id),
+          submittedBy: z.literal(session.subject),
+          description: z.literal(description),
+          incidentAt: z.literal(incidentAt),
+          claimNumber: z.literal(claimNumber ?? null),
+          claimedAmountMinor: z.literal(claimedAmountMinor ?? null),
+          status: z.literal('SUBMITTED'),
+          approvedAmountMinor: z.null(),
+          decidedAt: z.null(),
+          decidedBy: z.null(),
+          decisionNotes: z.null(),
+          settledAt: z.null(),
+          settlementReference: z.null(),
+          createdAt: claimInstant,
+          updatedAt: claimInstant,
+        })
+        .transform(({ id }) => ({ id })),
+      mapping: {
+        paths: {
+          policyId: 'selection',
+          incidentAt: 'incidentAt',
+          description: 'description',
+          claimNumber: 'claimNumber',
+          claimedAmountMinor: 'claimedAmountMinor',
+        },
+        byCode: { IDEMPOTENCY_KEY_REUSED: RECORD_KEY_REUSED_MESSAGE },
+        fallback:
+          'درخواست خسارت پذیرفته نشد. بیمه‌نامه، زمان حادثه و اطلاعات درخواست را بررسی کنید.',
+      },
+    });
+  }
+
+  const { path, list } = await readClaimList(session, assetId, organizationId);
+  if (list.kind !== 'OK') return claimReadFailure(list);
+  const claim = list.data.find(
+    ({ id }) => claimHistoryAnchor(session, assetId, id) === command.claimAnchor,
+  );
+  if (!claim || !canAttachClaimDocument(claim.status)) return missing;
+  const doc = uniqueAssetDocuments(dossier.data.documents).find(
+    ({ documentId }) =>
+      claimDocumentChoice(session, assetId, command.claimAnchor, documentId) === command.selection,
+  );
+  if (!doc) return missing;
+  return writeThroughGateway(session, {
+    path: `${path}/${encodeURIComponent(claim.id)}/documents`,
+    body: { documentId: doc.documentId },
+    submissionId,
+    schema: claimDocumentSchema(organizationId, assetId, claim.id)
+      .safeExtend({
+        documentId: z.literal(doc.documentId),
+        attachedBy: referenceId().min(1),
+        attachedAt: claimInstant,
+      })
+      .transform(() => ({ id: claim.id })),
+    mapping: {
+      paths: { documentId: 'selection' },
+      fallback: 'پیوست پذیرفته نشد. وضعیت درخواست خسارت و اسناد دارایی را بررسی کنید.',
+    },
+  });
+}
 
 // A replay carries the original countdown. Validate its shape without recalculating it.
 const recordFields = {

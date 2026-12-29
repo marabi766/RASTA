@@ -8,15 +8,20 @@ import {
   type RecordInspectionFormValues,
 } from '@/lib/asset-record-fields';
 import {
+  type ClaimField,
+  type ClaimFormValues,
   type RecordPolicyField,
   type RecordPolicyFormValues,
   checkPolicyHistory,
   openAssetRecordBaseline,
   type PolicyHistoryCheck,
+  parseClaimForm,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
   recordInspection,
   recordInspectionFormValues,
+  recordClaimFormValues,
+  recordInsuranceClaim,
   recordInsurancePolicy,
   recordPolicyFormValues,
 } from '@/server/asset-records';
@@ -28,10 +33,9 @@ import type { RecordFormState } from './record-form-state';
 import { runRecord } from './record-runner';
 
 /**
- * The two records a machine's page takes: an insurance policy and a technical
- * inspection. They run through `record-runner.ts`.
+ * Policy, inspection and claim forms run through `record-runner.ts`.
  *
- * Neither reads an asset id from the form: the asset is the page's own, bound to
+ * None reads an asset id from the form: the asset is the page's own, bound to
  * the action by the form (`action.bind(null, assetId)`) and named by the signed
  * baseline the page minted for that form.
  */
@@ -134,6 +138,27 @@ export async function submitRecordInspection(
       valuesOf: recordInspectionFormValues,
       parse: parseRecordInspectionForm,
       send: recordInspection,
+    },
+    assetId,
+    previous,
+    form,
+  );
+}
+
+export async function submitClaimRecord(
+  assetId: string,
+  claimAnchor: string | null,
+  previous: State<ClaimFormValues, ClaimField>,
+  form: FormData,
+): Promise<State<ClaimFormValues, ClaimField>> {
+  if (!(form instanceof FormData)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  return runRecord(
+    {
+      record: 'claim',
+      claimAnchor,
+      valuesOf: recordClaimFormValues,
+      parse: (values) => parseClaimForm(values, claimAnchor),
+      send: recordInsuranceClaim,
     },
     assetId,
     previous,
