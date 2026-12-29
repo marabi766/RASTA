@@ -3,11 +3,14 @@ import type { ReactElement } from 'react';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import type { CatalogueChoice } from '@/server/marketplace';
+import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { pageContext, pageHref, type PageParams } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
 import {
   findSavedOffer,
   readSavedOfferLink,
@@ -19,6 +22,7 @@ import {
 } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
+import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
 import {
   Alert,
   AppShell,
@@ -49,6 +53,7 @@ import {
 
 const CONTINUATION_PATH = '/marketplace/offers/continue';
 const HTTP_UNAUTHORIZED = 401;
+const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
 
 export const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
@@ -155,6 +160,54 @@ function stockCheckLink(
     >
       بررسی موجودی انبار
     </Link>
+  );
+}
+
+// All managed offers share one seller. The private supplier page checks ownership
+// again before reading the measurement.
+export async function sellerPerformance(
+  session: WebSession,
+  offers: readonly SellerOffer[],
+): Promise<ReactElement | null> {
+  const organizationId = offers[0]?.supplierOrganizationId;
+  if (!organizationId || !provincePageEnabled('/suppliers')) return null;
+  const actor = supplierActor(session);
+  const scope = supplierRecordScope(session);
+  if (
+    !actor ||
+    !scope ||
+    !canActAsSupplier(actor, organizationId) ||
+    offers.some((offer) => offer.supplierOrganizationId !== organizationId)
+  )
+    return null;
+
+  const suppliers = await fetchOfferSuppliers(session, [organizationId]);
+  const supplier = suppliers.get(organizationId);
+  const path =
+    supplier?.organizationId === organizationId && SUPPLIER_SEGMENT.test(supplier.id)
+      ? supplierRecordHref(scope, supplier)
+      : null;
+  return (
+    <p dir="rtl" className="my-3 text-sm text-content-muted">
+      {path ? (
+        <ButtonLink
+          href={contextHref(
+            pageContext(session),
+            `${path}#supplier-performance`,
+            {},
+            { bindPath: true },
+          )}
+          tone="secondary"
+          target="_blank"
+          rel="noopener noreferrer"
+          referrerPolicy="no-referrer"
+        >
+          مشاهدهٔ عملکرد تأمین‌کننده <span className="text-xs">(زبانهٔ جدید)</span>
+        </ButtonLink>
+      ) : (
+        'گزارش عملکرد تأمین‌کننده در دسترس نیست.'
+      )}
+    </p>
   );
 }
 
@@ -313,7 +366,10 @@ export async function focusedOffer(
   ) {
     return sellerShell(session, null, <NoAccessState />);
   }
-  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
+  const [mode, performance] =
+    result.kind === 'OK'
+      ? await Promise.all([fetchDemoMode(session), sellerPerformance(session, result.data.items)])
+      : [null, null];
   return sellerShell(
     session,
     mode,
@@ -321,6 +377,7 @@ export async function focusedOffer(
       <ButtonLink href={pageHref(session, '/marketplace/offers', selected.filters)} tone="quiet">
         بازگشت به فهرست پیشنهادها
       </ButtonLink>
+      {performance}
       {result.kind === 'OK' ? (
         <OffersTable
           session={session}

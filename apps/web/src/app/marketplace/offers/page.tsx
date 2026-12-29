@@ -23,6 +23,7 @@ import {
   sellerForm,
   ProductLabel,
   OffersTable,
+  sellerPerformance,
   sellerShell,
   focusedOffer,
 } from './SellerOffersView';
@@ -343,7 +344,10 @@ export default async function SellerOffersPage({
     result.kind !== 'INVALID_STATUS' &&
     result.kind !== 'INVALID_PRODUCT' &&
     result.kind !== 'INVALID_SEARCH';
-  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
+  const [mode, performance] =
+    result.kind === 'OK'
+      ? await Promise.all([fetchDemoMode(session), sellerPerformance(session, result.data.items)])
+      : [null, null];
 
   const saved = savedOfferAction(session, params);
   const listRetry =
@@ -543,6 +547,7 @@ export default async function SellerOffersPage({
                 offers={result.data.items}
                 filters={listParams}
               />
+              {performance}
               <OffersTable
                 session={session}
                 offers={result.data.items}
