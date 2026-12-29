@@ -1,5 +1,5 @@
 import { expectNotDisclosed } from '@rasta/testing';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import { formatMoney } from '@/lib/format';
@@ -476,7 +476,7 @@ describe('resolved return to payer settlement', () => {
       },
     ],
   };
-  const reversalId = 'SRV_' + 'C'.repeat(26);
+  const reversalId = 'SRV_' + 'C2'.repeat(13);
   const reversal = {
     orderId: ORDER_ID,
     transactionId: settlement.transactionId,
@@ -519,6 +519,7 @@ describe('resolved return to payer settlement', () => {
   const transactionName = 'مشاهدهٔ تراکنش بازپرداخت';
   const returnName = 'بازگشت به درخواست مرجوعی';
   const lookupName = 'پیگیری امتیاز خرید با شناسهٔ برگشت';
+  const copyName = 'کپی شناسهٔ برگشت تسویه';
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
@@ -1664,6 +1665,7 @@ describe('resolved return to payer settlement', () => {
     const reference = screen.getByText(reversalId);
     expect(reference).toBeVisible();
     expect(reference).toHaveAttribute('dir', 'auto');
+    expect(reference.closest('.select-all')?.textContent).toBe(reversalId);
     expect(screen.getByText(/این شناسه تغییر امتیازها را تأیید نمی‌کند/)).toBeVisible();
     for (const element of document.querySelectorAll('a, form, input, button')) {
       expectNotDisclosed(element.outerHTML, [reversalId]);
@@ -1672,6 +1674,7 @@ describe('resolved return to payer settlement', () => {
 
   function expectNoReversalLookup(): void {
     expect(screen.queryByRole('link', { name: lookupName })).toBeNull();
+    expect(screen.queryByRole('button', { name: copyName })).toBeNull();
     expect(document.querySelector('a[href^="/rewards"]')).toBeNull();
   }
 
@@ -1710,6 +1713,7 @@ describe('resolved return to payer settlement', () => {
     gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-unavailable'));
     await detail(payer);
     expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expectNoReversalLookup();
     expect(screen.queryByRole('link', { name })).toBeNull();
     expect(document.body.textContent).not.toContain('ریال');
 
@@ -1734,6 +1738,7 @@ describe('resolved return to payer settlement', () => {
       await detail(payer, url);
       expect(screen.getByText(message)).toBeVisible();
       expect(screen.getByText(/درخواست بازپرداخت تازه‌ای ثبت نمی‌کند/)).toBeVisible();
+      expectNoReversalLookup();
       expect(screen.queryByRole('button', { name: refreshReturnName })).toBeNull();
       expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
       expectNotDisclosed(document.body.innerHTML, [
@@ -1777,6 +1782,7 @@ describe('resolved return to payer settlement', () => {
     });
     await detail(payer);
     expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expectNoReversalLookup();
     expect(screen.queryByRole('link', { name })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [
       credit,
@@ -1791,6 +1797,7 @@ describe('resolved return to payer settlement', () => {
     gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-unavailable'));
     await detail(payer, url);
     expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expectNoReversalLookup();
     expect(screen.queryByRole('link', { name })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [
       credit,
@@ -1819,6 +1826,7 @@ describe('resolved return to payer settlement', () => {
     respond(request, order, shipments);
     await detail(buyer, url);
     expect(screen.getByText(RETURN_ID)).toBeVisible();
+    expectNoReversalLookup();
     expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
     expect(screen.queryByRole('button', { name: refreshTransactionName })).toBeNull();
     expect(screen.queryByRole('link', { name })).toBeNull();
@@ -1832,6 +1840,58 @@ describe('resolved return to payer settlement', () => {
     ]);
     expectScopedReads(buyer, evidence.slice(0, 3));
   }
+
+  describe('copying a verified settlement reversal', () => {
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = jest.fn<Promise<void>, [string]>();
+    const copied = 'شناسهٔ برگشت تسویه کپی شد.';
+    const manual = 'کپی خودکار انجام نشد. شناسه را انتخاب و دستی کپی کنید.';
+
+    beforeEach(async () => {
+      jest.mocked(callGatewayWrite).mockClear();
+      writeText.mockReset().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      respond(request, order, shipments, reversal, transaction, settlement);
+      await detail(payer);
+    });
+
+    afterEach(() => {
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    });
+
+    it('copies just the exact reference on request and confirms only after the write', async () => {
+      const button = screen.getByRole('button', { name: copyName });
+      expect(button).toHaveAttribute('type', 'button');
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      expect(screen.queryByText(copied)).toBeNull();
+      expect(await screen.findByText(copied)).toBeVisible();
+      expect(button).toBeEnabled();
+      expect(writeText.mock.calls).toEqual([[reversalId]]);
+      expectLookupReference();
+      expectScopedReads(payer, detailReads);
+    });
+
+    it.each(['denied', 'unavailable'])(
+      'preserves manual selection when clipboard access is %s',
+      async (access) => {
+        if (access === 'denied')
+          writeText.mockRejectedValueOnce(new Error('private clipboard error'));
+        else Reflect.deleteProperty(navigator, 'clipboard');
+        const button = screen.getByRole('button', { name: copyName });
+        fireEvent.click(button);
+        expect(await screen.findByText(manual)).toBeVisible();
+        expect(button).toBeEnabled();
+        expect(screen.queryByText(copied)).toBeNull();
+        expect(document.body.textContent).not.toContain('private clipboard error');
+        expect(writeText.mock.calls).toEqual(access === 'denied' ? [[reversalId]] : []);
+        expectLookupReference();
+        expectScopedReads(payer, detailReads);
+      },
+    );
+  });
 
   it('links the verified payer to the purchase reversal field without passing the reference', async () => {
     jest.mocked(callGatewayWrite).mockClear();

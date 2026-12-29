@@ -37,6 +37,7 @@ import type { ReturnRequest, ReturnShipment, ShipmentAssessment } from '@/server
 import { ContextField } from '@/app/ContextField';
 
 import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
+import { CopyReversalReference } from './CopyReversalReference';
 
 const HTTP_UNAUTHORIZED = 401;
 
@@ -405,8 +406,13 @@ function RefundNotice({
               {reversalLookupHref
                 ? 'برای پیگیری امتیازها، شناسهٔ برگشت تسویه را کپی کنید و در صفحهٔ پاداش‌ها وارد کنید.'
                 : 'برای پیگیری امتیازها از این شناسهٔ برگشت تسویه استفاده کنید.'}
-              <span className="my-1 block w-fit max-w-full select-all break-all">
-                <Identifier>{refund.reversalId}</Identifier>
+              <span className="my-1 flex flex-wrap items-center gap-x-2">
+                <span className="max-w-full select-all break-all">
+                  <Identifier>{refund.reversalId}</Identifier>
+                </span>
+                {reversalLookupHref ? (
+                  <CopyReversalReference key={refund.reversalId} reversalId={refund.reversalId} />
+                ) : null}
               </span>
               این شناسه تغییر امتیازها را تأیید نمی‌کند.
             </p>
