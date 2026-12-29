@@ -530,7 +530,11 @@ describe('the order section', () => {
     try {
       const fast = { ...first, id: 'OFR_2', leadTimeDays: 2, version: 7 };
       const submission = mintSubmissionId(session);
-      submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+      submit.mockResolvedValueOnce({
+        kind: 'OFFER_CHANGED',
+        correlationId: 'COR_STALE',
+        reviewQuantity: '3',
+      });
       const { getByRole, findByRole, queryByRole } = screen(page(first, fast), {
         ...ORDERING,
         mintSubmissionId: () => submission,

@@ -40,7 +40,11 @@ export type PlaceOrderFormState =
    * nothing was placed, and the form is not offered again until the offers are
    * read again — its stamps name the old price.
    */
-  | { readonly kind: 'OFFER_CHANGED'; readonly correlationId: string }
+  | {
+      readonly kind: 'OFFER_CHANGED';
+      readonly correlationId: string;
+      readonly reviewQuantity: string;
+    }
   /** The offer is gone, or not published — the service says 404 for both. */
   | {
       readonly kind: 'NOT_FOUND';

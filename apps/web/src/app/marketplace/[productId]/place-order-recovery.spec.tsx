@@ -312,7 +312,11 @@ it.each([
 ])(
   'discards a stale stamp and requires a new choice after a $change change',
   async ({ patch, total, days }) => {
-    submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+    submit.mockResolvedValueOnce({
+      kind: 'OFFER_CHANGED',
+      correlationId: 'COR_STALE',
+      reviewQuantity: '3',
+    });
     const { container, unmount } = loadPage();
     await fillAndSend(container);
     expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
@@ -354,7 +358,11 @@ it.each([
 );
 
 it('withholds the repricing link without an organization context', async () => {
-  submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+  submit.mockResolvedValueOnce({
+    kind: 'OFFER_CHANGED',
+    correlationId: 'COR_STALE',
+    reviewQuantity: '3',
+  });
   const { container } = loadPage({ context: undefined });
   await fillAndSend(container);
   expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);

@@ -147,8 +147,13 @@ async function attempt(
     case 'NOT_FOUND':
       return { kind: 'NOT_FOUND', submissionId, values };
     case 'OFFER_CHANGED':
-      // A definite refusal: nothing was placed, and the offers must be read again.
-      return { kind: 'OFFER_CHANGED', correlationId: result.correlationId };
+      // Reopen comparison with the canonical count sent to the service. Never
+      // carry the stale offer, signed stamp or submission key into a fresh order.
+      return {
+        kind: 'OFFER_CHANGED',
+        correlationId: result.correlationId,
+        reviewQuantity: sentQuantity(request),
+      };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
       // Sent, maybe committed, not confirmed: never "nothing was ordered". In
