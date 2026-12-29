@@ -308,6 +308,63 @@ describe('isolated new-sale simulation', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
+  it('leaves a delayed lookup unresolved until the reviewed adapter is restored', async () => {
+    const { issue, status, insurance, provider, store, adapters, input, compare, simulate } =
+      await pairedSale();
+    const { sampleA, sampleB } = adapters;
+    const acknowledgements = new InMemoryFixtureAcknowledgements();
+    const selected = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const claims = jest.spyOn(store, 'claim');
+    sampleA.simulate.mockImplementation(selected.simulate.bind(selected));
+    const delay = gate();
+    sampleA.lookup.mockImplementation(async (binding) => {
+      await delay.wait;
+      return selected.lookup(binding);
+    });
+
+    await expect(issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    const [request] = claims.mock.calls[0];
+    const read = () => runWithContext(actor, () => store.read(request));
+    const pending = await read();
+    expect(pending?.outcome).toEqual({ status: 'TIMED_OUT' });
+    jest.setSystemTime(new Date(window.validFrom));
+    compare.mockRejectedValue(new Error('private quote outage'));
+    const restarted = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store, adapters);
+    const recover = () => runWithContext(actor, () => restarted.recover(input.assetId));
+    const recovery = recover();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sampleA.lookup).toHaveBeenCalledTimes(1);
+    const withdrawn = setup().insurance;
+    const access = jest
+      .spyOn(insurance, 'newSaleStatusAccess')
+      .mockImplementation(withdrawn.newSaleStatusAccess.bind(withdrawn));
+    delay.release();
+    await expect(recovery).rejects.toMatchObject({ status: 422 });
+    await expect(read()).resolves.toEqual(pending);
+
+    access.mockRestore();
+    await expect(issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    const reference = `SIM-${accepted.mock.calls[0][0].reference}`;
+    await expect(recover()).resolves.toEqual({
+      status: 'RECOVERED',
+      reference,
+      selection: input.selection,
+      ownershipBinding: expect.any(String),
+    });
+    const receipt = { status: 'SIMULATED', reference };
+    await expect(status(input)).resolves.toEqual(receipt);
+    await expect(issue(input)).resolves.toEqual(receipt);
+    expect(sampleA.lookup.mock.calls).toEqual([[request.requestHash], [request.requestHash]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(compare).toHaveBeenCalledTimes(2);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
   it.each(['owner', 'adapter'])(
     'withholds completion and replay after a change of %s',
     async (change) => {
@@ -857,6 +914,35 @@ describe('isolated new-sale simulation', () => {
     await expect(status()).resolves.toEqual(recovered);
     expect(lookup.mock.calls).toEqual(simulate.mock.calls);
     expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks the reviewed sale if ownership changes while reading a competing timeout', async () => {
+    const { issue, insurance, store, findFirst, acknowledgements } = setup(
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
+    const input = await reviewedCommand(insurance);
+    const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const writes = jest.spyOn(store, 'finish');
+    await expect(issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    // The lookup observed the original open claim before the dispatch sealed its timeout.
+    const [request, token] = writes.mock.calls[0];
+    const reference = `SIM-${accepted.mock.calls[0][0].reference}` as const;
+    await runWithContext(actor, async () => {
+      const timeout = await store.read(request);
+      const delay = gate();
+      delayRead(store, delay.wait);
+      const recovery = store.confirmLookup(
+        request,
+        { token, outcome: null },
+        { status: 'SIMULATED', reference },
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveBeenCalledTimes(2);
+      findFirst.mockResolvedValueOnce(returnedAsset);
+      delay.release();
+      await expect(recovery).rejects.toMatchObject({ status: 404 });
+      await expect(store.read(request)).resolves.toEqual(timeout);
+    });
   });
 
   it('withholds a matching receipt until the store confirms it and permits a later lookup', async () => {

@@ -440,6 +440,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         requestHash: newSaleHash(scope, userId, assetId, selection, ownershipBinding),
         recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
         recheckNewSale: recheckReceipt,
+        ...(legacy && { unboundFixture: true }),
       },
       recheckReceipt,
       beforeClaim: validateTerms,

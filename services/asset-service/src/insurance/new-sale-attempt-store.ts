@@ -37,7 +37,8 @@ export type Simulation = Readonly<z.infer<typeof simulationSchema>>;
 export type Receipt = Extract<Simulation, { status: 'SIMULATED' }>;
 export type AttemptKey = Readonly<
   { key: string; requestHash: string; recoveryTag?: string } & (
-    { recheckRenewal: () => Promise<void> } | { recheckNewSale: () => Promise<void> }
+    | { recheckRenewal: () => Promise<void> }
+    | { recheckNewSale: () => Promise<void>; unboundFixture?: true }
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
@@ -219,12 +220,18 @@ export class NewSaleAttemptStore {
     receipt: Receipt,
   ): Promise<Receipt | null> {
     if (pending.outcome && pending.outcome.status !== unresolvedDispatch.status) return null;
-    if (await this.finish(request, pending.token, receipt)) return receipt;
+    const confirm = async (token: string): Promise<boolean> => {
+      // Revalidate the reviewed adapter after lookup and again on a timeout
+      // race. Legacy fixtures have no adapter binding. Renewals check in finish.
+      if ('recheckNewSale' in request && !request.unboundFixture) await request.recheckNewSale();
+      return this.finish(request, token, receipt);
+    };
+    if (await confirm(pending.token)) return receipt;
     let winner = await this.read(request);
     // The dispatch may have timed out while lookup was in flight. Its sealed
     // timeout is the only successor that can accept the same evidence.
     if (!pending.outcome && winner?.outcome?.status === unresolvedDispatch.status) {
-      if (await this.finish(request, winner.token, receipt)) return receipt;
+      if (await confirm(winner.token)) return receipt;
       winner = await this.read(request);
     }
     return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : null;
