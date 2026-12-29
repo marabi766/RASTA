@@ -1072,6 +1072,137 @@ describe('staging changes from a verified comparison', () => {
     fireEvent.change(screen.getByLabelText(targetLabel), { target: { files: [profile] } });
   }
 
+  const reverseLabel = 'دریافت فایل طرح بازگشت';
+  const reverseLink = (): HTMLElement | null => screen.queryByRole('link', { name: reverseLabel });
+  const originalModules: ProvinceModule[] = ['parts', 'inventory'];
+
+  function draftTarget(): void {
+    toggle('مدیریت موجودی انبار');
+    toggle('تجمیع تقاضاها');
+    toggle('استعلام محرمانهٔ قیمت');
+  }
+
+  async function reviewReverse(): Promise<HTMLElement> {
+    draftTarget();
+    pick(file(exportedEvidence));
+    (await screen.findByLabelText(targetLabel)).focus();
+    expect(reverseLink()).toBeNull();
+    chooseTarget();
+    return within(draftEvidence()).findByRole('link', { name: reverseLabel });
+  }
+
+  it('exports the exact CLI reverse selection from the verified target back to the active modules', async () => {
+    const { container } = boot(originalModules);
+    await expectLocalOnly(async () => {
+      const link = await reviewReverse();
+      expect(link).toHaveFocus();
+      expect(link).toHaveAttribute('download', 'rasta-province-reverse.json');
+      expect(draftEvidence()).toHaveTextContent('هیچ تغییری اعمال نمی‌شود');
+      const reverse = decodeURIComponent(link.getAttribute('href')?.split(',')[1] ?? '');
+      expect(reverse).toBe(
+        JSON.stringify({
+          format: 'province-change-v1',
+          source: evidence.targetDigest,
+          modules: ['inventory', 'parts'],
+        }),
+      );
+      expect(container).not.toHaveTextContent(evidence.targetDigest);
+      for (const value of [provinceId, 'private-file-name']) {
+        expect(container.innerHTML).not.toContain(value);
+      }
+
+      const env = {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: originalModules }),
+      };
+      const current: { services: string[] } = JSON.parse(
+        runPlannerCli([bundlePlan], Buffer.alloc(0), env),
+      );
+      const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+      try {
+        const backup = syntheticBackup(root, current.services, env);
+        const cli = runPlannerCli([changePlan], Buffer.from(download()), {
+          ...env,
+          ...backup,
+          RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse',
+        });
+        expect(cli).toBe(reverse + '\n');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+      const target = {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: targetModules }),
+      };
+      expect(JSON.parse(runPlannerCli([changePlan], Buffer.from(reverse), target))).toMatchObject({
+        kind: 'change-preview',
+        enable: ['inventory'],
+        disable: ['procurement', 'rfq'],
+        target: current,
+        rollbackBackup: 'unchecked',
+      });
+      expect(await axe(container)).toHaveNoViolations();
+    });
+  });
+
+  it('withdraws the reverse file for pending changes, extra modules and missing modules', async () => {
+    const { container } = boot(originalModules);
+    const link = await reviewReverse();
+    toggle('تجمیع تقاضاها');
+    expect(link).not.toBeInTheDocument();
+    expect(reverseLink()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+    expect(reverseLink()).toBeInTheDocument();
+    toggle('مدیریت موجودی انبار');
+    expect(reverseLink()).toBeNull();
+    expect(getPlan()).toBeInTheDocument();
+    toggle('مدیریت موجودی انبار');
+    expect(reverseLink()).toBeInTheDocument();
+    toggle('استعلام محرمانهٔ قیمت');
+    expect(reverseLink()).toBeNull();
+    expect(container.innerHTML).not.toContain(evidence.targetDigest);
+  });
+
+  it('drops the reverse file across provinces even when both selections are identical', async () => {
+    const { rerender } = boot(originalModules);
+    const link = await reviewReverse();
+    const other = { provinceId: 'private-other-province', modules: originalModules };
+    jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(other));
+    rerender(<ProvinceConfiguration />);
+    expect(link).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    draftTarget();
+    expect(reverseLink()).toBeNull();
+    pick(file(exportedEvidence));
+    await screen.findByLabelText(targetLabel);
+    for (const id of [provinceId, other.provinceId]) {
+      chooseTarget(id);
+      expect(await within(draftEvidence()).findByRole('alert')).toHaveTextContent(
+        'نمایهٔ مقصد معتبر نیست',
+      );
+      expect(reverseLink()).toBeNull();
+    }
+  });
+
+  it('revokes export immediately on replacement and ignores late verification for stale evidence', async () => {
+    boot(originalModules);
+    const link = await reviewReverse();
+    pick(file(exportedEvidence));
+    expect(link).not.toBeInTheDocument();
+    await screen.findByLabelText(targetLabel);
+    const finish = holdFileRead(() => chooseTarget());
+    const targetDigest = createHash('sha256')
+      .update(JSON.stringify([provinceId, ['parts']]))
+      .digest('hex');
+    pick(file(JSON.stringify({ ...evidence, targetDigest })));
+    await screen.findByLabelText(targetLabel);
+    await act(finish);
+    expect(reverseLink()).toBeNull();
+    chooseTarget();
+    expect(await within(draftEvidence()).findByRole('alert')).toHaveTextContent(
+      'نمایهٔ مقصد معتبر نیست',
+    );
+    expect(reverseLink()).toBeNull();
+  });
+
   it('previews verified evidence locally and stages only missing modules after confirmation', async () => {
     const { container } = boot(['insurance']);
     toggle('مدیریت موجودی انبار');

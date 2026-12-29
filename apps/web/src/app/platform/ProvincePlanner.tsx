@@ -108,6 +108,25 @@ function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): stri
   return JSON.stringify({ format: PLAN_FORMAT, source, modules: [...selected].sort() });
 }
 
+function PlanDownload({
+  contents,
+  reverse = false,
+}: {
+  contents: string;
+  reverse?: boolean;
+}): ReactElement {
+  return (
+    <a
+      className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      href={'data:application/json;charset=utf-8,' + encodeURIComponent(contents)}
+      download={reverse ? 'rasta-province-reverse.json' : 'rasta-province-change.json'}
+    >
+      <Download size={17} aria-hidden />
+      {reverse ? 'دریافت فایل طرح بازگشت' : 'دریافت فایل طرح'}
+    </a>
+  );
+}
+
 const reviewMessages = {
   reading: 'در حال بررسی فایل طرح…',
   size: 'یک فایل غیرخالی با حجم حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت انتخاب کنید.',
@@ -399,6 +418,7 @@ function compareFileModules(
     canNavigate,
     verified,
     completeCatalog,
+    consistentCatalog,
     canAddAll,
     hasActions: canAddAll || removable.length > 0,
     removable,
@@ -442,21 +462,24 @@ function StalePlanWarning({
 }
 
 function ProfilePicker({
-  target,
+  purpose,
   status,
   onChange,
 }: {
-  target: boolean;
+  purpose: 'source' | 'target' | 'reverse';
   status: ComparisonFile['profile'];
   onChange: (event: ChangeEvent<HTMLInputElement>) => void;
 }): ReactElement {
   const id = useId();
+  const target = purpose !== 'source';
   return (
     <div className="mt-3 space-y-2 border-t border-border pt-3">
       <p className="text-sm leading-6 text-content-muted" id={id + '-help'}>
-        {target
-          ? 'برای پیش‌نمایش افزودن ماژول‌های جاافتاده، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
-          : 'برای پیش‌نمایش افزودن یا حذف ماژول‌ها، جداگانه یا هم‌زمان، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید'}{' '}
+        {purpose === 'reverse'
+          ? 'برای دریافت طرح بازگشت، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
+          : target
+            ? 'برای پیش‌نمایش افزودن ماژول‌های جاافتاده، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
+            : 'برای پیش‌نمایش افزودن یا حذف ماژول‌ها، جداگانه یا هم‌زمان، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید'}{' '}
         (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق استان فقط در همین مرورگر انجام می‌شود. فایل
         ارسال یا ذخیره نمی‌شود.
       </p>
@@ -724,6 +747,7 @@ function DraftEvidenceResult({
           <p className="text-content-muted">
             یکسان بودن فهرست‌ها، اثر انگشت مقصد یا فعال شدن ماژول‌ها را تأیید نمی‌کند.
           </p>
+          {children}
         </>
       )}
     </DraftComparison>
@@ -1125,6 +1149,24 @@ export function ProvincePlanner({
   const canResetDraft = draftChanged || moduleUndo;
   const validatedDraft = !pending && valid ? selected : null;
   const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
+  const evidenceDiff =
+    evidence && validatedDraft
+      ? selectionChanges(options, validatedDraft, evidence.fileModules)
+      : null;
+  // The reverse plan starts at the reviewed target and must restore a valid active selection.
+  const reverseTarget =
+    evidence &&
+    proposal &&
+    evidenceDiff &&
+    !evidenceDiff.changed &&
+    comparison?.consistentCatalog &&
+    comparison.valid &&
+    !comparison.digestMatches &&
+    compare(options, active).valid
+      ? evidence.fingerprint
+      : null;
+  const hasComparisonActions =
+    !pending && comparison && (comparison.hasActions || reverseTarget !== null);
 
   useEffect(() => {
     if (pendingId || bulkPending || bulkRemoval) preview.current?.focus();
@@ -1133,7 +1175,7 @@ export function ProvincePlanner({
   useEffect(() => {
     // The verified action replaces the file picker. Respect focus moved during the read.
     if (verified && document.activeElement === document.body) {
-      verifiedActions.current?.querySelector('button')?.focus();
+      verifiedActions.current?.querySelector<HTMLElement>('button, a[download]')?.focus();
     }
   }, [verified]);
 
@@ -1294,7 +1336,7 @@ export function ProvincePlanner({
   }
 
   async function selectProfile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    if (!navigable || !comparison?.hasActions || verified || pending) return;
+    if (!navigable || !hasComparisonActions || verified) return;
     const { files } = event.currentTarget;
     const file = files?.length === 1 ? files[0] : undefined;
     event.currentTarget.value = '';
@@ -1318,17 +1360,19 @@ export function ProvincePlanner({
   }
 
   const comparisonActions =
-    !pending &&
     navigable &&
-    comparison?.hasActions &&
+    hasComparisonActions &&
     (verified ? (
       <div className="mt-3 space-y-2 border-t border-border pt-3">
         <p>
-          {evidence
-            ? 'مقصد طرح با استان فعلی مطابقت دارد. فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است.'
-            : 'نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.'}
+          {reverseTarget
+            ? 'نمایهٔ مقصد با فایل تطبیق، پیش‌نویس و استان فعلی مطابقت دارد. طرح بازگشت فقط انتخاب فعلی ماژول‌ها را ثبت می‌کند. هیچ تغییری اعمال نمی‌شود و نسخه‌های پشتیبان باید جداگانه بررسی شوند.'
+            : evidence
+              ? 'مقصد طرح با استان فعلی مطابقت دارد. فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است.'
+              : 'نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.'}
         </p>
         <div ref={verifiedActions} className="flex flex-wrap gap-2">
+          {reverseTarget && <PlanDownload contents={encodePlan(reverseTarget, active)} reverse />}
           {comparison.canAddAll && (
             <Button
               id={panelId + '-preview-all'}
@@ -1375,7 +1419,7 @@ export function ProvincePlanner({
       </div>
     ) : (
       <ProfilePicker
-        target={Boolean(evidence)}
+        purpose={reverseTarget ? 'reverse' : evidence ? 'target' : 'source'}
         status={navigable.profile}
         onChange={(event) => void selectProfile(event)}
       />
@@ -1465,11 +1509,7 @@ export function ProvincePlanner({
                     panelId={panelId}
                     pendingChange={pending?.kind}
                     link={linkToControl}
-                    difference={
-                      validatedDraft
-                        ? selectionChanges(options, validatedDraft, evidence.fileModules)
-                        : null
-                    }
+                    difference={evidenceDiff}
                   >
                     {comparisonActions}
                   </DraftEvidenceResult>
@@ -1995,14 +2035,7 @@ export function ProvincePlanner({
                   <p className="text-sm leading-6 text-content-muted">
                     برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا نیست.
                   </p>
-                  <a
-                    className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                    href={'data:application/json;charset=utf-8,' + encodeURIComponent(proposal)}
-                    download="rasta-province-change.json"
-                  >
-                    <Download size={17} aria-hidden />
-                    دریافت فایل طرح
-                  </a>
+                  <PlanDownload contents={proposal} />
                 </div>
               )}
             </section>
