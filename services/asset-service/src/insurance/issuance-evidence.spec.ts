@@ -3,7 +3,12 @@ import {
   insuranceIssuanceEvidenceSchema,
   insuranceIssuanceSignalSchema,
 } from '@rasta/contracts';
-import { createSystemContext, runWithContext, type RequestContext } from '@rasta/nest-common';
+import {
+  RastaError,
+  createSystemContext,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
 import {
   OfflineInsuranceIssuance,
   type OfflineIssuanceSnapshot,
@@ -219,5 +224,90 @@ describe('offline issuance contract (ADR-046, ADR-061)', () => {
     };
     await expect(produce()).rejects.toMatchObject(failure);
     await expect(read()).rejects.toMatchObject(failure);
+  });
+
+  describe.each(['produce', 'read'] as const)('%s lookup deadline', (operation) => {
+    const timeoutMs = 1_000;
+    const unavailable = RastaError.upstreamUnavailable('insurance');
+    const failure = {
+      code: ERROR_CODES.UPSTREAM_UNAVAILABLE,
+      message: unavailable.message,
+      internalContext: unavailable.internalContext,
+    };
+    const latest = operation === 'produce' ? { ...key, status: 'REVOKED' } : revoked.response;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    });
+
+    it.each(['resolve', 'reject'])(
+      'rejects a held lookup at the deadline, ignores a late %s and reads revocation on retry',
+      async (outcome) => {
+        const fixture = harness(revoked);
+        const invoke = fixture[operation];
+        let settle!: () => void;
+        fixture.lookup.mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            settle =
+              outcome === 'resolve'
+                ? () => resolve(issued)
+                : () => reject(new Error('private owner details'));
+          }),
+        );
+
+        const pending = invoke();
+        const finished = jest.fn();
+        void pending.then(finished, finished);
+        await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+        expect(finished).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(finished).toHaveBeenCalledTimes(1);
+        await expect(pending).rejects.toMatchObject(failure);
+        expect(jest.getTimerCount()).toBe(0);
+
+        settle();
+        await jest.advanceTimersByTimeAsync(timeoutMs);
+        expect(fixture.lookup.mock.calls).toStrictEqual([[key]]);
+        await expect(invoke()).resolves.toStrictEqual(latest);
+        expect(fixture.lookup.mock.calls).toStrictEqual([[key], [key]]);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it('refuses overdue evidence even when the event loop has not run the timer', async () => {
+      const fixture = harness(issued);
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(0);
+      fixture.lookup.mockImplementationOnce(async () => {
+        clock.mockReturnValue(timeoutMs);
+        return issued;
+      });
+      await expect(fixture[operation]()).rejects.toMatchObject(failure);
+      expect(fixture.lookup).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('clears the timer on immediate evidence, absence, rejection and synchronous failure', async () => {
+      const fixture = harness(revoked);
+      const invoke = fixture[operation];
+      await expect(invoke()).resolves.toStrictEqual(latest);
+      expect(jest.getTimerCount()).toBe(0);
+      fixture.lookup.mockResolvedValueOnce(null);
+      await expect(invoke()).resolves.toBeNull();
+      expect(jest.getTimerCount()).toBe(0);
+      const privateError = new Error('private owner details');
+      fixture.lookup.mockRejectedValueOnce(privateError).mockImplementationOnce(() => {
+        throw privateError;
+      });
+      await expect(invoke()).rejects.toMatchObject(failure);
+      expect(jest.getTimerCount()).toBe(0);
+      await expect(invoke()).rejects.toMatchObject(failure);
+      expect(jest.getTimerCount()).toBe(0);
+      expect(fixture.lookup).toHaveBeenCalledTimes(4);
+    });
   });
 });

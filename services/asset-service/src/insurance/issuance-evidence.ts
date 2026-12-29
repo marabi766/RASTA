@@ -86,7 +86,27 @@ export const policyIssuanceSchema = z.union([
   }),
 ]);
 export type PolicyIssuance = z.infer<typeof policyIssuanceSchema>;
-const POLICY_ISSUANCE_TIMEOUT_MS = 1_000;
+
+const ISSUANCE_TIMEOUT_MS = 1_000;
+const deadlineReached = Symbol('issuance deadline');
+
+async function lookupWithDeadline(lookup: () => Promise<unknown>): Promise<unknown> {
+  const expiresAt = performance.now() + ISSUANCE_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<typeof deadlineReached>((resolve) => {
+      timer = setTimeout(() => resolve(deadlineReached), ISSUANCE_TIMEOUT_MS);
+    });
+    const reply = await Promise.race([lookup(), deadline]);
+    // A blocked event loop can deliver a late reply before the overdue timer runs.
+    if (reply === deadlineReached || performance.now() >= expiresAt) {
+      throw RastaError.upstreamUnavailable('insurance');
+    }
+    return reply;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Only for comparison-authorized current-owner rows in listPolicies. This
  * read never uses a service identity or exposes the private rewards evidence. */
@@ -107,14 +127,8 @@ export async function readPolicyIssuance(
     policyId: id,
   });
   if (!key) return unavailable;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const expiresAt = performance.now() + POLICY_ISSUANCE_TIMEOUT_MS;
-    const deadline = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), POLICY_ISSUANCE_TIMEOUT_MS);
-    });
-    const reply = await Promise.race([source.lookupPolicy(Object.freeze(key)), deadline]);
-    if (performance.now() >= expiresAt) return unavailable;
+    const reply = await lookupWithDeadline(() => source.lookupPolicy(Object.freeze(key)));
     const { data } = policySnapshot.safeParse(reply);
     if (
       !data ||
@@ -131,8 +145,6 @@ export async function readPolicyIssuance(
   } catch {
     // Neither an upstream failure nor a rejected receipt invalidates the dossier.
     return unavailable;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -191,7 +203,8 @@ export class OfflineInsuranceIssuance {
     }
 
     try {
-      const { data } = snapshotSchema.safeParse(await this.source.lookup(Object.freeze(key)));
+      const reply = await lookupWithDeadline(() => this.source.lookup(Object.freeze(key)));
+      const { data } = snapshotSchema.safeParse(reply);
       if (!data) return null;
       if (
         data.record.organizationId !== key.organizationId ||
