@@ -112,6 +112,10 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
     window: windowAt(1),
     offers: structuredClone(offers),
     coverageOverlap: true,
+    saleBindings: {
+      sampleA: randomBytes(32).toString('base64url'),
+      sampleB: randomBytes(32).toString('base64url'),
+    },
   };
   const renewal = {
     source: 'FIXTURE',
@@ -225,6 +229,7 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
             window,
             offer,
             ...(!renew && sale.coverageOverlap && { coverageOverlap: true }),
+            ...(!renew && { adapterBinding: sale.saleBindings[sample] }),
           },
           receipt: 'BOUND_V1',
           ...(renew && { renewalPolicyId: policyId, ownershipBinding }),
@@ -271,7 +276,7 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
               offer.premiumMinor,
               offer.deductibleMinor,
               ...(!renew && sale.coverageOverlap ? [true] : []),
-              ...(renew ? [policyId, ownershipBinding] : []),
+              ...(renew ? [policyId, ownershipBinding] : [sale.saleBindings[sample]]),
             ]),
           )
           .digest('base64url');

@@ -1214,6 +1214,9 @@ export async function reviewInsuranceQuote(
   const { sample } = selection;
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
+  const adapterBinding = selectedAdapter(result.data, sample);
+  // An unbound quote is still comparable, but cannot authorize a new sale.
+  if (!renewal && !adapterBinding) return { kind: 'CHANGED' };
   if (!matchesReview(session, selection, result.data, renewal)) {
     return changedQuote(session, result.data, selection, renewal);
   }
@@ -1238,7 +1241,7 @@ export async function reviewInsuranceQuote(
             window,
             offer,
             coverageOverlap,
-            adapterBinding: selectedAdapter(result.data, sample),
+            adapterBinding,
           },
         }),
   })
@@ -1449,6 +1452,9 @@ export async function confirmInsuranceSimulation(
   const { sample, submissionId } = selection;
   const offer = 'offers' in data ? data.offers[sample] : data.offer;
   const ownershipBinding = 'ownershipBinding' in data ? data.ownershipBinding : undefined;
+  const adapterBinding = selectedAdapter(data, sample);
+  // Older unbound confirmations may still look up an existing attempt.
+  if (operation === 'CONFIRM' && !renewal && !adapterBinding) return { kind: 'CHANGED' };
   if (
     offer.status !== 'AVAILABLE' ||
     (renewal && !ownershipBinding) ||
@@ -1462,7 +1468,6 @@ export async function confirmInsuranceSimulation(
 
   const reviewed = { sample, window: data.window, offer };
   const coverageOverlap = !renewal && 'coverageOverlap' in data && data.coverageOverlap;
-  const adapterBinding = selectedAdapter(data, sample);
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
