@@ -284,6 +284,7 @@ export type InsurancePolicySummary = z.infer<typeof policySchema> & {
     policyId: string;
     csrfToken: string;
     token: string;
+    receiptSnapshot?: string;
   };
   readonly historyAnchor?: string;
   readonly renewalRecoveryKey?: string;
@@ -1605,7 +1606,7 @@ export async function fetchReceiptPolicies(
           status: row.status,
           issuance: row.issuance ?? 'UNAVAILABLE',
           ...(row.verification.scope ? { comparison: comparisonMessage(row.verification) } : {}),
-          verificationRefresh: verificationRefresh(session, assetId, row),
+          verificationRefresh: verificationRefresh(session, assetId, row, 'receipt'),
           period: exact
             ? { kind: 'EXACT' }
             : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
@@ -1643,18 +1644,22 @@ function verificationRefresh(
   session: WebSession,
   assetId: string,
   row: InsurancePolicySummary,
+  view: 'history' | 'receipt',
 ): NonNullable<InsurancePolicySummary['verificationRefresh']> {
+  const snapshot = verificationSnapshot(session, assetId, row);
   return {
     assetId,
     policyId: row.id,
     csrfToken: session.csrfToken,
+    // Match receipt views without reusing their distinct signed action tokens.
+    ...(view === 'receipt' ? { receiptSnapshot: snapshot } : {}),
     token: signPayload(
       session,
       VERIFICATION_PURPOSE,
       {
         assetId,
         policyId: row.id,
-        snapshot: verificationSnapshot(session, assetId, row),
+        snapshot,
         view: randomUUID(),
       },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
@@ -1737,7 +1742,7 @@ export async function fetchInsurancePolicies(
       policyId.safeParse(row.id).success
         ? {
             ...(issuance ? { issuance } : {}),
-            verificationRefresh: verificationRefresh(session, assetId, row),
+            verificationRefresh: verificationRefresh(session, assetId, row, 'history'),
           }
         : {}),
       ...(canReview && canRecoverRenewal(row, now)

@@ -28,6 +28,7 @@ import {
   recoverInsuranceRenewal,
   recordPolicyFormValues,
   validityWindowOf,
+  type InsurancePolicySummary,
 } from './asset-records';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
@@ -1877,6 +1878,7 @@ describe('reading', () => {
                     policyId: row.id,
                     csrfToken: manager.csrfToken,
                     token: expect.any(String),
+                    receiptSnapshot: expect.any(String),
                   },
                   period: { kind: 'EXACT' },
                   href: expect.any(String),
@@ -1893,6 +1895,7 @@ describe('reading', () => {
                     policyId: revokedId,
                     csrfToken: manager.csrfToken,
                     token: expect.any(String),
+                    receiptSnapshot: expect.any(String),
                   },
                   period: { kind: 'EXACT' },
                   href: expect.any(String),
@@ -1999,6 +2002,27 @@ describe('reading', () => {
             }
             expect(await read([candidate], 403)).toEqual({ kind: 'UNAVAILABLE' });
             expect(await read([], 503)).toEqual({ kind: 'UNAVAILABLE' });
+          });
+
+          it('identifies the same receipt policy snapshot across independently signed views', async () => {
+            const lookup = await lookupFor(null);
+            async function read(
+              row: typeof candidate,
+            ): Promise<NonNullable<InsurancePolicySummary['verificationRefresh']>> {
+              const result = await withFetch(answering([row]).impl, () =>
+                submitReceiptPolicies(ASSET, null, lookup, csrf()),
+              );
+              const refresh = result.kind === 'POLICIES' && result.policies[0]?.verificationRefresh;
+              if (!refresh) throw new Error('Missing receipt policy selection');
+              return refresh;
+            }
+            const first = await read(candidate);
+            const second = await read(candidate);
+            const changed = await read({ ...candidate, policyNumber: 'NEW-08' });
+            expect(first.token).not.toBe(second.token);
+            expect(first.receiptSnapshot).toBeTruthy();
+            expect(second.receiptSnapshot).toBe(first.receiptSnapshot);
+            expect(changed.receiptSnapshot).not.toBe(first.receiptSnapshot);
           });
 
           it('binds a receipt match to a fresh read of the same owner, policy and session', async () => {

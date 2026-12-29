@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Fragment,
   startTransition,
   useActionState,
   useId,
@@ -1819,10 +1820,13 @@ function receiptPolicyKey(review: ReceiptScope, receipt: SavedReceipt): string {
 function ReceiptPolicyLookup({
   review,
   token,
+  compared = false,
 }: {
   review: ReceiptScope;
   token: string;
+  compared?: boolean;
 }): ReactElement {
+  const PolicyBoundary = compared ? Fragment : VerificationProvider;
   // React can batch overlapping transitions. A slow lookup must not hold up the
   // other receipt or a new comparison after the receipt scope changes.
   const isActive = useReceiptScopeActive();
@@ -1862,7 +1866,7 @@ function ReceiptPolicyLookup({
           کنید.
         </Alert>
       ) : result?.kind === 'POLICIES' ? (
-        <VerificationProvider>
+        <PolicyBoundary>
           {result.policies.length === 0 ? (
             <p>
               در سوابق قابل بررسی برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا
@@ -1901,7 +1905,7 @@ function ReceiptPolicyLookup({
           <a className="underline underline-offset-4" href={result.historyHref}>
             مشاهدهٔ همهٔ سوابق بیمهٔ این دارایی
           </a>
-        </VerificationProvider>
+        </PolicyBoundary>
       ) : null}
     </div>
   );
@@ -2157,6 +2161,7 @@ function SavedReceiptComparison({
               </legend>
               <ReceiptPolicyLookup
                 key={receiptPolicyKey(review, receipt)}
+                compared
                 review={review}
                 token={receipt.policyLookup}
               />
@@ -2566,12 +2571,19 @@ function ReceiptPairResult({
   }
   return (
     <>
-      <SavedReceiptComparison
-        pair={comparison}
-        receiptLabel={receiptLabel}
-        samples={samples}
-        review={review}
-      />
+      <VerificationProvider
+        key={JSON.stringify([
+          comparison.references,
+          comparison.receipts.map((receipt) => receiptPolicyKey(review, receipt)),
+        ])}
+      >
+        <SavedReceiptComparison
+          pair={comparison}
+          receiptLabel={receiptLabel}
+          samples={samples}
+          review={review}
+        />
+      </VerificationProvider>
       {saleActions}
       <RenewalPolicyVerification review={review} refresh={refresh} />
       <RenewalRecordLink href={renewalHref} />
