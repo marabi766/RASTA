@@ -1282,8 +1282,8 @@ export async function readRequeueRecord(
 
 export type RequeueStatus =
   | { kind: 'PENDING'; attempts: number; nextAttemptAt: string }
-  | { kind: 'POSTED'; doneAt: string; postedAt: string }
-  | { kind: 'CLOSED'; doneAt: string }
+  | { kind: 'POSTED'; doneAt: string; postedAt: string; progress: 'REFUNDED' }
+  | { kind: 'CLOSED'; doneAt: string; progress?: 'CAPTURED' | null }
   | { kind: 'UNAVAILABLE' };
 
 function closedWithoutReversalProof(history: RequeueHistory): boolean {
@@ -1335,30 +1335,40 @@ export async function fetchRequeueStatus(
     precedes(task.doneAt, recordedAt)
   )
     return unavailable;
-  if (closedWithoutReversalProof(history)) return { kind: 'CLOSED', doneAt: task.doneAt };
+  const closed = closedWithoutReversalProof(history)
+    ? ({ kind: 'CLOSED', doneAt: task.doneAt } as const)
+    : null;
+  if (task.kind !== 'REFUND' || lookup.mode !== 'SIMULATED') return closed ?? unavailable;
+  if (!closed && (task.resolution !== 'REFUNDED' || failureReason !== null)) return unavailable;
 
-  // A resolved task or provider answer alone cannot prove a ledger posting.
-  // Reuse the wallet's owner-scoped payment and original-credit verification.
-  if (
-    task.kind !== 'REFUND' ||
-    task.resolution !== 'REFUNDED' ||
-    failureReason !== null ||
-    lookup.mode !== 'SIMULATED'
-  )
-    return unavailable;
+  // The receipt proves closure independently of access to the wallet.
+  // Only expose progress from the same payment and verified original credit.
+  const unreadable = closed ? { ...closed, progress: null } : unavailable;
   const wallet = await fetchWallet(session);
-  if (wallet.kind !== 'OK') return unavailable;
+  if (wallet.kind !== 'OK') return unreadable;
   const payment = await fetchPaymentIntent(session, wallet.data, paymentIntentId);
   if (
     payment.kind !== 'OK' ||
-    payment.data.progress !== 'REFUNDED' ||
-    payment.data.refundJournal !== 'POSTED' ||
+    payment.data.originalCredit !== 'POSTED' ||
     !payment.data.capturedAt ||
-    precedes(task.createdAt, payment.data.capturedAt) ||
+    precedes(task.createdAt, payment.data.capturedAt)
+  )
+    return unreadable;
+  const { progress } = payment.data;
+  // Never attribute a subsequent refund on this payment to a closed attempt.
+  if (closed) return progress === 'CAPTURED' ? { ...closed, progress } : unreadable;
+  if (
+    progress !== 'REFUNDED' ||
+    payment.data.refundJournal !== 'POSTED' ||
     precedes(payment.data.refundJournalPostedAt, recordedAt)
   )
     return unavailable;
-  return { kind: 'POSTED', doneAt: task.doneAt, postedAt: payment.data.refundJournalPostedAt };
+  return {
+    kind: 'POSTED',
+    doneAt: task.doneAt,
+    postedAt: payment.data.refundJournalPostedAt,
+    progress,
+  };
 }
 
 export async function requeueRefund(

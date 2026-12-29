@@ -45,7 +45,7 @@ import {
   TopBar,
 } from '@/ui';
 import { walletReviewHref } from '../transaction-navigation';
-import { ReconciliationForm } from './RequeueForm';
+import { PaymentEvidence, ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
 
@@ -85,13 +85,13 @@ function ReconciliationHistory({
   detail,
   pendingOnly,
   historyHref,
-  paymentHref,
+  paymentLink,
 }: {
   detail: RefundHistory;
   pendingOnly: boolean;
   action: JSX.Element | null;
   historyHref?: string;
-  paymentHref?: string;
+  paymentLink?: JSX.Element;
 }): JSX.Element {
   const hasPriorProposals =
     detail.earlierRejections.length > 0 ||
@@ -100,18 +100,14 @@ function ReconciliationHistory({
     <Section
       headingId={action === null ? 'refund-case-history' : DETAIL_HEADING}
       actions={
-        (historyHref || paymentHref) && (
+        (historyHref || paymentLink) && (
           <div className="flex flex-wrap gap-2">
             {historyHref && (
               <ButtonLink tone="secondary" href={historyHref}>
                 {pendingOnly ? 'مشاهدهٔ همهٔ پیشنهادها' : 'بازگشت به پیشنهاد در انتظار تأیید'}
               </ButtonLink>
             )}
-            {paymentHref && (
-              <ButtonLink tone="secondary" href={paymentHref}>
-                مشاهدهٔ پرداخت در کیف پول
-              </ButtonLink>
-            )}
+            {paymentLink}
           </div>
         )
       }
@@ -212,7 +208,7 @@ function Queue({
   queueTrail,
   cursor,
   selection,
-  paymentHref,
+  paymentLink,
   kind,
   awaitingReview,
   showHistory,
@@ -224,7 +220,7 @@ function Queue({
   queueTrail: string | undefined;
   cursor: string | undefined;
   selection: string | undefined;
-  paymentHref: string | undefined;
+  paymentLink: JSX.Element | undefined;
   kind: keyof typeof KIND_LABELS | undefined;
   awaitingReview: boolean;
   showHistory: boolean;
@@ -283,7 +279,7 @@ function Queue({
                     })
                   : undefined
               }
-              paymentHref={paymentHref}
+              paymentLink={paymentLink}
             />
           )}
           {result.detail && cursor && (
@@ -361,20 +357,6 @@ function Queue({
   }
 }
 
-function gatewayOutcome(progress: PaymentDetail['progress']): string {
-  switch (progress) {
-    case 'REFUNDED':
-    case 'REFUNDED_NOT_REVERSED':
-      return 'درگاه بازپرداخت را گزارش کرده است.';
-    case 'REFUND_DECLINED_RELEASE_PENDING':
-      return 'درگاه درخواست بازپرداخت را رد کرده است.';
-    case 'REFUND_REQUESTED':
-      return 'درخواست بازپرداخت در حال بررسی است.';
-    default:
-      return 'نتیجهٔ بازپرداخت هنوز مشخص نیست.';
-  }
-}
-
 function canReviewPayment(payment: ReadResult<PaymentDetail> | undefined): boolean {
   return (
     !payment ||
@@ -404,25 +386,17 @@ function ClosedPaymentStatus({ payment }: { payment: ReadResult<PaymentDetail> }
   }
   const row = payment.data;
   return (
-    <dl className="grid gap-3 sm:grid-cols-2">
-      <div>
-        <dt className="text-sm text-content-muted">نتیجهٔ درگاه پرداخت</dt>
-        <dd>{gatewayOutcome(row.progress)}</dd>
-      </div>
-      <div>
-        <dt className="text-sm text-content-muted">سند برگشت در دفتر کل</dt>
-        <dd>
-          {row.refundJournal === 'POSTED' ? (
-            <>
-              سند برگشت این پرداخت در دفتر کل ثبت شد.{' '}
-              <LocalTime instant={row.refundJournalPostedAt} />
-            </>
-          ) : (
-            'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.'
-          )}
-        </dd>
-      </div>
-    </dl>
+    <PaymentEvidence
+      progress={row.progress}
+      posting={
+        row.refundJournal === 'POSTED' ? (
+          <>
+            سند برگشت این پرداخت در دفتر کل ثبت شد.{' '}
+            <LocalTime instant={row.refundJournalPostedAt} />
+          </>
+        ) : undefined
+      }
+    />
   );
 }
 
@@ -650,6 +624,11 @@ export default async function ReconciliationPage({
           ),
         )
       : undefined;
+  const paymentLink = paymentHref ? (
+    <ButtonLink tone="secondary" href={paymentHref}>
+      مشاهدهٔ پرداخت در کیف پول
+    </ButtonLink>
+  ) : undefined;
   const prior = trail?.previous.at(-1);
   const previousHref =
     result.kind === 'OK' && typeof cursor === 'string' && trail && (prior || !trail.truncated)
@@ -755,7 +734,12 @@ export default async function ReconciliationPage({
               />
             )}
             {offer && (
-              <ReconciliationForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+              <ReconciliationForm
+                key={offer.ticket}
+                {...offer}
+                csrfToken={session.csrfToken}
+                paymentLink={offer.operation === 'requeue' ? paymentLink : undefined}
+              />
             )}
           </>
         }
@@ -764,7 +748,7 @@ export default async function ReconciliationPage({
         context={context}
         walletOrigin={walletOrigin}
         queueTrail={queueTrail}
-        paymentHref={paymentHref}
+        paymentLink={offer?.operation === 'requeue' ? undefined : paymentLink}
         awaitingReview={awaitingReview}
         showHistory={showHistory}
         cursor={typeof cursor === 'string' ? cursor : undefined}
