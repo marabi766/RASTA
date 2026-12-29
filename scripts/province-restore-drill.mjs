@@ -402,7 +402,8 @@ CROSS JOIN LATERAL (
 // A settlement journal can span tenants. Its ID is global, while the
 // account must belong to the leg's own organization and currency.
 // Validate all legs of each owned or referenced journal, including headers
-// with no legs. Only the tenant's own entries contribute to its digest.
+// with no legs. Pin the tenant's own entries and each header they reference
+// once, even when another organization posted the journal.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
@@ -440,7 +441,13 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      ) AND EXISTS (
        SELECT 1 FROM public.ledger_account a
        WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text || (
+       SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id COLLATE "C")::text
+       FROM public.journal j
+       WHERE j.id IN (
+         SELECT e.journal_id FROM public.ledger_entry e WHERE e.organization_id = tenant
+       )
+     ), 'UTF8')), 'hex') END
      FROM public.ledger_entry t WHERE t.organization_id = tenant
      HAVING NOT EXISTS (
        SELECT 1
