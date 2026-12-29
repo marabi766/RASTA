@@ -131,8 +131,8 @@ const REVIEWED_READERS: Record<string, Record<string, string>> = {
       "the user's own upload, already parsed by Next under its server-action body limit; not a peer answer",
   },
   'apps/web/src/app/platform/ProvinceBackup.tsx': {
-    'const raw = await file.text();':
-      'single local file selected by the operator, checked against MAX_LIST_BYTES before reading',
+    'raw = await file.text();':
+      'one operator-selected local file. readReport checks positive safe size and MAX_LIST_BYTES before every read, including retries',
   },
   'apps/web/src/app/platform/province-backup.ts': {
     'return { raw: await file.text(), size };':
