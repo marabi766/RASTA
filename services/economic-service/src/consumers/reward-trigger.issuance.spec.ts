@@ -1,6 +1,11 @@
 import { rmSync } from 'node:fs';
 import { DLQ_REASONS, ERROR_CODES } from '@rasta/contracts';
-import { runWithContext, tryGetContext, WorkerAbandonedError } from '@rasta/nest-common';
+import {
+  runWithContext,
+  tryGetContext,
+  WorkerAbandonedError,
+  WorkerBoundary,
+} from '@rasta/nest-common';
 import {
   asOf,
   fixtureEnv as env,
@@ -70,7 +75,7 @@ function fixture(directory: string) {
       {} as SourceFacts,
       { owner: source, resolveFixture, journal },
     );
-    return { consumer, store };
+    return { consumer, store, journal };
   }
   function restored() {
     const journal = new RewardFixtureJournal(openPendingFixtureStore(directory), env);
@@ -262,6 +267,85 @@ describe('reward trigger local insurance delivery', () => {
       expect(store.readIssuances(organizationId)).toBeNull();
       await expect(f.restart().consumer.handleIssuance(issued, asOf)).resolves.toBeUndefined();
       expect(f.restored().checkpoint({ organizationId })?.awards).toHaveLength(1);
+    }));
+
+  it('leaves a delayed duplicate unacknowledged when a revocation commits first', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      await f.restart().consumer.handleIssuance(issued, asOf);
+      const { consumer, store } = f.restart();
+      const save = jest.spyOn(store, 'saveIssuance');
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      f.readIssuance.mockImplementationOnce(async () => {
+        const earlier = evidence(issuanceId);
+        await held;
+        return earlier;
+      });
+      const replay = consumer.handleIssuance(issued, asOf);
+      expect(f.readIssuance).toHaveBeenCalledTimes(2);
+      f.cancelled.add(issuanceId);
+      await expect(f.restart().consumer.handleIssuance(revoked, asOf)).resolves.toBeUndefined();
+      const committed = store.readIssuances(organizationId);
+      release();
+      await expect(replay).rejects.toMatchObject(uncommitted);
+
+      await expect(consumer.handleIssuance(issued, asOf)).rejects.toMatchObject(unconfirmed);
+      await expect(consumer.handleIssuance(revoked, asOf)).resolves.toBe('SKIPPED');
+      expect(save).not.toHaveBeenCalled();
+      expect(store.readIssuances(organizationId)).toBe(committed);
+      const saved = f.restored();
+      const awards = saved.checkpoint({ organizationId })?.awards;
+      expect(
+        awards?.map(({ grant, evidence }) => [grant.issuanceId, evidence.offsets.length]),
+      ).toEqual([[issuanceId, 1]]);
+      expect(runWithContext(owner, () => saved.myStatement(issuanceId))).toEqual(compensated);
+    }));
+
+  it('leaves an issuance replay unacknowledged if storage fails or recovery claims the tenant', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const { consumer, store } = f.restart();
+      await consumer.handleIssuance(issued, asOf);
+      const before = store.readIssuances(organizationId);
+      const save = jest.spyOn(store, 'saveIssuance');
+      jest.spyOn(store, 'readIdlePostings').mockReturnValueOnce(null);
+      await expect(consumer.handleIssuance(issued, asOf)).rejects.toMatchObject(uncommitted);
+      await expect(consumer.handleIssuance(issued, asOf)).resolves.toBe('SKIPPED');
+
+      f.readIssuance.mockImplementationOnce(async () => {
+        store.create(organizationId, privateValue);
+        return evidence(issuanceId);
+      });
+      await expect(consumer.handleIssuance(issued, asOf)).rejects.toMatchObject(uncommitted);
+      expect(store.read(organizationId)).toBe(privateValue);
+      expect(store.readIssuances(organizationId)).toBe(before);
+      expect(save).not.toHaveBeenCalled();
+    }));
+
+  it('refuses an unchanged issuance checkpoint after the worker loses ownership', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const { consumer, journal, store } = f.restart();
+      await consumer.handleIssuance(issued, asOf);
+      const worker = new WorkerBoundary(jest.fn());
+      const save = jest.spyOn(store, 'saveIssuance');
+      f.readIssuance.mockImplementationOnce(async () => {
+        worker.abandon();
+        return evidence(issuanceId);
+      });
+      await expect(
+        worker.run(() =>
+          journal.dispatchIssuance(issued, asOf, {
+            owner: { profile: env.RASTA_PROVINCE_PROFILE, readIssuance: f.readIssuance },
+            resolveFixture: f.resolveFixture,
+          }),
+        ),
+      ).resolves.toBeNull();
+      expect(worker.abandoned).toBe(true);
+      expect(save).not.toHaveBeenCalled();
     }));
 
   it('saves an owner-confirmed offset discovered by stale ISSUED before refusing it', () =>
