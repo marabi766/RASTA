@@ -68,12 +68,12 @@ export function OrderRefundReview({ review }: { review: WalletRefundReview | nul
               تراکنش پرداخت <Identifier>{review.transactionId}</Identifier>
             </p>
             <ul className="mt-4 space-y-3">
-              {review.rows.map(({ returnId, href, postedMinor, transactionHref }) => (
-                <li key={returnId} className="space-y-2 border-t border-border pt-3">
+              {review.rows.map((row) => (
+                <li key={row.returnId} className="space-y-2 border-t border-border pt-3">
                   <p>
-                    درخواست بازگشت کالا <Identifier>{returnId}</Identifier>
+                    درخواست بازگشت کالا <Identifier>{row.returnId}</Identifier>
                   </p>
-                  {postedMinor === null ? (
+                  {row.postedMinor === null ? (
                     <Alert>
                       بازپرداخت در انتظار تصمیم است. مبلغ پس از تأیید سند برگشت در دفتر کل نمایش
                       داده می‌شود.
@@ -81,16 +81,25 @@ export function OrderRefundReview({ review }: { review: WalletRefundReview | nul
                   ) : (
                     <Alert tone="info">
                       ثبت سند برگشت در دفتر کل تأیید شد. مبلغ{' '}
-                      <bdi>{formatMoney(postedMinor, IRR)}</bdi> به کیف پول خریدار برگشت.
+                      <bdi>{formatMoney(row.postedMinor, IRR)}</bdi> به کیف پول خریدار برگشت.
                     </Alert>
                   )}
                   <div className="flex flex-wrap gap-2">
-                    <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer">
+                    <ButtonLink href={row.href} tone="secondary" referrerPolicy="no-referrer">
                       مشاهدهٔ جزئیات بازگشت کالا
                     </ButtonLink>
-                    {postedMinor !== null && transactionHref && (
+                    {row.postedMinor !== null && row.settlementHref && (
                       <ButtonLink
-                        href={transactionHref}
+                        href={row.settlementHref}
+                        tone="quiet"
+                        referrerPolicy="no-referrer"
+                      >
+                        بررسی بازپرداخت در تسویه
+                      </ButtonLink>
+                    )}
+                    {row.postedMinor !== null && row.transactionHref && (
+                      <ButtonLink
+                        href={row.transactionHref}
                         tone="secondary"
                         referrerPolicy="no-referrer"
                       >
