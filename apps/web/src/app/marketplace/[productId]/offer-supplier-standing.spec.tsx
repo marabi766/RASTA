@@ -35,7 +35,9 @@ const PRODUCT: Product = {
   offers: [],
 };
 
-const comparisonQuery = `?fromProduct=${PRODUCT.id}&ctx=${TEST_CONTEXT}`;
+function comparisonQuery(offerId: string): string {
+  return `?fromProduct=${PRODUCT.id}&fromOffer=${offerId}&ctx=${TEST_CONTEXT}`;
+}
 
 const SUPPLIER: SupplierSummary = {
   id: 'SUP_1',
@@ -81,7 +83,7 @@ describe('the supplier name and qualification beside an offer', () => {
     const { getByRole, getByText, container } = screen(withSupplier(overrides));
     expect(getByRole('link', { name: 'بازرگانی البرز' })).toHaveAttribute(
       'href',
-      `/suppliers/SUP_1${comparisonQuery}`,
+      `/suppliers/SUP_1${comparisonQuery(OFFER.id)}`,
     );
     expect(getByText(label)).toBeInTheDocument();
     expect(container.querySelector(`[data-status="${badge}"]`)).not.toBeNull();
@@ -110,12 +112,21 @@ describe('the supplier name and qualification beside an offer', () => {
       within(table.getByRole('row', { name: /ORG_9/ })).getByRole('link', {
         name: SUPPLIER.displayName,
       }),
-    ).toHaveAttribute('href', `/suppliers/SUP_1${comparisonQuery}`);
+    ).toHaveAttribute('href', `/suppliers/SUP_1${comparisonQuery(OFFER.id)}`);
     expect(
       within(table.getByRole('row', { name: /ORG_7/ })).getByRole('link', {
         name: second.displayName,
       }),
-    ).toHaveAttribute('href', `/suppliers/SUP_2%3F%23${comparisonQuery}`);
+    ).toHaveAttribute('href', `/suppliers/SUP_2%3F%23${comparisonQuery('OFR_2')}`);
+  });
+
+  it('keeps the product comparison without a target for an unsafe offer segment', () => {
+    const { getByRole, container } = screen(withSupplier({}), [{ ...OFFER, id: 'OFR_1#bad' }]);
+    expect(getByRole('link', { name: SUPPLIER.displayName })).toHaveAttribute(
+      'href',
+      `/suppliers/SUP_1?fromProduct=${PRODUCT.id}&ctx=${TEST_CONTEXT}`,
+    );
+    expect(container.querySelector('tbody tr[id], tbody td[id]')).toBeNull();
   });
 
   it.each(['', '   ', '.', '..'])('keeps the name and standing unlinked for record id %j', (id) => {

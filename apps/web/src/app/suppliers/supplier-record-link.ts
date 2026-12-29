@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalQuantity, PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import {
@@ -12,6 +13,7 @@ import { sessionAuthority, type SessionTokens } from '@/server/session-organizat
 import { PLATFORM_ROLES } from '@/server/supplier-commands';
 import type { SupplierSummary } from '@/server/suppliers';
 import { MAX_CATALOGUE_CATEGORY } from '../marketplace/MarketplaceScreen';
+import { offerRowId } from '../marketplace/offer-snapshot';
 
 export type SupplierRecordScope =
   | { readonly kind: 'PLATFORM' }
@@ -63,6 +65,10 @@ const comparisonSchema = z
       .optional(),
     cursor: catalogueCursor.optional(),
     offerSort: sort,
+    fromOffer: z
+      .string()
+      .refine((id) => offerRowId(id) !== undefined)
+      .optional(),
   })
   .refine(({ cursor, offerSort }) => offerSort === undefined || cursor !== undefined);
 
@@ -76,4 +82,19 @@ export function supplierComparison(params: PageParams): SupplierComparison | und
     return undefined;
   }
   return selection;
+}
+
+/**
+ * A fragment, never an order selection. Only a fresh row linked to the same
+ * readable record has this target. Keep the supplier identifiers out of the
+ * return URL and allow prices, versions and row positions to change.
+ */
+export function reviewedOfferTarget(
+  context: string,
+  supplier: Pick<SupplierSummary, 'id' | 'organizationId'>,
+  productId: string,
+  offerId: string,
+): string {
+  const identity = [context, productId, offerId, supplier.id, supplier.organizationId];
+  return `reviewed-offer-${createHash('sha256').update(JSON.stringify(identity)).digest('base64url')}`;
 }
