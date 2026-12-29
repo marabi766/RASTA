@@ -1,5 +1,5 @@
 import { rmSync } from 'node:fs';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { reverseEntries, type DraftEntry } from '../src/ledger/journal';
@@ -11,6 +11,7 @@ import {
   createPendingFixtureDirectory,
   openPendingFixtureStore,
 } from '../src/reward/fixture-store';
+import { IssuancePostingSimulation } from '../src/reward/issuance-posting-simulation';
 import { readPurchaseReversalCase } from '../src/reward/purchase-reversal';
 import { PurchaseReversalSimulation } from '../src/reward/purchase-reversal-simulation';
 import { assertOwnRewardStanding, RewardService } from '../src/reward/reward.service';
@@ -28,6 +29,19 @@ import {
   wire,
 } from './helpers';
 import * as recoveryFixture from './reward-fixture-recovery.fixture';
+
+function purchaseHistoryModule(recovery?: RewardFixtureRecovery): Promise<TestingModule> {
+  return Test.createTestingModule({
+    providers: [
+      RewardService,
+      { provide: ENV, useValue: recoveryFixture.fixtureEnv },
+      { provide: PrismaService, useValue: {} },
+      { provide: LedgerService, useValue: {} },
+      { provide: WalletService, useValue: {} },
+      ...(recovery ? [{ provide: RewardFixtureRecovery, useValue: recovery }] : []),
+    ],
+  }).compile();
+}
 
 it('reads one durable purchase before recovery acknowledgement and after restart and replay', async () => {
   const { asOf, fixtureEnv, missedAwards, organizationId, owner, points, rows, system } =
@@ -60,15 +74,7 @@ it('reads one durable purchase before recovery acknowledgement and after restart
   const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
   async function checkStatements(): Promise<void> {
     const reader = missedAwards();
-    const module = await Test.createTestingModule({
-      providers: [
-        RewardService,
-        { provide: ENV, useValue: fixtureEnv },
-        { provide: PrismaService, useValue: {} },
-        { provide: LedgerService, useValue: {} },
-        { provide: WalletService, useValue: {} },
-      ],
-    }).compile();
+    const module = await purchaseHistoryModule();
     try {
       const service = module.get(RewardService);
       const store = open();
@@ -148,6 +154,197 @@ it('reads one durable purchase before recovery acknowledgement and after restart
       expect(open().read(organizationId)).toBeNull();
       expect(open().readPurchases(organizationId)).toBe(evidence);
       await checkStatements();
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('keeps one refunded purchase visible to its owner across issuance outages, restart and replay', async () => {
+  const { asOf, fixtureEnv, missedAwards, organizationId, owner, points, rows, system } =
+    recoveryFixture;
+  const [row] = rows;
+  const { purchase, award, reversalId } = row;
+  const { orderId, userId } = purchase;
+  const directory = createPendingFixtureDirectory();
+  const open = () => openPendingFixtureStore(directory);
+  const initial = missedAwards(new Set(), [row]);
+  const { purchases, issuances } = initial.batch;
+  const settled = purchases[0].payload;
+  const delivery = { organizationId, purchases, issuances: [] };
+  const totals = {
+    originalPoints: String(points),
+    compensationPoints: String(-points),
+    netPoints: '0',
+  };
+
+  function checkRefund(service: RewardService, receiptRef: string): void {
+    const history = () => service.myPurchaseHistory({ limit: 1 });
+    const statement = () => service.myPurchaseStatement(orderId);
+    const receipt = () => service.myPurchaseCompensationReceipt(orderId);
+    runWithContext(owner, () => {
+      expect(history()).toStrictEqual({ items: [{ orderId, ...totals }] });
+      expect(statement()).toStrictEqual(totals);
+      expect(receipt()).toStrictEqual({
+        ...totals,
+        status: 'COMPENSATED',
+        receiptRef,
+        lines: [{ ...totals, lineRef: expect.any(String) }],
+      });
+    });
+    runWithContext({ ...owner, userId: 'USR-OTHER' }, () => {
+      expect(history()).toStrictEqual({ items: [] });
+      expect(statement()).toBeNull();
+      expect(receipt()).toBeNull();
+    });
+    runWithContext({ ...owner, organizationId: 'ORG-OTHER' }, () => {
+      const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
+      expect(history).toThrow(forbidden);
+      expect(statement).toThrow(forbidden);
+      expect(receipt).toThrow(forbidden);
+    });
+  }
+
+  try {
+    await runWithContext(system, async () => {
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const { journalId, settledAt } = settled.payload;
+      const beforeRefund = new Date(settledAt);
+      initial.resolveSettlement.mockResolvedValueOnce({
+        ...purchase,
+        organizationId: 'ORG-OTHER',
+        journalId,
+        settledAt,
+      });
+      expect(
+        await initial.recovery.replayRetained(delivery, beforeRefund, fixtureEnv),
+      ).toStrictEqual({
+        purchases: [null],
+        issuances: [],
+        retry: true,
+      });
+      expect(initial.histories().orders).toStrictEqual([]);
+
+      // Both postings predate the refund. No delivery is pending when the source goes offline.
+      expect(journal.stage({ organizationId, purchases, issuances }, beforeRefund)).toBe(true);
+      expect(await journal.resume({ organizationId }, initial.recovery)).toMatchObject({
+        acknowledged: true,
+        retry: false,
+        purchases: [{ addedPoints: points }],
+        issuances: [{ addedPoints: points }],
+      });
+      expect(open().read(organizationId)).toBeNull();
+      const posted = journal.restorePurchases({ organizationId }, initial.db)?.checkpoint(purchase);
+      if (!posted) throw new Error('Missing posted purchase');
+      expect(posted.grants).toHaveLength(1);
+      const grantId = posted.grants[0].id;
+      expect(posted.offsets).toStrictEqual([]);
+      const postedIssuance = open().readIssuances(organizationId);
+      expect(postedIssuance).toEqual(expect.any(String));
+      expect(initial.histories().orders).toStrictEqual([
+        {
+          orderId,
+          originalPoints: String(points),
+          compensationPoints: '0',
+          netPoints: String(points),
+        },
+      ]);
+
+      async function restart(phase: 'refund' | 'retry' | 'resume'): Promise<void> {
+        const fresh = missedAwards(new Set(), [row]);
+        const reopened = new RewardFixtureJournal(open(), fixtureEnv);
+        const store = fresh.reopenPurchases(reopened);
+        const { owner: source } = fresh.issuanceStore;
+        const saved = reopened.restoreIssuances({ organizationId }, source, asOf);
+        if (!saved) throw new Error('Missing posted issuance');
+        const recovery = new RewardFixtureRecovery(
+          fresh.purchases,
+          new IssuancePostingSimulation(saved),
+        );
+        const unavailable = phase !== 'resume';
+        if (unavailable) fresh.readIssuance.mockRejectedValue(new Error('Issuance unavailable'));
+        const module = await purchaseHistoryModule(recovery);
+        try {
+          const service = module.get(RewardService);
+          expect(service.grantsEnabled).toBe(false);
+          expect(service.purchasePostingAvailable).toBe(false);
+          const result = await service.restartLocalFixtures(
+            open(),
+            1,
+            { asOf, purchaseLimit: 1, issuanceLimit: 1 },
+            { purchases: fresh.db, issuances: { owner: source, asOf } },
+          );
+          const stopReason = unavailable ? 'RETRY' : 'EXHAUSTED';
+          expect(result).toStrictEqual({
+            scopes: [
+              {
+                organizationId,
+                provinceId: fixtureEnv.RASTA_PROVINCE_PROFILE.provinceId,
+                stopReason,
+                streams: { purchases: 'EXHAUSTED', issuances: stopReason },
+              },
+            ],
+            unavailable: 0,
+          });
+          expect(open().read(organizationId)).toEqual(unavailable ? expect.any(String) : null);
+          expect(fresh.resolveSettlement).not.toHaveBeenCalled();
+          const compensated = store.checkpoint(purchase);
+          if (!compensated?.compensationRef) throw new Error('Missing purchase compensation');
+          expect(compensated).toStrictEqual({
+            ...posted,
+            offsets: [{ grantId, points: String(-points) }],
+            compensationRef: expect.any(String),
+          });
+          checkRefund(service, compensated.compensationRef);
+          expect(fresh.readIssuance.mock.calls).toEqual([[organizationId, award.issuanceId]]);
+          if (phase === 'refund') expect(fresh.query).toHaveBeenCalled();
+          else expect(fresh.query).not.toHaveBeenCalled();
+          if (unavailable) expect(open().readIssuances(organizationId)).toBe(postedIssuance);
+          if (phase !== 'resume') return;
+
+          expect(
+            await service.grantFor({
+              organizationId,
+              userId,
+              triggerEvent: 'ORDER_COMPLETED',
+              sourceReference: orderId,
+              occurredAt: beforeRefund,
+              payload: {},
+            }),
+          ).toStrictEqual([]);
+          expect(await recovery.replayRetained(delivery, asOf, fixtureEnv)).toStrictEqual({
+            purchases: [{ addedPoints: 0 }],
+            issuances: [],
+            retry: false,
+          });
+          expect(fresh.resolveSettlement).toHaveBeenCalledWith(
+            organizationId,
+            purchase.settlementId,
+          );
+          expect(
+            await fresh.purchases.deliver({
+              ...settled,
+              eventId: 'test-refund-replay',
+              eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+              aggregateType: 'SettlementReversal',
+              aggregateId: reversalId,
+              payload: { reversalId, status: 'APPLIED' },
+            }),
+          ).toStrictEqual({ compensatedGrants: 0 });
+          expect(fresh.query).toHaveBeenCalled();
+          expect(store.checkpoint(purchase)).toStrictEqual(compensated);
+          checkRefund(service, compensated.compensationRef);
+        } finally {
+          await module.close();
+        }
+      }
+
+      await restart('refund');
+      const refunded = open().readPurchases(organizationId);
+      await restart('retry');
+      expect(open().readPurchases(organizationId)).toBe(refunded);
+      await restart('resume');
+      expect(open().readPurchases(organizationId)).toBe(refunded);
     });
   } finally {
     rmSync(directory, { recursive: true, force: true });
