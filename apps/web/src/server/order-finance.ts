@@ -18,7 +18,8 @@ import {
 } from './returns';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
-import { fetchTransaction } from './transactions';
+import { readSettlementEvidence } from './settlement-evidence';
+import { fetchTransaction, isPostedStatus } from './transactions';
 
 type CreditCoverage =
   | { readonly kind: 'UNVERIFIED' }
@@ -42,7 +43,6 @@ export type OrderFinance =
   | { readonly kind: 'UNVERIFIED' };
 
 const unverified = { kind: 'UNVERIFIED' } as const;
-const settledStatuses = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
 
 // Keep the same bounds as the returns panel. Its summary is a separate read
 // without transaction identity, so verify against the pinned order here.
@@ -97,7 +97,7 @@ async function readCoverage(
   const caller = returnCallerOf(session);
   if (
     !requests.complete ||
-    !settledStatuses.has(status) ||
+    !isPostedStatus(status) ||
     order.status !== 'COMPLETED' ||
     !order.completedAt ||
     caller.organizationId !== order.buyerOrganizationId ||
@@ -172,6 +172,7 @@ export async function readOrderFinance(
   const result = await fetchTransaction(session, linked.data.economicTransactionId);
   if (result.kind !== 'OK') return unverified;
   const transaction = result.data;
+  const posted = isPostedStatus(transaction.status);
   if (
     transaction.transactionType !== 'MARKETPLACE_ORDER' ||
     (transaction.businessLine !== null && transaction.businessLine !== 'PARTS') ||
@@ -182,8 +183,13 @@ export async function readOrderFinance(
     transaction.currency !== order.currency ||
     transaction.grossAmountMinor !== order.totalAmountMinor ||
     (linked.data.economicSettlementId ?? null) !== (transaction.settlement?.id ?? null) ||
-    settledStatuses.has(transaction.status) !== (transaction.settlement !== null)
+    posted !== (transaction.settlement !== null)
   )
+    return unverified;
+
+  // Verify the original posting with its owner before exposing the status
+  // or allowing any per-return coverage reads (ADR-061).
+  if (posted && (await readSettlementEvidence(session, transaction)) !== 'VERIFIED')
     return unverified;
 
   // The shared presenter echoes unknown values. Never serialize those, the
