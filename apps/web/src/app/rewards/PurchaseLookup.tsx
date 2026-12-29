@@ -241,9 +241,11 @@ function PurchaseStatement({ intent, result, previous }: Statement): React.JSX.E
 
 export function PurchaseLookup({
   statements,
+  purchaseReturn,
   children,
 }: {
   statements: boolean;
+  purchaseReturn?: string | undefined;
   children?: ReactNode;
 }): React.JSX.Element {
   const { pending } = useFormStatus();
@@ -278,6 +280,7 @@ export function PurchaseLookup({
 
   return (
     <>
+      {purchaseReturn && <input type="hidden" name="purchaseReturn" value={purchaseReturn} />}
       <Label id="order-label" htmlFor="orderId">
         شناسهٔ سفارش
       </Label>
@@ -354,9 +357,8 @@ export function PurchaseDetailLookup({
       >
         <input type="hidden" name={CSRF_FIELD} value={csrf} />
         <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
-        <input type="hidden" name="purchaseReturn" value={purchaseReturn} />
         <p className="font-bold">بررسی خرید دیگر</p>
-        <PurchaseLookup statements={statements} />
+        <PurchaseLookup statements={statements} purchaseReturn={purchaseReturn} />
       </form>
       {!edited && children}
     </>

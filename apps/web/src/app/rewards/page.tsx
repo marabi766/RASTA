@@ -33,6 +33,7 @@ import {
   isPurchaseDiscrepancy,
   lookupIssuance,
   purchaseDiscrepancies,
+  purchaseReversalLookupEnabled,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
   readPurchaseHistoryResume,
@@ -1205,8 +1206,6 @@ export default async function RewardsPage({
   if (params.purchaseReturn !== undefined && (!purchases || !returnHref)) notFound();
   if (detail && (params.lookup !== undefined || params.evaluation !== undefined)) notFound();
   const lookupOnly = !!returnHref && !detail;
-  const lookupSubmission = purchases && !detail ? mintSubmissionId(session) : undefined;
-  const statements = !!lookupSubmission && !lookupOnly && purchaseStatementsEnabled(session);
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   const notice =
     purchases && !detail && params.lookup === undefined
@@ -1445,7 +1444,11 @@ export default async function RewardsPage({
       : undefined;
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
-  const personalHistory = statements && lookupSubmission && (
+  const lookupSubmission =
+    purchases && (!detail || purchaseOutage) ? mintSubmissionId(session) : undefined;
+  const statements = !!lookupSubmission && !lookupOnly && purchaseStatementsEnabled(session);
+  const detailReturn = (): string => purchaseReturn ?? signPurchaseReturn(session, backHref);
+  const personalHistory = !detail && statements && lookupSubmission && (
     <PersonalPurchaseHistory
       key={lookupSubmission}
       csrf={session.csrfToken}
@@ -1463,10 +1466,11 @@ export default async function RewardsPage({
       }
     />
   );
-  const pendingStart = lookupSubmission && !lookupOnly && startPendingRefunds(session);
-  const postedStart = lookupSubmission && !lookupOnly && startPostedRefunds(session);
-  const unpostedStart = lookupSubmission && !lookupOnly && startUnpostedRefunds(session);
-  const reversalLookup = lookupSubmission && (pendingStart || postedStart || unpostedStart) && (
+  const reversals = !!lookupSubmission && !lookupOnly && purchaseReversalLookupEnabled(session);
+  const pendingStart = reversals && !detail && startPendingRefunds(session);
+  const postedStart = reversals && !detail && startPostedRefunds(session);
+  const unpostedStart = reversals && !detail && startUnpostedRefunds(session);
+  const reversalLookup = lookupSubmission && reversals && (
     <>
       <PurchaseReversalLookup
         key={'reversal-' + lookupSubmission}
@@ -1510,8 +1514,11 @@ export default async function RewardsPage({
     <form action={findPurchasePoints} className="mb-4 space-y-2">
       <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
-      {purchaseReturn && <input type="hidden" name="purchaseReturn" value={purchaseReturn} />}
-      <PurchaseLookup key={lookupSubmission} statements={statements}>
+      <PurchaseLookup
+        key={lookupSubmission}
+        statements={statements}
+        purchaseReturn={detail ? detailReturn() : purchaseReturn}
+      >
         {lookupMessage && <p role="alert">{lookupMessage}</p>}
         {notice?.evaluation === 'NO_RULE' && (
           <p role="status">هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.</p>
@@ -1601,7 +1608,7 @@ export default async function RewardsPage({
         key={detailSubmission}
         csrf={session.csrfToken}
         submission={detailSubmission}
-        purchaseReturn={purchaseReturn ?? signPurchaseReturn(session, backHref)}
+        purchaseReturn={detailReturn()}
         statements={purchaseStatementsEnabled(session)}
       >
         {rule && (
@@ -2236,7 +2243,7 @@ export default async function RewardsPage({
         ) : (
           <div id="recent-grants" className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
-            {detail && (rule || review || returnHref) && (
+            {detail && (purchaseOutage || rule || review || returnHref) && (
               <>
                 {rule && (
                   <p className="text-sm text-content-muted">

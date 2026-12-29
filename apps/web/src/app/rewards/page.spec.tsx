@@ -1613,10 +1613,15 @@ describe('exact purchase lookup', () => {
     ],
   };
 
-  async function fromOpenPurchase(): Promise<FormData> {
-    const first = { ...purchaseGrant, grantedAt: olderGrant.grantedAt };
+  const first = { ...purchaseGrant, grantedAt: olderGrant.grantedAt };
+
+  async function firstDetail(): Promise<string> {
     answer({ balance, rewards: [first], purchaseSummary: singlePurchase });
-    const detail = detailToken(await render(filteredHistory));
+    return detailToken(await render(filteredHistory));
+  }
+
+  async function fromOpenPurchase(): Promise<FormData> {
+    const detail = await firstDetail();
     answer({
       ...owner,
       totalPoints: balance.totalPoints,
@@ -1671,7 +1676,34 @@ describe('exact purchase lookup', () => {
     expectNotDisclosed(html, [orderId, nextGrantId, purchaseGrant.id, 'private-order-reference']);
   });
 
-  it('keeps owner statement reads separate from the signed return on a replacement detail', async () => {
+  it('signs the filtered history for an order opened during a first detail outage', async () => {
+    const selection = { ...filteredHistory, detail: await firstDetail() };
+    answer({ message: 'private-outage' }, 503);
+    const html = await render(selection);
+    expect(purchaseFilterQuery(html, 'تلاش دوباره')).toEqual(selection);
+    expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+    expectNotDisclosed(html, [
+      'name="reversalId"',
+      'name="reversalIds"',
+      'صورت‌حساب امتیاز آزمایشی',
+      'private-outage',
+      '۱٬۲۰۰ امتیاز',
+      purchaseGrant.id,
+    ]);
+    const form = renderedLookup(html);
+    expect(form.get('purchaseReturn')).toEqual(expect.any(String));
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: nextGrantId }));
+    const url = await submit(form);
+    expect(url.searchParams.get('purchaseReturn')).toBe(form.get('purchaseReturn'));
+    expectNotDisclosed(url.href, [orderId, nextGrantId, purchaseGrant.id]);
+    answer(nextPurchase);
+    const replacement = await render(Object.fromEntries(url.searchParams));
+    expect(replacement).toContain('۴۷ امتیاز');
+    expect(purchaseFilterQuery(replacement, backToPurchases)).toEqual(filteredHistory);
+  });
+
+  async function checkReplacementStatement(status: 200 | 503): Promise<void> {
     const url = await secondSelection();
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
       provinceId: 'test',
@@ -1687,15 +1719,39 @@ describe('exact purchase lookup', () => {
       const actor = member();
       jest.mocked(session).mockResolvedValue(actor);
       const transport = jest.mocked(request);
+      transport.mockClear();
       transport.mockImplementation(async (path) =>
         String(path).startsWith(rewardsUrl + '/purchase?grantId=')
-          ? Response.json(nextPurchase)
+          ? Response.json(
+              status === 200 ? nextPurchase : { ...nextPurchase, message: 'private-outage' },
+              { status },
+            )
           : Response.json({}, { status: 403 }),
       );
-      const searchParams = Promise.resolve(Object.fromEntries(url.searchParams));
+      const selection = Object.fromEntries(url.searchParams);
+      const searchParams = Promise.resolve(selection);
       const html = renderPage(await page({ searchParams }));
       expectNoRewardMoney(html);
       expect(nonStandardSpelling(html)).toBeNull();
+      if (status === 503) {
+        expect(html).toContain('دریافت امتیازها ممکن نشد');
+        expect(transport.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(
+          true,
+        );
+        expect(purchaseFilterQuery(html, 'تلاش دوباره')).toEqual(selection);
+        expect(html.match(/name="orderId"/g)).toHaveLength(1);
+        expect(html.match(/name="reversalId"/g)).toHaveLength(1);
+        expect(html.match(/name="reversalIds"/g)).toHaveLength(1);
+        expect(html.match(/name="purchaseReturn"/g)).toHaveLength(1);
+        expectNotDisclosed(html, [
+          'private-outage',
+          'جمع ناخالص امتیازهای این خرید',
+          '۴۷ امتیاز',
+          '۱٬۲۰۰ امتیاز',
+          'بررسی دوبارهٔ این خرید',
+          'نمایش سابقهٔ آزمایشی خرید',
+        ]);
+      }
       expect(html).toContain('صورت‌حساب امتیاز آزمایشی');
       expect(html).toContain('ریز پاداش‌های آزمایشی');
       expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
@@ -1705,14 +1761,24 @@ describe('exact purchase lookup', () => {
       transport.mockClear();
       await expect(lookup(form, 'statement')).rejects.toThrow('lookup=stale');
       form.delete('purchaseReturn');
-      jest.mocked(session).mockResolvedValueOnce({
+      const forged = renderedLookup(html);
+      forged.delete('purchaseReturn');
+      forged.set(CSRF_FIELD, 'forged');
+      await expect(lookup(forged, 'statement')).rejects.toThrow('lookup=stale');
+      const foreign = {
         ...actor,
         organizationId: 'ORG-B',
         accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
           sub: actor.subject,
           rasta_uid: owner.userId,
         }),
-      });
+      };
+      jest.mocked(session).mockResolvedValueOnce(foreign);
+      await expect(
+        page({ searchParams: Promise.resolve({ ...selection, ctx: pageContext(foreign) }) }),
+      ).rejects.toThrow('not found');
+      jest.mocked(session).mockResolvedValueOnce(foreign).mockResolvedValueOnce(foreign);
+      await expect(lookup(form, 'statement')).rejects.toThrow('lookup=stale');
       await expect(lookup(form, 'breakdown')).rejects.toThrow('lookup=stale');
       expect(transport).not.toHaveBeenCalled();
 
@@ -1734,16 +1800,37 @@ describe('exact purchase lookup', () => {
         JSON.stringify({ orderId }),
         JSON.stringify({ orderId, includeLineRefs: true }),
       ]);
+      expect(transport.mock.calls.map(([path]) => String(path))).toEqual([
+        rewardsUrl + '/purchase/statement',
+        rewardsUrl + '/purchase/breakdown',
+      ]);
+      for (const [, init] of transport.mock.calls) {
+        expect(init?.method).toBe('POST');
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + actor.accessToken);
+        expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+      }
       delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
       const disabled = renderPage(await page({ searchParams }));
-      expect(disabled).toContain('بررسی خرید دیگر');
+      if (status === 200) expect(disabled).toContain('بررسی خرید دیگر');
+      else {
+        expect(disabled).toContain('جست‌وجوی امتیاز خرید');
+        expect(disabled.match(/name="reversalId"/g)).toHaveLength(1);
+        expect(disabled.match(/name="reversalIds"/g)).toHaveLength(1);
+      }
       expect(disabled).not.toContain('صورت‌حساب امتیاز آزمایشی');
       expect(disabled).not.toContain('ریز پاداش‌های آزمایشی');
       expect(renderedLookup(disabled).get('purchaseReturn')).toBe(
         url.searchParams.get('purchaseReturn'),
       );
     });
-  });
+  }
+
+  it('keeps owner statement reads separate from the signed return on a replacement detail', () =>
+    checkReplacementStatement(200));
+
+  it('opens a refunded owner statement with signed navigation during a detail 503', () =>
+    checkReplacementStatement(503));
 
   it.each([403, 404])('fails closed when the replacement detail returns %i', async (status) => {
     const url = await secondSelection();
@@ -1771,6 +1858,8 @@ describe('exact purchase lookup', () => {
       expect(html).toContain('دریافت امتیازها ممکن نشد');
       expect(html).not.toContain('جمع ناخالص امتیازهای این خرید');
       expect(html).not.toContain('۱٬۲۰۰ امتیاز');
+      if (status === 200)
+        expectNotDisclosed(html, ['name="orderId"', 'name="reversalId"', 'name="reversalIds"']);
       expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
       expect(purchaseFilterQuery(html, 'تلاش دوباره')).toEqual(
         Object.fromEntries(url.searchParams),

@@ -55,12 +55,12 @@ function expectOrderForm(form: FormData, expectedOrderId = orderId): void {
   expect(form.has('includeLineRefs')).toBe(false);
 }
 
-function lookupForm(boundSubmission = submission): React.JSX.Element {
+function lookupForm(boundSubmission = submission, historyReturn?: string): React.JSX.Element {
   return (
     <form dir="rtl" action={findPurchasePoints}>
       <input type="hidden" name={CSRF_FIELD} value={csrf} />
       <input type="hidden" name={SUBMISSION_FIELD} value={boundSubmission} />
-      <PurchaseLookup key={boundSubmission} statements>
+      <PurchaseLookup key={boundSubmission} statements purchaseReturn={historyReturn}>
         <p>نتیجهٔ جست‌وجوی پیشین</p>
       </PurchaseLookup>
     </form>
@@ -671,6 +671,33 @@ it('keeps a late breakdown response out of a new session-bound lookup', async ()
 });
 
 const purchaseReturn = 'signed-history';
+
+it('clears a refunded statement on failed refresh without losing the outage form return', async () => {
+  lookup.mockResolvedValueOnce(compensated).mockResolvedValueOnce({ kind: 'unavailable' });
+  render(lookupForm(submission, purchaseReturn));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: orderId } });
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  expect(await screen.findByRole('status')).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+  expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(screen.getByText('−۵')).toHaveAttribute('dir', 'ltr');
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('alert')).toBeVisible();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('−۵')).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(2);
+  for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(form.has('purchaseReturn')).toBe(false);
+    expect(intent).toBe('statement');
+  }
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' }));
+  });
+  const [submitted] = jest.mocked(findPurchasePoints).mock.calls[2];
+  expectOrderForm(submitted);
+  expect(submitted.getAll('purchaseReturn')).toEqual([purchaseReturn]);
+  expect(window.location.href).not.toContain(orderId);
+});
 
 function renderDetail(statements: boolean): void {
   render(
