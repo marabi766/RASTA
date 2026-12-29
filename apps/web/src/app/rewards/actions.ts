@@ -57,6 +57,7 @@ import {
   type PurchaseStatementsResult,
   PURCHASE_HISTORY,
   readEvaluationStatement,
+  readGrantStatement,
   readPurchaseReturn,
   recheckPurchase,
   refreshHistoryOutcomes,
@@ -94,23 +95,25 @@ export async function submitPurchaseStatementRefresh(
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (
     !(form instanceof FormData) ||
-    (!form.has('evaluationHandle') && !form.has('statementHandle'))
+    (!form.has('evaluationHandle') && !form.has('grantHandle') && !form.has('statementHandle'))
   )
     return refreshHistoryStatement(session, form);
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  const evaluations = form.getAll('evaluationHandle');
+  const grant = form.has('grantHandle');
+  const sources = form.getAll(grant ? 'grantHandle' : 'evaluationHandle');
+  const allowed = grant ? purchaseDetailFields : evaluationFields;
   const statements = form.getAll('statementHandle');
   if (
-    evaluations.length !== 1 ||
-    typeof evaluations[0] !== 'string' ||
+    sources.length !== 1 ||
+    typeof sources[0] !== 'string' ||
     statements.length !== 1 ||
     typeof statements[0] !== 'string' ||
-    Array.from(form.keys()).some(
-      (field) => !evaluationFields.has(field) && field !== 'statementHandle',
-    )
+    Array.from(form.keys()).some((field) => !allowed.has(field) && field !== 'statementHandle')
   )
     return { kind: 'invalid' };
-  return readEvaluationStatement(session, evaluations[0], statements[0]);
+  return grant
+    ? readGrantStatement(session, sources[0], statements[0])
+    : readEvaluationStatement(session, sources[0], statements[0]);
 }
 
 export async function submitPurchaseStatements(
