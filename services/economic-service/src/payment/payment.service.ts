@@ -946,13 +946,19 @@ export class PaymentService {
           target,
           interrupted ? undefined : 'AUTHORIZED',
         );
-        if (interrupted) {
-          if (!confirmsInterruptedCapture(this.provider, this.env, target, row)) {
+        // The row lock cannot freeze the local fixture. Recheck its synchronous proof
+        // after waiting for the wallet and before committing a credit or a receipt.
+        const assertRecoveryEvidence = (intent: PaymentIntent): void => {
+          if (interrupted && !confirmsInterruptedCapture(this.provider, this.env, target, intent)) {
             throw topUpUnresolved(intentId, row.status);
           }
+        };
+        if (interrupted) {
+          assertRecoveryEvidence(row);
           if (row.status === 'CAPTURED') {
             const result = await this.capturedView(tx, row, target);
             await answer?.respond(tx, result);
+            assertRecoveryEvidence(row);
             return { result, posted: false };
           }
           if (await this.hasTopUpTransaction(tx, target)) {
@@ -967,6 +973,7 @@ export class PaymentService {
           throw RastaError.internal('Inconsistent payment recovery');
         }
         const locked = await this.lockCaptureWallet(tx, target);
+        assertRecoveryEvidence(row);
 
         const capturedAt = new Date();
         const transactionId = `${ID_PREFIXES.transaction}_${ulid()}`;
@@ -1063,6 +1070,7 @@ export class PaymentService {
           simulated: this.provider.simulated,
         };
         await answer?.respond(tx, captured);
+        assertRecoveryEvidence(updated);
         return { result: captured, posted: true };
       });
     } finally {

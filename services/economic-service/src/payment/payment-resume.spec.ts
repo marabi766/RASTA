@@ -991,7 +991,17 @@ describe('lost fixture capture reply', () => {
             providerReference: f.intent.providerReference,
           }),
       );
-    return { ...f, submit, reconcile, fixture, refund };
+    const refundCapture = async (): Promise<void> => {
+      await fixture.refund({
+        paymentIntentId: f.intent.id,
+        providerReference: f.intent.providerReference!,
+        idempotencyKey: key + ':uncredited',
+        amountMinor: f.intent.amountMinor,
+        currency: f.intent.currency,
+        reason: 'fixture refund',
+      });
+    };
+    return { ...f, submit, reconcile, fixture, refund, refundCapture };
   }
 
   it.each(['owner', 'system'])('rechecks the locked result when %s wins', async (winner) => {
@@ -1071,14 +1081,7 @@ describe('lost fixture capture reply', () => {
     const status = f.fixture.getStatus.bind(f.fixture);
     jest.spyOn(f.fixture, 'getStatus').mockImplementationOnce(async (reference) => {
       const observed = await status(reference);
-      await f.fixture.refund({
-        paymentIntentId: f.intent.id,
-        providerReference: reference,
-        idempotencyKey: key + ':uncredited',
-        amountMinor: f.intent.amountMinor,
-        currency: f.intent.currency,
-        reason: 'fixture refund',
-      });
+      await f.refundCapture();
       return observed;
     });
     await expect(f.submit()).rejects.toMatchObject(unresolvedTopUp);
@@ -1087,6 +1090,50 @@ describe('lost fixture capture reply', () => {
     expect(f.credit).not.toHaveBeenCalled();
     expect(f.tx.transaction.create).not.toHaveBeenCalled();
     expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['owner', 'system'])(
+    'blocks %s recovery if refunded during the wallet lock wait',
+    async (caller) => {
+      const f = await lostReply();
+      f.lock.mockImplementationOnce(async () => {
+        await f.refundCapture();
+        return [f.wallet];
+      });
+      await expect(caller === 'owner' ? f.submit() : f.reconcile()).rejects.toMatchObject(
+        unresolvedTopUp,
+      );
+      expect(f.intent).toMatchObject({ status: 'AUTHORIZED', transactionId: null });
+      expect(f.tx.transaction.create).not.toHaveBeenCalled();
+      expect(f.credit).not.toHaveBeenCalled();
+      expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(f.refund).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('aborts recovery if a refund arrives while saving the owner answer', async () => {
+    const f = await lostReply();
+    f.tx.idempotencyKey.updateMany.mockImplementationOnce(async () => {
+      await f.refundCapture();
+      return { count: 1 };
+    });
+    await expect(f.submit()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({ status: 'AUTHORIZED', transactionId: null, capturedAt: null });
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a stale callback during the read of an already posted credit', async () => {
+    const f = await lostReply();
+    const posted = await f.submit();
+    f.lock.mockImplementationOnce(async () => {
+      await f.refundCapture();
+      return [f.wallet];
+    });
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', transactionId: posted.transactionId });
+    expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.refund).toHaveBeenCalledTimes(1);
   });
 
