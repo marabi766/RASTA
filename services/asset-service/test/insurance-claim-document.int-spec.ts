@@ -75,6 +75,27 @@ describe('documents on an insurance claim (Q-128)', () => {
   const attach = (organizationId: string, assetId: string, claimId: string, documentId: string) =>
     asActor(manager(organizationId), () => claims.attachDocument(assetId, claimId, { documentId }));
 
+  function reviewer(assetId: string, claimId: string) {
+    const read = () => asActor(admin(org.a), () => claims.getClaim(assetId, claimId));
+    const review = (documentSetVersion: string) =>
+      asActor(admin(org.a), () => claims.startReview(assetId, claimId, { documentSetVersion }));
+    const reject = (documentSetVersion: string) =>
+      asActor(admin(org.a), () =>
+        claims.decide(assetId, claimId, {
+          decision: 'REJECTED',
+          notes: 'خارج از پوشش',
+          documentSetVersion,
+        }),
+      );
+    return { read, review, reject };
+  }
+
+  async function rejectAfterReview(assetId: string, claimId: string): Promise<void> {
+    const { read, review, reject } = reviewer(assetId, claimId);
+    await review((await read()).documentSetVersion);
+    await reject((await read()).documentSetVersion);
+  }
+
   const rowsOf = (claimId: string) =>
     prisma.client.$queryRawUnsafe<{ document_id: string; organization_id: string }[]>(
       `SELECT document_id, organization_id FROM insurance_claim_document WHERE claim_id = $1
@@ -85,7 +106,7 @@ describe('documents on an insurance claim (Q-128)', () => {
   const outboxFor = (aggregateId: string) =>
     runUnscoped('the outbox audit reads platform plumbing', () =>
       prisma.client.outboxMessage.findMany({
-        where: { aggregateId },
+        where: { organizationId: org.a, aggregateId },
         orderBy: { createdAt: 'asc' },
       }),
     );
@@ -215,6 +236,51 @@ describe('documents on an insurance claim (Q-128)', () => {
         documents.unavailable(false);
       }
       expect(await rowsOf(claimId)).toHaveLength(1);
+    });
+
+    it('refuses stale review and decision without changing history or publishing, then decides once on fresh evidence', async () => {
+      const { assetId, claimId } = await openClaim(org.a);
+      const { read, review, reject } = reviewer(assetId, claimId);
+      const documentId = id('DOC');
+      const empty = await read();
+      await attach(org.a, assetId, claimId, documentId);
+      const filed = await read();
+      const beforeReview = await outboxFor(claimId);
+      await expect(review(empty.documentSetVersion)).rejects.toMatchObject({
+        code: 'OPTIMISTIC_LOCK_FAILED',
+      });
+      expect(await read()).toEqual(filed);
+      expect(await outboxFor(claimId)).toEqual(beforeReview);
+
+      await review(filed.documentSetVersion);
+      const reviewed = await read();
+      documents.missing(documentId);
+      await consume(org.a, deletion(documentId, org.a));
+      const removed = await read();
+      expect(removed.documents).toEqual([
+        expect.objectContaining({ documentId, state: 'DOCUMENT_REMOVED' }),
+      ]);
+      const beforeDecision = await outboxFor(claimId);
+      await expect(reject(reviewed.documentSetVersion)).rejects.toMatchObject({
+        code: 'OPTIMISTIC_LOCK_FAILED',
+      });
+      expect(await read()).toEqual(removed);
+      expect(await outboxFor(claimId)).toEqual(beforeDecision);
+
+      const outcomes = await Promise.allSettled([
+        reject(removed.documentSetVersion),
+        reject(removed.documentSetVersion),
+      ]);
+      expect(outcomes.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(outcomes.find((result) => result.status === 'rejected')).toMatchObject({
+        reason: { code: 'INVALID_STATE_TRANSITION' },
+      });
+      expect((await read()).history.filter((entry) => entry.status === 'REJECTED')).toHaveLength(1);
+      expect(
+        (await outboxFor(claimId)).filter(
+          (e) => e.eventName === INSURANCE_EVENTS.INSURANCE_CLAIM_DECIDED,
+        ),
+      ).toHaveLength(1);
     });
 
     it('marks the reference DOCUMENT_REMOVED on document-service’s deletion event, keeping history', async () => {
@@ -391,10 +457,7 @@ describe('documents on an insurance claim (Q-128)', () => {
   it('takes no document once the claim is decided', async () => {
     const { assetId, claimId } = await openClaim(org.a);
     await attach(org.a, assetId, claimId, id('DOC'));
-    await asActor(admin(org.a), () => claims.startReview(assetId, claimId, {}));
-    await asActor(admin(org.a), () =>
-      claims.decide(assetId, claimId, { decision: 'REJECTED', notes: 'خارج از پوشش' }),
-    );
+    await rejectAfterReview(assetId, claimId);
 
     await expect(attach(org.a, assetId, claimId, id('DOC'))).rejects.toMatchObject({
       internalContext: expect.objectContaining({ rule: 'CLAIM_NOT_OPEN_FOR_DOCUMENTS' }),
@@ -407,10 +470,7 @@ describe('documents on an insurance claim (Q-128)', () => {
     const documentId = id('DOC');
     await attach(org.a, assetId, claimId, documentId);
     // A transfer waits for open claims to be closed out.
-    await asActor(admin(org.a), () => claims.startReview(assetId, claimId, {}));
-    await asActor(admin(org.a), () =>
-      claims.decide(assetId, claimId, { decision: 'REJECTED', notes: 'خارج از پوشش' }),
-    );
+    await rejectAfterReview(assetId, claimId);
 
     await asActor(admin(org.a), () =>
       assets.transfer(assetId, { toOrganizationId: org.b, reason: 'واگذاری آزمون' }),

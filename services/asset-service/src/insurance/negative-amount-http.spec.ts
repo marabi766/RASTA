@@ -29,7 +29,12 @@ describe('a negative insurance amount (HTTP)', () => {
     recordPolicy: jest.fn(),
     recordInspection: jest.fn(),
   };
-  const claims = { checkSubmissionAccess: jest.fn(), submitClaim: jest.fn(), decide: jest.fn() };
+  const claims = {
+    checkSubmissionAccess: jest.fn(),
+    submitClaim: jest.fn(),
+    startReview: jest.fn(),
+    decide: jest.fn(),
+  };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;
 
@@ -102,6 +107,21 @@ describe('a negative insurance amount (HTTP)', () => {
       .set('Authorization', 'Bearer synthetic-record-test')
       .set('Idempotency-Key', 'record-key-0001')
       .send(body);
+
+  it.each([
+    ['review', {}, claims.startReview],
+    ['decision', { decision: 'APPROVED' }, claims.decide],
+  ] as const)(
+    'validates the reviewed document version before %s',
+    async (operation, body, handler) => {
+      const path = `/v1/assets/AST_1/insurance-claims/CLM_1/${operation}`;
+      const documentSetVersion = 'a'.repeat(43);
+      await post(path, { ...body, documentSetVersion: 'invalid' }).expect(400);
+      expect(handler).not.toHaveBeenCalled();
+      await post(path, { ...body, documentSetVersion }).expect(200);
+      expect(handler).toHaveBeenCalledWith('AST_1', 'CLM_1', { ...body, documentSetVersion });
+    },
+  );
 
   const ISSUE = (path: string) => ({
     path,

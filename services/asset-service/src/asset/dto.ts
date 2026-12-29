@@ -577,8 +577,13 @@ export const submitClaimSchema = z
 
 export type SubmitClaimDto = z.infer<typeof submitClaimSchema>;
 
+// Older clients omitted this field for claims with no document references.
+// The service treats an omission as an assertion that the set is empty.
+const documentSetVersion = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
 export const reviewClaimSchema = z
   .object({
+    documentSetVersion: documentSetVersion.optional(),
     notes: plainText().min(1).max(1000).optional(),
   })
   .strict();
@@ -596,6 +601,7 @@ export type ReviewClaimDto = z.infer<typeof reviewClaimSchema>;
 export const decideClaimSchema = z
   .object({
     decision: z.enum(['APPROVED', 'REJECTED']),
+    documentSetVersion: documentSetVersion.optional(),
     approvedAmountMinor: amountMinorSchema.optional(),
     notes: plainText().min(3).max(1000).optional(),
   })
@@ -689,6 +695,8 @@ export interface ClaimDocumentView {
 }
 
 export interface InsuranceClaimDetailView extends InsuranceClaimView {
+  /** Opaque precondition for this actor, claim state and exact document set. */
+  documentSetVersion: string;
   /** Oldest first: the story of the claim in the order it happened. */
   history: ClaimHistoryEntryView[];
   /** References to the documents of the caller's organization, oldest first (Q-128). */

@@ -102,6 +102,7 @@ interface Harness {
   service: ClaimService;
   policyRead: jest.Mock;
   documentRead: jest.Mock;
+  queryRaw: jest.Mock;
   lockedPolicyRead: jest.Mock;
   lockAsset: jest.Mock;
   createClaim: jest.Mock;
@@ -214,7 +215,10 @@ function harness(
   const client = {
     insuranceClaim,
     insuranceClaimDocument,
-    $queryRaw: jest.fn(async () => []),
+    $queryRaw: jest.fn(async (sql: TemplateStringsArray) => {
+      if (sql.join('?').includes('FROM insurance_claim_document')) return documents;
+      return stored ? [{ id: stored.id }] : [];
+    }),
     insurancePolicy: { findFirst: jest.fn(readPolicy) },
     assetTimelineEntry: { findMany: jest.fn(async () => options.history ?? []) },
   };
@@ -273,6 +277,7 @@ function harness(
     ),
     policyRead: client.insurancePolicy.findFirst,
     documentRead: insuranceClaimDocument.findMany,
+    queryRaw: client.$queryRaw,
     lockedPolicyRead,
     lockAsset,
     createClaim: insuranceClaim.create,
@@ -483,6 +488,137 @@ describe('ClaimService', () => {
         RastaError,
       );
     });
+  });
+
+  describe('reviewed document set', () => {
+    const reference = {
+      ...scope,
+      id: 'CLD_1',
+      documentId: 'DOC_A',
+      createdBy: 'USR_1',
+      createdAt: new Date('2026-01-10T09:00:00Z'),
+      documentRemovedAt: null,
+    };
+    const read = (h: Harness) => run(() => h.service.getClaim(ASSET_ID, CLAIM_ID));
+    const approve = (h: Harness, documentSetVersion?: string, user?: Partial<RequestContext>) =>
+      run(
+        () =>
+          h.service.decide(ASSET_ID, CLAIM_ID, {
+            decision: 'APPROVED',
+            approvedAmountMinor: '9007199254740993',
+            documentSetVersion,
+          }),
+        user,
+      );
+
+    function expectNoTransition(h: Harness): void {
+      expect(h.updates).toHaveLength(0);
+      expect(h.enqueued).toHaveLength(0);
+      expect(h.appended).toHaveLength(0);
+    }
+
+    it('locks the claim before its scoped references and commits unchanged evidence once per stage', async () => {
+      const h = harness();
+      h.documents.push(reference);
+      const filed = await read(h);
+      const review = () =>
+        run(() =>
+          h.service.startReview(ASSET_ID, CLAIM_ID, {
+            documentSetVersion: filed.documentSetVersion,
+          }),
+        );
+      await expect(review()).resolves.toMatchObject({ status: 'UNDER_REVIEW' });
+      expect(h.lockAsset).toHaveBeenCalledWith(expect.anything(), ASSET_ID, DEH1, 'SHARE');
+      const [parent, documents] = h.queryRaw.mock.calls;
+      expect(parent?.[0].join('?')).toMatch(
+        /FROM insurance_claim WHERE .*\s+AND asset_id = \? AND organization_id = \? FOR UPDATE/,
+      );
+      expect(parent?.slice(1)).toEqual([CLAIM_ID, ASSET_ID, DEH1]);
+      expect(documents?.[0].join('?')).toMatch(
+        /FROM insurance_claim_document\s+WHERE organization_id = \? AND asset_id = \? AND claim_id = \?\s+ORDER BY created_at ASC, id ASC FOR SHARE/,
+      );
+      expect(documents?.slice(1)).toEqual([DEH1, ASSET_ID, CLAIM_ID]);
+      await expect(review()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+      await expect(approve(h, filed.documentSetVersion)).rejects.toMatchObject({
+        code: 'OPTIMISTIC_LOCK_FAILED',
+      });
+      const reviewed = await read(h);
+      expect(reviewed.documentSetVersion).not.toEqual(filed.documentSetVersion);
+      await expect(approve(h, reviewed.documentSetVersion)).resolves.toMatchObject({
+        status: 'APPROVED',
+        approvedAmountMinor: '9007199254740993',
+      });
+      await expect(approve(h, reviewed.documentSetVersion)).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      expect(h.updates).toHaveLength(2);
+      expect(h.enqueued).toHaveLength(2);
+      expect(h.appended).toHaveLength(2);
+      expect(
+        JSON.stringify([h.enqueued, h.appended], (_, value: unknown) =>
+          typeof value === 'bigint' ? value.toString() : value,
+        ),
+      ).not.toContain(reviewed.documentSetVersion);
+    });
+
+    describe.each(['SUBMITTED', 'UNDER_REVIEW'] as const)('from %s', (status) => {
+      it.each([
+        ['a new attachment', [reference, { ...reference, id: 'CLD_2', documentId: 'DOC_B' }]],
+        ['a replaced file', [{ ...reference, documentId: 'DOC_B' }]],
+        ['a replaced reference', [{ ...reference, id: 'CLD_2' }]],
+        ['a changed uploader', [{ ...reference, createdBy: 'USR_2' }]],
+        ['a changed timestamp', [{ ...reference, createdAt: new Date('2026-01-11T09:00:00Z') }]],
+        [
+          'a removal notice',
+          [{ ...reference, documentRemovedAt: new Date('2026-01-11T10:00:00Z') }],
+        ],
+        ['loss of the last reference', []],
+      ] as const)('refuses %s after the read without attempting a write', async (_, next) => {
+        const h = harness({ claim: claimRow({ status }) });
+        h.documents.push(reference);
+        const { documentSetVersion } = await read(h);
+        h.documents.splice(0, 1, ...next);
+        const move =
+          status === 'SUBMITTED'
+            ? run(() => h.service.startReview(ASSET_ID, CLAIM_ID, { documentSetVersion }))
+            : approve(h, documentSetVersion);
+        await expect(move).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+        expect(h.row()?.status).toBe(status);
+        expectNoTransition(h);
+      });
+    });
+
+    it('refuses a first attachment after an empty read, missing evidence and a different reviewer', async () => {
+      const h = harness({ claim: claimRow({ status: 'UNDER_REVIEW' }) });
+      const empty = await read(h);
+      h.documents.push(reference);
+      const current = await read(h);
+      for (const version of [empty.documentSetVersion, undefined]) {
+        await expect(approve(h, version)).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+      }
+      await expect(
+        approve(h, current.documentSetVersion, { userId: 'USR_OTHER' }),
+      ).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+      await expect(
+        approve(h, current.documentSetVersion, { roles: ['FLEET_MANAGER'] }),
+      ).rejects.toMatchObject({ code: 'INSUFFICIENT_ROLE' });
+      await expect(
+        approve(h, current.documentSetVersion, { organizationId: 'ORG_OTHER' }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expectNoTransition(h);
+    });
+
+    it.each([{ organizationId: 'ORG_OTHER' }, { assetId: 'AST_OTHER' }, { claimId: 'CLM_OTHER' }])(
+      'fails closed on a substituted locked reference %o',
+      async (change) => {
+        const h = harness({ claim: claimRow({ status: 'UNDER_REVIEW' }) });
+        h.documents.push(reference);
+        const { documentSetVersion } = await read(h);
+        h.documents[0] = { ...reference, ...change };
+        await expect(approve(h, documentSetVersion)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        expectNoTransition(h);
+      },
+    );
   });
 
   describe('review', () => {
@@ -1059,6 +1195,7 @@ describe('ClaimService', () => {
       const before = await read();
       expect(before).toEqual({
         ...claim,
+        documentSetVersion: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
         coveragePeriod: { validFrom: original.validFrom.toISOString(), validTo: incidentAt },
         documents: [attached],
         history: [expect.objectContaining({ status: 'SUBMITTED' })],
