@@ -325,13 +325,16 @@ describe('approval decision evidence', () => {
     actor: person('earlier'),
     decision: 'APPROVED',
   };
-  function finalStep(): Harness {
+  const { policyId, policyVersion, ...policyBody } = policy;
+  function finalStep(
+    pin: { policyId?: unknown; policyVersion?: unknown } = { policyId, policyVersion },
+  ): Harness {
     const h = new Harness();
     const last = { ...policy.steps[1], stepOrder: 3 };
     const skipped = { ...step, stepOrder: 2, maxAmountMinor: threshold };
     const advanced = {
       ...request,
-      policy: { ...policy, steps: [policy.steps[0], skipped, last] },
+      policy: { ...policyBody, ...pin, steps: [policy.steps[0], skipped, last] },
       steps: [policy.steps[0], last],
       currentStepOrder: 3,
     };
@@ -354,6 +357,36 @@ describe('approval decision evidence', () => {
     );
     expect(query.sql).not.toMatch(/reason|terms|amount/iu);
     expect(h.record.mock.calls[0][2]).toMatchObject({ status: 'APPROVED', currentStepOrder: null });
+    expect(h.issue).toHaveBeenCalledTimes(1);
+    expect(h.issue.mock.calls[0][2].round.policy).toMatchObject({ policyId, policyVersion });
+  });
+  it.each([
+    ['missing ID', { policyVersion }],
+    ['missing version', { policyId }],
+    ['wrong ID prefix', { policyId: target.id, policyVersion }],
+    ['malformed ID', { policyId: 'POP_invalid', policyVersion }],
+    ['zero version', { policyId, policyVersion: 0 }],
+    ['fractional version', { policyId, policyVersion: 1.5 }],
+    ['oversized version', { policyId, policyVersion: 2_147_483_648 }],
+    ['string version', { policyId, policyVersion: String(policyVersion) }],
+  ] as const)('blocks a stored policy with %s before the final decision', async (_label, pin) => {
+    const h = finalStep(pin);
+    await h.denied(409, context, 3);
+    expect(h.auditRefusal).toHaveBeenCalledWith(target.id, 'CONFLICT');
+    expect(h.fetchChain).not.toHaveBeenCalled();
+    expect(h.fetchStanding).not.toHaveBeenCalled();
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['invalid', 0, 409],
+    ['changed', policyVersion + 1, 404],
+  ] as const)('rejects %s policy versions under lock', async (_, version, status) => {
+    const h = new Harness();
+    const locked = { ...request, policy: { ...policy, policyVersion: version } };
+    h.lockRequest.mockResolvedValue([locked]);
+    await h.denied(status);
+    expect(h.lockRequest).toHaveBeenCalledTimes(1);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
   });
   it.each([
     ['missing', []],
