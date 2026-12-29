@@ -5091,7 +5091,8 @@ const count = z.int().nonnegative();
 // The service returns count(*)::int per event. Their sum fits a safe integer.
 const line = term.extend({ facts: z.int32().nonnegative(), counted: count, contribution: count });
 // GET /me/participation defaults to the latest 25 facts, independently of grant history.
-const recentFactLimit = 25;
+export const RECENT_PARTICIPATION_LIMIT = 25;
+export const EXPANDED_PARTICIPATION_LIMIT = 100;
 const recentFact = z.object({
   triggerEvent: participationTrigger,
   sourceReference: z.string().min(1),
@@ -5146,7 +5147,7 @@ const scored = z
       contributions: z.array(term).min(1).max(participationTrigger.options.length),
     }),
     breakdown: z.array(line).min(1).max(participationTrigger.options.length),
-    recentFacts: z.array(recentFact).max(recentFactLimit),
+    recentFacts: z.array(recentFact).max(RECENT_PARTICIPATION_LIMIT),
   })
   .refine(({ rule, window, asOf, score, breakdown, recentFacts }) => {
     const start = Date.parse(window.from);
@@ -5166,6 +5167,9 @@ const scored = z
     }
     return total === score && validRecentFacts(recentFacts, breakdown, start, end);
   });
+const expandedScored = scored.safeExtend({
+  recentFacts: z.array(recentFact).max(EXPANDED_PARTICIPATION_LIMIT),
+});
 const noRule = z.object({
   status: z.literal('NO_RULE'),
   asOf: utcInstant,
@@ -5187,13 +5191,20 @@ type Participation =
 
 export async function fetchMyParticipation(
   session: WebSession,
+  requestedLimit?: typeof EXPANDED_PARTICIPATION_LIMIT,
 ): Promise<ReadResult<Participation>> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  const expanded = requestedLimit === EXPANDED_PARTICIPATION_LIMIT;
+  const path = '/v1/rewards/me/participation';
   const schema = z
     .object({ ...owner, spendable: z.literal(false) })
-    .and(z.discriminatedUnion('status', [noRule, scored]));
-  const result = await readFromGateway(session, '/v1/rewards/me/participation', schema);
+    .and(z.discriminatedUnion('status', [noRule, expanded ? expandedScored : scored]));
+  const result = await readFromGateway(
+    session,
+    expanded ? `${path}?limit=${EXPANDED_PARTICIPATION_LIMIT}` : path,
+    schema,
+  );
   if (result.kind !== 'OK') return result;
   if (result.data.status === 'NO_RULE') return { kind: 'OK', data: { status: 'NO_RULE' } };
   const { status, score, window, breakdown, recentFacts } = result.data;
