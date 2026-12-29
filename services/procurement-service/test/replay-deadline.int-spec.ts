@@ -173,15 +173,25 @@ describe('Idempotency-Replay-Deadline', () => {
 
   it('is enforced by every keyed command, before its work: a past deadline executes nothing', async () => {
     const organizationId = h.org();
-    // Every role a command asks for: the refusal must be the fence's, not an access check's.
-    const token = actor(organizationId, ['PROCUREMENT_USER', 'ORGANIZATION_ADMIN', 'SUPPLIER']);
-    const as = client(h.api, token);
+    // Resource visibility is checked before the replay deadline. Use visible
+    // resources and separate supplier and buyer roles to reach the actual fence.
+    const as = h.admin(organizationId);
+    const { aggregation } = await h.readyAggregation(organizationId);
+    const issue = h.issueBody(aggregation);
+    const { body: rfq } = await as.issueRfq(aggregation.id, issue).expect(201);
+    const { body: demand } = await as.submit().expect(201);
+    const supplierId = issue.invitedSupplierOrganizationIds[0];
+    const token = actor(supplierId, ['SUPPLIER']);
+    const supplier = client(h.api, token);
+    const before = await keysOf(organizationId);
     const past = String(Date.now() - 1);
-    const missing = 'RFQ_00000000000000000000000000';
     const commands: [string, object][] = [
       ['/v1/demand-requests', { productId: newProductId(), quantity: 1 }],
-      [`/v1/demand-requests/${missing}/withdraw`, { expectedVersion: 1, reason: 'not needed' }],
-      [`/v1/aggregations/${missing}/cancel`, { expectedVersion: 1, reason: 'not needed' }],
+      [`/v1/demand-requests/${demand.id}/withdraw`, { expectedVersion: 1, reason: 'not needed' }],
+      [
+        `/v1/aggregations/${demand.aggregationId}/cancel`,
+        { expectedVersion: 1, reason: 'not needed' },
+      ],
       [
         '/v1/aggregation-settings',
         {
@@ -191,16 +201,17 @@ describe('Idempotency-Replay-Deadline', () => {
           expectedCurrentVersion: null,
         },
       ],
-      [`/v1/aggregations/${missing}/rfq`, h.issueBody({ version: 1 })],
-      [`/v1/rfqs/${missing}/close`, {}],
+      [`/v1/aggregations/${aggregation.id}/rfq`, h.issueBody({ version: 1 })],
+      [`/v1/rfqs/${rfq.id}/close`, {}],
       [
-        `/v1/rfqs/${missing}/cancel`,
+        `/v1/rfqs/${rfq.id}/cancel`,
         { expectedVersion: 1, reasonCode: 'BUYER_REQUEST', reason: 'no budget' },
       ],
-      [`/v1/rfqs/${missing}/quotations/mine/withdraw`, { expectedRevision: 1 }],
+      [`/v1/rfqs/${rfq.id}/quotations/mine/withdraw`, { expectedRevision: 1 }],
     ];
     for (const [path, body] of commands) {
-      const response = await as.post(path, body).set(DEADLINE, past);
+      const caller = path.endsWith('/quotations/mine/withdraw') ? supplier : as;
+      const response = await caller.post(path, body).set(DEADLINE, past);
       expect({ path, status: response.status, code: response.body.code }).toEqual({
         path,
         status: 409,
@@ -209,7 +220,7 @@ describe('Idempotency-Replay-Deadline', () => {
     }
     // The one PUT: a quotation (its keyed hasher included).
     const put = await request(h.api.app.getHttpServer())
-      .put(`/v1/rfqs/${missing}/quotations/mine`)
+      .put(`/v1/rfqs/${rfq.id}/quotations/mine`)
       .set('authorization', `Bearer ${token}`)
       .set('idempotency-key', key())
       .set(DEADLINE, past)
@@ -220,6 +231,9 @@ describe('Idempotency-Replay-Deadline', () => {
       status: 409,
       code: 'REPLAY_WINDOW_CLOSED',
     });
-    expect(await keysOf(organizationId)).toEqual([]);
+    const after = await keysOf(organizationId);
+    expect(after).toHaveLength(before.length);
+    expect(after).toEqual(expect.arrayContaining(before));
+    expect(await keysOf(supplierId)).toEqual([]);
   });
 });

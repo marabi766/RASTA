@@ -206,11 +206,14 @@ function fixture(h: RfqHarness) {
     sequence: () =>
       prisma.client.outboxStreamSequence.findUnique({ where: { topic_partitionKey: stream } }),
     claims: (actor: RequestContext & { organizationId: string } = context) =>
-      runWithContext(actor, () =>
-        prisma.client.idempotencyKey.findMany({
-          where: { organizationId: actor.organizationId, key: requestKey },
-          select: { state: true, responseStatus: true },
-        }),
+      // Resolve the lazy Prisma query while the acting organization is still in scope.
+      runWithContext(
+        actor,
+        async () =>
+          await prisma.client.idempotencyKey.findMany({
+            where: { organizationId: actor.organizationId, key: requestKey },
+            select: { state: true, responseStatus: true },
+          }),
       ),
   };
 }
