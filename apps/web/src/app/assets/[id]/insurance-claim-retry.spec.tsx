@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import {
+  claimFormKey,
   claimHistoryAnchor,
   recordClaimFormValues,
   fetchInspections,
@@ -641,6 +642,11 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     state: 'ATTACHED',
     documentRemovedAt: null,
   };
+  const removedReplay = {
+    ...attachment,
+    state: 'DOCUMENT_REMOVED',
+    documentRemovedAt: '2026-06-02T00:00:00.000Z',
+  };
   const focus = claimHistoryAnchor(manager, assetId, selected.id);
   const title = 'ثبت درخواست خسارت';
   const attachTitle = 'افزودن مدرک به پروندهٔ خسارت';
@@ -816,6 +822,57 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         expect(redirect).toHaveBeenCalledTimes(2);
       },
     );
+
+    it('refreshes the existing claim without confirming a removed attachment on replay', async () => {
+      serve(authorized, []);
+      const view = render(await records(focused));
+      const staleDecision = approval();
+      const form = new FormData(selectFirstOption(attachTitle));
+      sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      const held = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, form);
+      expect(held.kind).toBe('UNCONFIRMED');
+      expect(redirect).not.toHaveBeenCalled();
+
+      form.set('claimIntent', 'retry');
+      sent.mockResolvedValueOnce({ data: removedReplay, correlationId: 'removed' });
+      await expect(submitClaimRecord(assetId, focus, held, form)).rejects.toThrow('test redirect');
+      expect(redirect).toHaveBeenCalledTimes(1);
+      const query = refresh();
+      expect(query.claimRetry).not.toBe(
+        claimFormKey(manager, assetId, focus, String(form.get('submission'))),
+      );
+      expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        method: 'POST',
+        path: path + '/documents',
+        credential,
+        idempotencyKey: form.get('submission'),
+        body: { documentId: doc.documentId },
+      });
+      expect(sent.mock.calls[1]?.[0]).toEqual(sent.mock.calls[0]?.[0]);
+
+      serve(authorized, [removedReplay]);
+      view.rerender(await records(query));
+      expect(claimReads()).toEqual([claimsPath, path]);
+      expect(screen.getByText(/پیوست‌های ثبت‌شده: ۰/)).toBeVisible();
+      expect(screen.getByText(/۱ مدرک حذف شده است/)).toBeVisible();
+      const dates = screen.getByRole('list', { name: 'زمان ثبت و حذف مدارک' });
+      expect(Array.from(dates.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+        attachment.attachedAt,
+        removedReplay.documentRemovedAt,
+      ]);
+      expect(view.container.innerHTML).not.toMatch(
+        /CLD-ONE|DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+      expect(screen.queryByText(attachTitle + '…')).toBeNull();
+      expect(reviewForm(decide)).toBeVisible();
+      await expect(submitClaimReview(null, staleDecision)).resolves.toMatchObject({
+        kind: 'REFUSED',
+      });
+      serve(review, [removedReplay]);
+      view.rerender(await records(query));
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(sent).toHaveBeenCalledTimes(2);
+    });
 
     it('shows only evidence dates and counts to the reviewer and closes an incomplete file to changes', async () => {
       const removed = {
@@ -1073,6 +1130,9 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     );
     const second = refresh();
     expect(second.claimRetry).not.toBe(first.claimRetry);
+    expect(second.claimRetry).toBe(
+      claimFormKey(manager, assetId, focus, String(documentForm.get('submission'))),
+    );
     const credential = { accessToken: manager.accessToken, organizationId };
     expect(sent).toHaveBeenCalledTimes(3);
     expect(sent.mock.calls[0]?.[0]).toMatchObject({
@@ -1370,6 +1430,23 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
     }
     expect(sent).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { organizationId: 'ORG_2' },
+    { assetId: 'AST-OTHER' },
+    { claimId: other.id },
+    { documentId: 'DOC-OTHER' },
+    { documentRemovedAt: null },
+    { state: 'ATTACHED' },
+  ])('holds a mismatched or inconsistent removal receipt %o', async (change) => {
+    render(await records({ ctx: pageContext(manager), claimFocus: focus }));
+    const form = new FormData(selectFirstOption(attachTitle));
+    sent.mockResolvedValueOnce({ data: { ...removedReplay, ...change }, correlationId: 'invalid' });
+    const result = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, form);
+    expect(result.kind).toBe('UNCONFIRMED');
+    expect(sent).toHaveBeenCalledTimes(1);
     expect(redirect).not.toHaveBeenCalled();
   });
 
