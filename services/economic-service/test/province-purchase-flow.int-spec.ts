@@ -575,6 +575,29 @@ describe('provincial reward statements through AppModule', () => {
   const grantScope = expect.objectContaining({
     values: expect.arrayContaining([organizationId, orderId, settlementId]),
   });
+  // Local SETTLED evidence can lag the posted compensation. A late completion
+  // is a verified no-op only after the owner confirms the case and grant.
+  async function checkLateCompletion(
+    { query, settlement }: Pick<ReturnType<typeof rewardFixture>, 'query' | 'settlement'>,
+    snapshot: { grants: unknown[]; evaluation: object },
+    deliver: () => Promise<unknown>,
+  ) {
+    query.mockClear().mockRejectedValueOnce(new Error('owner unavailable'));
+    expect(await deliver()).toBeNull();
+    expect(query.mock.calls.map(([, selection]) => selection)).toEqual([grantScope]);
+    query
+      .mockClear()
+      .mockResolvedValueOnce([{ reversalId, grossMinor: settlement.grossAmountMinor }])
+      .mockResolvedValueOnce([target])
+      .mockResolvedValueOnce([snapshot]);
+    expect(await deliver()).toEqual({ addedPoints: 0 });
+    expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+      grantScope,
+      caseScope,
+      grantScope,
+    ]);
+  }
+
   let harness: Awaited<ReturnType<typeof start>> | undefined;
 
   afterEach(async () => {
@@ -927,7 +950,7 @@ describe('provincial reward statements through AppModule', () => {
     const env = testEnvironment(provinceJson('parts', 'rewards'));
     harness = await start(undefined, undefined, env);
     const record = await completionRecord(harness.app);
-    const { adapters, query, commits, readIssuance } = rewardFixture();
+    const { adapters, query, commits, readIssuance, settlement } = rewardFixture();
     // The combined integration module also requires issuance. Use only the purchase provider.
     const simulation = await purchasePostingFixtureProvider(() => {
       const fixture = adapters.createPurchase();
@@ -968,7 +991,7 @@ describe('provincial reward statements through AppModule', () => {
           grantScope,
         ]);
       }
-      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
+      await checkLateCompletion({ query, settlement }, full, () => dispatcher.dispatch(record));
       expect(simulation.statement(purchase)).toMatchObject({
         awardedPoints: BigInt(points),
         compensationPoints: -BigInt(points),
@@ -1043,7 +1066,7 @@ describe('provincial reward statements through AppModule', () => {
   });
 
   it('posts and reverses both verified sources independently once in one app', async () => {
-    const { adapters, readIssuance, query, order, commits } = rewardFixture();
+    const { adapters, readIssuance, query, order, commits, settlement } = rewardFixture();
     harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
@@ -1117,6 +1140,17 @@ describe('provincial reward statements through AppModule', () => {
 
     // A case alone cannot authorize an offset. Exercise the real reconciliation
     // with synthetic case, grant and frozen reservation rows, including a mismatch.
+    const reversedSnapshot = (delta: number) => ({
+      ...reversedBeforePosting,
+      grants: grants.map((grant) => ({ ...grant, userId })),
+      evaluation: {
+        userId: reservation.evaluation.subjectUserId,
+        rules: reservation.details.map((row) => ({
+          ruleId: row.ruleId,
+          reservedPoints: row.points + delta,
+        })),
+      },
+    });
     for (const [delta, added] of [
       [1, null],
       [0, 1],
@@ -1126,21 +1160,7 @@ describe('provincial reward statements through AppModule', () => {
         .mockClear()
         .mockResolvedValueOnce([target])
         .mockResolvedValueOnce([target])
-        .mockResolvedValueOnce([
-          {
-            status: 'REVERSED',
-            cases: ['APPLIED'],
-            fullyReversed: true,
-            grants: grants.map((grant) => ({ ...grant, userId })),
-            evaluation: {
-              userId: reservation.evaluation.subjectUserId,
-              rules: reservation.details.map((row) => ({
-                ruleId: row.ruleId,
-                reservedPoints: row.points + delta,
-              })),
-            },
-          },
-        ]);
+        .mockResolvedValueOnce([reversedSnapshot(delta)]);
       const result = await runWithContext(system, () => dispatcher.dispatch(applied));
       expect(result).toEqual(added === null ? null : { compensatedGrants: added });
       // Both case resolution and grant verification must run again on replay.
@@ -1165,7 +1185,9 @@ describe('provincial reward statements through AppModule', () => {
 
     // Even a late duplicate with stale SETTLED evidence cannot reopen the award.
     await runWithContext(system, async () => {
-      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
+      await checkLateCompletion({ query, settlement }, reversedSnapshot(0), () =>
+        dispatcher.dispatch(record),
+      );
       expect(simulation.reversal(purchase)?.postedGrants(purchase)).toEqual(grants);
     });
     expect(commits).toHaveLength(1);

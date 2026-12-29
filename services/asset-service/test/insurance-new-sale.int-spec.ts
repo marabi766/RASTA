@@ -425,7 +425,7 @@ describe('durable fixture issuance', () => {
       expect(posts).toHaveLength(2);
 
       const check = { ...sale, operation: 'NEW_SALE_STATUS' };
-      const directStatus = (owner: typeof session): request.Test =>
+      const directStatus = (owner: typeof session, requestKey = key): request.Test =>
         request(currentApp().getHttpServer())
           .post(`/v1/assets/${assetId}/insurance-simulations`)
           .set({
@@ -433,14 +433,20 @@ describe('durable fixture issuance', () => {
             'test-user': owner.subject,
             'test-role': owner.role,
             Authorization: 'Bearer ' + owner.accessToken,
-            'Idempotency-Key': key,
+            'Idempotency-Key': requestKey,
           })
           .send(check);
       const denied = [
         await directStatus(foreign).expect(404),
-        await directStatus(otherUser).expect(409),
         await directStatus(driver).expect(403),
       ];
+      // Adapter bindings include the reviewing user. A different user must be
+      // refused before lookup, whether the idempotency key exists or not.
+      for (const requestKey of [key, randomUUID()]) {
+        const refusal = await directStatus(otherUser, requestKey).expect(422);
+        expect(refusal.body).toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+        denied.push(refusal);
+      }
       expect(lookup).not.toHaveBeenCalled();
       await expect(attempts()).resolves.toEqual(pending);
       await asActor({ ...actor, organizationId: org.b }, async () => {
@@ -715,7 +721,13 @@ describe('durable fixture issuance', () => {
     }
   });
 
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   function setup() {
+    // These direct clients use the same fixed quote as the HTTP review.
+    freezeReviewDate();
     const org = tenants();
     const actor = { organizationId: org.a, userId: 'USR-ITEST-MANAGER' };
     const command = { assetId: 'AST-ITEST', idempotencyKey: randomUUID(), selection };
@@ -728,6 +740,22 @@ describe('durable fixture issuance', () => {
     );
     return { org, actor, command, provider, acknowledge, simulate, stores, adapters };
   }
+
+  it('refuses a stale first claim before writing or dispatching on the following UTC day', async () => {
+    const { actor, command, simulate, stores, adapters } = setup();
+    const claim = jest.spyOn(stores[0], 'claim');
+    jest.setSystemTime(new Date('2028-02-29T00:00:00Z'));
+    await asActor(actor, async () => {
+      await expect(adapters[0].issue(command)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+      expect(claim).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      await expect(
+        restarted.client.idempotencyKey.count({ where: { organizationId: actor.organizationId } }),
+      ).resolves.toBe(0);
+    });
+  });
 
   it('races two clients on the unique insert, replays after restart and isolates tenant and input', async () => {
     const { org, actor, command, simulate, stores, adapters } = setup();
@@ -885,8 +913,8 @@ describe('durable fixture issuance', () => {
   it('never dispatches on an ambiguous insert, even if a different client retries', async () => {
     const { actor, command, simulate, stores, adapters } = setup();
     const claim = stores[0].claim.bind(stores[0]);
-    jest.spyOn(stores[0], 'claim').mockImplementationOnce(async (request) => {
-      await claim(request);
+    jest.spyOn(stores[0], 'claim').mockImplementationOnce(async (...args) => {
+      await claim(...args);
       throw new Error('confidential');
     });
     await asActor(actor, async () => {
