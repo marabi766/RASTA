@@ -31,6 +31,7 @@ type Result =
   | IssuanceLookupActionResult
   | IssuanceReceiptActionResult
   | { kind: 'unavailable'; retryHref?: never };
+export type IssuanceReview = Result & { offsetChanged?: boolean };
 type RecheckTarget = { recheckRef: string; compensationPoints?: string };
 
 function recheckTarget(result: Result | undefined): RecheckTarget | null {
@@ -90,12 +91,13 @@ export function IssuanceLookup({
   submission: string;
   navigation?: IssuanceNavigation;
   historyRetry?: string | undefined;
-  initialResult?: Result | undefined;
+  initialResult?: IssuanceReview | undefined;
   row?: RecheckTarget & {
     number: string;
     listing?: {
       allIssuances: boolean;
       outcome: ListedIssuanceOutcome | undefined;
+      onReview?: (review: IssuanceReview | 'pending') => void;
       onFailure: (
         failure:
           { kind: 'forbidden' | 'unavailable' } | { kind: 'REFUSED'; reason: SessionRefusal },
@@ -103,17 +105,15 @@ export function IssuanceLookup({
     };
   };
 }): React.JSX.Element {
-  const [lastResult, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
-    initialResult ?? null,
-  );
+  const [lastResult, setResult] = useState<IssuanceReview | null>(initialResult ?? null);
   const [pending, setPending] = useState<'lookup' | 'receipt' | null>(null);
   const refreshing = useIssuanceRefreshPending();
   // The old tree stays mounted while a new session-scoped read is in flight.
   const result = refreshing ? null : lastResult;
   const busy = pending !== null || refreshing;
   // The protected reference rotates on success. Keep its baseline local across retries.
-  const [target, setTarget] = useState<RecheckTarget | null>(
-    () => row ?? recheckTarget(initialResult),
+  const [target, setTarget] = useState<RecheckTarget | null>(() =>
+    initialResult && !canRetry(initialResult) ? recheckTarget(initialResult) : (row ?? null),
   );
 
   async function lookup(request?: HTMLFormElement | 'receipt'): Promise<void> {
@@ -128,6 +128,7 @@ export function IssuanceLookup({
     data.set(SUBMISSION_FIELD, submission);
     setResult(null);
     setPending(request === 'receipt' ? 'receipt' : 'lookup');
+    row?.listing?.onReview?.('pending');
     try {
       const response =
         request === 'receipt'
@@ -147,7 +148,9 @@ export function IssuanceLookup({
       if (response.kind === 'receiptConfirmed') offsetChanged = lastResult?.offsetChanged;
       else if (response.kind === 'found' && previous?.compensationPoints !== undefined)
         offsetChanged = previous.compensationPoints !== response.points.compensationPoints;
-      setResult(offsetChanged === undefined ? response : { ...response, offsetChanged });
+      const review = offsetChanged === undefined ? response : { ...response, offsetChanged };
+      setResult(review);
+      row?.listing?.onReview?.(review);
       if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
         form?.reset();
       }

@@ -838,6 +838,7 @@ function issuanceRecheckRef(
   actor: string,
   issuanceId: string,
   evidence?: IssuanceSelection | ListedIssuanceOutcome | z.infer<typeof compensationReceipt>,
+  previous?: Pick<IssuanceTarget, 'reviewPage' | 'compensation' | 'receipt'>,
 ): string {
   // Keep the target and comparison digests sealed. Never cache points in the reference.
   const selection = evidence && 'pageId' in evidence ? evidence : undefined;
@@ -845,25 +846,34 @@ function issuanceRecheckRef(
     evidence && 'status' in evidence && evidence.status === 'COMPENSATED'
       ? compensationProof(issuanceId, evidence)
       : undefined;
+  // Reading the same offset again must not unbind a receipt already checked for it.
   const receipt =
-    evidence && 'receiptRef' in evidence ? issuanceHash(evidence.receiptRef) : undefined;
+    evidence && 'receiptRef' in evidence
+      ? issuanceHash(evidence.receiptRef)
+      : compensation && compensation === previous?.compensation
+        ? previous.receipt
+        : undefined;
+  const reviewPage = previous?.reviewPage;
   const sealed = seal(
-    { actor, issuedAt: session.issuedAt, issuanceId, selection, compensation, receipt },
+    { actor, issuedAt: session.issuedAt, issuanceId, selection, compensation, receipt, reviewPage },
     webServerEnv().WEB_SESSION_SECRET,
   );
   return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
 }
 
-function openIssuanceTarget(
-  session: WebSession,
-  actor: string,
-  reference: unknown,
-): {
+type IssuanceTarget = {
   issuanceId: string;
   selection?: IssuanceSelection | undefined;
   compensation?: string | undefined;
   receipt?: string | undefined;
-} | null {
+  reviewPage?: string | undefined;
+};
+
+function openIssuanceTarget(
+  session: WebSession,
+  actor: string,
+  reference: unknown,
+): IssuanceTarget | null {
   const link = verifyPayload(session, issuancePurpose, reference, comparisonReference);
   return (
     link &&
@@ -877,6 +887,7 @@ function openIssuanceTarget(
         selection: issuanceSelection.optional(),
         compensation: issuanceDigest.optional(),
         receipt: issuanceDigest.optional(),
+        reviewPage: z.uuid().optional(),
       }),
     )
   );
@@ -1045,10 +1056,11 @@ export async function fetchMyIssuanceRevocations(
   const result = await readIssuanceList(session, list, cursor, seen);
   if (result.kind !== 'found') return result;
   const { items, nextCursor } = result;
+  const review = withOutcomes ? { reviewPage: randomUUID() } : undefined;
   return {
     kind: 'found',
     revocations: items.map(({ issuanceId, outcome }) => ({
-      recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId, outcome),
+      recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId, outcome, review),
       ...(withOutcomes && { outcome }),
     })),
     ...(nextCursor && {
@@ -1085,10 +1097,12 @@ export async function lookupIssuance(
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
   let issuanceId: string;
+  let previous: IssuanceTarget | undefined;
   if ('recheckRef' in request) {
     const target = openIssuanceTarget(session, actor, request.recheckRef);
     if (!target) return { kind: 'forbidden' };
     issuanceId = target.issuanceId;
+    previous = target;
   } else {
     const parsed = issuanceReference.safeParse(request.reference);
     if (!parsed.success) return { kind: 'invalid' };
@@ -1115,20 +1129,46 @@ export async function lookupIssuance(
   }
   const { outcome } = result.data;
   if (outcome === null) return { kind: 'missing' };
-  const recheckRef = issuanceRecheckRef(session, actor, issuanceId, outcome);
+  const recheckRef = issuanceRecheckRef(session, actor, issuanceId, outcome, previous);
   return outcome.status === 'REVOKED_BEFORE_AWARD'
     ? { kind: 'revokedBeforeAward', recheckRef }
     : { kind: 'found', points: outcome, recheckRef };
 }
 
-export type IssuanceReceiptResult =
-  | {
-      kind: 'receiptConfirmed';
-      points: z.infer<typeof compensatedIssuance>;
-      receiptRef: string;
-      recheckRef: string;
-    }
-  | { kind: 'receiptMissing' | 'receiptUnavailable' | 'forbidden' };
+type ConfirmedReceipt = {
+  kind: 'receiptConfirmed';
+  points: z.infer<typeof compensatedIssuance>;
+  receiptRef: string;
+  recheckRef: string;
+};
+type ReviewedReceipt = ConfirmedReceipt | { kind: 'receiptMissing' };
+export type IssuanceReceiptResult = ReviewedReceipt | { kind: 'receiptUnavailable' | 'forbidden' };
+
+function confirmIssuanceReceipt(
+  session: WebSession,
+  actor: string,
+  target: IssuanceTarget,
+  receipt: z.infer<typeof compensationReceipt>,
+): ConfirmedReceipt | null {
+  const { issuanceId, selection, compensation } = target;
+  const { receiptRef, ...points } = receipt;
+  // A repeat read must identify the same offset, even when the totals match.
+  if (target.receipt && issuanceHash(receiptRef) !== target.receipt) return null;
+  // History proves the posted amount only. Detail reads also prove the pre-cap grant.
+  if (
+    selection
+      ? issuancePosting(issuanceId, points.originalPoints) !== selection.posting ||
+        (selection.cappedOnly && points.capReductionPoints === '0')
+      : compensationProof(issuanceId, points) !== compensation
+  )
+    return null;
+  return {
+    kind: 'receiptConfirmed',
+    points,
+    receiptRef,
+    recheckRef: issuanceRecheckRef(session, actor, issuanceId, receipt, target),
+  };
+}
 
 export async function readIssuanceReceipt(
   session: WebSession,
@@ -1139,36 +1179,86 @@ export async function readIssuanceReceipt(
   const target = openIssuanceTarget(session, actor, reference);
   if (!target || (!target.selection?.compensated && !target.compensation))
     return { kind: 'forbidden' };
-  const { issuanceId, selection, compensation } = target;
   const result = await writeThroughGateway(session, {
     path: issuancePath + '/compensation-receipt',
     method: 'POST',
     idempotency: 'NONE',
-    body: { issuanceId },
+    body: { issuanceId: target.issuanceId },
     mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز ممکن نشد.' },
     schema: issuanceReceipt,
   });
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') return { kind: 'receiptUnavailable' };
   if (result.data.receipt === null) return { kind: 'receiptMissing' };
-  const { receiptRef, ...points } = result.data.receipt;
-  // A repeat read must identify the same offset, even when the totals match.
-  if (target.receipt && issuanceHash(receiptRef) !== target.receipt)
-    return { kind: 'receiptUnavailable' };
-  // History proves the posted amount only. Detail reads also prove the pre-cap grant.
-  if (
-    selection
-      ? issuancePosting(issuanceId, points.originalPoints) !== selection.posting ||
-        (selection.cappedOnly && points.capReductionPoints === '0')
-      : compensationProof(issuanceId, points) !== compensation
-  )
-    return { kind: 'receiptUnavailable' };
-  return {
-    kind: 'receiptConfirmed',
-    points,
-    receiptRef,
-    recheckRef: issuanceRecheckRef(session, actor, issuanceId, result.data.receipt),
-  };
+  return (
+    confirmIssuanceReceipt(session, actor, target, result.data.receipt) ?? {
+      kind: 'receiptUnavailable',
+    }
+  );
+}
+
+export type IssuanceReceiptsResult =
+  | { kind: 'batch'; receipts: ReviewedReceipt[] }
+  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+
+export async function readIssuanceReceipts(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<IssuanceReceiptsResult> {
+  const actor = issuanceOwner(session)?.userId.value;
+  if (!actor) return { kind: 'forbidden' };
+  if (!references.length || references.length > ISSUANCE_OUTCOME_LIMIT) return { kind: 'invalid' };
+  const targets: IssuanceTarget[] = [];
+  for (const reference of references) {
+    const target = openIssuanceTarget(session, actor, reference);
+    if (
+      !target?.reviewPage ||
+      !target.compensation ||
+      (targets[0] && targets[0].reviewPage !== target.reviewPage) ||
+      targets.some(({ issuanceId }) => issuanceId === target.issuanceId)
+    )
+      return { kind: 'invalid' };
+    targets.push(target);
+  }
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/compensation-receipts',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { issuanceIds: targets.map(({ issuanceId }) => issuanceId) },
+    mapping: { paths: {}, fallback: 'دریافت رسیدهای کسر امتیاز ممکن نشد.' },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      items: z
+        .array(
+          z.strictObject({ issuanceId: issuanceReference, receipt: issuanceReceipt.shape.receipt }),
+        )
+        .length(targets.length),
+    }),
+  });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'unavailable' };
+
+  // A null slot is an absent receipt. Any mismatch invalidates the entire ordered reply.
+  const seen = new Set<string>();
+  const receipts: ReviewedReceipt[] = [];
+  for (const [index, { issuanceId, receipt }] of result.data.items.entries()) {
+    const target = targets[index];
+    if (!target || target.issuanceId !== issuanceId) return { kind: 'unavailable' };
+    // Missing evidence on retry cannot release a pinned receipt to a different issuance.
+    const identity = receipt ? issuanceHash(receipt.receiptRef) : target.receipt;
+    if (identity) {
+      if (seen.has(identity)) return { kind: 'unavailable' };
+      seen.add(identity);
+    }
+    if (receipt === null) {
+      receipts.push({ kind: 'receiptMissing' });
+      continue;
+    }
+    const confirmed = confirmIssuanceReceipt(session, actor, target, receipt);
+    if (!confirmed) return { kind: 'unavailable' };
+    receipts.push(confirmed);
+  }
+  return { kind: 'batch', receipts };
 }
 
 function isIssuanceFilter(value: PageParams['issuance']): value is keyof typeof issuanceQueries {

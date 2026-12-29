@@ -1,12 +1,17 @@
 'use client';
 
+import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
-import { type IssuanceRevocationsActionResult, submitIssuanceRevocations } from './actions';
-import { IssuanceLookup } from './IssuanceLookup';
+import {
+  type IssuanceRevocationsActionResult,
+  submitIssuanceReceipt,
+  submitIssuanceRevocations,
+} from './actions';
+import { IssuanceLookup, type IssuanceReview } from './IssuanceLookup';
 import { useIssuanceRefreshPending } from './IssuanceRefresh';
 import { points } from './PurchasePointsOverview';
 
@@ -43,6 +48,188 @@ type List = (typeof lists)[number];
 type Position = { token: string; offset: number };
 type Result = IssuanceRevocationsActionResult | { kind: 'loading' };
 type View = { list: List; pages: Position[]; result: Result };
+type ListedRow = Extract<Result, { kind: 'found' }>['revocations'][number];
+type ReviewedRow = ListedRow & {
+  selected?: boolean;
+  pending?: boolean;
+  review?: IssuanceReview;
+  pinnedReceipt?: string;
+};
+type PageFailure = Exclude<IssuanceRevocationsActionResult, { kind: 'found' }>;
+
+function canSelect({ outcome, review }: ReviewedRow): boolean {
+  return (
+    outcome?.status === 'COMPENSATED' &&
+    (!review ||
+      review.kind === 'found' ||
+      review.kind === 'receiptConfirmed' ||
+      review.kind === 'receiptMissing')
+  );
+}
+
+function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): ReviewedRow {
+  if (review === 'pending') return { ...row, pending: true };
+  // An absent receipt is retryable using the last verified reference, including its receipt binding.
+  const updated = {
+    ...row,
+    pending: false,
+    review:
+      review.kind === 'receiptConfirmed' && row.review?.offsetChanged !== undefined
+        ? { ...review, offsetChanged: row.review.offsetChanged }
+        : review,
+    ...('recheckRef' in review && { recheckRef: review.recheckRef }),
+    ...(review.kind === 'receiptConfirmed' && { pinnedReceipt: review.receiptRef }),
+    ...((review.kind === 'found' || review.kind === 'receiptConfirmed') && {
+      outcome: review.points,
+    }),
+  };
+  return canSelect(updated) ? updated : { ...updated, selected: false };
+}
+
+function ReviewedRows({
+  csrf,
+  submission,
+  revocations,
+  offset,
+  allIssuances,
+  receiptLimit,
+  onFailure,
+}: {
+  csrf: string;
+  submission: string;
+  revocations: ListedRow[];
+  offset: number;
+  allIssuances: boolean;
+  receiptLimit: number;
+  onFailure: (failure: PageFailure) => void;
+}): React.JSX.Element {
+  // Navigation unmounts the whole review, including the selection and any in-flight results.
+  const [rows, setRows] = useState<ReviewedRow[]>(revocations);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'unavailable'>('idle');
+  const selected = rows.filter((row) => row.selected && canSelect(row));
+  const pending = rows.some((row) => row.pending);
+
+  function updateRow(index: number, update: (row: ReviewedRow) => ReviewedRow): void {
+    setRows((current) => current.map((row, i) => (i === index ? update(row) : row)));
+  }
+
+  async function checkReceipts(): Promise<void> {
+    if (pending || status === 'loading' || !selected.length || selected.length > receiptLimit)
+      return;
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(SUBMISSION_FIELD, submission);
+    for (const row of selected) form.append('recheckRef', row.recheckRef);
+    setStatus('loading');
+    try {
+      const response = await submitIssuanceReceipt(form, 'reviewed');
+      if (response.kind === 'REFUSED') return onFailure(response);
+      if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
+      if (response.kind === 'invalid') return onFailure({ kind: 'stale' });
+      if (response.kind !== 'batch' || response.receipts.length !== selected.length)
+        return setStatus('unavailable');
+      const updated = rows.map((row) => {
+        const index = selected.indexOf(row);
+        const receipt = response.receipts[index];
+        return receipt ? updateReview(row, receipt) : row;
+      });
+      setRows(updated);
+      setStatus('idle');
+    } catch (error) {
+      unstable_rethrow(error);
+      setStatus('unavailable');
+    }
+  }
+
+  if (status === 'loading') return <p role="status">در حال بررسی رسیدهای کسر امتیاز…</p>;
+  if (status === 'unavailable')
+    return (
+      <>
+        <p role="alert">بررسی رسیدهای کسر امتیاز ممکن نشد. کمی بعد دوباره تلاش کنید.</p>
+        <Button type="button" tone="secondary" onClick={() => void checkReceipts()}>
+          تلاش دوباره برای بررسی رسیدها
+        </Button>
+      </>
+    );
+  // A later missing receipt does not free its identity for use on another row.
+  const receiptRefs = rows.flatMap(({ pinnedReceipt }) => (pinnedReceipt ? [pinnedReceipt] : []));
+  if (new Set(receiptRefs).size !== receiptRefs.length)
+    return (
+      <p role="alert">
+        یک رسید برای چند ردیف دریافت شد. برای بررسی دوباره، فهرست را به‌روزرسانی کنید.
+      </p>
+    );
+  return (
+    <>
+      {rows.some(canSelect) && (
+        <div className="space-y-2">
+          <p className="text-sm text-content-muted">
+            برای بررسی رسید کسر امتیاز آزمایشی، حداکثر {points(receiptLimit)} ردیف را انتخاب کنید.
+          </p>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={pending || !selected.length}
+            onClick={() => void checkReceipts()}
+          >
+            بررسی رسیدهای انتخاب‌شده
+          </Button>
+        </div>
+      )}
+      <ol className="space-y-2">
+        {rows.map((row, index) => {
+          const { recheckRef, outcome } = row;
+          const number = points(offset + index + 1);
+          const selectionLabel = `انتخاب رسید کسر امتیاز ردیف ${number}`;
+          return (
+            <li
+              key={revocations[index]?.recheckRef}
+              className="space-y-2 rounded-lg bg-surface-base p-3"
+            >
+              {canSelect(row) && (
+                <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    aria-label={selectionLabel}
+                    className="size-5 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    checked={!!row.selected}
+                    disabled={pending || (!row.selected && selected.length >= receiptLimit)}
+                    onChange={() =>
+                      updateRow(index, (current) => ({ ...current, selected: !current.selected }))
+                    }
+                  />
+                  {selectionLabel}
+                </Label>
+              )}
+              <IssuanceLookup
+                csrf={csrf}
+                submission={submission}
+                initialResult={row.review}
+                row={{
+                  number,
+                  recheckRef,
+                  ...(outcome &&
+                    'compensationPoints' in outcome && {
+                      compensationPoints: outcome.compensationPoints,
+                    }),
+                  listing: {
+                    allIssuances,
+                    outcome,
+                    onFailure,
+                    ...(outcome && {
+                      onReview: (review: IssuanceReview | 'pending') =>
+                        updateRow(index, (current) => updateReview(current, review)),
+                    }),
+                  },
+                }}
+              />
+            </li>
+          );
+        })}
+      </ol>
+    </>
+  );
+}
 
 function canRetry(result: IssuanceRevocationsActionResult): boolean {
   return (
@@ -56,10 +243,12 @@ export function IssuanceRevocations({
   csrf,
   submission,
   scope,
+  receiptLimit,
 }: {
   csrf: string;
   submission: string;
   scope: string;
+  receiptLimit: number;
 }): React.JSX.Element | null {
   // Keep only sealed positions for previous pages. Always reread their rows from the owner.
   const [view, setView] = useState<View | null>(null);
@@ -76,7 +265,7 @@ export function IssuanceRevocations({
   const refreshing = useIssuanceRefreshPending();
   const loading = result?.kind === 'loading';
 
-  function rowFailure(failure: Exclude<IssuanceRevocationsActionResult, { kind: 'found' }>): void {
+  function rowFailure(failure: PageFailure): void {
     // A row's recheck can finish after this page has been closed or replaced.
     setView((current) =>
       current && current === view
@@ -127,28 +316,15 @@ export function IssuanceRevocations({
             : view.list.empty}
         </p>
         {result.revocations.length > 0 && (
-          <ol className="space-y-2">
-            {result.revocations.map(({ recheckRef, outcome }, index) => {
-              const number = points(offset + index + 1);
-              return (
-                <li key={recheckRef} className="space-y-2 rounded-lg bg-surface-base p-3">
-                  <IssuanceLookup
-                    csrf={csrf}
-                    submission={submission}
-                    row={{
-                      number,
-                      recheckRef,
-                      ...(outcome &&
-                        'compensationPoints' in outcome && {
-                          compensationPoints: outcome.compensationPoints,
-                        }),
-                      listing: { allIssuances, outcome, onFailure: rowFailure },
-                    }}
-                  />
-                </li>
-              );
-            })}
-          </ol>
+          <ReviewedRows
+            csrf={csrf}
+            submission={submission}
+            revocations={result.revocations}
+            offset={offset}
+            allIssuances={allIssuances}
+            receiptLimit={receiptLimit}
+            onFailure={rowFailure}
+          />
         )}
         <div className="flex flex-wrap gap-2">
           {previous}

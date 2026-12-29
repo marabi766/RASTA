@@ -17,6 +17,7 @@ import {
   submitIssuanceLookup,
   submitIssuanceOutcomes,
   submitIssuanceReceipt,
+  type IssuanceReceiptsActionResult,
 } from './actions';
 import {
   rewardsUrl,
@@ -856,6 +857,13 @@ function recheckForm(ref: string, session = member()): FormData {
   return form;
 }
 
+function selection(refs: string[], session = member()): FormData {
+  const form = recheckForm('', session);
+  form.delete('recheckRef');
+  for (const ref of refs) form.append('recheckRef', ref);
+  return form;
+}
+
 async function awardReference(session = member()): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(session);
   gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', outcome: issuedBreakdown }));
@@ -1062,13 +1070,6 @@ describe('owner issuance outcome batches', () => {
     const history = await fetchMyIssuance(session, undefined, filter);
     if (history?.kind !== 'OK') throw new Error('Expected issuance history');
     return [history.data.history[0]!.recheckRef, history.data.history[1]!.recheckRef];
-  }
-
-  function selection(refs: string[], session = member()): FormData {
-    const form = recheckForm('', session);
-    form.delete('recheckRef');
-    for (const ref of refs) form.append('recheckRef', ref);
-    return form;
   }
 
   it('matches receipts only to a compensated history posting and respects the cap filter', async () => {
@@ -1344,6 +1345,257 @@ describe('personal issuance revocation pages', () => {
     form.set('revocationView', 'outcomes');
     return form;
   }
+
+  describe('reviewed compensation receipts', () => {
+    const first = { issuanceId: firstRevokedOutcomes.items[1]!.issuanceId, receipt };
+    const second = { issuanceId: firstRevokedOutcomes.items[3]!.issuanceId, receipt: null };
+    const reply = { source: 'FIXTURE', items: [first, second] };
+
+    function readSelectedReceipts(form: FormData): Promise<IssuanceReceiptsActionResult> {
+      return submitIssuanceReceipt(form, 'reviewed');
+    }
+
+    async function reviewedRefs(): Promise<string[]> {
+      gateway.mockResolvedValueOnce(Response.json(firstRevokedOutcomes));
+      const result = await submitIssuanceRevocations(mixedForm());
+      if (result.kind !== 'found') throw new Error('Expected mixed revocations');
+      gateway.mockClear();
+      return result.revocations.map(({ recheckRef }) => recheckRef);
+    }
+
+    it('sends one private owner read in selection order and pins each confirmed receipt on retry', async () => {
+      const refs = await reviewedRefs();
+      const form = selection([refs[1]!, refs[3]!]);
+      const changed = { ...first, receipt: { ...receipt, receiptRef: 'cd'.repeat(32) } };
+      gateway
+        .mockResolvedValueOnce(Response.json(reply))
+        .mockResolvedValueOnce(Response.json({ ...reply, items: [changed, second] }))
+        .mockResolvedValueOnce(Response.json(reply));
+      const result = await readSelectedReceipts(form);
+      const confirmed = result.kind === 'batch' && result.receipts[0];
+      if (!confirmed || confirmed.kind !== 'receiptConfirmed') throw new Error('Expected receipt');
+      expect(await readSelectedReceipts(selection([refs[1]!, confirmed.recheckRef]))).toStrictEqual(
+        {
+          kind: 'invalid',
+        },
+      );
+      const retry = selection([confirmed.recheckRef, refs[3]!]);
+      expect(await readSelectedReceipts(retry)).toStrictEqual({ kind: 'unavailable' });
+      for (const read of [result, await readSelectedReceipts(retry)]) {
+        expect(read).toStrictEqual({
+          kind: 'batch',
+          receipts: [
+            {
+              kind: 'receiptConfirmed',
+              points: reversedBreakdown,
+              receiptRef,
+              recheckRef: expect.any(String),
+            },
+            { kind: 'receiptMissing' },
+          ],
+        });
+        expectNotDisclosed(JSON.stringify(read), [first.issuanceId, second.issuanceId]);
+      }
+      expect(gateway).toHaveBeenCalledTimes(3);
+      for (const [url, init] of gateway.mock.calls) {
+        expect(String(url)).toBe(issuanceUrl + '/compensation-receipts');
+        expect(init).toMatchObject({
+          method: 'POST',
+          cache: 'no-store',
+          body: JSON.stringify({ issuanceIds: [first.issuanceId, second.issuanceId] }),
+        });
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+        expect(headers.get('x-organization-id')).toBe(session.organizationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+      }
+    });
+
+    it('rejects reassignment of a missing pinned receipt to a second reviewed row', async () => {
+      const refs = await reviewedRefs();
+      const moved = [
+        { ...first, receipt: null },
+        { ...second, receipt },
+      ];
+      gateway
+        .mockResolvedValueOnce(Response.json(reply))
+        .mockResolvedValueOnce(Response.json({ ...reply, items: moved }))
+        .mockResolvedValueOnce(Response.json({ ...reply, items: [...moved].reverse() }));
+      const read = await readSelectedReceipts(selection([refs[1]!, refs[3]!]));
+      const confirmed = read.kind === 'batch' && read.receipts[0];
+      if (!confirmed || confirmed.kind !== 'receiptConfirmed') throw new Error('Expected receipt');
+      const selected = [confirmed.recheckRef, refs[3]!];
+      for (const order of [selected, [...selected].reverse()]) {
+        expect(await readSelectedReceipts(selection(order))).toStrictEqual({ kind: 'unavailable' });
+      }
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps the receipt identity through an intervening detail check of the same offset', async () => {
+      const refs = await reviewedRefs();
+      const changed = { ...first, receipt: { ...receipt, receiptRef: 'cd'.repeat(32) } };
+      gateway
+        .mockResolvedValueOnce(Response.json(reply))
+        .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }))
+        .mockResolvedValueOnce(Response.json({ ...reply, items: [changed, second] }))
+        .mockResolvedValueOnce(Response.json(reply));
+      const read = await readSelectedReceipts(selection([refs[1]!, refs[3]!]));
+      const confirmed = read.kind === 'batch' && read.receipts[0];
+      if (!confirmed || confirmed.kind !== 'receiptConfirmed') throw new Error('Expected receipt');
+      const detail = await submitIssuanceLookup(recheckForm(confirmed.recheckRef));
+      if (detail.kind !== 'found') throw new Error('Expected reviewed offset');
+      const retry = selection([detail.recheckRef, refs[3]!]);
+      expect(await readSelectedReceipts(retry)).toStrictEqual({ kind: 'unavailable' });
+      expect(await readSelectedReceipts(retry)).toMatchObject({
+        kind: 'batch',
+        receipts: [{ kind: 'receiptConfirmed', receiptRef }, { kind: 'receiptMissing' }],
+      });
+    });
+
+    it.each([
+      { ...reply, source: 'LIVE' },
+      { ...reply, organizationId: 'ORG-B' },
+      ...[
+        [second, first],
+        [first],
+        [first, second, second],
+        [first, first],
+        [first, { ...second, issuanceId: 'foreign-issuance' }],
+        [first, { ...second, receipt }],
+        [first, { ...second, receipt: { ...receipt, receiptRef: 'invalid' } }],
+        [
+          first,
+          { ...second, receipt: { ...receipt, receiptRef: 'cd'.repeat(32), userId: 'other' } },
+        ],
+        [
+          first,
+          {
+            ...second,
+            receipt: { ...receipt, receiptRef: 'cd'.repeat(32), compensationPoints: '-5000' },
+          },
+        ],
+        [
+          first,
+          {
+            ...second,
+            receipt: {
+              ...receipt,
+              receiptRef: 'cd'.repeat(32),
+              grantPoints: '5001',
+              capReductionPoints: '3000',
+            },
+          },
+        ],
+        [
+          first,
+          { ...second, receipt: { ...issuedAfterCompensation, receiptRef: 'cd'.repeat(32) } },
+        ],
+      ].map((items) => ({ ...reply, items })),
+    ])(
+      'withholds the entire batch on a malformed, duplicate or foreign reply (case %#)',
+      async (body) => {
+        const refs = await reviewedRefs();
+        gateway.mockResolvedValueOnce(Response.json(body));
+        expect(await readSelectedReceipts(selection([refs[1]!, refs[3]!]))).toStrictEqual({
+          kind: 'unavailable',
+        });
+        expect(gateway).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('requires explicit reviewed mode for a selection and rejects unknown modes before transport', async () => {
+      const refs = await reviewedRefs();
+      expect(await submitIssuanceReceipt(selection([refs[1]!, refs[3]!]))).toStrictEqual({
+        kind: 'forbidden',
+      });
+      // @ts-expect-error A forged action call can supply an unsupported mode.
+      expect(await submitIssuanceReceipt(selection([refs[1]!]), 'other')).toStrictEqual({
+        kind: 'forbidden',
+      });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('rejects duplicate, excessive, unreviewed, active, pre-award and cross-page targets before transport', async () => {
+      const refs = await reviewedRefs();
+      const another = await reviewedRefs();
+      const active = await outcomesPage();
+      gateway.mockResolvedValueOnce(
+        Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }),
+      );
+      const direct = await submitIssuanceLookup(lookupForm(first.issuanceId));
+      if (direct.kind !== 'found') throw new Error('Expected single compensated lookup');
+      gateway.mockClear();
+      for (const candidates of [
+        [],
+        [refs[1]!, refs[1]!],
+        refs.filter((_, index) => index % 2 === 1).slice(0, 6),
+        [first.issuanceId],
+        [refs[1]! + 'x'],
+        [direct.recheckRef],
+        [active.ref],
+        [refs[0]!, refs[1]!],
+        [refs[1]!, another[3]!],
+      ]) {
+        expect(await readSelectedReceipts(selection(candidates))).toStrictEqual({
+          kind: 'invalid',
+        });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('requires an intact submission, CSRF, login, owner, organization and role for every selection', async () => {
+      const refs = await reviewedRefs();
+      const selected = [refs[1]!, refs[3]!];
+      for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+        const form = selection(selected);
+        form.delete(field);
+        expect(await readSelectedReceipts(form)).toStrictEqual({ kind: 'forbidden' });
+        form.set(field, 'untrusted');
+        expect(await readSelectedReceipts(form)).toStrictEqual({ kind: 'forbidden' });
+      }
+      for (const field of [
+        CSRF_FIELD,
+        SUBMISSION_FIELD,
+        'issuanceId',
+        'organizationId',
+        'userId',
+        'receiptRef',
+        'grantPoints',
+      ]) {
+        const form = selection(selected);
+        form.append(field, 'untrusted');
+        expect(await readSelectedReceipts(form)).toStrictEqual({ kind: 'forbidden' });
+      }
+      for (const reader of [
+        member('ORG-B'),
+        { ...session, issuedAt: session.issuedAt + 1 },
+        {
+          ...session,
+          accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+            sub: 'subject',
+            rasta_uid: 'USR-OTHER',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValue(reader);
+        expect(await readSelectedReceipts(selection(selected, reader))).toStrictEqual({
+          kind: 'invalid',
+        });
+      }
+      const denied = member('ORG-A', ['DRIVER', 'AUDITOR']);
+      jest.mocked(currentSession).mockResolvedValue(denied);
+      expect(await readSelectedReceipts(selection(selected, denied))).toStrictEqual({
+        kind: 'forbidden',
+      });
+      jest.mocked(currentSession).mockResolvedValue(null);
+      jest.mocked(missingSessionReason).mockResolvedValue('SESSION_UNAVAILABLE');
+      expect(await readSelectedReceipts(selection(selected))).toStrictEqual({
+        kind: 'REFUSED',
+        reason: 'SESSION_UNAVAILABLE',
+      });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+  });
 
   async function outcomesPage(): Promise<{ nextPage: string; ref: string }> {
     gateway.mockResolvedValueOnce(Response.json(firstIssuanceOutcomes));
