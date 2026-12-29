@@ -7,7 +7,10 @@ import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { WalletService } from '../src/wallet/wallet.service';
 import { MockPaymentProvider, MockPaymentProviderFixtureStore } from '../src/payment/mock.provider';
 import { PaymentService, type TopUpResult } from '../src/payment/payment.service';
-import type { ResolutionView } from '../src/payment/payment-reconciliation.operator';
+import {
+  PaymentReconciliationOperator,
+  type ResolutionView,
+} from '../src/payment/payment-reconciliation.operator';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
 import { asActor, cleanup, id } from './helpers';
@@ -27,6 +30,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const other = apiTenant('RECON-OP-OTHER');
   const queueOrg = apiTenant('RECON-QUEUE');
   const reviewOrg = apiTenant('RECON-REVIEW');
+  const approvalOrg = apiTenant('RECON-APPROVAL');
   const resolver = admin(queueOrg, ['SYSTEM_ADMIN'], 'resolver');
   const queue = '/v1/payment-intents/reconciliation/escalated';
   const refunder = admin(org, ['UNION_ADMIN']);
@@ -58,7 +62,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [org, other, queueOrg, reviewOrg]);
+    await cleanup(harness.prisma, [org, other, queueOrg, reviewOrg, approvalOrg]);
     await harness.close();
   });
 
@@ -525,12 +529,12 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   });
 
   /** A SYSTEM_ADMIN token for one IdP subject; `rastaUserId` omitted = no `rasta_uid`. */
-  const tokenFor = (sub: string, rastaUserId?: string) =>
+  const tokenFor = (sub: string, rastaUserId?: string, organizationId = org) =>
     bearer({
       sub,
       ...(rastaUserId ? { rastaUserId } : {}),
-      organizationId: org,
-      organizationIds: [org],
+      organizationId,
+      organizationIds: [organizationId],
       // As in admin(), give the synthetic resolver tenant membership (ADR-060).
       roles: ['SYSTEM_ADMIN', 'DRIVER'],
       username: `api-test-${sub}`,
@@ -618,6 +622,9 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     expect(replayed.body.id).toBe(first.body.id);
   });
 
+  const post = (path: string, token: string, key: string, body: object) =>
+    request(http).post(path).set('authorization', as(token)).set('idempotency-key', key).send(body);
+
   it('checks lost proposal and rejection responses without creating either decision on a miss', async () => {
     const intentId = await escalated();
     const proposal = await reviewedProposal(intentId);
@@ -625,12 +632,6 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     const proposeKey = id('recon-status-proposal');
     const rejectKey = id('recon-status-rejection');
     const decision = { reason: 'Wrong payment on this statement' };
-    const post = (path: string, token: string, key: string, body: object) =>
-      request(http)
-        .post(path)
-        .set('authorization', as(token))
-        .set('idempotency-key', key)
-        .send(body);
 
     await post(`${proposals}/receipt`, alice, proposeKey, proposal).expect(404);
     const { body: proposed } = await post(proposals, alice, proposeKey, proposal).expect(200);
@@ -674,6 +675,221 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       .set('authorization', as(alice))
       .expect(200);
     expect(view.body.resolutions).toEqual([rejected]);
+  });
+
+  it('recovers a lost final approval only for its approver without repeating the refund', async () => {
+    const organizationId = approvalOrg;
+    const proposer = admin(organizationId, ['SYSTEM_ADMIN'], 'proposer');
+    const approverId = 'USR-APITEST-REVIEWER';
+    const approver = tokenFor('reviewer', approverId, organizationId);
+    const intentId = await escalated(organizationId);
+    const proposals = `${base(intentId)}/resolutions`;
+    const proposal = {
+      ...(await reviewedProposal(intentId, proposer)),
+      providerOutcome: 'REFUNDED',
+      reason: 'Fixture statement confirms the refund',
+    };
+    const { body: proposed } = await post(proposals, proposer, id('propose'), proposal).expect(200);
+    const approve = `${proposals}/${proposed.id}/approve`;
+    const receipt = `${approve}/receipt`;
+    const key = id('approve');
+    const missingKey = id('missing-approval');
+    const decision = { reason: 'Verified the refund against the fixture statement' };
+
+    // This tenant has just one top-up. Include both owners of each journal's postings.
+    const db = harness.prisma.client;
+    const clearing = harness.app.get(LedgerService).ownerOf('PAYMENT_CLEARING', organizationId);
+    const snapshot = () =>
+      runUnscoped('inspect fixture receipt scopes and both sides of the refund', async () => {
+        const intent = await db.paymentIntent.findFirstOrThrow({
+          where: { organizationId, id: intentId },
+          select: { transactionId: true, status: true, simulated: true, failureReason: true },
+        });
+        const resolutions = await db.paymentReconciliationResolution.findMany({
+          where: { organizationId, paymentIntentId: intentId },
+          select: {
+            id: true,
+            status: true,
+            decidedBy: true,
+            decidedAt: true,
+            decisionReason: true,
+          },
+        });
+        const keys = await db.idempotencyKey.findMany({
+          where: {
+            organizationId: { in: [organizationId, other] },
+            key: { in: [key, missingKey] },
+          },
+          select: { organizationId: true, key: true, state: true, responseStatus: true },
+        });
+        const resolved = await db.outboxMessage.count({
+          where: {
+            organizationId,
+            eventName: ECONOMIC_EVENTS.PAYMENT_RECONCILIATION_RESOLVED,
+            aggregateId: intentId,
+          },
+        });
+        const journals = await db.journal.findMany({
+          where: { organizationId },
+          select: { id: true, transactionId: true, journalType: true, reversesId: true },
+          orderBy: { id: 'asc' },
+        });
+        const entries = await db.ledgerEntry.findMany({
+          where: {
+            organizationId: { in: [organizationId, clearing] },
+            journalId: { in: journals.map((journal) => journal.id) },
+          },
+          orderBy: { id: 'asc' },
+        });
+        return { intent, resolutions, keys, resolved, journals, entries };
+      });
+
+    const pending = await snapshot();
+    expect(pending).toMatchObject({
+      resolutions: [
+        {
+          id: proposed.id,
+          status: 'PENDING_APPROVAL',
+          decidedBy: null,
+          decidedAt: null,
+          decisionReason: null,
+        },
+      ],
+      keys: [],
+      resolved: 0,
+      journals: [{ journalType: 'WALLET_TOP_UP', reversesId: null }],
+    });
+    await post(receipt, approver, key, decision).expect(404);
+    await post(receipt, mallory, key, decision).expect(404);
+    expect(await snapshot()).toStrictEqual(pending);
+
+    // Lose the answer only after the actual decision, reversal and receipt have committed.
+    const operator = harness.app.get(PaymentReconciliationOperator);
+    const commit = operator.approve.bind(operator);
+    const lost = jest.spyOn(operator, 'approve').mockImplementationOnce(async (...args) => {
+      await commit(...args);
+      throw new Error('fixture lost the final approval response');
+    });
+    try {
+      await post(approve, approver, key, decision).expect(500);
+    } finally {
+      lost.mockRestore();
+    }
+
+    const committed = await snapshot();
+    expect(committed.intent).toStrictEqual({
+      transactionId: expect.any(String),
+      status: 'REFUNDED',
+      simulated: true,
+      failureReason: null,
+    });
+    expect(committed.resolutions).toStrictEqual([
+      {
+        id: proposed.id,
+        status: 'APPROVED',
+        decidedBy: approverId,
+        decidedAt: expect.any(Date),
+        decisionReason: decision.reason,
+      },
+    ]);
+    expect(committed.keys).toStrictEqual([
+      { organizationId, key, state: 'COMPLETED', responseStatus: 200 },
+    ]);
+    expect(committed.resolved).toBe(1);
+    expect(committed.journals).toHaveLength(2);
+    const original = pending.journals[0]!;
+    expect(original.transactionId).toBe(committed.intent.transactionId);
+    expect(committed.journals).toContainEqual(original);
+    const reversal = committed.journals.find((journal) => journal.reversesId === original.id);
+    expect(reversal).toMatchObject({
+      journalType: 'REVERSAL',
+      transactionId: original.transactionId,
+    });
+    const terms = { journalId: original.id, amountMinor: 700n, currency: 'IRR' };
+    expect(pending.entries).toHaveLength(2);
+    expect(pending.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ...terms, organizationId: clearing, direction: 'DEBIT' }),
+        expect.objectContaining({ ...terms, organizationId, direction: 'CREDIT' }),
+      ]),
+    );
+    expect(committed.entries).toHaveLength(4);
+    for (const entry of pending.entries) {
+      expect(committed.entries).toContainEqual(entry);
+      expect(committed.entries).toContainEqual(
+        expect.objectContaining({
+          journalId: reversal!.id,
+          accountId: entry.accountId,
+          organizationId: entry.organizationId,
+          amountMinor: entry.amountMinor,
+          currency: entry.currency,
+          direction: entry.direction === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+        }),
+      );
+    }
+
+    const recordedAt = committed.resolutions[0]!.decidedAt!.toISOString();
+    await request(http).post(receipt).send(decision).expect(401);
+    await request(http).post(receipt).set('authorization', as(approver)).send(decision).expect(400);
+    await post(receipt, approver, key, { ...decision, organizationId: other }).expect(400);
+    await post(receipt, approver, key, { reason: 'Changed evidence' }).expect(409);
+    for (const [token, lookupKey, status] of [
+      [approver, missingKey, 404],
+      [mallory, key, 404],
+      [proposer, key, 409],
+      [tokenFor('different-subject', approverId, organizationId), key, 409],
+      [tokenFor('reviewer', 'USR-APITEST-OTHER', organizationId), key, 409],
+      [admin(organizationId, ['UNION_ADMIN']), key, 403],
+      [auditor(organizationId), key, 403],
+    ] as const) {
+      const denied = await post(receipt, token, lookupKey, decision).expect(status);
+      for (const value of [
+        key,
+        missingKey,
+        proposal.evidenceReference,
+        proposal.reason,
+        decision.reason,
+        approverId,
+        recordedAt,
+        'APPROVED',
+        'REFUNDED',
+        '"submissionId"',
+        '"resolutionId"',
+        '"amountMinor"',
+      ]) {
+        expect(denied.text).not.toContain(value);
+      }
+    }
+    const proof = await post(receipt, approver, key, decision).expect(200);
+    expect(proof.headers['cache-control']).toContain('no-store');
+    expect(proof.body).toStrictEqual({
+      operation: 'approve',
+      submissionId: key,
+      paymentIntentId: intentId,
+      resolutionId: proposed.id,
+      recordedAt,
+    });
+    const approved = {
+      ...proposed,
+      status: 'APPROVED',
+      decidedBy: approverId,
+      decidedAt: recordedAt,
+      decisionReason: decision.reason,
+    };
+    const view = await request(http)
+      .get(base(intentId))
+      .set('authorization', as(approver))
+      .expect(200);
+    expect(view.body).toMatchObject({
+      paymentIntentId: intentId,
+      failureReason: null,
+      task: { status: 'DONE', resolution: 'REFUNDED', resolvedBy: approverId },
+    });
+    expect(view.body.resolutions).toStrictEqual([approved]);
+    expect(await snapshot()).toStrictEqual(committed);
+    const retry = await post(approve, approver, key, decision).expect(200);
+    expect(retry.body).toStrictEqual(approved);
+    expect(await snapshot()).toStrictEqual(committed);
   });
 
   it('refuses AUDITOR and a role below the ceiling, and answers 404 across tenants', async () => {
