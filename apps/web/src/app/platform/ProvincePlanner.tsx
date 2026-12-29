@@ -40,6 +40,11 @@ const undoMessages = {
       'ماژول و پیش‌نیازهایش فقط به پیش‌نویس افزوده شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
     label: 'لغو افزودن ماژول و پیش‌نیازها',
   },
+  bulkAddition: {
+    description:
+      'موارد جاافتاده و پیش‌نیازهایشان فقط به پیش‌نویس افزوده شدند. تا ویرایش یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
+    label: 'لغو افزودن یکجای ماژول‌ها',
+  },
   singleAddition: {
     description:
       'فقط ماژول انتخاب‌شده به پیش‌نویس افزوده شد. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
@@ -78,6 +83,7 @@ interface RemovalPreview {
 
 type ModulePreview =
   | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
+  | { readonly kind: 'bulkAddition' }
   | RemovalPreview;
 
 function count(value: number): string {
@@ -88,6 +94,8 @@ function count(value: number): string {
 const PLAN_FORMAT = 'province-change-v1';
 const EVIDENCE_FORMAT = 'province-change-evidence-v1';
 const MAX_PLAN_BYTES = 4096;
+const fileLabelClass =
+  'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus';
 
 function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): string {
   return JSON.stringify({ format: PLAN_FORMAT, source, modules: [...selected].sort() });
@@ -115,10 +123,13 @@ interface FileCandidate {
   readonly missing: readonly ModuleOption[];
   readonly confirmation?: FileConfirmation;
 }
+type OriginCheck = 'invalid' | 'unavailable' | { readonly verifiedFor: string };
 interface StalePlanReview {
   readonly stage: 'stale';
+  readonly source: string;
   readonly fileModules: ReadonlySet<ProvinceModule>;
-  readonly visiting?: ProvinceModule;
+  readonly visiting?: ProvinceModule | undefined;
+  readonly origin?: 'checking' | OriginCheck;
 }
 interface EvidenceReview {
   readonly stage: 'evidence';
@@ -133,11 +144,9 @@ type Review =
   | Exclude<Inspection, 'unreadable'>
   | { readonly stage: 'unreadable'; readonly file: File; readonly attempt: number };
 
-async function inspectPlan(
+async function readLocalJson(
   file: File,
-  source: string,
-  options: readonly ModuleOption[],
-): Promise<Inspection> {
+): Promise<'size' | 'unreadable' | 'invalid' | { raw: string; value: unknown }> {
   const { size } = file;
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PLAN_BYTES) return 'size';
   let bytes: ArrayBuffer | null;
@@ -156,24 +165,84 @@ async function inspectPlan(
   }
   if (!bytes) return 'unreadable';
   if (bytes.byteLength !== size) return 'size';
-  const digest = z.string().regex(/^[a-f0-9]{64}$/);
-  const modules = z
+  try {
+    // Preserve a BOM so JSON.parse rejects it just as the change-plan CLI does.
+    const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    const value: unknown = JSON.parse(raw);
+    return { raw, value };
+  } catch {
+    return 'invalid';
+  }
+}
+
+function moduleList(options: readonly ModuleOption[]) {
+  return z
     .array(z.enum(options.map((item) => item.id)))
     .min(1)
     .max(options.length);
+}
+
+async function profileDigest(
+  provinceId: string,
+  modules: readonly ProvinceModule[],
+): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify([provinceId, [...modules].sort()]));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// A stale v1 fingerprint alone cannot distinguish a different province from a module change.
+// Check the local original against both fingerprints. Only the result goes into planner state.
+async function checkOrigin(
+  file: File,
+  original: string,
+  source: string,
+  options: readonly ModuleOption[],
+): Promise<OriginCheck> {
+  const input = await readLocalJson(file);
+  if (typeof input === 'string') return 'invalid';
+  const profile = z
+    .strictObject({
+      provinceId: z.string().regex(/^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u),
+      modules: moduleList(options),
+    })
+    .safeParse(input.value);
+  if (!profile.success) return 'invalid';
+  const { provinceId, modules } = profile.data;
+  const unique = new Set(modules);
+  // Neither field permits whitespace in its values. Reject duplicate keys as well as IDs.
+  if (
+    input.raw.replace(/[ \r\n\t]/g, '') !== JSON.stringify(input.value) ||
+    unique.size !== modules.length ||
+    !compare(options, unique).valid
+  )
+    return 'invalid';
+  const active = options.filter((item) => item.selected).map((item) => item.id);
+  try {
+    const [before, current] = await Promise.all([
+      profileDigest(provinceId, modules),
+      profileDigest(provinceId, active),
+    ]);
+    return before === original && current === source ? { verifiedFor: source } : 'invalid';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+async function inspectPlan(
+  file: File,
+  source: string,
+  options: readonly ModuleOption[],
+): Promise<Inspection> {
+  const input = await readLocalJson(file);
+  if (typeof input === 'string') return input;
+  const { raw, value } = input;
+  const digest = z.string().regex(/^[a-f0-9]{64}$/);
+  const modules = moduleList(options);
   const schema = z.discriminatedUnion('format', [
     z.strictObject({ format: z.literal(PLAN_FORMAT), source: digest, modules }),
     z.strictObject({ format: z.literal(EVIDENCE_FORMAT), targetDigest: digest, modules }),
   ]);
-  let raw: string;
-  let value: unknown;
-  try {
-    // Preserve a BOM so JSON.parse rejects it just as the change-plan CLI does.
-    raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    value = JSON.parse(raw);
-  } catch {
-    return 'invalid';
-  }
   const parsed = schema.safeParse(value);
   if (!parsed.success) return 'invalid';
   const selected = new Set(parsed.data.modules);
@@ -195,7 +264,9 @@ async function inspectPlan(
   }
   if (raw.trim() !== encodePlan(parsed.data.source, selected)) return 'invalid';
   // Preserve the original choices for comparison only, before any prerequisite repair.
-  if (parsed.data.source !== source) return { stage: 'stale', fileModules: selected };
+  if (parsed.data.source !== source) {
+    return { stage: 'stale', source: parsed.data.source, fileModules: selected };
+  }
   const plan = compare(options, selected);
   if (plan.valid && !plan.changed) return 'unchanged';
   // Validate the entire closure before offering even a subset of this file.
@@ -294,13 +365,22 @@ function compareStalePlan(
   draft: ReadonlySet<ProvinceModule>,
 ) {
   const plan = compare(options, fileModules);
+  const ids = new Set(options.map((item) => item.id));
+  const completeCatalog = plan.valid || compare(options, plan.closure).valid;
+  const remaining = modulesOnlyIn(options, fileModules, draft);
+  const outstanding = plan.missing.filter((item) => !draft.has(item.id));
   return {
     ...plan,
-    completeCatalog: plan.valid || compare(options, plan.closure).valid,
-    remaining: modulesOnlyIn(options, fileModules, draft),
+    completeCatalog,
+    canAddAll:
+      completeCatalog &&
+      remaining.length + outstanding.length > 0 &&
+      ids.size === options.length &&
+      options.every((item) => item.requires.every((id) => ids.has(id))),
+    remaining,
     // An extra prerequisite satisfies the current catalog even if the old file omitted it.
     extra: modulesOnlyIn(options, draft, plan.closure),
-    outstanding: plan.missing.filter((item) => !draft.has(item.id)),
+    outstanding,
   };
 }
 
@@ -337,15 +417,56 @@ function StalePlanWarning({
   );
 }
 
+function OriginPicker({
+  status,
+  onChange,
+}: {
+  status: StalePlanReview['origin'];
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+}): ReactElement {
+  const id = useId();
+  return (
+    <div className="mt-3 space-y-2 border-t border-border pt-3">
+      <p className="text-sm leading-6 text-content-muted" id={id + '-help'}>
+        برای پیش‌نمایش یکجای موارد جاافتاده، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید
+        (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق استان فقط در همین مرورگر انجام می‌شود. فایل
+        ارسال یا ذخیره نمی‌شود.
+      </p>
+      <label className={fileLabelClass} htmlFor={id}>
+        <FileSearch size={17} aria-hidden />
+        <span id={id + '-label'}>انتخاب نمایهٔ مبدأ طرح</span>
+        <input
+          id={id}
+          className="sr-only"
+          type="file"
+          accept=".json,application/json"
+          aria-labelledby={id + '-label'}
+          aria-describedby={id + '-help'}
+          onChange={onChange}
+        />
+      </label>
+      {status === 'checking' && <p role="status">در حال تطبیق نمایهٔ مبدأ…</p>}
+      {status === 'invalid' && (
+        <p role="alert">نمایهٔ مبدأ معتبر نیست یا با طرح و استان فعلی مطابقت ندارد.</p>
+      )}
+      {status === 'unavailable' && (
+        <p role="alert">تطبیق امن نمایه در این مرورگر ممکن نیست. پیش‌نویس تغییر نکرد.</p>
+      )}
+    </div>
+  );
+}
+
 function StaleDraftResult({
   panelId,
   options,
   comparison,
   controls,
+  children,
 }: {
   panelId: string;
   options: readonly ModuleOption[];
   comparison: ReturnType<typeof compareStalePlan>;
+  children: ReactNode;
   controls:
     | {
         link: ModuleRenderer;
@@ -379,6 +500,7 @@ function StaleDraftResult({
           />
         </>
       )}
+      {children}
       {!hasDifferences && (
         <p>
           {completeCatalog
@@ -881,23 +1003,34 @@ export function ProvincePlanner({
         missingForRow: missingPrerequisitesFor(options, selected, item),
       }))
     : [];
-  const pendingId = pending?.id;
-  const fromComparison = pending?.kind === 'addition' && pending.fromComparison;
+  const bulkPending = pending?.kind === 'bulkAddition';
+  const pendingId = bulkPending ? undefined : pending?.id;
+  const fromComparison = bulkPending || (pending?.kind === 'addition' && pending.fromComparison);
+  const verified = typeof stale?.origin === 'object' && stale.origin.verifiedFor === source;
+  const bulk = bulkPending && verified && staleComparison?.canAddAll ? staleComparison : null;
   const pendingRow =
-    pending && (!fromComparison || staleComparison?.completeCatalog)
+    pendingId && (!fromComparison || staleComparison?.completeCatalog)
       ? rows.find(({ item }) => item.id === pendingId)
       : undefined;
   const removal = pending?.kind === 'removal' ? pending : null;
-  const prerequisites = pending?.kind === 'addition' ? pendingRow?.missingForRow : null;
-  const proposed = removal
-    ? removal.remaining
-    : pendingRow && prerequisites?.length
-      ? new Set([...selected, pendingRow.item.id, ...prerequisites.map((dep) => dep.id)])
-      : selected;
+  const prerequisites = bulk
+    ? bulk.outstanding
+    : pending?.kind === 'addition'
+      ? pendingRow?.missingForRow
+      : null;
+  const proposed = bulk
+    ? new Set([...selected, ...bulk.closure])
+    : removal
+      ? removal.remaining
+      : pendingRow && prerequisites?.length
+        ? new Set([...selected, pendingRow.item.id, ...prerequisites.map((dep) => dep.id)])
+        : selected;
   const plan = compare(options, proposed);
   const { missing, nextServices, changed, valid } = plan;
   // An independent incomplete chain still blocks export, but not a complete local addition.
-  const canConfirm = removal ? Boolean(pendingRow) && valid : Boolean(prerequisites?.length);
+  const canConfirm = removal
+    ? Boolean(pendingRow) && valid
+    : Boolean(bulk || prerequisites?.length);
   // A known prerequisite can itself require a module absent from the catalog.
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
   const canEditPrerequisites = !pending && !confirmation;
@@ -912,6 +1045,7 @@ export function ProvincePlanner({
   const moduleUndo =
     previous?.change === 'removal' ||
     previous?.change === 'addition' ||
+    previous?.change === 'bulkAddition' ||
     previous?.change === 'singleAddition' ||
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
@@ -919,8 +1053,15 @@ export function ProvincePlanner({
   const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
 
   useEffect(() => {
-    if (pendingId) preview.current?.focus();
-  }, [pendingId]);
+    if (pendingId || bulkPending) preview.current?.focus();
+  }, [pendingId, bulkPending]);
+
+  useEffect(() => {
+    // The verified action replaces the file picker. Respect focus moved during the read.
+    if (verified && document.activeElement === document.body) {
+      document.getElementById(panelId + '-preview-all')?.focus();
+    }
+  }, [verified, panelId]);
 
   useEffect(() => {
     if (candidate?.stage === 'corrected') fileSummary.current?.focus();
@@ -1078,6 +1219,24 @@ export function ProvincePlanner({
     void readFile(file);
   }
 
+  async function selectOrigin(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    if (!stale || !staleComparison?.canAddAll || pending) return;
+    const { files } = event.currentTarget;
+    const file = files?.length === 1 ? files[0] : undefined;
+    event.currentTarget.value = '';
+    const id = ++readId.current;
+    setReview({ ...stale, origin: 'checking' });
+    const origin = file ? await checkOrigin(file, stale.source, source, options) : 'invalid';
+    if (readId.current !== id) return;
+    setReview((current) =>
+      typeof current === 'object' &&
+      current?.stage === 'stale' &&
+      current.fileModules === stale.fileModules
+        ? { ...current, origin }
+        : current,
+    );
+  }
+
   function retryFile(): void {
     if (!unreadable || unreadable.attempt !== readId.current) return;
     picker.current?.focus();
@@ -1129,10 +1288,7 @@ export function ProvincePlanner({
               className="min-w-0 rounded-lg border border-border p-4 lg:col-span-2"
             >
               <div className="flex flex-wrap items-center gap-3">
-                <label
-                  htmlFor={panelId + '-file'}
-                  className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus"
-                >
+                <label htmlFor={panelId + '-file'} className={fileLabelClass}>
                   <FileSearch size={17} aria-hidden />
                   <span id={panelId + '-file-label'}>انتخاب فایل طرح</span>
                   <input
@@ -1324,7 +1480,7 @@ export function ProvincePlanner({
                 </div>
               )}
             </section>
-            {staleComparison && (
+            {stale && staleComparison && (
               <StaleDraftResult
                 panelId={panelId}
                 options={options}
@@ -1334,7 +1490,29 @@ export function ProvincePlanner({
                     ? { link: linkToControl, renderAddition: renderComparisonAddition }
                     : undefined
                 }
-              />
+              >
+                {!pending &&
+                  staleComparison.canAddAll &&
+                  (verified ? (
+                    <div className="mt-3 space-y-2 border-t border-border pt-3">
+                      <p>نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.</p>
+                      <Button
+                        id={panelId + '-preview-all'}
+                        type="button"
+                        tone="secondary"
+                        className="min-h-11 max-w-full"
+                        onClick={() => setPending({ kind: 'bulkAddition' })}
+                      >
+                        پیش‌نمایش افزودن همهٔ موارد جاافتاده
+                      </Button>
+                    </div>
+                  ) : (
+                    <OriginPicker
+                      status={stale.origin}
+                      onChange={(event) => void selectOrigin(event)}
+                    />
+                  ))}
+              </StaleDraftResult>
             )}
             <fieldset className="min-w-0" aria-describedby={helpId}>
               <legend className="font-semibold text-content">ماژول‌های پیشنهادی</legend>
@@ -1357,7 +1535,7 @@ export function ProvincePlanner({
                     className="flex min-h-12 cursor-pointer items-center gap-3 border-t border-border py-3 text-sm text-content transition-colors hover:bg-surface-sunken focus-within:outline focus-within:outline-2 focus-within:outline-focus"
                   >
                     <input
-                      ref={pending?.id === item.id ? trigger : undefined}
+                      ref={pendingId === item.id ? trigger : undefined}
                       id={panelId + '-' + item.id}
                       type="checkbox"
                       className="size-5 shrink-0 accent-accent"
@@ -1423,9 +1601,7 @@ export function ProvincePlanner({
                     {stale?.visiting === item.id && (
                       <PlannerLink
                         targetId={panelId + '-stale'}
-                        onFollow={() =>
-                          setReview({ stage: 'stale', fileModules: stale.fileModules })
-                        }
+                        onFollow={() => setReview({ ...stale, visiting: undefined })}
                       >
                         بازگشت به مقایسهٔ پیش‌نویس با فایل ناسازگار
                       </PlannerLink>
@@ -1483,10 +1659,12 @@ export function ProvincePlanner({
                   className="mb-3"
                   tone={removal ? 'warning' : 'info'}
                   title={
-                    pendingRow &&
-                    (removal
-                      ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
-                      : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
+                    bulk
+                      ? 'افزودن یکجای موارد جاافتاده به پیش‌نویس؟'
+                      : pendingRow &&
+                        (removal
+                          ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
+                          : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
                   }
                   actions={
                     <>
@@ -1525,14 +1703,37 @@ export function ProvincePlanner({
                           preview.current?.focus();
                         }}
                       >
-                        {removal
-                          ? 'تأیید حذف از پیش‌نویس'
-                          : 'افزودن ماژول و پیش‌نیازها به پیش‌نویس'}
+                        {bulk
+                          ? 'افزودن همهٔ موارد جاافتاده به پیش‌نویس'
+                          : removal
+                            ? 'تأیید حذف از پیش‌نویس'
+                            : 'افزودن ماژول و پیش‌نیازها به پیش‌نویس'}
                       </Button>
                     </>
                   }
                 >
-                  {removal ? (
+                  {bulk ? (
+                    <>
+                      <p>
+                        انتخاب‌های شما حفظ می‌شوند. تأیید فقط پیش‌نویس را تغییر می‌دهد و هیچ ماژولی
+                        فعال نمی‌شود.
+                      </p>
+                      <dl>
+                        {changes('ماژول‌های جاافتاده', bulk.remaining)}
+                        {changes('انتخاب‌های خارج از طرح که حفظ می‌شوند', bulk.extra)}
+                      </dl>
+                      {bulk.outstanding.length > 0 && (
+                        <>
+                          <p className="font-medium">پیش‌نیازهایی که همراه طرح افزوده می‌شوند</p>
+                          <PrerequisiteList
+                            options={options}
+                            selected={bulk.closure}
+                            missing={bulk.outstanding}
+                          />
+                        </>
+                      )}
+                    </>
+                  ) : removal ? (
                     <>
                       {removal.dependents.length > 0 && (
                         <>

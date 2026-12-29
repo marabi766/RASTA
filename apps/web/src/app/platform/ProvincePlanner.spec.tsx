@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { parseProvinceProfile, type ProvinceModule } from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
@@ -924,6 +924,219 @@ it('adds an RFQ directly when the draft already satisfies it and undoes only tha
   expect(checkedModules()).toEqual(['تجمیع تقاضاها']);
   expect(getPlan()).toBeNull();
   expect(live.getByRole('button', { name: addRfq })).toBeEnabled();
+});
+
+describe('staging all missing modules from a stale plan', () => {
+  const originLabel = 'انتخاب نمایهٔ مبدأ طرح';
+  const previewAll = 'پیش‌نمایش افزودن همهٔ موارد جاافتاده';
+  const confirmAll = 'افزودن همهٔ موارد جاافتاده به پیش‌نویس';
+  const undoAll = 'لغو افزودن یکجای ماژول‌ها';
+  const original = JSON.stringify({ provinceId, modules: ['insurance'] });
+  const transitive = JSON.stringify({
+    ...plan,
+    source: evidence.targetDigest,
+    modules: ['inventory', 'rfq'],
+  });
+
+  beforeEach(() => {
+    // Exercise the browser digest path against independent server-generated fingerprints.
+    jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+  });
+
+  function chooseOrigin(contents: string): void {
+    fireEvent.change(screen.getByLabelText(originLabel), { target: { files: [file(contents)] } });
+  }
+
+  async function reviewAll(contents: string, profile = original): Promise<HTMLElement> {
+    pick(file(contents));
+    await screen.findByLabelText(originLabel);
+    expect(screen.queryByRole('button', { name: previewAll })).toBeNull();
+    chooseOrigin(profile);
+    fireEvent.click(await screen.findByRole('button', { name: previewAll }));
+    return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+  }
+
+  it('previews direct parts and confidential RFQ, adds grouped demands once and undoes the entire edit', async () => {
+    const { container } = boot(['inventory']);
+    toggle('بیمه');
+    const before = download();
+    const checked = checkedModules();
+    await expectLocalOnly(async () => {
+      const impact = await reviewAll(JSON.stringify({ ...plan, modules: ['parts', 'rfq'] }));
+      const review = within(impact);
+      expect(impact).toHaveFocus();
+      expect(review.getByText('ماژول‌های جاافتاده').parentElement).toHaveTextContent(
+        'سفارش مستقیم قطعات، استعلام محرمانهٔ قیمت',
+      );
+      expect(review.getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+      const kept = review.getByText('انتخاب‌های خارج از طرح که حفظ می‌شوند').parentElement;
+      expect(kept).toHaveTextContent('بیمه');
+      expect(kept).toHaveTextContent('مدیریت موجودی انبار');
+      expect(checkedModules()).toEqual(checked);
+      expect(getPlan()).toBeNull();
+      expectReadOnlyFile();
+      expect(await axe(container)).toHaveNoViolations();
+      fireEvent.click(review.getByRole('button', { name: confirmAll }));
+      expect(JSON.parse(download())).toEqual({
+        ...JSON.parse(before),
+        modules: ['insurance', 'inventory', 'parts', 'procurement', 'rfq'],
+      });
+      expect(screen.queryByLabelText(originLabel)).toBeNull();
+      expect(screen.queryByRole('button', { name: previewAll })).toBeNull();
+      expect(container.innerHTML).not.toContain(plan.source);
+      expect(container.innerHTML).not.toContain(provinceId);
+      expect(container.innerHTML).not.toContain('private-file-name');
+      fireEvent.click(review.getByRole('button', { name: undoAll }));
+      expect(download()).toBe(before);
+      expect(checkedModules()).toEqual(checked);
+      expect(screen.getByRole('button', { name: previewAll })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: undoAll })).toBeNull();
+    });
+  });
+
+  it('deduplicates shared transitive prerequisites and cancels without staging anything', async () => {
+    openTransitivePlanner();
+    const profile = JSON.stringify({ provinceId, modules: [...targetModules].reverse() }, null, 2);
+    const impact = within(await reviewAll(transitive, profile));
+    expect(impact.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      'پایه برای میانی',
+      'میانی برای اول و دوم',
+    ]);
+    fireEvent.click(impact.getByRole('button', { name: 'انصراف' }));
+    expect(staleDraft()).toHaveFocus();
+    expect(checkedModules()).toEqual(['مستقل']);
+    expect(impact.queryByRole('button', { name: undoAll })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: previewAll }));
+    fireEvent.click(impact.getByRole('button', { name: confirmAll }));
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      modules: ['insurance', 'inventory', 'parts', 'procurement', 'rfq'],
+    });
+    fireEvent.click(impact.getByRole('button', { name: undoAll }));
+    expect(checkedModules()).toEqual(['مستقل']);
+    expect(getPlan()).toBeNull();
+  });
+
+  it('can stage just the missing prerequisites of already checked file modules', async () => {
+    openTransitivePlanner();
+    toggle('اول');
+    toggle('دوم');
+    const before = checkedModules();
+    const impact = within(
+      await reviewAll(transitive, JSON.stringify({ provinceId, modules: targetModules })),
+    );
+    expect(impact.queryByText('ماژول‌های جاافتاده')).toBeNull();
+    expect(impact.getAllByRole('listitem')).toHaveLength(2);
+    fireEvent.click(impact.getByRole('button', { name: confirmAll }));
+    expect(getPlan()).not.toBeNull();
+    fireEvent.click(impact.getByRole('button', { name: undoAll }));
+    expect(checkedModules()).toEqual(before);
+    expect(getPlan()).toBeNull();
+  });
+
+  it('rejects a foreign plan with either its own original or the local province profile', async () => {
+    const { container } = boot(['inventory']);
+    toggle('بیمه');
+    const before = download();
+    const foreign = { provinceId: 'other-test-province', modules: ['insurance'] };
+    const source = createHash('sha256')
+      .update(JSON.stringify([foreign.provinceId, foreign.modules]))
+      .digest('hex');
+    await expectLocalOnly(async () => {
+      pick(file(JSON.stringify({ ...plan, source })));
+      const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+      for (const profile of [JSON.stringify(foreign), original]) {
+        chooseOrigin(profile);
+        expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
+        expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+        expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
+        expect(download()).toBe(before);
+        expectReadOnlyFile();
+      }
+      expect(container.innerHTML).not.toContain(foreign.provinceId);
+      expect(container.innerHTML).not.toContain(source);
+    });
+  });
+
+  it('rejects an oversized, ambiguous or mismatched original without exposing its contents', async () => {
+    const { container } = boot(['inventory']);
+    toggle('بیمه');
+    const before = download();
+    pick(file(raw));
+    const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+    for (const profile of [
+      original.padStart(limit + 1),
+      '{"provinceId":"private-value",' + original.slice(1),
+      JSON.stringify({ provinceId, modules: ['insurance', 'insurance'] }),
+      JSON.stringify({ provinceId, modules: ['insurance'], extra: 'private-value' }),
+      JSON.stringify({ provinceId, modules: ['parts'] }),
+    ]) {
+      chooseOrigin(profile);
+      expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
+      expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+      expect(download()).toBe(before);
+      expect(container.innerHTML).not.toContain('private-value');
+      expect(container.innerHTML).not.toContain(provinceId);
+    }
+  });
+
+  it('fails closed on a digest error and allows a verified retry with no extra prerequisites', async () => {
+    boot(['inventory']);
+    pick(file(JSON.stringify({ ...plan, modules: ['parts'] })));
+    const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+    jest.spyOn(webcrypto.subtle, 'digest').mockRejectedValueOnce(new Error('private-error'));
+    chooseOrigin(original);
+    expect(await live.findByRole('alert')).toHaveTextContent('تطبیق امن نمایه');
+    expect(screen.queryByText(/private-error/)).toBeNull();
+    expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+    expect(getPlan()).toBeNull();
+    live.getByLabelText(originLabel).focus();
+    chooseOrigin(original);
+    const action = await live.findByRole('button', { name: previewAll });
+    expect(action).toHaveFocus();
+    fireEvent.click(action);
+    expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+    fireEvent.click(screen.getByRole('button', { name: confirmAll }));
+    expect(JSON.parse(download()).modules).toEqual(['inventory', 'parts']);
+    fireEvent.click(screen.getByRole('button', { name: undoAll }));
+    expect(getPlan()).toBeNull();
+  });
+
+  it('withholds the whole action when a transitive prerequisite is missing from the catalog', async () => {
+    openIncompleteCatalog();
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, ['parts']]))
+      .digest('hex');
+    pick(file(JSON.stringify({ ...plan, source, modules: ['inventory', 'parts'] })));
+    const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+    expect(live.queryByLabelText(originLabel)).toBeNull();
+    expect(live.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
+    expect(checkedModules()).toEqual(['بیمه']);
+    expectReadOnlyFile();
+  });
+
+  it('binds local verification and confirmation to one file and the exact reviewed draft', async () => {
+    boot(['inventory']);
+    pick(file(incomplete));
+    await screen.findByLabelText(originLabel);
+    const finish = holdFileRead(() => chooseOrigin(original));
+    pick(file(raw));
+    await screen.findByLabelText(originLabel);
+    await act(finish);
+    expect(screen.queryByRole('button', { name: previewAll })).toBeNull();
+    chooseOrigin(original);
+    fireEvent.click(await screen.findByRole('button', { name: previewAll }));
+    expect(screen.getByRole('button', { name: confirmAll })).toBeEnabled();
+    toggle('بیمه');
+    expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
+    const before = download();
+    fireEvent.click(screen.getByRole('button', { name: previewAll }));
+    fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
+    expect(download()).toBe(before);
+    expectNoStaleNavigation();
+  });
 });
 
 it('drops a pending transitive addition when the operator discards the stale comparison', async () => {
