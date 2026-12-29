@@ -26,6 +26,7 @@ import {
   INVENTORY_NO_STOCK_FOR_ADJUSTMENT,
   INVENTORY_READ_ONLY_NOTE,
   PRODUCT_ID_PATTERN,
+  STOCK_ITEM_ID_PATTERN,
   movementTypeLabel,
   shipmentStatusLabel,
   type InventoryCommand,
@@ -37,6 +38,8 @@ import type { Binding } from '@/lib/unresolved-order';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { inventoryReadAccess } from '@/server/inventory-access';
+import { inventoryReplayWindowSeconds } from '@/server/inventory-replay';
+import { mintReservationSubmission } from '@/server/inventory-reservations';
 import { pageContext, type PageParams } from '@/server/page-context';
 import { hasSellerRole } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
@@ -59,6 +62,8 @@ import type {
 
 import type { AdjustableItem } from './InventoryCommandForm';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
+import { ReservationPanel } from './ReservationPanel';
+import { RESERVATION_TARGET, type ReservationForms } from './reservation-form-state';
 import { shipmentNavigation, shipmentPosition } from './shipment-navigation';
 
 /**
@@ -514,13 +519,48 @@ function stockSupplierPerformance(
     });
 }
 
-// Stock read access and inventory commands grant no catalogue privileges.
-// Resolve seller access once on the server for the whole stock page.
+// One submission per form, whichever row the operator chooses. Bind each option
+// to the displayed availability and warehouse. Only the service can allocate it.
+function reservationForms(
+  session: WebSession,
+  warehouseId: string,
+  page: StockPage,
+): ReservationForms | null {
+  const submission = mintReservationSubmission(session, { action: 'reserve' });
+  if (!submission || !isWarehouseId(warehouseId)) return null;
+  const ttl = inventoryReplayWindowSeconds();
+  return {
+    lookup: signPayload(session, RESERVATION_TARGET, { warehouseId }, ttl),
+    choices: page.items
+      .filter(
+        (item) =>
+          item.warehouseId === warehouseId &&
+          STOCK_ITEM_ID_PATTERN.test(item.id) &&
+          PRODUCT_ID_PATTERN.test(item.productId) &&
+          item.availableQuantity > 0 &&
+          item.reservedQuantity + item.availableQuantity === item.onHandQuantity,
+      )
+      .map(({ id: stockItemId, productId, availableQuantity }) => ({
+        stockItemId,
+        productId,
+        availableQuantity,
+        token: signPayload(
+          session,
+          RESERVATION_TARGET,
+          { warehouseId, stock: { stockItemId, availableQuantity, submission } },
+          ttl,
+        ),
+      })),
+  };
+}
+
+// Resolve seller access and reservation authority on the server for the whole stock page.
 export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
   if (
     typeof window === 'undefined' &&
     (props.query.stockFocus !== undefined ||
       props.query.pickingFocus !== undefined ||
+      (props.write?.canOperate && props.query.warehouse !== undefined) ||
       hasOfferTarget(visibleSelection(props), props.query.productId))
   ) {
     return currentSession().then((session) => inventoryView(props, session));
@@ -551,6 +591,16 @@ export function inventoryView(
     session && !requested.stockFocus && !denied ? pickingReturnHref(session, requested) : null;
   const query = pickingReturn ? requested : { ...requested, pickingFocus: undefined };
   const selection = visibleSelection(props);
+  const reservations =
+    session &&
+    write?.canOperate &&
+    !denied &&
+    pageContext(session) === query.context &&
+    selection?.warehouse.kind === 'OK' &&
+    selection.warehouse.data.id === query.warehouse &&
+    selection.stock?.kind === 'OK'
+      ? reservationForms(session, selection.warehouse.data.id, selection.stock.data)
+      : null;
   const review = reviewedStock(selection, query);
   const stockTargets = visibleStockTargets(selection, query, review);
   const roles = session && sessionWriteRoles(session);
@@ -606,6 +656,7 @@ export function inventoryView(
       {selection ? (
         <StockSection
           selection={selection}
+          reservations={reservations}
           stockTargets={stockTargets}
           query={query}
           write={write}
@@ -783,6 +834,7 @@ function isEmptyWarehouse(page: StockPage, query: InventoryQuery): boolean {
 
 function StockSection({
   selection,
+  reservations,
   stockTargets,
   query,
   write,
@@ -790,6 +842,7 @@ function StockSection({
   supplierPerformance,
 }: {
   selection: InventorySelection;
+  reservations: ReservationForms | null;
   stockTargets: StockTargets;
   query: InContext<InventoryQuery>;
   write?: InventoryWriteView;
@@ -829,6 +882,13 @@ function StockSection({
             offered={write.selectionForms}
             items={page.items}
           />
+          {reservations ? (
+            <ReservationPanel
+              key={[write.binding.owner, write.binding.session, warehouse.data.id].join('/')}
+              csrfToken={write.csrfToken}
+              forms={reservations}
+            />
+          ) : null}
         </div>
       ) : null}
       {items ? (
