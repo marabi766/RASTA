@@ -340,7 +340,7 @@ export interface PurchaseFixture {
 }
 
 const reversalSchema = purchaseSchema.extend({
-  status: z.enum(['SETTLED', 'REVERSED']),
+  status: z.enum(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']),
   cases: z.array(z.enum(['APPLIED', 'REJECTED'])),
   fullyReversed: z.boolean(),
 });
@@ -349,7 +349,7 @@ function postingState(
   purchase: Purchase,
   read: ReadReversal,
   direct?: DirectPurchaseDelivery,
-): 'CLEAR' | 'REVERSED' | null {
+): z.infer<typeof reversalSchema>['status'] | null {
   try {
     const row = reversalSchema.parse(read({ ...purchase }));
     if (
@@ -358,11 +358,11 @@ function postingState(
       row.orderId !== purchase.orderId ||
       row.settlementId !== purchase.settlementId ||
       new Set(row.cases).size !== row.cases.length ||
-      row.cases.includes('APPLIED') !== row.fullyReversed ||
+      row.cases.includes('APPLIED') !== (row.status !== 'SETTLED') ||
       (row.status === 'REVERSED') !== row.fullyReversed
     )
       return unconfirmed(direct);
-    return row.fullyReversed ? 'REVERSED' : 'CLEAR';
+    return row.status;
   } catch {
     return null;
   }
@@ -1125,7 +1125,9 @@ export class PurchasePostingFixtureStore {
       if (!prior.posted) return 'VERIFY';
       const state = postingState(purchase, readReversal, direct);
       if (!state) return null;
-      if (state === 'CLEAR') return 'VERIFY';
+      // Local clearance can lag a committed offset, and a partial case can
+      // outlive the final refund. Recheck both against the frozen posting.
+      if (state === 'SETTLED' && prior.posting?.points()?.status !== 'COMPENSATED') return 'VERIFY';
       return original && prior.posting ? prior.posting.reversal : null;
     };
 
@@ -1226,12 +1228,13 @@ export class PurchasePostingFixtureStore {
     }
 
     const state = postingState(purchase, readReversal, direct);
-    if (!state) return null;
+    // A partial refund alone authorizes neither a grant nor a final exclusion.
+    if (!state || state === 'PARTIALLY_REVERSED') return null;
     const retained = this.reversedSettlements.get(
       settlementKey(organizationId, orderId, settlementId),
     );
     if (retained === 'MISSING_POSTING') return 0;
-    const posted = state === 'CLEAR' && !retained;
+    const posted = state === 'SETTLED' && !retained;
     if (prior) return !prior.posted && posted ? null : 0;
     // Generate simulated identities once, from the validated frozen rows.
     // Never reconstruct the opening balance from a later reversal snapshot.

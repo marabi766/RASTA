@@ -1589,9 +1589,10 @@ export class RewardService {
   }
 
   myPurchaseStatements(orderIds: readonly string[]): PersonalPurchaseStatementItem[] {
+    const ids = validatedPurchaseLookupIds(orderIds);
     // Restore once so a refund recorded during the read cannot split the batch across snapshots.
     const purchases = this.personalFixture('parts');
-    return orderIds.map((orderId) => ({ orderId, statement: purchases.myStatement(orderId) }));
+    return ids.map((orderId) => ({ orderId, statement: purchases.myStatement(orderId) }));
   }
 
   myPurchaseBreakdown(orderId: string, includeLineRefs = false): PersonalPurchaseBreakdown | null {
