@@ -2314,18 +2314,26 @@ const receiptPosition = z
 const saleChoiceSchema = z
   .object({
     href: z.string(),
-    references: z.array(z.string().refine(isReference)).min(1).max(RECEIPT_LIMIT),
+    references: z
+      .array(
+        z.string().refine((value) => isReference(value) && !SIGNED_PAYLOAD_PATTERN.test(value)),
+      )
+      .min(1)
+      .max(RECEIPT_LIMIT),
     positions: z.union([z.tuple([receiptPosition]), z.tuple([receiptPosition, receiptPosition])]),
     both: z.literal(true).optional(),
+    retryOnly: z.literal(true).optional(),
   })
   .strict();
 
 type SaleChoice = {
   slot: string;
   raw: string;
+  href: string;
   references: string[];
   selection: SavedSelection;
   both?: true | undefined;
+  retryOnly?: true | undefined;
 };
 
 function readSaleChoice({
@@ -2350,7 +2358,7 @@ function readSaleChoice({
       new URLSearchParams(location.search).get('recompare'),
     );
     if (!parsed.success || !recompare.success) return;
-    const { href, references, positions, both } = parsed.data;
+    const { href, references, positions, both, retryOnly } = parsed.data;
     const target = contextHref(
       reopenedSale.context,
       `/assets/${encodeURIComponent(review.assetId)}#insurance-quotes`,
@@ -2360,10 +2368,10 @@ function readSaleChoice({
     const first = references[positions[0]];
     if (!first) return;
     if (positions.length === 1)
-      return both ? undefined : { slot, raw, references, selection: [first] };
+      return both ? undefined : { slot, raw, href, references, selection: [first], retryOnly };
     const second = references[positions[1]];
-    if (second && first !== second)
-      return { slot, raw, references, selection: [first, second], both };
+    if (!retryOnly && second && first !== second)
+      return { slot, raw, href, references, selection: [first, second], both };
   } catch {
     // A disabled or corrupt tab store cannot supply a historical baseline.
   }
@@ -2374,28 +2382,75 @@ type RecheckedSale =
   | { kind: 'VERIFIED'; request: Extract<RefreshRequest, { origin: 'REVIEW' }> }
   | Extract<InsuranceReviewState, { kind: 'REFUSED' }>;
 
+type SaleCheck = { kind: 'CHECKING' | 'AWAITING_RETRY'; raw: string };
+
+function consumeSaleChoice(key: string, raw: string): boolean {
+  try {
+    if (sessionStorage.getItem(key) !== raw) return false;
+    sessionStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function retainSaleForRetry(choice: SaleChoice): SaleCheck | undefined {
+  // A session refresh may remount the review. Restore only the lookup
+  // coordinates, never a dispatch token or permission to run on mount.
+  const raw = JSON.stringify({
+    href: choice.href,
+    references: choice.references,
+    positions: [choice.references.indexOf(choice.selection[0])],
+    retryOnly: true,
+  });
+  try {
+    sessionStorage.setItem(saleChoiceSlot(choice.slot), raw);
+    return { kind: 'AWAITING_RETRY', raw };
+  } catch {
+    // Keep the refusal visible if this tab cannot retain the choice.
+    return;
+  }
+}
+
 function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }): ReactElement {
-  const [lookup, finish] = useState<RecheckedSale | null>();
+  const [lookup, finish] = useState<RecheckedSale | SaleCheck | null>({
+    kind: choice.retryOnly ? 'AWAITING_RETRY' : 'CHECKING',
+    raw: choice.raw,
+  });
   const isActive = useReceiptScopeActive();
-  const started = useRef(false);
+  const started = useRef<SaleCheck | null>(null);
   const stale = useRef(false);
   useLayoutEffect(() => {
-    if (lookup !== undefined) return;
-    const current = (): boolean =>
-      isActive() && !stale.current && matchesReceiptList(choice.slot, choice.references);
-    if (!started.current) {
-      started.current = true;
+    if (lookup?.kind !== 'CHECKING' && lookup?.kind !== 'AWAITING_RETRY') return;
+    const key = saleChoiceSlot(choice.slot);
+    // While the one-shot choice is being checked, a new value belongs to a
+    // different comparison even if its receipt list is identical.
+    const expected = lookup.kind === 'AWAITING_RETRY' ? lookup.raw : null;
+    const current = (): boolean => {
       try {
-        const key = saleChoiceSlot(choice.slot);
-        if (sessionStorage.getItem(key) !== choice.raw) {
-          finish(null);
-          return;
-        }
-        sessionStorage.removeItem(key);
+        return (
+          isActive() &&
+          !stale.current &&
+          choice.href === location.pathname + location.search + location.hash &&
+          sessionStorage.getItem(key) === expected &&
+          matchesReceiptList(choice.slot, choice.references)
+        );
       } catch {
-        finish(null);
-        return;
+        return false;
       }
+    };
+    if (lookup.kind === 'AWAITING_RETRY') {
+      const validate = (): void => {
+        if (current()) return;
+        consumeSaleChoice(key, lookup.raw);
+        finish(null);
+      };
+      validate();
+      return subscribeToReceipts(validate);
+    }
+    if (started.current !== lookup) {
+      started.current = lookup;
+      if (!consumeSaleChoice(key, lookup.raw)) return finish(null);
       // The selected receipt comes first. A pair still needs both status checks.
       async function recheck(): Promise<RecheckedSale | null> {
         const verified: ReceiptChoice[] = [];
@@ -2415,7 +2470,16 @@ function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }):
         };
       }
       void recheck().then((result) => {
-        if (isActive()) finish(current() ? result : null);
+        if (!isActive()) return;
+        if (!current()) return finish(null);
+        if (
+          choice.selection.length === 1 &&
+          result?.kind === 'REFUSED' &&
+          result.reason === 'SESSION_UNAVAILABLE'
+        ) {
+          return finish(retainSaleForRetry(choice) ?? result);
+        }
+        finish(result);
       });
     }
     return subscribeToReceipts(() => {
@@ -2424,11 +2488,27 @@ function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }):
   }, [choice, isActive, lookup, props.review]);
 
   const single = choice.selection.length === 1;
-  if (lookup === undefined)
+  if (lookup?.kind === 'CHECKING')
     return (
       <p dir="rtl" role="status">
         {single ? 'در حال بررسی دوبارهٔ رسید…' : 'در حال بررسی دوبارهٔ دو رسید…'}
       </p>
+    );
+  if (lookup?.kind === 'AWAITING_RETRY')
+    return (
+      <div dir="rtl" className="flex flex-col items-start gap-2">
+        <Alert tone="info">
+          {STATUS_GUIDANCE.SESSION_UNAVAILABLE} انتخاب رسید در این برگه حفظ شده است. بررسی دوباره
+          فقط برای مقایسه است و خریدی ثبت نمی‌کند.
+        </Alert>
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => finish({ kind: 'CHECKING', raw: lookup.raw })}
+        >
+          بررسی دوبارهٔ رسید برای مقایسه
+        </Button>
+      </div>
     );
   if (lookup?.kind === 'REFUSED')
     return <Alert tone="info">{STATUS_GUIDANCE[lookup.reason]}</Alert>;
@@ -2488,6 +2568,7 @@ function FreshSaleComparison({
         !event.metaKey &&
         !event.shiftKey &&
         !event.altKey &&
+        !references.some((reference) => SIGNED_PAYLOAD_PATTERN.test(reference)) &&
         !positions.includes(-1)
       ) {
         sessionStorage.setItem(key, JSON.stringify({ href, references, positions, both }));
