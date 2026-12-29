@@ -67,6 +67,7 @@ const delivered = {
 const shipmentPath = `/v1/shipments/${delivered.id}`;
 const pageCursor = 'SHP_01J00000000000000000000009';
 const backToShipments = { name: 'بازگشت به فهرست محموله‌ها' };
+const backToShipment = { name: 'بازگشت به محموله' };
 const dispatched = { ...delivered, status: 'DISPATCHED', deliveredAt: null, version: 2 };
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const linkName = 'مشاهدهٔ سفارش';
@@ -108,6 +109,7 @@ function reads(
   shipment: object = delivered,
   order: object = awaitingReceipt,
   tracking: object = { events: [] },
+  listed: object = shipment,
 ): void {
   gateway.mockImplementation(async ({ path }) => {
     const correlationId = 'test-read';
@@ -124,8 +126,8 @@ function reads(
       return { data: order, correlationId };
     }
     if (path.startsWith('/v1/shipments?')) {
-      if (shipment instanceof GatewayRequestError) throw shipment;
-      return { data: { items: [shipment], nextCursor: null, hasMore: false }, correlationId };
+      if (listed instanceof GatewayRequestError) throw listed;
+      return { data: { items: [listed], nextCursor: null, hasMore: false }, correlationId };
     }
     if (path.startsWith('/v1/warehouses?'))
       return { data: { items: [], nextCursor: null, hasMore: false }, correlationId };
@@ -154,6 +156,21 @@ async function visitInventory(query: Record<string, string>): Promise<RenderResu
   const result = await InventoryPage({ searchParams: Promise.resolve(query) });
   const { children } = result.props as { children: ReactNode };
   return render(<>{children}</>);
+}
+
+async function inventoryReview(viewer: WebSession): Promise<Record<string, string>> {
+  const detail = await visit(ShipmentPage, delivered.id, {
+    ctx: pageContext(viewer),
+    from: 'inventory',
+  });
+  const link = screen.getByRole<HTMLAnchorElement>('link', { name: linkName });
+  const url = new URL(link.href);
+  expect(url.pathname).toBe(`/orders/${ORDER_ID}`);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(url.searchParams.get('fromShipment')).toBeTruthy();
+  detail.unmount();
+  gateway.mockClear();
+  return Object.fromEntries(url.searchParams);
 }
 
 async function followOrder(
@@ -316,8 +333,9 @@ it.each([
   { scursor: [pageCursor, pageCursor] },
   { scursor: '' },
 ])('drops the entire mismatched or malformed list position %#', async (query) => {
+  const ctx = pageContext(actAs(BUYER));
   await visit(ShipmentPage, delivered.id, {
-    ctx: pageContext(actAs(BUYER)),
+    ctx,
     from: 'inventory',
     side: 'consignee',
     scursor: pageCursor,
@@ -326,6 +344,10 @@ it.each([
   expect(screen.getByRole('link', { name: 'بازگشت به انبار' })).toHaveAttribute(
     'href',
     '/inventory',
+  );
+  expect(screen.getByRole('link', { name: linkName })).toHaveAttribute(
+    'href',
+    `/orders/${ORDER_ID}?role=BUYER&ctx=${ctx}`,
   );
 });
 
@@ -540,6 +562,114 @@ it('uses only the shipment reference and buyer credentials on a tagged visit', a
   expect(screen.getByRole('link', { name: linkName })).toBeVisible();
   expectBuyerReads(buyer);
   expect(view.container.innerHTML).not.toMatch(/totalAmountMinor|unitPriceMinor|۱۴۶٬۰۰۰٬۰۰۰|ریال/);
+});
+
+it('retains the first inventory page on review without putting the origin into order actions', async () => {
+  const viewer = actAs(BUYER);
+  const query = await inventoryReview(viewer);
+  const review = await visit(OrderPage, ORDER_ID, query);
+  const back = screen.getByRole<HTMLAnchorElement>('link', backToShipment);
+  expect(back).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${delivered.id}?from=inventory&ctx=${pageContext(viewer)}`,
+  );
+  expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(review.container.innerHTML).not.toContain(query.fromShipment);
+  const form = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+  expect(within(form).getByRole('checkbox')).not.toBeChecked();
+  const fields = new FormData(form);
+  expect(fields.get('csrf')).toBe(viewer.csrfToken);
+  expect(fields.get('submission')).toBeTruthy();
+  expect(fields.has('fromShipment')).toBe(false);
+  for (const [{ path }] of gateway.mock.calls) expect(path).not.toContain(query.fromShipment);
+  expectGets(viewer);
+});
+
+it.each([
+  ['missing', new GatewayRequestError(404, 'private-reason')],
+  ['forbidden', new GatewayRequestError(403, 'private-reason')],
+  ['unavailable', new GatewayRequestError(503, 'private-reason')],
+  ['wrong id', { ...delivered, id: pageCursor }],
+  ['changed reference', { ...delivered, orderReference: null }],
+  ['changed origin', { ...delivered, organizationId: STRANGER }],
+  ['changed consignee', { ...delivered, consigneeOrganizationId: STRANGER }],
+] as const)('withholds the return for a %s shipment even if still listed', async (_, detail) => {
+  const viewer = actAs(BUYER);
+  const query = await inventoryReview(viewer);
+  reads(detail, awaitingReceipt, undefined, delivered);
+  const review = await visit(OrderPage, ORDER_ID, query);
+  expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: shipmentPath }));
+  expectGets(viewer);
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(review.container.innerHTML).not.toContain('private-reason');
+  expect(screen.getByText(COMPLETED_ORDER.lines[0]!.productName)).toBeVisible();
+});
+
+it('respects a complete list without the originating shipment', async () => {
+  const query = await inventoryReview(actAs(BUYER));
+  reads(delivered, awaitingReceipt, undefined, { ...delivered, id: pageCursor });
+  await visit(OrderPage, ORDER_ID, query);
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(gateway).not.toHaveBeenCalledWith(expect.objectContaining({ path: shipmentPath }));
+});
+
+it('drops the old origin when the order and listed shipment now agree on another supplier', async () => {
+  const viewer = actAs(BUYER);
+  const query = await inventoryReview(viewer);
+  reads(
+    { ...delivered, organizationId: STRANGER },
+    { ...awaitingReceipt, supplierOrganizationId: STRANGER },
+  );
+  await visit(OrderPage, ORDER_ID, query);
+  expect(screen.getByText(COMPLETED_ORDER.lines[0]!.productName)).toBeVisible();
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(gateway).not.toHaveBeenCalledWith(expect.objectContaining({ path: shipmentPath }));
+  expectGets(viewer);
+});
+
+it('rejects inventory review before reads when the viewer switches to the other order party', async () => {
+  const query = await inventoryReview(actAs(BUYER));
+  actAs(SUPPLIER, ['SUPPLIER', 'OPERATOR']);
+  const review = await visit(OrderPage, ORDER_ID, query);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(review.container.querySelector('form')).toBeNull();
+  expect(review.container).not.toHaveTextContent(ORDER_ID);
+});
+
+it('cannot rebind an origin to another organization with a fresh context and role', async () => {
+  const query = await inventoryReview(actAs(BUYER));
+  const viewer = actAs(SUPPLIER, ['SUPPLIER', 'OPERATOR']);
+  reads(delivered, { ...awaitingReceipt, availableActions: [] });
+  await visit(OrderPage, ORDER_ID, { ...query, ctx: pageContext(viewer), role: 'SUPPLIER' });
+  expect(screen.getByText(COMPLETED_ORDER.lines[0]!.productName)).toBeVisible();
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(gateway).not.toHaveBeenCalledWith(expect.objectContaining({ path: shipmentPath }));
+  expectGets(viewer);
+});
+
+it.each([
+  { role: 'SUPPLIER' },
+  { fromShipment: ['invalid', 'invalid'] },
+  { fromShipment: '//outside.test' },
+  { returnTo: '//outside.test' },
+  { ctx: undefined },
+])('ignores a malformed or conflicting shipment review query %#', async (override) => {
+  const query = await inventoryReview(actAs(BUYER));
+  const review = await visit(OrderPage, ORDER_ID, { ...query, ...override });
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(review.container.innerHTML).not.toContain('outside.test');
+  expect(gateway).not.toHaveBeenCalledWith(expect.objectContaining({ path: shipmentPath }));
+});
+
+it('does not re-open a disabled shipment route from an existing order link', async () => {
+  const query = await inventoryReview(actAs(BUYER));
+  jest.mocked(provincePageEnabled).mockImplementation((path) => path !== '/inventory/shipments');
+  await visit(OrderPage, ORDER_ID, query);
+  expect(screen.queryByRole('link', backToShipment)).toBeNull();
+  expect(gateway.mock.calls.some(([request]) => request.path.startsWith('/v1/shipments'))).toBe(
+    false,
+  );
 });
 
 it('opens the matching order for explicit receipt review after delivery', async () => {

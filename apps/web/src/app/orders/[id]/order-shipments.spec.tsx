@@ -523,6 +523,20 @@ async function followShipmentList(link: HTMLAnchorElement) {
   return within(render(<>{children}</>).container);
 }
 
+async function followDetail(
+  link: HTMLAnchorElement,
+  page: typeof ShipmentPage,
+): Promise<Pick<typeof screen, 'getByRole'>> {
+  const url = new URL(link.href);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const result = await page({
+    params: Promise.resolve({ id: url.pathname.slice(url.pathname.lastIndexOf('/') + 1) }),
+    searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+  });
+  const { children } = result.props as { children: ReactNode };
+  return within(render(<>{children}</>).container);
+}
+
 it.each([
   ['consignee', 'ورودی', 'BUYER', { current: { ...order, availableActions: [] } }],
   [
@@ -532,7 +546,7 @@ it.each([
     { ...supplier, roles: ['SUPPLIER', 'FLEET_MANAGER'] as string[] },
   ],
 ] as const)(
-  'opens the %s shipment beyond the order scan without granting receipt',
+  'returns from order review to the %s shipment beyond the scan and its inventory page without granting receipt',
   async (side, label, role, viewer) => {
     const cursors = Array.from({ length: 5 }, (_, i) => created.id.slice(0, -1) + i);
     const prefix = cursors.map((id) => page([{ ...created, id, orderReference: null }], id));
@@ -561,6 +575,9 @@ it.each([
       if (request === `${path}/tracking`)
         return { data: { ...delivered, shipmentId: delivered.id, events: [] }, correlationId };
       if (request === `/v1/orders/${ORDER_ID}`) return { data: viewer.current, correlationId };
+      if (request.startsWith('/v1/returns?')) return { data: page([]), correlationId };
+      if (request === '/v1/wallets/provider/disclosure')
+        return { data: { simulated: true }, correlationId };
       throw new Error('Unexpected read');
     });
     let inventory = await followShipmentList(link);
@@ -589,20 +606,38 @@ it.each([
       'href',
       `/inventory/shipments/${delivered.id}?from=inventory&${position}`,
     );
-    const url = new URL(detail.href);
-    const result = await ShipmentPage({
-      params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
-      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
-    });
-    const { children } = result.props as { children: ReactNode };
-    const view = within(render(<>{children}</>).container);
+    const view = await followDetail(detail, ShipmentPage);
     expect(view.getByRole('link', { name: 'بازگشت به فهرست محموله‌ها' })).toHaveAttribute(
       'href',
       `/inventory?${position}#shipments`,
     );
-    expect(view.getByRole('link', { name: 'مشاهدهٔ سفارش' })).toHaveAttribute(
+    const review = view.getByRole<HTMLAnchorElement>('link', { name: 'مشاهدهٔ سفارش' });
+    const url = new URL(review.href);
+    expect(url.pathname).toBe(`/orders/${ORDER_ID}`);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      role,
+      fromShipment: expect.any(String),
+      [CONTEXT_PARAM]: context,
+    });
+
+    pages.push(...prefix, page([delivered]));
+    const readsBeforeReview = inventoryReads().length;
+    const reviewed = await followDetail(review, OrderPage);
+    const reviewReads = inventoryReads().slice(readsBeforeReview);
+    expect(reviewReads).toHaveLength(prefix.length + 1);
+    expect(reviewReads.at(-1)?.path).toBe(path);
+    const back = reviewed.getByRole<HTMLAnchorElement>('link', { name: 'بازگشت به محموله' });
+    expect(back.href).toBe(detail.href);
+    const returned = await followDetail(back, ShipmentPage);
+    const toList = returned.getByRole<HTMLAnchorElement>('link', {
+      name: 'بازگشت به فهرست محموله‌ها',
+    });
+    expect(toList).toHaveAttribute('href', `/inventory?${position}#shipments`);
+    const restored = await followShipmentList(toList);
+    expect(inventoryReads().at(-1)?.path).toBe(`${list}&cursor=${cursors.at(-1)}`);
+    expect(restored.getByRole('link', { name: delivered.id })).toHaveAttribute(
       'href',
-      `/orders/${ORDER_ID}?role=${role}&${CONTEXT_PARAM}=${context}`,
+      detail.getAttribute('href'),
     );
     expect(screen.queryByRole('form', receipt)).toBeNull();
     for (const { credential } of inventoryReads()) {

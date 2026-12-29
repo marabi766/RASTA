@@ -50,6 +50,8 @@ export interface ShipmentScreenProps {
   readonly canOperate: boolean;
   readonly consigneeOnly: boolean;
   readonly orderRole?: OrderListRole | null;
+  /** Signed only for a verified order reached from an inventory list position. */
+  readonly orderOrigin?: string;
   readonly csrfToken: string;
   readonly binding: Binding;
   readonly sessionMaxAgeSeconds: number;
@@ -69,6 +71,7 @@ export function ShipmentScreen({
   canOperate,
   consigneeOnly,
   orderRole,
+  orderOrigin,
   csrfToken,
   binding,
   sessionMaxAgeSeconds,
@@ -154,6 +157,7 @@ export function ShipmentScreen({
                       `/orders/${encodeURIComponent(data.orderReference)}`,
                       {
                         role: orderRole,
+                        fromShipment: orderOrigin,
                       },
                     )}
                     prefetch={false}
