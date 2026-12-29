@@ -2,6 +2,7 @@ import { createSystemContext, envelopeHeaders, runWithContext } from '@rasta/nes
 import type { z } from 'zod';
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../src/config/env';
 import type { RewardFixtureJournal } from '../src/reward/fixture-journal';
+import type { PurchaseFixture } from '../src/reward/purchase-dispatcher';
 import { RewardFixtureRecovery, type stagedSignals } from '../src/reward/fixture-recovery';
 import {
   type IssuanceHistoryEntry,
@@ -207,6 +208,7 @@ export const owner = {
 interface MissedAwardsFixture {
   batch: Batch;
   recovery: RewardFixtureRecovery;
+  purchaseFixture: PurchaseFixture;
   readonly purchases: PurchasePostingSimulation;
   reopenPurchases(
     source: RewardFixtureJournal | PurchasePostingFixtureStore,
@@ -377,6 +379,15 @@ export function missedAwards(
   return {
     batch,
     recovery,
+    purchaseFixture: {
+      readFixture: purchaseReaders[0],
+      readReversal: purchaseReaders[1],
+      reversalDb: db,
+      async resolveSettlement(tenantId, id) {
+        const source = await resolveSettlement(tenantId, id);
+        return source && { ...source, claim: retainedRecord(source).payload.payload };
+      },
+    },
     get purchases() {
       return purchases;
     },

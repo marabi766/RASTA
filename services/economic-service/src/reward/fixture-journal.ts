@@ -32,6 +32,12 @@ import {
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
 import { issuanceDeliveryRefusal } from './issuance-reversal-simulation';
+import {
+  dispatchVerifiedPurchase,
+  purchaseDelivery,
+  type PurchaseDelivery,
+  type PurchaseFixture,
+} from './purchase-dispatcher';
 import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import type { ReversalReader } from './purchase-reversal-simulation';
@@ -66,6 +72,10 @@ export interface PendingFixtureStore {
   readPurchases(organizationId: string): string | null | undefined;
   readIssuances(organizationId: string): string | null | undefined;
   /** Apply a direct delivery against the current histories of an idle tenant. */
+  savePurchase?(
+    organizationId: string,
+    advance: (snapshot: PostingSnapshot) => string | null,
+  ): boolean;
   saveIssuance?(
     organizationId: string,
     advance: (snapshot: PostingSnapshot) => string | null,
@@ -264,6 +274,57 @@ export class RewardFixtureJournal {
         resolveFixture,
       );
       return restored?.matchesProvince(profile.provinceId) ? restored : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Stage one verified purchase or refund privately. Only the winning save
+   * can expose it to statement readers. Never sweep siblings on delivery. */
+  async dispatchPurchase(input: unknown, fixture: PurchaseFixture): Promise<PurchaseDelivery> {
+    try {
+      const signal = purchaseDelivery.safeParse(input).data;
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!signal || !this.store.savePurchase) return null;
+      const organizationId = 'organizationId' in signal ? signal.organizationId : signal.tenantId;
+      if (!canAccessPurchaseReservation(organizationId))
+        return { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+      if (!this.#allowed(organizationId) || !moduleSelected(profile, 'parts')) return null;
+      const { provinceId } = profile;
+      if (this.store.read(organizationId) !== null) return null;
+      const histories = this.#postingHistories(organizationId, provinceId);
+      if (!histories) return null;
+      const { purchases, purchaseBytes, insurance, issuanceBytes } = histories;
+      const scope = { organizationId };
+      const store = purchases
+        ? PurchasePostingFixtureStore.restoreTenant(fixture.reversalDb, scope, purchases.checkpoint)
+        : new PurchasePostingFixtureStore(fixture.reversalDb);
+      if (!store) return null;
+      const result = await dispatchVerifiedPurchase(signal, store, fixture, this.env);
+      const current = this.env.RASTA_PROVINCE_PROFILE;
+      if (
+        !result ||
+        !this.#allowed(organizationId) ||
+        current.provinceId !== provinceId ||
+        !moduleSelected(current, 'parts') ||
+        moduleSelected(current, 'insurance') !== insurance
+      )
+        return null;
+      if ('status' in result && result.reason !== 'NO_ELIGIBLE_RULE') return result;
+
+      // A late completion can discover an offset even when it adds zero points.
+      const checkpoint = store.checkpointTenant(scope, purchases?.checkpoint);
+      if (!checkpoint || (!checkpoint.postings.length && !checkpoint.excluded?.length)) return null;
+      if (purchases && isDeepStrictEqual(purchases.checkpoint, checkpoint)) return result;
+      const record = postingRecord(provinceId, checkpoint);
+      if (Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
+      assertWorkerActive();
+      const saved = this.store.savePurchase(organizationId, (snapshot) =>
+        snapshot.purchases === purchaseBytes && (!insurance || snapshot.issuances === issuanceBytes)
+          ? record
+          : null,
+      );
+      return saved ? result : null;
     } catch {
       return null;
     }
