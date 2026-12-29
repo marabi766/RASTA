@@ -1,6 +1,7 @@
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import { Counter, registry } from '@rasta/observability';
 import request from 'supertest';
 import {
   AllExceptionsFilter,
@@ -166,6 +167,7 @@ function service(
 
 describe('asynchronous local comparisons', () => {
   const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(enabled);
+  const metricName = 'rasta_asset_insurance_quote_outcomes_total';
   const timeoutMs = 100;
   const replyMs = timeoutMs - 1;
   const asset = {
@@ -189,6 +191,20 @@ describe('asynchronous local comparisons', () => {
   const delayed = (window: InsuranceWindow): Promise<unknown> =>
     new Promise((resolve) => setTimeout(() => resolve({ window, offer }), replyMs));
 
+  async function expectOutcomes(sampleA: string, sampleB: string): Promise<void> {
+    const metric = await registry.getSingleMetric(metricName)?.get();
+    expect(metric?.type).toBe('counter');
+    expect(metric?.values).toHaveLength(2);
+    expect(metric?.values).toContainEqual({
+      labels: { slot: 'sampleA', reason: sampleA },
+      value: 1,
+    });
+    expect(metric?.values).toContainEqual({
+      labels: { slot: 'sampleB', reason: sampleB },
+      value: 1,
+    });
+  }
+
   function compare(
     quotes: InsuranceQuoteComparison,
     policyId?: string,
@@ -203,6 +219,7 @@ describe('asynchronous local comparisons', () => {
 
   beforeEach(() => {
     jest.useFakeTimers({ now: new Date('2028-02-28T12:00:00Z') });
+    registry.getSingleMetric(metricName)?.reset();
     findFirst.mockReset().mockResolvedValue(asset);
   });
   afterEach(() => {
@@ -304,6 +321,7 @@ describe('asynchronous local comparisons', () => {
       window: expectedWindow,
       offers: { sampleA: unavailable, sampleB: unavailable },
     });
+    await expectOutcomes('malformed', 'window_mismatch');
     expect(jest.getTimerCount()).toBe(0);
   });
 
@@ -320,8 +338,38 @@ describe('asynchronous local comparisons', () => {
       comparison.compareWindow({ ...expectedWindow, validTo: expectedWindow.validFrom }),
     ).rejects.toThrow('Invalid quote window');
     expect(quote).not.toHaveBeenCalled();
+    expect((await registry.getSingleMetric(metricName)?.get())?.values ?? []).toEqual([]);
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it.each(['resolve', 'reject'])(
+    'counts an overdue %s as a timeout before the timer can run',
+    async (outcome) => {
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(0);
+      const comparison = new FixtureInsuranceComparison(
+        {
+          quote: (window) => {
+            clock.mockReturnValue(timeoutMs);
+            if (outcome === 'reject') throw new Error('confidential');
+            return { window, offer };
+          },
+        },
+        { quote: (window) => ({ window, offer }) },
+        timeoutMs,
+      );
+      try {
+        await expect(comparison.compareWindow(expectedWindow)).resolves.toEqual({
+          source: 'FIXTURE',
+          window: expectedWindow,
+          offers: { sampleA: unavailable, sampleB: offer },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      await expectOutcomes('timeout', 'available');
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
 
   it('sends only frozen terms and preserves sample identities when replies arrive in reverse order', async () => {
     const request = { ...expectedWindow, assetId, organizationId: actor.organizationId };
@@ -341,6 +389,7 @@ describe('asynchronous local comparisons', () => {
       window: expectedWindow,
       offers: { sampleA: offer, sampleB: otherOffer },
     });
+    await expectOutcomes('available', 'available');
     expect(jest.getTimerCount()).toBe(0);
   });
 
@@ -383,6 +432,15 @@ describe('asynchronous local comparisons', () => {
       { window: expectedWindow, offer: { ...offer, deductibleMinor: undefined } },
     ],
     ['private metadata', { window: expectedWindow, offer, note: 'confidential' }],
+    [
+      'throwing accessor',
+      {
+        window: expectedWindow,
+        get offer(): never {
+          throw new Error('confidential');
+        },
+      },
+    ],
   ])('isolates %s alongside a delayed exact rial quote', async (_, reply) => {
     const comparison = new FixtureInsuranceComparison(
       { quote: async () => reply },
@@ -396,6 +454,7 @@ describe('asynchronous local comparisons', () => {
       window: expectedWindow,
       offers: { sampleA: unavailable, sampleB: offer },
     });
+    await expectOutcomes('malformed', 'available');
     expect(jest.getTimerCount()).toBe(0);
   });
 
@@ -441,9 +500,13 @@ describe('asynchronous local comparisons', () => {
         });
         expect(review.success).toBe(sample === 'sampleB');
       }
+      await expectOutcomes('timeout', 'available');
       finish();
       await jest.advanceTimersByTimeAsync(0);
       expect(result).toEqual(expected);
+      expect(slow).toHaveBeenCalledTimes(1);
+      expect(good).toHaveBeenCalledTimes(1);
+      await expectOutcomes('timeout', 'available');
       expect(jest.getTimerCount()).toBe(0);
     });
 
@@ -466,6 +529,69 @@ describe('asynchronous local comparisons', () => {
         window,
         offers: { sampleA: offer, sampleB: unavailable },
       });
+      await expectOutcomes('available', 'rejected');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      { reason: 'malformed', reply: undefined },
+      { reason: 'malformed', reply: { window, offer, note: 'confidential' } },
+      {
+        reason: 'window_mismatch',
+        reply: { window: policyId === undefined ? renewalWindow : expectedWindow, offer },
+      },
+    ])('isolates a $reason reply without retrying $#', async ({ reason, reply }) => {
+      const good = jest.fn(() => ({ window, offer }));
+      const invalid = jest.fn(async () => reply);
+      const quotes = new FixtureInsuranceComparison({ quote: good }, { quote: invalid }, timeoutMs);
+      await expect(compare(quotes, policyId)).resolves.toEqual({
+        source: 'FIXTURE',
+        window,
+        offers: { sampleA: offer, sampleB: unavailable },
+      });
+      expect(good).toHaveBeenCalledTimes(1);
+      expect(invalid).toHaveBeenCalledTimes(1);
+      await expectOutcomes('available', reason);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('keeps both slots read-only when the counter fails on each observation', async () => {
+      const simulate = jest.fn();
+      const lookup = jest.fn();
+      const good = jest.fn(() => ({ window, offer }));
+      const rejected = jest.fn(() => {
+        throw new Error('confidential');
+      });
+      const quotes = new InsuranceQuoteComparison(
+        'FIXTURE',
+        {
+          sampleA: { adapterId: 'offline-a', quote: good, simulate, lookup },
+          sampleB: { adapterId: 'offline-b', quote: rejected, simulate, lookup },
+        },
+        timeoutMs,
+      );
+      const counter = registry.getSingleMetric(metricName);
+      if (!(counter instanceof Counter)) throw new Error('Missing insurance quote counter');
+      const observe = jest.spyOn(counter, 'inc').mockImplementation(() => {
+        throw new Error('Observer unavailable');
+      });
+      try {
+        await expect(quotes.compareWindow(window)).resolves.toEqual({
+          source: 'FIXTURE',
+          window,
+          offers: { sampleA: offer, sampleB: unavailable },
+        });
+        expect(observe.mock.calls).toStrictEqual([
+          [{ slot: 'sampleA', reason: 'available' }],
+          [{ slot: 'sampleB', reason: 'rejected' }],
+        ]);
+      } finally {
+        observe.mockRestore();
+      }
+      expect(good).toHaveBeenCalledTimes(1);
+      expect(rejected).toHaveBeenCalledTimes(1);
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
       expect(jest.getTimerCount()).toBe(0);
     });
 
