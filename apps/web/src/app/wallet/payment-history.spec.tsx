@@ -526,6 +526,179 @@ describe('from a wallet transaction to payment evidence', () => {
     expectReadOnlyRequests();
   });
 
+  describe('direct transaction detail', () => {
+    const entry = new URL('/transactions/TXN-A', 'https://wallet.test');
+    const retryLabel = 'تلاش دوباره برای بررسی پرداخت';
+    const filters = { status: 'SETTLED', transactionType: 'WALLET_TOP_UP', cursor: 'TXN-Z' };
+
+    function retryTarget(html: string): URL {
+      const href = html.match(/href="(\/transactions\/TXN-A\?[^"]+)"/)?.[1];
+      return new URL(href?.replaceAll('&amp;', '&') ?? '', entry);
+    }
+
+    it('opens the verified credit without a return ticket and rereads the payment on arrival', async () => {
+      const html = await openPosting(entry, {
+        ctx: pageContext(session()),
+        from: 'wallet',
+        ...filters,
+        paymentTransactionId: 'TXN-OTHER',
+        paymentId: 'PAY-OTHER',
+        returnTo: 'https://other.test',
+      });
+      const target = historyTarget(html, linkLabel);
+      expect(target).toEqual({ ...fromTransaction(), ...filters });
+      expect(html).toContain('تسویه‌شده');
+      expect(html).toContain('ثبت افزایش موجودی در دفتر کل به‌تنهایی');
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toContain(reversalPosted);
+      expect(html).not.toMatch(/private-reference|private-actor|PAY-OTHER|TXN-OTHER|other\.test/);
+      expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+
+      items = [reversed];
+      detailResponse = () => Response.json(reversed);
+      const reviewed = await render(target);
+      expect(reviewed).toContain(creditPosted);
+      expect(reviewed).toContain(reversalPosted);
+      expect(detailReads()).toHaveLength(2);
+      expectReadOnlyRequests();
+    });
+
+    it.each([
+      { sourceType: null, sourceReference: null },
+      { organizationId: 'ORG-B' },
+      { commissionAmountMinor: '1' },
+      { status: 'PENDING', settledAt: null },
+    ])('avoids wallet reads for ineligible entries %j', async (patch) => {
+      const actor = session('ORG-A', ['SYSTEM_ADMIN']);
+      jest.mocked(currentSession).mockResolvedValue(actor);
+      transactionResponse = () => Response.json({ ...topUp, ...patch });
+      const html = await openPosting(entry);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(retryLabel);
+      expect(requests.map(({ url }) => url.pathname)).toEqual(['/v1/transactions/TXN-A']);
+      expectReadOnlyRequests(requests, actor);
+    });
+
+    it.each([
+      { organizationId: 'ORG-B' },
+      { walletId: 'WLT-B' },
+      { transactionId: 'TXN-B' },
+      { amountMinor: '9007199254740992' },
+      { capturedAt: '2026-10-10T09:00:00.000001Z' },
+    ])('withholds review for conflicting owner evidence %j', async (patch) => {
+      detailResponse = () => Response.json({ ...payment, ...patch });
+      const html = await openPosting(entry);
+      expect(detailReads()).toHaveLength(1);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(retryLabel);
+      expect(html).not.toMatch(/private-reference|ORG-B|WLT-B|TXN-B|paymentTransactionId/);
+      expectReadOnlyRequests();
+    });
+
+    it.each([
+      { rows: [] },
+      { rows: [topUp, { ...topUp, id: 'TXN-OTHER' }] },
+      {
+        rows: [
+          { ...topUp, grossAmountMinor: '9007199254740992', netAmountMinor: '9007199254740992' },
+        ],
+      },
+    ])('requires one matching posting on the scoped wallet page (case %#)', async ({ rows }) => {
+      transactionItems = rows;
+      const html = await openPosting(entry);
+      expect(detailReads()).toEqual([]);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(retryLabel);
+    });
+
+    it.each([401, 403, 404])(
+      'does not offer a payment or retry for a %s lookup',
+      async (status) => {
+        detailResponse = () => new Response(null, { status });
+        const html = await openPosting(entry);
+        expect(detailReads()).toHaveLength(1);
+        expect(html).not.toContain(linkLabel);
+        expect(html).not.toContain(retryLabel);
+      },
+    );
+
+    it('does not read payment evidence for an operator', async () => {
+      jest.mocked(currentSession).mockResolvedValue(session('ORG-A', ['OPERATOR']));
+      const html = await openPosting(entry);
+      expect(historySearches()).toEqual([]);
+      expect(detailReads()).toEqual([]);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(retryLabel);
+    });
+
+    it('keeps only scoped wallet filters on retry and rejects it after an organization switch', async () => {
+      historyResponse = unavailable;
+      const html = await openPosting(entry, {
+        ctx: pageContext(session()),
+        from: 'wallet',
+        ...filters,
+        paymentId: 'PAY-OTHER',
+        paymentRefresh: 'true',
+      });
+      expect(html).toContain(retryLabel);
+      expect(html).not.toContain(linkLabel);
+      const retry = retryTarget(html);
+      expect(Object.fromEntries(retry.searchParams)).toEqual({
+        ctx: pageContext(session()),
+        from: 'wallet',
+        ...filters,
+      });
+      const beforeSwitch = requests.length;
+      jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+      const stale = await openPosting(retry);
+      expect(stale).not.toContain(linkLabel);
+      expect(stale).not.toContain(retryLabel);
+      expect(requests).toHaveLength(beforeSwitch);
+    });
+
+    it('withholds the review if the original credit cannot be rechecked', async () => {
+      transactionResponse = () => (creditReads().length > 1 ? unavailable() : Response.json(topUp));
+      const html = await openPosting(entry);
+      expect(creditReads()).toHaveLength(2);
+      expect(html).toContain(retryLabel);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(creditPosted);
+      expectReadOnlyRequests();
+    });
+
+    it('does not turn a rejected payment return into a direct review', async () => {
+      const html = await openPosting(entry, {
+        ctx: pageContext(session()),
+        from: 'wallet',
+        paymentReturn: 'invalid',
+      });
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(retryLabel);
+      expect(requests.map(({ url }) => url.pathname)).toEqual(['/v1/transactions/TXN-A']);
+    });
+
+    it('retains the posted entry and retries an unavailable lookup from its scoped URL', async () => {
+      detailResponse = unavailable;
+      const html = await openPosting(entry);
+      expect(html).toContain('تسویه‌شده');
+      expect(html).toContain(retryLabel);
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toMatch(/PRIVATE_CODE|private-reference|paymentTransactionId/);
+      const retry = retryTarget(html);
+      expect(Object.fromEntries(retry.searchParams)).toEqual({
+        ctx: pageContext(session()),
+        from: 'transaction',
+        paymentRefresh: 'true',
+      });
+      detailResponse = () => Response.json(payment);
+      const recovered = await openPosting(retry);
+      expect(historyTarget(recovered, linkLabel)).toEqual(fromTransaction());
+      expect(recovered).not.toContain(retryLabel);
+      expect(detailReads()).toHaveLength(2);
+      expectReadOnlyRequests();
+    });
+  });
+
   it('opens only the exact credit, keeps the scoped transaction filters and rechecks on refresh', async () => {
     const query = {
       status: 'SETTLED',
