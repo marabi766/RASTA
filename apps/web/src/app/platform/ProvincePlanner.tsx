@@ -764,6 +764,11 @@ export function ProvincePlanner({
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
   const canEditPrerequisites = !pending && !confirmation;
   const canComplete = completion?.valid && canEditPrerequisites;
+  const canRepairRemoval = removal && pendingRow && !confirmation && completion?.valid;
+  const unavailableChains =
+    removal && !valid && !completion?.valid
+      ? rows.filter(({ item, missingForRow }) => proposed.has(item.id) && missingForRow === null)
+      : [];
   // Reset must save the checked draft, never an unconfirmed preview.
   const draftChanged = pending ? selectionChanges(options, active, selected).changed : changed;
   const moduleUndo =
@@ -1291,6 +1296,15 @@ export function ProvincePlanner({
                       >
                         انصراف
                       </Button>
+                      {canRepairRemoval && (
+                        <Button
+                          type="button"
+                          tone="secondary"
+                          onClick={() => completePrerequisites(missing)}
+                        >
+                          افزودن این پیش‌نیازها به پیش‌نویس
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         disabled={!canConfirm}
@@ -1314,7 +1328,33 @@ export function ProvincePlanner({
                           <li key={item.id}>{item.label}</li>
                         ))}
                       </ul>
-                      {!valid && <p>برای تأیید حذف، ابتدا انتخاب‌های خود را اصلاح کنید.</p>}
+                      {missing.length > 0 && (
+                        <>
+                          <p className="mt-2 font-medium">
+                            این پیش‌نیازها برای ماژول‌های باقی‌مانده انتخاب نشده‌اند.
+                          </p>
+                          <PrerequisiteList
+                            options={options}
+                            selected={plan.closure}
+                            missing={missing}
+                            renderModule={(item) => (
+                              <PlannerLink targetId={panelId + '-' + item.id}>
+                                {item.label}
+                              </PlannerLink>
+                            )}
+                          />
+                        </>
+                      )}
+                      {unavailableChains.map(({ item }) => (
+                        <p key={item.id}>فهرست پیش‌نیازهای «{item.label}» ناقص است.</p>
+                      ))}
+                      {!proposed.size && <p>با این حذف، پیش‌نویس خالی می‌شود.</p>}
+                      {canRepairRemoval && (
+                        <p>
+                          با افزودن پیش‌نیازها چیزی حذف نمی‌شود. برای ادامهٔ حذف، دوباره علامت «
+                          {pendingRow.item.label}» را بردارید.
+                        </p>
+                      )}
                     </>
                   ) : prerequisites?.length ? (
                     <>

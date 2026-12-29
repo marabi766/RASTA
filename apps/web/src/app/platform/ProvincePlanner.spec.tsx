@@ -94,6 +94,7 @@ function restoreReset(): void {
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
 const confirmRemoval = (): HTMLElement =>
   screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
+const repairRemovalName = 'افزودن این پیش‌نیازها به پیش‌نویس';
 function pick(...files: File[]): void {
   fireEvent.change(picker(), { target: { files } });
 }
@@ -419,6 +420,7 @@ it('blocks empty and incomplete removals and drops the pending choice on edit or
   boot(['procurement', 'rfq']);
   toggle('تجمیع تقاضاها');
   expect(screen.getByRole('status')).toHaveTextContent('دست‌کم یک ماژول');
+  expect(screen.queryByRole('button', { name: repairRemovalName })).toBeNull();
   expect(confirmRemoval()).toBeDisabled();
   fireEvent.click(confirmRemoval());
   expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
@@ -436,6 +438,95 @@ it('blocks empty and incomplete removals and drops the pending choice on edit or
   expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' })).not.toBeChecked();
   expect(getPlan()).toBeNull();
+});
+
+it('links the remaining returns conflicts and lets the user cancel or undo a draft-only repair', async () => {
+  const { container } = boot(['procurement', 'rfq']);
+  await expectLocalOnly(async () => {
+    const demands = 'تجمیع تقاضاها';
+    const rfq = 'استعلام محرمانهٔ قیمت';
+    const returns = 'حمل مرجوعی قطعات';
+    toggle(returns);
+    fireEvent.click(within(completion()).getByRole('button', { name: 'انصراف' }));
+    toggle(demands);
+    const warning = within(screen.getByRole('alert'));
+    expect(warning.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      rfq,
+      'سفارش مستقیم قطعات برای حمل مرجوعی قطعات',
+      'مدیریت موجودی انبار برای حمل مرجوعی قطعات',
+    ]);
+    expect(warning.getByText(/دوباره علامت/)).toHaveTextContent('«تجمیع تقاضاها»');
+    expect(confirmRemoval()).toBeDisabled();
+    for (const name of ['سفارش مستقیم قطعات', 'مدیریت موجودی انبار']) {
+      fireEvent.click(warning.getByRole('link', { name }));
+      expect(screen.getByRole('checkbox', { name })).toHaveFocus();
+    }
+    expect(checkedModules()).toEqual([demands, rfq, returns]);
+    expect(getPlan()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(warning.getByRole('button', { name: 'انصراف' }));
+    expect(screen.getByRole('checkbox', { name: demands })).toHaveFocus();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(checkedModules()).toEqual([demands, rfq, returns]);
+    expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+    expect(getPlan()).toBeNull();
+
+    toggle(demands);
+    fireEvent.click(screen.getByRole('button', { name: repairRemovalName }));
+    expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(undoRemoval()).toBeNull();
+    expect(JSON.parse(download())).toMatchObject({
+      modules: ['inventory', 'parts', 'procurement', 'return-shipments', 'rfq'],
+    });
+    fireEvent.click(screen.getByRole('button', { name: undoCompletionName }));
+    expect(checkedModules()).toEqual([demands, rfq, returns]);
+    expect(getPlan()).toBeNull();
+  });
+});
+
+it('repairs only surviving RFQ prerequisites and requires fresh confirmation before removing returns', () => {
+  boot(['parts']);
+  const parts = 'سفارش مستقیم قطعات';
+  const rfq = 'استعلام محرمانهٔ قیمت';
+  const returns = 'حمل مرجوعی قطعات';
+  toggle(returns);
+  toggle(rfq);
+  toggle(parts);
+  const warning = within(screen.getByRole('alert'));
+  expect(warning.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    returns,
+    rfqPrerequisite,
+  ]);
+  expect(confirmRemoval()).toBeDisabled();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(warning.getByRole('button', { name: repairRemovalName }));
+  const repaired = [parts, 'تجمیع تقاضاها', rfq, returns];
+  expect(checkedModules()).toEqual(repaired);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('status')).toHaveTextContent('مدیریت موجودی انبار');
+  expect(getPlan()).toBeNull();
+
+  toggle(parts);
+  expect(confirmRemoval()).toBeEnabled();
+  expect(screen.queryByRole('button', { name: repairRemovalName })).toBeNull();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'انصراف' }));
+  expect(checkedModules()).toEqual(repaired);
+  expect(screen.getByRole('button', { name: undoCompletionName })).toBeEnabled();
+  expect(getPlan()).toBeNull();
+  toggle(parts);
+  fireEvent.click(confirmRemoval());
+  expect(JSON.parse(download())).toMatchObject({ modules: ['procurement', 'rfq'] });
+  restoreRemoval();
+  expect(checkedModules()).toEqual(repaired);
+  expect(screen.queryByRole('button', { name: undoCompletionName })).toBeNull();
+  expect(getPlan()).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+  expect(screen.getByText(parts).closest('li')).not.toHaveTextContent('غیرفعال');
+  for (const name of ['تجمیع تقاضاها', rfq, returns]) {
+    expect(screen.getByText(name).closest('li')).toHaveTextContent('غیرفعال');
+  }
 });
 
 it('discards a pending removal and resets drafts across deployments', () => {
@@ -2429,6 +2520,13 @@ it('fails closed if a required module is missing from the available options', as
   confirmAdditions();
   expect(checkedModules()).toEqual(['بیمه', 'سفارش مستقیم قطعات', 'وابسته']);
   expect(screen.queryByRole('region', { name: completionTitle })).toBeNull();
+  expect(getPlan()).toBeNull();
+
+  toggle('مجزا');
+  toggle('سفارش مستقیم قطعات');
+  expect(screen.getByRole('alert')).toHaveTextContent('فهرست پیش‌نیازهای «وابسته» ناقص است.');
+  expect(screen.queryByRole('button', { name: repairRemovalName })).toBeNull();
+  expect(confirmRemoval()).toBeDisabled();
   expect(getPlan()).toBeNull();
 });
 
