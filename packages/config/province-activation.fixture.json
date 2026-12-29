@@ -1,0 +1,18 @@
+{
+  "source": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["parts", "procurement", "rfq"]
+  },
+  "withoutRfq": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["parts", "procurement"]
+  },
+  "withoutParts": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["procurement", "rfq"]
+  },
+  "partsOnly": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["parts"]
+  }
+}
