@@ -80,6 +80,7 @@ function submission(ownershipBinding: string, renewalPolicyId = selected.id) {
 
 describe('insurance renewal through the portal and asset HTTP API', () => {
   let app: INestApplication;
+  let repository: AssetRepository;
   let insurance: ReturnType<typeof createInsuranceService>;
   let attempts: ReturnType<typeof attemptDelegate>;
   let sampleA: Adapter;
@@ -94,6 +95,19 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
   function transferAwayAndBack(): void {
     // The policy stays with the asset. Only the ownership history changes.
     transfers.push({ id: 'private-outbound' }, { id: 'private-return' });
+  }
+
+  async function startApp(): Promise<void> {
+    insurance = createInsuranceService(
+      repository,
+      new AssetService(repository),
+      { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
+      undefined,
+      undefined,
+      undefined,
+      { sampleA, sampleB },
+    );
+    app = await createInsurancePortalApp(repository, insurance);
   }
 
   beforeEach(async () => {
@@ -113,7 +127,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       status: 'ACTIVE',
       deletedAt: null,
     });
-    const repository = {
+    repository = {
       findById: (id: string) => (id === assetId ? asset() : null),
       client: {
         insurancePolicy: {
@@ -145,16 +159,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
         idempotencyKey: attempts,
       },
     } as unknown as AssetRepository;
-    insurance = createInsuranceService(
-      repository,
-      new AssetService(repository),
-      { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
-      undefined,
-      undefined,
-      undefined,
-      { sampleA, sampleB },
-    );
-    app = await createInsurancePortalApp(repository, insurance);
+    await startApp();
     connectInsurancePortal(session, assetId, () => app, {
       renewalPolicyIds: [selected.id, sibling.id],
       beforePost: async () => {
@@ -729,6 +734,46 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       ],
     });
     expectDispatches(1);
+  });
+
+  it('recovers the exact adapter renewal after restart, repricing and rollover', async () => {
+    const original = {
+      ...offer,
+      premiumMinor: '9223372036854775807',
+      deductibleMinor: '9007199254740993',
+    };
+    sampleB.quote.mockResolvedValue({ window, offer: original });
+    const { confirmation, recoveryReference, binding } = await review(selected.id, original);
+    const expected = { ...simulated, offer: original };
+    await expect(confirm(confirmation)).resolves.toEqual(expected);
+    const { reference } = signedReceiptSchema.parse(replies[0]);
+    expectDispatches(1);
+
+    await app.close();
+    sampleB = adapter(sampleB.adapterId, {
+      ...offer,
+      premiumMinor: '9223372036854775806',
+      deductibleMinor: '9007199254740992',
+    });
+    await startApp();
+    const recover = (id = selected.id) => portal.recoverInsuranceRenewal(session, assetId, id);
+    await expect(recover(sibling.id)).resolves.toEqual({ kind: 'UNVERIFIED' });
+    await expect(recover()).resolves.toEqual(expected);
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(status(recoveryReference)).resolves.toEqual(expected);
+    await expect(recover()).resolves.toEqual(expected);
+    expect(replies.at(-1)).toMatchObject({
+      status: 'RECOVERED',
+      reference,
+      selection: { kind: 'REVIEWED', ...terms, offer: original },
+      ownershipBinding: binding,
+    });
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    transferAwayAndBack();
+    await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
   });
 
   it('requires a new review for a one-rial increase beyond safe integer precision', async () => {

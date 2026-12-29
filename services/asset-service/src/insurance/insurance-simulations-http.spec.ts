@@ -1013,6 +1013,86 @@ describe('POST insurance-simulations', () => {
 
       const pair = () => ({ sampleA: offline('sampleA'), sampleB: offline('sampleB') });
 
+      it.each(['timed out', 'interrupted'])(
+        'authenticates custom terms after renewal dispatch was %s',
+        async (completion) => {
+          const quotes = pair();
+          const { sampleA, sampleB } = quotes;
+          const offer = {
+            ...offers.sampleA,
+            premiumMinor: '1300003100009',
+            deductibleMinor: '90003700001',
+          };
+          sampleA.quote.mockImplementation(async (terms) => ({ window: terms, offer }));
+          await restart(service(enabled, undefined, { quotes }));
+          const body = await review();
+          const unknown = { status: 'UNVERIFIED' };
+          if (completion === 'interrupted') {
+            jest.mocked(attempts.updateMany).mockRejectedValueOnce(new Error('Lost completion'));
+            await submit().send(body).expect(500);
+          } else {
+            await submit().send(body).expect(200, unknown);
+          }
+          await restart(service(enabled, undefined, { quotes }));
+          sampleA.quote.mockClear().mockImplementation(async (terms) => ({
+            window: terms,
+            offer: offers.sampleA,
+          }));
+          await recover().set('test-role', 'DRIVER').send(recovery).expect(403);
+          await recover().set('test-org', 'org-b').send(recovery).expect(404);
+          await recover().set('test-user', 'another').send(recovery).expect(200, unknown);
+          const status = { ...body, operation: 'RENEWAL_STATUS' };
+          await submit()
+            .send({ ...status, selection: { ...body.selection, offer: offers.sampleA } })
+            .expect(409);
+          const [claim] = await attempts.findMany({
+            where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
+            take: 1,
+          });
+          expectNotDisclosed(claim, [
+            body.ownershipBinding,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]);
+          const parts = claim!.claimToken.split('.');
+          expect(parts[0]).toBe('v3');
+          parts[2] = (parts[2]!.startsWith('A') ? 'B' : 'A') + parts[2]!.slice(1);
+          const altered = { ...claim!, claimToken: parts.join('.') };
+          jest.mocked(attempts.findMany).mockResolvedValueOnce([altered]);
+          await recover().send(recovery).expect(200, unknown);
+          jest.mocked(attempts.findFirst).mockResolvedValueOnce(altered);
+          const error = await submit().send(status).expect(500);
+          expectNotDisclosed(error.body, [
+            altered.claimToken,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]);
+          expect(sampleA.lookup).not.toHaveBeenCalled();
+
+          const nonce = randomUUID();
+          const result = await recover(nonce).send(recovery).expect(200);
+          expect(result.body).toMatchObject({
+            status: 'RECOVERED',
+            reference: `SIM-${sampleA.reference}`,
+            selection: body.selection,
+            ownershipBinding: body.ownershipBinding,
+            receiptProof: expect.any(String),
+          });
+          await recover(nonce).send(recovery).expect(200, result.body);
+          expect(sampleA.quote).not.toHaveBeenCalled();
+          expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+          expect(sampleA.lookup.mock.calls).toEqual(sampleA.simulate.mock.calls);
+          expect(sampleB.simulate).not.toHaveBeenCalled();
+          expect(sampleB.lookup).not.toHaveBeenCalled();
+          expect(attempts.createMany).toHaveBeenCalledTimes(1);
+          expectNotDisclosed(audit.mock.calls, [
+            claim!.claimToken,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]);
+        },
+      );
+
       it('keeps an acknowledged receipt readable after expiry with the same provider IDs', async () => {
         const sampleA = offline('sampleA', 'renewal-sampleA', 'ACKNOWLEDGE');
         const sampleB = offline('sampleB');

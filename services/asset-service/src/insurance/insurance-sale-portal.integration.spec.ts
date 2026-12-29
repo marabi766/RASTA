@@ -725,20 +725,38 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(sampleA.simulate).not.toHaveBeenCalled();
   });
 
-  // Only the encrypted reference carries nonstandard amounts. Key-only recovery
-  // must reconstruct the exact fixture terms from the recorded attempt.
   it.each([
     { price: 'fixture', selected: offer, recovery: simulated },
     {
       price: 'custom',
       selected: highPremium,
+      recovery: { ...simulated, offer: highPremium },
+    },
+    {
+      price: 'legacy custom',
+      selected: highPremium,
+      legacy: true,
       recovery: { kind: 'UNVERIFIED' },
     },
   ])(
     'withholds a bad proof and checks the original $price price after rollover without redispatch',
-    async ({ selected, recovery }) => {
+    async ({ selected, recovery, legacy }) => {
       sampleB.quote.mockImplementation(async (window) => ({ window, offer: selected }));
       const { confirmation, recoveryReference, recoveryKey } = await review(selected);
+      if (legacy) {
+        // Write a genuine v2 claim. Only the encrypted reference carried custom
+        // amounts before the store started preserving them on the claim.
+        const { claim } = NewSaleAttemptStore.prototype;
+        jest.spyOn(NewSaleAttemptStore.prototype, 'claim').mockImplementationOnce(function (
+          this: NewSaleAttemptStore,
+          request,
+          createdAt,
+        ) {
+          if (!('recheckNewSale' in request)) throw new Error('Expected a new sale');
+          const { key, requestHash, recoveryTag, recheckNewSale } = request;
+          return claim.call(this, { key, requestHash, recoveryTag, recheckNewSale }, createdAt);
+        });
+      }
       corruptProof = 'receiptProof';
       await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
       const reads = bindings.length;
