@@ -1183,10 +1183,16 @@ export class PurchasePostingFixtureStore {
   }
 
   private rememberExclusion(row: ExcludedCheckpoint): void {
-    const { organizationId, userId, orderId } = row.purchase;
+    const { organizationId, userId, orderId, settlementId } = row.purchase;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
     if (!order || order.posted || order.userId !== userId || order.outcomePosition !== undefined)
       throw new Error('Invalid purchase exclusion');
+    // Rebuild the same suppression on restore. A stale SETTLED projection
+    // cannot undo a verified reversal, and a missing posting still needs recovery.
+    if (row.status === 'REVERSED_BEFORE_AWARD') {
+      const key = settlementKey(organizationId, orderId, settlementId);
+      if (!this.reversedSettlements.has(key)) this.reversedSettlements.set(key, 'BEFORE_AWARD');
+    }
     // A standalone reversal check has no verified settlement claim. Only
     // index a non-award once we can also preserve its place across restart.
     order.outcomePosition = this.appendOutcome(buyerKey(organizationId, userId), orderId);
