@@ -1,8 +1,18 @@
 'use client';
 
 import { Label } from '@radix-ui/react-label';
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useTransition,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { toJalaliInput } from '@/lib/format/jalali-input';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { OrderRuleEdit, OrderRuleEditReview } from '@/server/rewards-rules';
 import { Button, controlClassName, JalaliDateInput } from '@/ui';
@@ -11,9 +21,13 @@ import { instant } from './ruleInstant';
 
 type Props = { csrf: string; draft: OrderRuleEdit; ended: boolean };
 type Review = Extract<OrderRuleEditReview, { kind: 'READY' }>;
+// Missing fields follow the fresh draft. An empty label or a null end is an explicit removal.
+type Changes = { label?: string; validTo?: string | null };
+type Opened = Pick<Props, 'draft' | 'ended'> & { changes: Changes };
 type State =
   | { kind: 'RESTORING' | 'IDLE' }
   | { kind: 'EDIT'; error?: string }
+  | { kind: 'STALE'; changes: Changes }
   | { kind: 'REVIEW' | 'RETRY'; review: Review; error?: string }
   | { kind: 'CLOSED'; error: string }
   | { kind: 'SAVED'; values: Review['after'] };
@@ -29,6 +43,8 @@ const errors = {
 };
 const unresolved = 'نتیجهٔ ویرایش مشخص نیست. پیش از هر ویرایش دیگری فهرست قواعد را بررسی کنید.';
 const storageError = 'نگهداری یا بازیابی درخواست در این زبانه ممکن نشد. فهرست قواعد را بررسی کنید.';
+const checkboxClassName =
+  'size-5 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
 
 function reference(csrf: string, binding: string): FormData {
   const form = new FormData();
@@ -43,6 +59,19 @@ function discard(key: string, token: string): void {
   } catch {
     // A surviving envelope can only recover the original key within its signed window.
   }
+}
+
+function unsentChanges(form: FormData, base: OrderRuleEdit): Changes {
+  const changes: Changes = {};
+  const label = form.get('label');
+  const original = base.label ?? '';
+  if (typeof label === 'string' && label !== original && label.trim() !== original)
+    changes.label = label;
+  const mode = form.get('endMode');
+  const end = form.get('validTo');
+  if (mode === 'SET' && typeof end === 'string') changes.validTo = end;
+  if (mode === 'CLEAR') changes.validTo = null;
+  return changes;
 }
 
 function Values({ title, values }: { title: string; values: Review['before'] }): ReactElement {
@@ -61,11 +90,100 @@ function Values({ title, values }: { title: string; values: Review['before'] }):
   );
 }
 
-export function OrderRuleEditForm(props: Props): ReactElement {
+function Comparison({
+  base,
+  fresh,
+  ended,
+  changes,
+  onContinue,
+}: {
+  base: OrderRuleEdit;
+  fresh: OrderRuleEdit;
+  ended: boolean;
+  changes: Changes;
+  onContinue: (selected: Changes) => void;
+}): ReactElement {
+  // Overlapping edits need a new choice for each revision.
   const id = useId();
+  const [keepLabel, setKeepLabel] = useState(
+    changes.label !== undefined && fresh.label === base.label,
+  );
+  const alreadyCleared = changes.validTo === null && fresh.validTo === null;
+  const canKeepEnd = !ended && !alreadyCleared;
+  const [keepEnd, setKeepEnd] = useState(
+    changes.validTo !== undefined && fresh.validTo === base.validTo,
+  );
+  const selected: Changes = {};
+  if (keepLabel && changes.label !== undefined) selected.label = changes.label;
+  if (canKeepEnd && keepEnd && changes.validTo !== undefined) selected.validTo = changes.validTo;
+  return (
+    <>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Values title="نسخهٔ آغاز ویرایش" values={base} />
+        <Values title="نسخهٔ تازه" values={fresh} />
+      </div>
+      <fieldset className="space-y-2">
+        <legend className="font-bold">تغییرات ارسال‌نشدهٔ شما</legend>
+        <p>
+          برای موارد انتخاب‌نشده، مقدار نسخهٔ تازه حفظ می‌شود. پیش از ذخیره دوباره بازبینی کنید.
+        </p>
+        {changes.label !== undefined && (
+          <Label className="flex min-h-11 cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              aria-labelledby={id + '-my-label'}
+              className={checkboxClassName}
+              checked={keepLabel}
+              onChange={(event) => setKeepLabel(event.target.checked)}
+            />
+            <span id={id + '-my-label'} className="min-w-0 break-words">
+              حفظ عنوان من <bdi>{changes.label.trim() || 'بدون عنوان'}</bdi>
+            </span>
+          </Label>
+        )}
+        {changes.validTo !== undefined && (
+          <Label className="flex min-h-11 cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              aria-labelledby={id + '-my-end'}
+              className={checkboxClassName}
+              disabled={!canKeepEnd}
+              checked={canKeepEnd && keepEnd}
+              onChange={(event) => setKeepEnd(event.target.checked)}
+            />
+            <span id={id + '-my-end'}>
+              حفظ تغییر پایان اعتبار من به وقت تهران{' '}
+              {changes.validTo === null ? (
+                'حذف تاریخ پایان'
+              ) : (
+                <bdi dir="ltr">{toJalaliInput(changes.validTo)}</bdi>
+              )}
+            </span>
+          </Label>
+        )}
+        {alreadyCleared && <p>تاریخ پایان در نسخهٔ تازه حذف شده است.</p>}
+        {ended && <p>اعتبار پیش‌نویس پایان یافته است. فقط عنوان را می‌توانید تغییر دهید.</p>}
+        <Button type="button" onClick={() => onContinue(selected)}>
+          {selected.label !== undefined || selected.validTo !== undefined
+            ? 'حفظ انتخاب‌ها و ادامهٔ ویرایش'
+            : 'ادامه با نسخهٔ تازه'}
+        </Button>
+      </fieldset>
+    </>
+  );
+}
+
+export function OrderRuleEditForm(props: Props): ReactElement {
+  return <Editor key={props.draft.binding} {...props} />;
+}
+
+function Editor(props: Props): ReactElement {
+  const id = useId();
+  const router = useRouter();
+  const [refreshing, startRefresh] = useTransition();
   const { csrf } = props;
   // Sibling saves can refresh the list. Only pin the revision and key once editing starts.
-  const [opened, setOpened] = useState<Pick<Props, 'draft' | 'ended'> | null>(null);
+  const [opened, setOpened] = useState<Opened | null>(null);
   const { draft: base, ended } = opened ?? props;
   const [state, setState] = useState<State>({ kind: 'RESTORING' });
   const [endMode, setEndMode] = useState('KEEP');
@@ -99,17 +217,49 @@ export function OrderRuleEditForm(props: Props): ReactElement {
     };
   }, [binding, csrf, storageKey]);
 
+  function canEdit(): boolean {
+    try {
+      if (sessionStorage.getItem(storageKey) === null) return true;
+      setState({ kind: 'CLOSED', error: unresolved });
+    } catch {
+      setState({ kind: 'CLOSED', error: storageError });
+    }
+    return false;
+  }
+
+  function openEditor(changes: Changes): void {
+    if (!canEdit()) return;
+    setOpened({ draft: props.draft, ended: props.ended, changes });
+    setEndMode(changes.validTo === undefined ? 'KEEP' : changes.validTo === null ? 'CLEAR' : 'SET');
+    setState({ kind: 'EDIT' });
+  }
+
+  function cancel(): void {
+    setOpened(null);
+    setEndMode('KEEP');
+    setState({ kind: 'IDLE' });
+  }
+
+  function refreshDraft(): void {
+    startRefresh(() => router.refresh());
+  }
+
   async function reviewDraft(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (sending.current || state.kind !== 'EDIT') return;
+    if (sending.current || state.kind !== 'EDIT' || !canEdit()) return;
     sending.current = true;
     setBusy(true);
     try {
-      const review = await submitOrderRuleEditReview(new FormData(event.currentTarget), null);
+      const form = new FormData(event.currentTarget);
+      const review = await submitOrderRuleEditReview(form, null);
       if (review.kind === 'READY') setState({ kind: 'REVIEW', review });
       else if ('reason' in review)
         setState({ kind: 'CLOSED', error: SESSION_REFUSAL_MESSAGES[review.reason] });
-      else if (review.kind === 'INVALID' || review.kind === 'UNAVAILABLE')
+      else if (review.kind === 'STALE') {
+        if (!canEdit()) return;
+        setState({ kind: 'STALE', changes: unsentChanges(form, base) });
+        refreshDraft();
+      } else if (review.kind === 'INVALID' || review.kind === 'UNAVAILABLE')
         setState({ kind: 'EDIT', error: errors[review.kind] });
       else setState({ kind: 'CLOSED', error: errors[review.kind] });
     } catch {
@@ -168,7 +318,7 @@ export function OrderRuleEditForm(props: Props): ReactElement {
 
   const editing = state.kind === 'EDIT';
   return (
-    <div dir="rtl" className="space-y-3 border-t border-border pt-3" aria-busy={busy}>
+    <div dir="rtl" className="space-y-3 border-t border-border pt-3" aria-busy={busy || refreshing}>
       {(state.kind === 'RESTORING' || state.kind === 'IDLE') && (
         <div className="flex flex-wrap items-center gap-3">
           <span className="break-words">
@@ -178,16 +328,13 @@ export function OrderRuleEditForm(props: Props): ReactElement {
             type="button"
             tone="quiet"
             disabled={state.kind === 'RESTORING'}
-            onClick={() => {
-              setOpened({ draft: props.draft, ended: props.ended });
-              setState({ kind: 'EDIT' });
-            }}
+            onClick={() => openEditor({})}
           >
             ویرایش پیش‌نویس خرید
           </Button>
         </div>
       )}
-      <form key={base.revision} method="post" hidden={!editing} onSubmit={reviewDraft}>
+      <form key={opened?.draft.revision} method="post" hidden={!editing} onSubmit={reviewDraft}>
         <fieldset disabled={busy || !editing} className="space-y-3">
           <legend className="font-bold">ویرایش پیش‌نویس غیرفعال خرید</legend>
           <input type="hidden" name={CSRF_FIELD} value={csrf} />
@@ -205,7 +352,7 @@ export function OrderRuleEditForm(props: Props): ReactElement {
                 aria-labelledby={id + '-label-text'}
                 name="label"
                 dir="auto"
-                defaultValue={base.label ?? ''}
+                defaultValue={opened?.changes.label ?? base.label ?? ''}
                 maxLength={200}
                 className={controlClassName}
               />
@@ -238,6 +385,7 @@ export function OrderRuleEditForm(props: Props): ReactElement {
                   id={id + '-end'}
                   name="validTo"
                   type="datetime-local"
+                  defaultValue={opened?.changes.validTo ?? ''}
                   step={1}
                   required
                   dir="ltr"
@@ -249,21 +397,37 @@ export function OrderRuleEditForm(props: Props): ReactElement {
           {editing && state.error && <p role="alert">{state.error}</p>}
           <div className="flex flex-wrap gap-2">
             <Button type="submit">بازبینی ویرایش</Button>
-            <Button
-              type="button"
-              tone="quiet"
-              onClick={(event) => {
-                event.currentTarget.form?.reset();
-                setEndMode('KEEP');
-                setOpened(null);
-                setState({ kind: 'IDLE' });
-              }}
-            >
+            <Button type="button" tone="quiet" onClick={cancel}>
               انصراف
             </Button>
           </div>
         </fieldset>
       </form>
+      {state.kind === 'STALE' && (
+        <>
+          <p role="alert">{errors.STALE}</p>
+          {refreshing ? (
+            <p role="status">در حال دریافت نسخهٔ تازه…</p>
+          ) : props.draft.revision !== base.revision &&
+            props.draft.submission.id !== base.submission.id ? (
+            <Comparison
+              key={props.draft.revision}
+              base={base}
+              fresh={props.draft}
+              ended={props.ended}
+              changes={state.changes}
+              onContinue={openEditor}
+            />
+          ) : (
+            <Button type="button" onClick={refreshDraft}>
+              دریافت دوبارهٔ نسخهٔ تازه
+            </Button>
+          )}
+          <Button type="button" tone="quiet" onClick={cancel}>
+            انصراف
+          </Button>
+        </>
+      )}
       {(state.kind === 'REVIEW' || state.kind === 'RETRY') && (
         <>
           <h4 className="font-bold">بازبینی ویرایش پیش‌نویس خرید</h4>
