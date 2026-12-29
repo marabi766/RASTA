@@ -374,7 +374,15 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
           createdBy: 'creator-' + i,
         }));
         return [
-          { organizationId, id: policyId, assetId, ownershipGeneration, premiumMinor: amountMinor },
+          {
+            organizationId,
+            id: policyId,
+            assetId,
+            ownershipGeneration,
+            premiumMinor: amountMinor,
+            validFrom: '2026-01-01T00:00:00.000Z',
+            validTo: '2027-01-01T00:00:00.000Z',
+          },
           { organizationId, id: claimId, assetId, policyId, claimedAmountMinor: amountMinor },
           documents,
           { organizationId, id: assetId, ownershipGeneration, name: 'machine-' + i },
@@ -461,12 +469,22 @@ function inSequence(start, end) {
   return nonempty(start) && nonempty(end) && Date.parse(start) <= Date.parse(end);
 }
 
+/** @param {unknown} start @param {unknown} end @returns {boolean} */
+function validPolicyPeriod(start, end) {
+  if (typeof start !== 'string' || typeof end !== 'string') return false;
+  const from = new Date(start);
+  const to = new Date(end);
+  // Match the policy owner's UTC serialization. Parsing alone can roll an impossible date forward.
+  return from < to && from.toISOString() === start && to.toISOString() === end;
+}
+
 /** @param {string} org @param {unknown[]} tables @returns {string[]} */
 function insuranceEvidence(org, [policy, claim, documents, asset, ...extra]) {
   if (
     extra.length ||
     !tenantRow(policy, org) ||
     !nonempty(policy.assetId) ||
+    !validPolicyPeriod(policy.validFrom, policy.validTo) ||
     !tenantRow(asset, org) ||
     asset.id !== policy.assetId ||
     !Number.isSafeInteger(asset.ownershipGeneration) ||
