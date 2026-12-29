@@ -138,8 +138,7 @@ export function IssuanceRevocations({
                     row={{
                       number,
                       recheckRef,
-                      ...(allIssuances &&
-                        outcome &&
+                      ...(outcome &&
                         'compensationPoints' in outcome && {
                           compensationPoints: outcome.compensationPoints,
                         }),
