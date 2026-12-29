@@ -1,16 +1,17 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { PurchaseStatementIntent, PurchaseStatementResult } from '@/server/rewards';
-import { findPurchasePoints } from './actions';
+import { findPurchasePoints, submitPurchaseReceipt } from './actions';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 
-jest.mock('./actions', () => ({ findPurchasePoints: jest.fn() }));
+jest.mock('./actions', () => ({ findPurchasePoints: jest.fn(), submitPurchaseReceipt: jest.fn() }));
 
 const statementAction: (
   form: FormData,
   intent: PurchaseStatementIntent,
 ) => Promise<PurchaseStatementResult> = findPurchasePoints;
 const lookup = jest.mocked(statementAction);
+const readReceipt = jest.mocked(submitPurchaseReceipt);
 const orderId = 'ORD_' + '1'.repeat(26);
 const label = 'صورت‌حساب امتیاز آزمایشی';
 const recheck = 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
@@ -76,6 +77,138 @@ function openStatement(): HTMLElement {
 
 beforeEach(() => {
   lookup.mockReset();
+  readReceipt.mockReset();
+});
+
+describe('compensation receipt for a reversed purchase', () => {
+  const openLabel = 'مشاهدهٔ رسید کسر امتیاز';
+  const retryLabel = 'بررسی دوبارهٔ رسید کسر امتیاز';
+  const settled = {
+    kind: 'found',
+    totals: { originalPoints: '16', compensationPoints: '-16', netPoints: '0' },
+    lines: [firstLine, { ...secondLine, compensationPoints: '-11', netPoints: '0' }],
+    receiptHandle: 'private-handle',
+  } satisfies PurchaseStatementResult;
+  const confirmed = {
+    kind: 'confirmed',
+    receiptRef: 'c'.repeat(64),
+    recheckRef: 'private-recheck',
+  } as const;
+
+  async function openReceipt(): Promise<void> {
+    const button = await screen.findByRole('button', { name: openLabel });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+  }
+
+  async function inspect(): Promise<HTMLElement> {
+    lookup.mockResolvedValueOnce(settled);
+    const input = enterOrder();
+    fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+    await openReceipt();
+    return input;
+  }
+
+  it('links the verified receipt to the original grant order after a late full offset and keeps form proofs private', async () => {
+    lookup
+      .mockResolvedValueOnce(breakdown)
+      .mockResolvedValueOnce({ ...settled, lines: [...settled.lines].reverse() });
+    readReceipt.mockResolvedValueOnce(confirmed);
+    enterOrder();
+    fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+    await screen.findByRole('list');
+    expect(screen.queryByRole('button', { name: openLabel })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: recheckBreakdown }));
+    await openReceipt();
+    expect(await screen.findByText(confirmed.receiptRef)).toHaveAttribute('dir', 'ltr');
+    const region = screen.getByRole('region', { name: 'بررسی رسید کسر امتیاز خرید' });
+    expect(region.closest('form')).toHaveAttribute('dir', 'rtl');
+    expect(region).toHaveTextContent('رسید آزمایشی کسر امتیاز بابت برگشت خرید');
+    expect(region).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+    expect(within(region).getByText('اصلاح امتیاز').nextElementSibling).toHaveTextContent(/^−۱۶$/);
+    expect(within(region).getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+    const rows = within(region).getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('−۵');
+    expect(rows[1]).toHaveTextContent('−۱۱');
+    expect(readReceipt).toHaveBeenCalledTimes(1);
+    expect(Array.from(readReceipt.mock.calls[0][0].entries())).toEqual([
+      [CSRF_FIELD, csrf],
+      [SUBMISSION_FIELD, submission],
+      ['receiptHandle', settled.receiptHandle],
+    ]);
+    for (const value of [
+      firstRef,
+      secondRef,
+      settled.receiptHandle,
+      confirmed.recheckRef,
+      orderId,
+    ]) {
+      expect(region.innerHTML).not.toContain(value);
+      expect(window.location.href).not.toContain(value);
+    }
+  });
+
+  it('removes stale confirmation on failure and retries only the last verified reference', async () => {
+    readReceipt
+      .mockResolvedValueOnce({ kind: 'missing' })
+      .mockResolvedValueOnce(confirmed)
+      .mockResolvedValueOnce({ kind: 'unavailable' })
+      .mockResolvedValueOnce(confirmed);
+    const input = await inspect();
+    await screen.findByText(/رسید تأییدشده‌ای پیدا نشد/);
+    const retry = screen.getByRole('button', { name: retryLabel });
+    fireEvent.click(retry);
+    await screen.findByText(confirmed.receiptRef);
+    fireEvent.click(retry);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/تطبیق رسید/);
+    expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText(confirmed.receiptRef);
+    expect(readReceipt.mock.calls.map(([form]) => form.get('receiptHandle'))).toEqual([
+      settled.receiptHandle,
+      settled.receiptHandle,
+      confirmed.recheckRef,
+      confirmed.recheckRef,
+    ]);
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+    expect(screen.queryByRole('button', { name: retryLabel })).toBeNull();
+  });
+
+  it('blocks duplicate reads and discards a late reply after an order change', async () => {
+    let finish: (value: typeof confirmed) => void;
+    readReceipt.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const input = await inspect();
+    const pending = screen.getByRole('button', { name: retryLabel });
+    expect(pending).toBeDisabled();
+    fireEvent.click(pending);
+    expect(readReceipt).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: 'ORD_' + '2'.repeat(26) } });
+    await act(async () => {
+      finish(confirmed);
+    });
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+    expect(screen.queryByRole('button', { name: retryLabel })).toBeNull();
+  });
+
+  it.each([
+    { kind: 'invalid' },
+    { kind: 'forbidden' },
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ] as const)('hides the breakdown and disables receipt replay on $kind', async (result) => {
+    readReceipt.mockResolvedValueOnce(result);
+    await inspect();
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(screen.queryByRole('button', { name: retryLabel })).toBeNull();
+  });
 });
 
 it('submits ordinary lookup without requesting a statement', async () => {

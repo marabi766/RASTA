@@ -22,6 +22,7 @@ import {
   submitPostedRefund,
   submitPurchaseDetails,
   submitPurchaseEvaluations,
+  submitPurchaseReceipt,
   submitPurchaseReversalDetails,
   submitPurchaseReversalLookup,
   submitPurchaseReversalLookups,
@@ -233,6 +234,9 @@ it.each(['rewards', 'parts'])(
     await jest.isolateModulesAsync(async () => {
       const rewards = await import('@/server/rewards');
       expect(rewards.purchaseStatementsEnabled(admin)).toBe(false);
+      await expect(rewards.readPurchaseReceipt(admin, 'forged')).resolves.toEqual({
+        kind: 'forbidden',
+      });
       expect(rewards.purchaseReversalLookupEnabled(admin)).toBe(false);
       expect(rewards.startPendingRefunds(admin)).toBeUndefined();
       await expect(rewards.readPendingRefund(admin, 'forged')).resolves.toEqual({
@@ -526,6 +530,226 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
   jest.mocked(currentSession).mockResolvedValue(null);
   await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow('/login?returnTo=/rewards');
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+describe('personal purchase compensation receipts', () => {
+  const receiptRef = 'c'.repeat(64);
+  const foreignRef = 'd'.repeat(64);
+  const large = {
+    lineRef: secondLine.lineRef,
+    originalPoints: '9007199254740993',
+    compensationPoints: '-9007199254740993',
+    netPoints: '0',
+  };
+  const settled = {
+    originalPoints: '9007199254740998',
+    compensationPoints: '-9007199254740998',
+    netPoints: '0',
+  };
+  const evidence = { ...settled, receiptRef, status: 'COMPENSATED' };
+  const receipt = { ...evidence, lines: [large, firstLine] };
+  const outcome = { ...evidence, eligible: true, grantCount: 2 };
+
+  async function openReceipt(): Promise<string> {
+    const statement = { ...settled, lines: [firstLine, large] };
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement }));
+    const result = await findPurchasePoints(submission(), 'breakdown');
+    if (result.kind !== 'found' || !result.receiptHandle)
+      throw new Error('Expected receipt handle');
+    expect(result.lines).toEqual(statement.lines);
+    for (const value of [
+      orderId,
+      firstLine.lineRef,
+      large.lineRef,
+      member().organizationId,
+      'USR-A',
+    ])
+      expect(result.receiptHandle).not.toContain(value);
+    return result.receiptHandle;
+  }
+
+  function formFor(handle: string, session = member()): FormData {
+    const form = submission(session);
+    form.delete('orderId');
+    form.set('receiptHandle', handle);
+    return form;
+  }
+
+  function respond(value: Record<string, unknown>): void {
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...value }));
+  }
+
+  it('confirms reordered lines exactly and binds subsequent checks to the same reversal using only private reads', async () => {
+    const handle = await openReceipt();
+    respond({ receipt });
+    respond({ outcome });
+    const result = await submitPurchaseReceipt(formFor(handle));
+    expect(result).toEqual({ kind: 'confirmed', receiptRef, recheckRef: expect.any(String) });
+    if (result.kind !== 'confirmed') throw new Error('Missing receipt');
+    expect(result.recheckRef).not.toContain(receiptRef);
+    const recheck = formFor(result.recheckRef);
+    respond({ receipt: { ...receipt, receiptRef: foreignRef } });
+    await expect(submitPurchaseReceipt(recheck)).resolves.toEqual({ kind: 'unavailable' });
+    respond({ receipt });
+    respond({ outcome });
+    await expect(submitPurchaseReceipt(recheck)).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+    const reads = [
+      'breakdown',
+      'compensation-receipt',
+      'outcome',
+      'compensation-receipt',
+      'compensation-receipt',
+      'outcome',
+    ];
+    expect(gateway).toHaveBeenCalledTimes(reads.length);
+    for (const [index, [url, init]] of gateway.mock.calls.entries()) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/' + reads[index]);
+      expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+      expect(JSON.parse(String(init?.body))).toEqual(
+        index === 0 ? { orderId, includeLineRefs: true } : { orderId },
+      );
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(member().organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('does not confirm absent, late or unavailable evidence and can retry the same lookup', async () => {
+    const form = formFor(await openReceipt());
+    respond({ receipt: null });
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'missing' });
+    gateway.mockResolvedValueOnce(Response.json({ orderId }, { status: 503 }));
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+    respond({ receipt });
+    respond({ outcome: null });
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+    respond({ receipt });
+    gateway.mockResolvedValueOnce(Response.json({ receipt }, { status: 403 }));
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+    gateway.mockResolvedValueOnce(
+      Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+    );
+    await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'forbidden' });
+    respond({ receipt });
+    respond({ outcome });
+    await expect(submitPurchaseReceipt(form)).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+    expect(gateway).toHaveBeenCalledTimes(10);
+  });
+
+  it.each([
+    { source: 'OTHER', receipt },
+    { receipt: { ...receipt, orderId } },
+    { receipt: { ...receipt, status: 'POSTED' } },
+    { receipt: { ...receipt, receiptRef: 'bad' } },
+    { receipt: { ...receipt, lines: [] } },
+    { receipt: { ...receipt, lines: [large, { ...firstLine, lineRef: foreignRef }] } },
+    { receipt: { ...receipt, lines: [large, { ...firstLine, lineRef: large.lineRef }] } },
+    {
+      receipt: {
+        ...receipt,
+        lines: [
+          { ...large, lineRef: firstLine.lineRef },
+          { ...firstLine, lineRef: large.lineRef },
+        ],
+      },
+    },
+    { receipt: { ...receipt, ...totals, lines: [firstLine] } },
+    { receipt: { ...receipt, ...totals } },
+    { receipt: { ...receipt, compensationPoints: '-9007199254740997', netPoints: '1' } },
+    { receipt: { ...receipt, lines: [large, { ...firstLine, compensationPoints: '0' }] } },
+    { receipt: { ...receipt, lines: [large, { ...firstLine, originalPoints: '5.0' }] } },
+  ])(
+    'withholds malformed, foreign, duplicate or redistributed grant evidence %#',
+    async (value) => {
+      const form = formFor(await openReceipt());
+      respond(value);
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    { ...outcome, receiptRef: foreignRef },
+    { ...outcome, receiptRef: undefined },
+    { ...outcome, grantCount: 1 },
+    { ...outcome, ...totals },
+    { ...outcome, status: 'POSTED' },
+    { ...outcome, eligible: false },
+  ])(
+    'rejects a receipt not corroborated by the owner’s current purchase outcome %#',
+    async (other) => {
+      const form = formFor(await openReceipt());
+      respond({ receipt });
+      respond({ outcome: other });
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+      expect(gateway).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('rejects foreign tenants, actors, logins, raw, altered, cross-purpose and expired handles before I/O', async () => {
+    const handle = await openReceipt();
+    for (const session of [
+      member('ORG-B'),
+      {
+        ...member(),
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'subject', rasta_uid: 'USR-B' }),
+      },
+      { ...member(), issuedAt: member().issuedAt + 1 },
+      { ...member(), csrfToken: 'changed' },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      await expect(submitPurchaseReceipt(formFor(handle, session))).resolves.toEqual({
+        kind: 'invalid',
+      });
+    }
+    const other = startPostedRefunds(member());
+    if (!other) throw new Error('Expected posted history');
+    for (const invalid of [orderId, receiptRef, handle + 'x', other]) {
+      await expect(submitPurchaseReceipt(formFor(invalid))).resolves.toEqual({ kind: 'invalid' });
+    }
+    const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 60 * 1000);
+    try {
+      await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind: 'invalid' });
+    } finally {
+      later.mockRestore();
+    }
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires fresh authorization, the fixture, exact form fields and a bound submission', async () => {
+    const handle = await openReceipt();
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+      const form = formFor(handle);
+      form.set(field, 'forged');
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    for (const field of ['receiptHandle', 'orderId', 'organizationId', 'userId', 'lineRef']) {
+      const form = formFor(handle);
+      form.append(field, handle);
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'invalid' });
+    }
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    const auditor = member('ORG-A', ['AUDITOR']);
+    jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+    await expect(submitPurchaseReceipt(formFor(handle, auditor))).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'false';
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind: 'forbidden' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('personal pending purchase refunds', () => {

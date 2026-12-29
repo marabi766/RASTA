@@ -12,6 +12,7 @@ import {
   readPendingRefund,
   readPostedRefund,
   readPurchaseHistory,
+  readPurchaseReceipt,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -33,6 +34,7 @@ import {
   lookupPurchaseStatement,
   type PurchaseDetailsResult,
   type PurchaseEvaluationsResult,
+  type PurchaseReceiptResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
@@ -143,6 +145,25 @@ export async function submitPurchaseDetails(form: FormData): Promise<PurchaseDet
   if (Array.from(form.keys()).some((field) => !purchaseDetailFields.has(field)))
     return { kind: 'invalid' };
   return lookupPurchaseDetails(session, form.getAll('grantHandle'));
+}
+
+export type PurchaseReceiptActionResult =
+  PurchaseReceiptResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+const receiptFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'receiptHandle']);
+
+export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseReceiptActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const handles = form.getAll('receiptHandle');
+  if (
+    handles.length !== 1 ||
+    typeof handles[0] !== 'string' ||
+    Array.from(form.keys()).some((field) => !receiptFields.has(field))
+  )
+    return { kind: 'invalid' };
+  return readPurchaseReceipt(session, handles[0]);
 }
 
 export type PurchaseEvaluationsActionResult =
