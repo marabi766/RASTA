@@ -115,7 +115,7 @@ function assertOwnerStatements(service, expected) {
 const unresolved = (error) =>
   error.code === 'BUSINESS_RULE_VIOLATION' && error.details[0].code === 'TOP_UP_UNRESOLVED';
 
-async function purchaseFlow(t) {
+async function purchaseFlow(t, mode = 'POINTS') {
   const secret = randomBytes(32).toString('hex');
   const tokens = new InternalTokenService(secret, 'test-issuer', 60);
   const shop = await marketplace(t, tokens, { pending: true });
@@ -127,7 +127,7 @@ async function purchaseFlow(t) {
     INTERNAL_TOKEN_ISSUER: 'test-issuer',
     INTERNAL_TOKEN_TTL_SECONDS: 60,
     MARKETPLACE_SERVICE_URL: 'http://marketplace.invalid',
-    ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+    ECONOMIC_PURCHASE_REWARD_MODE: mode,
   };
   let fixture;
   const db = {
@@ -146,6 +146,7 @@ async function purchaseFlow(t) {
     funding,
     rewards,
     consumer,
+    tokens,
     useSettlement(settlement) {
       fixture = reservations(settlement);
       return fixture;
@@ -266,7 +267,7 @@ async function reconcileAndHold(flow) {
   assert.equal(shop.records.at(-1).eventName, 'ORDER_FUNDS_HELD');
 }
 
-async function grantOnce(
+async function reserveOnce(
   { shop, funding, consumer, useSettlement },
   { record, result, settlement },
 ) {
@@ -303,67 +304,85 @@ async function grantOnce(
   assert.equal(await consumer.handle({ ...completion, eventId: 'test-redelivery' }), 'SKIPPED');
   assert.equal(fixture.commits.length, 1);
   const { evaluation } = fixture.commits[0];
-  assert.equal(evaluation.eventId, completion.eventId);
-  assert.equal(evaluation.occurredAt.toISOString(), completion.payload.completedAt);
-  assert.equal(fixture.grants.length, 1);
-  assert.equal(fixture.rewardBalance.totalPoints, 5);
-  assert.equal(fixture.rewardBalance.lifetimeCreditMinor, 0n);
-  assert.deepEqual(
-    fixture.rewardRecords.map(({ eventName }) => eventName),
-    ['REWARD_GRANTED'],
-  );
-  const [grant] = fixture.grants;
-  const award = fixture.rewardRecords[0].payload;
-  assert.equal(award.tenantId, organizationId);
-  assert.equal(award.aggregateId, grant.id);
-  assert.deepEqual(
-    [
-      award.payload.rewardId,
-      award.payload.userId,
-      award.payload.points,
-      award.payload.creditAmountMinor,
-      award.payload.journalId,
-    ],
-    [grant.id, userId, grant.points, '0', null],
-  );
-  assert.deepEqual(
-    [
-      grant.triggerEvent,
-      grant.sourceReference,
-      grant.ruleId,
-      grant.points,
-      grant.creditAmountMinor,
-      grant.monetised,
-    ],
-    ['ORDER_COMPLETED', orderId, ruleId, 5, 0n, false],
-  );
-  return { fixture, grant };
+  assert.deepEqual(evaluation, {
+    organizationId,
+    triggerEvent: 'ORDER_COMPLETED',
+    sourceReference: orderId,
+    eventId: completion.eventId,
+    origin: 'EVENT',
+    outcome: 'EVALUATED',
+    ruleIds: [ruleId],
+    subjectUserId: userId,
+    occurredAt: new Date(completion.payload.completedAt),
+  });
+  const { details } = fixture.commits[0];
+  // Fifteen of twenty points have already been used this UTC month.
+  assert.deepEqual(details, [
+    { ruleId, points: 5, periodKey: evaluation.occurredAt.toISOString().slice(0, 7) },
+  ]);
+  assertReservationOnly(fixture);
+  return { fixture, completion };
 }
 
-async function compensateOnce({ rewards }, { record, settlement, readRefund }, { fixture, grant }) {
+function assertReservationOnly(fixture) {
+  assert.equal(fixture.commits.length, 1);
+  assert.deepEqual(fixture.grants, []);
+  assert.deepEqual(fixture.rewardRecords, []);
+  assert.deepEqual(fixture.rewardBalance, {
+    totalPoints: 0,
+    lifetimeCreditMinor: 0n,
+    levelId: null,
+  });
+}
+
+// A separate offline posting store exercises compensation of an existing grant.
+// It consumes the same verified order, never the worker's reserved balance.
+async function simulatePriorGrant({ shop, tokens }, { record, settlement }, reserved) {
+  const fixture = reservations(settlement);
+  fixture.receiveCompletion(reserved.completion);
+  const wiring = LocalIntegrationModule.registerPurchase(env, {
+    tokens,
+    fetch: shop.fetch,
+    createPurchase: fixture.createPurchase,
+  });
+  return withModule(wiring, (ref) =>
+    runWithContext(system(organizationId), async () => {
+      const dispatcher = ref.get(LocalPurchaseDispatcher);
+      const simulation = ref.get(PurchasePostingSimulation);
+      assert.deepEqual(await dispatcher.dispatch(record), { addedPoints: 5 });
+      assert.deepEqual(await dispatcher.dispatch(record), { addedPoints: 0 });
+      const original = simulation.checkpointTenant({ organizationId });
+      assert.equal(original.postings.length, 1);
+      const [posting] = original.postings;
+      assert.deepEqual(posting.claim, record.payload.payload);
+      assert.deepEqual(posting.purchase, { ...purchase, settlementId: settlement.id });
+      assert.deepEqual(posting.details, reserved.fixture.commits[0].details);
+      assert.deepEqual(fixture.commits, reserved.fixture.commits);
+      assert.deepEqual(posting.orderOrigin, {
+        eventId: reserved.completion.eventId,
+        completedAt: reserved.completion.payload.completedAt,
+      });
+      assert.deepEqual(posting.offsets, []);
+      assert.equal(posting.grants.length, 1);
+      const [grant] = posting.grants;
+      assert.equal(grant.ruleId, ruleId);
+      assert.equal(grant.points, 5);
+      return { fixture, grant, original };
+    }),
+  );
+}
+
+async function compensateOnce(
+  { rewards },
+  { record, settlement, readRefund },
+  { fixture, grant, original },
+  reserved,
+) {
   const tenant = { organizationId };
   const scope = { ...purchase, settlementId: settlement.id };
-  const { evaluation, details } = fixture.commits[0];
-  const grants = [{ id: grant.id, ruleId: grant.ruleId, points: grant.points }];
+  const { evaluation } = fixture.commits[0];
+  const grants = original.postings[0].grants;
   const applied = reversalApplied(record);
-  // Compensation is fixture-only. Carry the consumer's actual grant, origin
-  // and frozen reservation into its tenant checkpoint without granting again.
-  const original = {
-    organizationId,
-    postings: [
-      {
-        purchase: scope,
-        claim: record.payload.payload,
-        orderOrigin: {
-          eventId: evaluation.eventId,
-          completedAt: evaluation.occurredAt.toISOString(),
-        },
-        details,
-        grants,
-        offsets: [],
-      },
-    ],
-  };
   const restart = (checkpoint) => {
     const readers = fixture.createPurchase();
     const store = PurchasePostingFixtureStore.restoreTenant(readers.reversalDb, tenant, checkpoint);
@@ -386,7 +405,9 @@ async function compensateOnce({ rewards }, { record, settlement, readRefund }, {
       compensationPoints: '0',
       netPoints: '5',
     });
-    fixture.recordRefund(await readRefund(true), grants);
+    const refund = await readRefund(true);
+    fixture.recordRefund(refund, grants);
+    reserved.fixture.recordRefund(refund, []);
     assert.equal(await first.dispatcher.dispatch({ ...applied, tenantId: 'ORG-BETA' }), null);
     assert.equal(
       await runWithContext(system('ORG-BETA'), () => first.dispatcher.dispatch(applied)),
@@ -429,17 +450,26 @@ async function compensateOnce({ rewards }, { record, settlement, readRefund }, {
   });
 }
 
-test('reconciliation gates one purchase grant and duplicate refunds compensate once after a fixture restart', async (t) => {
-  const flow = await purchaseFlow(t);
-  await reconcileAndHold(flow);
-  const settled = await settleConfirmedOrder(flow.shop, flow.funding);
-  const posted = await grantOnce(flow, settled);
-  await compensateOnce(flow, settled, posted);
-  assert.deepEqual(posted.fixture.grants, [posted.grant]);
-  assert.equal(posted.fixture.commits.length, 1);
-  assert.equal(posted.fixture.rewardRecords.length, 1);
-  assert.equal(flow.funding.journals.length, 3);
-});
+for (const mode of ['RESERVE', 'POINTS']) {
+  test(
+    mode +
+      ' reserves a reconciled purchase while one prior fixture grant is offset across restarts',
+    async (t) => {
+      const flow = await purchaseFlow(t, mode);
+      await reconcileAndHold(flow);
+      const settled = await settleConfirmedOrder(flow.shop, flow.funding);
+      assert.equal(flow.rewards().purchasePostingAvailable, false);
+      const reserved = await reserveOnce(flow, settled);
+      const frozen = structuredClone(reserved.fixture.commits);
+      const posted = await simulatePriorGrant(flow, settled, reserved);
+      await compensateOnce(flow, settled, posted, reserved);
+      assert.deepEqual(reserved.fixture.commits, frozen);
+      assertReservationOnly(reserved.fixture);
+      assert.equal(posted.fixture.commits.length, 1);
+      assert.equal(flow.funding.journals.length, 3);
+    },
+  );
+}
 
 test('confirmed parts order settles once, awards only its verified buyer and compensates once', async (t) => {
   const tokens = signer();
