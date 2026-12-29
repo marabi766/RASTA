@@ -496,6 +496,11 @@ export class InsuranceService {
       bindOwnership: bindOwnership || bindSale,
     };
     const initial = await this.comparisonContext(request);
+    // Pin each adapter identity before pricing can yield to a replacement.
+    const bindings =
+      bindSale && initial.ownershipBinding
+        ? saleBindings(initial.ownershipBinding, adapters)
+        : undefined;
     const comparison = await quotes.compareWindow(initial.window);
 
     // Recheck the ownership episode and policy eligibility after both providers settle.
@@ -516,10 +521,7 @@ export class InsuranceService {
       ...comparison,
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
-      ...(bindSale &&
-        current.ownershipBinding && {
-          saleBindings: saleBindings(current.ownershipBinding, adapters),
-        }),
+      ...(bindings && { saleBindings: bindings }),
     };
   }
 
