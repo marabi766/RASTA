@@ -287,12 +287,16 @@ describe('shipments', () => {
       const service = api.prisma as unknown as { client: ExtendedPrismaClient };
       const real = service.client;
       let deliveredBetween: number | undefined;
+      let deliveryStarted = false;
       service.client = new Proxy(real, {
         get(target, property) {
           if (property === '$queryRaw') {
             return async (query: TemplateStringsArray, ...values: unknown[]) => {
               const rows: unknown = await target.$queryRaw(query, ...values);
-              if (deliveredBetween === undefined && query.join('').includes('FROM "shipment"')) {
+              if (!deliveryStarted && query.join('').includes('FROM "shipment"')) {
+                // Delivery authorizes the target with a shipment read of its own.
+                // Close the barrier before awaiting that request so it cannot re-enter.
+                deliveryStarted = true;
                 deliveredBetween = (await owner.deliver(shipmentId)).status;
               }
               return rows;
