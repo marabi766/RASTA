@@ -269,6 +269,44 @@ function visibleSelection({
   return warehouses.kind === 'OK' || isTransientWarehouseFailure(warehouses) ? selection : null;
 }
 
+const STOCK_FRAGMENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+type StockTarget = { readonly rowId: string; readonly productId: string };
+type StockTargets = ReadonlyMap<string, StockTarget | null>;
+
+/** Both tables use the same targets, scoped to this warehouse and this stock page. */
+function visibleStockTargets(
+  selection: InventorySelection | null,
+  query: InventoryQuery,
+): StockTargets {
+  const targets = new Map<string, StockTarget | null>();
+  if (
+    selection?.warehouse.kind !== 'OK' ||
+    selection.stock?.kind !== 'OK' ||
+    selection.movements?.kind !== 'OK' ||
+    !isWarehouseId(query.warehouse) ||
+    selection.warehouse.data.id !== query.warehouse
+  )
+    return targets;
+
+  const referenced = new Set(
+    selection.movements.data.items.map((movement) => movement.stockItemId),
+  );
+  for (const item of selection.stock.data.items) {
+    if (!referenced.has(item.id) || !STOCK_FRAGMENT_ID.test(item.id)) continue;
+    // Keep an ambiguous ID blocked even if a later row looks valid.
+    if (
+      targets.has(item.id) ||
+      item.warehouseId !== query.warehouse ||
+      (query.productId !== undefined && item.productId !== query.productId)
+    ) {
+      targets.set(item.id, null);
+    } else {
+      targets.set(item.id, { rowId: `stock-row-${item.id}`, productId: item.productId });
+    }
+  }
+  return targets;
+}
+
 // A filtered read can succeed before the warehouse has its first balance.
 function hasOfferTarget(selection: InventorySelection | null, productId?: string): boolean {
   if (selection?.warehouse.kind !== 'OK' || selection.stock?.kind !== 'OK') return false;
@@ -397,6 +435,7 @@ export function inventoryView(
     session && !requested.stockFocus && !denied ? pickingReturnHref(session, requested) : null;
   const query = pickingReturn ? requested : { ...requested, pickingFocus: undefined };
   const selection = visibleSelection(props);
+  const stockTargets = visibleStockTargets(selection, query);
   const roles = session && sessionWriteRoles(session);
   const choosingWarehouse = query.stockFocus && !query.warehouse && warehouses.kind === 'OK';
   const canManageOffers = Boolean(
@@ -450,6 +489,7 @@ export function inventoryView(
       {selection ? (
         <StockSection
           selection={selection}
+          stockTargets={stockTargets}
           query={query}
           write={write}
           canManageOffers={canManageOffers && query.productId === undefined}
@@ -457,7 +497,7 @@ export function inventoryView(
         />
       ) : null}
       {selection?.warehouse.kind === 'OK' && selection.movements ? (
-        <MovementsSection result={selection.movements} query={query} />
+        <MovementsSection result={selection.movements} query={query} stockTargets={stockTargets} />
       ) : null}
       {shipments ? (
         <ShipmentsSection
@@ -626,12 +666,14 @@ function isEmptyWarehouse(page: StockPage, query: InventoryQuery): boolean {
 
 function StockSection({
   selection,
+  stockTargets,
   query,
   write,
   canManageOffers,
   supplierPerformance,
 }: {
   selection: InventorySelection;
+  stockTargets: StockTargets;
   query: InContext<InventoryQuery>;
   write?: InventoryWriteView;
   canManageOffers: boolean;
@@ -708,7 +750,12 @@ function StockSection({
           </ul>
         </div>
       ) : null}
-      <StockBody stock={stock} query={query} canManageOffers={canManageOffers} />
+      <StockBody
+        stock={stock}
+        stockTargets={stockTargets}
+        query={query}
+        canManageOffers={canManageOffers}
+      />
     </Section>
   );
 }
@@ -814,12 +861,32 @@ function WarehousePagination({
   );
 }
 
+function MovementStockLink({
+  target,
+}: {
+  target: StockTarget | null | undefined;
+}): ReactElement | null {
+  if (!target) return null;
+  // A native fragment keeps both pagination histories and the current read context intact.
+  return (
+    <a
+      className="mt-1 block w-fit font-medium underline"
+      href={`#${target.rowId}`}
+      referrerPolicy="no-referrer"
+    >
+      مشاهدهٔ موجودی محصول <Identifier>{target.productId}</Identifier>
+    </a>
+  );
+}
+
 function MovementsSection({
   result,
   query,
+  stockTargets,
 }: {
   result: ReadResult<MovementPage>;
   query: InContext<InventoryQuery>;
+  stockTargets: StockTargets;
 }) {
   if (
     result.kind === 'FORBIDDEN' ||
@@ -911,6 +978,7 @@ function MovementsSection({
                     </td>
                     <td className="p-3">
                       <Identifier>{movement.stockItemId}</Identifier>
+                      <MovementStockLink target={stockTargets.get(movement.stockItemId)} />
                     </td>
                     <td className="p-3">{formatDelta(movement.onHandDelta)}</td>
                     <td className="p-3">{formatQuantity(movement.onHandAfter)}</td>
@@ -1122,10 +1190,12 @@ function StockRecoveryLink({
 
 function StockBody({
   stock,
+  stockTargets,
   query,
   canManageOffers,
 }: {
   stock: ReadResult<StockPage> | null;
+  stockTargets: StockTargets;
   query: InContext<InventoryQuery>;
   canManageOffers: boolean;
 }) {
@@ -1204,8 +1274,13 @@ function StockBody({
             </tr>
           </thead>
           <tbody>
-            {page.items.map((item) => (
-              <tr key={item.id} className="border-b border-border">
+            {page.items.map((item, index) => (
+              <tr
+                key={`${item.id}:${index}`}
+                id={stockTargets.get(item.id)?.rowId}
+                tabIndex={stockTargets.get(item.id) ? -1 : undefined}
+                className="scroll-mt-24 border-b border-border -outline-offset-2 outline-focus target:outline-2"
+              >
                 <td className="p-3">
                   <Identifier>{item.productId}</Identifier>
                   {canManageOffers ? (
