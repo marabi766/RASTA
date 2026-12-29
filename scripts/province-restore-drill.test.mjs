@@ -631,10 +631,10 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'ledger_entry'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
-    .split(/,\s*(?=\(SELECT )/)
+    .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
     .find((part) => part.includes('FROM public.' + table + ' t WHERE'));
   assert.ok(column);
   // Run the actual correlated check on synthetic IDs only. SQLite MIN over
@@ -783,6 +783,114 @@ test('one broken wallet link invalidates all intent evidence for just that tenan
   for (const link of ['missing', 'wallet-1', 'other']) {
     assert.deepEqual(evidence(link), [null, 1]);
   }
+});
+
+/** @param {import('node:test').TestContext} t */
+function restoredLedger(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE journal(id TEXT PRIMARY KEY, organization_id TEXT);
+    CREATE TABLE ledger_account(id TEXT PRIMARY KEY, organization_id TEXT, currency TEXT);
+    CREATE TABLE ledger_entry(id TEXT PRIMARY KEY, journal_id TEXT, organization_id TEXT,
+                              account_id TEXT, currency TEXT, direction TEXT, amount_minor INTEGER);
+    INSERT INTO journal VALUES ('synthetic-journal', 'ORG-DRILL-A'), ('unrelated', 'platform');
+    INSERT INTO ledger_account VALUES
+      ('account-0', 'ORG-DRILL-A', 'IRR'), ('account-1', 'ORG-DRILL-B', 'IRR'),
+      ('usd-0', 'ORG-DRILL-A', 'USD'), ('usd-1', 'ORG-DRILL-B', 'USD'), ('fees', 'platform', 'IRR');
+  `);
+  db.prepare(
+    `INSERT INTO ledger_entry VALUES
+    ('entry-0', 'synthetic-journal', $a, 'account-0', 'IRR', 'DEBIT', $minor),
+    ('entry-1', 'synthetic-journal', $b, 'account-1', 'IRR', 'CREDIT', $minor)`,
+  ).run({ a: tenants[0], b: tenants[1], minor: paymentMinor });
+  /** @param {string} sql @returns {import('node:sqlite').SQLOutputValue[]} */
+  function evidence(sql) {
+    const expression = fixtureAggregate(sql, 'ledger_entry');
+    const readback = db.prepare(`
+      WITH tenants(tenant) AS (VALUES ($a), ($b))
+      SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
+    return readback.all({ a: tenants[0], b: tenants[1] }).map((row) => row.evidence);
+  }
+  return { db, evidence };
+}
+
+for (const [scenario, change, expected] of /** @type {const} */ ([
+  ['accepts a cross-book journal and ignores unrelated headers', '', [1, 1]],
+  [
+    'accepts a split settlement with a platform fee',
+    `UPDATE ledger_entry SET amount_minor = amount_minor - 1 WHERE id = 'entry-1';
+     INSERT INTO ledger_entry VALUES ('fee', 'synthetic-journal', 'platform', 'fees', 'IRR', 'CREDIT', 1);`,
+    [1, 1],
+  ],
+  ['rejects a missing leg', "DELETE FROM ledger_entry WHERE id = 'entry-0'", [null, null]],
+  [
+    'rejects an empty owned journal',
+    "INSERT INTO journal VALUES ('empty', 'ORG-DRILL-A')",
+    [null, 1],
+  ],
+  ['rejects non-positive legs', 'UPDATE ledger_entry SET amount_minor = 0', [null, null]],
+  ['rejects a foreign account', "UPDATE ledger_entry SET account_id = 'account-0'", [null, null]],
+  [
+    'rejects two balanced currencies in one journal',
+    `INSERT INTO ledger_entry VALUES
+       ('usd-a', 'synthetic-journal', 'ORG-DRILL-A', 'usd-0', 'USD', 'DEBIT', 1),
+       ('usd-b', 'synthetic-journal', 'ORG-DRILL-B', 'usd-1', 'USD', 'CREDIT', 1)`,
+    [null, null],
+  ],
+  [
+    'rejects opposite one-rial imbalances even when each book and the total net to zero',
+    `INSERT INTO journal VALUES ('reverse', 'ORG-DRILL-B');
+     INSERT INTO ledger_entry SELECT 'reverse-' || id, 'reverse', organization_id, account_id, currency,
+       CASE direction WHEN 'DEBIT' THEN 'CREDIT' ELSE 'DEBIT' END, amount_minor FROM ledger_entry;
+     UPDATE ledger_entry SET amount_minor = amount_minor - 1 WHERE organization_id = 'ORG-DRILL-A';`,
+    [null, null],
+  ],
+])) {
+  test(`restored ledger ${scenario}`, async (t) => {
+    const { db, evidence } = restoredLedger(t);
+    if (change) db.exec(change);
+    const base = TRANSACTION_CHECKS.get('rasta_economic');
+    assert.ok(base);
+    for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
+      assert.deepEqual(evidence(sql), expected);
+    }
+  });
+}
+
+test('a new unbalanced platform leg blocks the first gateway boot with both tenant digests intact', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const { db, evidence } = restoredLedger(t);
+  const { sql } = await economicCheck(profile);
+  const { run } = source.drill;
+  const ledgerColumn = 4; // tenant, intent, task, resolution, ledger
+  /** @type {ReturnType<typeof evidence>[]} */
+  const reads = [];
+  source.drill.run = async (command, args, options) => {
+    const output = await run(command, args, options);
+    if (options.database !== 'rasta_economic' || options.input !== sql) return output;
+    const [database, rows] = JSON.parse(output);
+    const counts = evidence(sql);
+    reads.push(counts);
+    for (const [i, count] of counts.entries()) {
+      if (count === null) rows[i][ledgerColumn] = null;
+    }
+    return JSON.stringify([database, rows]);
+  };
+  await assert.rejects(
+    rollbackProvinceDrill(
+      () =>
+        db.exec(`INSERT INTO ledger_entry VALUES
+        ('fee', 'synthetic-journal', 'platform', 'fees', 'IRR', 'CREDIT', 1)`),
+      'misrouted',
+      disposable(source),
+    ),
+    { message: 'Province rollback drill failed during baseline.' },
+  );
+  assert.deepEqual(reads, [
+    [1, 1],
+    [null, null],
+  ]);
 });
 
 test('parts binds a resolved return to its buyer, order, lines, history and refund in the two owners', async () => {

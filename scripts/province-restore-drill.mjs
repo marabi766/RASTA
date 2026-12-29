@@ -391,6 +391,8 @@ CROSS JOIN LATERAL (
 
 // A settlement journal can span tenants. Its ID is global, while the
 // account must belong to the leg's own organization and currency.
+// Validate all legs of each owned or referenced journal, including headers
+// with no legs. Only the tenant's own entries contribute to its digest.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
@@ -424,7 +426,24 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        SELECT 1 FROM public.ledger_account a
        WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
-     FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}${returnRefunds ? ', refund.records, refund.links' : ''}
+     FROM public.ledger_entry t WHERE t.organization_id = tenant
+     HAVING NOT EXISTS (
+       SELECT 1
+       FROM (
+         SELECT j.id FROM public.journal j WHERE j.organization_id = tenant
+         UNION
+         SELECT e.journal_id FROM public.ledger_entry e WHERE e.organization_id = tenant
+       ) journals
+       LEFT JOIN public.ledger_entry leg ON leg.journal_id = journals.id
+       LEFT JOIN public.ledger_account a ON a.organization_id = leg.organization_id
+         AND a.id = leg.account_id AND a.currency = leg.currency
+       GROUP BY journals.id
+       HAVING count(leg.id) < 2 OR count(DISTINCT leg.currency) <> 1
+         OR count(a.id) <> count(*)
+         OR count(*) FILTER (WHERE leg.amount_minor > 0 AND leg.direction IN ('DEBIT', 'CREDIT')) <> count(*)
+         OR sum(leg.amount_minor) FILTER (WHERE leg.direction = 'DEBIT')
+            IS DISTINCT FROM sum(leg.amount_minor) FILTER (WHERE leg.direction = 'CREDIT')
+     ))${purchaseRewards ? PURCHASE_REWARD_SQL : ''}${returnRefunds ? ', refund.records, refund.links' : ''}
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds ? RETURN_REFUND_SQL : ''};`;
 }
