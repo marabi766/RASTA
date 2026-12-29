@@ -59,6 +59,7 @@ import {
   RETURN_CANCELLED_RULE,
   RETURN_CANCELLED_SUPPLIER_RULE,
   RETURN_INSPECTED_RULE,
+  RETURN_INSPECTED_SUPPLIER_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_IN_TRANSIT_SUPPLIER_RULE,
   RETURN_RECEIVED_RULE,
@@ -172,6 +173,7 @@ const RULES = [
   RETURN_CANCELLED_RULE,
   RETURN_CANCELLED_SUPPLIER_RULE,
   RETURN_INSPECTED_RULE,
+  RETURN_INSPECTED_SUPPLIER_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_IN_TRANSIT_SUPPLIER_RULE,
   RETURN_RECEIVED_RULE,
@@ -234,6 +236,7 @@ describe('rule catalogue', () => {
     RETURN_REQUESTED_SUPPLIER_RULE,
     RETURN_CANCELLED_SUPPLIER_RULE,
     RETURN_IN_TRANSIT_SUPPLIER_RULE,
+    RETURN_INSPECTED_SUPPLIER_RULE,
     RETURN_RESOLVED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
@@ -319,6 +322,7 @@ describe('rule catalogue', () => {
     RETURN_REQUESTED_RULE,
     RETURN_CANCELLED_RULE,
     RETURN_IN_TRANSIT_RULE,
+    RETURN_INSPECTED_RULE,
     RETURN_RESOLVED_RULE,
   ])(
     'keeps $ruleKey supplier consent separate from the buyer and excludes auditors',
@@ -465,28 +469,35 @@ describe('rule catalogue', () => {
     const event = returnInspected('ORG-BUYER', 'ORG-SUPPLIER');
     const { payload } = event;
 
-    it('links only to the buyer’s return, with identical copy with or without a report', () => {
+    it('links both parties to the return with identical copy with or without a report', () => {
       for (const reportDocumentId of [payload.reportDocumentId, null]) {
         const decision = decideIntake(
           { ...event, payload: { ...payload, reportDocumentId } },
           delivery,
           rules,
         );
-        if (decision.kind !== 'INTENT') throw new Error('Expected a return inspection intent');
+        if (decision.kind !== 'INTENT' || !decision.additional)
+          throw new Error('Expected both parties');
         expect(decision.rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
-        expect(emailTemplateForRule(decision.rule.ruleKey)).toBeUndefined();
-        expect(decision.intent).toMatchObject({
-          organizationId: payload.buyerOrganizationId,
-          ruleKey: 'return.inspected',
-          subjectId: payload.returnRequestId,
-          subjectType: 'ReturnRequest',
-        });
-        expect(decision.intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
-        expect(renderInApp(decision.rule.template, decision.intent.contextData)).toEqual({
-          title: 'بازرسی کالای مرجوعی ثبت شد',
-          body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
-          actionPath: '/returns/' + payload.returnRequestId,
-        });
+        for (const [{ rule, intent }, organizationId, ruleKey] of [
+          [decision, payload.buyerOrganizationId, 'return.inspected'],
+          [decision.additional, payload.supplierOrganizationId, 'return.inspected-supplier'],
+        ] as const) {
+          expect(emailTemplateForRule(ruleKey)).toBeUndefined();
+          expect(intent).toMatchObject({
+            organizationId,
+            ruleKey,
+            templateKey: ruleKey + '.in-app',
+            subjectId: payload.returnRequestId,
+            subjectType: 'ReturnRequest',
+          });
+          expect(intent.contextData).toStrictEqual({ returnRequestId: payload.returnRequestId });
+          expect(renderInApp(rule.template, intent.contextData)).toEqual({
+            title: 'بازرسی کالای مرجوعی ثبت شد',
+            body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+            actionPath: '/returns/' + payload.returnRequestId,
+          });
+        }
       }
     });
 
@@ -662,6 +673,9 @@ describe('rule catalogue', () => {
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(RETURN_IN_TRANSIT_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(RETURN_INSPECTED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(RETURN_RESOLVED_SUPPLIER_RULE.ruleKey)).toBe(

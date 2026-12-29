@@ -1199,19 +1199,40 @@ export const RETURN_RECEIVED_RULE: NotificationRule<ReturnReceivedPayload> = {
   },
 };
 
-export const RETURN_INSPECTED_RULE: NotificationRule<ReturnInspectedPayload> = {
+const returnInspection = {
   ...buyerReturnRule,
-  ruleKey: 'return.inspected',
   eventName: RETURN_REQUEST_EVENTS.RETURN_INSPECTED,
   payloadSchema: returnInspectedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'inspected',
+} as const;
+
+const returnInspectionTemplate = {
+  ...returnTemplate,
+  title: 'بازرسی کالای مرجوعی ثبت شد',
+  body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+} as const;
+
+export const RETURN_INSPECTED_SUPPLIER_RULE: AdditionalRecipient<ReturnInspectedPayload> = {
+  ...returnInspection,
+  ...supplierReceipt,
+  ruleKey: 'return.inspected-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   template: {
-    ...returnTemplate,
+    ...returnInspectionTemplate,
+    key: 'return.inspected-supplier.in-app',
+  },
+};
+
+export const RETURN_INSPECTED_RULE: NotificationRule<ReturnInspectedPayload> = {
+  ...returnInspection,
+  ruleKey: 'return.inspected',
+  additionalRecipient: RETURN_INSPECTED_SUPPLIER_RULE,
+  template: {
+    ...returnInspectionTemplate,
     key: 'return.inspected.in-app',
-    title: 'بازرسی کالای مرجوعی ثبت شد',
-    body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
   },
 };
 

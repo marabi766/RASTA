@@ -294,7 +294,7 @@ describeWithKafka('event flow over Kafka', () => {
     );
   }
 
-  async function returnAudience() {
+  async function returnAudience(supplierRule: string) {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -307,11 +307,15 @@ describeWithKafka('event flow over Kafka', () => {
       { userId: muted, role: 'ORGANIZATION_ADMIN' },
       { userId: driver, role: 'DRIVER' },
     ]);
-    for (const tenant of [supplier, foreign]) {
-      w.recipients.answers.set(tenant, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
-    }
+    const seller = newUserId();
+    w.recipients.answers.set(supplier, [
+      { userId, role: 'ORGANIZATION_ADMIN' },
+      { userId: seller, role: 'SUPPLIER' },
+    ]);
+    w.recipients.answers.set(foreign, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    await optIntoRule(supplier, seller, supplierRule);
     await optOutOfCategory(buyer, muted, 'ORDERS');
-    return { buyer, supplier, foreign, userId, muted, driver };
+    return { buyer, supplier, foreign, userId, muted, driver, seller };
   }
 
   async function expectPrivateRewards(
@@ -337,16 +341,14 @@ describeWithKafka('event flow over Kafka', () => {
   async function expectPrivateReturns(
     { buyer, supplier, foreign, userId, muted, driver }: Awaited<ReturnType<typeof returnAudience>>,
     notices: readonly { id: string }[],
-    supplierNotices: readonly { id: string }[] = [],
+    supplierNotices: readonly { id: string }[],
   ): Promise<void> {
-    for (const tenant of supplierNotices.length ? [foreign] : [supplier, foreign]) {
-      expect(await rowsFor(w.prisma, tenant)).toMatchObject({
-        intents: [],
-        deliveries: [],
-        emailDeliveries: [],
-        inApp: [],
-      });
-    }
+    expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+      intents: [],
+      deliveries: [],
+      emailDeliveries: [],
+      inApp: [],
+    });
     for (const [tenant, actor] of [
       [buyer, muted],
       [buyer, driver],
@@ -368,16 +370,10 @@ describeWithKafka('event flow over Kafka', () => {
   it.each(cancellationCases)(
     'delivers one cancellation from $cancelledFrom to each eligible recipient across replays',
     async ({ cancelledFrom, body }) => {
-      const audience = await returnAudience();
-      const { buyer, supplier, userId, muted } = audience;
-      const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
-      const seller = newUserId();
       const supplierRule = 'return.cancelled-supplier';
-      w.recipients.answers.set(supplier, [
-        { userId, role: 'ORGANIZATION_ADMIN' },
-        { userId: seller, role: 'SUPPLIER' },
-      ]);
-      await optIntoRule(supplier, seller, supplierRule);
+      const audience = await returnAudience(supplierRule);
+      const { buyer, supplier, userId, muted, seller } = audience;
+      const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
       const topic = SOURCE_TOPICS.marketplace;
       for (const [event, ruleKey] of [
         [requested, 'return.requested-supplier'],
@@ -518,73 +514,118 @@ describeWithKafka('event flow over Kafka', () => {
   );
 
   it(
-    'persists one buyer inspection notice across replay and respects roles, consent and tenant scope',
+    'persists one private inspection notice per eligible party across replay',
     async () => {
-      const audience = await returnAudience();
-      const { buyer, supplier, userId, muted } = audience;
+      const supplierRule = 'return.inspected-supplier';
+      const audience = await returnAudience(supplierRule);
+      const { buyer, supplier, userId, muted, seller } = audience;
       const event = returnInspected(buyer, supplier);
+      const supplierSourceId = event.eventId + ':' + supplierRule;
       const topic = SOURCE_TOPICS.marketplace;
       await publish(topic, event);
-      await waitFor('inspection intent', intentFor(event.eventId, buyer), DELIVERY_TIMEOUT_MS, 250);
+      await waitFor(supplierRule, intentFor(supplierSourceId, supplier), DELIVERY_TIMEOUT_MS, 250);
       await w.worker.tick();
-      const original = await asUser(buyer, userId, () => inbox.list({ limit: 2 }));
+      const buyerPage = await asUser(buyer, userId, () => inbox.list({ limit: 2 }));
+      const sellerPage = await asUser(supplier, seller, () => inbox.list({ limit: 2 }));
+      await replayAndWait(topic, supplier, event, supplierSourceId);
+      await w.worker.tick();
+      const queries = w.recipients.queries.filter((q) => q.correlationId === event.correlationId);
+      expect(queries).toHaveLength(2);
+      expect(queries).toContainEqual(
+        expect.objectContaining({
+          organizationId: buyer,
+          roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+        }),
+      );
+      expect(queries).toContainEqual(
+        expect.objectContaining({
+          organizationId: supplier,
+          roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+        }),
+      );
       const content = {
-        ruleKey: 'return.inspected',
         subjectType: 'ReturnRequest',
         subjectId: event.aggregateId,
         actionPath: '/returns/' + event.aggregateId,
         title: 'بازرسی کالای مرجوعی ثبت شد',
         body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
       };
-      expect(original.items).toMatchObject([content]);
-      expectNotDisclosed(
-        original,
-        [
-          supplier,
-          event.payload.orderId,
-          event.payload.returnShipmentId,
-          event.payload.reportDocumentId!,
-          event.payload.inspectedAt,
-          'PRIVATE-RETURN-LINE',
-          'PRIVATE-PRODUCT',
-        ],
-        { input: event.payload },
-      );
-      const notice = original.items[0]!;
-      expect([notice.title, notice.body].join(' ')).not.toMatch(/بازپرداخت|استرداد|بازگشت وجه/);
-
-      await replayAndWait(topic, buyer, event);
-      await w.worker.tick();
-      const rows = await rowsFor(w.prisma, buyer);
-      expect(
-        w.recipients.queries.filter((q) => q.correlationId === event.correlationId),
-      ).toMatchObject([
-        { organizationId: buyer, roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'] },
-      ]);
-      expect(rows.intents).toMatchObject([
-        { sourceEventId: event.eventId, ruleKey: content.ruleKey, status: 'DISPATCHED' },
-      ]);
-      expect(rows.intents[0]?.contextData).toEqual({ returnRequestId: event.aggregateId });
-      expect(rows.deliveries).toHaveLength(2);
-      expect(rows.deliveries).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ userId, status: 'SENT', attemptCount: 1 }),
+      const privateValues = [
+        event.payload.orderId,
+        event.payload.returnShipmentId,
+        event.payload.reportDocumentId!,
+        event.payload.inspectedAt,
+        'PRIVATE-RETURN-LINE',
+        'PRIVATE-PRODUCT',
+      ];
+      for (const {
+        organizationId,
+        recipient,
+        suppressed,
+        ruleKey,
+        sourceEventId,
+        page,
+        other,
+        otherPage,
+      } of [
+        {
+          organizationId: buyer,
+          recipient: userId,
+          suppressed: muted,
+          ruleKey: 'return.inspected',
+          sourceEventId: event.eventId,
+          page: buyerPage,
+          other: supplier,
+          otherPage: sellerPage,
+        },
+        {
+          organizationId: supplier,
+          recipient: seller,
+          suppressed: userId,
+          ruleKey: supplierRule,
+          sourceEventId: supplierSourceId,
+          page: sellerPage,
+          other: buyer,
+          otherPage: buyerPage,
+        },
+      ]) {
+        expect(page.items).toMatchObject([{ ...content, ruleKey }]);
+        expectNotDisclosed(page, [other, ...privateValues], { input: event.payload });
+        const notice = page.items[0]!;
+        expect([notice.title, notice.body].join(' ')).not.toMatch(/بازپرداخت|استرداد|بازگشت وجه/);
+        const rows = await rowsFor(w.prisma, organizationId);
+        expect(rows.intents).toMatchObject([{ sourceEventId, ruleKey, status: 'DISPATCHED' }]);
+        expect(rows.intents[0]?.contextData).toEqual({ returnRequestId: event.aggregateId });
+        expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
+        expect(rows.deliveries).toHaveLength(2);
+        expect(rows.deliveries).toContainEqual(
+          expect.objectContaining({ userId: recipient, status: 'SENT', attemptCount: 1 }),
+        );
+        expect(rows.deliveries).toContainEqual(
           expect.objectContaining({
-            userId: muted,
+            userId: suppressed,
             status: 'SUPPRESSED',
             attemptCount: 0,
             suppressionReason: 'PREFERENCE_OPT_OUT',
           }),
-        ]),
-      );
-      expect(rows.inApp).toMatchObject([
-        { ...content, id: notice.id, organizationId: buyer, userId },
-      ]);
-      await asUser(buyer, userId, async () => {
-        expect(await inbox.list({ limit: 2 })).toEqual(original);
-        expect(await inbox.get(notice.id)).toEqual(notice);
-      });
-      await expectPrivateReturns(audience, rows.inApp);
+        );
+        expect(rows.emailDeliveries).toHaveLength(2);
+        for (const email of rows.emailDeliveries) {
+          expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+        }
+        expect(rows.inApp).toMatchObject([
+          { ...content, id: notice.id, organizationId, userId: recipient, ruleKey },
+        ]);
+        await asUser(organizationId, recipient, async () => {
+          expect(await inbox.list({ limit: 2 })).toEqual(page);
+          expect(await inbox.get(notice.id)).toEqual(notice);
+          await expect(inbox.get(otherPage.items[0]!.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        });
+      }
+      await expectPrivateReturns(audience, buyerPage.items, sellerPage.items);
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );

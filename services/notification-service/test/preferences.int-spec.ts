@@ -29,6 +29,7 @@ import {
 import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
 import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
+import { returnInspected } from './return-inspected';
 import { returnReceipts } from './return-receipts';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
@@ -120,6 +121,7 @@ describe('preferences decide who is told', () => {
         returnReceipts(buyer, supplier, 'REQUESTED').requested,
     },
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
+    { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
     {
       scenario: 'physical return resolution',
       ruleKey: 'return.resolved',
@@ -308,6 +310,9 @@ describe('preferences decide who is told', () => {
         String(event.payload.requestedBy ?? event.payload.returnShipmentId),
         'PRIVATE-PRODUCT',
         event.eventName === 'RETURN_REQUESTED' ? 'PRIVATE-LINE' : 'PRIVATE-RETURN-LINE',
+        ...(event.eventName === 'RETURN_INSPECTED'
+          ? [String(event.payload.reportDocumentId), String(event.payload.inspectedAt)]
+          : []),
         ...(event.eventName === 'RETURN_RESOLVED' ? ['RESTOCK'] : []),
       ];
       expectNotDisclosed(buyerRows.inApp, [supplier, ...privateFacts], { input: event.payload });
