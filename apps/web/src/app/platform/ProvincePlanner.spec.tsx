@@ -2120,6 +2120,154 @@ function openTransitivePlanner(): void {
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
 }
 
+it('keeps a shared chain until its last user leaves, then reviews and undoes a subset', () => {
+  openTransitivePlanner();
+  toggle('اول');
+  toggle('دوم');
+  completeDraft();
+  toggle('اول');
+  expect(screen.queryByRole('alert')).toBeNull();
+  const before = download();
+  expect(JSON.parse(before)).toEqual({
+    ...plan,
+    modules: ['insurance', 'inventory', 'parts', 'procurement'],
+  });
+
+  toggle('دوم');
+  const choices = within(screen.getByRole('group', { name: 'پیش‌نیازهای قابل حذف' }));
+  const base = choices.getByRole('checkbox', { name: 'حذف پایه' });
+  const middle = choices.getByRole('checkbox', { name: 'حذف میانی' });
+  expect(choices.queryAllByRole('checkbox', { checked: true })).toHaveLength(0);
+  expect(base).toBeDisabled();
+  expect(base).toHaveAccessibleDescription('پیش‌نیاز «میانی» است.');
+  middle.focus();
+  fireEvent.click(middle);
+  expect(middle).toHaveFocus();
+  expect(base).toBeEnabled();
+  fireEvent.click(base);
+  expect(getPlan()).toBeNull();
+  fireEvent.click(middle);
+  expect(base).not.toBeChecked();
+  expect(base).toBeDisabled();
+  fireEvent.click(middle);
+  fireEvent.click(confirmRemoval());
+  expect(JSON.parse(download())).toEqual({ ...plan, modules: ['insurance', 'parts'] });
+  restoreRemoval();
+  expect(download()).toBe(before);
+
+  toggle('دوم');
+  toggle('حذف میانی');
+  toggle('حذف پایه');
+  fireEvent.click(confirmRemoval());
+  expect(checkedModules()).toEqual(['مستقل']);
+  expect(getPlan()).toBeNull();
+  restoreRemoval();
+  expect(download()).toBe(before);
+});
+
+it('protects an independently checked intermediate and its automatic prerequisite', () => {
+  openTransitivePlanner();
+  toggle('میانی');
+  previewModule('اول');
+  fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+  toggle('اول');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(JSON.parse(download())).toEqual({
+    ...plan,
+    modules: ['insurance', 'parts', 'procurement'],
+  });
+});
+
+it('keeps manual parts orders, cancels cleanup locally and exports only a confirmed selection', async () => {
+  const { container } = boot(['insurance']);
+  await expectLocalOnly(async () => {
+    const returns = 'حمل مرجوعی قطعات';
+    const inventory = 'حذف مدیریت موجودی انبار';
+    toggle('سفارش مستقیم قطعات');
+    previewModule(returns);
+    fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+    const before = download();
+    toggle(returns);
+    const warning = within(screen.getByRole('alert'));
+    expect(warning.getAllByRole('checkbox')).toHaveLength(1);
+    toggle(inventory);
+    expect(getPlan()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(warning.getByRole('button', { name: 'انصراف' }));
+    expect(screen.getByRole('checkbox', { name: returns })).toHaveFocus();
+    expect(download()).toBe(before);
+    expect(screen.getByRole('button', { name: undoAddition })).toBeEnabled();
+
+    toggle(returns);
+    expect(screen.getByRole('checkbox', { name: inventory })).not.toBeChecked();
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      modules: ['insurance', 'inventory', 'parts'],
+    });
+    restoreRemoval();
+    toggle(returns);
+    toggle(inventory);
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download())).toEqual({ ...plan, modules: ['insurance', 'parts'] });
+    pick(file(download()));
+    expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+  });
+});
+
+it('rejects empty cleanup during a cascade even when the remaining prerequisite is optional', () => {
+  boot(['parts']);
+  const returns = 'حمل مرجوعی قطعات';
+  toggle(returns);
+  fireEvent.click(completionFor(returns));
+  toggle('سفارش مستقیم قطعات');
+  expect(within(screen.getByRole('alert')).getByRole('listitem')).toHaveTextContent(returns);
+  toggle('حذف مدیریت موجودی انبار');
+  expect(confirmRemoval()).toBeDisabled();
+  expect(getPlan()).toBeNull();
+  toggle('حذف مدیریت موجودی انبار');
+  fireEvent.click(confirmRemoval());
+  expect(JSON.parse(download())).toMatchObject({ modules: ['inventory'] });
+});
+
+it('distinguishes an RFQ prerequisite added by file selection from explicit imported demands', async () => {
+  boot(['insurance']);
+  const rfq = 'استعلام محرمانهٔ قیمت';
+  const contents = JSON.stringify({ ...plan, modules: ['procurement', 'rfq'] });
+  pick(file(contents));
+  await selectAdditions();
+  toggle('افزودن استعلام محرمانهٔ قیمت از فایل');
+  confirmAdditions();
+  reset();
+  restoreReset();
+  toggle(rfq);
+  toggle('حذف تجمیع تقاضاها');
+  fireEvent.click(confirmRemoval());
+  expect(checkedModules()).toEqual(['بیمه']);
+
+  await applyFile(contents);
+  toggle(rfq);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(JSON.parse(download())).toEqual({ ...plan, modules: ['procurement'] });
+});
+
+it('protects a corrected prerequisite once the identical plan explicitly includes it', async () => {
+  boot(['insurance']);
+  const rfq = 'استعلام محرمانهٔ قیمت';
+  pick(file(incomplete));
+  fireEvent.click(await screen.findByRole('button', { name: reviewDependencies }));
+  fireEvent.click(screen.getByRole('button', { name: applyCorrection }));
+  toggle(rfq);
+  expect(screen.getByRole('checkbox', { name: 'حذف تجمیع تقاضاها' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+
+  await applyFile(download());
+  expect(undo()).toBeEnabled();
+  toggle(rfq);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(JSON.parse(download())).toEqual({ ...plan, modules: ['procurement'] });
+});
+
 it('previews an unchecked module and its whole chain, then cancels or undoes one local edit', async () => {
   openTransitivePlanner();
   await expectLocalOnly(async () => {
