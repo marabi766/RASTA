@@ -554,8 +554,9 @@ describe('resolved return to payer settlement', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
 
-  function reviewLink(row: HTMLElement, returnId: string, pageLinks = 1): URL {
+  function settlementReviewUrl(row: HTMLElement, returnId: string, pageLinks = 1): URL {
     const anchor = within(row).getByRole<HTMLAnchorElement>('link', { name: reviewName });
+    expect(anchor).toBeVisible();
     expect(document.querySelectorAll('a[href^="/settlements/"]')).toHaveLength(pageLinks);
     expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(anchor.href);
@@ -573,6 +574,11 @@ describe('resolved return to payer settlement', () => {
       returnId,
     });
     expect(document.body).not.toHaveTextContent(settlement.id);
+    return url;
+  }
+
+  function reviewLink(row: HTMLElement, returnId: string, pageLinks = 1): URL {
+    const url = settlementReviewUrl(row, returnId, pageLinks);
     // The transaction identifier belongs only in the verified destination path.
     expectNotDisclosed(document.body.innerHTML.replaceAll(`/transactions/${transaction.id}?`, ''), [
       transaction.id,
@@ -669,11 +675,7 @@ describe('resolved return to payer settlement', () => {
           shipments,
           pendingCase,
         );
-        show(await follow(url));
-        expect(screen.getByRole('heading', { name: 'پیگیری بازپرداخت کالا' })).toHaveAttribute(
-          'id',
-          url.hash.slice(1),
-        );
+        await openSettlementReview(url);
         expect(screen.getByText(RETURN_ID)).toBeVisible();
         expect(screen.getByText(/پروندهٔ بازپرداخت در انتظار تصمیم/)).toHaveTextContent(
           'هنوز اعتباری برای این پرونده ثبت نشده است',
@@ -1497,6 +1499,13 @@ describe('resolved return to payer settlement', () => {
     const sibling = { ...request, id: second.id, returnShipmentId: 'RSP_' + 'D'.repeat(26) };
     const siblingReversalId = 'SRV_' + 'D'.repeat(26);
     const siblingCredit = { ...reversal.outcome, reversalId: siblingReversalId };
+    const siblingShipments = {
+      items: shipments.items.map((row) => ({
+        ...row,
+        id: sibling.returnShipmentId,
+        returnRequestId: sibling.id,
+      })),
+    };
     const postingReads = reviewReads.slice(3);
     const pairReads = [
       ...postingReads.slice(0, -2),
@@ -1546,6 +1555,12 @@ describe('resolved return to payer settlement', () => {
       );
     }
 
+    function expectNoRefundLinks(container: HTMLElement = document.body): void {
+      expectNoRefundTransaction(container);
+      expect(within(container).queryByRole('link', { name: reviewName })).toBeNull();
+      expect(container.querySelector('a[href^="/settlements/"], a[href*="lookup="]')).toBeNull();
+    }
+
     function pairEvidence(
       siblingOutcome: typeof reversal.outcome | typeof pending.outcome,
       record: unknown = reversal,
@@ -1555,13 +1570,7 @@ describe('resolved return to payer settlement', () => {
         settlement,
         { items: [sibling, request] },
         order,
-        {
-          items: shipments.items.map((row) => ({
-            ...row,
-            id: sibling.returnShipmentId,
-            returnRequestId: sibling.id,
-          })),
-        },
+        siblingShipments,
         shipments,
         {
           ...reversal,
@@ -1627,11 +1636,12 @@ describe('resolved return to payer settlement', () => {
       gateway.mockClear();
       if (posted) {
         expect(document.body).toHaveTextContent(credit);
+        settlementReviewUrl(refundRow(RETURN_ID), RETURN_ID);
         verifiedTransactionUrl();
       } else {
         expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
         expect(document.body).not.toHaveTextContent(/ریال/);
-        expectNoRefundTransaction();
+        expectNoRefundLinks();
       }
       const target = follow(openReturn, `/returns/${RETURN_ID}`);
       expect(target.searchParams.get('walletRefund')).not.toBe(
@@ -1713,7 +1723,7 @@ describe('resolved return to payer settlement', () => {
         } else {
           expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
           expect(document.body).not.toHaveTextContent(/ریال|ثبت سند برگشت در دفتر کل تأیید شد/);
-          expectNoRefundTransaction();
+          expectNoRefundLinks();
         }
       },
     );
@@ -1844,15 +1854,47 @@ describe('resolved return to payer settlement', () => {
       expectScopedReads(payer, [transactionPath, settlementPath, transactionPath, settlementPath]);
     });
 
-    it('keeps the posted credit and its transaction off the pending sibling row', async () => {
+    it('opens the matching settlement review for each equal partial refund in the wallet', async () => {
+      await start([transaction], pairReads, ...pairEvidence(siblingCredit));
+      await showPair(follow(openReview, '/wallet'), siblingCredit);
+      const first = settlementReviewUrl(refundRow(RETURN_ID), RETURN_ID, 2);
+      const other = settlementReviewUrl(refundRow(sibling.id), sibling.id, 2);
+
+      for (const [url, selected, delivery, outcome] of [
+        [first, request, shipments, reversal.outcome],
+        [other, sibling, siblingShipments, siblingCredit],
+      ] as const) {
+        gateway.mockClear();
+        respond(settlement, transaction, selected, order, delivery, {
+          ...reversal,
+          returnRequestId: selected.id,
+          outcome,
+        });
+        await openSettlementReview(url);
+        expect(screen.getByText(selected.id)).toBeVisible();
+        expect(screen.queryByText(selected === request ? sibling.id : RETURN_ID)).toBeNull();
+        expect(screen.getByText(credit)).toBeVisible();
+        expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent(
+          'هیچ انتقال بانکی واقعی',
+        );
+        expectScopedReads(payer, [
+          settlementPath,
+          transactionPath,
+          ...evidence.map((path) => path.replace(RETURN_ID, selected.id)),
+        ]);
+      }
+    });
+
+    it('keeps the posted credit and both evidence links off the pending sibling row', async () => {
       await start([transaction], pairReads, ...pairEvidence(pending.outcome));
       await showPair(follow(openReview, '/wallet'), pending.outcome);
       const row = refundRow(sibling.id);
       expect(row).toHaveTextContent('بازپرداخت در انتظار تصمیم است');
       expect(row).not.toHaveTextContent(/ریال/);
-      expectNoRefundTransaction(row);
+      expectNoRefundLinks(row);
       const posted = refundRow(RETURN_ID);
       expect(posted).toHaveTextContent(credit);
+      settlementReviewUrl(posted, RETURN_ID);
       verifiedTransactionUrl(RETURN_ID, posted);
     });
 
@@ -1865,7 +1907,7 @@ describe('resolved return to payer settlement', () => {
       await showPair(review, reversal.outcome);
       expect(screen.getByText(unavailable)).toBeVisible();
       expect(document.body).not.toHaveTextContent(credit);
-      expectNoRefundTransaction();
+      expectNoRefundLinks();
     });
 
     it('keeps a legacy credit visible without inferring a transaction from the amount', async () => {
@@ -1887,6 +1929,7 @@ describe('resolved return to payer settlement', () => {
       await showWallet(review);
       expectScopedReads(payer, reviewReads);
       expect(document.body).toHaveTextContent(credit);
+      settlementReviewUrl(refundRow(RETURN_ID), RETURN_ID);
       expectNoRefundTransaction();
     });
 
@@ -1913,6 +1956,7 @@ describe('resolved return to payer settlement', () => {
         expectScopedReads(payer, reviewReads.slice(0, 4));
         expect(screen.getByText(unavailable)).toBeVisible();
         expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+        expectNoRefundLinks();
         expect(document.body).not.toHaveTextContent(/ریال/);
       },
     );
@@ -1954,6 +1998,7 @@ describe('resolved return to payer settlement', () => {
         expect(screen.getByText(unavailable)).toBeVisible();
         expect(document.body).not.toHaveTextContent(transaction.id);
         expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+        expectNoRefundLinks();
       }
     });
 
@@ -1974,6 +2019,7 @@ describe('resolved return to payer settlement', () => {
       expect(screen.getByText(unavailable)).toBeVisible();
       expect(document.body).not.toHaveTextContent(RETURN_ID);
       expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      expectNoRefundLinks();
     });
 
     it('drops an expired selection when refreshing a pending return', async () => {
@@ -2122,6 +2168,7 @@ describe('resolved return to payer settlement', () => {
       for (const outcome of [
         null,
         { ...reversal, returnRequestId: second.id },
+        { ...reversal, settlementId: 'STL_' + 'C'.repeat(26) },
         { ...reversal, transactionId: 'TXN-2' },
         { ...reversal, payerOrganizationId: STRANGER },
         { ...reversal, payeeOrganizationId: STRANGER },
@@ -2149,7 +2196,7 @@ describe('resolved return to payer settlement', () => {
         expect(document.body).not.toHaveTextContent(/ریال/);
         expect(document.body).not.toHaveTextContent(RETURN_ID);
         expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
-        expectNoRefundTransaction();
+        expectNoRefundLinks();
       }
     });
   });
@@ -2958,6 +3005,14 @@ describe('resolved return to payer settlement', () => {
       params: Promise.resolve({ id: url.pathname.slice('/settlements/'.length) }),
       searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
     });
+  }
+
+  async function openSettlementReview(url: URL): Promise<void> {
+    show(await follow(url));
+    expect(screen.getByRole('heading', { name: 'پیگیری بازپرداخت کالا' })).toHaveAttribute(
+      'id',
+      url.hash.slice(1),
+    );
   }
 
   it('rechecks the same simulated partial credit on navigation and refresh', async () => {

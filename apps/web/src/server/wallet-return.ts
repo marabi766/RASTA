@@ -275,8 +275,9 @@ export interface WalletRefundReview {
   readonly rows: readonly {
     readonly returnId: string;
     readonly href: string;
-    /** A pending reversal never carries an estimated amount. */
+    /** A pending reversal carries neither an estimated amount nor evidence links. */
     readonly postedMinor: string | null;
+    readonly settlementHref: string | null;
     readonly transactionHref: string | null;
   }[];
 }
@@ -330,11 +331,13 @@ async function verifiedReview(
     const href = pageHref(session, `/returns/${encodeURIComponent(returnId)}`, {
       walletRefund: signPayload(session, PURPOSE, { ...origin, target }, TTL_SECONDS),
     });
+    const posted = outcome.status === 'APPLIED' ? outcome : null;
     rows.push({
       returnId,
       href,
-      postedMinor: outcome.status === 'APPLIED' ? outcome.grossMinor : null,
-      transactionHref: outcome.status === 'APPLIED' ? (outcome.transactionHref ?? null) : null,
+      postedMinor: posted?.grossMinor ?? null,
+      settlementHref: posted?.settlementHref ?? null,
+      transactionHref: posted?.transactionHref ?? null,
     });
   }
   return rows.length ? { orderId, transactionId: payment.id, rows } : null;
