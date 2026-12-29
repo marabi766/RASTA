@@ -199,7 +199,7 @@ describe('parts-only preferences', () => {
   );
 });
 
-const supplierReceipts = [
+const additionalReceipts = [
   'order.created-supplier',
   'order.funds-held-supplier',
   'order.confirmed-supplier',
@@ -219,8 +219,10 @@ const supplierReceipts = [
   'return.received-supplier',
   'return.inspected-supplier',
   'return.resolved-supplier',
+  'settlement.completed-payee',
 ];
-it.each(supplierReceipts)('keeps %s consent separate and in-app only', async (ruleKey) => {
+it.each(additionalReceipts)('keeps %s consent separate and in-app only', async (ruleKey) => {
+  const primaryRuleKey = ruleKey.replace(/-(supplier|payee)$/, '');
   const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
   const service = new PreferencesService(
     repository as unknown as PreferencesRepository,
@@ -229,6 +231,8 @@ it.each(supplierReceipts)('keeps %s consent separate and in-app only', async (ru
   const optIn = { scope: 'RULE', scopeKey: ruleKey, channel: 'IN_APP', enabled: true } as const;
   await runWithContext(context(), async () => {
     const query = { ruleKey, channel: 'IN_APP' } as const;
+    const primaryQuery = { ...query, ruleKey: primaryRuleKey };
+    const primaryBefore = await service.effective(primaryQuery);
     await expect(service.effective(query)).resolves.toMatchObject({ enabled: false });
     await expect(service.replaceOwn([{ ...optIn, channel: 'EMAIL' }])).rejects.toMatchObject({
       code: 'NOT_FOUND',
@@ -239,12 +243,13 @@ it.each(supplierReceipts)('keeps %s consent separate and in-app only', async (ru
     expect(repository.replaceOwn).toHaveBeenCalledWith(
       expect.objectContaining({ organizationId: 'ORG_A', userId: 'USR_1' }),
       [optIn],
-      expect.arrayContaining([ruleKey.replace('-supplier', ''), ruleKey]),
+      expect.arrayContaining([primaryRuleKey, ruleKey]),
     );
     await expect(service.effective(query)).resolves.toMatchObject({
       enabled: true,
       decidedBy: 'RULE',
     });
+    await expect(service.effective(primaryQuery)).resolves.toEqual(primaryBefore);
   });
 });
 

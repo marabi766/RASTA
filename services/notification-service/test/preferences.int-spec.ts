@@ -33,7 +33,11 @@ import { returnInspected } from './return-inspected';
 import { returnReceipts } from './return-receipts';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
-import { expectPrivateSettlementNotice, settlementNotices } from './settlement-completed';
+import {
+  expectPrivateSettlementNotice,
+  settlementNotices,
+  settlementPayeeNotice,
+} from './settlement-completed';
 import { walletOpeningNotice } from './wallet-opened';
 
 /**
@@ -488,12 +492,16 @@ describe('preferences decide who is told', () => {
 
   const financeNotices = [
     ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    { ...settlementPayeeNotice, actionPath: null },
     walletOpeningNotice,
   ];
   it.each(financeNotices)('limits $ruleKey to consenting organization admins', async (notice) => {
-    const organizationId = 'ORG_' + ulid();
-    const otherOrganizationId = 'ORG_' + ulid();
-    organizations.push(organizationId, otherOrganizationId);
+    const payer = organization();
+    const payee = organization();
+    const otherOrganizationId = organization();
+    const isPayee = notice.ruleKey === settlementPayeeNotice.ruleKey;
+    const organizationId = isPayee ? payee : payer;
+    const counterparty = isPayee ? payer : payee;
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
@@ -538,7 +546,12 @@ describe('preferences decide who is told', () => {
       enabled: false,
     });
 
-    const event = notice.createEvent(organizationId, otherOrganizationId);
+    const event = notice.createEvent(payer, payee);
+    const completed = event.eventName === 'SETTLEMENT_COMPLETED';
+    if (completed) {
+      // Membership in both parties must not transfer consent between them.
+      current.recipients.answers.set(counterparty, [{ userId: admin, role: 'ORGANIZATION_ADMIN' }]);
+    }
     const topic = SOURCE_TOPICS.economic;
     await expect(
       deliver(current, { ...event, streamKey: 'TXN_' + ulid() }, topic),
@@ -549,6 +562,7 @@ describe('preferences decide who is told', () => {
       reason: 'TENANT_MISMATCH',
     });
     expect(await rowsFor(w.prisma, organizationId)).toMatchObject({ intents: [], inApp: [] });
+    expect(await rowsFor(w.prisma, counterparty)).toMatchObject({ intents: [], inApp: [] });
     await deliver(current, event, topic);
     await expect(deliver(current, event, topic)).resolves.toBe('SKIPPED');
     await current.worker.tick();
@@ -557,9 +571,14 @@ describe('preferences decide who is told', () => {
     );
     await current.worker.tick();
 
-    expect(current.recipients.queries).toEqual([
-      expect.objectContaining({ organizationId, fresh: true }),
-    ]);
+    const queried = completed ? [payer, payee] : [payer];
+    expect(current.recipients.queries).toHaveLength(queried.length);
+    expect(current.recipients.queries).toEqual(
+      expect.arrayContaining(
+        queried.map((id) => expect.objectContaining({ organizationId: id, fresh: true })),
+      ),
+    );
+    expect((await rowsFor(w.prisma, counterparty)).inApp).toEqual([]);
     const rows = await rowsFor(w.prisma, organizationId);
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({});
@@ -572,7 +591,7 @@ describe('preferences decide who is told', () => {
         actionPath: notice.actionPath,
       },
     ]);
-    expectPrivateSettlementNotice(rows.inApp, event);
+    expectPrivateSettlementNotice(rows.inApp, event, organizationId);
     expect(rows.resolutions.map(({ userId }) => userId)).not.toContain(unauthorized);
     for (const row of rows.resolutions) expect(row.emailSnapshot).toBeNull();
     expect(rows.emailDeliveries).toHaveLength(3);

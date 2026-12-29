@@ -53,7 +53,9 @@ import {
 } from '../../test/reward-granted';
 import {
   expectPrivateSettlementNotice as expectPrivateFinanceNotice,
+  settlementCompleted,
   settlementNotices,
+  settlementPayeeNotice,
 } from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer, type ConsumerFactory } from '../intake/dispatcher.consumer';
@@ -315,6 +317,65 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('retries a rolled-back payee receipt without duplicating the payer receipt', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const payer = 'ORG-ONE';
+      const payee = 'ORG-TWO';
+      const event = settlementCompleted(payer, payee);
+      const failure = new Error('Temporary payee write failure');
+      let failOnce = true;
+      const { repository, create } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          expect(getOrganizationId()).toBe(row.organizationId);
+          if (row.organizationId === payee && failOnce) {
+            failOnce = false;
+            throw failure;
+          }
+          return row;
+        },
+      );
+      const consumer = partsConsumer(repository);
+      const context = createSystemContext({
+        organizationId: payer,
+        callerService: event.producer,
+        correlationId: event.correlationId,
+      });
+      const source = { ...economicSource, key: event.streamKey };
+      const retry = { ...source, topic: source.topic + '.retry' };
+      const stored = db.prepare('SELECT id FROM notification_intent WHERE organization_id = ?');
+      await expect(consumer.handle(event, source)).rejects.toMatchObject({
+        reason: 'TENANT_MISMATCH',
+      });
+      await runWithContext({ ...context, organizationId: payee }, async () => {
+        await expect(consumer.handle(event, source)).rejects.toMatchObject({
+          reason: 'TENANT_MISMATCH',
+        });
+      });
+      expect(create).not.toHaveBeenCalled();
+      await runWithContext(context, async () => {
+        await expect(consumer.handle(event, source)).rejects.toBe(failure);
+        expect(getOrganizationId()).toBe(payer);
+        const payerRows = stored.all(payer);
+        expect(payerRows).toHaveLength(1);
+        expect(stored.all(payee)).toHaveLength(0);
+        await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
+          'SKIPPED',
+        );
+        expect(stored.all(payer)).toEqual(payerRows);
+        expect(stored.all(payee)).toHaveLength(1);
+        expect(stored.all('ORG-FOREIGN')).toHaveLength(0);
+        expect(getOrganizationId()).toBe(payer);
+      });
     } finally {
       db.close();
     }
@@ -1832,6 +1893,7 @@ describe('notification dispatch transaction', () => {
 
   const financeNotices = [
     ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    { ...settlementPayeeNotice, actionPath: null },
     walletOpeningNotice,
     ...reservationNotices,
     ...holdNotices,
@@ -1841,7 +1903,11 @@ describe('notification dispatch transaction', () => {
     const event = notice.createEvent('ORG-ONE', 'ORG-TWO');
     const decision = decideIntake(event, economicSource, financeRules);
     if (decision.kind !== 'INTENT') throw new Error('Expected a finance intent');
-    Object.assign(h.intent, decision.intent);
+    const isPayee = notice.ruleKey === settlementPayeeNotice.ruleKey;
+    const expectedOrganizationId = isPayee ? 'ORG-TWO' : 'ORG-ONE';
+    const receipt = isPayee ? decision.additional : decision;
+    if (!receipt) throw new Error('Expected a payee intent');
+    Object.assign(h.intent, receipt.intent);
     h.recipients[0].role = 'ORGANIZATION_ADMIN';
     h.recipients[1].role = 'SYSTEM_ADMIN';
     const readers = ['one', 'union', 'system'];
@@ -1853,7 +1919,7 @@ describe('notification dispatch transaction', () => {
       { userId: 'mixed', role: 'AUDITOR', email: null },
       { userId: 'muted', role: 'UNION_ADMIN', email: null },
     );
-    for (const userId of [...readers, 'three', 'audit', 'mixed', 'muted']) {
+    for (const userId of ['union', 'system', 'three', 'audit', 'mixed', 'muted', 'foreign']) {
       h.preferences.push({
         userId,
         scope: 'CATEGORY',
@@ -1864,6 +1930,7 @@ describe('notification dispatch transaction', () => {
     }
     h.preferences.push(
       { userId: 'two', scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP', enabled: true },
+      { userId: 'one', scope: 'RULE', scopeKey: notice.ruleKey, channel: 'IN_APP', enabled: true },
       { userId: 'one', scope: 'CATEGORY', scopeKey: 'FINANCE', channel: 'EMAIL', enabled: true },
       {
         userId: 'muted',
@@ -1914,15 +1981,21 @@ describe('notification dispatch transaction', () => {
       await h.run();
       expect(h.resolve).toHaveBeenCalledWith(
         expect.objectContaining({
-          organizationId: 'ORG-ONE',
+          organizationId: expectedOrganizationId,
           fresh: true,
           roles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
           excludedRoles: ['AUDITOR'],
         }),
       );
+      const memberIds = [...readers, 'two', 'muted'];
+      const filter = h.findPreferences.mock.calls[0]?.[0].where;
+      expect(filter?.organizationId).toBe(expectedOrganizationId);
+      expect(filter?.userId.in).toHaveLength(memberIds.length);
+      expect(filter?.userId.in).toEqual(expect.arrayContaining(memberIds));
       expect(h.updateMany).toHaveBeenCalledTimes(2);
       expect(h.commit).toHaveBeenCalledTimes(1);
       expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox.mock.calls[0]?.[0].data).toHaveLength(readers.length);
       const rows = db
         .prepare('SELECT notice FROM inbox WHERE organization_id = ?')
         .all(organizationId)
@@ -1931,7 +2004,7 @@ describe('notification dispatch transaction', () => {
       for (const userId of readers) {
         expect(rows).toContainEqual(
           expect.objectContaining({
-            organizationId: 'ORG-ONE',
+            organizationId: expectedOrganizationId,
             userId,
             ruleKey: notice.ruleKey,
             title: notice.title,
@@ -1940,10 +2013,12 @@ describe('notification dispatch transaction', () => {
           }),
         );
       }
-      expectPrivateFinanceNotice(rows, event);
+      expectPrivateFinanceNotice(rows, event, expectedOrganizationId);
+      expect(h.deliveries).toHaveBeenCalledTimes(1);
+      expect(h.deliveries.mock.calls[0]?.[0].data).toHaveLength(memberIds.length * 2);
       expect(h.deliveries).toHaveBeenCalledWith({
         data: expect.arrayContaining(
-          [...readers, 'two', 'muted'].map((userId) =>
+          memberIds.map((userId) =>
             expect.objectContaining({
               userId,
               channel: 'EMAIL',
@@ -3008,6 +3083,7 @@ describe('provincial notification claims', () => {
   ];
   const financeKeys = [
     'settlement.completed',
+    'settlement.completed-payee',
     'settlement.refused',
     'wallet.opened',
     'funds.held',

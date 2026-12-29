@@ -86,13 +86,19 @@ export const settlementNotices = [
   },
 ] as const;
 
+export const settlementPayeeNotice = {
+  ...settlementNotices[0],
+  ruleKey: 'settlement.completed-payee',
+} as const;
+
 export function expectPrivateSettlementNotice(
   inbox: unknown,
   event: EventEnvelope<Record<string, string>>,
+  recipientOrganizationId = event.tenantId,
 ): void {
   expectNotDisclosed(
     inbox,
-    Object.values(event.payload).filter((value) => value !== event.tenantId),
+    Object.values(event.payload).filter((value) => value !== recipientOrganizationId),
     { input: event.payload },
   );
 }

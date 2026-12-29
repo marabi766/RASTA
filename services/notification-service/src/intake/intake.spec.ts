@@ -378,14 +378,19 @@ describe('recorded settlement intake', () => {
   const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
   const source = { topic: 'rasta.economic.v1', partition: 0 };
 
-  it('scopes an opaque replay-stable subject to the payer and the transaction stream', () => {
+  it('keeps separate private payer and payee receipts on the same transaction stream', () => {
     const first = decideIntake(event, source, rules);
     const replay = decideIntake(
       { ...event, eventId: ulid() },
       { ...source, topic: source.topic + '.retry' },
       rules,
     );
-    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT')
+    if (
+      first.kind !== 'INTENT' ||
+      replay.kind !== 'INTENT' ||
+      !first.additional ||
+      !replay.additional
+    )
       throw new Error('expected settlement intents');
     expect(first.intent).toMatchObject({
       organizationId: 'ORG-ONE',
@@ -397,10 +402,36 @@ describe('recorded settlement intake', () => {
       dedupeKey: replay.intent.dedupeKey,
     });
     expect(first.intent.contextData).toEqual({});
+    const { intent, rule } = first.additional;
+    expect(intent).toMatchObject({
+      organizationId: 'ORG-TWO',
+      ruleKey: 'settlement.completed-payee',
+      sourceEventId: event.eventId + ':settlement.completed-payee',
+      sourceTopic: source.topic,
+      sourcePartitionKey: event.streamKey,
+      sourceStreamSeq: 2n,
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      dedupeKey: replay.additional.intent.dedupeKey,
+    });
+    expect(intent.contextData).toEqual({});
+    expect(intent.subjectId).toBe(replay.additional.intent.subjectId);
+    expect(intent.subjectId).not.toBe(first.intent.subjectId);
+    expect(intent.dedupeKey).not.toBe(first.intent.dedupeKey);
+    const payerOnly = {
+      scope: 'RULE',
+      scopeKey: first.rule.ruleKey,
+      channel: 'IN_APP',
+      enabled: true,
+    } as const;
+    expect(resolvePreference([payerOnly], rule, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(false);
+    expect(() => decideIntake(event, { ...source, key: event.aggregateId }, rules)).toThrow(
+      PoisonEventError,
+    );
     expect(() => decideIntake(event, delivery, rules)).toThrow(PoisonEventError);
   });
 
   it.each([
+    { eventId: 'not-a-ulid' },
     { tenantId: 'ORG-TWO' },
     { producer: 'marketplace-service' },
     { eventVersion: 2 },
@@ -413,6 +444,7 @@ describe('recorded settlement intake', () => {
     { payload: { ...event.payload, organizationId: 'ORG-OTHER' } },
     { payload: { ...event.payload, payerOrganizationId: 'ORG-OTHER' } },
     { payload: { ...event.payload, payeeOrganizationId: 'ORG-ONE' } },
+    { payload: { ...event.payload, payeeOrganizationId: '' } },
     { payload: { ...event.payload, journalId: 'invalid' } },
     { payload: { ...event.payload, currency: 'USD' } },
     { payload: { ...event.payload, netAmountMinor: '9007199242395314' } },
@@ -440,6 +472,7 @@ describe('refused settlement intake', () => {
     const next = decideIntake({ ...event, eventId: ulid(), streamSeq: 3 }, source, rules);
     if (first.kind !== 'INTENT' || replay.kind !== 'INTENT' || next.kind !== 'INTENT')
       throw new Error('expected refusal intents');
+    expect(first.additional).toBeUndefined();
     expect(first.intent).toMatchObject({
       organizationId: 'ORG-ONE',
       ruleKey: 'settlement.refused',
