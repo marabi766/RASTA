@@ -369,7 +369,7 @@ describe('economic purchase rewards', () => {
 
   // An extracted member has the same site hash in a mock and in an indirect
   // invocation. Check the surrounding Jest operation independently of the hash.
-  function controllerMockCount(source: string, file: string): number {
+  function reviewedMockCount(source: string, file: string): number {
     const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
     const methods = new Set([
       'mockResolvedValue',
@@ -377,6 +377,9 @@ describe('economic purchase rewards', () => {
       'mockClear',
       'mockImplementation',
     ]);
+    const posting = file === reward + 'purchase-posting-simulation.spec.ts';
+    const recovery = file === reward + 'fixture-recovery.spec.ts';
+    if (posting) methods.add('mockRejectedValueOnce');
     let count = 0;
     function isMock(ref: ts.PropertyAccessExpression): boolean {
       const use = ref.parent;
@@ -401,7 +404,12 @@ describe('economic purchase rewards', () => {
       );
     }
     function visit(node: ts.Node): void {
-      if (ts.isPropertyAccessExpression(node) && node.name.text === '$queryRaw' && isMock(node))
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        (node.name.text === '$queryRaw' ||
+          ((posting || recovery) && node.name.text === '$executeRaw')) &&
+        isMock(node)
+      )
         count++;
       ts.forEachChild(node, visit);
     }
@@ -416,7 +424,7 @@ describe('economic purchase rewards', () => {
     const reviewed = inventory.filter((row) => row.file === file);
     expect(actual).toHaveLength(133);
     expect(reviewed.map(key)).toEqual(actual.map(key));
-    expect(controllerMockCount(source, file)).toBe(actual.length);
+    expect(reviewedMockCount(source, file)).toBe(actual.length);
     for (const row of reviewed) {
       expect(row.decision).toMatch(
         /^platform-wide: Jest (?:mock|check) .+\. No database access\.$/,
@@ -426,16 +434,16 @@ describe('economic purchase rewards', () => {
     expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
     const indirect = source.replace('tx.$queryRaw.mockClear()', 'tx.$queryRaw.call(tx, sql)');
     expect(sites(indirect, file).map(key)).toEqual(actual.map(key));
-    expect(controllerMockCount(indirect, file)).toBe(actual.length - 1);
+    expect(reviewedMockCount(indirect, file)).toBe(actual.length - 1);
   });
 
   const allMockReferences = /\.\$(?:query|execute)Raw(?:Unsafe)?\b/g;
   it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
-    ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
+    ['fixture-recovery.spec.ts', 'db.$queryRaw', 4],
     ['purchase-compensation.spec.ts', allMockReferences, 19],
     ['purchase-points.spec.ts', allMockReferences, 34],
-    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 53],
+    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 55],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
@@ -446,6 +454,9 @@ describe('economic purchase rewards', () => {
     expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
     for (const row of reviewed) {
       expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    if (name === 'fixture-recovery.spec.ts' || name === 'purchase-posting-simulation.spec.ts') {
+      expect(reviewedMockCount(source, file)).toBe(count);
     }
     const changed = source.replace(reference, '$&(sql)');
     expect(unclassified(sites(changed, file), reviewed)).toHaveLength(
@@ -911,8 +922,18 @@ describe('interpolated SQL fragments and compensation guards', () => {
           'eb1d876a450e209c4c2590396ed1303e9ff43469ea7324610be63e4101bdab8b',
         'lookupPurchaseReversal()':
           'da6f83ec67fa219b9f6f11af53dbf294faaab90c9f9369a76425f43f457311dd',
+        // Both lookup paths validate a bounded, distinct list before reading
+        // the owner's grants and corresponding offsets on a single snapshot.
+        reversalLookupIdsSchema: 'df2ac9bea78cf482335d15d2382348e0fea06efe405f908e337187bdb08c5e59',
+        'checkedReversalIds()': '580adeaaba6e4e365f8345e133b0ac22539a765aaa92d8c6047d764334b88412',
         'lookupPurchaseReversals()':
-          '878eecaa3d8894d06c04347c026dc044dd126ea30f71cca88924b0f51cddc272',
+          'e807f3decfb04ec61bdc02409fefbc383a769d8a9bb787941ce4932a47c9730d',
+        'myPurchaseReversalDetails()':
+          '1aad83a7d3d2015efed38f591e975734364d4456961129f5bfc8a496e7112723',
+        'purchaseDetailsInSnapshot()':
+          '4e35e99dbe0ceabe7274d4f5646c23a3239f337a4f4f9742adb201a0860a5fed',
+        'reversedPurchaseDetail()':
+          '4291c630835a93e3f565b83abf1cfd237f5134051591125647a0d7493023c431',
         'listUnpostedPurchaseReversals()':
           '53cb9fc8704a1d34e1b68840ffb11f1aa2ffc34b5f41b855ab1377e58b1ce847',
         'listPostedPurchaseReversals()':
