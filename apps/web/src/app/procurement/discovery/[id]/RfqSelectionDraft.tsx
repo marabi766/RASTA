@@ -238,7 +238,7 @@ function ReceiptCheck({
 }
 
 type Submission =
-  | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' | 'UNAVAILABLE' }>
+  | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' | 'UNAVAILABLE' | 'SELECTION_EXISTS' }>
   | { kind: 'SENDING' }
   | UncertainSubmission;
 
@@ -318,7 +318,7 @@ function ApprovalPreview({
     setRequest({ kind: 'SENDING' });
     try {
       const result = await submitRfqApprovalRequest(form);
-      if (result.kind === 'UNAVAILABLE') {
+      if (result.kind === 'UNAVAILABLE' || result.kind === 'SELECTION_EXISTS') {
         setMode(result.kind);
         return;
       }

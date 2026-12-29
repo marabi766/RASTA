@@ -19,20 +19,24 @@ import { writeThroughGateway } from './write';
 
 type Preview = Extract<ApprovalPreviewState, { kind: 'PREVIEW' }>;
 export type ApprovalReview =
-  Exclude<ApprovalPreviewState, Preview> | (Preview & { confirmation?: string });
+  | Exclude<ApprovalPreviewState, Preview>
+  | { kind: 'PREVIEW'; data: Preview['data']; confirmation?: string };
 export type ApprovalRequestState =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | { kind: 'UNAVAILABLE' }
+  | { kind: 'SELECTION_EXISTS' }
   | { kind: 'UNKNOWN_OUTCOME' }
   | { kind: 'PENDING'; approvalId: string };
 
 export type ApprovalReceiptState =
-  Exclude<ApprovalRequestState, { kind: 'PENDING' }> | { kind: 'SUBMITTED'; approvalId: string };
+  | Exclude<ApprovalRequestState, { kind: 'PENDING' | 'SELECTION_EXISTS' }>
+  | { kind: 'SUBMITTED'; approvalId: string };
 
 const CONFIRMATION_SECONDS = 5 * 60;
 const ACCEPTED = 202;
 const binding = z.strictObject({
   submissionId: z.string(),
+  group: z.string(),
   terms: z.string(),
   quotationId: quotationSubmittedPayloadSchema.shape.quotationId,
   expectedRevision: z.int().positive(),
@@ -81,20 +85,23 @@ export async function reviewRfqApproval(
   form: FormData,
   transport: typeof fetch | null,
 ): Promise<ApprovalReview> {
-  const review = await previewRfqApproval(session, form);
-  if (!transport || review.kind !== 'PREVIEW') return review;
+  const review = await previewRfqApproval(session, form, 'REVIEW');
+  if (review.kind !== 'PREVIEW') return review;
+  const { kind, data, group } = review;
+  if (!transport) return { kind, data };
   const confirmation = signPayload(
     session,
     purpose(session, form),
     {
       submissionId: mintSubmissionId(session),
-      terms: digest(review.data),
-      quotationId: review.data.quotationId,
-      expectedRevision: review.data.revision,
+      group,
+      terms: digest(data),
+      quotationId: data.quotationId,
+      expectedRevision: data.revision,
     },
     CONFIRMATION_SECONDS,
   );
-  return { ...review, confirmation };
+  return { kind, data, confirmation };
 }
 
 // Only a previously validated, signed selection may supply a receipt lookup.
@@ -174,7 +181,8 @@ export async function requestRfqApproval(
   }
 
   // Repeat CSRF, capability, buyer scope, audited bid reads and policy preview.
-  const current = await previewRfqApproval(session, input);
+  const current = await previewRfqApproval(session, input, { expectedGroup: proof.group });
+  if (current.kind === 'SELECTION_EXISTS') return current;
   if (
     current.kind !== 'PREVIEW' ||
     current.data.quotationId !== body.quotationId ||

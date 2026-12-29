@@ -12,9 +12,10 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { pageContext } from './page-context';
 import { tokenPerson } from './realm-roles';
+import { fetchRfqApprovalStatus } from './rfq-approval-status';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
-import { canRequestReview, fetchEvaluationView, fetchRfq } from './rfqs';
+import { canRequestReview, fetchEvaluationView, fetchRfqForApproval, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { writeThroughGateway } from './write';
@@ -73,13 +74,27 @@ const preview = z.strictObject({
 export type ApprovalPreviewState =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | { kind: 'UNAVAILABLE' }
-  | { kind: 'PREVIEW'; data: z.infer<typeof preview> };
+  | { kind: 'SELECTION_EXISTS' }
+  | { kind: 'PREVIEW'; data: z.infer<typeof preview>; group: string };
 
 const unavailable = { kind: 'UNAVAILABLE' } as const;
+
+// A competing request can freeze the winner without advancing the RFQ version.
+async function selectionBlocker(
+  session: WebSession,
+  rfq: RfqDetail,
+): Promise<{ kind: 'SELECTION_EXISTS' } | { kind: 'UNAVAILABLE' } | null> {
+  const history = await fetchRfqApprovalStatus(session, rfq);
+  if (history.kind !== 'OK') return unavailable;
+  return history.data.items.some((round) => round.status !== 'REJECTED')
+    ? { kind: 'SELECTION_EXISTS' }
+    : null;
+}
 
 export async function previewRfqApproval(
   session: WebSession,
   form: FormData,
+  phase: 'REVIEW' | { expectedGroup: string },
 ): Promise<ApprovalPreviewState> {
   if (!(form instanceof FormData) || !verifyCsrf(session, form).ok || !canIssueRfq(session))
     return unavailable;
@@ -96,7 +111,7 @@ export async function previewRfqApproval(
   if (!parsed.success || parsed.data.context !== pageContext(session)) return unavailable;
 
   const { rfqId, version, quotationTag, justification } = parsed.data;
-  const result = await fetchRfq(session, rfqId, 'BUYER');
+  const result = await fetchRfqForApproval(session, rfqId);
   if (result.kind !== 'OK') return unavailable;
   const rfq = result.data;
   if (
@@ -106,6 +121,13 @@ export async function previewRfqApproval(
     rfq.version !== version
   )
     return unavailable;
+  const { group } = rfq;
+  if (phase !== 'REVIEW') {
+    // On confirmation, stop before reopening bids or posting even the policy preview.
+    if (group !== phase.expectedGroup) return unavailable;
+    const blocker = await selectionBlocker(session, rfq);
+    if (blocker) return blocker;
+  }
 
   // Resolve the opaque tag against the same audited reads as the ranked buyer view.
   const { evaluation, quotation } = await fetchEvaluationView(session, rfq, quotationTag);
@@ -135,5 +157,19 @@ export async function previewRfqApproval(
         terms.amountMinor === (BigInt(unitPriceMinor) * BigInt(rfq.totalQuantity)).toString(),
     ),
   });
-  return response.kind === 'CREATED' ? { kind: 'PREVIEW', data: response.data } : unavailable;
+  if (response.kind !== 'CREATED') return unavailable;
+  if (phase === 'REVIEW') {
+    // Only issue a proof for a still-current buyer selection after the policy read.
+    const current = await fetchRfqForApproval(session, rfq.id);
+    if (
+      current.kind !== 'OK' ||
+      current.data.status !== 'EVALUATED' ||
+      current.data.version !== rfq.version ||
+      current.data.group !== group
+    )
+      return unavailable;
+    const blocker = await selectionBlocker(session, current.data);
+    if (blocker) return blocker;
+  }
+  return { kind: 'PREVIEW', data: response.data, group };
 }

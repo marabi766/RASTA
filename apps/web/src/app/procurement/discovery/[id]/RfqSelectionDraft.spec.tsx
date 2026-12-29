@@ -217,6 +217,19 @@ describe('buyer approval preview', () => {
     expect(recover).not.toHaveBeenCalled();
   });
 
+  it('clears the reviewed selection if another request is found at submission', async () => {
+    const send = await reviewTerms();
+    submit.mockResolvedValueOnce({ kind: 'SELECTION_EXISTS' });
+    fireEvent.click(send);
+    expect(await screen.findByRole('alert')).toHaveTextContent('قبلاً انتخابی ثبت شده');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /ارسال درخواست/ })).toBeNull();
+    expect(screen.queryByText(formatMoney(data.amountMinor))).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(recover).not.toHaveBeenCalled();
+  });
+
   it('discards the confirmation if the current RFQ changes before sending', async () => {
     const send = await reviewTerms();
     window.history.replaceState(null, '', '/procurement/discovery/RFQ-2');
