@@ -63,6 +63,7 @@ import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
 import {
   type PersonalPurchaseBreakdown,
+  type PersonalPurchaseCompensationReceipt,
   purchaseHistoryDefaultLimit,
   PurchasePostingSimulation,
 } from './purchase-posting-simulation';
@@ -77,6 +78,7 @@ const purchaseStatements = root + '/me/purchase/statements';
 const purchaseBreakdown = root + '/me/purchase/breakdown';
 const purchaseBreakdowns = root + '/me/purchase/breakdowns';
 const purchaseReceipt = root + '/me/purchase/compensation-receipt';
+const purchaseReceipts = root + '/me/purchase/compensation-receipts';
 const purchaseOutcome = root + '/me/purchase/outcome';
 const purchaseOutcomes = root + '/me/purchase/outcomes';
 const purchaseOutcomeBatch = purchaseOutcomes + '/batch';
@@ -779,6 +781,7 @@ describe('personal statements from restored posting fixtures', () => {
     await drain('ACTIVE');
     await startReader();
     const store = open();
+    const reads = jest.spyOn(store, 'readPurchases');
     const mutations = (['create', 'replace', 'remove', 'savePostings'] as const).map((method) =>
       jest.spyOn(store, method),
     );
@@ -800,6 +803,20 @@ describe('personal statements from restored posting fixtures', () => {
     expect(service.grantsEnabled).toBe(false);
     expect(service.purchasePostingAvailable).toBe(false);
     const absent = fixtureRows[1].purchase.orderId;
+    const readBatch = (receipt: PersonalPurchaseCompensationReceipt | null) =>
+      harness
+        .api('fixture-owner')
+        .post(purchaseReceipts)
+        .send({ orderIds: [absent, orderId] })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          items: [
+            { orderId: absent, receipt: null },
+            { orderId, receipt },
+          ],
+        });
+    await readBatch(null);
     expect(
       await runWithContext(fixtureSystem, () =>
         service.grantFor({
@@ -822,9 +839,13 @@ describe('personal statements from restored posting fixtures', () => {
     });
     const expected = { source: 'FIXTURE', receipt: confirmed };
     await readReceipt().expect(200, expected);
+    reads.mockClear();
+    await readBatch(confirmed);
+    expect(reads.mock.calls).toEqual([[fixtureOrg]]);
     await scanSavedAwards();
     expect(receipt()).toStrictEqual(confirmed);
     await readReceipt().expect(200, expected);
+    await readBatch(confirmed);
     runWithContext(fixtureReader, () => {
       expect(service.myPurchaseStatement(absent)).toBeNull();
       expect(service.myPurchaseCompensationReceipt(absent)).toBeNull();
@@ -854,6 +875,8 @@ describe('personal statements from restored posting fixtures', () => {
       ),
     ).toStrictEqual(confirmed);
     await readReceipt().expect(200, expected);
+    await readBatch(confirmed);
+    expect(freshQuery).not.toHaveBeenCalled();
     freshQuery.mockResolvedValueOnce(savedReceiptEvidence(freshQuery).rows);
     await harness
       .api('fixture-owner')
@@ -886,6 +909,10 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ orderId })
       .expect('Cache-Control', 'private, no-store')
       .expect(200, missingReceipt);
+    await owner
+      .post(purchaseReceipts)
+      .send({ orderIds: [orderId] })
+      .expect(200, { source: 'FIXTURE', items: [{ orderId, receipt: null }] });
     expect(query).not.toHaveBeenCalled();
     query.mockResolvedValueOnce(rows);
     await owner
@@ -1244,7 +1271,17 @@ describe('personal statements from restored posting fixtures', () => {
       await owner.post(purchaseStatements).send(body).expect(400);
       await owner.post(purchaseBreakdowns).send(body).expect(400);
       await owner.post(purchaseOutcomeBatch).send(body).expect(400);
+      await owner.post(purchaseReceipts).send(body).expect(400);
     }
+    await owner
+      .post(purchaseReceipts)
+      .send({ orderIds: [orderId], reversalId: fixtureRows[0].reversalId })
+      .expect(400);
+    await owner
+      .post(purchaseReceipts)
+      .query({ userId: fixtureUser })
+      .send({ orderIds: [orderId] })
+      .expect(400);
     for (const extra of [{ cursor: orderId }, { limit: 1 }, { includeLineRefs: true }])
       await owner
         .post(purchaseOutcomeBatch)
@@ -1278,6 +1315,9 @@ describe('personal statements from restored posting fixtures', () => {
       expect(() => runWithContext(fixtureReader, () => service.myPurchaseOutcomes(ids))).toThrow(
         expect.objectContaining({ code: 'VALIDATION_FAILED' }),
       );
+      expect(() =>
+        runWithContext(fixtureReader, () => service.myPurchaseCompensationReceipts(ids)),
+      ).toThrow(expect.objectContaining({ code: 'VALIDATION_FAILED' }));
     }
     await owner
       .post(purchaseStatements)
@@ -1671,6 +1711,10 @@ describe('personal statements from restored posting fixtures', () => {
     const owner = harness.api('fixture-owner');
     const order = await owner.post(purchasePath).send({ orderId }).expect(403);
     const orderReceipt = await owner.post(purchaseReceipt).send({ orderId }).expect(403);
+    const orderReceipts = await owner
+      .post(purchaseReceipts)
+      .send({ orderIds: [orderId] })
+      .expect(403);
     const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
     const breakdown = await owner.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     const breakdowns = await owner
@@ -1694,6 +1738,7 @@ describe('personal statements from restored posting fixtures', () => {
     for (const response of [
       order,
       orderReceipt,
+      orderReceipts,
       award,
       breakdown,
       breakdowns,
@@ -1760,6 +1805,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myPurchaseStatements([orderId])).toThrow(error);
         expect(() => service.myPurchaseBreakdown(orderId)).toThrow(error);
         expect(() => service.myPurchaseCompensationReceipt(orderId)).toThrow(error);
+        expect(() => service.myPurchaseCompensationReceipts([orderId])).toThrow(error);
         expect(() => service.myPurchaseBreakdowns([orderId], true)).toThrow(error);
         expect(() => service.myPurchaseHistory({})).toThrow(error);
         expect(() => service.myPurchaseOutcome(orderId)).toThrow(error);
@@ -1796,6 +1842,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
   const orderId = 'ORD_00000000000000000000000001';
   const scope = { organizationId: tenantA, userId: 'USR-BUYER', orderId };
   const byReversal = { reversalId: `SRV_${'4'.repeat(26)}` };
+  const receiptBatch = { orderIds: [orderId] };
   const ruleId = `RWR_${'1'.repeat(26)}`;
   let harness: Awaited<ReturnType<typeof start>>;
   let simulation: PurchasePostingSimulation;
@@ -2375,10 +2422,85 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       },
     });
     expect((await readReceipt()).body).toStrictEqual(first.body);
+    await owner
+      .post(purchaseReceipts)
+      .send(receiptBatch)
+      .expect(200, { source: 'FIXTURE', items: [{ orderId, receipt: first.body.receipt }] });
     expect(query).not.toHaveBeenCalled();
     expect(harness.db.$transaction).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();
     expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('replays a full batch in review order and withholds pending or unavailable offsets', async () => {
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-purchase-receipts',
+    });
+    const second = `ORD_${'2'.repeat(26)}`;
+    const pending = `ORD_${'3'.repeat(26)}`;
+    const unavailable = `ORD_${'4'.repeat(26)}`;
+    const missing = `ORD_${'5'.repeat(26)}`;
+    await runWithContext(principal, async () => {
+      for (const id of [orderId, second, pending, unavailable]) {
+        expect(await simulation.simulate({ ...scope, orderId: id })).toBe(5);
+      }
+      await compensateAndReplay(orderId, orderId.replace('ORD', 'SRV'));
+      await compensateAndReplay(second, second.replace('ORD', 'SRV'));
+      const reversalId = pending.replace('ORD', 'SRV');
+      query.mockResolvedValueOnce([
+        {
+          reversalId,
+          orderId: pending,
+          settlementId: pending.replace('ORD', 'STL'),
+          status: 'OPEN',
+        },
+      ]);
+      expect(await simulation.compensate(tenantA, reversalId)).toBeNull();
+      query.mockRejectedValueOnce(new Error('Unavailable'));
+      expect(await simulation.compensate(tenantA, unavailable.replace('ORD', 'SRV'))).toBeNull();
+    });
+    query.mockClear();
+    const owner = harness.api('buyer');
+    const single = async (id: string): Promise<PersonalPurchaseCompensationReceipt> => {
+      const response = await owner.post(purchaseReceipt).send({ orderId: id }).expect(200);
+      const { receipt }: { receipt: PersonalPurchaseCompensationReceipt } = response.body;
+      expect(receipt).toMatchObject({
+        status: 'COMPENSATED',
+        originalPoints: '5',
+        compensationPoints: '-5',
+        netPoints: '0',
+      });
+      return receipt;
+    };
+    const firstReceipt = await single(orderId);
+    const secondReceipt = await single(second);
+    expect(firstReceipt.receiptRef).not.toBe(secondReceipt.receiptRef);
+    const orderIds = [pending, second, missing, orderId, unavailable];
+    const batch = () =>
+      owner.post(purchaseReceipts).send({ orderIds }).expect('Cache-Control', 'private, no-store');
+    const first = await batch().expect(200);
+    expect(first.body).toStrictEqual({
+      source: 'FIXTURE',
+      items: [
+        { orderId: pending, receipt: null },
+        { orderId: second, receipt: secondReceipt },
+        { orderId: missing, receipt: null },
+        { orderId, receipt: firstReceipt },
+        { orderId: unavailable, receipt: null },
+      ],
+    });
+    await batch().expect(200, first.body);
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
   it('recovers the same private receipt only for the exact applied reversal and complete posted grants', async () => {
@@ -2607,6 +2729,15 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
         .expect(200, missingReceipt);
       await harness
         .api(actor)
+        .post(purchaseReceipts)
+        .send({ orderIds })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          items: orderIds.map((id) => ({ orderId: id, receipt: null })),
+        });
+      await harness
+        .api(actor)
         .post(path)
         .send({ orderId })
         .expect('Cache-Control', 'private, no-store')
@@ -2673,6 +2804,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send(byReversal).expect(403);
+    await harness.api('buyer').post(purchaseReceipts).send(receiptBatch).expect(403);
     await harness
       .api('buyer')
       .post(purchaseStatements)
@@ -2704,6 +2836,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send(byReversal).expect(403);
+    await harness.api('buyer').post(purchaseReceipts).send(receiptBatch).expect(403);
     expect(query).not.toHaveBeenCalled();
     await harness
       .api('buyer')
@@ -2740,6 +2873,10 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await request(harness.app.getHttpServer()).post(path).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseReceipt).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseReceipt).send(byReversal).expect(401);
+    await request(harness.app.getHttpServer())
+      .post(purchaseReceipts)
+      .send(receiptBatch)
+      .expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcome).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcomes).send({}).expect(401);
     await request(harness.app.getHttpServer())
@@ -2773,6 +2910,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       await harness.api(actor).post(path).send({ orderId }).expect(403);
       await harness.api(actor).post(purchaseReceipt).send({ orderId }).expect(403);
       await harness.api(actor).post(purchaseReceipt).send(byReversal).expect(403);
+      await harness.api(actor).post(purchaseReceipts).send(receiptBatch).expect(403);
       await harness
         .api(actor)
         .post(purchaseStatements)

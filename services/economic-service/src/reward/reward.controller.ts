@@ -75,6 +75,7 @@ import {
   type PersonalIssuanceBreakdownItem,
   type PersonalIssuanceOutcomeItem,
   type PersonalPurchaseBreakdownItem,
+  type PersonalPurchaseCompensationReceiptItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   type PurchaseDetails,
@@ -469,8 +470,16 @@ const purchaseReceiptFields = {
   },
 };
 
+const nullablePurchaseReceipt = {
+  type: 'object',
+  nullable: true,
+  additionalProperties: false,
+  required: Object.keys(purchaseReceiptFields),
+  properties: purchaseReceiptFields,
+};
+
 function purchaseBatchResponse(
-  field: 'statement' | 'outcome',
+  field: 'statement' | 'outcome' | 'receipt',
   value: ApiResponseSchemaHost['schema'],
 ): ApiResponseOptions {
   return {
@@ -1675,13 +1684,7 @@ export class RewardController {
       required: ['source', 'receipt'],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        receipt: {
-          type: 'object',
-          nullable: true,
-          additionalProperties: false,
-          required: Object.keys(purchaseReceiptFields),
-          properties: purchaseReceiptFields,
-        },
+        receipt: nullablePurchaseReceipt,
       },
     },
   })
@@ -1696,6 +1699,29 @@ export class RewardController {
           ? await this.rewards.myPurchaseCompensationReceiptByReversal(body.reversalId)
           : this.rewards.myPurchaseCompensationReceipt(body.orderId),
     };
+  }
+
+  @Post('me/purchase/compensation-receipts')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated compensation receipts for reviewed purchase orders',
+    description:
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns one item per requested order in input order from one snapshot. Only fully offset awards with confirmed evidence have a receipt. Missing, foreign, pending and unconfirmed orders return null. Point values are decimal strings with no spendable credit.',
+  })
+  @ApiBody({ schema: purchaseBatchBody })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse(purchaseBatchResponse('receipt', nullablePurchaseReceipt))
+  myPurchaseCompensationReceipts(
+    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalPurchaseCompensationReceiptItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myPurchaseCompensationReceipts(body.orderIds) };
   }
 
   @Post('me/purchase/statements')
