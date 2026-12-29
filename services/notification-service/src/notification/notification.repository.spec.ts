@@ -14,7 +14,7 @@ import { fundsReleased, holdNotices } from '../../test/funds-released';
 import { walletOpened, walletOpeningNotice } from '../../test/wallet-opened';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
-import { offerPublished } from '../../test/offer-published';
+import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { policyWorker } from '../../test/policy-worker';
@@ -424,45 +424,71 @@ describe('notification dedupe window', () => {
     }
   });
 
-  it('recovers a failed publication write and stores one intent per offer version', async () => {
-    const db = new DatabaseSync(':memory:');
-    try {
-      const failure = new Error('Temporary publication write failure');
-      const persist = jest
-        .fn((row: Prisma.NotificationIntentCreateInput) => row)
-        .mockImplementationOnce(() => {
-          throw failure;
+  it.each([
+    {
+      makeEvent: offerPublished,
+      bucket: 'version',
+      nextSeq: 2,
+      next: { version: 2, availableQuantity: 1 },
+    },
+    // After republishing at sequence 3 the same price version can become unavailable again.
+    {
+      makeEvent: offerUpdated,
+      bucket: 'stream sequence',
+      nextSeq: 4,
+      next: { status: 'WITHDRAWN' },
+    },
+  ])(
+    'recovers a failed offer write and stores one intent per $bucket',
+    async ({ makeEvent, nextSeq, next }) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const failure = new Error('Temporary offer write failure');
+        const persist = jest
+          .fn((row: Prisma.NotificationIntentCreateInput) => row)
+          .mockImplementationOnce(() => {
+            throw failure;
+          });
+        const { repository } = dedupeRepository(db, () => start, persist);
+        const consumer = partsConsumer(repository);
+        const organizationId = 'ORG_' + ulid();
+        const event = makeEvent(organizationId);
+        const context = createSystemContext({
+          organizationId,
+          callerService: event.producer,
+          correlationId: event.correlationId,
         });
-      const { repository } = dedupeRepository(db, () => start, persist);
-      const consumer = partsConsumer(repository);
-      const organizationId = 'ORG_' + ulid();
-      const event = offerPublished(organizationId);
-      const retry = { ...marketplaceSource, topic: marketplaceSource.topic + '.retry' };
-      const stored = db.prepare(`
+        const dispatch = (record: EventEnvelope, topic = marketplaceSource.topic) =>
+          runWithContext(context, () =>
+            consumer.handle(record, { ...marketplaceSource, topic, key: event.aggregateId }),
+          );
+        const retry = marketplaceSource.topic + '.retry';
+        const stored = db.prepare(`
         SELECT source_topic, source_stream_seq FROM notification_intent
         WHERE organization_id = ? AND subject_id = ? AND status = 'PENDING'
         ORDER BY source_stream_seq
       `);
-      await expect(consumer.handle(event, marketplaceSource)).rejects.toBe(failure);
-      expect(stored.all(organizationId, event.aggregateId)).toHaveLength(0);
-      await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
-      await expect(consumer.handle(event, marketplaceSource)).resolves.toBe('SKIPPED');
-      await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe('SKIPPED');
-      const edit = {
-        ...event,
-        eventId: ulid(),
-        streamSeq: 2,
-        payload: { ...event.payload, version: 2, availableQuantity: 1 },
-      };
-      await expect(consumer.handle(edit, marketplaceSource)).resolves.toBeUndefined();
-      expect(stored.all(organizationId, event.aggregateId)).toEqual([
-        { source_topic: marketplaceSource.topic, source_stream_seq: 1 },
-        { source_topic: marketplaceSource.topic, source_stream_seq: 2 },
-      ]);
-    } finally {
-      db.close();
-    }
-  });
+        await expect(dispatch(event)).rejects.toBe(failure);
+        expect(stored.all(organizationId, event.aggregateId)).toHaveLength(0);
+        await expect(dispatch(event, retry)).resolves.toBeUndefined();
+        await expect(dispatch(event)).resolves.toBe('SKIPPED');
+        await expect(dispatch({ ...event, eventId: ulid() }, retry)).resolves.toBe('SKIPPED');
+        const edit = {
+          ...event,
+          eventId: ulid(),
+          streamSeq: nextSeq,
+          payload: { ...event.payload, ...next },
+        };
+        await expect(dispatch(edit)).resolves.toBeUndefined();
+        expect(stored.all(organizationId, event.aggregateId)).toEqual([
+          { source_topic: marketplaceSource.topic, source_stream_seq: event.streamSeq },
+          { source_topic: marketplaceSource.topic, source_stream_seq: nextSeq },
+        ]);
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it('retries a rolled-back wallet receipt without duplicating the related order notice', async () => {
     const db = new DatabaseSync(':memory:');
@@ -876,6 +902,7 @@ describe('notification dedupe window', () => {
     ...supplierDecisions,
     ...supplierReturns,
     'RETURN_CANCELLED',
+    'OFFER_UPDATED',
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
@@ -905,6 +932,7 @@ describe('notification dedupe window', () => {
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
     if (name === 'ORDER_FUNDS_HELD') return orderFundsHeld.makeEvent(buyer, supplier);
+    if (name === 'OFFER_UPDATED') return offerUpdated(supplier);
     if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
     return supplierTransition(name, { organizationId: supplier });
   }
@@ -974,7 +1002,7 @@ describe('notification dedupe window', () => {
         name === 'ORDER_FAILED' ||
         name === 'ORDER_SETTLEMENT_STARTED' ||
         name === 'ORDER_SETTLEMENT_FAILED';
-      const marketplace = dualReceipt || name === 'REVIEW_SUBMITTED';
+      const marketplace = dualReceipt || name === 'REVIEW_SUBMITTED' || name === 'OFFER_UPDATED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
       for (const source of [topic, retry]) {
@@ -1063,14 +1091,14 @@ describe('notification dedupe window', () => {
           ]),
         });
       }
+      const link = isReturn ? 'returnRequestId' : 'orderId';
       expect(create.mock.calls[dualReceipt ? 1 : 0]![0].data).toMatchObject({
         organizationId,
         sourceTopic: topic,
         sourcePartitionKey: event.streamKey,
         subjectId: event.aggregateId,
-        contextData: marketplace
-          ? { [isReturn ? 'returnRequestId' : 'orderId']: event.streamKey }
-          : { supplierId: event.streamKey },
+        contextData:
+          name === 'OFFER_UPDATED' ? {} : { [marketplace ? link : 'supplierId']: event.streamKey },
       });
       expect(
         db
@@ -2086,6 +2114,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
     },
     {
+      ruleKey: 'offer.updated',
+      envelope: offerUpdated,
+      title: 'نمایش پیشنهاد فروش شما متوقف شد',
+      body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
+    },
+    {
       ruleKey: 'review.submitted',
       envelope: reviewSubmitted,
       title: 'برای سفارش شما ارزیابی ثبت شد',
@@ -2127,7 +2161,7 @@ describe('notification dispatch transaction', () => {
           title,
           body,
           actionPath:
-            ruleKey === 'offer.published' ? '/marketplace/offers' : '/orders/' + event.streamKey,
+            event.aggregateType === 'Offer' ? '/marketplace/offers' : '/orders/' + event.streamKey,
         }),
       ],
     });
@@ -2855,6 +2889,7 @@ describe('provincial notification claims', () => {
         'inspection.expiring',
         ...financeKeys,
         'offer.published',
+        'offer.updated',
         'order.created',
         'order.created-supplier',
         'order.funds-held',
@@ -2907,6 +2942,7 @@ describe('provincial notification claims', () => {
         'inspection.expiring',
         ...financeKeys,
         'offer.published',
+        'offer.updated',
         'order.created',
         'order.created-supplier',
         'order.funds-held',

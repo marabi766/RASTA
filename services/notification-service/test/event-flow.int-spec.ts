@@ -28,6 +28,7 @@ import {
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
+import { offerUpdated } from './offer-published';
 import { reviewSubmitted } from './review-submitted';
 import {
   privateActor,
@@ -1549,42 +1550,54 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
-  it(
-    'delivers a review once to the opted-in supplier across order and tenant mismatches',
-    async () => {
-      const buyer = 'ORG_' + ulid();
+  it.each(['review.submitted', 'offer.updated'])(
+    'delivers %s once to the opted-in supplier across stream and tenant mismatches',
+    async (ruleKey) => {
+      const isOffer = ruleKey === 'offer.updated';
+      const foreign = 'ORG_' + ulid();
       const supplier = 'ORG_' + ulid();
-      organizations.push(buyer, supplier);
+      organizations.push(foreign, supplier);
       const userId = newUserId();
       const muted = newUserId();
       const other = newUserId();
-      const ruleKey = 'review.submitted';
+      const auditor = newUserId();
       w.recipients.answers.set(supplier, [
         { userId, role: 'SUPPLIER' },
         { userId: muted, role: 'ORGANIZATION_ADMIN' },
         { userId: other, role: 'PROCUREMENT_USER' },
+        { userId: auditor, role: 'SUPPLIER' },
+        { userId: auditor, role: 'AUDITOR' },
       ]);
-      w.recipients.answers.set(buyer, [{ userId, role: 'SUPPLIER' }]);
+      w.recipients.answers.set(foreign, [{ userId, role: 'SUPPLIER' }]);
       await optIntoRule(supplier, userId, ruleKey);
       await optIntoRule(supplier, other, ruleKey);
+      await optIntoRule(supplier, auditor, ruleKey);
       await optOutOfCategory(supplier, muted, 'SUPPLIERS');
-      await optIntoRule(buyer, userId, ruleKey);
+      await optIntoRule(foreign, userId, ruleKey);
 
       const topic = SOURCE_TOPICS.marketplace;
-      const event = reviewSubmitted(supplier, buyer);
-      await publish(topic, { ...event, eventId: ulid(), tenantId: supplier });
+      const event = isOffer ? offerUpdated(supplier) : reviewSubmitted(supplier, foreign);
+      await publish(topic, { ...event, eventId: ulid(), tenantId: isOffer ? foreign : supplier });
       await publish(topic, {
         ...event,
         eventId: ulid(),
-        payload: { ...event.payload, orderId: 'ORD_' + ulid() },
+        payload: isOffer
+          ? { ...event.payload, offerId: 'OFR_' + ulid() }
+          : { ...event.payload, orderId: 'ORD_' + ulid() },
       });
+      if (isOffer) {
+        await publish(topic, {
+          ...event,
+          eventId: ulid(),
+          payload: {
+            ...event.payload,
+            previousStatus: 'DRAFT',
+            changedFields: ['availableQuantity'],
+          },
+        });
+      }
       await publish(topic, event);
-      await waitFor(
-        'supplier review',
-        intentFor(event.eventId, supplier),
-        DELIVERY_TIMEOUT_MS,
-        250,
-      );
+      await waitFor(ruleKey, intentFor(event.eventId, supplier), DELIVERY_TIMEOUT_MS, 250);
       await w.worker.tick();
       await replayAndWait(topic, supplier, event);
       await w.worker.tick();
@@ -1593,7 +1606,7 @@ describeWithKafka('event flow over Kafka', () => {
       expect(rows.intents).toMatchObject([
         { sourceEventId: event.eventId, ruleKey, status: 'DISPATCHED' },
       ]);
-      expect(rows.intents[0]?.contextData).toEqual({ orderId: event.streamKey });
+      expect(rows.intents[0]?.contextData).toEqual(isOffer ? {} : { orderId: event.streamKey });
       expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
       expect(rows.emailDeliveries).toHaveLength(2);
       expect(
@@ -1602,15 +1615,25 @@ describeWithKafka('event flow over Kafka', () => {
       expect(rows.attempts).toHaveLength(1);
       expect(rows.inApp).toMatchObject([{ organizationId: supplier, userId }]);
       const page = await asUser(supplier, userId, () => inbox.list({ limit: 2 }));
-      expect(page.items).toMatchObject([
-        { ruleKey, subjectId: event.aggregateId, actionPath: '/orders/' + event.streamKey },
-      ]);
-      expectNotDisclosed(page, [buyer], { input: event.payload });
-      expect(await rowsFor(w.prisma, buyer)).toMatchObject({ intents: [], inApp: [] });
+      const actionPath = isOffer ? '/marketplace/offers' : '/orders/' + event.streamKey;
+      expect(page.items).toMatchObject([{ ruleKey, subjectId: event.aggregateId, actionPath }]);
+      const withheld = isOffer
+        ? [event.payload.productId, event.payload.unitPriceMinor, event.payload.updatedBy].map(
+            String,
+          )
+        : [foreign];
+      expectNotDisclosed(page, withheld, { input: event.payload });
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+        intents: [],
+        inApp: [],
+        attempts: [],
+        emailDeliveries: [],
+      });
       for (const [tenant, actor] of [
-        [buyer, userId],
+        [foreign, userId],
         [supplier, muted],
         [supplier, other],
+        [supplier, auditor],
       ] as const) {
         await asUser(tenant, actor, async () => {
           expect((await inbox.list({ limit: 2 })).items).toEqual([]);

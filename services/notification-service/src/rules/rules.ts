@@ -899,7 +899,7 @@ export const SUPPLIER_REINSTATED_RULE: NotificationRule<SupplierSuspension> = {
   },
 };
 
-const offerPublishedPayload = z.object({
+const offerTerms = z.object({
   offerId: prefixedIdSchema(ID_PREFIXES.offer),
   productId: prefixedIdSchema(ID_PREFIXES.product),
   supplierOrganizationId: organizationIdSchema,
@@ -908,8 +908,26 @@ const offerPublishedPayload = z.object({
   availableQuantity: z.number().int().nonnegative(),
   leadTimeDays: z.number().int().nonnegative(),
   version: z.number().int().positive(),
-  publishedAt: z.iso.datetime(),
 });
+
+const offerPublishedPayload = offerTerms.extend({ publishedAt: z.iso.datetime() });
+const offerUpdatedPayload = offerTerms
+  .extend({
+    minimumQuantity: z.number().int().positive(),
+    previousStatus: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']),
+    status: z.enum(['DRAFT', 'SUSPENDED', 'WITHDRAWN']),
+    changedFields: z
+      .array(z.enum(['unitPriceMinor', 'availableQuantity', 'leadTimeDays', 'status']))
+      .min(1)
+      .refine((fields) => new Set(fields).size === fields.length),
+    updatedBy: plainText().min(1).max(128),
+    updatedAt: z.iso.datetime(),
+  })
+  .refine(
+    ({ previousStatus, status, changedFields }) =>
+      (previousStatus !== status) === changedFields.includes('status'),
+    { path: ['changedFields'] },
+  );
 
 const supplierReceipt = {
   severity: 'INFO',
@@ -921,14 +939,11 @@ const supplierReceipt = {
   excludedRoles: ['AUDITOR'],
 } as const;
 
-export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishedPayload>> = {
+const offerReceipt = {
   ...supplierReceipt,
-  ruleKey: 'offer.published',
-  eventName: 'OFFER_PUBLISHED',
   eventVersion: 1,
   topic: SOURCE_TOPICS.marketplace,
   subjectProducer: 'marketplace-service',
-  payloadSchema: offerPublishedPayload,
   organizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   subjectType: 'Offer',
   subjectId: ({ offerId }) => offerId,
@@ -937,16 +952,44 @@ export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishe
     streamKey: offerId,
     requireSequence: true,
   }),
+  contextAllowlist: [],
+} as const satisfies Partial<NotificationRule<z.infer<typeof offerTerms>>>;
+
+const offerTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: [],
+  body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
+  actionPath: '/marketplace/offers',
+} as const;
+
+export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishedPayload>> = {
+  ...offerReceipt,
+  ruleKey: 'offer.published',
+  eventName: 'OFFER_PUBLISHED',
+  payloadSchema: offerPublishedPayload,
   // Marketplace republishes visible edits. Replays of the same version share a receipt.
   dedupeBucket: ({ version }) => String(version),
-  contextAllowlist: [],
   template: {
+    ...offerTemplate,
     key: 'offer.published.in-app',
-    version: TEMPLATE_CATALOGUE_VERSION,
-    requiredVariables: [],
     title: 'پیشنهاد فروش شما منتشر شد',
-    body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
-    actionPath: '/marketplace/offers',
+  },
+};
+
+export const OFFER_UPDATED_RULE: NotificationRule<z.infer<typeof offerUpdatedPayload>> = {
+  ...offerReceipt,
+  ruleKey: 'offer.updated',
+  eventName: 'OFFER_UPDATED',
+  payloadSchema: offerUpdatedPayload,
+  matches: ({ previousStatus }) => previousStatus === 'PUBLISHED',
+  // Bind the delivery key and authenticated source to the same supplier before ingest.
+  recipientOrganizationId: offerReceipt.organizationId,
+  // Unpublishing and republishing can leave the price version unchanged.
+  dedupeBucket: (_payload, streamSeq) => 'change:' + streamSeq,
+  template: {
+    ...offerTemplate,
+    key: 'offer.updated.in-app',
+    title: 'نمایش پیشنهاد فروش شما متوقف شد',
   },
 };
 
@@ -2675,6 +2718,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [PARTICIPATION_RULE_CHANGED_RULE.eventName, PARTICIPATION_RULE_CHANGED_RULE as NotificationRule],
   [RECOGNITION_RULE_CHANGED_RULE.eventName, RECOGNITION_RULE_CHANGED_RULE as NotificationRule],
   [OFFER_PUBLISHED_RULE.eventName, OFFER_PUBLISHED_RULE as NotificationRule],
+  [OFFER_UPDATED_RULE.eventName, OFFER_UPDATED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],

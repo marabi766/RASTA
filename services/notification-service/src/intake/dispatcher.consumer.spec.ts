@@ -4,7 +4,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import { createSystemContext, getOrganizationId, runWithContext } from '@rasta/nest-common';
 import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
-import { offerPublished } from '../../test/offer-published';
+import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { walletOpened } from '../../test/wallet-opened';
 import {
@@ -402,6 +402,113 @@ describe('DispatcherConsumer.handle', () => {
       [supplier, event.aggregateId, String(productId), String(unitPriceMinor)],
       { input: [event, invalid] },
     );
+  });
+
+  describe('supplier receipts when a published offer becomes unavailable', () => {
+    const supplier = 'ORG_' + ulid();
+    const foreign = 'ORG_' + ulid();
+    const event = offerUpdated(supplier);
+    const marketplace = { topic: 'rasta.marketplace.v1', partition: 0, key: event.aggregateId };
+    const source = createSystemContext({
+      organizationId: supplier,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const privateValues = ['productId', 'unitPriceMinor', 'updatedBy'].map((key) =>
+      String(event.payload[key]),
+    );
+
+    it.each(['DRAFT', 'SUSPENDED', 'WITHDRAWN'])(
+      'keeps only the offer link for %s',
+      async (status) => {
+        const { consumer, ingest, logger } = setup();
+        const payload = {
+          ...event.payload,
+          status,
+          changedFields: ['availableQuantity', 'status'],
+        };
+        await runWithContext(source, () => consumer.handle({ ...event, payload }, marketplace));
+        expect(ingest).toHaveBeenCalledTimes(1);
+        const intent = ingest.mock.calls[0]![0];
+        expect(intent).toMatchObject({
+          organizationId: supplier,
+          ruleKey: 'offer.updated',
+          subjectType: 'Offer',
+          subjectId: event.aggregateId,
+          sourceStreamSeq: 2n,
+        });
+        expect(intent.contextData).toEqual({});
+        expectNotDisclosed(
+          [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, logger.lines],
+          privateValues,
+          { input: payload },
+        );
+      },
+    );
+
+    it.each([
+      { previousStatus: 'DRAFT', changedFields: ['availableQuantity'] },
+      { previousStatus: 'SUSPENDED', status: 'WITHDRAWN' },
+    ])('ignores edits to unavailable offers %#', async (change) => {
+      const { consumer, ingest } = setup();
+      const payload = { ...event.payload, ...change };
+      await expect(
+        runWithContext(source, () => consumer.handle({ ...event, payload }, marketplace)),
+      ).resolves.toBe('SKIPPED');
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { tenantId: foreign },
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { aggregateType: 'Order' },
+      { aggregateId: 'OFR_' + ulid() },
+      { streamKey: 'OFR_' + ulid() },
+      { streamKey: undefined },
+      ...[undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((streamSeq) => ({ streamSeq })),
+      ...[
+        { supplierOrganizationId: foreign },
+        { offerId: 'OFR_' + ulid() },
+        { status: 'PUBLISHED' },
+        { changedFields: ['unitPriceMinor'] },
+        { changedFields: ['status', 'status'] },
+        { unitPriceMinor: 123 },
+        { updatedBy: '' },
+      ].map((change) => ({ payload: { ...event.payload, ...change } })),
+    ])('rejects invalid offer evidence %# without disclosing terms', async (change) => {
+      const { consumer, ingest, logger } = setup();
+      await expect(
+        runWithContext(source, () => consumer.handle({ ...event, ...change }, marketplace)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, privateValues);
+    });
+
+    it('requires the marketplace service, supplier context and matching delivery key', async () => {
+      const { consumer, ingest } = setup();
+      await expect(consumer.handle(event, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const change of [
+        { organizationId: foreign },
+        { callerService: 'other-service' },
+        { authType: 'USER' as const },
+        { roles: ['SUPPLIER'] },
+      ]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, marketplace)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      for (const change of [
+        { key: null },
+        { key: 'OFR_' + ulid() },
+        { topic: 'rasta.economic.v1' },
+      ]) {
+        await expect(
+          runWithContext(source, () => consumer.handle(event, { ...marketplace, ...change })),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
   });
 
   describe('supplier receipts for submitted reviews', () => {
