@@ -992,9 +992,12 @@ export interface PersonalPurchaseStatementItem {
   statement: PersonalPurchaseStatement | null;
 }
 
-export interface PersonalPurchaseCompensationReceiptItem {
-  orderId: string;
+export interface PersonalPurchaseReversalReceiptItem {
   receipt: PersonalPurchaseCompensationReceipt | null;
+}
+
+export interface PersonalPurchaseCompensationReceiptItem extends PersonalPurchaseReversalReceiptItem {
+  orderId: string;
 }
 
 export interface PersonalPurchaseBreakdownItem {
@@ -1611,6 +1614,19 @@ export class RewardService {
     const ids = validatedPurchaseLookupIds(orderIds);
     const purchases = this.personalFixture('parts');
     return ids.map((orderId) => ({ orderId, receipt: purchases.myCompensationReceipt(orderId) }));
+  }
+
+  async myPurchaseCompensationReceiptsByReversal(
+    reversalIds: readonly string[],
+  ): Promise<PersonalPurchaseReversalReceiptItem[]> {
+    const ids = checkedReversalIds(reversalIds);
+    const purchases = this.personalFixture('parts');
+    // Keep one posting snapshot and correlate private reversal evidence only by position.
+    const items: PersonalPurchaseReversalReceiptItem[] = [];
+    for (const id of ids) {
+      items.push({ receipt: await purchases.myCompensationReceiptByReversal(id) });
+    }
+    return items;
   }
 
   myPurchaseBreakdowns(

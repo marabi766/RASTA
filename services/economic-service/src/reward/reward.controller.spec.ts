@@ -888,6 +888,51 @@ describe('personal statements from restored posting fixtures', () => {
     expect(harness.app.get(RewardService).grantsEnabled).toBe(false);
   });
 
+  it('rechecks reversal evidence on replay from one restored posting snapshot without writes', async () => {
+    await drain();
+    await startReader();
+    const store = open();
+    const reads = jest.spyOn(store, 'readPurchases');
+    const mutations = (['create', 'replace', 'remove', 'savePostings'] as const).map((method) =>
+      jest.spyOn(store, method),
+    );
+    const { query, readIssuance } = restore(store);
+    const { rows } = savedReceiptEvidence(query);
+    const service = harness.app.get(RewardService);
+    const confirmed = runWithContext(fixtureReader, () =>
+      service.myPurchaseCompensationReceipt(orderId),
+    );
+    expect(confirmed).toMatchObject({ status: 'COMPENSATED', netPoints: '0' });
+    const reversalIds = [fixtureRows[1].reversalId, fixtureRows[0].reversalId];
+    const recover = (receipt: PersonalPurchaseCompensationReceipt | null) =>
+      harness
+        .api('fixture-owner')
+        .post(purchaseReceipts)
+        .send({ reversalIds })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { source: 'FIXTURE', items: [{ receipt: null }, { receipt }] });
+    reads.mockClear();
+    for (const receipt of [confirmed, confirmed, null, confirmed]) {
+      query.mockResolvedValueOnce([]).mockResolvedValueOnce(receipt ? rows : []);
+      await recover(receipt);
+      expect(reads.mock.calls).toEqual([[fixtureOrg]]);
+      expect(query).toHaveBeenCalledTimes(reversalIds.length);
+      reads.mockClear();
+      query.mockClear();
+    }
+    expect(service.grantsEnabled).toBe(false);
+    expect(service.purchasePostingAvailable).toBe(false);
+    for (const write of mutations) expect(write).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+  });
+
   it('withholds the receipt when legacy offsets balance without grant-bound confirmation', async () => {
     await drain();
     const query = jest.fn();
@@ -1403,6 +1448,39 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ orderIds: [orderId] })
       .expect(400);
     expect(reads).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid or mixed receipt selectors before fixture or reversal reads', async () => {
+    await startReader();
+    const store = open();
+    const reads = jest.spyOn(store, 'readPurchases');
+    const { query } = restore(store);
+    const service = harness.app.get(RewardService);
+    const owner = harness.api('fixture-owner');
+    const reversalId = fixtureRows[0].reversalId;
+    const oversized = Array.from({ length: 6 }, (_, i) => `SRV_${String(i + 1).padStart(26, '0')}`);
+    for (const reversalIds of [[], [reversalId, orderId], [reversalId, reversalId], oversized]) {
+      await owner.post(purchaseReceipts).send({ reversalIds }).expect(400);
+      await expect(
+        runWithContext(fixtureReader, () =>
+          service.myPurchaseCompensationReceiptsByReversal(reversalIds),
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    }
+    const batch = { reversalIds: [reversalId] };
+    for (const body of [
+      { reversalIds: reversalId },
+      { ...batch, orderIds: [orderId] },
+      { ...batch, orderId },
+      { ...batch, userId: fixtureUser },
+      { ...batch, organizationId: tenantB },
+      { ...batch, includePending: true },
+    ]) {
+      await owner.post(purchaseReceipts).send(body).expect(400);
+    }
+    await owner.post(purchaseReceipts).query({ includePending: true }).send(batch).expect(400);
+    expect(reads).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
   });
 
   it.each(registrations)('shows peer compensation exactly once when due (%s)', async (order) => {
@@ -1931,6 +2009,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
   const scope = { organizationId: tenantA, userId: 'USR-BUYER', orderId };
   const byReversal = { reversalId: `SRV_${'4'.repeat(26)}` };
   const receiptBatch = { orderIds: [orderId] };
+  const reversalBatch = { reversalIds: [byReversal.reversalId] };
   const ruleId = `RWR_${'1'.repeat(26)}`;
   let harness: Awaited<ReturnType<typeof start>>;
   let simulation: PurchasePostingSimulation;
@@ -2591,6 +2670,93 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
+  async function seedReceiptEvidence(
+    reference: string,
+    reversalId: string,
+    expectedPoints: number,
+  ): Promise<ReturnType<typeof appliedReceiptEvidence>> {
+    const order = { ...scope, orderId: reference };
+    expect(await simulation.simulate(order)).toBe(expectedPoints);
+    const purchase = { ...order, settlementId: reference.replace('ORD', 'STL') };
+    const grants = simulation.reversal(purchase)?.postedGrants(purchase);
+    if (!grants) throw new Error('Expected seeded grants');
+    return appliedReceiptEvidence(scope, reversalId, grants);
+  }
+
+  it('keeps reversal receipts in request order and isolates late, pending, foreign and unavailable evidence', async () => {
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-reversal-receipts',
+    });
+    const first = byReversal.reversalId;
+    const second = `SRV_${'2'.repeat(26)}`;
+    const otherOrder = `ORD_${'2'.repeat(26)}`;
+    const rows = await runWithContext(principal, () => seedReceiptEvidence(orderId, first, 5));
+    const otherRows = await runWithContext(principal, () =>
+      seedReceiptEvidence(otherOrder, second, 5),
+    );
+    const recover = (actor: string, reversalIds: string[]) =>
+      harness
+        .api(actor)
+        .post(purchaseReceipts)
+        .send({ reversalIds })
+        .expect('Cache-Control', 'private, no-store');
+    const withheld = { source: 'FIXTURE', items: [{ receipt: null }] };
+    query.mockResolvedValueOnce(rows);
+    await recover('buyer', [first]).expect(200, withheld);
+    await runWithContext(principal, async () => {
+      await compensateAndReplay(orderId, first);
+      await compensateAndReplay(otherOrder, second);
+    });
+    query.mockClear();
+    const owner = harness.api('buyer');
+    const original = await owner.post(purchaseReceipt).send({ orderId }).expect(200);
+    const other = await owner.post(purchaseReceipt).send({ orderId: otherOrder }).expect(200);
+    expect(original.body.receipt).toMatchObject({
+      status: 'COMPENSATED',
+      compensationPoints: '-5',
+    });
+    expect(other.body.receipt.receiptRef).not.toBe(original.body.receipt.receiptRef);
+    const unavailable = `SRV_${'3'.repeat(26)}`;
+    const pending = `SRV_${'5'.repeat(26)}`;
+    const foreign = `SRV_${'6'.repeat(26)}`;
+    const ids = [second, unavailable, pending, first, foreign];
+    query
+      .mockResolvedValueOnce(otherRows)
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValueOnce(
+        rows.map((row) => ({ ...row, reversalId: pending, hasPendingCase: true })),
+      )
+      .mockResolvedValueOnce(rows)
+      .mockResolvedValueOnce(
+        rows.map((row) => ({ ...row, reversalId: foreign, organizationId: tenantB })),
+      );
+    await recover('buyer', ids).expect(200, {
+      source: 'FIXTURE',
+      items: [
+        { receipt: other.body.receipt },
+        { receipt: null },
+        { receipt: null },
+        { receipt: original.body.receipt },
+        { receipt: null },
+      ],
+    });
+    expect(query).toHaveBeenCalledTimes(ids.length);
+    ids.forEach((id, index) => {
+      expect(query.mock.calls[index]?.[0].values).toEqual(
+        expect.arrayContaining([tenantA, scope.userId, id]),
+      );
+    });
+    for (const actor of ['peer', 'buyer-foreign']) {
+      query.mockResolvedValueOnce(rows);
+      await recover(actor, [first]).expect(200, withheld);
+    }
+    query.mockResolvedValueOnce(otherRows);
+    await recover('buyer', [first]).expect(200, withheld);
+  });
+
   it('recovers the same private receipt only for the exact applied reversal and complete posted grants', async () => {
     const rules = [
       { ruleId, points: 5, periodKey: '2026-03' },
@@ -2604,14 +2770,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       correlationId: 'test-receipt-recovery',
     });
     const seed = (reference: string) =>
-      runWithContext(principal, async () => {
-        const order = { ...scope, orderId: reference };
-        expect(await simulation.simulate(order)).toBe(12);
-        const purchase = { ...order, settlementId: reference.replace('ORD', 'STL') };
-        const grants = simulation.reversal(purchase)?.postedGrants(purchase);
-        if (!grants) throw new Error('Expected seeded grants');
-        return appliedReceiptEvidence(scope, byReversal.reversalId, grants);
-      });
+      runWithContext(principal, () => seedReceiptEvidence(reference, byReversal.reversalId, 12));
     const rows = await seed(orderId);
     const otherOrder = `ORD_${'2'.repeat(26)}`;
     const siblingRows = await seed(otherOrder);
@@ -2893,6 +3052,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send(byReversal).expect(403);
     await harness.api('buyer').post(purchaseReceipts).send(receiptBatch).expect(403);
+    await harness.api('buyer').post(purchaseReceipts).send(reversalBatch).expect(403);
     await harness
       .api('buyer')
       .post(purchaseStatements)
@@ -2925,6 +3085,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
     await harness.api('buyer').post(purchaseReceipt).send({ orderId }).expect(403);
     await harness.api('buyer').post(purchaseReceipt).send(byReversal).expect(403);
     await harness.api('buyer').post(purchaseReceipts).send(receiptBatch).expect(403);
+    await harness.api('buyer').post(purchaseReceipts).send(reversalBatch).expect(403);
     expect(query).not.toHaveBeenCalled();
     await harness
       .api('buyer')
@@ -2965,6 +3126,10 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       .post(purchaseReceipts)
       .send(receiptBatch)
       .expect(401);
+    await request(harness.app.getHttpServer())
+      .post(purchaseReceipts)
+      .send(reversalBatch)
+      .expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcome).send({ orderId }).expect(401);
     await request(harness.app.getHttpServer()).post(purchaseOutcomes).send({}).expect(401);
     await request(harness.app.getHttpServer())
@@ -2999,6 +3164,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown, compensation receip
       await harness.api(actor).post(purchaseReceipt).send({ orderId }).expect(403);
       await harness.api(actor).post(purchaseReceipt).send(byReversal).expect(403);
       await harness.api(actor).post(purchaseReceipts).send(receiptBatch).expect(403);
+      await harness.api(actor).post(purchaseReceipts).send(reversalBatch).expect(403);
       await harness
         .api(actor)
         .post(purchaseStatements)

@@ -77,6 +77,7 @@ import {
   type PersonalIssuanceStatementItem,
   type PersonalPurchaseBreakdownItem,
   type PersonalPurchaseCompensationReceiptItem,
+  type PersonalPurchaseReversalReceiptItem,
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   type PurchaseDetails,
@@ -483,29 +484,30 @@ function purchaseBatchResponse(
   field: 'statement' | 'outcome' | 'receipt',
   value: ApiResponseSchemaHost['schema'],
 ): ApiResponseOptions {
-  return {
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['source', 'items'],
-      properties: {
-        source: { type: 'string', enum: ['FIXTURE'] },
+  const batch = (by: 'order' | 'reversal'): ApiResponseSchemaHost['schema'] => ({
+    type: 'object',
+    additionalProperties: false,
+    required: ['source', 'items'],
+    properties: {
+      source: { type: 'string', enum: ['FIXTURE'] },
+      items: {
+        type: 'array',
+        minItems: 1,
+        maxItems: by === 'order' ? MAX_PURCHASE_LOOKUPS : MAX_PURCHASE_REVERSALS,
         items: {
-          type: 'array',
-          minItems: 1,
-          maxItems: MAX_PURCHASE_LOOKUPS,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['orderId', field],
-            properties: {
-              orderId: purchaseStatementBody.properties.orderId,
-              [field]: value,
-            },
+          type: 'object',
+          additionalProperties: false,
+          required: by === 'order' ? ['orderId', field] : [field],
+          properties: {
+            ...(by === 'order' && { orderId: purchaseStatementBody.properties.orderId }),
+            [field]: value,
           },
         },
       },
     },
+  });
+  return {
+    schema: field === 'receipt' ? { oneOf: [batch('order'), batch('reversal')] } : batch('order'),
   };
 }
 
@@ -513,6 +515,7 @@ const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 const purchaseReceiptRequest = z.union([purchaseStatementRequest, reversalLookupRequest]);
 const reversalLookupsRequest = z.strictObject({ reversalIds: reversalLookupIdsSchema });
+const purchaseReceiptsRequest = z.union([purchaseLookupsRequest, reversalLookupsRequest]);
 const reversalLookupQuery = z.strictObject({
   includeUnposted: z.literal('true').optional(),
   includePending: z.literal('true').optional(),
@@ -1731,21 +1734,28 @@ export class RewardController {
   @RequirePlatformUserId()
   @Header('Cache-Control', 'private, no-store')
   @ApiOperation({
-    summary: 'The caller’s simulated compensation receipts for reviewed purchase orders',
+    summary: 'The caller’s simulated compensation receipts by purchase order or reversal',
     description:
-      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns one item per requested order in input order from one snapshot. Only fully offset awards with confirmed evidence have a receipt. Missing, foreign, pending and unconfirmed orders return null. Point values are decimal strings with no spendable credit.',
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Supply either orderIds or reversalIds. Returns one item per ID in input order from one posting snapshot. Order lookups echo orderId. Reversal lookups verify each reversal separately and return only the receipt field. Only fully offset awards with confirmed evidence have a receipt. Missing, foreign, pending or unconfirmed evidence yields null. Point values are decimal strings with no spendable credit.',
   })
-  @ApiBody({ schema: purchaseBatchBody })
+  @ApiBody({ schema: { oneOf: [purchaseBatchBody, reversalLookupsBody] } })
   @ApiBadRequestResponse({
-    description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
+    description: 'Invalid, mixed, duplicate or out-of-range ID lists, unexpected fields or query.',
   })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse(purchaseBatchResponse('receipt', nullablePurchaseReceipt))
-  myPurchaseCompensationReceipts(
-    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
+  async myPurchaseCompensationReceipts(
+    @Body(zodPipe(purchaseReceiptsRequest)) body: z.infer<typeof purchaseReceiptsRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
-  ): { source: 'FIXTURE'; items: PersonalPurchaseCompensationReceiptItem[] } {
-    return { source: 'FIXTURE', items: this.rewards.myPurchaseCompensationReceipts(body.orderIds) };
+  ): Promise<{
+    source: 'FIXTURE';
+    items: PersonalPurchaseCompensationReceiptItem[] | PersonalPurchaseReversalReceiptItem[];
+  }> {
+    const items =
+      'reversalIds' in body
+        ? await this.rewards.myPurchaseCompensationReceiptsByReversal(body.reversalIds)
+        : this.rewards.myPurchaseCompensationReceipts(body.orderIds);
+    return { source: 'FIXTURE', items };
   }
 
   @Post('me/purchase/statements')
