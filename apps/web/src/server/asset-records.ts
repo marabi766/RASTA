@@ -1376,14 +1376,13 @@ export async function confirmInsuranceSimulation(
   if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
-  // Keep the live quote checks for signed confirmations while review is still allowed.
-  if (signed && renewal?.renewalEligible === true) restored = undefined;
   let data: InsuranceQuoteResponse | RestoredTerms;
   if (restored) {
-    // The asset service checks the live ownership episode and the original
-    // attempt hash. A new offer cannot describe an earlier dispatch.
+    // Status follows the original dispatch even while the policy is eligible.
+    // The asset service checks the live ownership episode and the attempt hash.
     data = restored;
   } else {
+    // Confirmations and digest-only lookups still require a matching live quote.
     const quotes = await readInsuranceQuotes(session, assetId, renewal);
     if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
     if (quotes.kind !== 'OK') return readFailure;
