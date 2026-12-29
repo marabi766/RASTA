@@ -1718,6 +1718,7 @@ export default async function RewardsPage({
                 {lookupRead && (
                   <IssuanceRevocations
                     scope={lookupRead.scope}
+                    receiptLimit={ISSUANCE_OUTCOME_LIMIT}
                     csrf={session.csrfToken}
                     submission={mintSubmissionId(session)}
                   />
