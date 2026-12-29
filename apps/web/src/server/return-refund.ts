@@ -1,27 +1,33 @@
 import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+
 import { contextHref } from '@/lib/page-context';
 import { isReturnStatus, RETURN_DISPOSITIONS } from '@/lib/return-fields';
 import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
 import { webServerEnv } from './env';
+import { financialReader } from './financial-read';
 import { fetchReturnOrder, type ReturnOrder } from './orders';
-import { pageContext, pageHref } from './page-context';
+import { pageContext, pageHref, type PageParams } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
+import { tokenPerson } from './realm-roles';
 import {
   assessShipments,
   canReadReturns,
   fetchReturnShipments,
   isShipmentOfRequest,
+  RETURN_ID_PATTERN,
   returnCallerOf,
   type OrderReturnRequests,
   type ReturnRequest,
   type ShipmentAssessment,
 } from './returns';
 import { rolesGuardAdmits } from './roles-guard';
-import type { WebSession } from './session';
+import { open, seal, type WebSession } from './session';
 import { readSettlementEvidence } from './settlement-evidence';
 import { fetchReturnReversal, type ReturnReversal } from './settlements';
-import { signPayload } from './signed-payload';
+import { signPayload, verifyPayload } from './signed-payload';
 import { fetchTransaction, type Transaction } from './transactions';
+import { requestDigest } from './unresolved-request';
 
 type Outcome = ReturnReversal['outcome'];
 export type ReturnRefund =
@@ -154,6 +160,111 @@ async function postedTransaction(
   return transaction;
 }
 
+const ORIGIN_PURPOSE = 'return-refund-transaction/v1';
+const ORIGIN_TTL_SECONDS = 15 * 60;
+const originQuery = z.strictObject({ returnOrigin: z.string() });
+const envelope = z.strictObject({ sealed: z.string() });
+const originFields = z.strictObject({
+  returnId: z.string().regex(RETURN_ID_PATTERN),
+  posting: z.string(),
+  fullyReversed: z.boolean(),
+});
+
+// signPayload binds the subject, login and organization. Scope the sealed
+// return to the service actor and transaction before either party can read it.
+function originKey(session: WebSession, transactionId: string): string {
+  return requestDigest(session, `${ORIGIN_PURPOSE}/seal`, {
+    actorId: tokenPerson(session.accessToken)?.actorId,
+    transactionId,
+  });
+}
+
+function postingDigest(session: WebSession, transaction: Transaction): string {
+  return requestDigest(session, ORIGIN_PURPOSE, {
+    id: transaction.id,
+    payer: transaction.organizationId,
+    payee: transaction.counterpartyOrganizationId,
+    transactionType: transaction.transactionType,
+    businessLine: transaction.businessLine,
+    sourceType: transaction.sourceType,
+    sourceReference: transaction.sourceReference,
+    settlement: transaction.settlement,
+    settledAt: transaction.settledAt,
+    currency: transaction.currency,
+    gross: transaction.grossAmountMinor,
+    commission: transaction.commissionAmountMinor,
+    net: transaction.netAmountMinor,
+  });
+}
+
+function refundTransactionHref(
+  session: WebSession,
+  returnId: string,
+  transaction: Transaction,
+): string {
+  // Signed payloads are readable. Keep the return identifier out of the transaction URL.
+  const sealed = seal(
+    {
+      returnId,
+      posting: postingDigest(session, transaction),
+      fullyReversed: transaction.status === 'REVERSED',
+    },
+    originKey(session, transaction.id),
+  );
+  return pageHref(session, `/transactions/${encodeURIComponent(transaction.id)}`, {
+    returnOrigin: signPayload(session, ORIGIN_PURPOSE, { sealed }, ORIGIN_TTL_SECONDS),
+  });
+}
+
+interface RefundTransactionOrigin {
+  readonly token: string;
+  readonly returnHrefFor: (transaction: Transaction) => string | undefined;
+}
+
+export function readRefundTransactionOrigin(
+  session: WebSession,
+  transactionId: string,
+  query: PageParams,
+): RefundTransactionOrigin | null {
+  const parsed = originQuery.safeParse(query);
+  const reader = financialReader(session);
+  if (
+    !parsed.success ||
+    !reader ||
+    !canReadReturnCredit(returnCallerOf(session).roles) ||
+    !provincePageEnabled('/transactions') ||
+    !provincePageEnabled('/returns')
+  )
+    return null;
+
+  const token = parsed.data.returnOrigin;
+  const signed = verifyPayload(session, ORIGIN_PURPOSE, token, envelope);
+  if (!signed) return null;
+  const origin = open(signed.sealed, originKey(session, transactionId), originFields);
+  if (!origin) return null;
+
+  return {
+    token,
+    returnHrefFor(transaction): string | undefined {
+      // Other credits can complete a partial reversal. Never accept a regression
+      // or rely on the origin for the current amount or status of this return.
+      if (
+        transaction.organizationId !== reader.organizationId ||
+        postingDigest(session, transaction) !== origin.posting ||
+        (transaction.status !== 'REVERSED' &&
+          (origin.fullyReversed || transaction.status !== 'PARTIALLY_REVERSED'))
+      )
+        return undefined;
+      return contextHref(
+        pageContext(session),
+        `/returns/${encodeURIComponent(origin.returnId)}#return-summary`,
+        {},
+        { bindPath: true },
+      );
+    },
+  };
+}
+
 export interface ReturnRefundEvidence {
   readonly refund: ReturnRefund;
   // Server-only comparison with the selected wallet row. Only refund goes to the UI.
@@ -213,12 +324,7 @@ export async function readReturnRefundEvidence(
     receivedValueMinor: ceiling.toString(),
   } as const;
   if (!transaction) return { refund };
-  const transactionHref = contextHref(
-    pageContext(session),
-    `/transactions/${encodeURIComponent(transaction.id)}`,
-    {},
-    { bindPath: true },
-  );
+  const transactionHref = refundTransactionHref(session, id, transaction);
   // Only the payer's detail view can carry a lookup reference. A posted
   // reversal says nothing about whether a reward was granted or adjusted.
   const showReference =

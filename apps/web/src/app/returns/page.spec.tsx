@@ -517,6 +517,7 @@ describe('resolved return to payer settlement', () => {
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
   const transactionName = 'مشاهدهٔ تراکنش بازپرداخت';
+  const returnName = 'بازگشت به درخواست مرجوعی';
   const lookupName = 'پیگیری امتیاز خرید با شناسهٔ برگشت';
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
@@ -829,6 +830,39 @@ describe('resolved return to payer settlement', () => {
         })),
       };
     }
+
+    it('keeps two resolved returns distinct when they open the same order transaction', async () => {
+      const first = await appliedTransaction();
+      const row = resolvedRow(2);
+      const applied = {
+        ...reversal,
+        returnRequestId: row.id,
+        outcome: { ...reversal.outcome, reversalId: 'SRV_' + 'D'.repeat(26) },
+      };
+      const shipment = shipmentsFor(row);
+      respond({ items: [row] }, order, shipment, applied);
+      await visit(payer, filters);
+      const entry = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(row.id) });
+      respond(row, order, shipment, applied, transaction, settlement);
+      await detail(payer, new URL(entry.href));
+      const sibling = verifiedTransactionUrl(row.id);
+
+      respond(transaction, settlement, transaction, settlement);
+      await followTransaction(first);
+      linkedReturn();
+      await followTransaction(sibling);
+      linkedReturn(row.id);
+      const reads = detailReads.map((path) => path.replace(RETURN_ID, row.id));
+      expectScopedReads(payer, [
+        listPath,
+        ...reads.slice(1, evidence.length),
+        ...reads,
+        transactionPath,
+        settlementPath,
+        transactionPath,
+        settlementPath,
+      ]);
+    });
 
     it('rechecks the filtered cursor with GETs and replaces stale credit with fresh per-row evidence', async () => {
       jest.mocked(callGatewayWrite).mockClear();
@@ -1567,14 +1601,62 @@ describe('resolved return to payer settlement', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
-  function verifiedTransactionUrl(): URL {
+  function verifiedTransactionUrl(returnId = RETURN_ID): URL {
     const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: transactionName });
     expect(anchor).toBeVisible();
     expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(anchor.href);
     expect(url.origin).toBe(window.location.origin);
     expect(url.pathname).toBe(`/transactions/${transaction.id}`);
+    expect([...url.searchParams.keys()].sort()).toEqual(['ctx', 'returnOrigin']);
+    expect(url.searchParams.get('ctx')).toBe(pageContext(payer));
+    const body = url.searchParams.get('returnOrigin')?.split('.')[0];
+    if (!body) throw new Error('Missing signed return origin');
+    const decoded = Buffer.from(body, 'base64url').toString('utf8');
+    expect(JSON.parse(decoded)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+    expectNotDisclosed(decoded, [
+      returnId,
+      ORDER_ID,
+      BUYER,
+      SUPPLIER,
+      settlement.id,
+      transaction.id,
+      transaction.disputeReason,
+      reversalId,
+      reversal.outcome.grossMinor,
+      transaction.grossAmountMinor,
+      payer.csrfToken,
+      payer.subject,
+    ]);
+    return url;
+  }
+
+  async function followTransaction(
+    url: URL,
+    session: WebSession = payer,
+    query: Record<string, string | string[] | undefined> = Object.fromEntries(url.searchParams),
+  ): Promise<void> {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    show(
+      await TransactionPage({
+        params: Promise.resolve({ id: url.pathname.slice('/transactions/'.length) }),
+        searchParams: Promise.resolve(query),
+      }),
+    );
+  }
+
+  function linkedReturn(returnId = RETURN_ID): URL {
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: returnName });
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe(`/returns/${returnId}`);
     expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+    expect(url.hash).toBe('#return-summary');
+    expect(screen.getByRole('link', { name: 'بازگشت به کیف پول و تراکنش‌ها' })).toHaveAttribute(
+      'href',
+      '/wallet',
+    );
     return url;
   }
 
@@ -1593,8 +1675,12 @@ describe('resolved return to payer settlement', () => {
     expect(document.querySelector('a[href^="/rewards"]')).toBeNull();
   }
 
-  async function verifyRecovery(url: URL, firstReads: string[]): Promise<void> {
-    respond(request, order, shipments, reversal, transaction, settlement);
+  async function verifyRecovery(
+    url: URL,
+    firstReads: string[],
+    posting = transaction,
+  ): Promise<void> {
+    respond(request, order, shipments, reversal, posting, settlement);
     await detail(payer, url);
     expect(url.href).not.toContain(reversalId);
     expectLookupReference();
@@ -1831,13 +1917,8 @@ describe('resolved return to payer settlement', () => {
     expectNotDisclosed(document.body.innerHTML, [transaction.disputeReason, settlement.journalId]);
     const url = verifiedTransactionUrl();
 
-    const followTransaction = (): Promise<React.JSX.Element> =>
-      TransactionPage({
-        params: Promise.resolve({ id: url.pathname.slice('/transactions/'.length) }),
-        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
-      });
     respond(posting, settlement);
-    show(await followTransaction());
+    await followTransaction(url);
     expect(screen.getByText(transaction.id)).toBeVisible();
     expect(screen.getByText(label)).toBeVisible();
     expect(screen.getByText(/این تراکنش در حالت نمایشی است/)).toBeVisible();
@@ -1845,11 +1926,164 @@ describe('resolved return to payer settlement', () => {
       settlement.id,
     );
 
-    jest.mocked(currentSession).mockResolvedValue(payee);
-    show(await followTransaction());
+    const back = linkedReturn();
+    respond(posting, settlement);
+    await followTransaction(new URL(url.href));
+    expect(linkedReturn().href).toBe(back.href);
+
+    await followTransaction(url, payee);
     expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: returnName })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [transaction.id, settlement.id, credit]);
-    expectScopedReads(payer, [...detailReads, transactionPath, settlementPath]);
+    await expect(detail(payee, back)).rejects.toMatchObject({
+      digest: expect.stringContaining(';replace;/returns;'),
+    });
+    await verifyRecovery(
+      back,
+      [...detailReads, transactionPath, settlementPath, transactionPath, settlementPath],
+      posting,
+    );
+  });
+
+  async function appliedTransaction(posting = transaction): Promise<URL> {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, posting, settlement);
+    await detail(payer);
+    expectScopedReads(payer, detailReads);
+    gateway.mockClear();
+    return verifiedTransactionUrl();
+  }
+
+  it('rejects a changed transaction, actor, login, authority or re-tagged tenant before reading', async () => {
+    const url = await appliedTransaction();
+    const other = new URL(url.href);
+    other.pathname = '/transactions/TXN-2';
+    const otherActor = actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR_OTHER' });
+    const downgraded = actingAccessToken(BUYER, ['PROCUREMENT_USER'], { rasta_uid: payer.subject });
+    for (const [target, session] of [
+      [other, payer],
+      [url, { ...payer, subject: 'USR_OTHER' }],
+      [url, { ...payer, accessToken: otherActor }],
+      [url, { ...payer, csrfToken: 'another-login' }],
+      [url, { ...payer, accessToken: downgraded }],
+      [url, payee],
+    ] as const) {
+      await followTransaction(target, session, {
+        ...Object.fromEntries(target.searchParams),
+        ctx: pageContext(session),
+      });
+      expect(screen.getByText(/پیوند بازپرداخت معتبر نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+      expectNotDisclosed(document.body.innerHTML, [
+        transaction.id,
+        settlement.id,
+        RETURN_ID,
+        credit,
+      ]);
+      expectScopedReads(payer, []);
+    }
+  });
+
+  it.each(['/returns', '/transactions', '/settlements'])(
+    'rejects the saved origin before reading when %s becomes unavailable',
+    async (disabled) => {
+      const url = await appliedTransaction();
+      await jest.mocked(provincePageEnabled).withImplementation(
+        (href) => href !== disabled,
+        async () => followTransaction(url),
+      );
+      expect(screen.getByText(/پیوند بازپرداخت معتبر نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+      expectScopedReads(payer, []);
+    },
+  );
+
+  it('rejects forged, duplicate, mixed and expired return origins without following them', async () => {
+    const url = await appliedTransaction();
+    const { ctx, returnOrigin } = Object.fromEntries(url.searchParams);
+    if (!ctx || !returnOrigin) throw new Error('Missing return origin');
+    for (const query of [
+      { ctx, returnOrigin: `${returnOrigin}x` },
+      { ctx, returnOrigin: [returnOrigin, returnOrigin] },
+      { ctx: [ctx, ctx], returnOrigin },
+      { ctx, returnOrigin, from: 'wallet', paymentReturn: 'another-selection' },
+      { ctx, returnOrigin, returnId: second.id },
+    ]) {
+      await followTransaction(url, payer, query);
+      expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+      expectScopedReads(payer, []);
+    }
+    const time = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60 * 1000);
+    try {
+      await followTransaction(url);
+      expect(screen.getByText(/تراکنش را دوباره از درخواست مرجوعی باز کنید/)).toBeVisible();
+      expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+      expectScopedReads(payer, []);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
+  it('discards an origin without its context and keeps the ordinary wallet route', async () => {
+    const url = await appliedTransaction();
+    url.searchParams.delete('ctx');
+    respond(transaction, settlement);
+    await followTransaction(url);
+    expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+    expect(screen.getByRole('link', { name: /بازگشت به کیف پول/ })).toHaveAttribute(
+      'href',
+      '/wallet',
+    );
+    expectScopedReads(payer, [transactionPath, settlementPath]);
+  });
+
+  it('rechecks the original payer, order, settlement, amounts and reversal on each read', async () => {
+    const url = await appliedTransaction({ ...transaction, status: 'REVERSED' });
+    for (const patch of [
+      { organizationId: SUPPLIER, counterpartyOrganizationId: BUYER },
+      { sourceReference: second.orderId },
+      { settlement: { ...transaction.settlement, id: 'STL_' + 'C'.repeat(26) } },
+      { grossAmountMinor: '1', netAmountMinor: '1' },
+      { status: 'SETTLED' },
+      { status: 'PARTIALLY_REVERSED' },
+    ]) {
+      respond({ ...transaction, status: 'REVERSED', ...patch });
+      await followTransaction(url);
+      expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+      expectNotDisclosed(document.body.innerHTML, [
+        transaction.id,
+        settlement.id,
+        RETURN_ID,
+        credit,
+      ]);
+      expectScopedReads(payer, [transactionPath]);
+      gateway.mockClear();
+    }
+    respond({ ...transaction, status: 'REVERSED' }, { ...settlement, transactionId: 'TXN-2' });
+    await followTransaction(url);
+    expect(screen.getByText(/سند تسویه قابل تأیید نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+    expectScopedReads(payer, [transactionPath, settlementPath]);
+  });
+
+  it('retries the same read without renewing the origin or replaying an applied refund', async () => {
+    const url = await appliedTransaction();
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-unavailable'));
+    await followTransaction(url);
+    expect(screen.queryByRole('link', { name: returnName })).toBeNull();
+    const retry = screen.getByRole<HTMLAnchorElement>('link', {
+      name: 'تلاش دوباره برای خواندن تراکنش',
+    });
+    expect(retry.href).toBe(url.href);
+    respond({ ...transaction, status: 'REVERSED' }, settlement);
+    await followTransaction(new URL(retry.href));
+    const back = linkedReturn();
+    respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
+    await detail(payer, back);
+    expect(screen.getByText(/در انتظار تصمیم/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [credit, reversalId, transaction.id]);
+    expectScopedReads(payer, [transactionPath, transactionPath, settlementPath, ...evidence]);
   });
 
   it.each(['PARTIALLY_REVERSED', 'REVERSED'])(
