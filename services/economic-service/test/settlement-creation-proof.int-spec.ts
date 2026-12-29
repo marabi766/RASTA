@@ -408,32 +408,62 @@ describe('the proof of a settlement at its creation (real database, runtime role
     await owner.$disconnect();
   });
 
-  describe('settlement detail before the deferred creation checks', () => {
-    // Let the real reader see the staged rows on the same connection. No constraint
-    // is lifted and even the valid control rolls back after the assertions.
-    const inspect = async (forgery: Forgery, valid = false): Promise<void> => {
-      const transactionId = await pending();
-      const id = `STL_${ulid()}`;
-      const rollback = new Error('roll back the settlement detail fixture');
-      await expect(
-        asActor({ organizationId: payer }, () =>
-          prisma.transaction(async (tx) => {
-            await stage(tx, transactionId, {
-              ...forgery,
-              settlement: { ...forgery.settlement, id },
+  // Both readers see the staged rows on the same connection. Check writes before
+  // rolling back, so even an effect erased by the fixture's rollback would fail.
+  const inspectPosting = async (
+    transactionId: string,
+    forgery: Forgery,
+    valid = false,
+  ): Promise<void> => {
+    const id = `STL_${ulid()}`;
+    const rollback = new Error('roll back the settlement detail fixture');
+    await expect(
+      asActor({ organizationId: payer }, () =>
+        prisma.transaction(async (tx) => {
+          await stage(tx, transactionId, {
+            ...forgery,
+            settlement: { acting_organization_id: payer, ...forgery.settlement, id },
+          });
+          const writes = async (): Promise<bigint> => {
+            const [row] = await tx.$queryRaw<{ count: bigint }[]>`
+              SELECT sum(n_tup_ins + n_tup_upd + n_tup_del)::bigint AS count
+                FROM pg_catalog.pg_stat_xact_user_tables
+            `;
+            return row!.count;
+          };
+          const before = await writes();
+          expect(before).toBeGreaterThan(0n);
+          const snapshot = Object.create(prisma, { client: { value: tx } }) as PrismaService;
+          const { settlements, transactionRepository } = wire(snapshot);
+          for (const organizationId of [payer, chargedPayee]) {
+            const read = asActor({ organizationId }, () => settlements.get(organizationId, id));
+            if (valid) await expect(read).resolves.toMatchObject({ id, transactionId });
+            else await expect(read).rejects.toMatchObject({ code: 'NOT_FOUND' });
+          }
+          const transaction = await transactionRepository.findByIdForParty(transactionId);
+          expect(transaction).toMatchObject({
+            organizationId: payer,
+            settlement: { id, actingOrganizationId: payer },
+          });
+          const replay = settlements.replayEvidence(transactionId, transaction!);
+          if (valid)
+            await expect(replay).resolves.toMatchObject({
+              settlementId: id,
+              transactionId,
+              grossAmountMinor: GROSS,
+              currency: 'IRR',
             });
-            const snapshot = Object.create(prisma, { client: { value: tx } }) as PrismaService;
-            const reader = wire(snapshot).settlements;
-            for (const organizationId of [payer, chargedPayee]) {
-              const read = asActor({ organizationId }, () => reader.get(organizationId, id));
-              if (valid) await expect(read).resolves.toMatchObject({ id, transactionId });
-              else await expect(read).rejects.toMatchObject({ code: 'NOT_FOUND' });
-            }
-            throw rollback;
-          }),
-        ),
-      ).rejects.toBe(rollback);
-    };
+          else await expect(replay).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+          expect(await writes()).toBe(before);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  };
+
+  describe('settlement detail before the deferred creation checks', () => {
+    const inspect = async (forgery: Forgery, valid = false): Promise<void> =>
+      inspectPosting(await pending(), forgery, valid);
 
     it('reads the exact posting as a control', () => inspect({}, true));
 
@@ -1239,7 +1269,10 @@ describe('the proof of a settlement at its creation (real database, runtime role
         changes: (journalId: string) => Row;
       }
 
-      const lateHold = async (transactionId: string, terms: HoldTerms): Promise<Forgery> => {
+      const lateHold = async (
+        transactionId: string,
+        terms: HoldTerms,
+      ): Promise<Required<Pick<Forgery, 'legs' | 'lateHold'>>> => {
         const funding = await fundingJournal(transactionId, terms.amount, terms.currency);
         const wallet = await asActor({ organizationId: payer }, () =>
           wiring.wallets.getOrOpen(terms.currency),
@@ -1275,6 +1308,44 @@ describe('the proof of a settlement at its creation (real database, runtime role
       };
 
       const IN_TERMS: HoldTerms = { amount: GROSS, currency: 'IRR', changes: () => ({}) };
+      const wrongAmount = { ...IN_TERMS, amount: GROSS - 1n };
+      const wrongCurrency = { ...IN_TERMS, currency: 'USD' };
+      const refunded = { ...IN_TERMS, changes: () => ({ status: 'REFUNDED' }) };
+      const anotherJournal: HoldTerms = {
+        ...IN_TERMS,
+        changes: (id) => ({ resolved_journal_id: `${id}X` }),
+      };
+
+      it.each<[string, 'WALLET' | 'ESCROW', HoldTerms[], boolean]>([
+        ['one exact release', 'ESCROW', [IN_TERMS], true],
+        ['a release by another journal', 'WALLET', [anotherJournal], true],
+        ['one exact release', 'WALLET', [IN_TERMS], false],
+        ['another amount', 'WALLET', [wrongAmount], false],
+        ['another currency', 'WALLET', [wrongCurrency], false],
+        ['a refund', 'WALLET', [refunded], false],
+        ['two conflicting releases', 'WALLET', [wrongAmount, wrongCurrency], false],
+        ['two exact releases', 'ESCROW', [IN_TERMS, IN_TERMS], false],
+        ['a second amount', 'ESCROW', [IN_TERMS, wrongAmount], false],
+        ['a second currency', 'ESCROW', [wrongCurrency, IN_TERMS], false],
+      ])(
+        'detail and replay leave no writes for %s on a %s debit',
+        async (_label, debit, terms, valid) => {
+          const transactionId = await pending();
+          const resolutions: NonNullable<Forgery['lateHold']>[] = [];
+          for (const term of terms)
+            resolutions.push((await lateHold(transactionId, term)).lateHold);
+          await inspectPosting(
+            transactionId,
+            {
+              legs: debit === 'WALLET' ? walletLegs : escrowLegs,
+              lateHold: async (journalId, tx) => {
+                for (const resolve of resolutions) await resolve(journalId, tx);
+              },
+            },
+            valid,
+          );
+        },
+      );
 
       it('released by this journal, for these terms: the control', async () => {
         const transactionId = await pending();
@@ -1283,10 +1354,7 @@ describe('the proof of a settlement at its creation (real database, runtime role
       });
 
       it.each<[string, HoldTerms]>([
-        [
-          'released by another journal',
-          { ...IN_TERMS, changes: (id) => ({ resolved_journal_id: `${id}X` }) },
-        ],
+        ['released by another journal', anotherJournal],
         ['for another amount', { ...IN_TERMS, amount: 1n }],
         ['in another currency', { ...IN_TERMS, currency: 'USD' }],
         [

@@ -319,8 +319,8 @@ export class SettlementService {
       throw invalid();
 
     const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
-    // Mirror transaction_holds and trg_settlement_creation_proven (20261105120000).
-    // Even after reversal, only the original journal's release proves an escrow debit.
+    // Keep transaction_holds' payer and wallet scope. Even after reversal, only
+    // resolutions by the original journal determine how the settlement was funded.
     const holds = await runUnscoped(
       'verify the authorised payer’s transaction holds for settlement detail or replay',
       () =>
@@ -330,18 +330,25 @@ export class SettlementService {
             wallet: { organizationId },
             reference: transactionId,
             referenceType: 'TRANSACTION',
-            status: { in: ['ACTIVE', 'RELEASED'] },
+            OR: [{ status: 'ACTIVE' }, { resolvedJournalId: journal.id }],
           },
           select: { status: true, resolvedJournalId: true, amountMinor: true, currency: true },
         }),
     );
-    const released = holds.some(
-      (hold) =>
-        hold.status === 'RELEASED' &&
-        hold.resolvedJournalId === journal.id &&
-        hold.amountMinor === grossAmountMinor &&
-        hold.currency === currency,
-    );
+    // A direct debit requires no resolution. A conflicting or second resolution
+    // invalidates the posting even when another hold matches the exact terms.
+    const resolutions = holds.filter((hold) => hold.resolvedJournalId === journal.id);
+    const [release] = resolutions;
+    if (
+      holds.some((hold) => hold.status === 'ACTIVE') ||
+      resolutions.length > 1 ||
+      (release &&
+        (release.status !== 'RELEASED' ||
+          release.amountMinor !== grossAmountMinor ||
+          release.currency !== currency))
+    )
+      throw invalid();
+
     const hasLeg = (
       direction: 'DEBIT' | 'CREDIT',
       purpose: 'ESCROW' | 'WALLET' | 'COMMISSION_REVENUE',
@@ -362,8 +369,7 @@ export class SettlementService {
     const expectedCount = 1 + Number(netAmountMinor > 0n) + Number(commissionAmountMinor > 0n);
     if (
       journal.entries?.length !== expectedCount ||
-      holds.some((hold) => hold.status === 'ACTIVE') ||
-      !hasLeg('DEBIT', released ? 'ESCROW' : 'WALLET', organizationId, grossAmountMinor) ||
+      !hasLeg('DEBIT', release ? 'ESCROW' : 'WALLET', organizationId, grossAmountMinor) ||
       (netAmountMinor > 0n && !hasLeg('CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
       (commissionAmountMinor > 0n &&
         !hasLeg(

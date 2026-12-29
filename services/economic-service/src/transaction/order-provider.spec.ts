@@ -1085,17 +1085,41 @@ describe('settlement receipt', () => {
     });
   });
 
-  it.each([{ resolvedJournalId: 'JRN_2' }, { amountMinor: 999n }, { currency: 'USD' }])(
-    'requires a direct debit when the release differs in %p',
+  it.each([{}, { amountMinor: 999n }, { currency: 'USD' }])(
+    'requires a direct debit when another journal owns the release %p',
     async (patch) => {
       const { setup, release, replay, journal, body } = receipt();
-      Object.assign(release, patch);
+      Object.assign(release, patch, { resolvedJournalId: 'JRN_2' });
       await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       journal.entries[0]!.account.purpose = 'WALLET';
       await expect(replay()).resolves.toStrictEqual(body);
       setup.expectNoEffects();
     },
   );
+
+  describe.each(['WALLET', 'ESCROW'])('same-journal hold evidence for %s', (purpose) => {
+    it.each([{ amountMinor: 999n }, { currency: 'USD' }, { status: 'REFUNDED' }])(
+      'refuses a resolution with conflicting terms or status %p',
+      async (patch) => {
+        const { setup, release, replay, journal } = receipt();
+        journal.entries[0]!.account.purpose = purpose;
+        Object.assign(release, patch);
+        await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        setup.expectNoEffects();
+      },
+    );
+
+    it.each([{}, { amountMinor: 999n }, { currency: 'USD' }])(
+      'refuses a second resolution even alongside an exact release %p',
+      async (patch) => {
+        const { setup, release, replay, journal } = receipt();
+        journal.entries[0]!.account.purpose = purpose;
+        setup.walletHold.findMany.mockResolvedValue([release, { ...release, ...patch }]);
+        await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        setup.expectNoEffects();
+      },
+    );
+  });
 
   it.each(['WALLET', 'ESCROW'])(
     'rejects an active payer hold even with a valid %s debit',
@@ -1225,7 +1249,7 @@ describe('settlement receipt', () => {
           wallet: { organizationId: payer },
           reference: id,
           referenceType: 'TRANSACTION',
-          status: { in: ['ACTIVE', 'RELEASED'] },
+          OR: [{ status: 'ACTIVE' }, { resolvedJournalId: journal.id }],
         }),
       }),
     );
