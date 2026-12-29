@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -231,20 +232,58 @@ function observePortalRenewal(
   return { audit, auditEntry, reads, posts, attempts, endpoint };
 }
 
+// Force both reads to miss. Only the store's conditional insert chooses the dispatcher.
+async function raceRenewalClaims<T>(submissions: Array<() => Promise<T>>): Promise<T[]> {
+  const claim = NewSaleAttemptStore.prototype.claim;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let arrivals = 0;
+  let winners = 0;
+  const claims = jest
+    .spyOn(NewSaleAttemptStore.prototype, 'claim')
+    .mockImplementation(async function (this: NewSaleAttemptStore, request) {
+      if (++arrivals === submissions.length) release();
+      await ready;
+      const token = await claim.call(this, request);
+      if (token) winners++;
+      return token;
+    });
+  try {
+    const results = await Promise.all(submissions.map((submit) => submit().finally(release)));
+    expect(arrivals).toBe(submissions.length);
+    expect(new Set(claims.mock.instances).size).toBe(submissions.length);
+    expect(winners).toBe(1);
+    return results;
+  } finally {
+    claims.mockRestore();
+  }
+}
+
 async function exercisePortalRenewal(
   first: AssetRepository,
+  second: AssetRepository,
   restarted: AssetRepository,
   policy: PortalPolicy,
   siblingId: string,
 ): Promise<void> {
   const { organizationId, assetId, id: renewalPolicyId } = policy;
   const session = portalSession(organizationId);
-  const acknowledgements = new InMemoryFixtureAcknowledgements();
-  let app = await startRenewalPortal(
-    first,
-    new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE'),
+  const acknowledgements = new InMemoryFixtureAcknowledgements(
+    'FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE',
   );
+  const start = (repo: AssetRepository) =>
+    startRenewalPortal(
+      repo,
+      new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE'),
+    );
+  // Keep each signed action's policy reads, quote and POST on its own HTTP replica.
+  const route = new AsyncLocalStorage<INestApplication>();
+  let app = await start(first);
+  let peer: INestApplication | undefined;
   try {
+    peer = await start(second);
     const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
     const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
     const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
@@ -253,7 +292,7 @@ async function exercisePortalRenewal(
       session,
       policy,
       siblingId,
-      () => app,
+      () => route.getStore() ?? app,
     );
     const { selection, target, sibling } = await reviewPortalRenewals(session, policy, siblingId);
     const confirm = (id: string, token: string) =>
@@ -273,24 +312,24 @@ async function exercisePortalRenewal(
       );
     }
     expect(posts).toHaveLength(0);
-    await expect(confirm(renewalPolicyId, target.confirmation)).resolves.toEqual({
-      kind: 'UNVERIFIED',
-      confirmation: target.confirmation,
-    });
+    const submit = () => confirm(renewalPolicyId, target.confirmation);
+    const unknown = { kind: 'UNVERIFIED', confirmation: target.confirmation };
+    const race = [app, peer].map((replica) => () => route.run(replica, submit));
+    await expect(raceRenewalClaims(race)).resolves.toEqual([unknown, unknown]);
     const success = { status: 200, cache: 'private, no-store', key: expect.any(String) };
-    expect(posts).toEqual([
-      {
-        ...success,
-        body: {
-          operation: 'RENEWAL_SIMULATION',
-          receipt: 'BOUND_V1',
-          renewalPolicyId,
-          selection,
-          ownershipBinding: expect.any(String),
-        },
-        result: unverified,
+    expect(posts).toHaveLength(race.length);
+    expect(posts[0]).toEqual({
+      ...success,
+      body: {
+        operation: 'RENEWAL_SIMULATION',
+        receipt: 'BOUND_V1',
+        renewalPolicyId,
+        selection,
+        ownershipBinding: expect.any(String),
       },
-    ]);
+      result: unverified,
+    });
+    expect(posts[1]).toEqual(posts[0]);
     const key = z.uuidv4().parse(posts[0].key);
     const { ownershipBinding } = z
       .object({ ownershipBinding: z.string().min(1) })
@@ -304,7 +343,8 @@ async function exercisePortalRenewal(
       selection,
       ownershipBinding,
     });
-    expect(simulate).toHaveBeenCalledWith(binding);
+    expect(simulate.mock.calls).toEqual([[binding]]);
+    expect(lookup).not.toHaveBeenCalled();
     expect(accepted).toHaveBeenCalledTimes(1);
     const reference = `SIM-${accepted.mock.calls[0][0].reference}`;
     const attempt = {
@@ -315,23 +355,37 @@ async function exercisePortalRenewal(
       responseStatus: 200,
       claimToken: expect.stringMatching(/^v2\.[a-f0-9]{64}\.[a-f0-9]{64}$/),
     };
-    const expectAttempt = async (responseBody: unknown): Promise<void> => {
+    const snapshotAttempt = async (responseBody: unknown) => {
       const rows = await attempts();
       expect(rows).toMatchObject([attempt]);
       expect(rows[0].responseBody).toEqual(responseBody);
+      return structuredClone(rows);
     };
-    await expectAttempt({ status: 'TIMED_OUT' });
-    expect(audit.mock.calls).toEqual([[auditEntry('RENEWAL_SIMULATION', 'UNVERIFIED')]]);
+    const pending = await snapshotAttempt({ status: 'TIMED_OUT' });
+    await expect(submit()).resolves.toEqual(unknown);
+    const submissionCount = race.length + 1;
+    expect(posts).toHaveLength(submissionCount);
+    expect(posts.at(-1)).toEqual(posts[0]);
+    await expect(attempts()).resolves.toEqual(pending);
+    expect(audit.mock.calls).toEqual(
+      posts.map(() => [auditEntry('RENEWAL_SIMULATION', 'UNVERIFIED')]),
+    );
+    expect(lookup).not.toHaveBeenCalled();
 
+    await peer.close();
+    peer = undefined;
     await app.close();
     app = await startRenewalPortal(restarted, new FixtureNewSaleProvider(acknowledgements));
     audit.mockClear(); // Exclude Nest route registration during restart.
     await expectRejectedLocally(() => status(siblingId, target.recoveryReference));
     await expectRejectedLocally(() => status(renewalPolicyId, sibling.recoveryReference));
-    expect(posts).toHaveLength(1);
+    expect(posts).toHaveLength(submissionCount);
     const recover = (id: string) => portal.recoverInsuranceRenewal(session, assetId, id);
     await expect(recover(siblingId)).resolves.toEqual({ kind: 'UNVERIFIED' });
     expect(lookup).not.toHaveBeenCalled();
+    await expect(recover(renewalPolicyId)).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(lookup.mock.calls).toEqual([[binding]]);
+    await expect(attempts()).resolves.toEqual(pending);
     const simulated = {
       ...selection,
       kind: 'SIMULATED',
@@ -339,6 +393,7 @@ async function exercisePortalRenewal(
     };
     const recovered = await recover(renewalPolicyId);
     expect(recovered).toEqual(simulated);
+    const confirmed = await snapshotAttempt({ status: 'SIMULATED', reference });
     const { policyLookup } = z.object({ policyLookup: z.string().min(1) }).parse(recovered);
     await expectRejectedLocally(() =>
       portal.fetchReceiptPolicies(session, assetId, siblingId, policyLookup),
@@ -364,24 +419,35 @@ async function exercisePortalRenewal(
       receiptProof: expect.any(String),
     });
     const miss = recoveryPost(siblingId, unverified);
-    expect(posts.slice(1)).toEqual([miss, receipt, receipt, miss]);
-    expect(new Set(posts.map((post) => z.uuidv4().parse(post.key))).size).toBe(posts.length);
+    const recoveries = posts.slice(submissionCount);
+    expect(recoveries).toEqual([
+      miss,
+      recoveryPost(renewalPolicyId, unverified),
+      receipt,
+      receipt,
+      miss,
+    ]);
+    expect(new Set([key, ...recoveries.map((post) => z.uuidv4().parse(post.key))]).size).toBe(
+      recoveries.length + 1,
+    );
     expect(reads.length).toBeGreaterThanOrEqual(3);
     expect(new Set(reads)).toEqual(new Set(['private, no-store']));
-    expect(lookup).toHaveBeenCalledTimes(1);
-    expect(lookup).toHaveBeenCalledWith(binding);
+    expect(lookup.mock.calls).toEqual([[binding], [binding]]);
     expect(simulate).toHaveBeenCalledTimes(1);
-    expect(lookup.mock.instances[0]).not.toBe(simulate.mock.instances[0]);
+    expect(lookup.mock.instances).not.toContain(simulate.mock.instances[0]);
     expect(accepted).toHaveBeenCalledTimes(1);
-    await expectAttempt({ status: 'SIMULATED', reference });
+    await expect(attempts()).resolves.toEqual(confirmed);
     expect(audit.mock.calls.map(([entry]) => entry)).toEqual([
+      auditEntry('RENEWAL_RECOVERY', 'UNVERIFIED'),
       auditEntry('RENEWAL_RECOVERY', 'UNVERIFIED'),
       auditEntry('RENEWAL_RECOVERY', 'RECOVERED'),
       auditEntry('RENEWAL_RECOVERY', 'RECOVERED'),
       auditEntry('RENEWAL_RECOVERY', 'UNVERIFIED'),
     ]);
   } finally {
+    route.disable();
     jest.restoreAllMocks();
+    await peer?.close();
     await app.close();
   }
 }
@@ -774,9 +840,15 @@ describe('durable fixture renewal', () => {
     return { policy, target, replicas, record, expectStored };
   }
 
-  it('recovers only the selected portal renewal after restart without the original key or issuing a policy', async () => {
+  it('dispatches concurrent signed renewals once and recovers only the selected policy after restart without the original key', async () => {
     const { policy, target, replicas, expectStored } = await storedPortalPolicies();
-    await exercisePortalRenewal(replicas[0].repository, replicas[2].repository, target, policy.id);
+    await exercisePortalRenewal(
+      replicas[0].repository,
+      replicas[1].repository,
+      replicas[2].repository,
+      target,
+      policy.id,
+    );
     await expectStored(1);
   });
 
@@ -972,23 +1044,12 @@ describe('durable fixture renewal', () => {
       expectRestrictedLookup,
       expectColdReplay,
     } = await setup(failure);
-    const contenders = replicas.slice(0, 2);
-    // Both database reads must miss before either client can claim the key.
-    let release!: () => void;
-    const ready = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let count = 0;
-    for (const { store } of contenders) {
-      const claim = store.claim.bind(store);
-      jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
-        if (++count === contenders.length) release();
-        await ready;
-        return claim(request);
-      });
-    }
-    const race = contenders.map(({ adapter }) => asActor(actor, () => adapter.issue(command)));
-    await expect(Promise.all(race)).resolves.toEqual([unverified, unverified]);
+    const race = replicas.slice(0, 2).map(
+      ({ adapter }) =>
+        () =>
+          asActor(actor, () => adapter.issue(command)),
+    );
+    await expect(raceRenewalClaims(race)).resolves.toEqual([unverified, unverified]);
     const { adapter } = replicas[2];
     await expect(asActor(actor, () => adapter.issue(command))).resolves.toEqual(unverified);
     const binding = simulate.mock.calls[0][0];
@@ -1274,9 +1335,11 @@ describe('HTTP fixture renewal', () => {
     return { repository, policy, target, policies };
   }
 
-  it('keeps portal renewal references scoped across an HTTP restart with the in-memory attempt store', async () => {
-    const { repository, policy, target } = portalFixture();
-    await exercisePortalRenewal(repository(), repository(), target, policy.id);
+  it('keeps concurrent signed renewals scoped across HTTP replicas and a restart without changing either policy or expiry', async () => {
+    const { repository, policy, target, policies } = portalFixture();
+    const before = structuredClone(policies);
+    await exercisePortalRenewal(repository(), repository(), repository(), target, policy.id);
+    expect(policies).toEqual(before);
   });
 
   it.each(successorTimings)(
