@@ -2,7 +2,12 @@ import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
 import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { paymentReturnLink, walletFilters } from '@/app/wallet/transaction-navigation';
+import {
+  directPaymentReview,
+  paymentReturnLink,
+  walletFilters,
+  type DirectPaymentReview,
+} from '@/app/wallet/transaction-navigation';
 import { contextHref } from '@/lib/page-context';
 import { readSettlementEvidence } from '@/server/settlement-evidence';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -83,6 +88,10 @@ export default async function TransactionPage({
     filters && query.paymentReturn !== undefined
       ? paymentReturnLink(session, context, id, filters, query.paymentReturn, result)
       : undefined;
+  const review =
+    !origin && query.paymentReturn === undefined
+      ? await directPaymentReview(session, context, id, result, filters, query.paymentRefresh)
+      : undefined;
   // Keep the retry tagged even for a bare detail URL. Never replay a flash or arbitrary query.
   const retryHref =
     result.kind === 'UNAVAILABLE'
@@ -125,6 +134,7 @@ export default async function TransactionPage({
     />,
     payment ?? { href: contextHref(context, '/wallet', filters) },
     settlementEvidence === 'VERIFIED' ? returnHref : undefined,
+    review,
   );
 }
 
@@ -133,6 +143,7 @@ function renderTransactionPage(
   detail: ReactElement | keyof typeof LINK_ERRORS,
   back: { href: string; selected?: boolean; retry?: string } = { href: '/wallet' },
   returnHref?: string,
+  review?: DirectPaymentReview,
 ): ReactElement {
   return (
     <AppShell
@@ -169,6 +180,20 @@ function renderTransactionPage(
               ? 'بازگشت به همین پرداخت'
               : 'بازگشت به سوابق پرداخت'}
         </ButtonLink>
+        {review && (
+          <div className="mt-2">
+            <Alert tone={review.kind === 'MATCHED' ? 'info' : 'warning'}>
+              ثبت افزایش موجودی در دفتر کل به‌تنهایی وضعیت پرداخت یا بازپرداخت در درگاه
+              شبیه‌سازی‌شده را مشخص نمی‌کند.
+              {review.kind === 'UNVERIFIED' && ' تطبیق این تراکنش با پرداخت فعلاً ممکن نیست.'}
+            </Alert>
+            <ButtonLink href={review.href} tone="secondary" referrerPolicy="no-referrer">
+              {review.kind === 'MATCHED'
+                ? 'بررسی پرداخت و بازپرداخت'
+                : 'تلاش دوباره برای بررسی پرداخت'}
+            </ButtonLink>
+          </div>
+        )}
       </div>
       {typeof detail !== 'string' && <div className="mt-4">{detail}</div>}
     </AppShell>

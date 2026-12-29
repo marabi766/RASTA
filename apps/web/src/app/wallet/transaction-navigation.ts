@@ -3,12 +3,15 @@ import { transactionStatusOptions } from '@/lib/labels';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { transactionIdentity } from '@/server/financial-read';
 import {
+  fetchPaymentIntents,
+  fetchPaymentSelection,
   paymentHistoryFields,
   paymentPosting,
   type PaymentDetail,
   type PaymentHistoryFields,
   type PaymentHistoryFilter,
   type PaymentHistoryNavigation,
+  type PaymentPosting,
 } from '@/server/payment-intents';
 import { refundKind, type RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
@@ -16,7 +19,12 @@ import { actingOrganizationId } from '@/server/session-organization';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import type { ReadResult, Transaction } from '@/server/transactions';
 import { requestDigest } from '@/server/unresolved-request';
-import type { WalletTransactionQuery } from '@/server/wallet';
+import {
+  fetchPaymentProvider,
+  fetchWallet,
+  fetchWalletTransactions,
+  type WalletTransactionQuery,
+} from '@/server/wallet';
 
 export const REVERSAL_VIEW = 'reversal';
 
@@ -127,6 +135,90 @@ function creditDigest(
   });
 }
 
+function scopedPosting(
+  session: WebSession,
+  id: string,
+  result: ReadResult<Transaction>,
+): PaymentPosting | undefined {
+  const posting = result.kind === 'OK' ? paymentPosting.safeParse(result.data).data : undefined;
+  return posting?.transactionId === id && posting.organizationId === actingOrganizationId(session)
+    ? posting
+    : undefined;
+}
+
+function postingDigest(session: WebSession, posting: PaymentPosting): string {
+  return creditDigest(session, posting.paymentId, posting.amountMinor, posting.capturedAt);
+}
+
+const REQUEST_TIMEOUT = 408;
+const TOO_MANY_REQUESTS = 429;
+const SERVER_ERROR = 500;
+
+export type DirectPaymentReview = {
+  readonly kind: 'MATCHED' | 'UNVERIFIED';
+  readonly href: string;
+};
+
+// A direct entry supplies no payment selector. Resolve it against the same
+// scoped page as the wallet, then check the owner detail against the entry.
+export async function directPaymentReview(
+  session: WebSession,
+  context: string,
+  id: string,
+  result: ReadResult<Transaction>,
+  filters: ReturnType<typeof walletFilters> | undefined,
+  refresh: unknown,
+): Promise<DirectPaymentReview | undefined> {
+  const credit = scopedPosting(session, id, result);
+  if (!credit) return undefined;
+
+  const retry: DirectPaymentReview = {
+    kind: 'UNVERIFIED',
+    href: contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
+      from: filters ? 'wallet' : 'transaction',
+      ...filters,
+      paymentRefresh: refresh === 'true' ? undefined : 'true',
+    }),
+  };
+  function failed(read: ReadResult<unknown>): DirectPaymentReview | undefined {
+    return read.kind === 'UNAVAILABLE' &&
+      (read.status >= SERVER_ERROR ||
+        read.status === REQUEST_TIMEOUT ||
+        read.status === TOO_MANY_REQUESTS)
+      ? retry
+      : undefined;
+  }
+
+  const wallet = await fetchWallet(session);
+  if (wallet.kind !== 'OK') return failed(wallet);
+  const [provider, list] = await Promise.all([
+    fetchPaymentProvider(session),
+    fetchWalletTransactions(session, wallet, filters ?? {}),
+  ]);
+  if (provider.kind !== 'OK') return failed(provider);
+  if (!provider.data.simulated) return undefined;
+  if (list.transactions.kind !== 'OK') return failed(list.transactions);
+  if (!list.transactions.data.items.some((row) => row.id === id)) return undefined;
+
+  const history = await fetchPaymentIntents(session, wallet.data);
+  if (history.kind !== 'OK') return failed(history);
+  const { posting } = await list.paymentPostings(history, 'all', id);
+  if (!posting || postingDigest(session, posting) !== postingDigest(session, credit))
+    return undefined;
+
+  const selection = await fetchPaymentSelection(
+    session,
+    wallet.data,
+    history,
+    credit.paymentId,
+    credit,
+  );
+  // The second transaction read can no longer attest to the original credit.
+  if (!selection) return retry;
+  if (selection.result.kind !== 'OK') return failed(selection.result);
+  return { kind: 'MATCHED', href: walletPaymentHref({ context, ...list.query }, id) };
+}
+
 function returnSource(
   selection: PaymentSource | undefined,
   row: PostedPayment,
@@ -204,15 +296,8 @@ export function paymentReturnLink(
     ...ticket?.history,
     transactionTrail: ticket ? transactionTrail : undefined,
   };
-  const posting = result.kind === 'OK' ? paymentPosting.safeParse(result.data).data : undefined;
-  if (
-    !ticket ||
-    !posting ||
-    posting.transactionId !== id ||
-    posting.organizationId !== actingOrganizationId(session) ||
-    ticket.credit !==
-      creditDigest(session, posting.paymentId, posting.amountMinor, posting.capturedAt)
-  ) {
+  const posting = scopedPosting(session, id, result);
+  if (!ticket || !posting || ticket.credit !== postingDigest(session, posting)) {
     return {
       href: contextHref(
         context,
