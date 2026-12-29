@@ -194,6 +194,39 @@ export const disputeResolutions = (['SETTLE', 'REFUND'] as const).map((outcome) 
   },
 }));
 
+export const disputeFlows = orderDisputes.flatMap(({ scenario, makeEvent: open }) =>
+  disputeResolutions.map(({ outcome, makeEvent: resolve }) => ({
+    scenario,
+    outcome,
+    events(
+      buyer: string,
+      supplier: string,
+    ): {
+      opened: ReturnType<typeof orderDisputed>;
+      resolved: ReturnType<typeof resolve>;
+    } {
+      const opened = open(buyer, supplier);
+      const decision = resolve(buyer, supplier);
+      const resolvedAt = '2026-09-17T07:00:00.000Z';
+      // The resolution continues the same order stream and names the original dispute.
+      const resolved = {
+        ...opened,
+        eventId: decision.eventId,
+        eventName: decision.eventName,
+        streamSeq: 2,
+        occurredAt: resolvedAt,
+        payload: {
+          ...decision.payload,
+          orderId: opened.aggregateId,
+          disputeId: opened.payload.disputeId,
+          resolvedAt,
+        },
+      };
+      return { opened, resolved };
+    },
+  })),
+);
+
 export function orderFailed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,

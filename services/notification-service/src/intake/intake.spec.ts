@@ -9,7 +9,7 @@ import {
   rewardRuleChanged,
 } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
-import { disputeResolutions } from '../../test/order-fulfilled';
+import { disputeFlows, disputeResolutions } from '../../test/order-fulfilled';
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnInspected } from '../../test/return-inspected';
 import { returnReceipts } from '../../test/return-receipts';
@@ -239,6 +239,34 @@ describe('supplier return intake', () => {
     expect(() => decideIntake(event, { ...source, key: orderId }, rules)).toThrow(PoisonEventError);
   });
 });
+
+it.each(disputeFlows)(
+  'keeps separate replay keys for both parties from $scenario through $outcome',
+  ({ events }) => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const { opened, resolved } = events(buyer, supplier);
+    expect(resolved.payload.disputeId).toBe(opened.payload.disputeId);
+
+    const keysFor = (event: EventEnvelope, topic: string): readonly string[] => {
+      const result = decideIntake(event, { topic, partition: 0, key: opened.aggregateId }, rules);
+      if (result.kind !== 'INTENT' || !result.additional) throw new Error('Expected both parties');
+      expect(result.intent.organizationId).toBe(buyer);
+      expect(result.additional.intent.organizationId).toBe(supplier);
+      return [result.intent.dedupeKey, result.additional.intent.dedupeKey];
+    };
+    const topic = SOURCE_TOPICS.marketplace;
+    const keys = [opened, resolved].flatMap((event) => {
+      const first = keysFor(event, topic);
+      expect(keysFor({ ...event, eventId: ulid() }, topic + '.retry')).toEqual(first);
+      return first;
+    });
+    expect(new Set(keys).size).toBe(4);
+  },
+);
 
 describe.each(disputeResolutions)('$scenario intake', ({ makeEvent, outcome, ruleKey }) => {
   const rules = rulesForProfile(

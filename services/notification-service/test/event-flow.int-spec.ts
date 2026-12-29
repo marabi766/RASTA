@@ -29,7 +29,12 @@ import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
 import { offerUpdated } from './offer-published';
-import { orderCompleted, orderFulfilled, orderReceiptConfirmed } from './order-fulfilled';
+import {
+  disputeFlows,
+  orderCompleted,
+  orderFulfilled,
+  orderReceiptConfirmed,
+} from './order-fulfilled';
 import { reviewSubmitted } from './review-submitted';
 import {
   privateActor,
@@ -593,6 +598,177 @@ describeWithKafka('event flow over Kafka', () => {
       await expectPrivateMarketplaceNotices(audience, rows.buyer.inApp, rows.supplier.inApp);
     },
     7 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it.each(disputeFlows)(
+    'delivers ORDER_DISPUTED ($scenario) through ORDER_DISPUTE_RESOLVED ($outcome) once to each consenting party across replays',
+    async ({ events, outcome }) => {
+      const disputedSupplier = 'order.disputed-supplier';
+      const resolvedSupplier = 'order.dispute-resolved-supplier';
+      const audience = await marketplaceAudience(disputedSupplier, resolvedSupplier);
+      const { buyer, supplier, foreign, userId, muted, seller } = audience;
+      const { opened, resolved } = events(buyer, supplier);
+      const orderId = opened.aggregateId;
+      const stages = [
+        {
+          event: opened,
+          buyer: 'order.disputed',
+          supplier: disputedSupplier,
+          context: { orderId },
+          copy: {
+            title: 'برای سفارش قطعات اختلاف ثبت شد',
+            body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
+          },
+        },
+        {
+          event: resolved,
+          buyer: 'order.dispute-resolved',
+          supplier: resolvedSupplier,
+          context: { orderId, outcome },
+          copy: {
+            title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+            body:
+              outcome === 'SETTLE'
+                ? 'روند انجام سفارش از سر گرفته شد. برای پیگیری، جزئیات سفارش را ببینید.'
+                : 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست. برای پیگیری، جزئیات سفارش را ببینید.',
+          },
+        },
+      ];
+      const parties = [
+        { side: 'buyer', organizationId: buyer, recipient: userId, suppressed: muted },
+        { side: 'supplier', organizationId: supplier, recipient: seller, suppressed: userId },
+      ] as const;
+      const privateValues = [
+        buyer,
+        supplier,
+        opened.payload.disputeId,
+        opened.payload.raisedBy,
+        opened.payload.reason,
+        resolved.payload.resolvedBy,
+        resolved.payload.reason,
+        resolved.payload.resolution,
+        resolved.payload.responsibility,
+        resolved.payload.orderStatus,
+        outcome,
+      ].map(String);
+      const noticeIds = new Map<string, string>();
+      const visible: typeof stages = [];
+      async function expectInboxes(): Promise<void> {
+        for (const { side, organizationId, recipient } of parties) {
+          await asUser(organizationId, recipient, async () => {
+            const page = await inbox.list({ limit: stages.length });
+            expect(page.hasMore).toBe(false);
+            expect(page.items).toMatchObject(
+              visible.map((stage) => ({
+                ruleKey: stage[side],
+                ...stage.copy,
+                subjectType: 'Order',
+                subjectId: orderId,
+                actionPath: '/orders/' + orderId,
+                state: 'UNREAD',
+              })),
+            );
+            expectNotDisclosed(page, privateValues, {
+              input: stages.map(({ event }) => event.payload),
+            });
+            expect(await inbox.unreadCount()).toEqual({ count: visible.length, capped: false });
+            for (const item of page.items) {
+              if (!noticeIds.has(item.ruleKey)) noticeIds.set(item.ruleKey, item.id);
+              expect(item.id).toBe(noticeIds.get(item.ruleKey));
+              expect(await inbox.get(item.id)).toEqual(item);
+            }
+          });
+        }
+      }
+
+      const topic = SOURCE_TOPICS.marketplace;
+      for (const stage of stages) {
+        await optIntoRule(buyer, userId, stage.buyer);
+        // Consent by the same accounts elsewhere must not hide a tenant routing error.
+        await optIntoRule(foreign, userId, stage.buyer);
+        await optIntoRule(foreign, seller, stage.supplier);
+        const { event } = stage;
+        const supplierSourceId = event.eventId + ':' + stage.supplier;
+        await publish(topic, event);
+        await waitFor(
+          event.eventName,
+          intentFor(supplierSourceId, supplier),
+          DELIVERY_TIMEOUT_MS,
+          250,
+        );
+        await w.worker.tick();
+        visible.unshift(stage);
+        await expectInboxes();
+        await replayAndWait(topic, supplier, event, supplierSourceId);
+        await w.worker.tick();
+        await expectInboxes();
+      }
+
+      const rows = {
+        buyer: await rowsFor(w.prisma, buyer),
+        supplier: await rowsFor(w.prisma, supplier),
+      };
+      for (const { side, organizationId, recipient, suppressed } of parties) {
+        const { intents, dedupe, deliveries, emailDeliveries, attempts, inApp } = rows[side];
+        expect(intents).toHaveLength(stages.length);
+        expect(dedupe).toHaveLength(stages.length);
+        expect(inApp).toHaveLength(stages.length);
+        expect(attempts).toHaveLength(stages.length);
+        expect(deliveries).toHaveLength(stages.length * 2);
+        expect(emailDeliveries).toHaveLength(stages.length * 2);
+        for (const email of emailDeliveries) {
+          expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+        }
+        for (const stage of stages) {
+          const ruleKey = stage[side];
+          const { event } = stage;
+          const intent = intents.find((row) => row.ruleKey === ruleKey);
+          expect(intent).toMatchObject({
+            sourceEventId: side === 'buyer' ? event.eventId : event.eventId + ':' + ruleKey,
+            sourceEventName: event.eventName,
+            sourceStreamSeq: BigInt(event.streamSeq!),
+            status: 'DISPATCHED',
+          });
+          expect(intent!.contextData).toStrictEqual(stage.context);
+          const intentId = intent!.id;
+          expect(dedupe.find((row) => row.intentId === intentId)).toMatchObject({ seenCount: 2 });
+          const notice = inApp.find((row) => row.intentId === intentId);
+          expect(notice).toMatchObject({
+            id: noticeIds.get(ruleKey),
+            ruleKey,
+            organizationId,
+            userId: recipient,
+          });
+          const deliveryId = notice!.deliveryId;
+          expect(deliveries.find((row) => row.id === deliveryId)).toMatchObject({
+            intentId,
+            userId: recipient,
+            status: 'SENT',
+            attemptCount: 1,
+          });
+          expect(attempts.find((row) => row.deliveryId === deliveryId)).toMatchObject({
+            outcome: 'SUCCESS',
+          });
+          expect(
+            deliveries.find((row) => row.intentId === intentId && row.userId === suppressed),
+          ).toMatchObject({
+            status: 'SUPPRESSED',
+            attemptCount: 0,
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          });
+        }
+        await asUser(organizationId, recipient, async () => {
+          for (const notice of rows[side === 'buyer' ? 'supplier' : 'buyer'].inApp) {
+            await expect(inbox.get(notice.id)).rejects.toMatchObject({
+              code: 'NOT_FOUND',
+              status: 404,
+            });
+          }
+        });
+      }
+      await expectPrivateMarketplaceNotices(audience, rows.buyer.inApp, rows.supplier.inApp);
+    },
+    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   it.each(cancellationCases)(
