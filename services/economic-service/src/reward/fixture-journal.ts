@@ -438,7 +438,8 @@ export class RewardFixtureJournal {
       // Keep that offset before reporting the refusal to the caller.
       const checkpoint = simulation.checkpointTenant(scope, provinceId, issuances?.checkpoint);
       if (!checkpoint) return null;
-      const previous = issuances?.checkpoint ?? { organizationId, awards: [], retained: [] };
+      const empty = { organizationId, awards: [], retained: [] };
+      const previous = issuances?.checkpoint ?? empty;
       if (isDeepStrictEqual(previous, checkpoint))
         return this.#confirmReplay(organizationId, matches) ? result : null;
       const serialize = (next: unknown): string | null => {
@@ -451,15 +452,15 @@ export class RewardFixtureJournal {
         claimed = matches(snapshot);
         if (claimed) return serialize(checkpoint);
 
-        // A competing grant may need the revocation we just verified. Preserve
-        // only that evidence and leave the stale delivery unacknowledged.
+        // A purchase can win before the first insurance posting. Reconcile
+        // verified revocations even against an empty history, never a losing grant.
         const winner = this.#postingHistories(organizationId, provinceId, snapshot);
-        if (!winner?.issuances) return null;
+        if (!winner?.insurance) return null;
         const merged = simulation.reconcileRevocations(
           scope,
           provinceId,
           previous,
-          winner.issuances.checkpoint,
+          winner.issuances?.checkpoint ?? empty,
           instant,
         );
         return merged ? serialize(merged.checkpoint) : null;

@@ -13,6 +13,7 @@ import {
   organizationId,
   owner,
   points,
+  retainedRecord,
   rows,
   system,
 } from '../../test/reward-fixture-recovery.fixture';
@@ -20,6 +21,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { SourceFacts } from '../provenance/source-facts.client';
 import { RewardFixtureJournal } from '../reward/fixture-journal';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from '../reward/fixture-store';
+import { IssuancePostingSimulation } from '../reward/issuance-posting-simulation';
 import type { RewardService } from '../reward/reward.service';
 import { RewardTriggerConsumer } from './reward-trigger.consumer';
 
@@ -38,6 +40,7 @@ const uncommitted = {
   message: 'Issuance delivery was not committed',
 };
 const otherTenant = 'ORG-TEST-OTHER';
+const otherUser = 'USR-TEST-OTHER';
 const privateValue = 'private-fixture-value';
 
 function evidence(id: string, cancelled = false) {
@@ -98,7 +101,34 @@ function fixture(directory: string) {
       WorkerAbandonedError,
     );
   }
-  return { cancelled, callers, readIssuance, resolveFixture, broker, restart, restored, interrupt };
+  async function loseToPurchase(signal: typeof issued): Promise<string> {
+    const { consumer } = restart();
+    const { purchaseFixture } = missedAwards();
+    let purchase: unknown;
+    let purchaseBytes: string | null | undefined;
+    readIssuance.mockImplementationOnce(async () => {
+      const { journal, store } = restart();
+      purchase = await journal.dispatchPurchase(retainedRecord(rows[0].purchase), purchaseFixture);
+      purchaseBytes = store.readPurchases(organizationId);
+      return evidence(issuanceId, signal.status === 'REVOKED');
+    });
+    await expect(consumer.handleIssuance(signal, asOf)).rejects.toMatchObject(uncommitted);
+    expect(purchase).toStrictEqual({ addedPoints: points });
+    if (!purchaseBytes) throw new Error('Expected committed purchase history');
+    return purchaseBytes;
+  }
+  return {
+    source,
+    cancelled,
+    callers,
+    readIssuance,
+    resolveFixture,
+    broker,
+    restart,
+    restored,
+    interrupt,
+    loseToPurchase,
+  };
 }
 
 describe('reward trigger local insurance delivery', () => {
@@ -363,6 +393,93 @@ describe('reward trigger local insurance delivery', () => {
       expect(f.resolveFixture).toHaveBeenCalledTimes(1);
     }));
 
+  it('reopens a pre-award revocation without granting, offsetting or exposing another user’s outcome', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const dispatch = (signal: typeof issued) =>
+        f.restart().journal.dispatchIssuance(signal, asOf, {
+          owner: f.source,
+          resolveFixture: f.resolveFixture,
+        });
+      f.cancelled.add(issuanceId);
+      await expect(dispatch(revoked)).resolves.toStrictEqual({
+        status: 'RETAINED',
+        addedPoints: 0,
+      });
+      const { store } = f.restart();
+      const before = store.readIssuances(organizationId);
+      for (const signal of [issued, revoked]) {
+        f.readIssuance.mockRejectedValueOnce(new Error(privateValue));
+        await expect(f.restart().consumer.handleIssuance(signal, asOf)).rejects.toMatchObject({
+          code: ERROR_CODES.UPSTREAM_UNAVAILABLE,
+          message: expect.not.stringContaining(privateValue),
+        });
+        f.readIssuance.mockResolvedValueOnce({
+          ...evidence(issuanceId, signal.status === 'REVOKED'),
+          beneficiaryUserId: otherUser,
+        });
+        await expect(f.restart().consumer.handleIssuance(signal, asOf)).rejects.toMatchObject(
+          unconfirmed,
+        );
+      }
+      await expect(dispatch(issued)).resolves.toStrictEqual({ status: 'REFUSED', ...unconfirmed });
+      await expect(dispatch(revoked)).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      expect(f.resolveFixture).not.toHaveBeenCalled();
+      expect(store.readIssuances(organizationId)).toBe(before);
+
+      f.readIssuance.mockClear();
+      const saved = f.restored();
+      const outcome = { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' };
+      const page = { items: [{ issuanceId, outcome }] };
+      runWithContext(owner, () => {
+        expect(saved.myOutcome(issuanceId)).toStrictEqual(outcome);
+        expect(saved.myRevocation(issuanceId)).toStrictEqual(outcome);
+        expect(saved.myOutcomeHistory({})).toStrictEqual(page);
+        expect(saved.myRevokedOutcomes({})).toStrictEqual(page);
+        expect(saved.myStatement(issuanceId)).toBeNull();
+        expect(saved.myCompensationReceipt(issuanceId)).toBeNull();
+      });
+      for (const change of [{ userId: otherUser }, { organizationId: otherTenant }]) {
+        runWithContext({ ...owner, ...change }, () => {
+          expect(saved.myOutcome(issuanceId)).toBeNull();
+          expect(saved.myRevocation(issuanceId)).toBeNull();
+          expect(saved.myOutcomeHistory({})).toStrictEqual({ items: [] });
+          expect(saved.myRevokedOutcomes({})).toStrictEqual({ items: [] });
+        });
+      }
+      expect(f.readIssuance).not.toHaveBeenCalled();
+    }));
+
+  it('keeps award delivery disabled when reopening retained evidence without a rule resolver', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      f.cancelled.add(issuanceId);
+      await f.interrupt(revoked);
+      const { journal, store } = f.restart();
+      const before = store.readIssuances(organizationId);
+      f.readIssuance.mockClear();
+      const restored = journal.restoreIssuances({ organizationId }, f.source, asOf);
+      if (!restored) throw new Error('Expected retained revocation');
+      const simulation = new IssuancePostingSimulation(restored);
+      const key = { organizationId, issuanceId };
+      await expect(simulation.deliverPendingIssuance(key, asOf)).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'DISABLED',
+      });
+      const postedOnly = { owner: f.source, postedBeneficiaryUserId: owner.userId };
+      await expect(journal.dispatchIssuance(revoked, asOf, postedOnly)).resolves.toBeNull();
+      expect(f.readIssuance).not.toHaveBeenCalled();
+      await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+        status: 'REPLAY',
+        addedPoints: 0,
+      });
+      expect(runWithContext(owner, () => simulation.myOutcome(issuanceId))).toStrictEqual({
+        status: 'REVOKED_BEFORE_AWARD',
+        addedPoints: '0',
+      });
+      expect(store.readIssuances(organizationId)).toBe(before);
+    }));
+
   it('retains a revocation that wins a race against issuance despite a lost reply', () =>
     runWithContext(system, async () => {
       const f = fixture(directory);
@@ -414,6 +531,39 @@ describe('reward trigger local insurance delivery', () => {
       expect(f.readIssuance).not.toHaveBeenCalled();
       expect(store.read(organizationId)).toBe(privateValue);
       expect(store.readIssuances(organizationId)).toBe(before);
+    }));
+
+  it('keeps the first revocation when a purchase wins the write race before any award', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const purchaseBytes = await f.loseToPurchase(revoked);
+      const { store } = f.restart();
+      const before = store.readIssuances(organizationId);
+
+      // The next owner read is stale. A retry must not convert the lost reply into a grant.
+      await expect(f.restart().consumer.handleIssuance(issued, asOf)).rejects.toMatchObject(
+        unconfirmed,
+      );
+      f.cancelled.add(issuanceId);
+      await expect(f.restart().consumer.handleIssuance(revoked, asOf)).resolves.toBe('SKIPPED');
+      expect(f.resolveFixture).not.toHaveBeenCalled();
+      expect(store.readPurchases(organizationId)).toBe(purchaseBytes);
+      expect(store.readIssuances(organizationId)).toBe(before);
+      expect(f.restored().checkpoint({ organizationId })).toStrictEqual({
+        organizationId,
+        awards: [],
+        retained: [evidence(issuanceId, true)],
+      });
+    }));
+
+  it('discards a losing grant when a purchase wins the write race before any award', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const purchaseBytes = await f.loseToPurchase(issued);
+      const { store } = f.restart();
+      expect(f.resolveFixture).toHaveBeenCalledTimes(1);
+      expect(store.readIssuances(organizationId)).toBeNull();
+      expect(store.readPurchases(organizationId)).toBe(purchaseBytes);
     }));
 
   it('keeps verified revocation evidence if the matching grant wins the write race', () =>
