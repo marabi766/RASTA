@@ -27,7 +27,11 @@ import {
 import type { PurchasePointsDecision } from './purchase-points';
 import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
+import {
+  readOwnedPurchaseByReversal,
+  readPurchaseReversalCase,
+  readPurchaseReversalGrants,
+} from './purchase-reversal';
 import {
   purchaseFixtureGrant,
   type PurchasePointsStatement,
@@ -108,7 +112,11 @@ const reconciliationPage = buyerSchema.extend(purchaseHistoryRequest.shape);
 const tenantPage = reconciliationPage.omit({ userId: true });
 type PostingPage = z.infer<typeof reconciliationPage> | z.infer<typeof tenantPage>;
 type PostingPosition = { buyer: number; tenant: number };
-type BuyerPostings = { ids: string[]; compensated: number[] };
+type BuyerPostings = {
+  ids: string[];
+  compensated: number[];
+  compensatedGrants: Map<string, { orderId: string; points: bigint } | null>;
+};
 type ReconciliationResult = {
   items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
@@ -417,7 +425,7 @@ function personalPoints(
 function trackPosting(
   seed: PurchaseReversalSimulation,
   purchase: Purchase,
-  onCompensated: () => void,
+  onCompensated: (lines: PurchasePointsStatement['lines']) => void,
 ): {
   reversal: Reversal;
   points: () => PurchaseProjection | null;
@@ -425,7 +433,7 @@ function trackPosting(
   function project(): PurchaseProjection | null {
     const snapshot = seed.statement(purchase);
     if (!snapshot) return null;
-    if (snapshot.compensationPoints < 0n) onCompensated();
+    if (snapshot.compensationPoints < 0n) onCompensated(snapshot.lines);
     return {
       totals: personalPoints(snapshot),
       status: snapshot.compensationPoints < 0n ? 'COMPENSATED' : 'POSTED',
@@ -544,6 +552,34 @@ export class PurchasePostingFixtureStore {
       ...points.totals,
       lines: points.lines.map(({ points: line, lineRef }) => ({ ...line, lineRef })),
     };
+  }
+
+  async myCompensationReceiptByReversal(
+    reversalId: string,
+  ): Promise<PersonalPurchaseCompensationReceipt | null> {
+    const { organizationId, userId } = personalBuyer();
+    if (!this.reversalDb) return null;
+    const purchase = await readOwnedPurchaseByReversal(this.reversalDb, reversalId).catch(
+      () => null,
+    );
+    if (purchase?.reversal.status !== 'APPLIED' || purchase.reversal.hasPendingCase) return null;
+
+    // The owner reader verifies unique grants. Match the entire set to one frozen
+    // posting, even when evidence arrives in a different order. Never mint a receipt.
+    const indexed = this.postingsByBuyer.get(buyerKey(organizationId, userId))?.compensatedGrants;
+    const orderId = indexed?.get(purchase.grantId)?.orderId;
+    if (!indexed || !orderId) return null;
+    for (const { grantId, points, compensationPoints } of purchase.grants) {
+      const grant = indexed.get(grantId);
+      if (
+        grant?.orderId !== orderId ||
+        grant.points !== BigInt(points) ||
+        (compensationPoints !== null && compensationPoints !== -points)
+      )
+        return null;
+    }
+    const receipt = this.myCompensationReceipt(orderId);
+    return receipt?.lines.length === purchase.grants.length ? receipt : null;
   }
 
   private ownedPoints(
@@ -1191,7 +1227,11 @@ export class PurchasePostingFixtureStore {
     let posting: ReturnType<typeof trackPosting> | null = null;
     const buyer = buyerKey(organizationId, userId);
     if (reversal) {
-      const postings = this.postingsByBuyer.get(buyer) ?? { ids: [], compensated: [] };
+      const postings: BuyerPostings = this.postingsByBuyer.get(buyer) ?? {
+        ids: [],
+        compensated: [],
+        compensatedGrants: new Map(),
+      };
       const tenantIds = this.postedIdsByTenant.get(organizationId) ?? [];
       const buyerPosition = postings.ids.length;
       position = { buyer: buyerPosition, tenant: tenantIds.length };
@@ -1199,10 +1239,18 @@ export class PurchasePostingFixtureStore {
       tenantIds.push(orderId);
       this.postingsByBuyer.set(buyer, postings);
       this.postedIdsByTenant.set(organizationId, tenantIds);
-      posting = trackPosting(reversal, purchase, () => {
-        const { compensated } = postings;
+      posting = trackPosting(reversal, purchase, (lines) => {
+        const { compensated, compensatedGrants } = postings;
         const index = lowerBound(compensated, buyerPosition);
-        if (compensated[index] !== buyerPosition) compensated.splice(index, 0, buyerPosition);
+        if (compensated[index] === buyerPosition) return;
+        compensated.splice(index, 0, buyerPosition);
+        for (const { grantId, awardedPoints } of lines) {
+          // A grant shared across postings cannot identify either purchase.
+          compensatedGrants.set(
+            grantId,
+            compensatedGrants.has(grantId) ? null : { orderId, points: awardedPoints },
+          );
+        }
       });
     }
     this.orders.set(key, {
@@ -1260,6 +1308,12 @@ export class PurchasePostingSimulation {
 
   myCompensationReceipt(orderId: string): PersonalPurchaseCompensationReceipt | null {
     return this.store.myCompensationReceipt(orderId);
+  }
+
+  myCompensationReceiptByReversal(
+    reversalId: string,
+  ): Promise<PersonalPurchaseCompensationReceipt | null> {
+    return this.store.myCompensationReceiptByReversal(reversalId);
   }
 
   myHistory(input: unknown): PersonalPurchaseHistory {

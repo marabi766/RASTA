@@ -500,6 +500,7 @@ function purchaseBatchResponse(
 
 const purchaseReversalsQuery = z.strictObject({});
 const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
+const purchaseReceiptRequest = z.union([purchaseStatementRequest, reversalLookupRequest]);
 const reversalLookupsRequest = z.strictObject({ reversalIds: reversalLookupIdsSchema });
 const reversalLookupQuery = z.strictObject({
   includeUnposted: z.literal('true').optional(),
@@ -758,6 +759,12 @@ const pendingReversalSchema = {
 };
 
 const reversalLookupId = { type: 'string', description: 'SRV_ followed by a 26-character ULID' };
+const reversalLookupBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['reversalId'],
+  properties: { reversalId: reversalLookupId },
+};
 const reversalLookupsBody = {
   type: 'object',
   additionalProperties: false,
@@ -1627,10 +1634,12 @@ export class RewardController {
   @ApiOperation({
     summary: 'The caller’s simulated compensation receipt for one purchase',
     description:
-      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Returns a receipt only for a confirmed settlement reversal matching every posted grant. Missing, foreign and unmatched orders return null. Point values are decimal strings with no spendable credit.',
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Use an order ID or an exact applied reversal ID. Recovery by reversal requires full reversal with no pending case and a match for every posted grant. Missing, foreign or unconfirmed evidence returns a null receipt. Point values are decimal strings with no spendable credit.',
   })
-  @ApiBody({ schema: purchaseStatementBody })
-  @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiBody({ schema: { oneOf: [purchaseStatementBody, reversalLookupBody] } })
+  @ApiBadRequestResponse({
+    description: 'Expected exactly one valid orderId or reversalId in the body and no query.',
+  })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse({
     schema: {
@@ -1649,13 +1658,16 @@ export class RewardController {
       },
     },
   })
-  myPurchaseCompensationReceipt(
-    @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
+  async myPurchaseCompensationReceipt(
+    @Body(zodPipe(purchaseReceiptRequest)) body: z.infer<typeof purchaseReceiptRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
-  ): { source: 'FIXTURE'; receipt: PersonalPurchaseCompensationReceipt | null } {
+  ): Promise<{ source: 'FIXTURE'; receipt: PersonalPurchaseCompensationReceipt | null }> {
     return {
       source: 'FIXTURE',
-      receipt: this.rewards.myPurchaseCompensationReceipt(body.orderId),
+      receipt:
+        'reversalId' in body
+          ? await this.rewards.myPurchaseCompensationReceiptByReversal(body.reversalId)
+          : this.rewards.myPurchaseCompensationReceipt(body.orderId),
     };
   }
 
@@ -1958,14 +1970,7 @@ export class RewardController {
   })
   @ApiQuery(reversalLookupPending)
   @ApiQuery(reversalLookupUnposted)
-  @ApiBody({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['reversalId'],
-      properties: { reversalId: reversalLookupId },
-    },
-  })
+  @ApiBody({ schema: reversalLookupBody })
   @ApiOkResponse({
     schema: {
       type: 'object',

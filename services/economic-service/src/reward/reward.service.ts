@@ -990,6 +990,7 @@ type StatementFixtures = {
     | 'myBreakdown'
     | 'myOutcome'
     | 'myCompensationReceipt'
+    | 'myCompensationReceiptByReversal'
     | 'myHistory'
     | 'myOutcomeHistory'
   > | null;
@@ -1577,6 +1578,12 @@ export class RewardService {
 
   myPurchaseCompensationReceipt(orderId: string): PersonalPurchaseCompensationReceipt | null {
     return this.personalFixture('parts').myCompensationReceipt(orderId);
+  }
+
+  myPurchaseCompensationReceiptByReversal(
+    reversalId: string,
+  ): Promise<PersonalPurchaseCompensationReceipt | null> {
+    return this.personalFixture('parts').myCompensationReceiptByReversal(reversalId);
   }
 
   myPurchaseBreakdowns(
