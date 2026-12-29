@@ -686,7 +686,6 @@ export class InsuranceService {
     changes: readonly ComparisonPolicy[] = [],
   ): RenewalDecision | undefined {
     if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
-    if (changes.some((row) => row.id === policy.id)) return undefined;
     if (policy.status === 'EXPIRED' || now >= policy.validTo) {
       return { eligible: false, reason: 'EXPIRED' };
     }
@@ -851,18 +850,19 @@ export class InsuranceService {
     }
     const now = new Date();
     const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
+    const changedIds = new Set(changes.map(({ id }) => id));
     return rows.map((row, index) => {
+      const history = toPolicyView(row, now.getTime());
+      // Keep the history snapshot, but never attach evidence to removed or amended coverage.
+      if (!canCompare || changedIds.has(row.id)) return { ...history, renewalEligible: false };
+
       const [verification, issuance] = checks[index] ?? [];
       const result =
-        canCompare && verification && selected
-          ? documentLinkResult(selected, row.documentId)
-          : undefined;
-      const decision = canCompare
-        ? this.renewalDecision(ownershipGeneration, row, rows, now, changes)
-        : undefined;
+        verification && selected ? documentLinkResult(selected, row.documentId) : undefined;
+      const decision = this.renewalDecision(ownershipGeneration, row, rows, now, changes);
       return {
-        ...toPolicyView(row, now.getTime()),
-        ...(canCompare && verification ? { verification, issuance } : {}),
+        ...history,
+        ...(verification ? { verification, issuance } : {}),
         ...(check && result
           ? { documentLink: { checkId: check.checkId, policyId: row.id, result } }
           : {}),
