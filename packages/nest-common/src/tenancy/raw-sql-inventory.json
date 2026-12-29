@@ -945,6 +945,13 @@
     "decision": "platform-wide: Jest mock counts the lock read on a denied rule mutation. No database access."
   },
   {
+    "file": "services/economic-service/src/consumers/reward-trigger.purchase.spec.ts",
+    "line": 150,
+    "hash": "b8df53a8228146627838e722b863db62302d74debe68694daa8685bfe0411595",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock assertion that replay never invokes the fixture database writer. No database access."
+  },
+  {
     "file": "services/economic-service/src/ledger/ledger.repository.ts",
     "line": 234,
     "hash": "6dd91af24b917a32fa8bf81468f2dc81873ec94d1881905694e86c4c16f6d986",
