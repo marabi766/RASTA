@@ -1538,14 +1538,21 @@ describe('GET insurance-quotes', () => {
       },
     );
 
+    it('rejects duplicate policy IDs before returning renewal decisions', async () => {
+      withPolicies(policy, { ...policy, insurerName: ' ' });
+      const rejected = await request(app.getHttpServer()).get(listPath).expect(404);
+      expect(rejected.text).not.toMatch(/renewalEligible|SAMPLE-|premiumMinor/);
+      expect(compare).not.toHaveBeenCalled();
+    });
+
     it('allows adjacent, cancelled and unrelated coverage', async () => {
       withPolicies(
         policy,
         { ...policy, id: 'INS-PREV' },
         { ...next, validFrom: new Date('2029-03-01T00:00:00Z') },
-        { ...next, status: 'CANCELLED' },
-        { ...next, coverage: 'COMPREHENSIVE' },
-        { ...next, ownershipGeneration: 1 },
+        { ...next, id: 'INS-CANCELLED', status: 'CANCELLED' },
+        { ...next, id: 'INS-COMPREHENSIVE', coverage: 'COMPREHENSIVE' },
+        { ...next, id: 'INS-PRIOR', ownershipGeneration: 1 },
       );
       await expectEligibility(true);
       await request(app.getHttpServer()).get(renewal).expect(200);
