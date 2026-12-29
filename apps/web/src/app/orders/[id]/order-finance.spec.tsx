@@ -83,6 +83,18 @@ const transaction = {
   createdAt: at,
   settlement: { id: order.economicSettlementId, settledAt: at },
 };
+const settlement = {
+  id: order.economicSettlementId,
+  transactionId: transaction.id,
+  journalId: 'JRN-1',
+  payerOrganizationId: BUYER,
+  payeeOrganizationId: SUPPLIER,
+  currency: order.currency,
+  grossAmountMinor: order.totalAmountMinor,
+  commissionAmountMinor: '0',
+  netAmountMinor: order.totalAmountMinor,
+  settledAt: at,
+};
 
 const gateway = jest.mocked(callGateway);
 const settlementPath = `/v1/settlements/${order.economicSettlementId}`;
@@ -129,6 +141,7 @@ async function visit({
   current = order,
   linked = {},
   record = {},
+  evidence,
   query,
 }: {
   query?: Record<string, string>;
@@ -143,6 +156,7 @@ async function visit({
   };
   linked?: Record<string, unknown>;
   record?: Record<string, unknown> | GatewayRequestError;
+  evidence?: typeof settlement | GatewayRequestError;
 } = {}): Promise<RenderResult> {
   const session = sessionFor(organizationId, roles);
   jest.mocked(currentSession).mockResolvedValue(session);
@@ -165,22 +179,9 @@ async function visit({
       if (record instanceof GatewayRequestError) throw record;
       return { data: { ...transaction, ...record }, correlationId };
     }
-    if (path === settlementPath) {
-      return {
-        data: {
-          id: order.economicSettlementId,
-          transactionId: transaction.id,
-          journalId: 'JRN-1',
-          payerOrganizationId: BUYER,
-          payeeOrganizationId: SUPPLIER,
-          currency: order.currency,
-          grossAmountMinor: order.totalAmountMinor,
-          commissionAmountMinor: '0',
-          netAmountMinor: order.totalAmountMinor,
-          settledAt: at,
-        },
-        correlationId,
-      };
+    if (path === settlementPath && evidence) {
+      if (evidence instanceof GatewayRequestError) throw evidence;
+      return { data: evidence, correlationId };
     }
     throw new Error('unexpected gateway read');
   });
@@ -217,8 +218,12 @@ async function visit({
       /TXN_|STL_|private-reason|private-status/,
     );
   }
-  for (const [{ credential, method, path }] of gateway.mock.calls) {
-    expect(path).not.toMatch(/^\/v1\/settlements\//);
+  expect(view.container.querySelector('a[href*="/settlements"]')).toBeNull();
+  const settlementReads = gateway.mock.calls
+    .map(([read]) => read.path)
+    .filter((path) => path.startsWith('/v1/settlements'));
+  expect(settlementReads).toEqual(evidence ? [settlementPath] : []);
+  for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
       authorization: `Bearer ${session.accessToken}`,
@@ -259,7 +264,7 @@ it('rechecks a failed transaction in the same queue and only links a matching re
   const mismatch = await visit({ query, record: { sourceReference: 'another-order' } });
   expect(finance()).toHaveTextContent(unavailable);
   mismatch.unmount();
-  await visit({ query, verified: true });
+  await visit({ query, verified: true, evidence: settlement });
   expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
     'href',
     `/orders?${url.searchParams}`,
@@ -272,7 +277,7 @@ it.each([
 ])(
   'keeps the completed order separate from %s without asserting a refund amount',
   async (status, label, explanation) => {
-    await visit({ verified: true, record: { status } });
+    await visit({ verified: true, evidence: settlement, record: { status } });
     expect(
       within(screen.getByRole('region', { name: 'وضعیت سفارش' })).getByText('تکمیل‌شده'),
     ).toBeVisible();
@@ -292,7 +297,11 @@ it.each([
 async function followBuyerDisputeLink(
   organizationId: string,
 ): Promise<{ view: RenderResult; children: ReactNode }> {
-  const view = await visit({ verified: true, record: { status: 'PARTIALLY_REVERSED' } });
+  const view = await visit({
+    verified: true,
+    evidence: settlement,
+    record: { status: 'PARTIALLY_REVERSED' },
+  });
   const link = within(finance()).getByRole<HTMLAnchorElement>('link', { name: transactionLink });
   const target = new URL(link.href);
   gateway.mockClear();
@@ -326,6 +335,7 @@ async function followBuyerDisputeLink(
 
 it('lets the buyer follow a partial reversal back to its order and verified finance panel', async () => {
   await followBuyerDisputeLink(BUYER);
+  expectTransactionReads(BUYER);
   expect(screen.getByText(order.id)).toBeVisible();
   expect(within(finance()).getByText('برگشت‌خورده جزئی')).toBeVisible();
   for (const [{ credential }] of gateway.mock.calls) {
@@ -345,7 +355,7 @@ it('rejects the dispute link after switching to the supplier before any order, f
 });
 
 it('rejects the buyer link before reading after a switch to the authorized supplier', async () => {
-  const view = await visit({ verified: true });
+  const view = await visit({ verified: true, evidence: settlement });
   const link = within(finance()).getByRole<HTMLAnchorElement>('link', { name: transactionLink });
   const target = new URL(link.href);
   const params = Promise.resolve({ id: target.pathname.slice('/transactions/'.length) });
@@ -426,7 +436,11 @@ it.each([true, false])(
 );
 
 it('also verifies a settled transaction on a legacy order with no business line', async () => {
-  await visit({ verified: true, record: { businessLine: null, status: 'SETTLED' } });
+  await visit({
+    verified: true,
+    evidence: settlement,
+    record: { businessLine: null, status: 'SETTLED' },
+  });
   expect(finance()).toHaveTextContent('تسویه‌شده');
   expect(finance()).not.toHaveTextContent('برگشت');
 });
@@ -449,6 +463,25 @@ it.each([403, 404, 503])(
     expect(finance()).not.toHaveTextContent(String(status));
     expect(screen.getByText(order.id)).toBeVisible();
     expect(screen.getByText('حالت نمایشی')).toBeVisible();
+  },
+);
+
+it.each([
+  new GatewayRequestError(403, 'private-reason'),
+  new GatewayRequestError(404, 'private-reason'),
+  new GatewayRequestError(503, 'private-reason'),
+  { ...settlement, id: 'STL_00000000000000000000000002' },
+  { ...settlement, transactionId: 'TXN_00000000000000000000000002' },
+  { ...settlement, payerOrganizationId: STRANGER },
+  { ...settlement, payeeOrganizationId: STRANGER },
+  { ...settlement, grossAmountMinor: '146000001', netAmountMinor: '146000001' },
+])(
+  'withholds finance links and amounts for unverified settlement evidence (%#)',
+  async (evidence) => {
+    await visit({ evidence });
+    expect(finance()).toHaveTextContent(unavailable);
+    expect(finance()).not.toHaveTextContent(/برگشت|تسویه‌شده|[0-9۰-۹]|ریال|تومان/);
+    expect(screen.queryByLabelText(coverageLabel)).toBeNull();
   },
 );
 
@@ -590,6 +623,11 @@ describe('buyer reversal coverage', () => {
           data: { ...transaction, status, grossAmountMinor, netAmountMinor: grossAmountMinor },
           correlationId,
         };
+      if (path === settlementPath)
+        return {
+          data: { ...settlement, grossAmountMinor, netAmountMinor: grossAmountMinor },
+          correlationId,
+        };
       for (const request of [first, second]) {
         if (path === `/v1/return-shipments?returnRequestId=${request.id}&limit=50`) {
           const shipment = {
@@ -658,6 +696,7 @@ describe('buyer reversal coverage', () => {
   }
 
   function expectBuyerReads(session: WebSession): void {
+    expectTransactionReads(BUYER);
     for (const [{ credential, method }] of gateway.mock.calls) {
       expect(method ?? 'GET').toBe('GET');
       expect(credentialHeaders(credential)).toEqual({
@@ -793,7 +832,11 @@ describe('buyer reversal coverage', () => {
 
   it('shows zero outside return credits on a verified full reversal even with a replay', async () => {
     const paths = await compare('REVERSED', { items: [first, second, { ...first }] });
-    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(2);
+    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toEqual([
+      settlementPath,
+      `${settlementPath}/returns/${first.id}`,
+      `${settlementPath}/returns/${second.id}`,
+    ]);
     expect(screen.getByText(full, { exact: false })).toBeVisible();
     expectAmounts('۱۸٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۶ ریال', '۰ ریال');
   });
@@ -810,7 +853,10 @@ describe('buyer reversal coverage', () => {
 
   it('counts an overlapping page once, even if counting twice would cover the whole order', async () => {
     const paths = await compare('PARTIALLY_REVERSED', { items: [first, { ...first }] });
-    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(1);
+    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toEqual([
+      settlementPath,
+      `${settlementPath}/returns/${first.id}`,
+    ]);
     expect(screen.getByText(partial, { exact: false })).toBeVisible();
     expectAmounts(halfRials, halfRials);
   });
@@ -850,7 +896,11 @@ describe('buyer reversal coverage', () => {
     { items: [first, second, { ...first, id: 'RET_OTHER', returnShipmentId: 'RSP_OTHER' }] },
   ])('rejects unusable lists or access before following any return (%#)', async (options) => {
     const paths = await compare('REVERSED', options);
-    expect(paths).toHaveLength(2);
+    expect(paths).toEqual([
+      `/v1/orders/${order.id}`,
+      `/v1/transactions/${transaction.id}`,
+      settlementPath,
+    ]);
     expect(screen.getByText(unknown, { exact: false })).toBeVisible();
     expectWithheld();
   });
