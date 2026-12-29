@@ -300,6 +300,26 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     ]);
   });
 
+  it.each([{ insurerName: ' ' }, { policyNumber: '\t' }])(
+    'rejects the saved review before claim access when its source loses identity %j',
+    async (missing) => {
+      const { confirmation, binding, recoveryReference } = await review();
+      const reads = jest.spyOn(attempts, 'findFirst');
+      policies = [sibling, { ...selected, ...missing }];
+      sampleA.quote.mockClear();
+      sampleB.quote.mockClear();
+
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      await expect(status(recoveryReference)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(posts).toHaveLength(0);
+      await submit(binding, selected.id, randomUUID()).expect(404);
+      expect(reads).not.toHaveBeenCalled();
+      expect(sampleA.quote).not.toHaveBeenCalled();
+      expect(sampleB.quote).not.toHaveBeenCalled();
+      expectDispatches(0);
+    },
+  );
+
   it.each([
     { validFrom: new Date('2027-03-01T00:00:00.001Z') },
     { insurerName: 'بیمه اصلاحی' },

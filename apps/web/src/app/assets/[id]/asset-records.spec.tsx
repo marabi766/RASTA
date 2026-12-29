@@ -2453,6 +2453,32 @@ describe('fixture comparison', () => {
     const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
     const matched = another(1, { verification: { ...fixture, result: 'MATCH' } });
 
+    it('shows both incomplete policies in history and opens only the complete renewal', () => {
+      const history = [
+        another(1, { insurerName: ' ' }),
+        another(2, { policyNumber: '\t', insurerName: 'بیمهٔ نمونهٔ دوم' }),
+        renewal,
+      ];
+      render(
+        <AssetRecords
+          now={NOW}
+          inspections={ok([])}
+          policies={ok(history)}
+          quoteLinks={quoteLinks}
+          renewal={null}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      expect(section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۳)' })).toBeChecked();
+      expect(section.getByText('POL-TEST-1')).toBeVisible();
+      expect(section.getByText('بیمهٔ نمونهٔ دوم')).toBeVisible();
+      const href = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&ctx=pinned#insurance-quotes`;
+      expect(section.getByRole('link')).toHaveAttribute('href', href);
+      fireEvent.click(section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' }));
+      expect(section.getAllByRole('listitem')).toHaveLength(1);
+      expect(section.getByRole('link')).toHaveAttribute('href', href);
+    });
+
     describe('recorded third-party coverage at expiry', () => {
       const label = 'پوشش شخص ثالث پس از انقضا در سوابق قابل مشاهده';
       const next = another(2, {
