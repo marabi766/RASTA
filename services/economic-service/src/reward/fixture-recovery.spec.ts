@@ -5,7 +5,9 @@ import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
   fixtureEnv as env,
+  missedAwards,
   organizationId,
+  owner,
   points,
   rows,
   setup,
@@ -28,6 +30,7 @@ import {
   PurchasePostingFixtureStore,
   PurchasePostingSimulation,
   purchaseHistoryMaxLimit,
+  purchasePostingFixtureProvider,
 } from './purchase-posting-simulation';
 
 describe('local reward fixture recovery', () => {
@@ -627,6 +630,50 @@ describe('pending local reward deliveries', () => {
   function openStore(): PendingFixtureStore {
     return openPendingFixtureStore(directory);
   }
+
+  it.each(['parts', 'rewards'] as const)(
+    'cannot reopen or offset retained grants with only %s selected',
+    (selected) =>
+      runWithContext(system, async () => {
+        const { purchase, reversalId } = rows[0];
+        const { orderId } = purchase;
+        const { purchaseFixture, db, query, reopenPurchases } = missedAwards();
+        const journal = new RewardFixtureJournal(openStore(), env);
+        const record = retainedRecord(purchase);
+        expect(await journal.dispatchPurchase(record, purchaseFixture)).toEqual({
+          addedPoints: points,
+        });
+        const store = reopenPurchases(journal);
+        const saved = store.checkpointTenant(scope);
+        const readDelivery = jest.fn();
+        const disabled = await purchasePostingFixtureProvider(() => ({
+          store,
+          reservation: {
+            profile: { provinceId: 'test', modules: [selected] },
+            db: { transaction: jest.fn() },
+            marketplace: { order: jest.fn() },
+          },
+          readDelivery,
+          readFrozen: jest.fn(),
+          readReversal: purchaseFixture.readReversal,
+          resolveSettlement: purchaseFixture.resolveSettlement,
+          reversalDb: db,
+        })).useFactory();
+        expect(await disabled.deliver(record.payload)).toBeNull();
+        expect(await disabled.simulate({ organizationId, orderId, userId })).toBeNull();
+        expect(await disabled.compensate(organizationId, reversalId)).toBeNull();
+        expect(await disabled.reconcileTenant({ organizationId, limit: 1 })).toBeNull();
+        expect(disabled.restoreForEvidence(scope, saved)).toBeNull();
+        runWithContext(owner, () => {
+          expect(disabled.myStatement(orderId)).toBeNull();
+          expect(disabled.myHistory({}).items).toEqual([]);
+          expect(store.myStatement(orderId)?.netPoints).toBe(String(points));
+        });
+        expect(readDelivery).not.toHaveBeenCalled();
+        expect(query).not.toHaveBeenCalled();
+        expect(store.checkpointTenant(scope)).toStrictEqual(saved);
+      }),
+  );
 
   function nextBatch(): ReturnType<typeof retainedFixture>['batch'] {
     const { purchase, award } = rows[1];
