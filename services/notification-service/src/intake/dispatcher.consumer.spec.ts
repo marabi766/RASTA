@@ -871,7 +871,7 @@ describe('DispatcherConsumer.handle', () => {
       },
     );
 
-    it('links both parties to transit and keeps the later receipt buyer-only', async () => {
+    it('keeps transit and receipt notices distinct for each party', async () => {
       const { consumer, ingest, logger } = setup();
       const transit = returnInTransit(buyer, supplier);
       const { payload } = transit;
@@ -897,6 +897,7 @@ describe('DispatcherConsumer.handle', () => {
         'return.in-transit',
         'return.in-transit-supplier',
         'return.received',
+        'return.received-supplier',
       ]);
       const intent = intents[0]!;
       expect(intents[1]!.organizationId).toBe(supplier);
@@ -904,6 +905,8 @@ describe('DispatcherConsumer.handle', () => {
       expect(intents[3]!.dedupeKey).toBe(intents[1]!.dedupeKey);
       expect(intents[4]!.organizationId).toBe(buyer);
       expect(intents[4]!.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(intents[5]!.organizationId).toBe(supplier);
+      expect(intents[5]!.dedupeKey).not.toBe(intents[1]!.dedupeKey);
       expect(intent).toMatchObject({
         organizationId: buyer,
         subjectType: 'ReturnRequest',
@@ -974,49 +977,56 @@ describe('DispatcherConsumer.handle', () => {
         },
         marketplace,
       );
-      await consumer.handle(received, marketplace);
-      await consumer.handle({ ...received, eventId: ulid() }, retry);
-      await runWithContext(marketplaceContext, () =>
-        consumer.handle(
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(received, marketplace);
+        await consumer.handle({ ...received, eventId: ulid() }, retry);
+        await consumer.handle(
           {
             ...resolved,
             ...subject,
             payload: { ...resolved.payload, returnRequestId, returnShipmentId, outcomes: [] },
           },
           marketplace,
-        ),
-      );
+        );
+      });
       const intents = ingest.mock.calls.map(([intent]) => intent);
       expect(intents.map(({ ruleKey }) => ruleKey)).toEqual([
         'return.authorized',
         'return.received',
+        'return.received-supplier',
         'return.received',
+        'return.received-supplier',
         'return.resolved',
         'return.resolved-supplier',
       ]);
-      const intent = intents[1]!;
-      expect(intents[2]!.dedupeKey).toBe(intent.dedupeKey);
-      expect(new Set(intents.map(({ dedupeKey }) => dedupeKey)).size).toBe(4);
-      expect(intent).toMatchObject({
-        organizationId: buyer,
-        subjectType: 'ReturnRequest',
-        subjectId: returnRequestId,
-        templateKey: 'return.received.in-app',
-        sourceStreamSeq: 4n,
-      });
-      expect(intent.contextData).toEqual({ returnRequestId });
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
-      expect(notice).toEqual({
-        title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
-        body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
-        actionPath: '/returns/' + returnRequestId,
-      });
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
-        [supplier, orderId, returnShipmentId, 'PRIVATE-RETURN-LINE', 'PRIVATE-PRODUCT'],
-        { input: payload },
-      );
+      expect(intents[3]!.dedupeKey).toBe(intents[1]!.dedupeKey);
+      expect(intents[4]!.dedupeKey).toBe(intents[2]!.dedupeKey);
+      expect(new Set(intents.map(({ dedupeKey }) => dedupeKey)).size).toBe(5);
+      for (const [intent, organizationId, counterparty, title] of [
+        [intents[1]!, buyer, supplier, 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد'],
+        [intents[2]!, supplier, buyer, 'دریافت مرسولهٔ مرجوعی ثبت شد'],
+      ] as const) {
+        expect(intent).toMatchObject({
+          organizationId,
+          subjectType: 'ReturnRequest',
+          subjectId: returnRequestId,
+          templateKey: intent.ruleKey + '.in-app',
+          sourceStreamSeq: 4n,
+        });
+        expect(intent.contextData).toEqual({ returnRequestId });
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
+        expect(notice).toEqual({
+          title,
+          body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
+          actionPath: '/returns/' + returnRequestId,
+        });
+        expectNotDisclosed(
+          [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+          [counterparty, orderId, returnShipmentId, 'PRIVATE-RETURN-LINE', 'PRIVATE-PRODUCT'],
+          { input: payload },
+        );
+      }
     });
 
     it('rejects mismatched parties and invalid return receipts before ingest', async () => {
@@ -1024,6 +1034,7 @@ describe('DispatcherConsumer.handle', () => {
       const received = returnReceived(buyer, supplier);
       const { payload } = received;
       for (const override of [
+        { eventId: received.eventId + ':return.received-supplier' },
         { tenantId: supplier },
         { tenantId: 'ORG-FOREIGN' },
         { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
@@ -1031,6 +1042,10 @@ describe('DispatcherConsumer.handle', () => {
         { producer: 'inventory-service' },
         { aggregateId: 'RET_' + ulid() },
         { streamKey: payload.orderId },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { payload: { ...payload, recipientOrganizationId: 'ORG-FOREIGN' } },
         { payload: { ...payload, returnVersion: 6 } },
         { payload: { ...payload, receivedLines: [] } },
         {
@@ -1041,9 +1056,11 @@ describe('DispatcherConsumer.handle', () => {
         },
         { payload: { ...payload, refund: 'PRIVATE-REFUND' } },
       ]) {
-        await expect(consumer.handle({ ...received, ...override }, retry)).rejects.toBeInstanceOf(
-          PoisonEventError,
-        );
+        await expect(
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...received, ...override }, retry),
+          ),
+        ).rejects.toBeInstanceOf(PoisonEventError);
       }
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [supplier, payload.orderId, 'PRIVATE-REFUND'], {
@@ -1277,6 +1294,7 @@ describe('DispatcherConsumer.handle', () => {
         ruleKey: 'return.cancelled-supplier',
       })),
       { record: returnInTransit(buyer, supplier), ruleKey: 'return.in-transit-supplier' },
+      { record: returnReceived(buyer, supplier), ruleKey: 'return.received-supplier' },
       { record: returnInspected(buyer, supplier), ruleKey: 'return.inspected-supplier' },
       { record: returnResolved(buyer, supplier), ruleKey: 'return.resolved-supplier' },
     ];

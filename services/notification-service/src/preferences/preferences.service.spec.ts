@@ -213,6 +213,7 @@ const supplierReceipts = [
   'return.requested-supplier',
   'return.cancelled-supplier',
   'return.in-transit-supplier',
+  'return.received-supplier',
   'return.inspected-supplier',
   'return.resolved-supplier',
 ];
