@@ -109,6 +109,17 @@ function setup(
   };
 }
 
+async function reviewedCommand(
+  insurance: ReturnType<typeof setup>['insurance'],
+  context: Partial<RequestContext> = {},
+) {
+  const { saleBindings } = await runWithContext({ ...actor, ...context }, () =>
+    insurance.compareQuotes(command.assetId, undefined, undefined, true),
+  );
+  if (!saleBindings) throw new Error('Missing fixture sale bindings');
+  return { ...command, selection: { ...selection, adapterBinding: saleBindings.sampleA } };
+}
+
 function offlineAdapter(adapterId: string, offer: typeof offers.sampleA) {
   const provider = new FixtureNewSaleProvider();
   return {
@@ -434,14 +445,22 @@ describe('isolated new-sale simulation', () => {
   it('binds provider evidence to transfer IDs even with identical generation counts', async () => {
     const first = setup();
     first.findFirst.mockResolvedValue(returnedAsset);
-    await first.issue();
+    const reviewed = await reviewedCommand(first.insurance);
+    await first.issue(reviewed);
     const second = setup();
     second.findFirst.mockResolvedValue({
       ...returnedAsset,
       transfers: [{ id: 'different' }, { id: 'returned' }],
     });
+    const claim = jest.spyOn(second.store, 'claim');
+    await expect(second.issue(reviewed)).rejects.toMatchObject({ status: 422 });
+    await expect(second.issue()).rejects.toMatchObject({ status: 422 });
+    expect(claim).not.toHaveBeenCalled();
+    expect(second.simulate).not.toHaveBeenCalled();
+    const fresh = await reviewedCommand(second.insurance);
+    expect(fresh.selection.adapterBinding).not.toBe(reviewed.selection.adapterBinding);
     second.simulate.mockResolvedValueOnce(await first.acknowledge(first.simulate.mock.calls[0][0]));
-    await expect(second.issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(second.issue(fresh)).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(second.simulate.mock.calls[0]).not.toEqual(first.simulate.mock.calls[0]);
   });
 
@@ -533,7 +552,7 @@ describe('isolated new-sale simulation', () => {
   });
 
   it('rechecks authorization before replay and separates the same key across tenants', async () => {
-    const { issue, simulate, findFirst } = setup();
+    const { issue, simulate, findFirst, insurance } = setup();
     const first = await issue();
     await expect(issue(command, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
     await expect(issue(command, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
@@ -553,7 +572,9 @@ describe('isolated new-sale simulation', () => {
     });
     await expect(issue()).rejects.toMatchObject({ status: 404 });
     expect(simulate).toHaveBeenCalledTimes(1);
-    expect(await issue(command, tenantB)).not.toEqual(first);
+    await expect(issue(command, tenantB)).rejects.toMatchObject({ status: 422 });
+    const current = await reviewedCommand(insurance, tenantB);
+    expect(await issue(current, tenantB)).not.toEqual(first);
     expect(simulate.mock.calls[0]).not.toEqual(simulate.mock.calls[1]);
   });
 

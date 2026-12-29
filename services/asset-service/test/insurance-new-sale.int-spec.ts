@@ -12,6 +12,7 @@ import { AssetService } from '../src/asset/asset.service';
 import { hashRequest, IdempotencyStore } from '../src/asset/idempotency';
 import { ClaimService } from '../src/insurance/claim.service';
 import { LocalFixtureAcknowledgements } from '../src/insurance/fixture-acknowledgements';
+import { saleAdapterBinding } from '../src/insurance/insurance-quote-comparison';
 import { createInsuranceService, InsuranceService } from '../src/insurance/insurance.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
@@ -30,15 +31,28 @@ const comparison = {
   window: fixtureSaleWindow(new Date('2028-02-28T12:00:00Z')),
   offers: fixtureOffers,
 } as const;
+const fixtureOwnership = 'a'.repeat(43);
+const saleBindings = {
+  sampleA: saleAdapterBinding(fixtureOwnership, 'sampleA', undefined),
+  sampleB: saleAdapterBinding(fixtureOwnership, 'sampleB', undefined),
+};
 const insurance = {
-  newSaleStatusAccess: async () => ({ ownershipBinding: 'a'.repeat(43) }),
+  newSaleStatusAccess: async () => ({
+    ownershipBinding: fixtureOwnership,
+    ownershipGeneration: 0,
+    saleBindings,
+  }),
   compareQuotes: async (
     _assetId: string,
     _policyId?: string,
     _reviewed?: number | string,
-    _overlap?: boolean,
+    includeOverlap?: boolean,
     bindOwnership?: boolean,
-  ) => (bindOwnership ? { ...comparison, ownershipBinding: 'a'.repeat(43) } : comparison),
+  ) => ({
+    ...comparison,
+    ...(includeOverlap && { saleBindings }),
+    ...(bindOwnership && { ownershipBinding: fixtureOwnership }),
+  }),
 };
 const selection = {
   kind: 'REVIEWED',

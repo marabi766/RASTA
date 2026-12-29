@@ -57,11 +57,19 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let corruptProof: false | 'receiptProof' | 'saleAdapterProof';
   let replaceOnPost: Adapter | undefined;
   let overlapOnPost: boolean;
+  let transferOnPost: boolean;
+  let fixtureQuotes: boolean;
   let policies: (typeof overlappingPolicy)[];
+  const transfers: { id: string }[] = [];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
 
-  async function start(selected: Adapter): Promise<void> {
+  function transferAwayAndBack(): void {
+    transfers.push({ id: 'private-outbound' }, { id: 'private-return' });
+  }
+
+  async function start(selected?: Adapter): Promise<void> {
+    fixtureQuotes = selected === undefined;
     const repository = {
       client: {
         asset: {
@@ -70,7 +78,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
             select,
           }: {
             where: { id: string; organizationId: string; deletedAt: null };
-            select: { policies?: false | { where: typeof policyScope } };
+            select: {
+              policies?: false | { where: typeof policyScope };
+              transfers?: { where: Pick<typeof policyScope, 'organizationId' | 'assetId'> };
+            };
           }) =>
             where.id === assetId &&
             where.organizationId === session.organizationId &&
@@ -78,8 +89,12 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
               ? {
                   organizationId: where.organizationId,
                   status: 'ACTIVE',
-                  ownershipGeneration: 0,
-                  transfers: [],
+                  ownershipGeneration: transfers.length,
+                  transfers:
+                    select.transfers?.where.organizationId === where.organizationId &&
+                    select.transfers.where.assetId === where.id
+                      ? [...transfers]
+                      : undefined,
                   policies:
                     select.policies &&
                     select.policies.where.organizationId === where.organizationId &&
@@ -98,25 +113,26 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       {} as AssetService,
       { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
       undefined,
+      selected ? undefined : { simulate: sampleB.simulate, lookup: sampleB.lookup },
       undefined,
-      undefined,
-      { sampleA, sampleB: selected },
+      selected && { sampleA, sampleB: selected },
     );
     app = await createInsurancePortalApp(repository, insurance);
   }
 
-  async function replace(selected: Adapter): Promise<void> {
+  async function replace(selected?: Adapter): Promise<void> {
     await app.close();
     await start(selected);
   }
 
   beforeEach(async () => {
     freezePortalTime(now);
-    bindings.length = posts.length = 0;
+    transfers.length = bindings.length = posts.length = 0;
     policies = [];
     corruptProof = false;
     replaceOnPost = undefined;
     overlapOnPost = false;
+    transferOnPost = false;
     attempts = attemptDelegate();
     jest.spyOn(attempts, 'createMany');
     sampleA = adapter('offline-a');
@@ -128,6 +144,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       beforePost: async () => {
         if (replaceOnPost) await replace(replaceOnPost);
         if (overlapOnPost) policies.push(overlappingPolicy);
+        if (transferOnPost) transferAwayAndBack();
       },
       onQuote: (response) => {
         const { saleBindings } = insuranceQuoteResponseSchema.parse(response.body);
@@ -156,7 +173,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       data: {
         source: 'FIXTURE',
         window,
-        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: selected },
+        offers: {
+          sampleA: fixtureQuotes ? fixtureOffers.sampleA : { status: 'UNAVAILABLE' },
+          sampleB: selected,
+        },
         ...disclosure,
       },
       review: {
@@ -164,11 +184,15 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         renewalPolicyId: null,
         csrfToken: session.csrfToken,
         recoveryKey: expect.any(String),
-        tokens: { sampleB: expect.any(String) },
+        tokens: {
+          ...(fixtureQuotes && { sampleA: expect.any(String) }),
+          sampleB: expect.any(String),
+        },
       },
     });
     expectNotDisclosed(result, [
       ...bindings,
+      ...transfers.map(({ id }) => id),
       ...policies.map((policy) => policy.id),
       sampleA.adapterId,
       sampleB.adapterId,
@@ -209,14 +233,18 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     return portal.confirmInsuranceSimulation(session, assetId, null, reference, 'NEW_SALE_STATUS');
   }
 
-  function submission(selected = offer, disclosure: { coverageOverlap?: true } = {}) {
+  function submission(
+    selected = offer,
+    disclosure: { coverageOverlap?: true } = {},
+    adapterBinding = bindings[0],
+  ) {
     return {
       selection: {
         kind: 'REVIEWED',
         ...terms,
         offer: selected,
         ...disclosure,
-        adapterBinding: bindings[0],
+        adapterBinding,
       },
       receipt: 'BOUND_V1',
     };
@@ -231,6 +259,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   async function expectIdempotentSimulation(
     confirmation: string,
     disclosure: { coverageOverlap?: true } = {},
+    adapterBinding = bindings[0],
   ): Promise<void> {
     noDispatch();
     await expect(confirm(confirmation)).resolves.toEqual(simulated);
@@ -238,7 +267,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(posts).toHaveLength(2);
     expect(posts[0]).toEqual({
       key: expect.any(String),
-      body: submission(offer, disclosure),
+      body: submission(offer, disclosure, adapterBinding),
       status: 200,
     });
     expect(z.uuid().safeParse(posts[0]?.key).success).toBe(true);
@@ -271,6 +300,61 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       session.accessToken,
       confirmation,
     ]);
+  });
+
+  describe.each(['paired', 'default'])('%s sale quotes', (mode) => {
+    beforeEach(async () => {
+      if (mode === 'default') await replace();
+    });
+
+    it('requires a fresh review after a transfer away and back at the same price', async () => {
+      const old = await review();
+      const previous = bindings.at(-1);
+      transferAwayAndBack();
+      await expect(confirm(old.confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+      await expect(
+        portal.reviewInsuranceQuote(session, assetId, null, old.tokens.sampleB),
+      ).resolves.toEqual({ kind: 'CHANGED' });
+      expect(posts).toHaveLength(0);
+      noDispatch();
+
+      const fresh = await review();
+      const current = bindings.at(-1);
+      expect(current).toEqual(expect.any(String));
+      expect(current).not.toBe(previous);
+      await expectIdempotentSimulation(fresh.confirmation, {}, current);
+      jest.setSystemTime(tomorrow);
+      await expect(status(fresh.recoveryReference)).resolves.toEqual(simulated);
+      await expect(
+        portal.recoverInsuranceNewSale(session, assetId, fresh.recoveryKey),
+      ).resolves.toEqual(simulated);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+    });
+
+    it('rejects a return between the final quote read and POST before claiming', async () => {
+      const { confirmation } = await review();
+      transferOnPost = true;
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(posts).toEqual([{ key: expect.any(String), body: submission(), status: 422 }]);
+      noDispatch();
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+    });
+
+    it('does not recover a receipt from an earlier ownership after the quote expires', async () => {
+      const old = await review();
+      await expect(confirm(old.confirmation)).resolves.toEqual(simulated);
+      transferAwayAndBack();
+      jest.setSystemTime(tomorrow);
+      await expect(status(old.recoveryReference)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      await expect(
+        portal.recoverInsuranceNewSale(session, assetId, old.recoveryKey),
+      ).resolves.toEqual({ kind: 'UNVERIFIED' });
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('refuses both review and confirmation after adapter substitution at the same price', async () => {
