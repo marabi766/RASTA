@@ -41,6 +41,17 @@ export function Identifier({ children }: { children: ReactNode }) {
   );
 }
 
+/** A copyable receipt code keeps its Latin direction. Localized labels stay isolated. */
+export function ReceiptIdentifier({ value }: { value: string }) {
+  const text = withoutBidiControls(value);
+  if (!text || !isLatinCode(text)) return <Identifier>{text}</Identifier>;
+  return (
+    <bdi dir="ltr" className="select-all break-all font-mono">
+      {text}
+    </bdi>
+  );
+}
+
 /** Printable ASCII only: the characters every monospace face really has. */
 const LATIN_CODE = /^[ -~]*$/;
 

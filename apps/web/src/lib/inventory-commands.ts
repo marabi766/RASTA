@@ -95,6 +95,7 @@ export const MAX_SHIPMENT_LEGS = 10;
 
 const ULID = '[0-9A-HJKMNP-TV-Z]{26}';
 export const PRODUCT_ID_PATTERN = new RegExp(`^PRD_${ULID}$`);
+export const PICKING_GROUP_PATTERN = /^pick-[A-Za-z0-9_-]{16}$/;
 export const STOCK_ITEM_ID_PATTERN = new RegExp(`^SKI_${ULID}$`);
 export const SOURCE_REFERENCE_PATTERN = new RegExp(`^(ORD|PO|ADJ)_${ULID}$`);
 export const ORDER_REFERENCE_PATTERN = new RegExp(`^(ORD|PO)_${ULID}$`);

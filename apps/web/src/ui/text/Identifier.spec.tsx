@@ -2,7 +2,25 @@ import { axe } from 'jest-axe';
 
 import { itSnapshotsInBothDirections, renderInDirection } from '@/test/directions';
 
-import { Identifier, IsolatedText } from './Identifier';
+import { Identifier, IsolatedText, ReceiptIdentifier } from './Identifier';
+
+describe('ReceiptIdentifier', () => {
+  it('makes the stripped Latin code selectable in an RTL page', () => {
+    const { container } = renderInDirection(<ReceiptIdentifier value={'REF-\u202E912'} />, 'rtl');
+    const code = container.querySelector('bdi');
+    expect(code).toHaveTextContent(/^REF-912$/);
+    expect(code).toHaveAttribute('dir', 'ltr');
+    expect(code).toHaveClass('select-all', 'break-all', 'font-mono');
+  });
+
+  it('isolates a localized reference without a monospace fallback', () => {
+    const { container } = renderInDirection(<ReceiptIdentifier value="رسید ۱۲" />, 'rtl');
+    const code = container.querySelector('bdi');
+    expect(code).toHaveTextContent('رسید ۱۲');
+    expect(code).toHaveAttribute('dir', 'auto');
+    expect(code).not.toHaveClass('font-mono');
+  });
+});
 
 describe('Identifier', () => {
   it('isolates the run with a bdi element', () => {
