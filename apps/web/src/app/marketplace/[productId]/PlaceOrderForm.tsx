@@ -331,8 +331,6 @@ function pendingFrom(form: FormData): Omit<UnresolvedOrder, 'savedAt'> | null {
   };
 }
 
-type OrderFormView = PlaceOrderFormState & { readonly reviewQuantity?: string };
-
 function OrderForm({
   initialQuantity = '',
   offers,
@@ -350,7 +348,7 @@ function OrderForm({
   initial,
 }: PlaceOrderFormProps & { initial: PlaceOrderFormState }) {
   const send = useCallback(
-    async (previous: PlaceOrderFormState, form: FormData): Promise<OrderFormView> => {
+    async (previous: PlaceOrderFormState, form: FormData): Promise<PlaceOrderFormState> => {
       const retrying = previous.kind === 'UNCONFIRMED' ? previous : null;
       // Remembered BEFORE it is sent (F1): from here until an answer, a reload or
       // a lost response must find the same key, not mint another.
@@ -358,7 +356,7 @@ function OrderForm({
       const submissionId = retrying
         ? retrying.submissionId
         : String(form.get(SUBMISSION_FIELD) ?? '');
-      const result = await submitThroughSlot<PlaceOrderFormState>({
+      return submitThroughSlot<PlaceOrderFormState>({
         submissionId,
         retrying,
         stored: () => {
@@ -399,14 +397,10 @@ function OrderForm({
         held: { kind: 'HELD' },
         unavailable: { kind: 'STORAGE_UNAVAILABLE' },
       });
-      // Only a definite refusal can start a fresh review. Carry just the submitted count.
-      return result.kind === 'OFFER_CHANGED' && unsent
-        ? { ...result, reviewQuantity: unsent.values.quantity }
-        : result;
     },
     [productId, binding, sessionMaxAgeSeconds],
   );
-  const [state, action, pending] = useSlotActionState<OrderFormView>(send, initial);
+  const [state, action, pending] = useSlotActionState<PlaceOrderFormState>(send, initial);
   // Keep missing offers across refusals, only for this page's snapshot.
   const [missing, setMissing] = useState<ReadonlySet<string>>(() => new Set());
   if (state.kind === 'NOT_FOUND' && !missing.has(state.values.offerId)) {

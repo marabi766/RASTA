@@ -652,7 +652,11 @@ describe('reading the offers page', () => {
     fireEvent.change(checkout.getByRole('textbox'), { target: { value: '۰۰۷' } });
     fireEvent.click(view.getByRole('button', { name: /انتخاب پیشنهاد/ }));
     const submit = jest.mocked(submitPlaceOrder);
-    submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+    submit.mockResolvedValueOnce({
+      kind: 'OFFER_CHANGED',
+      correlationId: 'COR_STALE',
+      reviewQuantity: '7',
+    });
     fireEvent.click(checkout.getByRole('button', { name: 'ثبت سفارش' }));
     const name = 'دیدن دوبارهٔ پیشنهادها';
     expect(await view.findByRole('link', { name })).toBeVisible();

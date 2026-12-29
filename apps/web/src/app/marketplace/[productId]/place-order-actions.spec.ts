@@ -637,13 +637,20 @@ describe('the offer version is the one the page drew (D-156)', () => {
     expect(placeOrder).not.toHaveBeenCalled();
   });
 
-  it('answers a repriced offer as its own definite outcome: nothing placed, read again', async () => {
-    placeOrder.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
-    expect(await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD))).toEqual({
-      kind: 'OFFER_CHANGED',
-      correlationId: 'COR_STALE',
-    });
-  });
+  it.each(['3', '۳', '003'])(
+    'returns only the canonical review quantity after a definite reprice (%s)',
+    async (quantity) => {
+      placeOrder.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+      expect(
+        await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData({ ...GOOD, quantity })),
+      ).toEqual({
+        kind: 'OFFER_CHANGED',
+        correlationId: 'COR_STALE',
+        reviewQuantity: '3',
+      });
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('retries an unconfirmed order at the version the first send carried', async () => {
     const submission = mintSubmissionId(SESSION);
