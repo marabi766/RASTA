@@ -2456,6 +2456,42 @@ test('refund loss or reassignment fails even with intact payment, reward and led
   }
 });
 
+/** @param {{entries: TestRow[]}[]} ledgers @param {TestRow[]} headers @returns {string[]} */
+function rawLedgerDigests(ledgers, headers) {
+  return ledgers.map(({ entries }) =>
+    createHash('sha256')
+      .update(JSON.stringify([entries, headers]))
+      .digest('hex'),
+  );
+}
+
+test('offline recovery rejects swapped payer journal IDs with byte-identical ledger entries', async (t) => {
+  for (const source of [profile, rewarded]) {
+    const { restored, economicFile } = await offlineRestore(t, source);
+    const snapshot = JSON.parse(readFileSync(economicFile, 'utf8'));
+    const [a, b] = snapshot.records;
+    const [left, right] = [a[3], b[3]];
+    const expected = ledgerFingerprints([left, right]);
+    const legs = JSON.stringify([left.entries, right.entries]);
+    assert.notEqual(left.journal.organizationId, right.journal.organizationId);
+    assert.notEqual(left.journal.id, right.journal.id);
+    [left.journal.id, right.journal.id] = [right.journal.id, left.journal.id];
+    assert.equal(JSON.stringify([left.entries, right.entries]), legs);
+    writeFileSync(economicFile, JSON.stringify(snapshot));
+    await assert.rejects(restored.recheck('economic'), economicFailure);
+    await assert.rejects(restored.recheck(), (error) => {
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, economicFailure.message);
+      assert.deepEqual(error.provinceFailure, economicFailure.provinceFailure);
+      assertNoPaymentDetails(error.message + JSON.stringify(error));
+      return true;
+    });
+    for (const [index, hash] of ledgerFingerprints([left, right]).entries()) {
+      assert.notEqual(hash, expected[index]);
+    }
+  }
+});
+
 test('shared journals require an existing header and each leg’s own tenant account and currency', async (t) => {
   for (const source of [profile, rewarded]) {
     const { restored, economicFile } = await offlineRestore(t, source);
@@ -2470,6 +2506,7 @@ test('shared journals require an existing header and each leg’s own tenant acc
     ]) {
       assert.equal(debit.direction, 'DEBIT');
       assert.equal(credit.direction, 'CREDIT');
+      assert.equal(debit.organizationId, journal.organizationId);
       assert.equal(debit.journalId, journal.id);
       assert.equal(credit.journalId, journal.id);
       assert.notEqual(debit.organizationId, credit.organizationId);
@@ -2477,16 +2514,26 @@ test('shared journals require an existing header and each leg’s own tenant acc
       assert.equal(debit.currency, credit.currency);
       assert.equal(debit.amountMinor, credit.amountMinor);
     }
-    const hashes = [left, right].map(({ entries }) =>
-      createHash('sha256').update(JSON.stringify(entries)).digest('hex'),
-    );
+    const hashes = rawLedgerDigests([left, right], [left.journal, right.journal]);
     assert.deepEqual(ledgerFingerprints([left, right]), hashes);
     assert.deepEqual(ledgerFingerprints([left, { ...right, journal: null }]), [null, null]);
+    // With only the first payment, both tenants reference the first payer's header alone.
+    const [payer, payee] = [left, right].map((ledger) => ({
+      ...ledger,
+      entries: [ledger.entries[0]],
+    }));
+    assert.deepEqual(
+      ledgerFingerprints([payer, payee]),
+      rawLedgerDigests([payer, payee], [payer.journal]),
+    );
+    const duplicate = { ...payee, journal: { ...payee.journal, id: payer.journal.id } };
+    assert.deepEqual(ledgerFingerprints([payer, duplicate]), [null, null]);
     await restored.recheck('economic');
     assertNoPaymentDetails(JSON.stringify(restored));
     const { account, entries } = left;
     for (const change of [
       { journal: null },
+      { journal: { ...left.journal, organizationId: right.organizationId } },
       { account: null },
       { account: { ...account, id: 'detached' } },
       { account: { ...account, organizationId: right.account.organizationId } },
