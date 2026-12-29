@@ -41,8 +41,9 @@ const PROBE_TIMEOUT_MS = 3_000;
 const UNHEALTHY_EXIT = 75;
 const GATEWAY = 'api-gateway';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
-const INSURANCE_MODULES = [...PREVIOUS, 'insurance'];
-const REWARD_MODULES = [...PREVIOUS, 'rewards', 'insurance'];
+const INSURANCE_MODULE = 'insurance';
+const INSURANCE_MODULES = [...PREVIOUS, INSURANCE_MODULE];
+const REWARD_MODULES = [...PREVIOUS, 'rewards', INSURANCE_MODULE];
 const ROLLBACK = 'rollback';
 const REWARD_RECOVERY = 'reward journal recovery';
 const HEALTH_RECHECK = 'health recheck';
@@ -334,7 +335,7 @@ function stageFixture(stage, app, slot) {
  * @typedef {object} RecoveryAdapter
  * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
  * @property {boolean} [rewardJournal] Test-only offline recovery with retained reward histories.
- * @property {boolean} [insuranceProfile] Include policy and claim evidence in the previous profile.
+ * @property {boolean} [insuranceProfile] Include policy, claim, document and asset evidence in the previous profile.
  * @property {() => PaymentLinks} [readPaymentLinks] Read-only projection from the offline restore.
  * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
  * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
@@ -458,7 +459,7 @@ function routeChecks(modules, data) {
   const enabled = [...ENABLED];
   if (modules.includes('rewards')) enabled.push(REWARDS);
   if (modules.includes('inventory')) enabled.push(WAREHOUSES);
-  if (modules.includes('insurance')) enabled.push(INSURANCE);
+  if (modules.includes(INSURANCE_MODULE)) enabled.push(INSURANCE);
   const marker = checksum(data);
   return {
     enabled,
@@ -991,6 +992,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       markerDigest: restored.markerDigest,
       recheck: restored.recheck,
     };
+    const insuredBackup = modules.includes(INSURANCE_MODULE) ? backup : undefined;
     const seed = backup ? Buffer.from(backup.markerDigest, 'hex') : SEED;
     writeFileSync(data, seed, { flag: 'wx' });
     if (withRewards) {
@@ -1020,8 +1022,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         throw new Error();
     }
 
-    /** @param {Bundle} bundle */
-    function select(bundle) {
+    /** @param {Bundle} bundle @returns {Promise<void>} */
+    async function select(bundle) {
       bundle.verify();
       if (backup) verifyBackup();
       if (bundle === previous && !isDeepStrictEqual(previous.preflight(), requiredRestores))
@@ -1030,6 +1032,9 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       put(next, bundle.selection);
       renameSync(next, active);
       onSelection?.(root);
+      // The pinned receipt alone cannot detect an ownership change since the
+      // last boot. Check insurance here and keep the full recovery checks below.
+      if (insuredBackup) await insuredBackup.recheck(INSURANCE_MODULE);
     }
 
     /** @param {Bundle} expected @returns {{cwd: string, env: {RASTA_PROVINCE_PROFILE: string}}} */
@@ -1099,14 +1104,16 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       if (check.status !== 0 || check.signal || check.error) throw new Error();
     }
 
-    function restartPrevious() {
-      select(previous);
+    /** @returns {Promise<string | undefined>} */
+    async function restartPrevious() {
+      await select(previous);
       checkLauncher();
+      if (insuredBackup) await insuredBackup.recheck(INSURANCE_MODULE);
       return checkPrevious(true);
     }
 
     phase = 'baseline';
-    select(previous);
+    await select(previous);
     checkPrevious();
     phase = 'candidate startup';
     let accepted = false;
@@ -1115,7 +1122,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     /** @type {ReturnType<typeof boot>} */
     let observed;
     try {
-      select(candidate);
+      await select(candidate);
       observed = boot(candidate);
       if (payment && backup) {
         // A broken candidate read is only the intended fault if the original
@@ -1132,7 +1139,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       if (!accepted && !planned && !journal) {
         const failedPhase = phase;
         phase = ROLLBACK;
-        stoppedRoute = restartPrevious();
+        stoppedRoute = await restartPrevious();
         // An unexpected candidate result must not obscure a failed rollback
         // or authorize a recheck of an unverified scenario.
         if (!stoppedRoute) phase = failedPhase;
@@ -1187,7 +1194,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         runtime(candidate);
       }
       phase = ROLLBACK;
-      stoppedRoute = restartPrevious();
+      stoppedRoute = await restartPrevious();
     }
     if (stoppedRoute) {
       if (!backup || (await recovery?.confirmHealthRecheck?.(stoppedRoute)) !== true)
