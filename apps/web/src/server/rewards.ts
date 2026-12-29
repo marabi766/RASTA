@@ -1565,10 +1565,13 @@ const purchaseDetailTarget = z.strictObject({
   grantedAt: utcInstant,
 });
 const purchaseDetailLinks = refundLinks('reward-personal-purchase-details', purchaseDetailTarget);
+const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
+const receiptByReversal = z.strictObject({ reversalId: reversalReference });
 const purchaseReceiptLinks = refundLinks(
   'reward-personal-purchase-compensation-receipt',
   z.strictObject({
     orderId: purchaseOrderId,
+    reversalId: reversalReference.optional(),
     lineDigest: purchaseEvidenceRef,
     receiptRef: purchaseEvidenceRef.optional(),
   }),
@@ -1743,7 +1746,6 @@ export async function readUnpostedRefund(
   };
 }
 
-const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
 const reversalLookupLimit = 5;
 const reversalLinks = refundLinks(
   'reward-personal-reversal-selection',
@@ -2293,23 +2295,73 @@ function purchaseOutcomeRow(outcome: z.infer<typeof purchaseOutcome> | null): Pu
   };
 }
 
+const receiptRead = {
+  method: 'POST',
+  idempotency: 'NONE',
+  mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز انجام نشد.' },
+} as const;
+const receiptPageSize = 100;
+const receiptPageLimit = 10;
+const receiptHistory = z.strictObject({
+  source: z.literal('FIXTURE'),
+  items: z
+    .array(z.strictObject({ orderId: purchaseOrderId, outcome: purchaseOutcome }))
+    .max(receiptPageSize),
+  nextCursor: purchaseOrderId.optional(),
+});
+
+// The reversal receipt deliberately omits orderId. Resolve it only inside this
+// buyer's confirmed history. An ambiguous or incomplete search proves nothing.
+async function findReceiptOrder(
+  session: WebSession,
+  expected: z.infer<typeof confirmedOutcome>,
+): Promise<{ orderId: string } | HistoryReadFailure> {
+  const seen = new Set<string>();
+  let match: string | undefined;
+  let cursor: string | undefined;
+  for (let page = 0; page < receiptPageLimit; page++) {
+    const reply = await writeThroughGateway(session, {
+      ...receiptRead,
+      path: '/v1/rewards/me/purchase/outcomes',
+      body: { limit: receiptPageSize, ...(cursor && { cursor }) },
+      schema: receiptHistory,
+    });
+    if (personalReadDenied(reply)) return { kind: 'forbidden' };
+    if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+    const { items, nextCursor } = reply.data;
+    for (const { orderId, outcome } of items) {
+      if (seen.has(orderId)) return { kind: 'unavailable' };
+      seen.add(orderId);
+      if (outcome.status !== 'COMPENSATED' || outcome.receiptRef !== expected.receiptRef) continue;
+      if (match || !isDeepStrictEqual(outcome, expected)) return { kind: 'unavailable' };
+      match = orderId;
+    }
+    if (!nextCursor) return match ? { orderId: match } : { kind: 'unavailable' };
+    if (items.at(-1)?.orderId !== nextCursor) return { kind: 'unavailable' };
+    cursor = nextCursor;
+  }
+  return { kind: 'unavailable' };
+}
+
 export async function readPurchaseReceipt(
   session: WebSession,
-  reference: string,
+  reference: string | { reversalId: string },
 ): Promise<PurchaseReceiptResult> {
   const owner = purchaseStatementOwner(session);
   if (!owner) return { kind: 'forbidden' };
-  const link = purchaseReceiptLinks.read(session, owner.userId, reference);
-  if (!link) return { kind: 'invalid' };
-  const { target } = link;
-  const read = {
-    method: 'POST',
-    idempotency: 'NONE',
-    body: { orderId: target.orderId },
-    mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز انجام نشد.' },
-  } as const;
+  const target =
+    typeof reference === 'string'
+      ? purchaseReceiptLinks.read(session, owner.userId, reference)?.target
+      : undefined;
+  const reversalId =
+    typeof reference === 'string'
+      ? target?.reversalId
+      : receiptByReversal.safeParse(reference).data?.reversalId;
+  const body = reversalId ? { reversalId } : target && { orderId: target.orderId };
+  if (!body) return { kind: 'invalid' };
   const reply = await writeThroughGateway(session, {
-    ...read,
+    ...receiptRead,
+    body,
     path: '/v1/rewards/me/purchase/compensation-receipt',
     schema: z.strictObject({ source: z.literal('FIXTURE'), receipt: purchaseReceipt.nullable() }),
   });
@@ -2317,33 +2369,49 @@ export async function readPurchaseReceipt(
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   if (!reply.data.receipt) return { kind: 'missing' };
   const { lines, ...receipt } = reply.data.receipt;
+  const lineDigest = purchaseLineDigest(lines);
   if (
-    purchaseLineDigest(lines) !== target.lineDigest ||
-    (target.receiptRef && target.receiptRef !== receipt.receiptRef)
+    target &&
+    (lineDigest !== target.lineDigest ||
+      (target.receiptRef && target.receiptRef !== receipt.receiptRef))
   )
     return { kind: 'unavailable' };
 
+  const expected = { ...receipt, eligible: true, grantCount: lines.length } as const;
+  const match = target ?? (await findReceiptOrder(session, expected));
+  if ('kind' in match) return match;
+  const { orderId } = match;
+  if (reversalId) {
+    // Re-read the order's lines even on a pinned recheck. Neither a receipt
+    // nor equal order totals alone establish the identity of every grant.
+    const breakdown = await lookupPurchaseStatement(session, orderId, 'breakdown');
+    if (breakdown.kind === 'forbidden') return breakdown;
+    if (
+      breakdown.kind !== 'found' ||
+      !breakdown.lines ||
+      breakdown.totals.netPoints !== '0' ||
+      purchaseLineDigest(breakdown.lines) !== lineDigest
+    )
+      return { kind: 'unavailable' };
+  }
+
   // A matching breakdown alone cannot identify the confirmed settlement reversal.
   const outcome = await writeThroughGateway(session, {
-    ...read,
+    ...receiptRead,
+    body: { orderId },
     path: purchaseOutcomePath,
     schema: z.strictObject({ source: z.literal('FIXTURE'), outcome: confirmedOutcome.nullable() }),
   });
   if (personalReadDenied(outcome)) return { kind: 'forbidden' };
-  if (
-    outcome.kind !== 'CREATED' ||
-    !isDeepStrictEqual(outcome.data.outcome, {
-      ...receipt,
-      eligible: true,
-      grantCount: lines.length,
-    })
-  )
+  if (outcome.kind !== 'CREATED' || !isDeepStrictEqual(outcome.data.outcome, expected))
     return { kind: 'unavailable' };
   return {
     kind: 'confirmed',
     receiptRef: receipt.receiptRef,
     recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
-      ...target,
+      orderId,
+      reversalId,
+      lineDigest,
       receiptRef: receipt.receiptRef,
     }),
   };

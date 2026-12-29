@@ -6,6 +6,7 @@ import { useState, type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type {
   PurchaseLookupIntent,
   PurchaseLookupResult,
@@ -14,8 +15,12 @@ import type {
 } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
-import { findPurchasePoints } from './actions';
-import { PurchaseCompensationReceipt } from './PurchaseGrantDetails';
+import {
+  findPurchasePoints,
+  submitPurchaseReceipt,
+  type PurchaseReceiptActionResult,
+} from './actions';
+import { PurchaseCompensationReceipt, ReceiptConfirmation } from './PurchaseGrantDetails';
 
 const messages = {
   invalid: 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
@@ -37,6 +42,60 @@ const outcomeDescriptions = {
 };
 const fixtureNotice =
   'این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.';
+
+export type ReversalReceipt = {
+  kind: 'receipt';
+  result: PurchaseReceiptActionResult;
+  handle?: string;
+};
+
+export async function readReversalReceipt(
+  form: FormData,
+  handle?: string,
+): Promise<ReversalReceipt> {
+  if (handle) {
+    form.delete('reversalId');
+    form.set('receiptHandle', handle);
+  }
+  let result: PurchaseReceiptActionResult;
+  try {
+    result = await submitPurchaseReceipt(form);
+  } catch (error) {
+    unstable_rethrow(error);
+    result = { kind: 'unavailable' };
+  }
+  if (result.kind === 'confirmed') return { kind: 'receipt', result, handle: result.recheckRef };
+  // A transient failure must never downgrade a pinned recheck to a new search.
+  const retry =
+    result.kind === 'missing' ||
+    result.kind === 'unavailable' ||
+    (result.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
+  return { kind: 'receipt', result, ...(retry && handle && { handle }) };
+}
+
+const reversalReceiptMessages = {
+  missing: 'برای این برگشت در خریدهای شما رسید تأییدشده‌ای پیدا نشد. کمی بعد دوباره بررسی کنید.',
+  unavailable: 'تطبیق رسید با سفارش و ریز پاداش‌ها ممکن نشد. دوباره تلاش کنید.',
+  invalid: 'شناسهٔ کامل برگشت تسویه را بررسی کنید. اگر مهلت بررسی تمام شده، صفحه را تازه کنید.',
+  forbidden: 'دسترسی به رسید این خرید تأیید نشد. صفحه را دوباره باز کنید.',
+};
+
+export function ReversalReceiptResult({ result }: ReversalReceipt): React.JSX.Element {
+  if (result.kind === 'confirmed')
+    return (
+      <ReceiptConfirmation receiptRef={result.receiptRef}>
+        <p>کسر کامل امتیازهای خرید با نتیجهٔ سفارش و همهٔ ردیف‌های پاداش تطبیق دارد.</p>
+        <p className="text-sm text-content-muted">{fixtureNotice}</p>
+      </ReceiptConfirmation>
+    );
+  return (
+    <p role={result.kind === 'missing' ? 'status' : 'alert'}>
+      {result.kind === 'REFUSED'
+        ? SESSION_REFUSAL_MESSAGES[result.reason]
+        : reversalReceiptMessages[result.kind]}
+    </p>
+  );
+}
 
 function points(value: string): string {
   return value.startsWith('-')

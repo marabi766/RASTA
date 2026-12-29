@@ -163,20 +163,24 @@ export async function submitPurchaseDetails(form: FormData): Promise<PurchaseDet
 export type PurchaseReceiptActionResult =
   PurchaseReceiptResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
+const reversalReferenceField = 'reversalId';
+const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, reversalReferenceField]);
 const receiptFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'receiptHandle']);
 
 export async function submitPurchaseReceipt(form: FormData): Promise<PurchaseReceiptActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  const handles = form.getAll('receiptHandle');
+  const byReversal = form.has(reversalReferenceField);
+  const fields = byReversal ? reversalFields : receiptFields;
+  const references = form.getAll(byReversal ? reversalReferenceField : 'receiptHandle');
   if (
-    handles.length !== 1 ||
-    typeof handles[0] !== 'string' ||
-    Array.from(form.keys()).some((field) => !receiptFields.has(field))
+    references.length !== 1 ||
+    typeof references[0] !== 'string' ||
+    Array.from(form.keys()).some((field) => !fields.has(field))
   )
     return { kind: 'invalid' };
-  return readPurchaseReceipt(session, handles[0]);
+  return readPurchaseReceipt(session, byReversal ? { reversalId: references[0] } : references[0]);
 }
 
 export type PurchaseEvaluationsActionResult =
@@ -199,9 +203,6 @@ export type PurchaseReversalLookupActionResult =
   PurchaseReversalResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
 // Rechecks submit only the reference and proofs. Both inclusion flags belong to the server.
-const reversalReferenceField = 'reversalId';
-const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, reversalReferenceField]);
-
 export async function submitPurchaseReversalLookup(
   form: FormData,
 ): Promise<PurchaseReversalLookupActionResult> {

@@ -54,6 +54,27 @@ const receiptMessages = {
   forbidden: 'دسترسی به رسید این خرید تأیید نشد. صفحه را دوباره باز کنید.',
 };
 
+export function ReceiptConfirmation({
+  receiptRef,
+  children,
+}: {
+  receiptRef: string;
+  children: React.ReactNode;
+}): React.JSX.Element {
+  return (
+    <div role="status" className="space-y-1 rounded-md border border-border p-3">
+      <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
+      {children}
+      <p className="text-sm">
+        شناسهٔ رسید{' '}
+        <bdi dir="ltr" className="select-all break-all font-mono">
+          {receiptRef}
+        </bdi>
+      </p>
+    </div>
+  );
+}
+
 export function PurchaseCompensationReceipt({
   reference,
   children,
@@ -93,16 +114,9 @@ export function PurchaseCompensationReceipt({
     <section aria-label="بررسی رسید کسر امتیاز خرید" className="space-y-3">
       {!blocked && children}
       {result?.kind === 'confirmed' ? (
-        <div role="status" className="space-y-1 rounded-md border border-border p-3">
-          <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
+        <ReceiptConfirmation receiptRef={result.receiptRef}>
           <p>جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.</p>
-          <p className="text-sm">
-            شناسهٔ رسید{' '}
-            <bdi dir="ltr" className="select-all break-all font-mono">
-              {result.receiptRef}
-            </bdi>
-          </p>
-        </div>
+        </ReceiptConfirmation>
       ) : result ? (
         <p role={loading || result.kind === 'missing' ? 'status' : 'alert'}>
           {result.kind === 'REFUSED'
