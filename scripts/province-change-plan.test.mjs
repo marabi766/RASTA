@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,6 +15,7 @@ import {
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { assertLauncherError } from './__tests__/province-start-errors.mjs';
 import {
   checkProvinceChange,
   createChangeEvidence,
@@ -22,7 +24,7 @@ import {
   createReverseSelection,
   verifyChangeEvidence,
 } from './province-change-plan.mjs';
-import { profileDigest } from './province-start.mjs';
+import { profileDigest, recoveryPreflight } from './province-start.mjs';
 import { prepareBundle, provinceBundlePlan } from './province-bundle-plan.mjs';
 
 const script = fileURLToPath(new URL('./province-change-plan.mjs', import.meta.url));
@@ -245,8 +247,52 @@ test('offline upgrade verifies the current bundle and separates provisioning fro
   assert.doesNotMatch(output, /private-province|synthetic-private|[0-9a-f]{64}/);
 });
 
-test('forward export feeds the exact target profile directly to the bundle planner', async (t) => {
-  const { env } = fixture(t);
+/** @param {string} root */
+function offlineLauncher(root) {
+  const cwd = join(root, 'launcher');
+  const scope = join(cwd, 'node_modules', '@rasta');
+  mkdirSync(scope, { recursive: true });
+  symlinkSync(new URL('../packages/config/', import.meta.url), join(scope, 'config'), 'dir');
+  copyFileSync(new URL('./province-start.mjs', import.meta.url), join(cwd, 'start.mjs'));
+  mkdirSync(join(cwd, 'dist'));
+  // Only a valid normal invocation may reach this synthetic entry point.
+  const entryLoaded = 42;
+  writeFileSync(join(cwd, 'dist/main.js'), `process.exit(${entryLoaded});`);
+
+  /**
+   * @param {string} profile
+   * @param {string} digest
+   * @param {string} app
+   * @param {string | null} databaseSetting
+   * @param {'mismatch' | 'disabled' | 'bundle'} [issue]
+   */
+  return function launch(profile, digest, app, databaseSetting, issue) {
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@rasta/' + app }));
+    writeFileSync(join(cwd, 'selection.json'), JSON.stringify({ digest, databaseSetting }));
+    const args = ['--permission', '--allow-fs-read=' + process.cwd(), 'start.mjs'];
+    for (const flags of [['--check'], []]) {
+      const result = spawnSync(process.execPath, [...args, ...flags], {
+        cwd,
+        env: { RASTA_PROVINCE_PROFILE: profile },
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.signal, null);
+      assert.ok(result.stdout === '', 'Unexpected launcher output');
+      if (issue) {
+        assert.equal(result.status, 1);
+        assertLauncherError(result.stderr, issue);
+      } else {
+        assert.equal(result.status, flags.length ? 0 : entryLoaded);
+        assert.ok(result.stderr === '', 'Unexpected launcher error');
+      }
+    }
+  };
+}
+
+test('forward export feeds the exact target profile to the bundle planner and launcher', async (t) => {
+  const { env, root } = fixture(t);
   const profile = offline([script], upgrade, { ...env, ...forwardMode });
   assert.equal(profile, JSON.stringify(upgraded) + '\n');
 
@@ -261,6 +307,39 @@ test('forward export feeds the exact target profile directly to the bundle plann
   const preview = await checkProvinceChange(upgrade, config);
   assert.ok(!('error' in preview));
   assert.deepEqual(bundle.plan, preview.target);
+  assert.deepEqual(preview.start, ['procurement']);
+  assert.deepEqual(preview.retireCandidates, ['inventory']);
+
+  const settings = new Map(
+    bundle.plan.databaseSettings.runtime.map((setting) => [
+      setting.slice('DATABASE_URL_'.length).toLowerCase() + '-service',
+      setting,
+    ]),
+  );
+  const targets = recoveryPreflight(bundle.plan.services, bundle.digest, (app) => ({
+    name: '@rasta/' + app,
+    selection: { digest: profileDigest(upgraded), databaseSetting: settings.get(app) ?? null },
+  }));
+  assert.deepEqual(
+    targets.map(({ database }) => database),
+    [...retained, required].sort(),
+  );
+  assert.equal(bundle.plan.databaseSettings.runtime.length, targets.length);
+
+  const launch = offlineLauncher(root);
+  launch(profile, bundle.digest, 'api-gateway', null);
+  const otherProvince = JSON.stringify({ ...upgraded, provinceId: 'elsewhere' });
+  launch(otherProvince, bundle.digest, 'api-gateway', null, 'mismatch');
+
+  // Removing RFQ leaves the same service set. Only the full profile binds the bundle.
+  const withoutRfq = await prepareBundle({
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ ...base, modules: ['parts', 'procurement'] }),
+  });
+  assert.ok(!('error' in withoutRfq));
+  assert.deepEqual(withoutRfq.plan.services, bundle.plan.services);
+  launch(profile, withoutRfq.digest, 'api-gateway', null, 'mismatch');
+  launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_INVENTORY', 'disabled');
+  launch(profile, bundle.digest, 'procurement-service', 'DATABASE_URL_SUPPLIER', 'bundle');
 });
 
 test('only the exact active province and module selection match the validated target evidence', (t) => {
