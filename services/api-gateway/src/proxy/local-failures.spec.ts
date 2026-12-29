@@ -33,6 +33,7 @@ import {
 import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { RevocationGate } from '../revocation/revocation-gate';
 import { testGatewaySource, testProfile } from '../../test/province';
+import activation from '../../../../packages/config/province-activation.fixture.json';
 import { GatewayController } from './gateway.controller';
 import { FORWARDABLE_METHODS, MAX_FORWARDED_BODY_NESTING, ProxyService } from './proxy.service';
 import { RateLimiter } from './rate-limiter';
@@ -264,9 +265,22 @@ async function startGateway(
   modules = testProfile.modules,
   claims?: UserClaims,
 ): Promise<number> {
+  gatewayApp = await launchGateway(
+    servicePort,
+    JSON.stringify({ ...testProfile, modules }),
+    claims ? () => claims : undefined,
+  );
+  return gatewayApp.port;
+}
+
+async function launchGateway(
+  servicePort: number,
+  profile: string,
+  verify?: (token: string) => UserClaims,
+): Promise<{ app: INestApplication; port: number }> {
   const env = loadGatewayEnv({
     ...testGatewaySource(`http://127.0.0.1:${servicePort}`),
-    RASTA_PROVINCE_PROFILE: JSON.stringify({ ...testProfile, modules }),
+    RASTA_PROVINCE_PROFILE: profile,
   });
   proxy = new ProxyService(env.upstreams, internalTokens, {
     timeoutMs: 2000,
@@ -276,16 +290,18 @@ async function startGateway(
     resetAfterMs: COOLDOWN_MS,
     now: () => clock,
   });
-  gatewayApp = await listening({
+  return listening({
     module: GatewayModule,
     providers: [
-      ...(claims
+      ...(verify
         ? [
             {
               provide: APP_GUARD,
               useValue: new AuthGuard(new Reflector(), {
                 serviceName: 'api-gateway',
-                tokenVerifier: { verifyUserToken: async () => claims } as unknown as TokenVerifier,
+                tokenVerifier: {
+                  verifyUserToken: async (token: string) => verify(token),
+                } as unknown as TokenVerifier,
               }),
             },
           ]
@@ -293,7 +309,6 @@ async function startGateway(
       { provide: PROVINCE_PROFILE, useValue: env.profile },
     ],
   });
-  return gatewayApp.port;
 }
 
 beforeAll(async () => {
@@ -359,6 +374,91 @@ describe('audit route with the user authentication guard', () => {
 });
 
 describe('provincial module selection over HTTP', () => {
+  it.each(['withoutRfq', 'withoutParts', 'partsOnly'] as const)(
+    'enforces %s on existing bearer tokens after a selective gateway restart',
+    async (target) => {
+      const tenants = ['A', 'B'].map((id) => {
+        const organizationId = 'ORG_' + id;
+        const claims: UserClaims = {
+          sub: 'subject-' + id,
+          rastaUserId: 'USR_' + id,
+          organizationId,
+          organizationIds: [organizationId],
+          organizationRoles: [
+            organizationId + ':PROCUREMENT_USER',
+            organizationId + ':ORGANIZATION_ADMIN',
+          ],
+          roles: [],
+          expiresAt: Date.now() + 60_000,
+        };
+        return { token: 'test-buyer-' + id, organizationId, claims };
+      });
+      function verify(token: string): UserClaims {
+        const tenant = tenants.find((entry) => entry.token === token);
+        if (!tenant) throw RastaError.unauthenticated('Unknown test token');
+        return tenant.claims;
+      }
+
+      async function checkAccess(
+        port: number,
+        profile: typeof activation.source,
+        sessions = tenants,
+      ): Promise<void> {
+        const api = request(`http://127.0.0.1:${port}`);
+        for (const [module, path] of [
+          ['parts', '/v1/orders'],
+          ['parts', '/v1/offers'],
+          ['procurement', '/v1/demand-requests'],
+          ['procurement', '/v1/aggregations'],
+          ['rfq', '/v1/rfqs'],
+          ['rfq', '/v1/rfqs/RFQ_1'],
+          ['rfq', '/v1/purchase-order-approvals'],
+        ] as const) {
+          const count = received.length;
+          await api.get(path).set('x-test-caller', 'ANON').expect(401);
+          expect(received).toHaveLength(count);
+          for (const { token, organizationId, claims } of sessions) {
+            const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer ' + token };
+            const foreign = organizationId === 'ORG_A' ? 'ORG_B' : 'ORG_A';
+            const before = received.length;
+            await api.get(path).set(headers).set('x-organization-id', foreign).expect(403);
+            expect(received).toHaveLength(before);
+            const read = api.get(path).set(headers).set('x-organization-id', organizationId);
+            if (!profile.modules.includes(module)) {
+              await read.expect(403).expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+              expect(received).toHaveLength(before);
+              continue;
+            }
+            await read.expect(200);
+            expect(received).toHaveLength(before + 1);
+            expect(received[before]).toMatchObject({
+              method: 'GET',
+              path,
+              headers: { 'x-organization-id': organizationId, 'x-user-id': claims.rastaUserId },
+            });
+          }
+        }
+      }
+
+      // Only this deployment restarts. The other tenant's deployment stays live.
+      const unchanged = { ...activation.source, provinceId: 'other-test-deployment' };
+      const neighbor = await launchGateway(service.port, JSON.stringify(unchanged), verify);
+      try {
+        await checkAccess(neighbor.port, unchanged, tenants.slice(1));
+        gatewayApp = await launchGateway(service.port, JSON.stringify(activation.source), verify);
+        await checkAccess(gatewayApp.port, activation.source);
+        await gatewayApp.app.close();
+        gatewayApp = undefined;
+        const next = activation[target];
+        gatewayApp = await launchGateway(service.port, JSON.stringify(next), verify);
+        await checkAccess(gatewayApp.port, next);
+        await checkAccess(neighbor.port, unchanged, tenants.slice(1));
+      } finally {
+        await neighbor.app.close();
+      }
+    },
+  );
+
   it('keeps seller eligibility internal while forwarding public supplier reads', async () => {
     const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
     const api = request(`http://127.0.0.1:${port}`);

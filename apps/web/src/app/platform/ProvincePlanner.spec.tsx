@@ -11,6 +11,7 @@ import {
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
+import activation from '../../../../../packages/config/province-activation.fixture.json';
 import { MAX_LIST_BYTES } from './province-backup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ProvincePlanner } from './ProvincePlanner';
@@ -2784,6 +2785,86 @@ it.each([
           'استعلام محرمانهٔ قیمت',
           ...(insurance ? ['بیمه'] : []),
         ]);
+        pick(file(proof));
+        expect(await fileReview().findByText(matchTitle)).toBeInTheDocument();
+        expect(fileReview().getByRole('status')).toHaveTextContent('سلامت سرویس‌ها بررسی نشده است');
+        expect(getPlan()).toBeNull();
+        expect(container.innerHTML).not.toContain(provinceId);
+        expect(container.innerHTML).not.toContain(JSON.parse(proof).targetDigest);
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+// Portal and gateway restart tests consume these same CLI outputs independently.
+it.each([
+  { target: 'withoutRfq', disable: ['rfq'], retireCandidates: [] },
+  { target: 'withoutParts', disable: ['parts'], retireCandidates: ['marketplace'] },
+  { target: 'partsOnly', disable: ['procurement', 'rfq'], retireCandidates: ['procurement'] },
+] as const)(
+  'exports $target and confirms removal only after a selective restart',
+  async ({ target, disable, retireCandidates }) => {
+    const labels = {
+      parts: 'سفارش مستقیم قطعات',
+      procurement: 'تجمیع تقاضاها',
+      rfq: 'استعلام محرمانهٔ قیمت',
+    };
+    const { rerender, container } = boot(targetModules);
+    const env = { RASTA_PROVINCE_PROFILE: JSON.stringify(activation.source) };
+    const current: { services: string[] } = JSON.parse(
+      runPlannerCli([bundlePlan], Buffer.alloc(0), env),
+    );
+    const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+    try {
+      await expectLocalOnly(async () => {
+        // Remove dependent RFQ before grouped demands.
+        for (const module of [...disable].reverse()) toggle(labels[module]);
+        const input = Buffer.from(download(), 'utf8');
+        expect(JSON.parse(runPlannerCli([changePlan], input, env))).toMatchObject({
+          kind: 'change-preview',
+          enable: [],
+          disable,
+          start: [],
+          retireCandidates,
+          rollbackBackup: 'unchecked',
+          target: { modules: activation[target].modules },
+        });
+        const source = { ...env, ...syntheticBackup(root, current.services, env) };
+        const profile = runPlannerCli([changePlan], input, {
+          ...source,
+          RASTA_PROVINCE_CHANGE_OUTPUT: 'forward',
+        });
+        expect(profile).toBe(JSON.stringify(activation[target]) + '\n');
+        const proof = runPlannerCli([changePlan], input, {
+          ...source,
+          RASTA_PROVINCE_CHANGE_OUTPUT: 'evidence',
+        });
+        pick(file(proof));
+        const alert = within(await fileReview().findByRole('alert'));
+        const mismatch = alert.getByText('ماژول‌های فعال خارج از طرح').parentElement;
+        for (const module of disable) expect(mismatch).toHaveTextContent(labels[module]);
+        expect(fileReview().queryByRole('status')).toBeNull();
+        expect(draftEvidence()).toHaveTextContent(draftMatch);
+        expect(download()).toBe(input.toString('utf8'));
+
+        const active = { RASTA_PROVINCE_PROFILE: profile };
+        runPlannerCli(
+          [changePlan],
+          input,
+          active,
+          'The proposal does not match this deployment selection.',
+        );
+        const projected = loadProvinceProfile(active);
+        jest.mocked(provinceProfile).mockReturnValue(projected);
+        rerender(<ProvinceConfiguration />);
+        fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+        expect(checkedModules()).toEqual(
+          Object.entries(labels).flatMap(([module, label]) =>
+            activation[target].modules.includes(module) ? [label] : [],
+          ),
+        );
         pick(file(proof));
         expect(await fileReview().findByText(matchTitle)).toBeInTheDocument();
         expect(fileReview().getByRole('status')).toHaveTextContent('سلامت سرویس‌ها بررسی نشده است');

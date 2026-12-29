@@ -11,6 +11,7 @@ import { SESSION_COOKIE, sealSession, type WebSession } from '@/server/session';
 import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
+import activation from '../../../packages/config/province-activation.fixture.json';
 import { IDLE_DEMAND_FORM } from './app/procurement/demands/demand-form-state';
 
 const origin = 'http://localhost:3200';
@@ -289,6 +290,93 @@ it.each([true, false])(
       expect(url.searchParams.get('view')).toBe(view);
       expect(url.searchParams.get('ctx')).toBe(contextTagFor(secret, session.organizationId));
     }
+  },
+);
+
+it.each(['withoutRfq', 'withoutParts', 'partsOnly'] as const)(
+  'rechecks old session links and direct page requests after activating %s',
+  async (target) => {
+    jest.replaceProperty(process, 'env', { ...process.env, WEB_HAS_DISCOVERY_PAGES: 'true' });
+    const other: WebSession = {
+      ...session,
+      subject: 'user-2',
+      username: 'other',
+      organizationId: 'ORG-OTHER',
+      accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER', 'ORGANIZATION_ADMIN']),
+      refreshToken: 'other-refresh',
+      csrfToken: 'other-csrf-token-for-this-session',
+    };
+    async function openPortal(profile: typeof activation.source) {
+      jest.resetModules();
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(profile);
+      const { portalNavForSession } = await import('./server/portal-nav');
+      const { middleware } = await import('./middleware');
+      const { transactionScope, provinceApiEnabled } = await import('./server/province');
+      return { portalNavForSession, middleware, transactionScope, provinceApiEnabled };
+    }
+
+    const before = await openPortal(activation.source);
+    const { contextTagFor } = await import('./server/context-tag');
+    const buyers = [session, other].map((buyer) => {
+      const items = before.portalNavForSession(buyer);
+      const rfq = items.find((item) => item.destination === 'buyer-rfqs')?.href;
+      if (!rfq) throw new Error('Missing buyer discovery link');
+      const url = new URL(rfq, origin);
+      expect(url.pathname).toBe('/procurement/discovery');
+      expect(url.searchParams.get('view')).toBe('buyer');
+      expect(url.searchParams.get('ctx')).toBe(contextTagFor(secret, buyer.organizationId));
+      return {
+        buyer,
+        cookie: SESSION_COOKIE + '=' + sealSession(buyer, secret),
+        routes: [
+          ['parts', '/orders', '/v1/orders'],
+          ['parts', '/marketplace', '/v1/offers'],
+          ['procurement', '/procurement/demands', '/v1/demand-requests'],
+          ['rfq', rfq, '/v1/rfqs'],
+        ] as const,
+      };
+    });
+
+    async function checkAccess(
+      portal: typeof before,
+      profile: typeof activation.source,
+      sessions: typeof buyers,
+    ): Promise<void> {
+      for (const { buyer, cookie, routes } of sessions) {
+        const links = portal.portalNavForSession(buyer);
+        for (const [module, href, api] of routes) {
+          const enabled = profile.modules.includes(module);
+          expect(links.some((item) => item.href === href)).toBe(enabled);
+          expect(portal.provinceApiEnabled(api)).toBe(enabled);
+          for (const rsc of [false, true]) {
+            const url = new URL(href, origin);
+            if (rsc) url.pathname += '.rsc';
+            const headers = { cookie, ...(rsc ? { RSC: '1' } : {}) };
+            const response = await portal.middleware(new NextRequest(url, { headers }));
+            expect(response.status).toBe(enabled ? 200 : 404);
+            expect(response.headers.get('x-middleware-next')).toBe(enabled ? '1' : null);
+            expect(response.headers.has('location')).toBe(false);
+            if (!enabled) expect(response.headers.get('cache-control')).toBe('private, no-store');
+          }
+        }
+      }
+      const { types, lines } = portal.transactionScope();
+      expect(types.includes('MARKETPLACE_ORDER')).toBe(profile.modules.includes('parts'));
+      expect(lines.includes('PARTS')).toBe(profile.modules.includes('parts'));
+      expect(types.includes('PROCUREMENT_ORDER')).toBe(profile.modules.includes('rfq'));
+      expect(lines.includes('PROCUREMENT')).toBe(profile.modules.includes('rfq'));
+    }
+
+    await checkAccess(before, activation.source, buyers);
+    // Selection is deployment-wide. Keep a second portal instance running for the other tenant.
+    const unchanged = { ...activation.source, provinceId: 'other-test-deployment' };
+    const neighbor = await openPortal(unchanged);
+    await checkAccess(neighbor, unchanged, buyers.slice(1));
+    const next = activation[target];
+    await checkAccess(await openPortal(next), next, buyers);
+    // Discovery reads its deployment setting on each request. Re-enter the unchanged environment.
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(unchanged);
+    await checkAccess(neighbor, unchanged, buyers.slice(1));
   },
 );
 
