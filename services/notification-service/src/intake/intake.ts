@@ -134,13 +134,19 @@ export function decideIntake(
   const subjectId = rule.subjectId(payload);
   // Only an applicable second receipt requires cross-tenant stream binding.
   // Older buyer-only events may omit the cause and stream metadata.
-  const additional =
+  const candidate =
     rule.additionalRecipient?.matches?.(payload) === false ? undefined : rule.additionalRecipient;
+  const additional =
+    candidate?.skipIfStreamAbsent &&
+    envelope.streamKey === undefined &&
+    envelope.streamSeq === undefined
+      ? undefined
+      : candidate;
   const source = rule.sourceIdentity?.(payload) ?? additional?.sourceIdentity?.(payload);
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
-    (additional && !ULID_REGEX.test(envelope.eventId)) ||
+    (candidate && !ULID_REGEX.test(envelope.eventId)) ||
     ((rule.recipientOrganizationId || additional) &&
       (!rule.subjectProducer ||
         !rule.eventVersion ||

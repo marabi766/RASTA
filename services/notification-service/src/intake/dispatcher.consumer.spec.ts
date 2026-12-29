@@ -63,6 +63,7 @@ import {
   ORDER_SETTLEMENT_STARTED_RULE,
   ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
   ORDER_FULFILLED_RULE,
+  ORDER_FULFILLED_SUPPLIER_RULE,
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
@@ -1347,6 +1348,7 @@ describe('DispatcherConsumer.handle', () => {
     it.each([
       { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
       { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
+      { record: event, ruleKey: 'order.fulfilled-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
       ...failureAndSettlementReceipts,
@@ -1386,6 +1388,7 @@ describe('DispatcherConsumer.handle', () => {
       ...supplierReturns.map(({ record }) => record),
       awaitingConfirmation,
       failure,
+      event,
       receipt,
       completion,
       started,
@@ -1532,12 +1535,27 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
-    it('targets buyer admins and procurement in-app with only the order link', async () => {
+    it('keeps legacy fulfillment without stream metadata in the buyer organization', async () => {
+      const { consumer, ingest } = setup();
+      const legacy = { ...event, streamKey: undefined, streamSeq: undefined };
+      await runWithContext(marketplaceContext, () => consumer.handle(legacy, marketplace));
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expect(ingest.mock.calls[0]![0]).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.fulfilled',
+        sourceEventId: event.eventId,
+        sourceStreamSeq: null,
+      });
+    });
+
+    it('sends each party a private receipt-pending notice with only the order link', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(event, marketplace);
+      await runWithContext(marketplaceContext, () => consumer.handle(event, marketplace));
+      expect(ingest).toHaveBeenCalledTimes(2);
       const intent = ingest.mock.calls[0]![0];
       expect(intent).toMatchObject({
         organizationId: buyer,
+        sourceEventId: event.eventId,
         ruleKey: 'order.fulfilled',
         subjectType: 'Order',
         subjectId: event.aggregateId,
@@ -1559,30 +1577,58 @@ describe('DispatcherConsumer.handle', () => {
         ['PRIVATE-TRACK', supplier],
         { input: event.payload },
       );
+      const seller = ingest.mock.calls[1]![0];
+      expect(seller).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: event.eventId + ':order.fulfilled-supplier',
+        ruleKey: 'order.fulfilled-supplier',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(seller.contextData).toEqual({ orderId: event.aggregateId });
+      expect(emailTemplateForRule(seller.ruleKey)).toBeUndefined();
+      const pending = renderInApp(ORDER_FULFILLED_SUPPLIER_RULE.template, seller.contextData);
+      expect(pending).toEqual({
+        title: 'سفارش قطعات در انتظار تأیید دریافت از سوی خریدار است',
+        body: 'انجام سفارش ثبت شد. وضعیت تأیید دریافت را در صفحهٔ سفارش پیگیری کنید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...seller, sourceStreamSeq: seller.sourceStreamSeq?.toString() }, pending, logger.lines],
+        ['PRIVATE-TRACK', buyer],
+        { input: event.payload },
+      );
     });
 
-    it('deduplicates by buyer and order across retries and new event IDs', async () => {
+    it('deduplicates fulfilment by recipient organization and order across both replay layers', async () => {
       const { consumer, ingest } = setup();
-      await consumer.handle(event, marketplace);
-      await consumer.handle(event, retry);
-      await consumer.handle(
-        { ...event, eventId: ulid(), payload: { ...event.payload, trackingReference: null } },
-        retry,
-      );
-      await consumer.handle(orderFulfilled(buyer, supplier), marketplace);
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(event, marketplace);
+        await consumer.handle(event, retry);
+        await consumer.handle(
+          { ...event, eventId: ulid(), payload: { ...event.payload, trackingReference: null } },
+          retry,
+        );
+        await consumer.handle(orderFulfilled(buyer, supplier), marketplace);
+      });
       const other = 'ORG-OTHER';
-      await consumer.handle(
-        {
-          ...event,
-          eventId: ulid(),
-          tenantId: other,
-          payload: { ...event.payload, buyerOrganizationId: other },
-        },
-        marketplace,
+      await runWithContext({ ...marketplaceContext, organizationId: other }, () =>
+        consumer.handle(
+          {
+            ...event,
+            eventId: ulid(),
+            tenantId: other,
+            payload: { ...event.payload, buyerOrganizationId: other },
+          },
+          marketplace,
+        ),
       );
       const keys = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
-      expect(keys).toEqual([keys[0], keys[0], keys[0], expect.any(String), expect.any(String)]);
-      expect(new Set(keys).size).toBe(3);
+      expect(keys).toHaveLength(10);
+      expect(keys.slice(0, 6)).toEqual(Array(3).fill([keys[0], keys[1]]).flat());
+      expect(keys[9]).toBe(keys[1]);
+      expect(new Set(keys).size).toBe(5);
     });
 
     it('keeps one private receipt key per party and order across retries', async () => {
@@ -1597,11 +1643,11 @@ describe('DispatcherConsumer.handle', () => {
       const intent = ingest.mock.calls[0]![0];
       const received = ingest.mock.calls[1]![0];
       const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-      expect(keys).toHaveLength(9);
+      expect(keys).toHaveLength(10);
       expect(keys.slice(0, 6)).toEqual(
         Array(3).fill([intent.dedupeKey, received.dedupeKey]).flat(),
       );
-      expect(new Set(keys).size).toBe(5);
+      expect(new Set(keys).size).toBe(6);
       expect(intent).toMatchObject({
         organizationId: buyer,
         sourceEventId: receipt.eventId,
@@ -2430,6 +2476,12 @@ describe('DispatcherConsumer.handle', () => {
     it('rejects foreign tenants, suppliers and mismatched sources or aggregates', async () => {
       const { consumer, ingest, logger } = setup();
       for (const override of [
+        { eventId: event.eventId + ':order.fulfilled-supplier' },
+        { eventVersion: 2 },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { tenantId: supplier },
         { tenantId: 'ORG-OTHER', payload: { ...event.payload, organizationId: 'ORG-OTHER' } },
         { producer: 'economic-service' },
@@ -2438,16 +2490,21 @@ describe('DispatcherConsumer.handle', () => {
         { streamKey: 'ORD_' + ulid() },
       ]) {
         await expect(
-          consumer.handle({ ...event, ...override }, marketplace),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...event, ...override }, marketplace),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await expect(consumer.handle(event, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(
+        runWithContext(marketplaceContext, () => consumer.handle(event, delivery)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, ['PRIVATE-TRACK', supplier], { input: event.payload });
     });
 
     it.each([
       ['buyerOrganizationId', undefined],
+      ['supplierOrganizationId', undefined],
       ['supplierOrganizationId', buyer],
       ['supplierOrganizationId', 'bad'],
       ['fulfillmentId', 'bad'],
@@ -2460,7 +2517,9 @@ describe('DispatcherConsumer.handle', () => {
       const payload = { ...event.payload, [key]: value };
       const subject = key === 'orderId' ? { aggregateId: value, streamKey: value } : {};
       await expect(
-        consumer.handle({ ...event, ...subject, payload }, retry),
+        runWithContext(marketplaceContext, () =>
+          consumer.handle({ ...event, ...subject, payload }, retry),
+        ),
       ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expect(logger.lines.join(' ')).not.toContain('PRIVATE-TRACK');

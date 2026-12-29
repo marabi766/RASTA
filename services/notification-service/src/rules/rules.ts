@@ -1333,6 +1333,8 @@ export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
 
 interface AdditionalRecipient<TPayload> extends NotificationRule<TPayload> {
   recipientOrganizationId(payload: TPayload): string;
+  /** Preserve a primary-only legacy event when both stream fields are absent. */
+  readonly skipIfStreamAbsent?: true;
   readonly additionalRecipient?: never;
 }
 
@@ -1446,12 +1448,35 @@ export const ORDER_CONFIRMED_RULE: NotificationRule<z.infer<typeof orderConfirme
   },
 };
 
-export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
-  ruleKey: 'order.fulfilled',
-  eventName: 'ORDER_FULFILLED',
+const orderFulfillment = {
   ...buyerOrderRule,
+  eventName: 'ORDER_FULFILLED',
+  eventVersion: 1,
   payloadSchema: orderFulfilledPayload,
   dedupeBucket: () => 'fulfilled',
+} as const;
+
+export const ORDER_FULFILLED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderFulfilledPayload>
+> = {
+  ...orderFulfillment,
+  ...supplierReceipt,
+  ruleKey: 'order.fulfilled-supplier',
+  skipIfStreamAbsent: true,
+  sourceIdentity: orderSourceIdentity,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...orderTemplate,
+    key: 'order.fulfilled-supplier.in-app',
+    title: 'سفارش قطعات در انتظار تأیید دریافت از سوی خریدار است',
+    body: 'انجام سفارش ثبت شد. وضعیت تأیید دریافت را در صفحهٔ سفارش پیگیری کنید.',
+  },
+};
+
+export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
+  ...orderFulfillment,
+  ruleKey: 'order.fulfilled',
+  additionalRecipient: ORDER_FULFILLED_SUPPLIER_RULE,
   template: {
     ...orderTemplate,
     key: 'order.fulfilled.in-app',

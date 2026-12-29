@@ -731,6 +731,7 @@ describe('notification dedupe window', () => {
 
   const recoveryEvents = [
     ...supplierReturns,
+    'ORDER_FULFILLED',
     'ORDER_COMPLETED',
     'ORDER_FAILED',
     'ORDER_SETTLEMENT_STARTED',
@@ -804,12 +805,13 @@ describe('notification dedupe window', () => {
         }
         expect(getOrganizationId()).toBe(buyer);
       });
-      if (isSupplierReturn(name)) {
+      if (isSupplierReturn(name) || name === 'ORDER_FULFILLED') {
         expect(intents).toHaveLength(2);
         const { fixture, sellerFixture } = dispatchFixtures();
         const purchaser = fixture();
         purchaser.recipients[0]!.role = 'PROCUREMENT_USER';
-        const buyerRule = returnRuleKeys[name];
+        const buyerRule = name === 'ORDER_FULFILLED' ? 'order.fulfilled' : returnRuleKeys[name];
+        const path = name === 'ORDER_FULFILLED' ? '/orders/' : '/returns/';
         const supplierRule = buyerRule + '-supplier';
         for (const [h, intent, organizationId, ruleKey] of [
           [purchaser, intents[0], buyer, buyerRule],
@@ -825,7 +827,7 @@ describe('notification dedupe window', () => {
                 userId: 'one',
                 ruleKey,
                 subjectId: event.aggregateId,
-                actionPath: '/returns/' + event.aggregateId,
+                actionPath: path + event.aggregateId,
               }),
             ],
           });
@@ -931,6 +933,7 @@ describe('notification dedupe window', () => {
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
     'ORDER_CANCELLED',
+    'ORDER_FULFILLED',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
     'ORDER_FAILED',
@@ -951,6 +954,7 @@ describe('notification dedupe window', () => {
     if (name === 'RETURN_RECEIVED') return returnReceived(buyer, supplier);
     if (name === 'RETURN_INSPECTED') return returnInspected(buyer, supplier);
     if (name === 'RETURN_RESOLVED') return returnResolved(buyer, supplier);
+    if (name === 'ORDER_FULFILLED') return orderFulfilled(buyer, supplier);
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
@@ -1021,6 +1025,7 @@ describe('notification dedupe window', () => {
         name === 'ORDER_CREATED' ||
         name === 'ORDER_FUNDS_HELD' ||
         name === 'ORDER_CANCELLED' ||
+        name === 'ORDER_FULFILLED' ||
         name === 'ORDER_RECEIPT_CONFIRMED' ||
         name === 'ORDER_COMPLETED' ||
         name === 'ORDER_FAILED' ||
@@ -1058,6 +1063,7 @@ describe('notification dedupe window', () => {
           ORDER_CREATED: 'order.created',
           ORDER_FUNDS_HELD: 'order.funds-held',
           ORDER_CANCELLED: 'order.cancelled',
+          ORDER_FULFILLED: 'order.fulfilled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
           ORDER_COMPLETED: 'order.completed',
           ORDER_FAILED: 'order.failed',
@@ -2100,6 +2106,12 @@ describe('notification dispatch transaction', () => {
         ' برای پیگیری، جزئیات سفارش را ببینید.',
     })),
     {
+      ruleKey: 'order.fulfilled-supplier',
+      envelope: (supplier: string) => orderFulfilled('ORG-BUYER', supplier),
+      title: 'سفارش قطعات در انتظار تأیید دریافت از سوی خریدار است',
+      body: 'انجام سفارش ثبت شد. وضعیت تأیید دریافت را در صفحهٔ سفارش پیگیری کنید.',
+    },
+    {
       ruleKey: 'order.receipt-confirmed-supplier',
       envelope: (supplier: string) => orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
       title: 'خریدار دریافت سفارش قطعات را تأیید کرد',
@@ -2967,6 +2979,7 @@ describe('provincial notification claims', () => {
         'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
+        'order.fulfilled-supplier',
         'order.receipt-confirmed',
         'order.receipt-confirmed-supplier',
         'order.cancelled',
@@ -3024,6 +3037,7 @@ describe('provincial notification claims', () => {
         'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
+        'order.fulfilled-supplier',
         'order.receipt-confirmed',
         'order.receipt-confirmed-supplier',
         'order.cancelled',

@@ -206,6 +206,7 @@ const supplierReceipts = [
   'order.cancelled-supplier',
   'order.disputed-supplier',
   'order.dispute-resolved-supplier',
+  'order.fulfilled-supplier',
   'order.receipt-confirmed-supplier',
   'order.completed-supplier',
   'order.settlement-started-supplier',
