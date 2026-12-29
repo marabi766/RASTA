@@ -83,11 +83,11 @@ export class ProductController {
     description:
       'Rank products before limiting by lowest unit price (PRICE_ASC by default or PRICE_DESC) ' +
       'or shortest lead time (LEAD_TIME_ASC) among published goods from other organizations ' +
-      'with verified current GOODS_SUPPLY eligibility whose minimum fits stock, ' +
-      'the direct order quantity limit and the maximum order amount. ' +
+      'with verified current GOODS_SUPPLY eligibility. The requested quantity (each offer’s ' +
+      'minimum if omitted) must meet the minimum and fit stock and direct order limits. ' +
       'Products and offers unavailable for direct ordering remain visible and come last. ' +
       'Product ties use ascending ID. Offers follow the selected sort within each availability group. ' +
-      'Pass nextCursor as cursor with the same caller, organization, q, category and sort. ' +
+      'Pass nextCursor as cursor with the same caller, organization, q, category, sort and quantity. ' +
       'Each page uses current listings and supplier standing. A missing or mismatched anchor ' +
       'returns 400 VALIDATION_FAILED. A null nextCursor marks the last page.',
   })
@@ -116,14 +116,15 @@ export class ProductController {
     summary: 'Offers for one product',
     description:
       'Published offers from every supplier, with directly orderable goods from other organizations first. ' +
-      'Only verified GOODS_SUPPLY sellers qualify. Each group defaults to cheapest first.',
+      'Only verified GOODS_SUPPLY sellers qualify at the requested quantity (each offer’s ' +
+      'minimum if omitted). Each group defaults to cheapest first.',
   })
   async offers(
     @Param('id') productId: string,
     @Query(zodPipe(comparisonOffersQuerySchema)) query: ComparisonOffersQuery,
   ) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
-    return { items: await this.catalogue.offersFor(productId, query.sort) };
+    return { items: await this.catalogue.offersFor(productId, query.sort, query.quantity) };
   }
 
   @Post()

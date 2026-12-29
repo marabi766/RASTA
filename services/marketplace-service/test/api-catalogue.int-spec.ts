@@ -788,6 +788,64 @@ describe('catalogue API', () => {
       }
     });
 
+    it('ranks a one-product page at the requested quantity and binds continuation to it', async () => {
+      const category = sku();
+      const mixed = (await createProduct(supplierOrg, { category })).body.id;
+      const stocked = (await createProduct(supplierOrg, { category })).body.id;
+      // The short seller also has eligible stock elsewhere in the same search.
+      for (const [id, org, unitPriceMinor, availableQuantity, leadTimeDays] of [
+        [mixed, supplierOrg, '1', 2, 1],
+        [mixed, otherSupplierOrg, '9', 3, 6],
+        [stocked, supplierOrg, '5', 3, 3],
+      ] as const) {
+        const response = await publish(id, org, {
+          unitPriceMinor,
+          availableQuantity,
+          leadTimeDays,
+        });
+        expect(response.status).toBe(201);
+      }
+      const authorization = `Bearer ${buyer(buyerOrg)}`;
+      const page = (filters: Record<string, string | number>) =>
+        request(http)
+          .get('/v1/products')
+          .query({ category, limit: 1, ...filters })
+          .set('authorization', authorization);
+      const original = await page({}).expect(200);
+      expect(original.body.items).toMatchObject([{ id: mixed }]);
+      expect(original.body.items[0].offers[0]).toMatchObject({
+        unitPriceMinor: '1',
+        supplierQualification: 'QUALIFIED',
+      });
+
+      const detail = await request(http)
+        .get(`/v1/products/${mixed}/offers`)
+        .query({ quantity: 3 })
+        .set('authorization', authorization)
+        .expect(200);
+      expect(detail.body.items).toMatchObject([
+        { unitPriceMinor: '9', supplierQualification: 'QUALIFIED' },
+        { unitPriceMinor: '1', supplierQualification: 'UNAVAILABLE' },
+      ]);
+      for (const sort of ['PRICE_ASC', 'LEAD_TIME_ASC']) {
+        const first = await page({ sort, quantity: 3 }).expect(200);
+        expect(first.body.items).toMatchObject([
+          { id: stocked, offers: [{ unitPriceMinor: '5', supplierQualification: 'QUALIFIED' }] },
+        ]);
+        const cursor: string = first.body.nextCursor;
+        expect(cursor).toEqual(expect.any(String));
+        const rejected = await page({ sort, quantity: 2, cursor }).expect(400);
+        expect(rejected.body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: [{ path: 'cursor' }],
+        });
+        expect(JSON.stringify(rejected.body)).not.toContain(cursor);
+        const last = await page({ sort, quantity: 3, cursor }).expect(200);
+        expect(last.body.items).toMatchObject([{ id: mixed, offers: detail.body.items }]);
+        expect(last.body.nextCursor).toBeNull();
+      }
+    });
+
     it('ranks by orderable offers before LIMIT even at the BIGINT boundary', async () => {
       const category = sku();
       const mixed = (await createProduct(supplierOrg, { category })).body.id;

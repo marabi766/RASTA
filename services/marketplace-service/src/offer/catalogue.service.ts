@@ -33,7 +33,7 @@ const MAX_CONCURRENT_STANDING_CHECKS = 6;
 // The ranked query must still establish that the anchor is visible to this buyer.
 function searchCursor(
   buyerOrganizationId: string,
-  { q, category, sort }: SearchProductsQuery,
+  { q, category, sort, quantity }: SearchProductsQuery,
   productId: string,
 ): string {
   const scope = hashCallerRequest({
@@ -42,6 +42,7 @@ function searchCursor(
     q,
     category,
     sort,
+    ...(quantity === undefined ? {} : { quantity }),
     productId,
   });
   return `${productId}.${scope}`;
@@ -195,7 +196,8 @@ export class CatalogueService {
    * Catalogue search (ADR-042).
    *
    * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
-   * among verified GOODS_SUPPLY suppliers other than the buyer, using only goods whose minimum fits stock and a direct order line.
+   * among verified GOODS_SUPPLY suppliers other than the buyer, using only
+   * goods orderable at the requested quantity or, by default, each offer's minimum.
    */
   async searchProducts(query: SearchProductsQuery): Promise<CataloguePage> {
     assertNotAuditor();
@@ -218,10 +220,13 @@ export class CatalogueService {
       WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
         ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
         ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${escapeLike(query.q)}%`}` : Prisma.empty}`;
+    // Keep supplier discovery and the aggregate in sync with fitsDirectOrder.
+    const orderQuantity =
+      query.quantity === undefined ? Prisma.sql`o.minimum_quantity` : Prisma.sql`${query.quantity}`;
     const attainable = Prisma.sql`p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
-      AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
-      AND o.available_quantity >= o.minimum_quantity
-      AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)`;
+      AND o.minimum_quantity BETWEEN 1 AND ${query.quantity ?? MAX_ORDER_LINE_QUANTITY}
+      AND o.available_quantity >= ${orderQuantity}
+      AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(${orderQuantity}, 0)`;
     // Discover every possible contributor before LIMIT. Keep network I/O out
     // of both the unscoped read and the ranking transaction. A newly published
     // seller absent from this check is comparison-only until the next search.
@@ -242,8 +247,8 @@ export class CatalogueService {
           async (tx) => {
             // Prisma groupBy cannot compare price with a per-row amount ceiling.
             // Filter the aggregate, not the rows: a product with no attainable
-            // minimum still fills a spare slot by ID. Divide before comparing
-            // so even MAX_AMOUNT_MINOR at minimum two cannot overflow BIGINT.
+            // offer still fills a spare slot by ID. Divide before comparing
+            // so even MAX_AMOUNT_MINOR at quantity two cannot overflow BIGINT.
             const key =
               query.sort === 'LEAD_TIME_ASC'
                 ? Prisma.sql`o.lead_time_days`
@@ -307,7 +312,13 @@ export class CatalogueService {
       nextCursor,
       items: rows.map((row) => ({
         ...toProductView(row),
-        offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId, eligible),
+        offers: comparisonOffers(
+          row.offers,
+          row.kind,
+          buyerOrganizationId,
+          eligible,
+          query.quantity,
+        ),
       })),
     };
   }
@@ -339,7 +350,11 @@ export class CatalogueService {
   }
 
   /** Directly orderable offers first, with the selected sort within each group. */
-  async offersFor(productId: string, sort: SearchProductsQuery['sort']): Promise<OfferView[]> {
+  async offersFor(
+    productId: string,
+    sort: SearchProductsQuery['sort'],
+    quantity?: number,
+  ): Promise<OfferView[]> {
     assertNotAuditor();
     const buyerOrganizationId = getOrganizationId();
 
@@ -360,9 +375,9 @@ export class CatalogueService {
       assertPublishedOffer(row, productId);
     }
     const eligible = await this.eligibleSuppliers(
-      rows.filter((row) => fitsDirectOrder(row, kind, buyerOrganizationId)),
+      rows.filter((row) => fitsDirectOrder(row, kind, buyerOrganizationId, quantity)),
     );
-    return comparisonOffers(rows, kind, buyerOrganizationId, eligible);
+    return comparisonOffers(rows, kind, buyerOrganizationId, eligible, quantity);
   }
 
   private async eligibleSuppliers(
@@ -1028,14 +1043,16 @@ function fitsDirectOrder(
   row: OfferRow,
   kind: ProductRow['kind'],
   buyerOrganizationId: string,
+  quantity = row.minimumQuantity,
 ): boolean {
   return (
     kind === 'GOOD' &&
     row.organizationId !== buyerOrganizationId &&
     row.minimumQuantity >= 1 &&
-    row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
-    row.availableQuantity >= row.minimumQuantity &&
-    row.unitPriceMinor * BigInt(row.minimumQuantity) <= MAX_AMOUNT_MINOR
+    row.minimumQuantity <= quantity &&
+    quantity <= MAX_ORDER_LINE_QUANTITY &&
+    row.availableQuantity >= quantity &&
+    row.unitPriceMinor * BigInt(quantity) <= MAX_AMOUNT_MINOR
   );
 }
 
@@ -1044,12 +1061,13 @@ function comparisonOffers(
   kind: ProductRow['kind'],
   buyerOrganizationId: string,
   eligible: ReadonlySet<string>,
+  quantity?: number,
 ): OfferView[] {
   const available: OfferView[] = [];
   const unavailable: OfferView[] = [];
   for (const row of rows) {
     const qualified =
-      eligible.has(row.organizationId) && fitsDirectOrder(row, kind, buyerOrganizationId);
+      eligible.has(row.organizationId) && fitsDirectOrder(row, kind, buyerOrganizationId, quantity);
     const view = toOfferView(row);
     if (qualified) available.push({ ...view, supplierQualification: 'QUALIFIED' });
     else unavailable.push(view);

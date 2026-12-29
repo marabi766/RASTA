@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { amountMinorSchema, currencySchema, plainText, numberInput } from '@rasta/contracts';
+import { MAX_ORDER_LINE_QUANTITY } from '../order/dto';
 
 /**
  * Catalogue request and response shapes.
@@ -134,6 +135,7 @@ export const comparisonOffersQuerySchema = z
     q: z.string().trim().min(1).max(MAX_CATALOGUE_QUERY).optional(),
     category: z.string().trim().min(1).max(100).optional(),
     sort: z.enum(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC']).prefault('PRICE_ASC'),
+    quantity: numberInput(z.number().int().min(1).max(MAX_ORDER_LINE_QUANTITY)).optional(),
     limit: numberInput(z.number().int().min(1).max(MAX_SEARCH_PRODUCTS)).prefault(25),
   })
   .strict();

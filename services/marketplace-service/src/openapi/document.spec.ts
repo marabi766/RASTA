@@ -38,6 +38,16 @@ describe('enrichOpenApiDocument', () => {
     };
     const { paths } = enrichOpenApiDocument(document, OPTIONS);
     const operation = paths['/v1/products']?.get;
+    for (const route of [operation, paths['/v1/products/{id}/offers']?.get]) {
+      expect(route?.parameters).toContainEqual(
+        expect.objectContaining({
+          name: 'quantity',
+          in: 'query',
+          required: false,
+          schema: expect.objectContaining({ type: 'integer', minimum: 1, maximum: 1_000_000 }),
+        }),
+      );
+    }
     expect(operation?.parameters).toContainEqual(
       expect.objectContaining({
         name: 'cursor',

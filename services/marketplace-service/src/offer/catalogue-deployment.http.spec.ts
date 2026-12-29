@@ -80,6 +80,7 @@ describe('catalogue deployment access', () => {
   }
 
   const findMany = jest.fn().mockResolvedValue([]);
+  const isEligible = jest.fn();
   const findUnique = jest.fn();
   const prices = jest.fn();
   const findProduct = jest.fn();
@@ -100,7 +101,7 @@ describe('catalogue deployment access', () => {
       controllers: [ProductController, OfferController],
       providers: [
         CatalogueService,
-        { provide: OrderSupplierStanding, useValue: { isEligible: jest.fn() } },
+        { provide: OrderSupplierStanding, useValue: { isEligible } },
         IdempotencyStore,
         { provide: ENV, useValue: env },
         {
@@ -184,6 +185,57 @@ describe('catalogue deployment access', () => {
       message: 'Parts orders are disabled for this deployment',
     });
     expectNoEffects();
+  });
+
+  it.each(['', '0', '-1', '1.5', '1e2', ' 2', '1000001', ['1', '2']])(
+    'rejects invalid quantities on both buyer routes before storage (case %#)',
+    async (quantity) => {
+      env.RASTA_PROVINCE_PROFILE = enabled;
+      for (const path of ['/v1/products', '/v1/products/PRD_TEST/offers']) {
+        const response = await request(app.getHttpServer())
+          .get(path)
+          .query({ quantity })
+          .set('Authorization', 'Bearer ' + buyer)
+          .expect(400);
+        expect(response.body.code).toBe('VALIDATION_FAILED');
+      }
+      expectNoEffects();
+      expect(isEligible).not.toHaveBeenCalled();
+    },
+  );
+
+  it('only checks suppliers able to fill the requested quantity on product detail', async () => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    const short = {
+      ...offer,
+      id: 'OFR_SHORT',
+      organizationId: 'ORG_SHORT',
+      product: { id: offer.productId, status: 'ACTIVE', kind: 'GOOD' },
+      status: 'PUBLISHED',
+      minimumQuantity: 1,
+      unitPriceMinor: 1n,
+    };
+    findMany.mockResolvedValueOnce([
+      short,
+      {
+        ...short,
+        id: 'OFR_FULL',
+        organizationId: 'ORG_FULL',
+        availableQuantity: 1_000_000,
+        unitPriceMinor: 2n,
+      },
+    ]);
+    isEligible.mockResolvedValueOnce(true);
+    const response = await request(app.getHttpServer())
+      .get('/v1/products/PRD_TEST/offers')
+      .query({ quantity: '1000000' })
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect(200);
+    expect(response.body.items).toMatchObject([
+      { id: 'OFR_FULL', supplierQualification: 'QUALIFIED' },
+      { id: 'OFR_SHORT', supplierQualification: 'UNAVAILABLE' },
+    ]);
+    expect(isEligible.mock.calls).toEqual([['ORG_FULL']]);
   });
 
   it.each([

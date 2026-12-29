@@ -63,7 +63,8 @@ function catalogue(q = 'واشر') {
     );
   const search = (sort?: string, roles?: string[], buyer?: string) =>
     page({ sort }, buyer, undefined, roles);
-  const offersFor = (buyer: string) => asBuyer(buyer, () => service.offersFor('A', 'PRICE_ASC'));
+  const offersFor = (buyer: string, quantity?: number) =>
+    asBuyer(buyer, () => service.offersFor('A', 'PRICE_ASC', quantity));
   return {
     candidates,
     isEligible,
@@ -306,6 +307,87 @@ describe('catalogue ranking', () => {
   const products = (...ids: string[]) =>
     ids.map((id) => ({ ...activeProduct, id, offers: [{ ...listing, productId: id }] }));
 
+  it('uses the requested quantity in supplier discovery and ranking before the page limit', async () => {
+    const { page, candidates, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValue(ranked('A', 'B'));
+    findMany.mockResolvedValue(products('A'));
+    const first = await page({ quantity: '3', limit: '1' });
+    expect(first.nextCursor).toMatch(/^A\./);
+    const attainable =
+      'o.minimum_quantity BETWEEN 1 AND ? AND o.available_quantity >= ? ' +
+      'AND o.unit_price_minor <= CAST(? AS BIGINT) / NULLIF(?, 0)';
+    const bounds = ['ORG_BUYER', 3, 3, MAX_AMOUNT_MINOR, 3];
+    const discovery = candidates.mock.calls[0][0];
+    expect(discovery.sql.replace(/\s+/g, ' ')).toContain(attainable);
+    expect(discovery.values).toEqual(['PARTS', '%واشر%', ...bounds]);
+    const ranking = $queryRaw.mock.calls[0][0];
+    expect(ranking.sql.replace(/\s+/g, ' ')).toContain(
+      "MIN(o.unit_price_minor) FILTER ( WHERE p.kind = 'GOOD' AND o.organization_id <> ? AND " +
+        attainable +
+        ' AND o.organization_id = ANY(?::text[]) )',
+    );
+    expect(ranking.values).toEqual([
+      ...bounds,
+      ['ORG_A', 'ORG_B', 'ORG_OTHER'],
+      'PARTS',
+      '%واشر%',
+      2,
+    ]);
+  });
+
+  it('qualifies the same exact-stock offer on search and detail at the requested amount ceiling', async () => {
+    const { page, offersFor, findOffers, isEligible, $queryRaw, findMany } = catalogue();
+    const ceiling = MAX_AMOUNT_MINOR / 3n;
+    const offers = [
+      { ...listing, id: 'short' },
+      { ...listing, id: 'bulk', availableQuantity: 4, minimumQuantity: 4, unitPriceMinor: 6n },
+      {
+        ...listing,
+        id: 'exact',
+        organizationId: 'ORG_B',
+        availableQuantity: 3,
+        unitPriceMinor: ceiling,
+      },
+      { ...listing, id: 'over', availableQuantity: 3, unitPriceMinor: ceiling + 1n },
+    ];
+    $queryRaw.mockResolvedValue(ranked('A'));
+    findMany.mockResolvedValue([{ ...activeProduct, offers }]);
+    findOffers.mockResolvedValue(offers);
+    const { items } = await page({ quantity: '3', limit: '1' });
+    expect(items[0].offers).toMatchObject([
+      { id: 'exact', supplierQualification: 'QUALIFIED', unitPriceMinor: String(ceiling) },
+      { id: 'short', supplierQualification: 'UNAVAILABLE' },
+      { id: 'bulk', supplierQualification: 'UNAVAILABLE' },
+      { id: 'over', supplierQualification: 'UNAVAILABLE' },
+    ]);
+    isEligible.mockClear();
+    expect(await offersFor('ORG_BUYER', 3)).toEqual(items[0].offers);
+    expect(isEligible.mock.calls).toEqual([['ORG_B']]);
+    expect((await offersFor('ORG_BUYER'))[0]).toMatchObject({
+      id: 'short',
+      supplierQualification: 'QUALIFIED',
+    });
+  });
+
+  it('binds continuation to the parsed quantity before any new supplier or database read', async () => {
+    const { page, candidates, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValue(ranked('A', 'B'));
+    findMany.mockResolvedValueOnce(products('A')).mockResolvedValueOnce(products('B'));
+    const { nextCursor: cursor } = await page({ quantity: '02', limit: '1' });
+    expect(cursor).toMatch(/^A\./);
+    for (const quantity of [undefined, '1', '3']) {
+      await expect(page({ cursor, quantity })).rejects.toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+    }
+    expect(candidates).toHaveBeenCalledTimes(1);
+    expect($queryRaw).toHaveBeenCalledTimes(1);
+    const last = await page({ cursor, quantity: 2 });
+    expect(last.items.map(({ id }) => id)).toEqual(['B']);
+    expect(last.nextCursor).toBeNull();
+  });
+
   it.each(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'])(
     'seeks from the displayed row, keeping the anchor and lookahead out of details (%s)',
     async (sort) => {
@@ -348,6 +430,7 @@ describe('catalogue ranking', () => {
       { q: 'واش' },
       { category: undefined },
       { sort: 'PRICE_DESC' },
+      { quantity: 1 },
       { cursor: cursor.replace(/^B/, 'A') },
       { cursor: cursor.slice(0, -1) + (cursor.endsWith('0') ? '1' : '0') },
     ]) {
