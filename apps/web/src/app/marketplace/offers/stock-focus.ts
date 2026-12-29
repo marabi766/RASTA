@@ -24,7 +24,7 @@ const RESUME_PURPOSE = 'seller-offer-stock-resume';
 const REVIEW_PURPOSE = 'seller-offer-review';
 const REVIEW_RESUME_PURPOSE = 'seller-offer-review-resume';
 const FOCUS_SECONDS = 55 * 60;
-const offerFocus = z
+export const offerFocus = z
   .strictObject({
     offerId: sellerProductFilter.unwrap(),
     productId: sellerProductFilter.unwrap(),
@@ -51,12 +51,12 @@ function stockSeller(session: WebSession): string | null {
     : null;
 }
 
-function focusToken(session: WebSession, purpose: string, value: unknown): string {
+export function focusToken(session: WebSession, purpose: string, value: unknown): string {
   const sealed = seal(value, webServerEnv().WEB_SESSION_SECRET);
   return signPayload(session, purpose, { sealed }, FOCUS_SECONDS);
 }
 
-function readFocusToken<T>(
+export function readFocusToken<T>(
   session: WebSession,
   purpose: string,
   token: unknown,
@@ -102,8 +102,14 @@ export function mintReviewFocus(
   offer: SellerOffer,
   filters: SellerOfferFilters,
 ): string {
-  const selection = offerFocus.parse({ offerId: offer.id, productId: offer.productId, filters });
-  return focusToken(session, REVIEW_PURPOSE, selection);
+  return mintReviewSelection(session, { offerId: offer.id, productId: offer.productId, filters });
+}
+
+export function mintReviewSelection(
+  session: WebSession,
+  selection: z.infer<typeof offerFocus>,
+): string {
+  return focusToken(session, REVIEW_PURPOSE, offerFocus.parse(selection));
 }
 
 export function readReviewFocus(

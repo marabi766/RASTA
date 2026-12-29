@@ -53,11 +53,13 @@ export interface SupplierDetailScreenProps {
     readonly context: string;
     readonly origin?:
       | SupplierComparison
+      | { readonly fromOffers: string }
       | { readonly fromOrder: string }
       | { readonly fromStock: string }
       | undefined;
   };
   readonly performance?: ReadResult<SupplierPerformance> | undefined;
+  readonly offersHref?: string | undefined;
   /**
    * What the write that sent the person here did — decided by the page, which
    * accepts it only from a flash the server signed for this session and this
@@ -72,6 +74,7 @@ export function SupplierDetailScreen({
   retry,
   notice,
   performance,
+  offersHref,
   commands = NO_COMMANDS,
 }: SupplierDetailScreenProps): React.ReactElement {
   if (result.kind === 'FORBIDDEN') {
@@ -161,6 +164,11 @@ export function SupplierDetailScreen({
       </Section>
 
       <PerformancePanel supplier={supplier} result={performance} retryHref={performanceRetryHref} />
+      {offersHref ? (
+        <ButtonLink href={offersHref} tone="quiet" referrerPolicy="no-referrer">
+          بازگشت به پیشنهادهای فروش
+        </ButtonLink>
+      ) : null}
       <QualificationsSection
         qualifications={supplier.qualifications}
         decisions={commands.decisions}
