@@ -40,6 +40,11 @@ const undoMessages = {
       'ماژول و پیش‌نیازهایش فقط به پیش‌نویس افزوده شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
     label: 'لغو افزودن ماژول و پیش‌نیازها',
   },
+  singleAddition: {
+    description:
+      'فقط ماژول انتخاب‌شده به پیش‌نویس افزوده شد. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
+    label: 'لغو افزودن ماژول',
+  },
   removal: {
     description:
       'حذف فقط در پیش‌نویس انجام شد. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید همهٔ ماژول‌های حذف‌شده را بازگردانید.',
@@ -71,7 +76,9 @@ interface RemovalPreview {
   readonly remaining: ReadonlySet<ProvinceModule>;
 }
 
-type ModulePreview = { readonly kind: 'addition'; readonly id: ProvinceModule } | RemovalPreview;
+type ModulePreview =
+  | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
+  | RemovalPreview;
 
 function count(value: number): string {
   return toPersianDigits(String(value));
@@ -334,14 +341,20 @@ function StaleDraftResult({
   panelId,
   options,
   comparison,
-  link,
+  controls,
 }: {
   panelId: string;
   options: readonly ModuleOption[];
   comparison: ReturnType<typeof compareStalePlan>;
-  link: ModuleRenderer | undefined;
+  controls:
+    | {
+        link: ModuleRenderer;
+        renderAddition: (item: ModuleOption) => ReactElement | null;
+      }
+    | undefined;
 }): ReactElement {
   const { remaining, extra, outstanding, closure, completeCatalog } = comparison;
+  const link = controls?.link;
   const hasDifferences = remaining.length + extra.length + outstanding.length > 0;
   return (
     <DraftComparison id={panelId + '-stale'} title="مقایسهٔ پیش‌نویس با فایل ناسازگار">
@@ -351,6 +364,9 @@ function StaleDraftResult({
           {changes('ماژول‌های فایل که در پیش‌نویس نیستند', remaining, link)}
           {changes('ماژول‌های پیش‌نویس خارج از فایل و پیش‌نیازهای آن', extra, link)}
         </dl>
+      )}
+      {controls && remaining.length > 0 && (
+        <div className="my-2 flex flex-wrap gap-2">{remaining.map(controls.renderAddition)}</div>
       )}
       {outstanding.length > 0 && (
         <>
@@ -866,7 +882,11 @@ export function ProvincePlanner({
       }))
     : [];
   const pendingId = pending?.id;
-  const pendingRow = pending && rows.find(({ item }) => item.id === pendingId);
+  const fromComparison = pending?.kind === 'addition' && pending.fromComparison;
+  const pendingRow =
+    pending && (!fromComparison || staleComparison?.completeCatalog)
+      ? rows.find(({ item }) => item.id === pendingId)
+      : undefined;
   const removal = pending?.kind === 'removal' ? pending : null;
   const prerequisites = pending?.kind === 'addition' ? pendingRow?.missingForRow : null;
   const proposed = removal
@@ -892,6 +912,7 @@ export function ProvincePlanner({
   const moduleUndo =
     previous?.change === 'removal' ||
     previous?.change === 'addition' ||
+    previous?.change === 'singleAddition' ||
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
   const validatedDraft = !pending && valid ? selected : null;
@@ -919,6 +940,7 @@ export function ProvincePlanner({
   }
 
   function discardFile(): void {
+    if (fromComparison) setPending(null);
     clearReview();
     picker.current?.focus();
   }
@@ -952,6 +974,32 @@ export function ProvincePlanner({
       added: additions,
     });
     preview.current?.focus();
+  }
+
+  function renderComparisonAddition(item: ModuleOption): ReactElement | null {
+    // The file identifies a difference. Only the current row supplies prerequisites.
+    const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
+    if (!needed) return null;
+    return (
+      <Button
+        key={item.id}
+        type="button"
+        tone="secondary"
+        className="min-h-11 max-w-full"
+        onClick={() => {
+          if (needed.length) {
+            setPending({ kind: 'addition', id: item.id, fromComparison: true });
+            return;
+          }
+          updateDraft(new Set([...selected, item.id]), 'singleAddition');
+          preview.current?.focus();
+        }}
+      >
+        {needed.length
+          ? 'پیش‌نمایش افزودن «' + item.label + '» به پیش‌نویس'
+          : 'افزودن «' + item.label + '» به پیش‌نویس'}
+      </Button>
+    );
   }
 
   function resetDraft(): void {
@@ -1281,7 +1329,11 @@ export function ProvincePlanner({
                 panelId={panelId}
                 options={options}
                 comparison={staleComparison}
-                link={staleComparison.completeCatalog && !pending ? linkToControl : undefined}
+                controls={
+                  staleComparison.completeCatalog && !pending && linkToControl
+                    ? { link: linkToControl, renderAddition: renderComparisonAddition }
+                    : undefined
+                }
               />
             )}
             <fieldset className="min-w-0" aria-describedby={helpId}>
@@ -1441,9 +1493,15 @@ export function ProvincePlanner({
                       <Button
                         type="button"
                         tone="secondary"
-                        onClick={() => {
+                        onClick={(event) => {
                           setPending(null);
-                          trigger.current?.focus();
+                          if (fromComparison) {
+                            event.currentTarget.ownerDocument
+                              .getElementById(panelId + '-stale')
+                              ?.focus();
+                          } else {
+                            trigger.current?.focus();
+                          }
                         }}
                       >
                         انصراف

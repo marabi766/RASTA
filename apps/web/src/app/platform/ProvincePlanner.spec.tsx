@@ -749,6 +749,8 @@ const missingFromStaleDraft = 'ماژول‌های فایل که در پیش‌�
 const outsideStaleFile = 'ماژول‌های پیش‌نویس خارج از فایل و پیش‌نیازهای آن';
 const staleDraftMatch = 'پیش‌نویس با ماژول‌های فایل و پیش‌نیازهای فعلی آن‌ها یکسان است.';
 const rfqPrerequisite = 'تجمیع تقاضاها برای استعلام محرمانهٔ قیمت';
+const previewStaleRfq = 'پیش‌نمایش افزودن «استعلام محرمانهٔ قیمت» به پیش‌نویس';
+const undoSingleAddition = 'لغو افزودن ماژول';
 
 function returnToStaleDraft(): void {
   const back = screen.getByRole('link', { name: backToStaleDraft });
@@ -858,6 +860,88 @@ it('allows manual RFQ selection with its active prerequisite without applying a 
     modules: ['procurement', 'rfq'],
   });
   expectReadOnlyFile();
+});
+
+it('previews only the chosen stale difference, cancels and exports against the current profile', async () => {
+  const { container } = boot(['inventory']);
+  await expectLocalOnly(async () => {
+    pick(file(JSON.stringify({ ...plan, modules: ['insurance', 'parts', 'rfq'] })));
+    const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+    expect(live.getAllByRole('button')).toHaveLength(3);
+    fireEvent.click(live.getByRole('button', { name: 'افزودن «سفارش مستقیم قطعات» به پیش‌نویس' }));
+    const before = download();
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, ['inventory']]))
+      .digest('hex');
+    expect(JSON.parse(before)).toEqual({ ...plan, source, modules: ['inventory', 'parts'] });
+    expect(live.getAllByRole('button')).toHaveLength(2);
+    expectReadOnlyFile();
+
+    fireEvent.click(live.getByRole('button', { name: previewStaleRfq }));
+    const impact = screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+    expect(impact).toHaveFocus();
+    expect(within(impact).getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+    expect(live.queryByRole('button')).toBeNull();
+    expect(checkedModules()).toEqual(['سفارش مستقیم قطعات', 'مدیریت موجودی انبار']);
+    expect(getPlan()).toBeNull();
+    expectReadOnlyFile();
+    fireEvent.click(within(impact).getByRole('button', { name: 'انصراف' }));
+    expect(staleDraft()).toHaveFocus();
+    expect(download()).toBe(before);
+    expect(screen.getByRole('button', { name: undoSingleAddition })).toBeEnabled();
+
+    fireEvent.click(live.getByRole('button', { name: previewStaleRfq }));
+    fireEvent.click(within(impact).getByRole('button', { name: confirmAddition }));
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      source,
+      modules: ['inventory', 'parts', 'procurement', 'rfq'],
+    });
+    expect(live.getByRole('button')).toHaveAccessibleName('افزودن «بیمه» به پیش‌نویس');
+    expect(live.queryByRole('listitem')).toBeNull();
+    expectReadOnlyFile();
+    expectNoCorrection();
+    expect(container.innerHTML).not.toContain(plan.source);
+    expect(container.innerHTML).not.toContain('private-file-name');
+    fireEvent.click(within(impact).getByRole('button', { name: undoAddition }));
+    expect(download()).toBe(before);
+    expect(live.getByRole('button', { name: previewStaleRfq })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: undoSingleAddition })).toBeNull();
+  });
+});
+
+it('adds an RFQ directly when the draft already satisfies it and undoes only that choice', async () => {
+  boot(['procurement']);
+  pick(file(incomplete));
+  const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+  const addRfq = 'افزودن «استعلام محرمانهٔ قیمت» به پیش‌نویس';
+  fireEvent.click(live.getByRole('button', { name: addRfq }));
+  expect(checkedModules()).toEqual(['تجمیع تقاضاها', 'استعلام محرمانهٔ قیمت']);
+  expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+  expect(live.queryByRole('button')).toBeNull();
+  expectReadOnlyFile();
+  fireEvent.click(screen.getByRole('button', { name: undoSingleAddition }));
+  expect(checkedModules()).toEqual(['تجمیع تقاضاها']);
+  expect(getPlan()).toBeNull();
+  expect(live.getByRole('button', { name: addRfq })).toBeEnabled();
+});
+
+it('drops a pending transitive addition when the operator discards the stale comparison', async () => {
+  openTransitivePlanner();
+  pick(file(JSON.stringify({ ...plan, source: evidence.targetDigest, modules: ['rfq'] })));
+  const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+  fireEvent.click(live.getByRole('button', { name: 'پیش‌نمایش افزودن «اول» به پیش‌نویس' }));
+  const impact = within(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' }));
+  expect(impact.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    'پایه برای میانی',
+    'میانی برای اول',
+  ]);
+  fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+  expect(picker()).toHaveFocus();
+  expectNoStaleNavigation();
+  expect(impact.queryByRole('button', { name: confirmAddition })).toBeNull();
+  expect(checkedModules()).toEqual(['مستقل']);
+  expect(getPlan()).toBeNull();
 });
 
 it('tracks manual edits against a late stale file and exports only a complete current draft', async () => {
@@ -2770,6 +2854,22 @@ it('blocks unavailable transitive dependencies only while retaining the dependen
   expect(download()).toBe(JSON.stringify({ ...plan, modules: ['parts', 'return-shipments'] }));
   fireEvent.click(screen.getByRole('button', { name: undoName }));
   expect(checkedModules()).toEqual(['بیمه', 'وابسته', 'مجزا']);
+  expect(getPlan()).toBeNull();
+});
+
+it('blocks even independent stale choices when a different file chain is incomplete', async () => {
+  openIncompleteCatalog();
+  pick(
+    file(
+      JSON.stringify({ ...plan, source: evidence.targetDigest, modules: ['inventory', 'parts'] }),
+    ),
+  );
+  const warning = await fileReview().findByRole('alert');
+  expect(warning).toHaveTextContent('در فهرست ماژول‌ها موجود نیست');
+  expect(staleDraft()).toHaveTextContent('سفارش مستقیم قطعات');
+  expect(within(staleDraft()).queryByRole('button')).toBeNull();
+  expectReadOnlyFile();
+  expect(checkedModules()).toEqual(['بیمه']);
   expect(getPlan()).toBeNull();
 });
 
