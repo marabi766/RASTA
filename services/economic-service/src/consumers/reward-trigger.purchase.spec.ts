@@ -121,8 +121,8 @@ function fixture(directory: string, facts = missedAwards()) {
 }
 
 // Supply the owner query's evidence independently of the journal's compensation.
-function reversalLookup(query: jest.Mock, grant: { id: string; ruleId: string; points: number }) {
-  const applied = {
+function receiptEvidence(grant: { id: string; ruleId: string; points: number }) {
+  return {
     organizationId,
     userId: purchase.userId,
     reversalId,
@@ -135,6 +135,10 @@ function reversalLookup(query: jest.Mock, grant: { id: string; ruleId: string; p
     points: grant.points,
     compensationPoints: null,
   };
+}
+
+function reversalLookup(query: jest.Mock, grant: { id: string; ruleId: string; points: number }) {
+  const applied = receiptEvidence(grant);
   return async function lookup(
     rewards: RewardService,
     overrides: Partial<typeof applied> = {},
@@ -695,6 +699,192 @@ describe('reward trigger local purchase delivery', () => {
       await expect(f.restart().consumer.handlePurchase(refund)).resolves.toBeUndefined();
       const saved = f.restored();
       expect(runWithContext(owner, () => saved.myStatement(orderId))).toEqual(offset);
+    }));
+
+  it.each(['refund', 'completion'])(
+    'reconciles a stale partial refund when the %s commits first across restarts',
+    (first) =>
+      runWithContext(system, async () => {
+        const partial = new Set([orderId]);
+        const eventId = '4'.repeat(26);
+        const finalId = `SRV_${eventId}`;
+        const finalRefund = {
+          ...refund,
+          eventId,
+          aggregateId: finalId,
+          payload: { ...refund.payload, reversalId: finalId },
+        };
+        const cases = [rows[0], { ...rows[0], reversalId: finalId }];
+        const f = fixture(directory, missedAwards(partial, cases));
+        const initial = f.withStatements();
+        await initial.consumer.handlePurchase(completed);
+        await initial.consumer.stop();
+        const grant = f.restored().checkpoint(purchase)?.grants[0];
+        if (!grant) throw new Error('Missing frozen purchase grant');
+        const opening = initial.store.readPurchases(organizationId);
+        await expect(f.restart().consumer.handlePurchase(refund)).rejects.toMatchObject(
+          uncommitted,
+        );
+        const stale = f.facts.purchaseFixture.readReversal(purchase);
+        expect(stale?.status).toBe('PARTIALLY_REVERSED');
+        jest.spyOn(f.facts.purchaseFixture, 'readReversal').mockReturnValue(stale);
+        await expect(f.restart().consumer.handlePurchase(completed)).rejects.toMatchObject(
+          uncommitted,
+        );
+        expect(initial.store.readPurchases(organizationId)).toBe(opening);
+        runWithContext(owner, () => {
+          expect(initial.rewards.myPurchaseStatement(orderId)).toStrictEqual(credited);
+          expect(initial.rewards.myPurchaseCompensationReceipt(orderId)).toBeNull();
+        });
+
+        // Both workers start from the credit. Only the aggregate now shows full coverage.
+        partial.clear();
+        const refundFirst = first === 'refund';
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        if (refundFirst) {
+          f.resolveSettlement.mockImplementationOnce(async (...args) => {
+            const source = await f.facts.purchaseFixture.resolveSettlement(...args);
+            await held;
+            return source;
+          });
+        } else {
+          f.facts.query.mockImplementationOnce(async () => {
+            await held;
+            return [{ orderId, settlementId, reversalId: finalId, status: 'APPLIED' }];
+          });
+        }
+        const staleWorker = f.restart();
+        const staleWrite = jest.spyOn(staleWorker.store, 'savePurchase');
+        const delayed = staleWorker.consumer.handlePurchase(refundFirst ? completed : finalRefund);
+        const winner = f.restart().consumer.handlePurchase(refundFirst ? finalRefund : completed);
+        await Promise.all([
+          expect(winner.finally(release)).resolves.toBe(refundFirst ? undefined : 'SKIPPED'),
+          expect(delayed).rejects.toMatchObject(uncommitted),
+        ]);
+        expect(staleWrite).toHaveBeenCalledTimes(1);
+        expect(staleWrite).toHaveReturnedWith(false);
+        const committed = initial.store.readPurchases(organizationId);
+        expect(committed).not.toBe(opening);
+        const retry = f.withStatements();
+        const save = jest.spyOn(retry.store, 'savePurchase');
+        for (const signal of [completed, finalRefund, refund]) {
+          await expect(retry.consumer.handlePurchase(signal)).resolves.toBe('SKIPPED');
+        }
+        expect(save).not.toHaveBeenCalled();
+        expect(f.readFixture).toHaveBeenCalledTimes(1);
+        expect(initial.store.readPurchases(organizationId)).toBe(committed);
+        expect(f.restored().checkpointTenant({ organizationId })?.postings).toMatchObject([
+          { purchase, grants: [grant], offsets: [{ grantId: grant.id, points: String(-points) }] },
+        ]);
+
+        const other = rows[1].purchase.orderId;
+        const applied = receiptEvidence(grant);
+        await runWithContext(owner, async () => {
+          const receipt = initial.rewards.myPurchaseCompensationReceipt(orderId);
+          expect(receipt).toMatchObject({ ...offset, status: 'COMPENSATED' });
+          for (const rewards of [initial.rewards, retry.rewards]) {
+            expect(rewards.myPurchaseStatement(orderId)).toStrictEqual(offset);
+            expect(rewards.myPurchaseStatements([other, orderId])).toStrictEqual([
+              { orderId: other, statement: null },
+              { orderId, statement: offset },
+            ]);
+            expect(rewards.myPurchaseCompensationReceipts([orderId, other])).toStrictEqual([
+              { orderId, receipt },
+              { orderId: other, receipt: null },
+            ]);
+            f.facts.query
+              .mockResolvedValueOnce([{ ...applied, reversalId: finalId }])
+              .mockResolvedValueOnce([applied]);
+            await expect(
+              rewards.myPurchaseCompensationReceiptsByReversal([finalId, reversalId]),
+            ).resolves.toStrictEqual([{ receipt }, { receipt }]);
+          }
+        });
+      }),
+  );
+
+  it('keeps a posted order isolated from foreign, disabled and inconsistent replays', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const initial = f.withStatements();
+      await initial.consumer.handlePurchase(completed);
+      const opening = initial.store.readPurchases(organizationId);
+      const disabled = f.restart({
+        ...fixtureEnv,
+        RASTA_PROVINCE_PROFILE: { ...fixtureEnv.RASTA_PROVINCE_PROFILE, modules: ['parts'] },
+      });
+      const foreign = f.restart();
+      for (const signal of [completed, refund]) {
+        await runWithContext({ ...system, organizationId: otherTenant }, async () => {
+          await expect(foreign.consumer.handlePurchase(signal)).rejects.toMatchObject(unconfirmed);
+        });
+        await expect(disabled.consumer.handlePurchase(signal)).rejects.toMatchObject(uncommitted);
+      }
+      expect(f.resolveSettlement).toHaveBeenCalledTimes(1);
+      const partial = {
+        ...purchase,
+        status: 'PARTIALLY_REVERSED',
+        cases: ['APPLIED'],
+        fullyReversed: false,
+      } as const;
+      const clearance = jest.spyOn(f.facts.purchaseFixture, 'readReversal');
+      for (const invalid of [
+        { ...partial, userId: otherUser },
+        { ...partial, organizationId: otherTenant },
+        { ...partial, cases: [] },
+        { ...partial, fullyReversed: true },
+      ]) {
+        clearance.mockReturnValueOnce(invalid);
+        await expect(f.restart().consumer.handlePurchase(completed)).rejects.toMatchObject(
+          unconfirmed,
+        );
+      }
+      expect(f.facts.query).not.toHaveBeenCalled();
+      expect(f.readFixture).toHaveBeenCalledTimes(1);
+      expect(initial.store.readPurchases(organizationId)).toBe(opening);
+      runWithContext({ ...owner, userId: otherUser }, () => {
+        expect(initial.rewards.myPurchaseStatements([orderId])).toStrictEqual([
+          { orderId, statement: null },
+        ]);
+      });
+      runWithContext({ ...owner, organizationId: otherTenant }, () => {
+        expect(() => initial.rewards.myPurchaseStatements([orderId])).toThrow(forbidden);
+      });
+      runWithContext(owner, () => {
+        expect(() => disabled.rewards.myPurchaseStatements([orderId])).toThrow(forbidden);
+        expect(initial.rewards.myPurchaseStatement(orderId)).toStrictEqual(credited);
+      });
+    }));
+
+  it('rechecks a durable offset when a restarted worker still sees a settled purchase', () =>
+    runWithContext(system, async () => {
+      const f = fixture(directory);
+      const clear = f.facts.purchaseFixture.readReversal(purchase);
+      const initial = f.withStatements();
+      await initial.consumer.handlePurchase(completed);
+      f.restored();
+      await f.restart().consumer.handlePurchase(refund);
+      const committed = initial.store.readPurchases(organizationId);
+      jest.spyOn(f.facts.purchaseFixture, 'readReversal').mockReturnValue(clear);
+      const replay = () => f.restart().consumer.handlePurchase(completed);
+      f.facts.query.mockRejectedValueOnce(new Error(privateValue));
+      await expect(replay()).rejects.toMatchObject({ code: ERROR_CODES.UPSTREAM_UNAVAILABLE });
+      f.facts.query
+        .mockResolvedValueOnce([{ reversalId, grossMinor: 100n }])
+        .mockResolvedValueOnce([
+          { orderId, settlementId: rows[1].purchase.settlementId, reversalId, status: 'APPLIED' },
+        ]);
+      await expect(replay()).rejects.toMatchObject(unconfirmed);
+      expect(initial.store.readPurchases(organizationId)).toBe(committed);
+      await expect(replay()).resolves.toBe('SKIPPED');
+      expect(f.readFixture).toHaveBeenCalledTimes(1);
+      expect(initial.store.readPurchases(organizationId)).toBe(committed);
+      expect(
+        runWithContext(owner, () => initial.rewards.myPurchaseStatement(orderId)),
+      ).toStrictEqual(offset);
     }));
 
   it('saves an offset discovered on late completion after a failed refund write', () =>
