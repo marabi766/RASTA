@@ -392,16 +392,12 @@ describe('semantic deduplication against PostgreSQL', () => {
     current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
     const prompt = orderFulfilled(buyer, supplier);
     const outcome = make(prompt);
+    const latePrompt = { ...prompt, eventId: ulid() };
     for (const event of first ? [outcome, prompt] : [prompt, outcome]) {
       await deliver(current, event, SOURCE_TOPICS.marketplace);
       await current.worker.tick();
     }
-    for (const replay of [
-      prompt,
-      outcome,
-      { ...prompt, eventId: ulid() },
-      { ...outcome, eventId: ulid() },
-    ]) {
+    for (const replay of [prompt, outcome, latePrompt, { ...outcome, eventId: ulid() }]) {
       await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
         'SKIPPED',
       );
@@ -415,7 +411,33 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     const sellerRows = await rowsFor(w.prisma, supplier);
     const expected = first ? [key + '-supplier'] : [key + '-supplier', 'order.fulfilled-supplier'];
-    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey).sort()).toEqual(expected.sort());
+    // ADR-054: a stale stream position is audited before semantic deduplication.
+    // The same event ID is ignored. A new, stale ID creates no delivery.
+    const stale = sellerRows.intents.filter((intent) => intent.status === 'DISCARDED');
+    const currentRows = sellerRows.intents.filter((intent) => intent.status !== 'DISCARDED');
+    const staleEvents = first ? [prompt, latePrompt] : [latePrompt];
+    expect(stale.map(({ sourceEventId }) => sourceEventId).sort()).toEqual(
+      staleEvents.map(({ eventId }) => eventId + ':order.fulfilled-supplier').sort(),
+    );
+    for (const entry of stale) {
+      expect(entry).toMatchObject({
+        organizationId: supplier,
+        subjectId: prompt.aggregateId,
+        ruleKey: 'order.fulfilled-supplier',
+        sourceStreamSeq: 1n,
+        terminalReason: 'STALE_STREAM_SEQ',
+      });
+    }
+    expect(currentRows.map(({ ruleKey }) => ruleKey).sort()).toEqual(expected.sort());
+    expect(sellerRows.dedupe).toHaveLength(expected.length);
+    expect(sellerRows.deliveries).toHaveLength(expected.length);
+    for (const delivery of sellerRows.deliveries) {
+      expect(delivery).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'PREFERENCE_OPT_OUT',
+        attemptCount: 0,
+      });
+    }
     expect(sellerRows.inApp).toHaveLength(0);
     const inbox = new InAppRepository(
       w.prisma,
