@@ -6,7 +6,12 @@ import { createContext, useContext, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
-import { type PurchaseDetailsActionResult, submitPurchaseDetails } from './actions';
+import {
+  type PurchaseDetailsActionResult,
+  type PurchaseReceiptActionResult,
+  submitPurchaseDetails,
+  submitPurchaseReceipt,
+} from './actions';
 import { GrantFacts } from './GrantFacts';
 import { points } from './PurchasePointsOverview';
 
@@ -28,11 +33,97 @@ const errors = {
   unavailable: 'جزئیات پاداش‌ها در دسترس نیست. دوباره تلاش کنید.',
 };
 
-function requiresReload(result: View['result']): boolean {
+function requiresReload(result: View['result'] | PurchaseReceiptActionResult): boolean {
   return (
     result?.kind === 'invalid' ||
     result?.kind === 'forbidden' ||
     (result?.kind === 'REFUSED' && result.reason !== 'SESSION_UNAVAILABLE')
+  );
+}
+
+type ReceiptView = {
+  handle: string;
+  result?: PurchaseReceiptActionResult | { kind: 'loading' };
+};
+
+const receiptMessages = {
+  loading: 'در حال بررسی رسید کسر امتیاز…',
+  missing: 'برای این خرید رسید تأییدشده‌ای پیدا نشد. کمی بعد دوباره بررسی کنید.',
+  unavailable: 'تطبیق رسید با ریز پاداش‌های این خرید ممکن نشد. دوباره تلاش کنید.',
+  invalid: 'مهلت بررسی یا اعتبار درخواست پایان یافته است. ریز پاداش‌ها را دوباره بگیرید.',
+  forbidden: 'دسترسی به رسید این خرید تأیید نشد. صفحه را دوباره باز کنید.',
+};
+
+export function PurchaseCompensationReceipt({
+  reference,
+  children,
+}: {
+  reference: string;
+  children: React.ReactNode;
+}): React.JSX.Element {
+  const [view, setView] = useState<ReceiptView>({ handle: reference });
+  const { handle, result } = view;
+  const blocked = requiresReload(result);
+  const loading = result?.kind === 'loading';
+
+  async function check(source: HTMLFormElement): Promise<void> {
+    if (blocked || loading) return;
+    const lookup = new FormData(source);
+    const form = new FormData();
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD])
+      for (const value of lookup.getAll(field)) form.append(field, value);
+    form.set('receiptHandle', handle);
+    const request: ReceiptView = { handle, result: { kind: 'loading' } };
+    setView(request);
+    let response: PurchaseReceiptActionResult;
+    try {
+      response = await submitPurchaseReceipt(form);
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    setView((current) =>
+      current === request
+        ? { handle: response.kind === 'confirmed' ? response.recheckRef : handle, result: response }
+        : current,
+    );
+  }
+
+  return (
+    <section aria-label="بررسی رسید کسر امتیاز خرید" className="space-y-3">
+      {!blocked && children}
+      {result?.kind === 'confirmed' ? (
+        <div role="status" className="space-y-1 rounded-md border border-border p-3">
+          <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
+          <p>جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.</p>
+          <p className="text-sm">
+            شناسهٔ رسید{' '}
+            <bdi dir="ltr" className="select-all break-all font-mono">
+              {result.receiptRef}
+            </bdi>
+          </p>
+        </div>
+      ) : result ? (
+        <p role={loading || result.kind === 'missing' ? 'status' : 'alert'}>
+          {result.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[result.reason]
+            : receiptMessages[result.kind]}
+        </p>
+      ) : null}
+      {!blocked && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={loading}
+          onClick={(event) => {
+            const form = event.currentTarget.form;
+            if (form) void check(form);
+          }}
+        >
+          {result ? 'بررسی دوبارهٔ رسید کسر امتیاز' : 'مشاهدهٔ رسید کسر امتیاز'}
+        </Button>
+      )}
+    </section>
   );
 }
 

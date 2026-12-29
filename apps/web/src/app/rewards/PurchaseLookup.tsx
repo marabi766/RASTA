@@ -14,6 +14,7 @@ import type {
 import { Button } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { findPurchasePoints } from './actions';
+import { PurchaseCompensationReceipt } from './PurchaseGrantDetails';
 
 const messages = {
   invalid: 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
@@ -130,7 +131,7 @@ function PurchaseStatement({ result, previous }: Statement): React.JSX.Element |
   if (result.kind !== 'found')
     return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{messages[result.kind]}</p>;
   const previousLines = new Map(previous?.lines?.map((line) => [line.lineRef, line]));
-  return (
+  const details = (
     <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
       <h3 className="font-bold">صورت‌حساب امتیاز آزمایشی این سفارش</h3>
       <p className="text-sm">
@@ -140,6 +141,11 @@ function PurchaseStatement({ result, previous }: Statement): React.JSX.Element |
         <p className="font-bold">{comparison(previous.totals, result.totals)}</p>
       )}
       <PointTotals totals={result.totals} />
+      {!result.lines && result.totals.netPoints === '0' && (
+        <p className="text-sm">
+          برای بررسی رسید کسر امتیاز، «ریز پاداش‌های آزمایشی» را انتخاب کنید.
+        </p>
+      )}
       {result.lines && (
         <ol aria-label="ریز پاداش‌ها به ترتیب ثبت" className="divide-y divide-border">
           {result.lines.map((line, index) => {
@@ -155,6 +161,12 @@ function PurchaseStatement({ result, previous }: Statement): React.JSX.Element |
         </ol>
       )}
     </div>
+  );
+  if (!result.lines || !result.receiptHandle) return details;
+  return (
+    <PurchaseCompensationReceipt key={result.receiptHandle} reference={result.receiptHandle}>
+      {details}
+    </PurchaseCompensationReceipt>
   );
 }
 

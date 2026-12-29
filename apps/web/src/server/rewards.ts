@@ -1392,9 +1392,8 @@ const statementTotals = z
     return BigInt(originalPoints) + BigInt(compensationPoints) === BigInt(netPoints);
   });
 
-const purchaseStatementLine = statementTotals.safeExtend({
-  lineRef: z.string().regex(/^[a-f0-9]{64}$/),
-});
+const purchaseEvidenceRef = z.string().regex(/^[a-f0-9]{64}$/);
+const purchaseStatementLine = statementTotals.safeExtend({ lineRef: purchaseEvidenceRef });
 
 const purchaseBreakdown = statementTotals
   .safeExtend({ lines: z.array(purchaseStatementLine).min(1) })
@@ -1404,8 +1403,27 @@ const purchaseBreakdown = statementTotals
       (field) =>
         lines.reduce((sum, line) => sum + BigInt(line[field]), 0n) === BigInt(totals[field]),
     ),
-  )
-  .transform(({ lines, ...totals }) => ({ totals, lines }));
+  );
+
+const compensatedPurchase = {
+  status: z.literal('COMPENSATED'),
+  receiptRef: purchaseEvidenceRef,
+  netPoints: z.literal('0'),
+};
+// Nonnegative line balances must each be zero when their validated sum is zero.
+const purchaseReceipt = purchaseBreakdown.safeExtend(compensatedPurchase);
+const confirmedOutcome = statementTotals.safeExtend({
+  ...compensatedPurchase,
+  eligible: z.literal(true),
+  grantCount: positiveCount,
+});
+
+function purchaseLineDigest(lines: z.infer<typeof purchaseStatementLine>[]): string {
+  // Match by grant even when the response order changes or two awards are equal.
+  const entries = lines.map(({ lineRef, originalPoints }) => [lineRef, originalPoints] as const);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
 
 const purchaseStatementReads = {
   statement: {
@@ -1414,7 +1432,7 @@ const purchaseStatementReads = {
   },
   breakdown: {
     path: '/v1/rewards/me/purchase/breakdown',
-    schema: purchaseBreakdown,
+    schema: purchaseBreakdown.transform(({ lines, ...totals }) => ({ totals, lines })),
   },
 } as const;
 
@@ -1422,8 +1440,15 @@ export type PurchaseStatementIntent = keyof typeof purchaseStatementReads;
 type StatementTotals = z.infer<typeof statementTotals>;
 export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 export type PurchaseStatementResult =
-  | { kind: 'found'; totals: StatementTotals; lines?: z.infer<typeof purchaseStatementLine>[] }
+  | {
+      kind: 'found';
+      totals: StatementTotals;
+      lines?: z.infer<typeof purchaseStatementLine>[];
+      receiptHandle?: string;
+    }
   | HistoryReadFailure;
+export type PurchaseReceiptResult =
+  { kind: 'confirmed'; receiptRef: string; recheckRef: string } | HistoryReadFailure;
 
 function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   const owner = rewardOwner(session);
@@ -1432,12 +1457,15 @@ function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwn
   return owner;
 }
 
-export function purchaseStatementsEnabled(session: WebSession): boolean {
+function purchaseStatementOwner(session: WebSession): ReturnType<typeof personalPurchaseOwner> {
   // Only a deployment with PurchasePostingSimulation registered may opt in.
-  return (
-    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE === 'true' &&
-    personalPurchaseOwner(session) !== null
-  );
+  return process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE === 'true'
+    ? personalPurchaseOwner(session)
+    : null;
+}
+
+export function purchaseStatementsEnabled(session: WebSession): boolean {
+  return purchaseStatementOwner(session) !== null;
 }
 
 export function purchaseReversalLookupEnabled(session: WebSession): boolean {
@@ -1507,6 +1535,14 @@ const purchaseDetailTarget = z.strictObject({
   grantedAt: utcInstant,
 });
 const purchaseDetailLinks = refundLinks('reward-personal-purchase-details', purchaseDetailTarget);
+const purchaseReceiptLinks = refundLinks(
+  'reward-personal-purchase-compensation-receipt',
+  z.strictObject({
+    orderId: purchaseOrderId,
+    lineDigest: purchaseEvidenceRef,
+    receiptRef: purchaseEvidenceRef.optional(),
+  }),
+);
 
 const evaluationItem = z.union([
   z.strictObject({ grantId: grantCursor, reversal: purchaseReversal.optional() }),
@@ -2161,7 +2197,8 @@ export async function lookupPurchaseStatement(
   orderId: unknown,
   intent: PurchaseStatementIntent = 'statement',
 ): Promise<PurchaseStatementResult> {
-  if (!purchaseStatementsEnabled(session)) return { kind: 'forbidden' };
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
   const parsed = purchaseOrderId.safeParse(orderId);
   if (!parsed.success) return { kind: 'invalid' };
   const read = purchaseStatementReads[intent];
@@ -2182,7 +2219,71 @@ export async function lookupPurchaseStatement(
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
-  return reply.data.statement ? { kind: 'found', ...reply.data.statement } : { kind: 'missing' };
+  const statement = reply.data.statement;
+  if (!statement) return { kind: 'missing' };
+  const result: PurchaseStatementResult = { kind: 'found', ...statement };
+  if (!result.lines || result.totals.netPoints !== '0') return result;
+  const receiptHandle = purchaseReceiptLinks.issue(session, owner.userId.value, {
+    orderId: parsed.data,
+    lineDigest: purchaseLineDigest(result.lines),
+  });
+  return { ...result, receiptHandle };
+}
+
+export async function readPurchaseReceipt(
+  session: WebSession,
+  reference: string,
+): Promise<PurchaseReceiptResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const link = purchaseReceiptLinks.read(session, owner.userId, reference);
+  if (!link) return { kind: 'invalid' };
+  const { target } = link;
+  const read = {
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { orderId: target.orderId },
+    mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز انجام نشد.' },
+  } as const;
+  const reply = await writeThroughGateway(session, {
+    ...read,
+    path: '/v1/rewards/me/purchase/compensation-receipt',
+    schema: z.strictObject({ source: z.literal('FIXTURE'), receipt: purchaseReceipt.nullable() }),
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  if (!reply.data.receipt) return { kind: 'missing' };
+  const { lines, ...receipt } = reply.data.receipt;
+  if (
+    purchaseLineDigest(lines) !== target.lineDigest ||
+    (target.receiptRef && target.receiptRef !== receipt.receiptRef)
+  )
+    return { kind: 'unavailable' };
+
+  // A matching breakdown alone cannot identify the confirmed settlement reversal.
+  const outcome = await writeThroughGateway(session, {
+    ...read,
+    path: '/v1/rewards/me/purchase/outcome',
+    schema: z.strictObject({ source: z.literal('FIXTURE'), outcome: confirmedOutcome.nullable() }),
+  });
+  if (personalReadDenied(outcome)) return { kind: 'forbidden' };
+  if (
+    outcome.kind !== 'CREATED' ||
+    !isDeepStrictEqual(outcome.data.outcome, {
+      ...receipt,
+      eligible: true,
+      grantCount: lines.length,
+    })
+  )
+    return { kind: 'unavailable' };
+  return {
+    kind: 'confirmed',
+    receiptRef: receipt.receiptRef,
+    recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
+      ...target,
+      receiptRef: receipt.receiptRef,
+    }),
+  };
 }
 
 const historySortDir = 'desc';
