@@ -90,6 +90,7 @@ function screen(
       qualified(id),
     ]),
   ),
+  supplierScope?: OffersScreenProps['supplierScope'],
 ) {
   return render(
     <OffersScreen
@@ -98,6 +99,7 @@ function screen(
       product={product}
       offers={offers}
       suppliers={suppliers}
+      supplierScope={supplierScope}
       productId="PRD_1"
       sort="PRICE_ASC"
       ordering={ordering ?? undefined}
@@ -271,6 +273,10 @@ describe('the order section', () => {
       expect(checkout.getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual(
         ['', 'OFR_2'],
       );
+      fireEvent.change(checkout.getByRole('combobox'), { target: { value: 'OFR_2' } });
+      expect(checkout.getByRole('button')).toBeEnabled();
+      expect(checkout.queryByRole('link', { name: 'بررسی تأمین‌کننده' })).toBeNull();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
     } finally {
       env.restore();
     }
@@ -582,6 +588,28 @@ describe('the order section', () => {
     }
   });
 
+  function reviewableScreen(...items: Offer[]) {
+    return screen(page(...items), ORDERING, { kind: 'OK', data: PRODUCT }, 'SIMULATED', undefined, {
+      kind: 'PLATFORM',
+    });
+  }
+
+  it('removes the supplier shortcut when restored controls no longer match the selected offer', () => {
+    const { getByRole } = reviewableScreen(first);
+    const form = getByRole('form', { name: 'ثبت سفارش' });
+    const checkout = within(form);
+    const select = checkout.getByRole('combobox') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: first.id } });
+    fireEvent.change(checkout.getByRole('textbox'), { target: { value: '3' } });
+    const name = 'بررسی تأمین‌کننده';
+    expect(checkout.getByRole('link', { name })).toBeVisible();
+    select.value = '';
+    fireEvent.submit(form);
+    expect(select).toBeDisabled();
+    expect(checkout.queryByRole('link', { name })).toBeNull();
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  });
+
   it('removes a withdrawn row from selection and allows another without resending', async () => {
     const submit = jest.mocked(submitPlaceOrder);
     try {
@@ -591,18 +619,28 @@ describe('the order section', () => {
         values: { offerId: first.id, quantity: '3', offerStamp: ORDERING.stampOffer(first) },
       });
       const other = { ...first, id: 'OFR_2', leadTimeDays: 2 };
-      const { getByRole, findByText, queryByRole } = screen(page(first, other));
+      const { getByRole, findByText, queryByRole } = reviewableScreen(first, other);
+      const name = 'بررسی تأمین‌کننده';
       fireEvent.click(getByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ }));
       fireEvent.change(within(getByRole('form', { name: 'ثبت سفارش' })).getByRole('textbox'), {
         target: { value: '3' },
       });
+      expect(getByRole('link', { name })).toHaveAttribute(
+        'href',
+        expect.stringContaining('fromOffer=' + first.id),
+      );
       fireEvent.click(getByRole('button', { name: 'ثبت سفارش' }));
       expect(await findByText(/این پیشنهاد در دسترس نیست؛/)).toBeVisible();
+      expect(queryByRole('link', { name })).toBeNull();
       expect(queryByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ })).toBeNull();
       expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
       fireEvent.click(getByRole('button', { name: /انتخاب پیشنهاد.*۲ روزه/ }));
       const form = within(getByRole('form', { name: 'ثبت سفارش' }));
       expect(form.getByRole('combobox')).toHaveValue(other.id);
+      expect(form.getByRole('link', { name })).toHaveAttribute(
+        'href',
+        expect.stringContaining('fromOffer=' + other.id),
+      );
       expect(form.getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
       expect(submit).toHaveBeenCalledTimes(1);
     } finally {

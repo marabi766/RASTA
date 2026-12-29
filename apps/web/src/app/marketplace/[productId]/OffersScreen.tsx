@@ -4,7 +4,6 @@ import {
   reviewedOfferTarget,
   supplierComparison,
   supplierRecordHref,
-  type SupplierComparison,
   type SupplierRecordScope,
 } from '@/app/suppliers/supplier-record-link';
 import {
@@ -27,6 +26,7 @@ import {
   OFFER_SUPPLIER_NAME_UNKNOWN,
   offerSupplierStanding,
   offerSupplierStateLabel,
+  type OfferSupplierStanding,
   type OfferSupplierState,
 } from '@/lib/offer-supplier-standing';
 import { formatMoney, toPersianDigits } from '@/lib/format';
@@ -44,6 +44,7 @@ import {
   type PlaceOrderFormProps,
   SortQuantity,
   SupplierComparisonLink,
+  type SupplierReview,
 } from './PlaceOrderForm';
 import {
   hasPermittedQuantity,
@@ -170,24 +171,24 @@ function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean 
   );
 }
 
+interface ComparisonRow {
+  readonly offer: Offer;
+  readonly standing: OfferSupplierStanding;
+  readonly rowId?: string;
+  readonly reviewTarget?: string;
+  readonly review?: SupplierReview;
+}
+
 function OfferRows({
-  context,
-  comparison,
-  offers,
+  rows,
   orderable,
   productKind,
-  suppliers,
-  supplierScope,
 }: {
-  context: string;
-  comparison?: SupplierComparison;
-  offers: OffersPage;
-  orderable: ReadonlySet<Offer>;
+  rows: readonly ComparisonRow[];
+  orderable: ReadonlySet<ComparisonRow>;
   productKind: Product['kind'];
-  suppliers: ReadonlyMap<string, SupplierSummary>;
-  supplierScope?: SupplierRecordScope;
 }) {
-  if (offers.items.length === 0) {
+  if (rows.length === 0) {
     return (
       <EmptyState
         title="هیچ پیشنهادی منتشر نشده"
@@ -223,18 +224,8 @@ function OfferRows({
           </tr>
         </thead>
         <tbody>
-          {offers.items.map((offer) => {
-            const supplier = suppliers.get(offer.supplierOrganizationId);
-            const standing = offerSupplierStanding(offer.supplierOrganizationId, supplier);
-            // Standing withholds the name for a mismatched organization. A plain anchor
-            // requests the private detail only on navigation, under the current session.
-            const supplierHref =
-              standing.name && supplier ? supplierRecordHref(supplierScope, supplier) : null;
-            const rowId = offerRowId(offer.id);
-            const reviewTarget =
-              supplierHref && supplier && comparison && rowId
-                ? reviewedOfferTarget(context, supplier, comparison.fromProduct, offer.id)
-                : undefined;
+          {rows.map((row) => {
+            const { offer, standing, rowId, reviewTarget, review } = row;
             // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
             const state =
               productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
@@ -254,18 +245,8 @@ function OfferRows({
                     پیشنهاد مورد نظر
                   </span>
                   <IsolatedText className="wrap-anywhere">
-                    {supplierHref ? (
-                      <SupplierComparisonLink
-                        href={supplierHref}
-                        context={context}
-                        comparison={
-                          comparison && reviewTarget
-                            ? { ...comparison, fromOffer: offer.id }
-                            : comparison
-                        }
-                      >
-                        {standing.name}
-                      </SupplierComparisonLink>
+                    {review ? (
+                      <SupplierComparisonLink {...review}>{standing.name}</SupplierComparisonLink>
                     ) : (
                       (standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN)
                     )}
@@ -276,7 +257,7 @@ function OfferRows({
                 </td>
                 <td className="p-3">
                   {formatMoney(offer.unitPriceMinor)}
-                  {orderable.has(offer) && (
+                  {orderable.has(row) && (
                     <OfferEstimate offerId={offer.id} version={offer.version} />
                   )}
                 </td>
@@ -306,7 +287,7 @@ function OfferRows({
                   {productKind === 'GOOD' && !confirmedForOrder(offer, state) && (
                     <div className="text-xs text-content-muted">فقط برای مقایسه</div>
                   )}
-                  {orderable.has(offer) && (
+                  {orderable.has(row) && (
                     <ChooseOffer
                       offerId={offer.id}
                       version={offer.version}
@@ -331,13 +312,11 @@ function OrderSection({
   productId,
   demoMode,
   product,
-  suppliers,
 }: {
   context: string;
   reviewParams: PlaceOrderFormProps['reviewParams'];
   product: Product;
-  suppliers: ReadonlyMap<string, SupplierSummary>;
-  orderable: readonly Offer[];
+  orderable: readonly ComparisonRow[];
   ordering: NonNullable<OffersScreenProps['ordering']>;
   productId: string;
   demoMode: DemoMode;
@@ -362,19 +341,20 @@ function OrderSection({
       ) : (
         <PlaceOrderForm
           initialQuantity={ordering.initialQuantity}
-          offers={orderable}
+          offers={orderable.map(({ offer }) => offer)}
           product={{ name: product.name, sku: product.sku, unit: product.unit }}
           supplierNames={Object.fromEntries(
-            orderable.flatMap((offer) => {
-              const name = offerSupplierStanding(
-                offer.supplierOrganizationId,
-                suppliers.get(offer.supplierOrganizationId),
-              ).name;
-              return name ? [[offer.supplierOrganizationId, name]] : [];
-            }),
+            orderable.flatMap(({ offer, standing }) =>
+              standing.name ? [[offer.supplierOrganizationId, standing.name]] : [],
+            ),
+          )}
+          supplierReviews={Object.fromEntries(
+            orderable.flatMap(({ offer, review, reviewTarget }) =>
+              review && reviewTarget ? [[offer.id, review] as const] : [],
+            ),
           )}
           offerStamps={Object.fromEntries(
-            orderable.map((offer) => [offer.id, ordering.stampOffer(offer)]),
+            orderable.map(({ offer }) => [offer.id, ordering.stampOffer(offer)]),
           )}
           csrfToken={ordering.csrfToken}
           submissionId={ordering.mintSubmissionId()}
@@ -470,15 +450,36 @@ export function OffersScreen({
       </>
     );
   }
+  // Resolve scope and the return target once for both the table and the selected offer.
+  const origin = supplierComparison({ fromProduct: productId, ...comparison });
+  const rows: ComparisonRow[] =
+    product.kind === 'OK' && offers.kind === 'OK'
+      ? offers.data.items.map((offer) => {
+          const supplier = suppliers.get(offer.supplierOrganizationId);
+          const standing = offerSupplierStanding(offer.supplierOrganizationId, supplier);
+          // Standing withholds the name for a mismatched organization.
+          const href =
+            standing.name && supplier ? supplierRecordHref(supplierScope, supplier) : null;
+          const rowId = offerRowId(offer.id);
+          const reviewTarget =
+            href && supplier && origin && rowId
+              ? reviewedOfferTarget(context, supplier, origin.fromProduct, offer.id)
+              : undefined;
+          const review = href
+            ? {
+                href,
+                context,
+                comparison: origin && reviewTarget ? { ...origin, fromOffer: offer.id } : origin,
+              }
+            : undefined;
+          return { offer, standing, rowId, reviewTarget, review };
+        })
+      : [];
   // Service eligibility cannot be inferred by reloading a GOODS_SUPPLY approval.
   const unknownStanding =
     product.kind === 'OK' &&
     product.data.kind === 'GOOD' &&
-    offers.kind === 'OK' &&
-    offers.data.items.some(
-      ({ supplierOrganizationId: id }) =>
-        offerSupplierStanding(id, suppliers.get(id)).state === 'UNKNOWN',
-    );
+    rows.some(({ standing }) => standing.state === 'UNKNOWN');
   // Only expose row controls for the same offers the server will sign for checkout.
   const orderable =
     ordering &&
@@ -486,11 +487,11 @@ export function OffersScreen({
     product.data.kind === 'GOOD' &&
     demoMode === 'SIMULATED' &&
     offers.kind === 'OK'
-      ? offers.data.items.filter((offer) => {
-          const id = offer.supplierOrganizationId;
-          if (id === ordering.organizationId) return false;
-          return confirmedForOrder(offer, offerSupplierStanding(id, suppliers.get(id)).state);
-        })
+      ? rows.filter(
+          ({ offer, standing }) =>
+            offer.supplierOrganizationId !== ordering.organizationId &&
+            confirmedForOrder(offer, standing.state),
+        )
       : [];
   const title =
     product.kind === 'OK'
@@ -617,15 +618,7 @@ export function OffersScreen({
             <EmptyState title="پیشنهادی یافت نشد" description="این مسیر در بازار پاسخی نداشت." />
           ) : null}
           {offers.kind === 'OK' ? (
-            <OfferRows
-              context={context}
-              comparison={supplierComparison({ fromProduct: productId, ...comparison })}
-              offers={offers.data}
-              orderable={new Set(orderable)}
-              productKind={product.data.kind}
-              suppliers={suppliers}
-              supplierScope={supplierScope}
-            />
+            <OfferRows rows={rows} orderable={new Set(orderable)} productKind={product.data.kind} />
           ) : null}
         </Section>
       ) : null}
@@ -636,7 +629,6 @@ export function OffersScreen({
           reviewParams={reviewParams}
           orderable={orderable}
           product={product.data}
-          suppliers={suppliers}
           ordering={ordering}
           productId={productId}
           demoMode={demoMode}

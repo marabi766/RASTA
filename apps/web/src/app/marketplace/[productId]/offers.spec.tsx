@@ -815,6 +815,85 @@ describe('reading the offers page', () => {
     },
   );
 
+  it('reviews the selected supplier and returns to the same comparison without ordering', async () => {
+    const buyer = {
+      ...buyerSession(),
+      accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'UNION_ADMIN']),
+    };
+    const query = boundQuery(buyer, {
+      ...FILTERS,
+      cursor: CURSOR,
+      sort: 'PRICE_ASC',
+      offerSort: 'LEAD_TIME_ASC',
+      quantity: '3',
+    });
+    const rival = { ...CATALOGUE_OFFER, id: 'OFR_2', supplierOrganizationId: RIVAL.organizationId };
+    const snapshot = { offers: [CATALOGUE_OFFER, rival], suppliers: [SELLER, RIVAL] };
+    mockReads(undefined, snapshot);
+    const view = await readPage(buyer, PRODUCT.id, query);
+    const form = comparisonForm(view, 'ثبت سفارش');
+    const submit = jest.fn();
+    form.addEventListener('submit', submit);
+    const checkout = within(form);
+    const summary = within(checkout.getByRole('region', { name: 'خلاصهٔ سفارش' }));
+    const name = 'بررسی تأمین‌کننده';
+    expect(summary.queryByRole('link')).toBeNull();
+    fireEvent.change(checkout.getByRole('combobox'), { target: { value: rival.id } });
+    const first = navigationLink(summary, name);
+    expect(first.href).toBe(navigationLink(view, RIVAL.displayName).href);
+    expect(new URL(first.href).pathname).toBe(`/suppliers/${RIVAL.id}`);
+
+    const seller = navigationLink(view, SELLER.displayName);
+    const row = within(view.getByRole('row', { name: new RegExp(SELLER.displayName) }));
+    fireEvent.click(row.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    expect(checkout.getByRole('combobox')).toHaveValue(CATALOGUE_OFFER.id);
+    const quantity = checkout.getByRole('textbox');
+    fireEvent.change(quantity, { target: { value: '' } });
+    expect(new URL(navigationLink(summary, name).href).searchParams.has('quantity')).toBe(false);
+    fireEvent.change(quantity, { target: { value: '۰۰۴' } });
+    const selected = navigationLink(summary, name);
+    expect(selected.href).toBe(seller.href);
+    const destination = new URL(selected.href);
+    expect(destination.pathname).toBe(`/suppliers/${SELLER.id}`);
+    const comparison = { ...query, quantity: '4' };
+    expect(Object.fromEntries(destination.searchParams)).toEqual({
+      fromProduct: PRODUCT.id,
+      fromOffer: CATALOGUE_OFFER.id,
+      ...comparison,
+    });
+    const before = Array.from(new FormData(form));
+    selected.addEventListener('click', (event) => event.preventDefault(), { once: true });
+    fireEvent.click(selected);
+    expect(submit).not.toHaveBeenCalled();
+    expect(Array.from(new FormData(form))).toEqual(before);
+    const target = reviewHash(seller);
+    view.unmount();
+
+    jest.mocked(callGateway).mockResolvedValueOnce(SELLER_RECORD);
+    const detail = await readSupplier(buyer, destination);
+    const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها', target);
+    const url = new URL(back.href);
+    expect(url.pathname).toBe(`/marketplace/${PRODUCT.id}`);
+    const returned = Object.fromEntries(url.searchParams);
+    expect(returned).toEqual(comparison);
+    detail.unmount();
+
+    mockReads(undefined, snapshot);
+    const fresh = await readPage(buyer, PRODUCT.id, returned);
+    expectReviewedOffer(fresh, url, CATALOGUE_OFFER.id);
+    const reset = within(comparisonForm(fresh, 'ثبت سفارش'));
+    expect(reset.getByRole('textbox')).toHaveValue('4');
+    expect(reset.getByRole('combobox')).toHaveValue('');
+    expect(reset.queryByRole('link', { name })).toBeNull();
+    expect(reset.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    for (const [request] of jest.mocked(callGateway).mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(request).not.toHaveProperty('body');
+    }
+  });
+
   it('returns to the exact offer after a reorder with independent sorts and live quantity', async () => {
     const buyer = {
       ...buyerSession(),
@@ -865,8 +944,10 @@ describe('reading the offers page', () => {
     }
     fireEvent.change(quantity, { target: { value: '۰۰۴' } });
     fireEvent.click(within(rows[0]!).getByRole('button', { name: /انتخاب پیشنهاد/ }));
-    expect(within(view.getByRole('form', { name: 'ثبت سفارش' })).getByRole('combobox')).toHaveValue(
-      other.id,
+    const selection = within(comparisonForm(view, 'ثبت سفارش'));
+    expect(selection.getByRole('combobox')).toHaveValue(other.id);
+    expect(navigationLink(selection, 'بررسی تأمین‌کننده').href).toBe(
+      navigationLink(within(rows[0]!), SELLER.displayName).href,
     );
     const detailUrl = new URL(supplier.href);
     expect(detailUrl.pathname).toBe(`/suppliers/${SELLER.id}`);
