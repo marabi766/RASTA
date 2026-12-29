@@ -1,5 +1,6 @@
 import type { BusinessLine } from '@rasta/contracts';
 import { getContext } from '@rasta/nest-common';
+import { SERVICE_NAME } from '../src/config/env';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import { asActor, id, ITEST_ACTOR, testEnv, wire } from './helpers';
 
@@ -51,6 +52,11 @@ export async function seedHeldOrder(
       });
       const sourceType =
         order.sourceType ?? (transactionType === 'PROCUREMENT_ORDER' ? 'PURCHASE_ORDER' : 'ORDER');
+      // ck_transaction_order_source requires the same author and retained key that
+      // the economic service records for a marketplace-originated obligation.
+      const orderSource = sourceType === 'ORDER';
+      const sourceReference = order.sourceReference ?? id(orderSource ? 'ORD' : 'REF');
+      const author = orderSource ? SERVICE_NAME : ITEST_ACTOR;
       const leg = { transactionId, amountMinor: grossAmountMinor, currency };
       await transactionRepository.create(
         tx,
@@ -66,10 +72,11 @@ export async function seedHeldOrder(
           currency,
           occurredAt,
           sourceType,
-          sourceReference: order.sourceReference ?? id('REF'),
-          idempotencyKey: order.idempotencyKey ?? null,
+          sourceReference,
+          idempotencyKey:
+            order.idempotencyKey ?? (orderSource ? 'order:' + sourceReference + ':hold' : null),
           correlationId: getContext().correlationId,
-          createdBy: ITEST_ACTOR,
+          createdBy: author,
         },
         [
           { ...leg, id: id('TXL'), organizationId, role: 'PAYER' },
@@ -84,7 +91,7 @@ export async function seedHeldOrder(
         reference: transactionId,
         referenceType: 'TRANSACTION',
         transactionId,
-        placedBy: ITEST_ACTOR,
+        placedBy: author,
       });
       const changed = await transactionRepository.transition(tx, transactionId, 'CREATED', 'HELD');
       if (changed !== 1) throw new Error('Failed to hold historical order');

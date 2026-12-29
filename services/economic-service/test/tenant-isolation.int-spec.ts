@@ -283,9 +283,10 @@ describe('tenant isolation (real database)', () => {
         }),
       );
 
-      const disabled = await asActor({ organizationId: org.a }, () =>
-        wiring.commissions.listRules(),
-      );
+      // Switching off RFQ must hide a negotiated procurement rate even
+      // from its own organization. Keep procurement itself selected.
+      const withoutRfq = wire(prisma, testEnv(['procurement'])).commissions;
+      const disabled = await asActor({ organizationId: org.a }, () => withoutRfq.listRules());
       expect(disabled.map((rule) => rule.label)).not.toContain('itest-private-to-a');
 
       const rfq = wire(prisma, testEnv(['procurement', 'rfq'])).commissions;
