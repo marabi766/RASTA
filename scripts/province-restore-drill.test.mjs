@@ -163,8 +163,8 @@ const journeys = tenants.map((org, i) => returnJourney(org, i, paymentMinor.toSt
 const records = {
   rasta_marketplace: journeys.map(({ marketplace }) => marketplace),
   rasta_procurement: tenants.map((organizationId, i) => [
-    { organizationId, id: 'request-' + i, aggregationId: 'group-' + i },
-    { organizationId, id: 'group-' + i, quantity: i + 2 },
+    { organizationId, id: 'request-' + i, aggregationId: 'group-' + i, productId: 'product-' + i },
+    { organizationId, id: 'group-' + i, productId: 'product-' + i, quantity: i + 2 },
     {
       organizationId,
       id: 'rfq-' + i,
@@ -583,6 +583,7 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     raw.replace(revision, '0'.repeat(40)),
     raw.replace(trusted.dumpManifestSha256, '0'.repeat(64)),
     raw.replace('{', '{"revision":"duplicate",'),
+    raw.replace(JSON.stringify(transactions.rasta_procurement[0][1]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][2]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[0][5]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][6]), 'null'),
@@ -630,7 +631,7 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'quotation' | 'payment_intent'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
     .split(/,\s*(?=\(SELECT )/)
@@ -640,6 +641,36 @@ function fixtureAggregate(sql, table) {
   // EXISTS (0 or 1) is bool_and. Count rows in place of the PostgreSQL digest.
   const digest = `encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')`;
   return column.replaceAll('public.', '').replace('bool_and(', 'min(').replace(digest, 'count(*)');
+}
+
+for (const [scenario, link, product, expected] of /** @type {const} */ ([
+  ['retains grouped demands', 'group-a', 'part', 2],
+  ['retains ungrouped demands', null, 'ungrouped-part', 2],
+  ['rejects an orphaned demand', 'missing', 'part', null],
+  ['rejects another tenant’s aggregation', 'group-b', 'part', null],
+  ['rejects a different product on the same aggregation', 'group-a', 'other-part', null],
+])) {
+  test(`demand readback ${scenario}`, (t) => {
+    const check = TRANSACTION_CHECKS.get('rasta_procurement');
+    assert.ok(check);
+    const expression = fixtureAggregate(check.sql, 'demand_request');
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const readback = db.prepare(`
+      WITH tenants(tenant) AS (VALUES ($a), ($b)),
+           demand_aggregation(organization_id, id, product_id) AS (
+             VALUES ($a, 'group-a', 'part'), ($a, 'other-group', 'other-part'), ($b, 'group-b', 'part')
+           ),
+           demand_request(organization_id, aggregation_id, product_id) AS (
+             VALUES ($a, 'group-a', 'part'), ($a, $link, $product), ($b, 'group-b', 'part')
+           )
+      SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
+    const rows = readback.all({ a: tenants[0], b: tenants[1], link, product });
+    assert.deepEqual(
+      rows.map((row) => row.evidence),
+      [expected, 1],
+    );
+  });
 }
 
 test('every unselected quotation needs its own tenant’s RFQ even without a purchase order', (t) => {
@@ -661,21 +692,24 @@ test('every unselected quotation needs its own tenant’s RFQ even without a pur
   assert.deepEqual(evidence('open-b'), [null, 1]);
 });
 
-test('a rejected quotation digest stops restore without disclosing sealed terms', async (t) => {
+test('a rejected demand digest stops restore without disclosing demand or bid details', (t) =>
+  assertRejectedProcurementDigest(t, 'demand'));
+test('a rejected quotation digest stops restore without disclosing sealed terms', (t) =>
+  assertRejectedProcurementDigest(t, 'quotation'));
+
+/** @param {import('node:test').TestContext} t @param {'demand' | 'quotation'} table */
+async function assertRejectedProcurementDigest(t, table) {
   const source = fixture(t, 'clean', profile, true);
   const database = 'rasta_procurement';
   const { run } = source.drill;
   const [a, b] = transactions.rasta_procurement;
-  const quotationColumn = 4;
+  const column = { demand: 1, quotation: 4 }[table];
   let privateReadback = false;
   source.drill.run = async (command, args, options) => {
     if (options.database !== database || options.input !== TRANSACTION_CHECKS.get(database)?.sql)
       return run(command, args, options);
     privateReadback = options.privateOutput === true;
-    return JSON.stringify([
-      database,
-      [a, b.map((hash, i) => (i === quotationColumn ? null : hash))],
-    ]);
+    return JSON.stringify([database, [a, b.map((hash, i) => (i === column ? null : hash))]]);
   };
   await assert.rejects(disposable(source).restore(recoveryPlan(profile)), (error) => {
     assert.ok(error instanceof Error && 'provinceFailure' in error);
@@ -686,12 +720,13 @@ test('a rejected quotation digest stops restore without disclosing sealed terms'
     );
     const output = error.message + JSON.stringify(error);
     assertNoPurchaseOrderDetails(output);
+    assert.doesNotMatch(output, /request-[01]|group-[01]|product-[01]|aggregationId|productId/);
     assert.doesNotMatch(output, /ORG-DRILL-|rfq-[01]|quote-[01]|amountRial|[0-9a-f]{64}/);
     return true;
   });
   assert.ok(privateReadback);
   assert.deepEqual(source.state.restores, databases.slice(0, databases.indexOf(database) + 1));
-});
+}
 
 /** @param {string} source */
 async function economicCheck(source) {

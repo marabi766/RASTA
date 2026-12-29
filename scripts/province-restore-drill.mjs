@@ -290,6 +290,8 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 }
+// Hash ungrouped demands too. Every linked demand must match its tenant's
+// aggregation for the same product before we accept the demand digest.
 // Check every quotation against its buyer's RFQ, including bids with no PO.
 // Each issued PO also needs its winning bid and one immutable line with the
 // exact terms. A broken link invalidates the tenant without opening sealed bids.
@@ -298,7 +300,11 @@ SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET bytea_output = 'hex';
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(t.aggregation_id IS NULL OR EXISTS (
+       SELECT 1 FROM public.demand_aggregation a
+       WHERE a.organization_id = t.organization_id AND a.id = t.aggregation_id
+         AND a.product_id = t.product_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.demand_request t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.demand_aggregation t WHERE t.organization_id = tenant),
