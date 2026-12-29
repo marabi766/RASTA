@@ -12,10 +12,11 @@ import {
   type ReactNode,
 } from 'react';
 import { z } from 'zod';
-import type { ProvinceModule } from '@rasta/config';
+import { provinceServices, type ProvinceModule, type ProvinceService } from '@rasta/config';
 
 import { toPersianDigits } from '@/lib/format';
 import { Alert, Button, Section } from '@/ui';
+import { DestinationBackup } from './ProvinceBackup';
 
 export interface ModuleOption {
   readonly id: ProvinceModule;
@@ -111,15 +112,18 @@ function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): stri
 function PlanDownload({
   contents,
   reverse = false,
+  describedBy,
 }: {
   contents: string;
   reverse?: boolean;
+  describedBy?: string;
 }): ReactElement {
   return (
     <a
       className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       href={'data:application/json;charset=utf-8,' + encodeURIComponent(contents)}
       download={reverse ? 'rasta-province-reverse.json' : 'rasta-province-change.json'}
+      aria-describedby={describedBy}
     >
       <Download size={17} aria-hidden />
       {reverse ? 'دریافت فایل طرح بازگشت' : 'دریافت فایل طرح'}
@@ -149,7 +153,10 @@ interface FileCandidate {
   readonly missing: readonly ModuleOption[];
   readonly confirmation?: FileConfirmation;
 }
-type ProfileCheck = 'invalid' | 'unavailable' | { readonly verifiedFor: string };
+type ProfileCheck =
+  | 'invalid'
+  | 'unavailable'
+  | { readonly verifiedFor: string; readonly services: readonly ProvinceService[] };
 interface ComparisonFile {
   readonly stage: 'stale' | 'evidence';
   // A plan fingerprints its source. Evidence fingerprints the exact target module set.
@@ -250,7 +257,10 @@ async function checkProfile(
       profileDigest(provinceId, active),
     ]);
     return claimed === comparison.fingerprint && current === source
-      ? { verifiedFor: comparisonConfiguration(source, options) }
+      ? {
+          verifiedFor: comparisonConfiguration(source, options),
+          services: [...provinceServices(profile.data)],
+        }
       : 'invalid';
   } catch {
     return 'unavailable';
@@ -1056,6 +1066,7 @@ export function ProvincePlanner({
   const confirmationSummary = useRef<HTMLElement>(null);
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
+  const backupStatusId = useId();
   const helpId = useId();
   const navigable = comparison?.canNavigate ? comparisonFile : null;
   const linkToControl = navigable
@@ -1366,13 +1377,26 @@ export function ProvincePlanner({
       <div className="mt-3 space-y-2 border-t border-border pt-3">
         <p>
           {reverseTarget
-            ? 'نمایهٔ مقصد با فایل تطبیق، پیش‌نویس و استان فعلی مطابقت دارد. طرح بازگشت فقط انتخاب فعلی ماژول‌ها را ثبت می‌کند. هیچ تغییری اعمال نمی‌شود و نسخه‌های پشتیبان باید جداگانه بررسی شوند.'
+            ? 'نمایهٔ مقصد با فایل تطبیق، پیش‌نویس و استان فعلی مطابقت دارد. طرح بازگشت فقط انتخاب فعلی ماژول‌ها را ثبت می‌کند. هیچ تغییری اعمال نمی‌شود.'
             : evidence
               ? 'مقصد طرح با استان فعلی مطابقت دارد. فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است.'
               : 'نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.'}
         </p>
         <div ref={verifiedActions} className="flex flex-wrap gap-2">
-          {reverseTarget && <PlanDownload contents={encodePlan(reverseTarget, active)} reverse />}
+          {reverseTarget && typeof evidence?.profile === 'object' && (
+            <DestinationBackup
+              key={reverseTarget}
+              source={reverseTarget}
+              services={evidence.profile.services}
+              statusId={backupStatusId}
+            >
+              <PlanDownload
+                contents={encodePlan(reverseTarget, active)}
+                reverse
+                describedBy={backupStatusId}
+              />
+            </DestinationBackup>
+          )}
           {comparison.canAddAll && (
             <Button
               id={panelId + '-preview-all'}

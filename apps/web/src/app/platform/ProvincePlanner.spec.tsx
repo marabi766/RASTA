@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, webcrypto } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseProvinceProfile, type ProvinceModule, type ProvinceProfile } from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
+import { MAX_LIST_BYTES } from './province-backup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ProvincePlanner } from './ProvincePlanner';
 
@@ -1140,6 +1141,151 @@ describe('staging changes from a verified comparison', () => {
         rollbackBackup: 'unchecked',
       });
       expect(await axe(container)).toHaveNoViolations();
+    });
+  });
+
+  describe('independent destination backup evidence', () => {
+    const label = 'انتخاب فهرست‌های پشتیبان و بازیابی مقصد';
+    const clear = 'پاک کردن بررسی پشتیبان مقصد';
+    const unchecked = 'فهرست‌های پشتیبان مقصد بررسی نشده‌اند';
+    const matched = 'اثر انگشت هر دو فهرست و پوشش پایگاه‌های داده با نمایهٔ مقصد مطابقت دارند';
+    const mismatch = 'با نمایهٔ مقصد مطابقت ندارد';
+
+    function bundle(id: string, modules = targetModules): [File, File] {
+      const env = { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: id, modules }) };
+      const { services }: { services: string[] } = JSON.parse(
+        runPlannerCli([bundlePlan], Buffer.alloc(0), env),
+      );
+      const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+      try {
+        syntheticBackup(root, services, env);
+        const manifest = (name: string): File =>
+          file(readFileSync(join(root, 'trusted', name), 'utf8'));
+        return [manifest('restore-manifest.json'), manifest('dump-manifest.json')];
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    let target: [File, File];
+    let foreign: [File, File];
+    beforeAll(() => {
+      target = bundle(provinceId);
+      foreign = bundle('private-other-province');
+    });
+
+    function select(...files: File[]): void {
+      fireEvent.change(within(draftEvidence()).getByLabelText(label), { target: { files } });
+    }
+
+    it('checks both CLI manifests locally in either order without changing the reverse file', async () => {
+      const { container } = boot(originalModules);
+      await expectLocalOnly(async () => {
+        expect(screen.queryByLabelText(label)).toBeNull();
+        const download = await reviewReverse();
+        const href = download.getAttribute('href');
+        expect(download).toHaveAccessibleDescription(new RegExp(unchecked));
+        select(target[1], target[0]);
+        expect(reverseLink()).toBeNull();
+        await within(draftEvidence()).findByText(matched, { exact: false });
+        expect(reverseLink()).toHaveAttribute('href', href);
+        expect(reverseLink()).toHaveAccessibleDescription(new RegExp(matched));
+        expect(draftEvidence()).toHaveTextContent('هیچ تغییری اعمال نمی‌شود');
+        expect(draftEvidence()).toHaveTextContent(
+          'مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند',
+        );
+        for (const value of [provinceId, 'private-file-name', 'rasta_procurement', 'sha256']) {
+          expect(container.innerHTML).not.toContain(value);
+        }
+        expect(await axe(container)).toHaveNoViolations();
+      });
+    });
+
+    it('rejects a swapped bundle, either foreign partner and a different selection with identical services', async () => {
+      boot(originalModules);
+      await reviewReverse();
+      const changed = bundle(provinceId, [...targetModules, 'insurance']);
+      for (const files of [foreign, [foreign[0], target[1]], [target[0], foreign[1]], changed]) {
+        select(...files);
+        await within(draftEvidence()).findByText(mismatch, { exact: false });
+        expect(reverseLink()).toBeNull();
+        expect(draftEvidence()).not.toHaveTextContent(matched);
+      }
+      select(...target);
+      await within(draftEvidence()).findByText(matched, { exact: false });
+      expect(reverseLink()).toBeInTheDocument();
+    });
+
+    it('requires both roles and exact coverage, rejecting oversized lists before reading', async () => {
+      boot(originalModules);
+      await reviewReverse();
+      const invalid = 'دو فهرست معتبر و متفاوت';
+      const view = within(draftEvidence());
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      select(target[0], file(new Uint8Array(MAX_LIST_BYTES + 1)));
+      await view.findByText(invalid, { exact: false });
+      expect(read).not.toHaveBeenCalled();
+      for (const files of [[target[1]], [target[0], target[0]], [target[1], target[1]]]) {
+        select(...files);
+        await view.findByText(invalid, { exact: false });
+        expect(reverseLink()).toBeNull();
+      }
+      select(
+        file(JSON.stringify({ profileDigest: evidence.targetDigest, targets: [] })),
+        target[1],
+      );
+      await view.findByText('همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند', { exact: false });
+      expect(reverseLink()).toBeNull();
+      select(target[0], file(new Uint8Array([0xff])));
+      await view.findByText('خواندن فهرست‌های مقصد ممکن نشد', { exact: false });
+      expect(reverseLink()).toBeNull();
+    });
+
+    it('clears on draft edits and evidence replacement even when the original selection returns', async () => {
+      boot(originalModules);
+      await reviewReverse();
+      select(...target);
+      await within(draftEvidence()).findByText(matched, { exact: false });
+      toggle('بیمه');
+      expect(screen.queryByLabelText(label)).toBeNull();
+      expect(reverseLink()).toBeNull();
+      toggle('بیمه');
+      expect(draftEvidence()).toHaveTextContent(unchecked);
+      const late = holdFileRead(() => select(...target));
+      toggle('بیمه');
+      toggle('بیمه');
+      await act(late);
+      expect(draftEvidence()).toHaveTextContent(unchecked);
+      select(...target);
+      await within(draftEvidence()).findByText(matched, { exact: false });
+      pick(file(exportedEvidence));
+      expect(screen.queryByLabelText(label)).toBeNull();
+      await screen.findByLabelText(targetLabel);
+      chooseTarget();
+      await screen.findByLabelText(label);
+      expect(draftEvidence()).toHaveTextContent(unchecked);
+    });
+
+    it('discards late results after a new pick or a reset and restores focus', async () => {
+      boot(originalModules);
+      await reviewReverse();
+      select(...target);
+      const view = within(draftEvidence());
+      await view.findByText(matched, { exact: false });
+      const finish = holdFileRead(() => select(...target));
+      expect(reverseLink()).toBeNull();
+      expect(draftEvidence()).not.toHaveTextContent(matched);
+      select(...foreign);
+      await view.findByText(mismatch, { exact: false });
+      await act(finish);
+      expect(reverseLink()).toBeNull();
+      expect(draftEvidence()).toHaveTextContent(mismatch);
+      const late = holdFileRead(() => select(...target));
+      fireEvent.click(view.getByRole('button', { name: clear }));
+      await act(late);
+      expect(view.getByLabelText(label)).toHaveFocus();
+      expect(draftEvidence()).toHaveTextContent(unchecked);
+      expect(reverseLink()).toBeInTheDocument();
     });
   });
 

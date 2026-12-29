@@ -12,9 +12,11 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import type { ProvinceService } from '@rasta/config';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
   databaseName,
+  inspectBackup,
   inspectFiles,
   MAX_DUMP_BYTES,
   MAX_LIST_BYTES,
@@ -394,6 +396,130 @@ function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): React
 interface Props {
   services: readonly BackupTarget[];
   source: string;
+}
+
+const DESTINATION_LIST_COUNT = 2;
+const destinationMessages = {
+  unchecked: 'فهرست‌های پشتیبان مقصد بررسی نشده‌اند. می‌توانید طرح را برای بررسی بعدی دریافت کنید.',
+  reading: 'در حال بررسی فهرست‌های مقصد…',
+  invalid: 'دو فهرست معتبر و متفاوت پشتیبان و بازیابی مقصد را با هم انتخاب کنید.',
+  unreadable: 'خواندن فهرست‌های مقصد ممکن نشد. فایل‌ها را دوباره انتخاب کنید.',
+  mismatch:
+    'اثر انگشت یکی از فهرست‌ها با نمایهٔ مقصد مطابقت ندارد. هر دو فایل را از بستهٔ مقصد انتخاب کنید.',
+  incomplete: 'فهرست‌ها همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند.',
+  listed: 'اثر انگشت هر دو فهرست و پوشش پایگاه‌های داده با نمایهٔ مقصد مطابقت دارند.',
+};
+type DestinationStatus = keyof typeof destinationMessages;
+
+async function checkDestinationLists(
+  files: readonly File[],
+  source: string,
+  services: readonly ProvinceService[],
+): Promise<DestinationStatus> {
+  try {
+    if (files.length !== DESTINATION_LIST_COUNT) return 'invalid';
+    const lists = files.map((file) => ({ file, size: file.size }));
+    if (lists.some(({ size }) => !Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES))
+      return 'invalid';
+    const raw = await Promise.all(
+      lists.map(async ({ file, size }) => {
+        const bytes = await readExactBytes(file, size);
+        return bytes && new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      }),
+    );
+    if (!raw.every((text) => text !== null)) return 'unreadable';
+    const { kind } = inspectBackup(
+      raw,
+      source,
+      services.map((service) => ({ service, label: service })),
+    );
+    return kind === 'listed' || kind === 'mismatch' || kind === 'incomplete' ? kind : 'invalid';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+// Keep this independent of the active backup picker. Retain only the outcome for this target.
+export function DestinationBackup({
+  source,
+  services,
+  statusId,
+  children,
+}: {
+  source: string;
+  services: readonly ProvinceService[];
+  statusId: string;
+  children: ReactNode;
+}): ReactElement {
+  const picker = useId();
+  const control = useRef<HTMLInputElement>(null);
+  const ticket = useRef(0);
+  const [status, setStatus] = useState<DestinationStatus>('unchecked');
+
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
+
+  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const attempt = ++ticket.current;
+    const chosen = event.currentTarget.files;
+    const files = chosen?.length === DESTINATION_LIST_COUNT ? Array.from(chosen) : [];
+    event.currentTarget.value = '';
+    setStatus('reading');
+    const result = await checkDestinationLists(files, source, services);
+    if (attempt === ticket.current) setStatus(result);
+  }
+
+  return (
+    <div dir="rtl" className="min-w-0 space-y-2">
+      <p id={picker + '-hint'}>
+        برای بررسی پیش از دریافت طرح بازگشت، دو فایل <bdi dir="ltr">dump-manifest.json</bdi> و{' '}
+        <bdi dir="ltr">restore-manifest.json</bdi> را از بستهٔ پشتیبان مقصد با هم انتخاب کنید. هر
+        فایل حداکثر {fa.format(MAX_LIST_BYTES)} بایت است و در همین مرورگر می‌ماند.
+      </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <label htmlFor={picker} className={pickerStyle}>
+          <Files size={17} aria-hidden />
+          <span id={picker + '-label'}>انتخاب فهرست‌های پشتیبان و بازیابی مقصد</span>
+          <input
+            id={picker}
+            ref={control}
+            type="file"
+            multiple
+            accept=".json,application/json"
+            aria-labelledby={picker + '-label'}
+            aria-describedby={picker + '-hint'}
+            className="sr-only"
+            onChange={select}
+          />
+        </label>
+        {status !== 'unchecked' && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              ticket.current++;
+              setStatus('unchecked');
+              control.current?.focus();
+            }}
+          >
+            <RotateCcw size={16} aria-hidden /> پاک کردن بررسی پشتیبان مقصد
+          </Button>
+        )}
+      </div>
+      <div id={statusId}>
+        <p>{destinationMessages[status]}</p>
+        <p className="text-content-muted">
+          این بررسی فقط فهرست‌ها را می‌سنجد. سلامت فایل‌های اصلی، مجوز بازگشت یا فعال‌سازی ماژول‌ها
+          را تأیید نمی‌کند.
+        </p>
+      </div>
+      {(status === 'unchecked' || status === 'listed') && children}
+    </div>
+  );
 }
 
 export function ProvinceBackup(props: Props): ReactElement {
