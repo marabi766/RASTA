@@ -631,7 +631,7 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'ledger_entry'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'ledger_entry' | 'return_line'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
@@ -891,6 +891,97 @@ test('a new unbalanced platform leg blocks the first gateway boot with both tena
     [1, 1],
     [null, null],
   ]);
+});
+
+/** @param {import('node:test').TestContext} t @param {string} sql */
+function restoredReturnLines(t, sql) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  // Two of the three units have been returned. Reuse IDs across tenants and
+  // orders, and fully return another line of the same order independently.
+  const readback = db.prepare(`
+    WITH tenants(tenant) AS (VALUES ($a), ($b)),
+    order_line(organization_id, order_id, id, product_id, quantity) AS (VALUES
+      ($a, 'order-0', 'line-0', 'product-0', 3),
+      ($a, 'order-0', 'line-1', 'product-1', 3),
+      ($a, 'order-1', 'line-0', 'product-0', 3),
+      ($b, 'order-0', 'line-0', 'product-0', 3)),
+    return_request(organization_id, id, order_id, status) AS (VALUES
+      ($a, 'return-0', 'order-0', 'RESOLVED'),
+      ($a, 'return-1', 'order-0', $status),
+      ($a, 'return-2', 'order-1', 'AUTHORIZED'),
+      ($b, 'return-0', 'order-0', 'RESOLVED')),
+    return_line(organization_id, return_request_id, order_line_id, product_id, quantity) AS (VALUES
+      ($a, 'return-0', 'line-0', 'product-0', 2),
+      ($a, 'return-1', 'line-0', 'product-0', $units),
+      ($a, 'return-0', 'line-1', 'product-1', 3),
+      ($a, 'return-2', 'line-0', 'product-0', 3),
+      ($b, 'return-0', 'line-0', 'product-0', 3))
+    SELECT ${fixtureAggregate(sql, 'return_line')} AS evidence FROM tenants ORDER BY tenant`);
+  /** @param {string} status @param {number} units @returns {import('node:sqlite').SQLOutputValue[]} */
+  return function evidence(status, units) {
+    return readback.all({ a: tenants[0], b: tenants[1], status, units }).map((row) => row.evidence);
+  };
+}
+
+test('parts caps split returns per tenant, order and line in both marketplace profiles', async (t) => {
+  const plan = await provinceBundlePlan({ RASTA_PROVINCE_PROFILE: stocked });
+  assert.ok(!('error' in plan));
+  for (const checks of [TRANSACTION_CHECKS, transactionChecksFor(plan)]) {
+    const market = checks.get('rasta_marketplace');
+    assert.ok(market);
+    const evidence = restoredReturnLines(t, market.sql);
+    for (const status of [
+      'REQUESTED',
+      'AUTHORIZED',
+      'IN_TRANSIT',
+      'RECEIVED',
+      'INSPECTED',
+      'RESOLVED',
+    ]) {
+      assert.deepEqual(evidence(status, 1), [4, 1], status);
+      assert.deepEqual(evidence(status, 2), [null, 1], status);
+    }
+    for (const status of ['CANCELLED', 'REJECTED']) {
+      assert.deepEqual(evidence(status, 3), [4, 1], status);
+      assert.deepEqual(evidence(status, 4), [null, 1], status);
+    }
+  }
+});
+
+test('individually valid returns over the purchased total stop recovery at marketplace readback', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const database = 'rasta_marketplace';
+  const market = TRANSACTION_CHECKS.get(database);
+  assert.ok(market);
+  const evidence = restoredReturnLines(t, market.sql);
+  const { run } = source.drill;
+  const returnLineColumn = 4; // tenant, order, order line, return request, return line
+  /** @type {ReturnType<typeof evidence>[]} */
+  const reads = [];
+  source.drill.run = async (command, args, options) => {
+    const output = await run(command, args, options);
+    if (options.database !== database || options.input !== market.sql) return output;
+    const [name, rows] = JSON.parse(output);
+    const counts = evidence('REQUESTED', 2);
+    reads.push(counts);
+    for (const [i, count] of counts.entries()) {
+      if (count === null) rows[i][returnLineColumn] = null;
+    }
+    return JSON.stringify([name, rows]);
+  };
+  await assert.rejects(disposable(source).restore(recoveryPlan(profile)), (error) => {
+    assert.ok(error instanceof Error && 'provinceFailure' in error);
+    assert.equal(error.message, 'Province restore drill failed during transaction check.');
+    assert.deepEqual(
+      error.provinceFailure,
+      provinceRestoreFailure({ phase: 'transaction check', database }),
+    );
+    assertNoReturnDetails(error.message + JSON.stringify(error));
+    return true;
+  });
+  assert.deepEqual(reads, [[null, 1]]);
+  assert.deepEqual(source.state.restores, databases.slice(0, databases.indexOf(database) + 1));
 });
 
 test('parts binds a resolved return to its buyer, order, lines, history and refund in the two owners', async () => {
