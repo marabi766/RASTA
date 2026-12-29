@@ -1671,6 +1671,80 @@ describe('exact purchase lookup', () => {
     expectNotDisclosed(html, [orderId, nextGrantId, purchaseGrant.id, 'private-order-reference']);
   });
 
+  it('keeps owner statement reads separate from the signed return on a replacement detail', async () => {
+    const url = await secondSelection();
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['rewards', 'parts'],
+    });
+    process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    await jest.isolateModulesAsync(async () => {
+      const { default: page } = await import('./page');
+      const { renderToStaticMarkup: renderPage } = await import('react-dom/server');
+      const { findPurchasePoints: lookup } = await import('./actions');
+      const { currentSession: session } = await import('@/server/current-session');
+      const { credentialFetch: request } = await import('@/server/credential-fetch');
+      const actor = member();
+      jest.mocked(session).mockResolvedValue(actor);
+      const transport = jest.mocked(request);
+      transport.mockImplementation(async (path) =>
+        String(path).startsWith(rewardsUrl + '/purchase?grantId=')
+          ? Response.json(nextPurchase)
+          : Response.json({}, { status: 403 }),
+      );
+      const searchParams = Promise.resolve(Object.fromEntries(url.searchParams));
+      const html = renderPage(await page({ searchParams }));
+      expectNoRewardMoney(html);
+      expect(nonStandardSpelling(html)).toBeNull();
+      expect(html).toContain('صورت‌حساب امتیاز آزمایشی');
+      expect(html).toContain('ریز پاداش‌های آزمایشی');
+      expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+      expectNotDisclosed(html, [orderId, nextGrantId, purchaseGrant.id]);
+      const form = renderedLookup(html);
+      expect(form.get('purchaseReturn')).toBe(url.searchParams.get('purchaseReturn'));
+      transport.mockClear();
+      await expect(lookup(form, 'statement')).rejects.toThrow('lookup=stale');
+      form.delete('purchaseReturn');
+      jest.mocked(session).mockResolvedValueOnce({
+        ...actor,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          sub: actor.subject,
+          rasta_uid: owner.userId,
+        }),
+      });
+      await expect(lookup(form, 'breakdown')).rejects.toThrow('lookup=stale');
+      expect(transport).not.toHaveBeenCalled();
+
+      const totals = { originalPoints: '47', compensationPoints: '-47', netPoints: '0' };
+      const lines = [{ ...totals, lineRef: 'a'.repeat(64) }];
+      transport
+        .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: totals }))
+        .mockResolvedValueOnce(
+          Response.json({ source: 'FIXTURE', statement: { ...totals, lines } }),
+        );
+      await expect(lookup(form, 'statement')).resolves.toEqual({ kind: 'found', totals });
+      await expect(lookup(form, 'breakdown')).resolves.toMatchObject({
+        kind: 'found',
+        totals,
+        lines,
+        receiptHandle: expect.any(String),
+      });
+      expect(transport.mock.calls.map(([, init]) => init?.body)).toEqual([
+        JSON.stringify({ orderId }),
+        JSON.stringify({ orderId, includeLineRefs: true }),
+      ]);
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      const disabled = renderPage(await page({ searchParams }));
+      expect(disabled).toContain('بررسی خرید دیگر');
+      expect(disabled).not.toContain('صورت‌حساب امتیاز آزمایشی');
+      expect(disabled).not.toContain('ریز پاداش‌های آزمایشی');
+      expect(renderedLookup(disabled).get('purchaseReturn')).toBe(
+        url.searchParams.get('purchaseReturn'),
+      );
+    });
+  });
+
   it.each([403, 404])('fails closed when the replacement detail returns %i', async (status) => {
     const url = await secondSelection();
     answer({}, status);

@@ -47,8 +47,8 @@ const breakdown = {
 const csrf = 'test-csrf';
 const submission = 'test-submission';
 
-function expectOrderForm(form: FormData): void {
-  expect(form.getAll('orderId')).toEqual([orderId]);
+function expectOrderForm(form: FormData, expectedOrderId = orderId): void {
+  expect(form.getAll('orderId')).toEqual([expectedOrderId]);
   expect(form.getAll(CSRF_FIELD)).toEqual([csrf]);
   expect(form.getAll(SUBMISSION_FIELD)).toEqual([submission]);
   expect(form.has('lineRef')).toBe(false);
@@ -670,12 +670,17 @@ it('keeps a late breakdown response out of a new session-bound lookup', async ()
   expect(screen.getByRole('button', { name: breakdownLabel })).toBeEnabled();
 });
 
-it('clears the open award and its refresh action before submitting another order', async () => {
-  const ordinaryLookup = jest.mocked(findPurchasePoints);
-  const purchaseReturn = 'signed-history';
+const purchaseReturn = 'signed-history';
+
+function renderDetail(statements: boolean): void {
   render(
     <div dir="rtl">
-      <PurchaseDetailLookup csrf={csrf} submission={submission} purchaseReturn={purchaseReturn}>
+      <PurchaseDetailLookup
+        csrf={csrf}
+        submission={submission}
+        purchaseReturn={purchaseReturn}
+        statements={statements}
+      >
         <form method="get">
           <button type="submit">بررسی دوبارهٔ این خرید</button>
         </form>
@@ -683,6 +688,11 @@ it('clears the open award and its refresh action before submitting another order
       </PurchaseDetailLookup>
     </div>,
   );
+}
+
+it('clears the open award and its refresh action before submitting another order', async () => {
+  const ordinaryLookup = jest.mocked(findPurchasePoints);
+  renderDetail(false);
   const input = screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
   const refresh = screen.getByRole('button', { name: 'بررسی دوبارهٔ این خرید' });
   const submit = screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' });
@@ -702,6 +712,112 @@ it('clears the open award and its refresh action before submitting another order
   expect(form.getAll('purchaseReturn')).toEqual([purchaseReturn]);
   expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
   expect(window.location.href).not.toContain(orderId);
+});
+
+it('reads a refunded replacement inline and preserves the signed history for ordinary lookup', async () => {
+  lookup.mockResolvedValueOnce(compensated).mockResolvedValueOnce({
+    ...compensated,
+    lines: [firstLine],
+    receiptHandle: 'private-handle',
+  });
+  renderDetail(true);
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: orderId } });
+  expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ این خرید' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  expect(await screen.findByRole('status')).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+  expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(screen.getByText('−۵')).toHaveAttribute('dir', 'ltr');
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  expect(await screen.findByRole('listitem')).toHaveTextContent('−۵');
+  expect(screen.getByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز' })).toBeEnabled();
+  expect(lookup.mock.calls.map(([, intent]) => intent)).toEqual(['statement', 'breakdown']);
+  for (const [form] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(form.has('purchaseReturn')).toBe(false);
+  }
+  expect(document.body).not.toHaveTextContent(firstRef);
+  expect(document.body).not.toHaveTextContent('private-handle');
+  expect(readReceipt).not.toHaveBeenCalled();
+
+  const corrected = 'ORD_' + '2'.repeat(26);
+  fireEvent.change(input, { target: { value: corrected } });
+  expect(screen.queryByRole('list')).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز' })).toBeNull();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' }));
+  });
+  const ordinary = jest.mocked(findPurchasePoints);
+  expect(ordinary).toHaveBeenLastCalledWith(expect.any(FormData));
+  const [submitted] = ordinary.mock.calls[2];
+  expectOrderForm(submitted, corrected);
+  expect(submitted.getAll('purchaseReturn')).toEqual([purchaseReturn]);
+  expect(window.location.href).not.toContain(orderId);
+  expect(window.location.href).not.toContain(corrected);
+});
+
+it('drops denied detail rows and retries a transient read without comparing to the denied result', async () => {
+  lookup
+    .mockResolvedValueOnce(breakdown)
+    .mockResolvedValueOnce({ kind: 'forbidden' })
+    .mockResolvedValueOnce({ kind: 'unavailable' })
+    .mockResolvedValueOnce({ ...compensated, lines: [firstLine] });
+  renderDetail(true);
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: orderId } });
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  expect(await screen.findAllByRole('listitem')).toHaveLength(2);
+  fireEvent.click(screen.getByRole('button', { name: recheckBreakdown }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دسترسی ندارید');
+  expect(screen.queryByRole('list')).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  const retry = await screen.findByRole('button', { name: 'تلاش دوباره برای دریافت ریز پاداش‌ها' });
+  expect(input).toHaveValue(orderId);
+  expect(screen.queryByRole('list')).toBeNull();
+  fireEvent.click(retry);
+  expect(await screen.findByRole('listitem')).toHaveTextContent('−۵');
+  expect(screen.queryByText(/بررسی پیشین/)).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(4);
+  for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(form.has('purchaseReturn')).toBe(false);
+    expect(intent).toBe('breakdown');
+  }
+});
+
+it('ignores a late detail breakdown after an edit and a new order denial', async () => {
+  let finish: (result: PurchaseStatementResult) => void;
+  lookup
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    )
+    .mockResolvedValueOnce({ kind: 'forbidden' });
+  renderDetail(true);
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: orderId } });
+  fireEvent.click(screen.getByRole('button', { name: breakdownLabel }));
+  expect(screen.getByRole('button', { name: label })).toBeDisabled();
+  expect(input).not.toHaveAttribute('readonly');
+  const replacement = 'ORD_' + '2'.repeat(26);
+  fireEvent.change(input, { target: { value: replacement } });
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دسترسی ندارید');
+  await act(async () => {
+    finish(breakdown);
+  });
+  expectOrderForm(lookup.mock.calls[1][0], replacement);
+  expect(input).toHaveValue(replacement);
+  expect(screen.getByRole('alert')).toHaveTextContent('دسترسی ندارید');
+  expect(screen.queryByRole('list')).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
 });
 
 it('submits the corrected ordinary order after clearing a prior result with statements disabled', async () => {
