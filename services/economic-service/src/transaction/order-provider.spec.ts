@@ -1263,7 +1263,6 @@ describe('settlement receipt', () => {
     const recipient = { id: 'WAL_2', organizationId: payee };
     wallets.resolveCounterpartyWallet.mockResolvedValue(recipient);
     walletRepository.lock.mockResolvedValue([setup.wallet, recipient]);
-    walletRepository.findActiveHold.mockResolvedValue({ amountMinor: 1000n });
     commissions.chargeFor.mockResolvedValue({
       matched: true,
       outcome: 'RULE_APPLIED',
@@ -1291,6 +1290,98 @@ describe('settlement receipt', () => {
     });
     return fixture;
   }
+
+  function settlementWithoutPayerHold() {
+    const fixture = freshSettlement();
+    const { setup, transaction } = fixture;
+    Object.assign(setup.wallet, {
+      status: 'ACTIVE',
+      availableBalanceMinor: 2n * transaction.grossAmountMinor,
+      pendingBalanceMinor: 0n,
+    });
+    setup.walletRepository.findActiveHold.mockResolvedValue(null);
+    return fixture;
+  }
+
+  it('refuses missing payer escrow even with enough spendable funds', async () => {
+    const { setup } = settlementWithoutPayerHold();
+    const { tx, walletRepository, wallets, ledger, commissions, repository } = setup;
+    await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+      message: 'The held funds are not on this transaction’s wallet',
+    });
+    expect(walletRepository.findActiveHold).toHaveBeenCalledWith(tx, {
+      walletId: setup.wallet.id,
+      organizationId: payer,
+      reference: id,
+      referenceType: 'TRANSACTION',
+    });
+    for (const effect of [
+      commissions.chargeFor,
+      commissions.record,
+      ledger.post,
+      ledger.enqueue,
+      wallets.markHoldReleased,
+      walletRepository.recomputeFromLedger,
+      tx.settlement.create,
+      repository.transition,
+      tx.idempotencyKey.updateMany,
+    ])
+      expect(effect).not.toHaveBeenCalled();
+    expect(setup.release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ settlementAuthorised: false }, { settlementBarred: true }])(
+    'checks settlement authority before reporting missing escrow for %j',
+    async (authority) => {
+      const { setup, transaction } = settlementWithoutPayerHold();
+      Object.assign(transaction, authority);
+      await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      expect(setup.ledger.post).not.toHaveBeenCalled();
+      expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+      expect(setup.release).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('debits spendable funds for an obligation that was never held', async () => {
+    const { setup, transaction } = settlementWithoutPayerHold();
+    transaction.fundsHeld = false;
+    await runWithContext(saga, setup.settle);
+    expect(setup.ledger.post).toHaveBeenCalledTimes(1);
+    expect(setup.ledger.post.mock.calls[0]![1].entries[0]).toMatchObject({
+      accountId: 'WALLET',
+      organizationId: payer,
+      direction: 'DEBIT',
+      amountMinor: transaction.grossAmountMinor,
+    });
+    expect(setup.wallets.markHoldReleased).not.toHaveBeenCalled();
+  });
+
+  it('settles a matching payer hold with one escrow debit and one release', async () => {
+    const { setup, transaction, journal } = freshSettlement();
+    const { ledger, wallets, tx, hold } = setup;
+    await runWithContext(saga, setup.settle);
+    expect(ledger.post).toHaveBeenCalledTimes(1);
+    expect(ledger.post.mock.calls[0]![1].entries[0]).toMatchObject({
+      accountId: 'ESCROW',
+      organizationId: payer,
+      direction: 'DEBIT',
+      amountMinor: transaction.grossAmountMinor,
+    });
+    expect(wallets.markHoldReleased).toHaveBeenCalledTimes(1);
+    expect(wallets.markHoldReleased).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        hold: expect.objectContaining({ id: hold.id, walletId: hold.walletId, reference: id }),
+        settlementJournalId: journal.id,
+        transactionId: id,
+      }),
+    );
+    expect(tx.settlement.create).toHaveBeenCalledTimes(1);
+    expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+  });
 
   it('refuses a different transaction under lock before posting', async () => {
     const { setup } = freshSettlement();

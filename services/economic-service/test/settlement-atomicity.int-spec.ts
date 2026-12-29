@@ -1,4 +1,5 @@
 import { runUnscoped } from '@rasta/nest-common';
+import { ECONOMIC_EVENTS } from '../src/events/events';
 import { PrismaClient } from '../src/generated/prisma';
 import {
   asActor,
@@ -190,6 +191,115 @@ describe('settlement atomicity (real database)', () => {
     );
     expect(settlement.settlementId).toBeTruthy();
 
+    await cleanup(prisma, [payer]);
+  });
+
+  it('keeps escrow intact on a payer hold lookup miss and settles once on retry', async () => {
+    const payer = `${org.a}-ESCROW`;
+    const gross = 1_000_000n;
+    const transaction = await readyToSettle(payer, gross.toString());
+    const { walletId: payerWallet } = await fundWallet(wiring, payer, 2n * gross);
+    const settle = () =>
+      asActor({ organizationId: payer }, () =>
+        wiring.settlements.settle(transaction.id, 'USR-ITEST'),
+      );
+    const balances = (organizationId: string) =>
+      asActor({ organizationId }, () =>
+        prisma.client.wallet.findFirstOrThrow({
+          where: { organizationId, currency: 'IRR' },
+          select: {
+            id: true,
+            availableBalanceMinor: true,
+            pendingBalanceMinor: true,
+            ledgerBalanceMinor: true,
+          },
+        }),
+      );
+    const snapshot = () =>
+      asActor({ organizationId: payer }, async () => ({
+        payer: await balances(payer),
+        payee: await balances(org.b),
+        transaction: await prisma.client.transaction.findFirstOrThrow({
+          where: { organizationId: payer, id: transaction.id },
+          select: { status: true },
+        }),
+        hold: await prisma.client.walletHold.findFirstOrThrow({
+          where: {
+            organizationId: payer,
+            walletId: payerWallet,
+            referenceType: 'TRANSACTION',
+            reference: transaction.id,
+          },
+          select: { id: true, status: true, resolvedJournalId: true },
+        }),
+        journals: await prisma.client.journal.count({ where: { organizationId: payer } }),
+        settlements: await prisma.client.settlement.count({
+          where: { organizationId: payer, transactionId: transaction.id },
+        }),
+        events: await prisma.client.outboxMessage.findMany({
+          where: { organizationId: { in: [payer, org.b] } },
+          select: { id: true, eventName: true, aggregateId: true },
+          orderBy: { id: 'asc' },
+        }),
+      }));
+
+    const before = await snapshot();
+    expect(before.transaction.status).toBe('PENDING_SETTLEMENT');
+    expect(before.payer).toMatchObject({
+      id: payerWallet,
+      availableBalanceMinor: 2n * gross,
+      pendingBalanceMinor: gross,
+    });
+    expect(before.hold.status).toBe('ACTIVE');
+
+    // Keep the transaction-wide hold evidence real. Only the locked payer
+    // wallet's lookup misses, without altering a posted journal or hold.
+    const lookup = jest
+      .spyOn(wiring.walletRepository, 'findActiveHold')
+      .mockResolvedValueOnce(null);
+    try {
+      await expect(settle()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'The held funds are not on this transaction’s wallet',
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+    expect(await snapshot()).toEqual(before);
+
+    const result = await settle();
+    const after = await snapshot();
+    expect(after.transaction.status).toBe('SETTLED');
+    expect(after.payer).toEqual({
+      ...before.payer,
+      ledgerBalanceMinor: before.payer.ledgerBalanceMinor - gross,
+      pendingBalanceMinor: 0n,
+    });
+    expect(after.payee).toEqual({
+      ...before.payee,
+      ledgerBalanceMinor: before.payee.ledgerBalanceMinor + result.netAmountMinor,
+      availableBalanceMinor: before.payee.availableBalanceMinor + result.netAmountMinor,
+    });
+    expect(after.hold).toEqual({
+      id: before.hold.id,
+      status: 'RELEASED',
+      resolvedJournalId: result.journalId,
+    });
+    expect(after.journals).toBe(before.journals + 1);
+    expect(after.settlements).toBe(1);
+    expect(
+      after.events.filter(
+        (event) =>
+          event.aggregateId === before.hold.id &&
+          event.eventName === ECONOMIC_EVENTS.FUNDS_RELEASED,
+      ),
+    ).toHaveLength(1);
+    expect(after.events.filter((event) => event.aggregateId === result.settlementId)).toEqual([
+      expect.objectContaining({ eventName: ECONOMIC_EVENTS.SETTLEMENT_COMPLETED }),
+    ]);
+
+    await expect(settle()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+    expect(await snapshot()).toEqual(after);
     await cleanup(prisma, [payer]);
   });
 

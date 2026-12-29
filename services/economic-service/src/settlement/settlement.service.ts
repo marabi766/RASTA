@@ -441,9 +441,7 @@ export class SettlementService {
       settlementFailuresTotal.inc({ service: SERVICE_NAME, reason: reasonOf(error) });
       // No amounts, no counterparties — the correlation id is the handle, and
       // the detail is in the transaction row (AGENTS.md S-09).
-      this.logger.warn(
-        `Settlement of ${transactionId} failed (${reasonOf(error)}); funds remain held for review`,
-      );
+      this.logger.warn(`Settlement of ${transactionId} failed (${reasonOf(error)})`);
       throw error;
     } finally {
       stop();
@@ -530,6 +528,15 @@ export class SettlementService {
       },
       transaction.sourceType,
     );
+
+    // fundsHeld covers the transaction across the payer's wallets. Falling
+    // back to a wallet debit here would strand the escrow and charge twice.
+    if (transaction.fundsHeld && !hold) {
+      throw RastaError.businessRule('The held funds are not on this transaction’s wallet', {
+        transactionId,
+        walletId: payer.id,
+      });
+    }
 
     // With no escrow behind it — the maintenance obligation of ADR-032 — the
     // payer's spendable balance has to cover it now. Checked under the lock,
