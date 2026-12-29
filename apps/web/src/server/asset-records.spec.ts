@@ -1744,7 +1744,7 @@ describe('reading', () => {
         function boundReceipt(
           headers: Headers,
           sample: keyof typeof both.offers,
-          changes: Record<string, string> = {},
+          changes: Record<string, string | true> = {},
         ): typeof receipt & { receiptProof: string } {
           const fields = {
             purpose: 'rasta:insurance-simulation:v1',
@@ -3810,6 +3810,19 @@ describe('reading', () => {
           },
         );
 
+        it('refuses a receipt omitting the reviewed overlap disclosure', async () => {
+          const initial = { ...both, coverageOverlap: true };
+          const form = await confirmationForm('sampleB', initial);
+          const result = await withFetch(
+            async (url, init) => {
+              if (init?.method === 'GET') return answering(initial).impl(url, init);
+              return answering(boundReceipt(new Headers(init?.headers), 'sampleB')).impl(url, init);
+            },
+            () => submit(form),
+          );
+          expect(result).toEqual({ kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) });
+        });
+
         it.each([
           ['repricing', repriced],
           ['withdrawal', comparison],
@@ -3818,7 +3831,9 @@ describe('reading', () => {
           async (_reason, current) => {
             const initial = { ...both, coverageOverlap: true };
             const form = await confirmationForm('sampleB', initial);
-            const dispatch = jest.fn((headers: Headers) => boundReceipt(headers, 'sampleB'));
+            const dispatch = jest.fn((headers: Headers) =>
+              boundReceipt(headers, 'sampleB', { coverageOverlap: true }),
+            );
             let issued: ReturnType<typeof boundReceipt> | undefined;
             let transferred = false;
             const requests: unknown[] = [];
@@ -3868,6 +3883,7 @@ describe('reading', () => {
                 sample: 'sampleB',
                 window: both.window,
                 offer: selected,
+                coverageOverlap: true,
               },
             };
             const lookup = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };

@@ -40,6 +40,7 @@ export const newSaleSelectionSchema = z.strictObject({
   sample: z.enum(['sampleA', 'sampleB']),
   window: insuranceWindowSchema,
   offer: insuranceOfferSchema,
+  coverageOverlap: z.literal(true).optional(),
   adapterBinding: ownershipBindingSchema.optional(),
 });
 export type NewSaleSelection = z.infer<typeof newSaleSelectionSchema>;
@@ -52,7 +53,7 @@ export const insuranceQuoteResponseSchema = insuranceComparisonSchema.extend({
       sampleB: ownershipBindingSchema,
     })
     .optional(),
-  coverageOverlap: z.literal(true).optional(),
+  coverageOverlap: newSaleSelectionSchema.shape.coverageOverlap,
 });
 export type InsuranceQuoteResponse = z.infer<typeof insuranceQuoteResponseSchema>;
 

@@ -56,6 +56,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let sampleB: Adapter;
   let corruptProof: false | 'receiptProof' | 'saleAdapterProof';
   let replaceOnPost: Adapter | undefined;
+  let overlapOnPost: boolean;
   let policies: (typeof overlappingPolicy)[];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
@@ -115,6 +116,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     policies = [];
     corruptProof = false;
     replaceOnPost = undefined;
+    overlapOnPost = false;
     attempts = attemptDelegate();
     jest.spyOn(attempts, 'createMany');
     sampleA = adapter('offline-a');
@@ -125,6 +127,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     connectInsurancePortal(session, assetId, () => app, {
       beforePost: async () => {
         if (replaceOnPost) await replace(replaceOnPost);
+        if (overlapOnPost) policies.push(overlappingPolicy);
       },
       onQuote: (response) => {
         const { saleBindings } = insuranceQuoteResponseSchema.parse(response.body);
@@ -206,9 +209,15 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     return portal.confirmInsuranceSimulation(session, assetId, null, reference, 'NEW_SALE_STATUS');
   }
 
-  function submission(selected = offer) {
+  function submission(selected = offer, disclosure: { coverageOverlap?: true } = {}) {
     return {
-      selection: { kind: 'REVIEWED', ...terms, offer: selected, adapterBinding: bindings[0] },
+      selection: {
+        kind: 'REVIEWED',
+        ...terms,
+        offer: selected,
+        ...disclosure,
+        adapterBinding: bindings[0],
+      },
       receipt: 'BOUND_V1',
     };
   }
@@ -219,12 +228,19 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(attempts.createMany).not.toHaveBeenCalled();
   }
 
-  async function expectIdempotentSimulation(confirmation: string): Promise<void> {
+  async function expectIdempotentSimulation(
+    confirmation: string,
+    disclosure: { coverageOverlap?: true } = {},
+  ): Promise<void> {
     noDispatch();
     await expect(confirm(confirmation)).resolves.toEqual(simulated);
     await expect(confirm(confirmation)).resolves.toEqual(simulated);
     expect(posts).toHaveLength(2);
-    expect(posts[0]).toEqual({ key: expect.any(String), body: submission(), status: 200 });
+    expect(posts[0]).toEqual({
+      key: expect.any(String),
+      body: submission(offer, disclosure),
+      status: 200,
+    });
     expect(z.uuid().safeParse(posts[0]?.key).success).toBe(true);
     expect(posts[1]).toEqual(posts[0]);
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
@@ -317,6 +333,22 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects coverage added between the final quote read and POST before claiming', async () => {
+    const { confirmation } = await review();
+    const diagnostics = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    overlapOnPost = true;
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expect(posts).toEqual([{ key: expect.any(String), body: submission(), status: 422 }]);
+    expectNotDisclosed(diagnostics.mock.calls, [
+      overlappingPolicy.id,
+      ...bindings,
+      offer.premiumMinor,
+      session.accessToken,
+      confirmation,
+    ]);
+    noDispatch();
+  });
+
   it('requires fresh review when coverage starts overlapping at the same price and dates', async () => {
     const { tokens, confirmation } = await review();
     policies.push(overlappingPolicy);
@@ -331,7 +363,20 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     const fresh = await quote(offer, { coverageOverlap: true });
     const reviewed = await reviewToken(fresh.tokens.sampleB, offer);
     expect(new Set(bindings).size).toBe(1);
-    await expectIdempotentSimulation(reviewed.confirmation);
+    await expectIdempotentSimulation(reviewed.confirmation, { coverageOverlap: true });
+
+    policies = [];
+    jest.setSystemTime(tomorrow);
+    await replace(sampleB);
+    const reads = sampleB.quote.mock.calls.length;
+    await expect(status(reviewed.recoveryReference)).resolves.toEqual(simulated);
+    await expect(
+      portal.recoverInsuranceNewSale(session, assetId, fresh.recoveryKey),
+    ).resolves.toEqual(simulated);
+    expect(sampleB.quote).toHaveBeenCalledTimes(reads);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
   });
 
   it('requires a new review after the quoted UTC window rolls over', async () => {

@@ -1451,11 +1451,17 @@ export async function confirmInsuranceSimulation(
   }
 
   const reviewed = { sample, window: data.window, offer };
+  const coverageOverlap = !renewal && 'coverageOverlap' in data && data.coverageOverlap;
   const adapterBinding = selectedAdapter(data, sample);
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
-      selection: { kind: 'REVIEWED', ...reviewed, ...(adapterBinding && { adapterBinding }) },
+      selection: {
+        kind: 'REVIEWED',
+        ...reviewed,
+        ...(coverageOverlap && { coverageOverlap }),
+        ...(adapterBinding && { adapterBinding }),
+      },
       receipt: 'BOUND_V1',
       ...(operation === 'NEW_SALE_STATUS' && { operation }),
       ...(renewal && {
@@ -1491,6 +1497,7 @@ export async function confirmInsuranceSimulation(
             offer.currency,
             offer.premiumMinor,
             offer.deductibleMinor,
+            ...(coverageOverlap ? [coverageOverlap] : []),
             ...(adapterBinding ? [adapterBinding] : []),
             ...(renewal ? [renewal.id, ownershipBinding] : []),
           ]),

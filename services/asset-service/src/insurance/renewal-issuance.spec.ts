@@ -40,6 +40,11 @@ const command = {
   idempotencyKey: 'sample-key',
   selection,
 };
+const overlappingSale = {
+  assetId: command.assetId,
+  idempotencyKey: command.idempotencyKey,
+  selection: { ...selection, window: fixtureSaleWindow(now), coverageOverlap: true },
+} as const;
 
 function setup() {
   const policy = {
@@ -236,13 +241,7 @@ describe('fixture renewal issuance', () => {
   it('separates the renewal key from the new-sale key', async () => {
     const { issue, insurance, provider, store } = setup();
     const sale = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
-    const first = await runWithContext(actor, () =>
-      sale.issue({
-        assetId: command.assetId,
-        idempotencyKey: command.idempotencyKey,
-        selection: { ...selection, window: fixtureSaleWindow(now) },
-      }),
-    );
+    const first = await runWithContext(actor, () => sale.issue(overlappingSale));
     expect(first.status).toBe('SIMULATED');
     const renewal = await issue();
     expect(renewal.status).toBe('SIMULATED');
@@ -250,15 +249,7 @@ describe('fixture renewal issuance', () => {
   });
 
   const simulations = [
-    [
-      'new sale',
-      NewSaleIssuanceAdapter,
-      {
-        assetId: command.assetId,
-        idempotencyKey: command.idempotencyKey,
-        selection: { ...selection, window: fixtureSaleWindow(now) },
-      },
-    ],
+    ['new sale', NewSaleIssuanceAdapter, overlappingSale],
     ['renewal', RenewalIssuanceAdapter, command],
   ] as const;
 

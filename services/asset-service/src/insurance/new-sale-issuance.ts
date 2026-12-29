@@ -33,7 +33,7 @@ import type { InsuranceService } from './insurance.service';
 export const fixtureCommandSchema = z.strictObject({
   assetId: assetIdSchema,
   idempotencyKey: z.string(),
-  selection: newSaleSelectionSchema.omit({ adapterBinding: true }),
+  selection: newSaleSelectionSchema.omit({ adapterBinding: true, coverageOverlap: true }),
 });
 
 const newSaleCommand = fixtureCommandSchema.extend({ selection: newSaleSelectionSchema });
@@ -320,7 +320,8 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     }
 
     // The durable claim predates dispatch. Rebuild only the closed fixture
-    // terms for that UTC day and require the complete owner-bound v1 hash.
+    // terms for that UTC day. The stored hash, never today's policies, identifies
+    // whether the original review included an overlap disclosure.
     const match = () =>
       this.attempts.uniqueRecovery<NewSaleSelection>({
         kind: 'newSale',
@@ -335,6 +336,10 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
               offer: fixtureOffers[sample],
               ...(saleBindings && { adapterBinding: saleBindings[sample] }),
             }))
+            .flatMap((selection): NewSaleSelection[] => [
+              selection,
+              { ...selection, coverageOverlap: true },
+            ])
             .filter(
               (selection) =>
                 newSaleHash(key, userId, assetId, selection, ownershipBinding) === requestHash,
@@ -400,14 +405,18 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         throw RastaError.notFound('Asset', assetId);
       checkAdapter(current.saleBindings);
     };
-    // Only a new dispatch needs live prices, on both sides of the durable claim.
+    // Check both price and coverage on each side of the durable claim. A
+    // completed receipt still belongs to the review that authorized dispatch.
     const validateTerms = async (): Promise<void> => {
-      const { saleBindings: bindings, ...comparison } = await this.insurance.compareQuotes(
-        assetId,
-        undefined,
-        ownershipBinding,
-      );
+      const {
+        saleBindings: bindings,
+        coverageOverlap,
+        ...comparison
+      } = await this.insurance.compareQuotes(assetId, undefined, ownershipBinding, true);
       checkAdapter(bindings);
+      if (coverageOverlap !== selection.coverageOverlap) {
+        throw RastaError.businessRule('Insurance offer changed or unavailable');
+      }
       this.assertFresh(comparison, selection);
     };
 
