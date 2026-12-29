@@ -810,7 +810,13 @@ function signedReviewer(
   };
 }
 
-it('freezes the five-unit group at the winning sealed revision through approval and replay', async () => {
+it('freezes the five-unit group at the winning sealed revision through approval and replay', () =>
+  groupedRound('SUBSTITUTION'));
+
+it('refuses a grouped grant after membership loss and issues one immutable PO on restored review and replay', () =>
+  groupedRound('MEMBERSHIP_LOSS'));
+
+async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Promise<void> {
   const h = await startCompetitiveRfqApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
@@ -856,57 +862,96 @@ it('freezes the five-unit group at the winning sealed revision through approval 
 
     const requested = await approvalEvents(db, organizationId);
     expect(requested).toHaveLength(1);
-    // One rial less rounds to the same JS Number. Keep the submitted total consistent.
-    const changedPrice = BigInt(terms.unitPriceMinor) - 1n;
-    const changedTerms = {
-      ...terms,
-      unitPriceMinor: changedPrice.toString(),
-      amountMinor: (changedPrice * BigInt(terms.quantity)).toString(),
-    };
-    const changed = await approve.submitObservation({ ...detail, terms: changedTerms }).expect(404);
-    const unobserved = await approve.decide().expect(404);
-    for (const response of [changed, unobserved])
-      expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
-    expect(await h.events(authority, 'PURCHASE_ORDER_APPROVAL_DENIED')).toStrictEqual(
-      [changed, unobserved].map((response, index) => ({
-        action: index === 0 ? 'INBOX' : 'DECISION',
-        organizationId: authority,
-        actorId: userId,
-        refusalCode: 'NOT_FOUND',
-        requestId: response.headers['x-request-id'],
-        correlationId: response.headers['x-correlation-id'],
-      })),
-    );
-    expect(await approve.observe()).toStrictEqual(terms);
+    const privateValues = [
+      organizationId,
+      approvalId,
+      id,
+      ...suppliers,
+      selection.quotationId,
+      rival.quotationId,
+      decisionKey,
+      ...confidential,
+      amountMinor,
+      terms.matrixDigest,
+      label,
+    ];
+    const memberships = api.get(OpeningMemberships);
+    const read = memberships.read.bind(memberships);
+    const live = jest.spyOn(memberships, 'read');
+    if (challenge === 'SUBSTITUTION') {
+      // One rial less rounds to the same JS Number. Keep the submitted total consistent.
+      const changedPrice = BigInt(terms.unitPriceMinor) - 1n;
+      const changedTerms = {
+        ...terms,
+        unitPriceMinor: changedPrice.toString(),
+        amountMinor: (changedPrice * BigInt(terms.quantity)).toString(),
+      };
+      const changed = await approve
+        .submitObservation({ ...detail, terms: changedTerms })
+        .expect(404);
+      const unobserved = await approve.decide().expect(404);
+      for (const response of [changed, unobserved])
+        expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
+      expect(await h.events(authority, 'PURCHASE_ORDER_APPROVAL_DENIED')).toStrictEqual(
+        [changed, unobserved].map((response, index) => ({
+          action: index === 0 ? 'INBOX' : 'DECISION',
+          organizationId: authority,
+          actorId: userId,
+          refusalCode: 'NOT_FOUND',
+          requestId: response.headers['x-request-id'],
+          correlationId: response.headers['x-correlation-id'],
+        })),
+      );
+      expect(await approve.observe()).toStrictEqual(terms);
 
-    // Only the signed tenant changes. Knowing the reviewer's key grants no access.
-    const foreign = newOrganizationId();
-    const denied = await reviewer(foreign, userId, 1, decisionKey, grant).decide().expect(404);
-    expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
-    const refusals = await approvalEvents(db, foreign);
-    expectDenials(refusals, foreign, approvalId, userId, ['NOT_FOUND']);
-    expectNotDisclosed(
-      [changed.body, unobserved.body, denied.body, refusals],
-      [
-        organizationId,
-        authority,
-        approvalId,
-        id,
-        ...suppliers,
-        selection.quotationId,
-        rival.quotationId,
-        decisionKey,
-        ...confidential,
-        amountMinor,
-        terms.matrixDigest,
-        changedTerms.unitPriceMinor,
-        changedTerms.amountMinor,
-      ],
-    );
+      // Only the signed tenant changes. Knowing the reviewer's key grants no access.
+      const foreign = newOrganizationId();
+      const denied = await reviewer(foreign, userId, 1, decisionKey, grant).decide().expect(404);
+      expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
+      const refusals = await approvalEvents(db, foreign);
+      expectDenials(refusals, foreign, approvalId, userId, ['NOT_FOUND']);
+      expectNotDisclosed(
+        [changed.body, unobserved.body, denied.body, refusals],
+        [...privateValues, authority, changedTerms.unitPriceMinor, changedTerms.amountMinor],
+      );
+    } else {
+      expect(await approve.observe()).toStrictEqual(terms);
+      // Keep the signed token, observed winner and decision key. Revoke only this membership.
+      live.mockClear().mockImplementation(async (actorId) => {
+        const current = await read(actorId);
+        if (actorId !== userId) return current;
+        return {
+          ...current,
+          memberships: current.memberships.filter((m) => m.organizationId !== authority),
+        };
+      });
+      const denied = await approve.decide().expect(404);
+      expect(live).toHaveBeenCalledWith(userId);
+      expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
+      const refusals = await approvalEvents(db, authority);
+      expectDenials(refusals, authority, approvalId, userId, ['NOT_FOUND']);
+      expect(eventEnvelopeSchema.parse(refusals[0]!.payload).payload).toMatchObject({
+        requestId: denied.headers['x-request-id'],
+        correlationId: denied.headers['x-correlation-id'],
+      });
+      expectNotDisclosed(denied.body, [...privateValues, authority, userId]);
+      expectNotDisclosed(refusals, privateValues);
+    }
     await checkHistory('PENDING', 1);
     expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual([]);
     await checkOrder(db, organizationId, id, approvalId, false, amountMinor);
     expect(await approvalEvents(db, organizationId)).toStrictEqual(requested);
+    expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+      status: 'EVALUATED',
+      version: selection.expectedVersion,
+    });
+    const denials = await approvalEvents(db, authority);
+
+    if (challenge === 'MEMBERSHIP_LOSS') {
+      live.mockImplementation(read).mockClear();
+      expect(await approve.observe()).toStrictEqual(terms);
+      expect(live).toHaveBeenCalledWith(userId);
+    }
 
     const snapshot = async () => {
       const stored = await checkOrder(db, organizationId, id, approvalId, true, amountMinor);
@@ -943,6 +988,7 @@ it('freezes the five-unit group at the winning sealed revision through approval 
       const actions = await approvalEvents(db, organizationId);
       expect(actions).toHaveLength(2);
       expect(actions[0]).toStrictEqual(requested[0]);
+      expect(await approvalEvents(db, authority)).toStrictEqual(denials);
       expect(
         purchaseOrderApprovalDecisionPayloadSchema.parse(
           eventEnvelopeSchema.parse(actions[1]!.payload).payload,
@@ -958,10 +1004,19 @@ it('freezes the five-unit group at the winning sealed revision through approval 
       expectNotDisclosed([actions, stored.events], [...confidential, decisionKey, amountMinor]);
       return { ...stored, actions };
     };
+    // Count only proofs fetched for this decision, excluding the request and observation.
+    live.mockClear();
+    const evidence = jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockClear();
+    const standing = jest
+      .spyOn(app.get<SupplierStandingSource>(SUPPLIER_STANDING), 'fetchStanding')
+      .mockClear();
     await approve
       .decide()
       .expect('Cache-Control', 'private, no-store')
       .expect(200, approve.receipt);
+    expect(live).toHaveBeenCalledWith(userId);
+    expect(evidence).toHaveBeenCalledWith(organizationId, id);
+    expect(standing).toHaveBeenCalledWith(terms.supplierOrganizationId);
     const issued = await snapshot();
     await approve
       .decide()
@@ -982,7 +1037,7 @@ it('freezes the five-unit group at the winning sealed revision through approval 
       await h.close();
     }
   }
-});
+}
 
 it('issues one order on final approval, recovers both grants and refuses changed or revoked retries', () =>
   signedRound('APPROVED'));
