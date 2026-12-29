@@ -3,7 +3,13 @@ import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { isOrderCommand, ORDER_COMMANDS, ORDER_LIST_ROLES, ORDER_PLACED } from '@/lib/order-fields';
+import {
+  isOrderCommand,
+  ORDER_COMMANDS,
+  ORDER_LIST_ROLES,
+  ORDER_PLACED,
+  type OrderListRole,
+} from '@/lib/order-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { contextHref } from '@/lib/page-context';
 import { readFlash } from '@/server/flash';
@@ -32,6 +38,7 @@ import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
+import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
 import { fetchSuppliers, type SupplierSummary } from '@/server/suppliers';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -95,8 +102,7 @@ export default async function OrderPage({
   // request form where `canRequestReturn` — a copy of marketplace-service's
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
-  let isBuyer = false;
-  let buyerOrder: OrderDetail | undefined;
+  let side: OrderListRole | null = null;
   let purchaseRewardsHref: string | undefined;
   let readHref: string | undefined;
   let queueHref = '/orders';
@@ -104,16 +110,16 @@ export default async function OrderPage({
   if (result.kind === 'OK') {
     const order = result.data;
     const caller = returnCallerOf(session);
-    const side = sideOf(caller, order);
-    isBuyer = side === 'BUYER';
-    if (isBuyer && order.buyerOrganizationId !== order.supplierOrganizationId) {
-      buyerOrder = order;
-      if (order.status === 'COMPLETED') {
-        // Reuse the session's gated purchase history link. Keep the order ID on this page.
-        purchaseRewardsHref = portalNavForSession(session).find(
-          (item) => item.destination === PURCHASE_REWARDS,
-        )?.href;
-      }
+    side = sideOf(caller, order);
+    if (
+      side === 'BUYER' &&
+      order.buyerOrganizationId !== order.supplierOrganizationId &&
+      order.status === 'COMPLETED'
+    ) {
+      // Reuse the session's gated purchase history link. Keep the order ID on this page.
+      purchaseRewardsHref = portalNavForSession(session).find(
+        (item) => item.destination === PURCHASE_REWARDS,
+      )?.href;
     }
     if (side !== null) {
       const queue = orderQueueParams(query, side);
@@ -175,6 +181,7 @@ export default async function OrderPage({
     }
   }
 
+  const isBuyer = side === 'BUYER';
   const [demoMode, finance, shipments, supplierPerformance] = await Promise.all([
     fetchDemoMode(session),
     isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
@@ -182,7 +189,9 @@ export default async function OrderPage({
     result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
       : null,
-    buyerOrder && readHref ? resolveSupplierPerformance(session, buyerOrder, readHref) : undefined,
+    result.kind === 'OK' && side && readHref
+      ? resolveSupplierPerformance(session, result.data, side, readHref)
+      : undefined,
   ]);
 
   return renderOrderPage(
@@ -219,9 +228,11 @@ const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
 
 async function resolveSupplierPerformance(
   session: WebSession,
-  { id, supplierOrganizationId }: Pick<OrderDetail, 'id' | 'supplierOrganizationId'>,
+  { id, buyerOrganizationId, supplierOrganizationId }: OrderDetail,
+  side: OrderListRole,
   readHref: string,
 ): Promise<OrderDetailScreenProps['supplierPerformance']> {
+  if (buyerOrganizationId === supplierOrganizationId) return undefined;
   const scope = supplierRecordScope(session);
   if (
     !scope ||
@@ -229,6 +240,10 @@ async function resolveSupplierPerformance(
     !provincePageEnabled('/suppliers')
   ) {
     return undefined;
+  }
+  if (side === 'SUPPLIER') {
+    const actor = supplierActor(session);
+    if (!actor || !canActAsSupplier(actor, supplierOrganizationId)) return undefined;
   }
 
   if (!organizationIdSchema.safeParse(supplierOrganizationId).success) return { kind: 'UNMATCHED' };
@@ -247,7 +262,9 @@ async function resolveSupplierPerformance(
       return {
         kind: 'UNAVAILABLE',
         retryHref:
-          canRetrySupplierRead(result) && RETURN_ORDER_ID_PATTERN.test(id) ? readHref : undefined,
+          side === 'BUYER' && canRetrySupplierRead(result) && RETURN_ORDER_ID_PATTERN.test(id)
+            ? readHref
+            : undefined,
       };
     }
     for (const entry of result.data.items) {
@@ -271,7 +288,8 @@ async function resolveSupplierPerformance(
     href: contextHref(
       pageContext(session),
       `${path}#supplier-performance`,
-      { fromOrder: supplierOrderOrigin(session, id, supplier) },
+      // Only buyers need the signed purchase-order return link.
+      side === 'BUYER' ? { fromOrder: supplierOrderOrigin(session, id, supplier) } : {},
       { bindPath: true },
     ),
   };
