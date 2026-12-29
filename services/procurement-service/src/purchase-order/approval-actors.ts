@@ -10,7 +10,7 @@ import {
 } from '@rasta/nest-common';
 import type { ProcurementAccess } from '../access/access';
 import { rfqEnabled, type ProcurementEnv } from '../config/env';
-import { policyDraft, type PolicyStep } from '../policy/dto';
+import { policyCommand, policyDraft, policyId, type PolicyStep } from '../policy/dto';
 import { WORKFLOW, type PolicySnapshot } from '../policy/policy.state-machine';
 import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
 import type { ApprovalTerms } from './approval-terms';
@@ -50,6 +50,11 @@ export function applicableApprovalSteps({
   const { organizationId, steps } = policy;
   if (organizationId !== terms.organizationId || policy.workflowKey !== WORKFLOW)
     throw RastaError.notFound(RESOURCE);
+  if (
+    !policyId.safeParse(policy.policyId).success ||
+    !policyCommand.shape.expectedVersion.safeParse(policy.policyVersion).success
+  )
+    stale();
   const draft = policyDraft.safeParse({
     organizationId,
     steps: steps.map(({ stepOrder, ...step }, index) => {

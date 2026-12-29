@@ -117,7 +117,14 @@ function round(index: number, organizationId = buyer) {
       matrixDigest: 'a'.repeat(64),
       justification,
     },
-    policy: { organizationId, workflowKey: WORKFLOW, steps: [step] },
+    policy: {
+      organizationId,
+      workflowKey: WORKFLOW,
+      policyId: 'POP_' + suffix,
+      policyVersion: 3,
+      hierarchyVersion: 2,
+      steps: [step],
+    },
     steps: [step],
     requester: { issuer: 'test', subject: 'selector', userId: 'USR-SELECTOR' },
   };
