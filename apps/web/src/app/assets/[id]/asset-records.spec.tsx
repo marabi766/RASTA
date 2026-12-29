@@ -6851,10 +6851,10 @@ describe('fixture comparison', () => {
     );
   });
 
-  it('compares contiguous offers without inventing missing terms and drops an unavailable review', async () => {
+  function renderContiguousOffers() {
     const action = jest.mocked(submitInsuranceReview);
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
-    action.mockClear().mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref });
+    action.mockClear();
     const current = {
       ...renewal,
       validTo: comparison.window.validFrom,
@@ -6880,6 +6880,11 @@ describe('fixture comparison', () => {
       />,
     );
     const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    return { action, comparisonHref, current, review, container, rerender, section };
+  }
+
+  it('compares contiguous offers without inventing missing terms', async () => {
+    const { action, container, section } = renderContiguousOffers();
     expect(section.getByRole('heading', { name: differences })).toBeVisible();
     expect(
       section.getByText('نمونهٔ الف ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۲۷۵٬۸۰۶ ریال بیشتر از نمونهٔ ب است.')
@@ -6909,6 +6914,13 @@ describe('fixture comparison', () => {
     expect(section.getAllByRole('button')).toHaveLength(1);
     expect(action).not.toHaveBeenCalled();
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('drops an unavailable contiguous review and requires a fresh choice', async () => {
+    const { action, comparisonHref, current, review, container, rerender, section } =
+      renderContiguousOffers();
+    action.mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref });
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
     fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
     expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
     expect(section.queryByRole('table')).toBeNull();
