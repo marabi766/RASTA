@@ -932,6 +932,10 @@ describe('staging changes from a verified comparison', () => {
   const originLabel = 'انتخاب نمایهٔ مبدأ طرح';
   const previewRemoval = /^پیش‌نمایش حذف «/;
   const previewExtraRemovals = 'پیش‌نمایش حذف یکجای ماژول‌های اضافی';
+  const previewCombined = 'پیش‌نمایش افزودن و حذف هم‌زمان';
+  const confirmCombined = 'تأیید افزودن و حذف در پیش‌نویس';
+  const undoCombined = 'لغو افزودن و حذف هم‌زمان';
+  const partsAndRfq = JSON.stringify({ ...plan, modules: ['parts', 'rfq'] });
   const removeDemands = 'پیش‌نمایش حذف «تجمیع تقاضاها» از پیش‌نویس';
   const removeParts = 'پیش‌نمایش حذف «سفارش مستقیم قطعات» از پیش‌نویس';
   const confirmAll = 'افزودن همهٔ موارد جاافتاده به پیش‌نویس';
@@ -971,6 +975,7 @@ describe('staging changes from a verified comparison', () => {
       const action = await diff.findByRole('button', { name: previewAll });
       expect(action).toHaveFocus();
       expect(diff.queryByRole('button', { name: previewRemoval })).toBeNull();
+      expect(diff.queryByRole('button', { name: previewCombined })).toBeNull();
       expect(download()).toBe(before);
       fireEvent.click(action);
       const impact = screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
@@ -1124,6 +1129,140 @@ describe('staging changes from a verified comparison', () => {
     return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
   }
 
+  async function reviewCombined(contents = partsAndRfq, profile = original): Promise<HTMLElement> {
+    pick(file(contents));
+    await screen.findByLabelText(originLabel);
+    const live = within(staleDraft());
+    expect(live.queryByRole('button', { name: previewCombined })).toBeNull();
+    chooseOrigin(profile);
+    fireEvent.click(await live.findByRole('button', { name: previewCombined }));
+    return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+  }
+
+  it('replaces the sole enabled module with parts, grouped demands and RFQ in one reversible local edit', async () => {
+    const { container } = boot(['inventory']);
+    await expectLocalOnly(async () => {
+      const impact = await reviewCombined();
+      const review = within(impact);
+      expect(impact).toHaveFocus();
+      expect(impact).toHaveTextContent('فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است');
+      expect(impact).not.toHaveTextContent('پیش‌نویس خالی می‌شود');
+      expect(review.getByText('ماژول‌های جاافتاده').nextElementSibling).toHaveTextContent(
+        'سفارش مستقیم قطعات، استعلام محرمانهٔ قیمت',
+      );
+      expect(review.getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+      expect(
+        review.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling,
+      ).toHaveTextContent('مدیریت موجودی انبار');
+      expect(
+        review.getByText('ماژول‌های پیش‌نویس پس از تغییر').nextElementSibling,
+      ).toHaveTextContent('سفارش مستقیم قطعات، تجمیع تقاضاها، استعلام محرمانهٔ قیمت');
+      expect(review.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+        'تدارکات',
+      );
+      expect(
+        review.getByText('سرویس‌هایی که دیگر لازم نیستند').nextElementSibling,
+      ).toHaveTextContent('انبار');
+      expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+      expect(getPlan()).toBeNull();
+      expectReadOnlyFile();
+      expect(await axe(container)).toHaveNoViolations();
+      fireEvent.click(review.getByRole('button', { name: 'انصراف' }));
+      expect(staleDraft()).toHaveFocus();
+      expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+      expect(screen.queryByRole('button', { name: undoCombined })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: previewCombined }));
+      fireEvent.click(review.getByRole('button', { name: confirmCombined }));
+      expect(JSON.parse(download())).toEqual({
+        ...plan,
+        source: createHash('sha256')
+          .update(JSON.stringify([provinceId, ['inventory']]))
+          .digest('hex'),
+        modules: targetModules,
+      });
+      expect(staleDraft()).toHaveTextContent(staleDraftMatch);
+      expect(screen.queryByRole('button', { name: previewCombined })).toBeNull();
+      expect(container.innerHTML).not.toContain(provinceId);
+      expect(container.innerHTML).not.toContain(plan.source);
+      fireEvent.click(screen.getByRole('button', { name: undoCombined }));
+      expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+      expect(getPlan()).toBeNull();
+      expect(screen.getByRole('button', { name: previewCombined })).toBeEnabled();
+    });
+  });
+
+  it('keeps current prerequisites and independent choices, removes draft dependents and restores the exact draft', async () => {
+    boot(['parts', 'procurement', 'inventory']);
+    toggle('حمل مرجوعی قطعات');
+    toggle('بیمه');
+    const before = download();
+    const checked = checkedModules();
+    const review = within(await reviewCombined());
+    expect(review.getByRole('listitem')).toHaveTextContent('حمل مرجوعی قطعات');
+    expect(
+      review.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling?.textContent,
+    ).toBe('مدیریت موجودی انبار');
+    expect(checkedModules()).toEqual(checked);
+    fireEvent.click(review.getByRole('button', { name: confirmCombined }));
+    expect(JSON.parse(download())).toEqual({
+      ...JSON.parse(before),
+      modules: ['insurance', ...targetModules],
+    });
+    fireEvent.click(screen.getByRole('button', { name: undoCombined }));
+    expect(checkedModules()).toEqual(checked);
+    expect(download()).toBe(before);
+  });
+
+  it('keeps the existing base and adds a shared prerequisite once when both file modules are already checked', async () => {
+    openTransitivePlanner();
+    toggle('پایه');
+    toggle('اول');
+    toggle('دوم');
+    const before = checkedModules();
+    const profile = JSON.stringify({ provinceId, modules: targetModules });
+    const review = within(await reviewCombined(transitive, profile));
+    expect(review.queryByText('ماژول‌های جاافتاده')).toBeNull();
+    expect(review.getByRole('listitem')).toHaveTextContent('میانی برای اول و دوم');
+    fireEvent.click(review.getByRole('button', { name: confirmCombined }));
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      modules: ['inventory', 'parts', 'procurement', 'rfq'],
+    });
+    fireEvent.click(review.getByRole('button', { name: undoCombined }));
+    expect(checkedModules()).toEqual(before);
+    expect(getPlan()).toBeNull();
+  });
+
+  it('blocks a combined edit with an independent incomplete chain and discards it on a draft change', async () => {
+    boot(['inventory']);
+    toggle('استعلام محرمانهٔ قیمت');
+    const review = within(await reviewCombined(raw));
+    expect(review.getByRole('button', { name: confirmCombined })).toBeDisabled();
+    expect(review.getByRole('listitem')).toHaveTextContent(rfqPrerequisite);
+    expect(getPlan()).toBeNull();
+    toggle('تجمیع تقاضاها');
+    expect(review.queryByRole('button', { name: confirmCombined })).toBeNull();
+    expect(JSON.parse(download()).modules).toEqual(['inventory', 'procurement', 'rfq']);
+  });
+
+  it('discards combined confirmation when the acting organization changes with an identical province profile', async () => {
+    jest
+      .mocked(provinceProfile)
+      .mockReturnValue(parseProvinceProfile({ provinceId, modules: ['inventory'] }));
+    const { rerender } = render(<ProvinceConfiguration key="organization:ORG-TEST-A" />);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    const confirm = within(await reviewCombined()).getByRole('button', { name: confirmCombined });
+    expect(confirm).toBeEnabled();
+    rerender(<ProvinceConfiguration key="organization:ORG-TEST-B" />);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    expect(confirm).not.toBeInTheDocument();
+    expectNoStaleNavigation();
+    expect(screen.queryByRole('button', { name: previewCombined })).toBeNull();
+    expect(screen.queryByRole('button', { name: confirmCombined })).toBeNull();
+    expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+    expect(getPlan()).toBeNull();
+  });
+
   it('previews grouped demands and inventory together, then cancels or confirms the dependent RFQ removal locally', async () => {
     const { container } = boot(['parts', 'procurement', 'inventory']);
     toggle('بیمه');
@@ -1261,11 +1400,11 @@ describe('staging changes from a verified comparison', () => {
     },
   );
 
-  it('discards a transitive removal preview on a catalog change even if the active IDs stay identical', async () => {
+  function planner(requires: ProvinceModule[]): React.ReactElement {
     const source = createHash('sha256')
       .update(JSON.stringify([provinceId, ['inventory', 'parts', 'procurement']]))
       .digest('hex');
-    const planner = (requires: ProvinceModule[]) => (
+    return (
       <ProvincePlanner
         source={source}
         options={[
@@ -1286,6 +1425,51 @@ describe('staging changes from a verified comparison', () => {
         وضعیت فعلی
       </ProvincePlanner>
     );
+  }
+
+  it('requires fresh verification to combine edits against a changed catalog with the same active IDs', async () => {
+    const { rerender } = render(planner(['procurement']));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    const review = within(await reviewCombined(incomplete));
+    expect(review.getByRole('button', { name: confirmCombined })).toBeEnabled();
+    expect(
+      review.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling?.textContent,
+    ).toBe('قطعات، انبار');
+    rerender(planner(['parts']));
+    expect(screen.queryByRole('button', { name: confirmCombined })).toBeNull();
+    expect(screen.queryByRole('button', { name: previewCombined })).toBeNull();
+    expect(within(staleDraft()).getByRole('alert')).toHaveTextContent(
+      'نمایه را دوباره انتخاب کنید',
+    );
+    expect(screen.getByLabelText(originLabel)).toBeEnabled();
+    expect(getPlan()).toBeNull();
+    rerender(planner(['procurement']));
+    expect(screen.queryByRole('button', { name: confirmCombined })).toBeNull();
+    rerender(planner(['parts']));
+    chooseOrigin(original);
+    fireEvent.click(await screen.findByRole('button', { name: previewCombined }));
+    expect(
+      review.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling?.textContent,
+    ).toBe('تقاضا، انبار');
+    fireEvent.click(review.getByRole('button', { name: confirmCombined }));
+    expect(JSON.parse(download()).modules).toEqual(['parts', 'rfq']);
+  });
+
+  it('also discards an additions-only confirmation when the verified catalog changes and returns', async () => {
+    const { rerender } = render(planner(['procurement']));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    const review = within(await reviewAll(incomplete));
+    expect(review.getByRole('button', { name: confirmAll })).toBeEnabled();
+    rerender(planner(['parts']));
+    expect(review.queryByRole('button', { name: confirmAll })).toBeNull();
+    expect(screen.getByLabelText(originLabel)).toBeEnabled();
+    rerender(planner(['procurement']));
+    expect(review.queryByRole('button', { name: confirmAll })).toBeNull();
+    expect(screen.getByRole('button', { name: previewAll })).toBeEnabled();
+    expect(getPlan()).toBeNull();
+  });
+
+  it('discards a transitive removal preview on a catalog change even if the active IDs stay identical', async () => {
     const { rerender } = render(planner(['procurement']));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
     toggle('میانی');
@@ -1514,6 +1698,8 @@ describe('staging changes from a verified comparison', () => {
         expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
         expect(live.queryByRole('button', { name: previewAll })).toBeNull();
         expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
+        expect(live.queryByRole('button', { name: previewCombined })).toBeNull();
+        expect(screen.queryByRole('button', { name: confirmCombined })).toBeNull();
         expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
         expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
         expect(download()).toBe(before);
