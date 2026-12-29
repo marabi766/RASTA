@@ -213,10 +213,23 @@ function RefundNotice({
           <ButtonLink href={detailHref} tone="secondary" referrerPolicy="no-referrer">
             بررسی دوبارهٔ وضعیت بازپرداخت
           </ButtonLink>
-        ) : refund.status === 'APPLIED' && refund.belowReceivedValue ? (
-          <ButtonLink href={refund.settlementHref} tone="quiet" referrerPolicy="no-referrer">
-            بررسی بازپرداخت در تسویه
-          </ButtonLink>
+        ) : refund.status === 'APPLIED' && (refund.transactionHref || refund.belowReceivedValue) ? (
+          <>
+            {refund.transactionHref && (
+              <ButtonLink
+                href={refund.transactionHref}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+              >
+                مشاهدهٔ تراکنش بازپرداخت
+              </ButtonLink>
+            )}
+            {refund.belowReceivedValue && (
+              <ButtonLink href={refund.settlementHref} tone="quiet" referrerPolicy="no-referrer">
+                بررسی بازپرداخت در تسویه
+              </ButtonLink>
+            )}
+          </>
         ) : null
       }
     >

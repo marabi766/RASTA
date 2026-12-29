@@ -128,14 +128,24 @@ function disposedValue(
   return value;
 }
 
+interface PostingReads {
+  readonly transactions: Map<string, ReturnType<typeof fetchTransaction>>;
+  readonly evidence: Map<string, ReturnType<typeof readSettlementEvidence>>;
+}
+
 // A return reverses the original order transaction. Its cumulative status can
 // include other reversals, so even a small credit can belong to a full reversal.
 async function postedTransaction(
   session: WebSession,
   record: ReturnReversal,
+  reads?: PostingReads,
 ): Promise<Transaction | undefined> {
   if (record.outcome.status !== 'APPLIED' || !provincePageEnabled('/transactions')) return;
-  const result = await fetchTransaction(session, record.transactionId);
+  const pending =
+    reads?.transactions.get(record.transactionId) ??
+    fetchTransaction(session, record.transactionId);
+  reads?.transactions.set(record.transactionId, pending);
+  const result = await pending;
   if (result.kind !== 'OK') return;
   const transaction = result.data;
   const coversCredit =
@@ -156,7 +166,10 @@ async function postedTransaction(
   )
     return;
 
-  if ((await readSettlementEvidence(session, transaction)) !== 'VERIFIED') return;
+  const evidence =
+    reads?.evidence.get(transaction.id) ?? readSettlementEvidence(session, transaction);
+  reads?.evidence.set(transaction.id, evidence);
+  if ((await evidence) !== 'VERIFIED') return;
   return transaction;
 }
 
@@ -214,6 +227,27 @@ function refundTransactionHref(
   return pageHref(session, `/transactions/${encodeURIComponent(transaction.id)}`, {
     returnOrigin: signPayload(session, ORIGIN_PURPOSE, { sealed }, ORIGIN_TTL_SECONDS),
   });
+}
+
+/** Share owner reads within one buyer page, but match and sign each verified reversal separately. */
+export function createRefundTransactionLinkReader(
+  session: WebSession,
+): (record: ReturnReversal) => Promise<string | undefined> {
+  const caller = returnCallerOf(session);
+  const reads: PostingReads = { transactions: new Map(), evidence: new Map() };
+  return async (record) => {
+    if (
+      !canReadReturnCredit(caller.roles) ||
+      !caller.organizationId ||
+      caller.organizationId !== record.payerOrganizationId ||
+      caller.organizationId === record.payeeOrganizationId ||
+      record.outcome.status !== 'APPLIED' ||
+      !record.outcome.reversalId
+    )
+      return;
+    const transaction = await postedTransaction(session, record, reads);
+    if (transaction) return refundTransactionHref(session, record.returnRequestId, transaction);
+  };
 }
 
 interface RefundTransactionOrigin {
@@ -327,8 +361,7 @@ export async function readReturnRefundEvidence(
   const { record, ceiling } = checked;
   const { outcome } = record;
   if (outcome.status !== 'APPLIED') return { refund: { status: outcome.status } };
-  // Only the detail page needs a separate transaction read. Its availability
-  // cannot change the journal evidence or add reads to list summaries.
+  // Transaction navigation is optional and cannot change the verified journal credit.
   const transaction = options?.includeTransaction
     ? await postedTransaction(session, record)
     : undefined;

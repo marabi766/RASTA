@@ -572,7 +572,13 @@ describe('resolved return to payer settlement', () => {
       returnId,
     });
     expect(document.body).not.toHaveTextContent(settlement.id);
-    expectNotDisclosed(document.body.innerHTML, [settlement.transactionId, reversalId]);
+    // The transaction identifier belongs only in the verified destination path.
+    expectNotDisclosed(document.body.innerHTML.replaceAll(`/transactions/${transaction.id}?`, ''), [
+      transaction.id,
+      reversalId,
+      transaction.disputeReason,
+      settlement.journalId,
+    ]);
     return url;
   }
 
@@ -628,6 +634,8 @@ describe('resolved return to payer settlement', () => {
   describe('buyer return list', () => {
     const firstPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED&orderId=${ORDER_ID}`;
     const listPath = `${firstPath}&cursor=${second.id}`;
+    const queueReads = [listPath, ...evidence.slice(1)];
+    const verifiedQueueReads = [...queueReads, transactionPath, settlementPath];
     const filters = {
       ctx: pageContext(payer),
       role: 'BUYER',
@@ -635,6 +643,106 @@ describe('resolved return to payer settlement', () => {
       orderId: ORDER_ID,
       cursor: second.id,
     };
+
+    it.each([
+      ['PARTIALLY_REVERSED', reversal.outcome.grossMinor, true],
+      ['REVERSED', '8900000', false],
+    ] as const)(
+      'opens the exact %s posting from the queue using only buyer GETs',
+      async (status, grossMinor, short) => {
+        jest.mocked(callGatewayWrite).mockClear();
+        const applied = { ...reversal, outcome: { ...reversal.outcome, grossMinor } };
+        const posting = { ...transaction, status };
+        respond({ items: [request] }, order, shipments, applied, posting, settlement);
+        await visit(payer, filters);
+        const row = screen.getByRole('listitem');
+        expect(row).toHaveTextContent(formatMoney(grossMinor));
+        expect(row).toHaveTextContent('هیچ انتقال بانکی واقعی');
+        const url = verifiedTransactionUrl(RETURN_ID, row);
+        if (short) reviewLink(row, RETURN_ID);
+        else expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
+        expectNotDisclosed(row.innerHTML, [
+          reversalId,
+          transaction.disputeReason,
+          settlement.journalId,
+        ]);
+
+        respond(posting, settlement);
+        await followTransaction(url);
+        expect(screen.getByText(transaction.id)).toBeVisible();
+        expect(screen.getByRole('link', { name: /مشاهدهٔ سند تسویه/ })).toHaveTextContent(
+          settlement.id,
+        );
+        linkedReturn();
+        expectScopedReads(payer, [...verifiedQueueReads, transactionPath, settlementPath]);
+      },
+    );
+
+    function expectQueueCreditWithoutTransaction(): void {
+      const row = screen.getByRole('listitem');
+      expect(row).toHaveTextContent(credit);
+      reviewLink(row, RETURN_ID);
+      expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+      expectNotDisclosed(row.innerHTML, [
+        '/transactions/',
+        'returnOrigin',
+        transaction.id,
+        STRANGER,
+      ]);
+    }
+
+    it.each([
+      ['a different transaction', { id: 'TXN-2' }],
+      ['a foreign buyer', { organizationId: STRANGER }],
+      ['a foreign supplier', { counterpartyOrganizationId: STRANGER }],
+      ['another order', { sourceReference: second.orderId }],
+      ['a different amount', { grossAmountMinor: '1', netAmountMinor: '1' }],
+      ['an unreversed payment', { status: 'SETTLED' }],
+      ['a missing posting', { settlement: null }],
+    ] as const)('keeps only the short-refund review for %s', async (_, patch) => {
+      respond({ items: [request] }, order, shipments, reversal, { ...transaction, ...patch });
+      await visit(payer, filters);
+      expectQueueCreditWithoutTransaction();
+      expectScopedReads(payer, [...queueReads, transactionPath]);
+    });
+
+    it.each([
+      ['no journal', { journalId: null }],
+      ['a different transaction', { transactionId: 'TXN-2' }],
+      ['a foreign supplier', { payeeOrganizationId: STRANGER }],
+    ] as const)('omits the queue transaction when the settlement has %s', async (_, patch) => {
+      respond({ items: [request] }, order, shipments, reversal, transaction, {
+        ...settlement,
+        ...patch,
+      });
+      await visit(payer, filters);
+      expectQueueCreditWithoutTransaction();
+      expectScopedReads(payer, verifiedQueueReads);
+    });
+
+    it('keeps a short credit available when a transaction read fails or the page is disabled', async () => {
+      respond({ items: [request] }, order, shipments, reversal);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'posting-unavailable'));
+      await visit(payer, filters);
+      expectQueueCreditWithoutTransaction();
+      expect(document.body.innerHTML).not.toContain('posting-unavailable');
+
+      respond({ items: [request] }, order, shipments, reversal);
+      await jest.mocked(provincePageEnabled).withImplementation(
+        (href) => href !== '/transactions',
+        async () => visit(payer, filters),
+      );
+      expectQueueCreditWithoutTransaction();
+      expectScopedReads(payer, [...queueReads, transactionPath, ...queueReads]);
+    });
+
+    it('does not infer a queue transaction from a legacy credit without a reversal reference', async () => {
+      const outcome = { status: 'APPLIED', grossMinor: reversal.outcome.grossMinor };
+      respond({ items: [request] }, order, shipments, { ...reversal, outcome });
+      await visit(payer, filters);
+      expectQueueCreditWithoutTransaction();
+      expectScopedReads(payer, queueReads);
+    });
 
     async function openQueueLink(): Promise<URL> {
       jest.mocked(callGatewayWrite).mockClear();
@@ -791,7 +899,7 @@ describe('resolved return to payer settlement', () => {
 
     it('retries the filtered page and opens the matching return’s verified refund with GETs', async () => {
       const params = await retryAfterListOutage();
-      respond({ items: [request] }, order, shipments, reversal);
+      respond({ items: [request] }, order, shipments, reversal, transaction, settlement);
       await visit(payer, params);
       expect(screen.queryByRole('button', { name: retryListName })).toBeNull();
       const row = screen.getByRole('listitem');
@@ -807,7 +915,7 @@ describe('resolved return to payer settlement', () => {
         ctx: pageContext(payer),
         returnQueue: expect.any(String),
       });
-      await verifyRecovery(url, [listPath, listPath, ...evidence.slice(1)]);
+      await verifyRecovery(url, [listPath, ...verifiedQueueReads]);
       expect(link(backToReturns)).toEqual(filters);
     });
 
@@ -865,7 +973,7 @@ describe('resolved return to payer settlement', () => {
         outcome: { ...reversal.outcome, reversalId: 'SRV_' + 'D'.repeat(26) },
       };
       const shipment = shipmentsFor(row);
-      respond({ items: [row] }, order, shipment, applied);
+      respond({ items: [row] }, order, shipment, applied, transaction, settlement);
       await visit(payer, filters);
       const entry = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(row.id) });
       respond(row, order, shipment, applied, transaction, settlement);
@@ -880,7 +988,7 @@ describe('resolved return to payer settlement', () => {
       const reads = detailReads.map((path) => path.replace(RETURN_ID, row.id));
       expectScopedReads(payer, [
         listPath,
-        ...reads.slice(1, evidence.length),
+        ...reads.slice(1),
         ...reads,
         transactionPath,
         settlementPath,
@@ -899,21 +1007,25 @@ describe('resolved return to payer settlement', () => {
         `/v1/orders/${ORDER_ID}`,
         ...items.map((row) => `/v1/return-shipments?returnRequestId=${row.id}&limit=50`),
         ...items.map((row) => `/v1/settlements/${settlement.id}/returns/${row.id}`),
+        transactionPath,
+        settlementPath,
       ];
       const unavailable = new GatewayRequestError(503, 'refund-unavailable');
       respond(page, order, ...items.map(shipmentsFor));
       gateway.mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable);
-      respond({ ...reversal, returnRequestId: items[2].id });
+      respond({ ...reversal, returnRequestId: items[2].id }, transaction, settlement);
       await visit(payer, filters);
       expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
       expect(screen.getAllByRole('listitem')[2]).toHaveTextContent(credit);
       reviewLink(screen.getAllByRole('listitem')[2], items[2].id);
+      verifiedTransactionUrl(items[2].id, screen.getAllByRole('listitem')[2]);
 
       const params = submitFilteredPage(refreshListName);
       const confirmed = { ...reversal, returnRequestId: items[0].id };
       const pending = { ...reversal, returnRequestId: items[1].id, outcome: { status: 'PENDING' } };
       respond(page, order, ...items.map(shipmentsFor), confirmed, pending);
       gateway.mockRejectedValueOnce(unavailable);
+      respond(transaction, settlement);
       await visit(payer, params);
       const rows = screen.getAllByRole('listitem');
       expect(rows).toHaveLength(items.length);
@@ -928,6 +1040,8 @@ describe('resolved return to payer settlement', () => {
       ).toBeVisible();
       expect(link('صفحهٔ بعد')).toEqual({ ...filters, cursor: nextCursor });
       reviewLink(rows[0], items[0].id);
+      verifiedTransactionUrl(items[0].id, rows[0]);
+      expect(screen.getAllByRole('link', { name: transactionName })).toHaveLength(1);
       expectNotDisclosed(document.body.innerHTML, ['refund-unavailable']);
 
       const retry = submitFilteredPage(refreshListName);
@@ -935,6 +1049,7 @@ describe('resolved return to payer settlement', () => {
         ...pending,
         returnRequestId: items[2].id,
       });
+      respond(transaction, settlement);
       await visit(payer, retry);
       expect(screen.getAllByText(/بازپرداخت در انتظار تصمیم/)).toHaveLength(2);
       expect(screen.queryByRole('button', { name: refreshListName })).toBeNull();
@@ -956,7 +1071,7 @@ describe('resolved return to payer settlement', () => {
 
     it('reviews a recovered credit and retries the same signed settlement using only GETs', async () => {
       const params = await recheckAfterUnavailableRefund();
-      respond({ items: [request] }, order, shipments, reversal);
+      respond({ items: [request] }, order, shipments, reversal, transaction, settlement);
       await visit(payer, params);
       expect(screen.getAllByText(credit)).toHaveLength(1);
       const url = reviewLink(screen.getByRole('listitem'), RETURN_ID);
@@ -980,8 +1095,7 @@ describe('resolved return to payer settlement', () => {
       expect(screen.getByText(credit)).toBeVisible();
       expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
       expectScopedReads(payer, [
-        listPath,
-        ...evidence.slice(1),
+        ...verifiedQueueReads,
         settlementPath,
         settlementPath,
         transactionPath,
@@ -990,10 +1104,10 @@ describe('resolved return to payer settlement', () => {
     });
 
     it('rejects substitution of the return, settlement or organization before a review read', async () => {
-      respond({ items: [request] }, order, shipments, reversal);
+      respond({ items: [request] }, order, shipments, reversal, transaction, settlement);
       await visit(payer, filters);
       const url = reviewLink(screen.getByRole('listitem'), RETURN_ID);
-      expectScopedReads(payer, [listPath, ...evidence.slice(1)]);
+      expectScopedReads(payer, verifiedQueueReads);
       gateway.mockClear();
 
       const changedReturn = new URL(url.href);
@@ -1040,12 +1154,17 @@ describe('resolved return to payer settlement', () => {
 
     async function visitResolvedRows(
       evidence: readonly Record<string, unknown>[],
+      expectPosting = true,
     ): Promise<(typeof request)[]> {
       const items = evidence.map((_, index) => resolvedRow(index));
       const responses = new Map<string, unknown>([
         ['/v1/returns?role=BUYER&limit=20', { items: [...items, REQUESTED] }],
         [`/v1/orders/${ORDER_ID}`, order],
       ]);
+      if (expectPosting) {
+        responses.set(transactionPath, transaction);
+        responses.set(settlementPath, settlement);
+      }
       items.forEach((row, index) => {
         responses.set(`/v1/return-shipments?returnRequestId=${row.id}&limit=50`, shipmentsFor(row));
         responses.set(`/v1/settlements/${settlement.id}/returns/${row.id}`, {
@@ -1081,16 +1200,37 @@ describe('resolved return to payer settlement', () => {
       const other = reviewLink(second, items[1].id, 2);
       expect(other.searchParams.get('lookup')).not.toBe(original.searchParams.get('lookup'));
       expect(document.body.innerHTML).not.toContain(siblingId);
+      const firstUrl = verifiedTransactionUrl(items[0].id, first);
+      const secondUrl = verifiedTransactionUrl(items[1].id, second);
+      gateway.mockClear();
+      await followTransaction(firstUrl);
+      linkedReturn(items[0].id);
+      await followTransaction(secondUrl);
+      linkedReturn(items[1].id);
+      expectScopedReads(payer, [transactionPath, settlementPath, transactionPath, settlementPath]);
     });
 
-    it('withholds both credits and links when distinct returns reuse a reversal across batches', async () => {
-      const pending = { ...reversal, outcome: { status: 'PENDING' } };
-      await visitResolvedRows([reversal, pending, pending, pending, reversal]);
-      expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
-      expect(screen.getAllByText(/بازپرداخت در انتظار تصمیم/)).toHaveLength(3);
-      expectNotDisclosed(document.body.innerHTML, [credit, settlement.id, reversalId]);
-      expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
-    });
+    it.each([0, 3])(
+      'withholds both credits and links for a repeated reversal with %i intervening rows',
+      async (gap) => {
+        const pending = { ...reversal, outcome: { status: 'PENDING' } };
+        await visitResolvedRows(
+          [reversal, ...Array.from({ length: gap }, () => pending), reversal],
+          false,
+        );
+        expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
+        expect(screen.queryAllByText(/بازپرداخت در انتظار تصمیم/)).toHaveLength(gap);
+        expectNotDisclosed(document.body.innerHTML, [
+          credit,
+          settlement.id,
+          reversalId,
+          transaction.id,
+          'returnOrigin',
+        ]);
+        expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
+        expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+      },
+    );
 
     it('binds each outcome to its own row and discloses only verified simulated credit', async () => {
       const items = await visitResolvedRows([
@@ -1120,7 +1260,10 @@ describe('resolved return to payer settlement', () => {
       for (const row of rows.slice(1)) expect(row).not.toHaveTextContent(/کیف پول|ریال|اعتبار/);
       expect(document.body).not.toHaveTextContent(formatMoney('8900000'));
       reviewLink(rows[0], items[0].id);
-      for (const row of rows.slice(1)) expect(row.innerHTML).not.toContain(settlement.id);
+      verifiedTransactionUrl(items[0].id, rows[0]);
+      for (const row of rows.slice(1)) {
+        expectNotDisclosed(row.innerHTML, [settlement.id, transaction.id, 'returnOrigin']);
+      }
     });
 
     it.each([
@@ -1140,6 +1283,7 @@ describe('resolved return to payer settlement', () => {
       const row = screen.getByRole('listitem');
       expect(row).toHaveTextContent(RETURN_ID);
       expect(row).not.toHaveTextContent(/بازپرداخت|تسویه|کیف پول|ریال/);
+      expectNotDisclosed(row.innerHTML, [transaction.id, 'returnOrigin', reversalId]);
       expect(screen.queryByText(/اعتبار کمتر از ارزش/)).toBeNull();
       expect(row).not.toHaveAttribute('data-below-received');
       expect(gateway).toHaveBeenCalledTimes(1);
@@ -1151,10 +1295,11 @@ describe('resolved return to payer settlement', () => {
     it('keeps verified credit visible if another order read fails', async () => {
       respond({ items: [request, { ...resolvedRow(2), orderId: second.orderId }] }, order);
       gateway.mockRejectedValueOnce(new Error('unavailable'));
-      respond(shipments, reversal);
+      respond(shipments, reversal, transaction, settlement);
       await visit(payer, {});
       const rows = screen.getAllByRole('listitem');
       expect(rows[0]).toHaveTextContent(credit);
+      verifiedTransactionUrl(RETURN_ID, rows[0]);
       expect(rows[1]).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
       expect(rows[1]).not.toHaveTextContent(/کیف پول|ریال/);
     });
