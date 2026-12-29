@@ -147,7 +147,8 @@ export default async function SupplierPage({
     retryRecord && scope.kind === 'PLATFORM' && query.fromOrder !== undefined
       ? pendingOrderOrigin(query)
       : undefined;
-  const { fromProduct, fromOffer, ...selection } = (canReturn ? comparison : undefined) ?? {};
+  // A validated comparison survives an outage. Only a verified record can target an offer.
+  const { fromProduct, fromOffer, ...selection } = comparison ?? {};
   const target =
     canReturn && fromProduct && fromOffer
       ? reviewedOfferTarget(context, result.data, fromProduct, fromOffer)
