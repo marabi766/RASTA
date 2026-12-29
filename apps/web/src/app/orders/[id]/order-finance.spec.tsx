@@ -1,10 +1,12 @@
 import { render, screen, within, type RenderResult } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 import { Children, isValidElement, type ReactNode } from 'react';
 
 import TransactionPage from '@/app/transactions/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import type { ShipmentSummary } from '@/server/inventory';
 import { readOrderFinance } from '@/server/order-finance';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
@@ -30,6 +32,11 @@ jest.mock('@/server/gateway', () => ({
   callGateway: jest.fn(),
   callGatewayWrite: jest.fn(),
 }));
+jest.mock('@/server/order-finance', () => {
+  const actual =
+    jest.requireActual<typeof import('@/server/order-finance')>('@/server/order-finance');
+  return { ...actual, readOrderFinance: jest.fn(actual.readOrderFinance) };
+});
 jest.mock('@/server/province', () => ({
   ...jest.requireActual<typeof import('@/server/province')>('@/server/province'),
   provincePageEnabled: jest.fn(),
@@ -139,6 +146,7 @@ async function visit({
   simulated = true,
   verified = false,
   current = order,
+  shipments = [],
   linked = {},
   record = {},
   evidence,
@@ -154,6 +162,7 @@ async function visit({
     economicTransactionId: string;
     economicSettlementId: string | null;
   };
+  shipments?: ShipmentSummary[];
   linked?: Record<string, unknown>;
   record?: Record<string, unknown> | GatewayRequestError;
   evidence?: typeof settlement | GatewayRequestError;
@@ -172,7 +181,9 @@ async function visit({
       first = false;
       return { data, correlationId };
     }
-    if (path.startsWith('/v1/returns?') || path.startsWith('/v1/shipments?'))
+    if (path.startsWith('/v1/shipments?'))
+      return { data: { items: shipments, hasMore: false, nextCursor: null }, correlationId };
+    if (path.startsWith('/v1/returns?'))
       return { data: { items: [], nextCursor: null }, correlationId };
     if (path === '/v1/wallets/provider/disclosure') return { data: { simulated }, correlationId };
     if (path === `/v1/transactions/${transaction.id}`) {
@@ -233,6 +244,76 @@ async function visit({
   expect(callGatewayWrite).not.toHaveBeenCalled();
   return view;
 }
+
+it('keeps buyer tracking when the finance reader rejects and verifies fresh evidence on retry', async () => {
+  const shipment: ShipmentSummary = {
+    id: 'SHP_01J0000000000000000000000A',
+    organizationId: SUPPLIER,
+    consigneeOrganizationId: BUYER,
+    originWarehouseId: 'WHS_PRIVATE',
+    orderReference: order.id,
+    legs: [],
+    status: 'DELIVERED',
+    createdAt: order.createdAt,
+    dispatchedAt: order.fulfilledAt,
+    deliveredAt: order.receiptConfirmedAt,
+    version: 3,
+  };
+  jest.mocked(readOrderFinance).mockRejectedValueOnce(new Error('private-reason'));
+  const failed = await visit({
+    current: { ...order, status: 'SETTLING', completedAt: null, economicSettlementId: null },
+    shipments: [shipment],
+  });
+  const summary = within(screen.getByRole('region', { name: 'وضعیت سفارش' }));
+  expect(summary.getByText(order.id)).toBeVisible();
+  expect(summary.getByText('در حال تسویه')).toBeVisible();
+  expect(screen.queryByText('تکمیل‌شده')).toBeNull();
+  expect(screen.queryByText('تسویه‌شده')).toBeNull();
+  expect(screen.queryByText(/سفارش تکمیل شده است/)).toBeNull();
+  expect(screen.getByText('تحویل‌شده')).toBeVisible();
+  const tracking = screen.getByRole('link', { name: new RegExp(shipment.id) });
+  expect(tracking).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${shipment.id}?from=order&${CONTEXT_PARAM}=${pageContext(sessionFor(BUYER))}`,
+  );
+  expect(tracking).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(finance()).toHaveTextContent(unavailable);
+  expect(finance()).not.toHaveTextContent(/[0-9۰-۹]|ریال|تومان/);
+  expect(gateway.mock.calls.some(([r]) => r.path.startsWith('/v1/transactions'))).toBe(false);
+  const retry = within(finance()).getByRole<HTMLAnchorElement>('link', { name: retryTransaction });
+  const query = Object.fromEntries(new URL(retry.href).searchParams);
+  failed.unmount();
+
+  await visit({
+    query,
+    shipments: [shipment],
+    verified: true,
+    record: { status: 'SETTLED' },
+    evidence: settlement,
+  });
+  expectTransactionReads(BUYER);
+  expect(screen.getByText('تکمیل‌شده')).toBeVisible();
+  expect(finance()).toHaveTextContent('تسویه‌شده');
+  expect(finance()).not.toHaveTextContent(unavailable);
+});
+
+it('preserves the sign-in redirect before reading the order or finance', async () => {
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  await expect(
+    OrderPage({ params: Promise.resolve({ id: order.id }), searchParams: Promise.resolve({}) }),
+  ).rejects.toMatchObject({
+    digest: expect.stringContaining(`/login?returnTo=${encodeURIComponent(`/orders/${order.id}`)}`),
+  });
+  expect(gateway).not.toHaveBeenCalled();
+  expect(readOrderFinance).not.toHaveBeenCalled();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('propagates a sign-in redirect from the finance reader', async () => {
+  jest.mocked(readOrderFinance).mockImplementationOnce(async () => redirect('/login'));
+  await expect(visit()).rejects.toMatchObject({ digest: expect.stringContaining('/login') });
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
 
 it('rechecks a failed transaction in the same queue and only links a matching read', async () => {
   const queue = {
@@ -541,6 +622,9 @@ it.each([
 
 it('denies the order itself to an auditor even alongside the administrator role', async () => {
   await visit({ roles: ['ORGANIZATION_ADMIN', 'AUDITOR'] });
+  expect(screen.getByText('دسترسی به سفارش‌ها در اختیار شما نیست.')).toBeVisible();
+  expect(readOrderFinance).not.toHaveBeenCalled();
+  expect(screen.queryByRole('region', { name: 'رهگیری محموله فیزیکی' })).toBeNull();
   expect(screen.queryByRole('heading', { name: heading })).toBeNull();
   expect(gateway.mock.calls.some(([r]) => /^\/v1\/(orders|transactions)/.test(r.path))).toBe(false);
 });

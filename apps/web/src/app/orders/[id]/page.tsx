@@ -1,5 +1,5 @@
 import { organizationIdSchema } from '@rasta/contracts';
-import { redirect } from 'next/navigation';
+import { redirect, unstable_rethrow } from 'next/navigation';
 import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
@@ -185,7 +185,12 @@ export default async function OrderPage({
   const isBuyer = side === 'BUYER';
   const [demoMode, finance, shipments, supplierPerformance] = await Promise.all([
     fetchDemoMode(session),
-    isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
+    isBuyer && result.kind === 'OK'
+      ? readOrderFinance(session, result.data).catch((error: unknown) => {
+          unstable_rethrow(error);
+          return { kind: 'UNVERIFIED' } as const;
+        })
+      : null,
     // Inventory checks the acting party and its own read permissions independently.
     result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))

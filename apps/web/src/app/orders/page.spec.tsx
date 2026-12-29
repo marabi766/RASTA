@@ -43,6 +43,7 @@ import { IDLE_ORDER_COMMAND_FORM } from './[id]/form-state';
 import OrderPage from './[id]/page';
 
 let mockReferrer: string | null = null;
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/headers', () => ({
   headers: async () => ({ get: (name: string) => (name === 'referer' ? mockReferrer : null) }),
 }));

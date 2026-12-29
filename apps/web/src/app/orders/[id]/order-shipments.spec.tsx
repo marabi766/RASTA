@@ -21,6 +21,7 @@ import { BUYER, COMPLETED_ORDER, ORDER_ID, STRANGER, SUPPLIER } from '@/test/ret
 import { actingAccessToken } from '@/test/session-token';
 import OrderPage from './page';
 
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/navigation', () => ({
   redirect: (url: string) => {
     throw new Error('NEXT_REDIRECT:' + url);
