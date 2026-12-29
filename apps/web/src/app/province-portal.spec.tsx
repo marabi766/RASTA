@@ -482,7 +482,25 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
   jest
     .mocked(callGateway)
     .mockResolvedValueOnce({ data: { items: [draft], nextCursor: null }, correlationId: 'list' })
-    .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+    .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
+    .mockResolvedValueOnce({
+      data: {
+        items: [
+          {
+            id: 'SUP_1',
+            organizationId: actor.organizationId,
+            displayName: 'تأمین‌کنندهٔ نمونه',
+            status: 'ACTIVE',
+            capabilities: [],
+            qualifiedFor: [],
+            registeredAt: '2026-08-01T08:00:00.000Z',
+          },
+        ],
+        nextCursor: null,
+        hasMore: false,
+      },
+      correlationId: 'supplier',
+    });
   const { default: SellerOffersPage } = await import('./marketplace/offers/page');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const page = await SellerOffersPage({ searchParams: Promise.resolve({}) });
@@ -493,8 +511,15 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
   expect(reads.map(({ path }) => path)).toEqual([
     '/v1/offers',
     '/v1/wallets/provider/disclosure',
+    `/v1/suppliers?limit=200&organizationId=${actor.organizationId}`,
   ]);
   for (const { credential } of reads) expect(credential.organizationId).toBe(actor.organizationId);
+  const performance = editor.querySelectorAll('a[href$="#supplier-performance"]');
+  expect(performance).toHaveLength(1);
+  expect(performance[0]?.getAttribute('href')).toMatch(
+    /^\/suppliers\/SUP_1\?ctx=[A-Za-z0-9_-]+#supplier-performance$/,
+  );
+  expect(performance[0]?.textContent).toContain('مشاهدهٔ عملکرد تأمین‌کننده');
   expect(editor.textContent).toContain('حالت نمایشی');
   expect(editor.querySelector('details summary')?.textContent).toContain('ویرایش پیشنهاد');
   const field = (name: string): string | undefined =>
