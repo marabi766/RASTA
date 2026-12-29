@@ -682,7 +682,7 @@ function fixtureAggregate(sql, table) {
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
     .find((part) => part.includes('FROM public.' + table + ' t WHERE'));
   assert.ok(column);
-  // SQLite MIN over EXISTS (0 or 1) is bool_and. Exercise the ledger digest
+  // SQLite MIN over EXISTS (0 or 1) is bool_and. Exercise the economic digests
   // with SQLite JSON equivalents, keeping the large amounts inside SQL.
   const check = column.replaceAll('public.', '').replace('bool_and(', 'min(');
   if (table === 'quotation_receipt') {
@@ -698,14 +698,18 @@ function fixtureAggregate(sql, table) {
       .replaceAll('t.revision::text', 'CAST(t.revision AS TEXT)')
       .replaceAll(' ~ ', ' REGEXP ');
   }
-  if (table === 'ledger_entry') {
+  if (table === 'ledger_entry' || table === 'payment_intent') {
     return check
       .replace('encode(sha256(convert_to(', 'sha256(')
       .replace(", 'UTF8')), 'hex')", ')')
       .replaceAll('jsonb_agg(', 'json_group_array(')
+      .replaceAll('jsonb_build_array(', 'json_array(')
+      .replaceAll(/(w\.\w+_minor)::text/g, 'CAST($1 AS TEXT)')
       .replace(
         'to_jsonb(t)',
-        'json_array(t.id, t.journal_id, t.organization_id, t.account_id, t.currency, t.direction, t.amount_minor)',
+        table === 'payment_intent'
+          ? 'json_array(t.id, t.organization_id, t.wallet_id, t.currency)'
+          : 'json_array(t.id, t.journal_id, t.organization_id, t.account_id, t.currency, t.direction, t.amount_minor)',
       )
       .replace('to_jsonb(j)', 'json_array(j.id, j.organization_id, j.description)')
       .replaceAll('::text', '')
@@ -1119,12 +1123,16 @@ test('economic SQL checks every intent, task, resolution and ledger leg before h
   assert.ok(base);
   for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
     const query = sql.replace(/\s+/g, ' ');
+    assert.doesNotMatch(query, /\b(?:insert|update|delete|merge|truncate|alter|drop|call|copy)\b/i);
     assert.match(query, /jsonb_agg\(to_jsonb\(j\) ORDER BY j\.id COLLATE "C"\)/);
     const guards = query.matchAll(/CASE WHEN bool_and\(EXISTS \( (.*?) \)\) THEN encode/g);
     assert.deepEqual(
       Array.from(guards, ([, condition]) => condition),
       [
         'SELECT 1 FROM public.wallet w ' +
+          'JOIN public.ledger_account a ON a.organization_id = w.organization_id ' +
+          'AND a.id = w.ledger_account_id AND a.currency = w.currency ' +
+          "AND a.purpose = 'WALLET' AND a.account_type = 'LIABILITY' " +
           'WHERE w.organization_id = t.organization_id AND w.id = t.wallet_id AND w.currency = t.currency',
         'SELECT 1 FROM public.payment_intent p ' +
           'WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id ' +
@@ -1143,26 +1151,80 @@ test('economic SQL checks every intent, task, resolution and ledger leg before h
   }
 });
 
-test('one broken wallet link invalidates all intent evidence for just that tenant', async (t) => {
-  const { sql } = await economicCheck(profile);
+const walletSnapshot = {
+  link: 'wallet-0',
+  account: 'account-0',
+  id: 'account-0',
+  type: 'LIABILITY',
+  ledger: paymentMinor * 2n,
+  pending: paymentMinor,
+  available: paymentMinor,
+  unrelated: 0n,
+};
+
+/** @param {import('node:test').TestContext} t @param {string} sql */
+function walletEvidence(t, sql) {
   const expression = fixtureAggregate(sql, 'payment_intent');
-  const db = new DatabaseSync(':memory:');
+  const db = new DatabaseSync(':memory:', { readOnly: true });
   t.after(() => db.close());
+  db.function('sha256', (value) =>
+    typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null,
+  );
   const readback = db.prepare(`
     WITH tenants(tenant) AS (VALUES ($a), ($b)),
-         wallet(organization_id, id, currency) AS (
-           VALUES ($a, 'wallet-0', 'IRR'), ($b, 'wallet-1', 'IRR'), ($a, 'other', 'USD')
+         ledger_account(organization_id, id, currency, purpose, account_type) AS (
+           VALUES ($a, $id, 'IRR', 'WALLET', $type), ($b, 'account-1', 'IRR', 'WALLET', 'LIABILITY'),
+                  ($a, 'account-0-usd', 'USD', 'WALLET', 'LIABILITY'),
+                  ($a, 'account-0-escrow', 'IRR', 'ESCROW', 'LIABILITY')
          ),
-         payment_intent(organization_id, wallet_id, currency) AS (
-           VALUES ($a, 'wallet-0', 'IRR'), ($a, $link, 'IRR'), ($b, 'wallet-1', 'IRR')
+         wallet(organization_id, id, currency, ledger_account_id, ledger_balance_minor,
+                pending_balance_minor, available_balance_minor) AS (
+           VALUES ($a, 'wallet-0', 'IRR', $account, $ledger, $pending, $available),
+                  ($b, 'wallet-1', 'IRR', 'account-1', 1, 0, 1),
+                  ($a, 'other', 'USD', 'account-0-usd', $unrelated, 0, $unrelated)
+         ),
+         payment_intent(organization_id, id, wallet_id, currency) AS (
+           VALUES ($a, 'intent-0', 'wallet-0', 'IRR'), ($a, 'intent-0b', $link, 'IRR'),
+                  ($b, 'intent-1', 'wallet-1', 'IRR')
          )
     SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
-  /** @param {string} link */
-  const evidence = (link) =>
-    readback.all({ a: tenants[0], b: tenants[1], link }).map((row) => row.evidence);
-  assert.deepEqual(evidence('wallet-0'), [2, 1]);
-  for (const link of ['missing', 'wallet-1', 'other']) {
-    assert.deepEqual(evidence(link), [null, 1]);
+  /** @param {Partial<typeof walletSnapshot>} [change] */
+  return function evidence(change = {}) {
+    return readback
+      .all({ a: tenants[0], b: tenants[1], ...walletSnapshot, ...change })
+      .map(({ evidence }) => {
+        assert.ok(
+          evidence === null || (typeof evidence === 'string' && /^[a-f0-9]{64}$/.test(evidence)),
+        );
+        return evidence;
+      });
+  };
+}
+
+test('one broken wallet or account link invalidates all intent evidence for just that tenant', async (t) => {
+  const base = TRANSACTION_CHECKS.get('rasta_economic');
+  assert.ok(base);
+  for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
+    const evidence = walletEvidence(t, sql);
+    const [a, b] = evidence();
+    assert.ok(a && b);
+    assert.deepEqual(evidence({ unrelated: paymentMinor }), [a, b]);
+    for (const change of [
+      { link: 'missing' },
+      { link: 'wallet-1' },
+      { link: 'other' },
+      { account: 'missing' },
+      { account: 'account-1' },
+      { account: 'account-0-usd' },
+      { account: 'account-0-escrow' },
+      { type: 'ASSET' },
+    ]) {
+      assert.deepEqual(evidence(change), [null, b]);
+    }
+    // Even an otherwise valid replacement account must change the pinned binding.
+    const [replaced, unchanged] = evidence({ id: 'account-0-new', account: 'account-0-new' });
+    assert.ok(replaced && replaced !== a);
+    assert.equal(unchanged, b);
   }
 });
 
@@ -1302,7 +1364,9 @@ for (const [scenario, change, expected] of /** @type {const} */ ([
   });
 }
 
-const ledgerColumn = 4; // tenant, intent, task, resolution, ledger
+// Economic evidence starts with tenant, intent, task, resolution, ledger.
+const intentColumn = 1;
+const ledgerColumn = 4;
 
 test('restored ledger pins only the headers referenced by each tenant’s legs', async (t) => {
   const base = TRANSACTION_CHECKS.get('rasta_economic');
@@ -1330,14 +1394,18 @@ test('restored ledger pins only the headers referenced by each tenant’s legs',
   }
 });
 
-/** @param {import('node:test').TestContext} t @param {string} sql */
-function crossBookFixture(t, sql) {
+/**
+ * Feed the SQL aggregate through the same private readback used by restore and recheck.
+ * @param {import('node:test').TestContext} t
+ * @param {string} sql
+ * @param {number} column
+ * @param {() => import('node:sqlite').SQLOutputValue[]} readPins
+ */
+function pinnedEconomicRestore(t, sql, column, readPins) {
   const source = fixture(t, 'clean', profile, true);
-  const { db, evidence } = restoredLedger(t);
-  const before = evidence(sql, 'pin');
+  const before = readPins();
   const trusted = JSON.parse(source.bundle.restoreManifest);
-  for (const [i, pin] of before.entries())
-    trusted.transactions.rasta_economic[i][ledgerColumn] = pin;
+  for (const [i, pin] of before.entries()) trusted.transactions.rasta_economic[i][column] = pin;
   source.bundle.restoreManifest = JSON.stringify(trusted);
   const { run } = source.drill;
   source.drill.run = async (command, args, options) => {
@@ -1345,10 +1413,72 @@ function crossBookFixture(t, sql) {
     if (options.database !== 'rasta_economic' || options.input !== sql) return output;
     assert.equal(options.privateOutput, true);
     const [database, rows] = JSON.parse(output);
-    for (const [i, pin] of evidence(sql, 'pin').entries()) rows[i][ledgerColumn] = pin;
+    for (const [i, pin] of readPins().entries()) rows[i][column] = pin;
     return JSON.stringify([database, rows]);
   };
-  return { db, evidence, before, restore: () => disposable(source).restore(recoveryPlan(profile)) };
+  return {
+    before,
+    state: source.state,
+    restore: () => disposable(source).restore(recoveryPlan(profile)),
+  };
+}
+
+for (const [field, change] of /** @type {const} */ ([
+  ['ledger account', { account: 'account-0-escrow' }],
+  ['ledger balance', { ledger: walletSnapshot.ledger - 1n }],
+  ['pending balance', { pending: walletSnapshot.pending - 1n }],
+  ['available balance', { available: walletSnapshot.available - 1n }],
+  [
+    'consistent one-rial increase',
+    { ledger: walletSnapshot.ledger + 1n, available: walletSnapshot.available + 1n },
+  ],
+])) {
+  test(`restore and recheck reject a wallet-only change (${field})`, async (t) => {
+    const { sql } = await economicCheck(profile);
+    const evidence = walletEvidence(t, sql);
+    /** @type {Partial<typeof walletSnapshot>} */
+    let wallet = {};
+    const snapshot = () => pinnedEconomicRestore(t, sql, intentColumn, () => evidence(wallet));
+    const clean = snapshot();
+    const restored = await clean.restore();
+    await restored.recheck('economic');
+    await restored.recheck();
+    const altered = snapshot();
+    wallet = change;
+    const [changed, unaffected] = evidence(wallet);
+    assert.equal(unaffected, clean.before[1]);
+    assert.notEqual(changed, clean.before[0]);
+    if ('account' in change) assert.equal(changed, null);
+    else assert.ok(changed);
+
+    /** @param {unknown} error */
+    function privateFailure(error) {
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, reconciliationFailure.message);
+      assert.deepEqual(error.provinceFailure, reconciliationFailure.provinceFailure);
+      const output = JSON.stringify(restored) + error.message + JSON.stringify(error);
+      assertNoPaymentDetails(output);
+      for (const value of [
+        ...clean.before,
+        changed,
+        walletSnapshot.ledger,
+        ...Object.values(change),
+      ])
+        if (value !== null) assert.ok(!output.includes(String(value)));
+      return true;
+    }
+    await assert.rejects(altered.restore(), privateFailure);
+    await assert.rejects(restored.recheck('economic'), privateFailure);
+    await assert.rejects(restored.recheck(), privateFailure);
+    assert.deepEqual(clean.state.restores, databases);
+  });
+}
+
+/** @param {import('node:test').TestContext} t @param {string} sql */
+function crossBookFixture(t, sql) {
+  const { db, evidence } = restoredLedger(t);
+  const pinned = pinnedEconomicRestore(t, sql, ledgerColumn, () => evidence(sql, 'pin'));
+  return { db, evidence, ...pinned };
 }
 
 for (const [field, change] of [
@@ -4920,6 +5050,10 @@ test('guarded snapshot CLI rejects payment evidence from the other tenant before
   const { report, operations } = result;
   const steps = verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
   assert.match(steps, /wallet in the same organization and currency/);
+  assert.match(
+    steps,
+    /linked ledger account and the wallet’s ledger, pending and available balances/,
+  );
   assert.match(steps, /same tenant, task and intent/);
   assert.match(steps, /DONE tasks for a resolution, actor and completion time/);
   assert.match(steps, /approved resolution must reference a DONE task/);
