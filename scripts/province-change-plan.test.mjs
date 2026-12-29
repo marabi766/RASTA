@@ -255,16 +255,20 @@ function offlineLauncher(root) {
   symlinkSync(new URL('../packages/config/', import.meta.url), join(scope, 'config'), 'dir');
   copyFileSync(new URL('./province-start.mjs', import.meta.url), join(cwd, 'start.mjs'));
   mkdirSync(join(cwd, 'dist'));
-  // Only a valid normal invocation may reach this synthetic entry point.
+  // Only a valid normal invocation may reach the corresponding synthetic entry point.
   const entryLoaded = 42;
+  const webLoaded = 43;
+  const webBin = join(cwd, 'node_modules', 'next', 'dist', 'bin');
+  mkdirSync(webBin, { recursive: true });
   writeFileSync(join(cwd, 'dist/main.js'), `process.exit(${entryLoaded});`);
+  writeFileSync(join(webBin, 'next.js'), `process.exit(${webLoaded});`);
 
   /**
    * @param {string} profile
    * @param {string} digest
    * @param {string} app
    * @param {string | null} databaseSetting
-   * @param {'mismatch' | 'disabled' | 'bundle'} [issue]
+   * @param {'mismatch' | 'disabled' | 'bundle' | 'database'} [issue]
    */
   return function launch(profile, digest, app, databaseSetting, issue) {
     writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@rasta/' + app }));
@@ -284,11 +288,29 @@ function offlineLauncher(root) {
         assert.equal(result.status, 1);
         assertLauncherError(result.stderr, issue);
       } else {
-        assert.equal(result.status, flags.length ? 0 : entryLoaded);
+        const expectedEntry = app === 'web' ? webLoaded : entryLoaded;
+        assert.equal(result.status, flags.length ? 0 : expectedEntry);
         assert.ok(result.stderr === '', 'Unexpected launcher error');
       }
     }
   };
+}
+
+/**
+ * @param {{plan: import('./province-bundle-plan.mjs').BundlePlan, digest: string}} bundle
+ * @param {string} selectionDigest
+ */
+function preflightTargets(bundle, selectionDigest) {
+  const settings = new Map(
+    bundle.plan.databaseSettings.runtime.map((setting) => [
+      setting.slice('DATABASE_URL_'.length).toLowerCase() + '-service',
+      setting,
+    ]),
+  );
+  return recoveryPreflight(bundle.plan.services, bundle.digest, (app) => ({
+    name: '@rasta/' + app,
+    selection: { digest: selectionDigest, databaseSetting: settings.get(app) ?? null },
+  }));
 }
 
 test('forward export feeds the exact target profile to the bundle planner and launcher', async (t) => {
@@ -310,16 +332,7 @@ test('forward export feeds the exact target profile to the bundle planner and la
   assert.deepEqual(preview.start, ['procurement']);
   assert.deepEqual(preview.retireCandidates, ['inventory']);
 
-  const settings = new Map(
-    bundle.plan.databaseSettings.runtime.map((setting) => [
-      setting.slice('DATABASE_URL_'.length).toLowerCase() + '-service',
-      setting,
-    ]),
-  );
-  const targets = recoveryPreflight(bundle.plan.services, bundle.digest, (app) => ({
-    name: '@rasta/' + app,
-    selection: { digest: profileDigest(upgraded), databaseSetting: settings.get(app) ?? null },
-  }));
+  const targets = preflightTargets(bundle, profileDigest(upgraded));
   assert.deepEqual(
     targets.map(({ database }) => database),
     [...retained, required].sort(),
@@ -599,6 +612,62 @@ test('upgrade then previous export restores the exact province, modules and serv
     offline([planner, '--check-dump-manifest', original.directory], original.dumps, prior),
     targets,
   );
+  const restoreTargets = preflightTargets(bundle, example.source);
+  assert.deepEqual(JSON.parse(targets), { restoreTargets });
+  assert.deepEqual(
+    restoreTargets.map(({ database }) => database),
+    [...retained, retiring].sort(),
+  );
+  assert.equal(bundle.plan.databaseSettings.runtime.length, restoreTargets.length);
+
+  const launch = offlineLauncher(original.root);
+  launch(profile, bundle.digest, 'api-gateway', null);
+  launch(profile, bundle.digest, 'web', null);
+  launch(profile, profileDigest(upgraded), 'api-gateway', null, 'mismatch');
+  launch(profile, bundle.digest, 'procurement-service', 'DATABASE_URL_PROCUREMENT', 'disabled');
+  launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_PROCUREMENT', 'bundle');
+  // Only the reinstated owner's setting reaches the database guard. No URL is supplied.
+  launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_INVENTORY', 'database');
+});
+
+test('previous profile rejects the replaced bundle and backup evidence even with identical owners', async (t) => {
+  const { env, original, next, reverse } = previousFixture(
+    t,
+    ['insurance', 'inventory', 'parts'],
+    retiring,
+  );
+  const profile = offline([script], reverse, env);
+  const prior = { RASTA_PROVINCE_PROFILE: profile };
+  const previous = await prepareBundle(prior);
+  const current = await prepareBundle(env);
+  assert.ok(!('error' in previous) && !('error' in current));
+  assert.deepEqual(previous.plan.services, current.plan.services);
+  assert.notEqual(previous.digest, current.digest);
+  const launch = offlineLauncher(original.root);
+  launch(profile, current.digest, 'inventory-service', 'DATABASE_URL_INVENTORY', 'mismatch');
+
+  // The target lists and dump bytes match. Only the profile digest distinguishes the evidence.
+  assert.deepEqual(JSON.parse(next.restore).targets, JSON.parse(original.restore).targets);
+  assert.deepEqual(JSON.parse(next.dumps).dumps, JSON.parse(original.dumps).dumps);
+  offline(
+    [planner, '--check-restore-manifest'],
+    next.restore,
+    prior,
+    1,
+    'Invalid or mismatched restore manifest.',
+  );
+  offline(
+    [planner, '--check-dump-manifest', next.directory],
+    next.dumps,
+    prior,
+    1,
+    'Invalid or mismatched restore dumps or manifest.',
+  );
+  original.install(next.restore);
+  offline([script], reverse, env, 1, originalFailure);
+  original.install();
+  next.install(next.restore, original.dumps);
+  offline([script], reverse, env, 1, currentFailure);
 });
 
 test('previous export requires a valid reverse proposal and both independent backups', async (t) => {
