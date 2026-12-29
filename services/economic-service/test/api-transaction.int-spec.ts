@@ -1,7 +1,15 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
-import { admin, apiTenant, auditor, platformAdmin, startApi, type ApiHarness } from './api-helpers';
-import { asActor, cleanup, id, testEnv, wire } from './helpers';
+import {
+  admin,
+  apiTenant,
+  auditor,
+  platformAdmin,
+  internalToken,
+  startApi,
+  type ApiHarness,
+} from './api-helpers';
+import { asActor, cleanup, id, ORDER_HOLD_DEADLINE, testEnv, wire } from './helpers';
 
 /**
  * The transaction and settlement HTTP surface — every state transition the
@@ -18,6 +26,7 @@ import { asActor, cleanup, id, testEnv, wire } from './helpers';
 describe('transaction and settlement API', () => {
   let harness: ApiHarness;
   let http: Server;
+  let orderOwner: string;
 
   const payer = apiTenant('TXN-PAYER');
   const payee = apiTenant('TXN-PAYEE');
@@ -42,16 +51,19 @@ describe('transaction and settlement API', () => {
   // Returns the supertest `Test` rather than awaiting it, so each call site
   // states the status it expects instead of every one of them repeating the
   // same body.
-  function createTransaction(body: Record<string, unknown>, token = asPayer()): request.Test {
+  function createTransaction(body: Record<string, unknown>): request.Test {
     return request(http)
       .post('/v1/transactions')
-      .set('authorization', token)
+      .set('x-internal-token', orderOwner)
       .set('idempotency-key', id('api-txn'))
       .send({
         transactionType: 'MARKETPLACE_ORDER',
         counterpartyOrganizationId: payee,
         currency: 'IRR',
         holdFunds: false,
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
+        ...(body.holdFunds === true ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
         ...body,
       });
   }
@@ -59,6 +71,7 @@ describe('transaction and settlement API', () => {
   beforeAll(async () => {
     harness = await startApi();
     http = harness.app.getHttpServer() as Server;
+    orderOwner = await internalToken('marketplace-service', { organizationId: payer });
     await fund(200_000_000n);
     // The payee needs a wallet of its own before it can be paid into one.
     await request(http).get('/v1/wallets/me').set('authorization', asPayee()).expect(200);
@@ -98,11 +111,13 @@ describe('transaction and settlement API', () => {
     const order = await createTransaction({ grossAmountMinor: '25000', holdFunds: true }).expect(
       201,
     );
-    const shipping = await createTransaction({
+    const disabled = await createTransaction({
       transactionType: 'LOGISTICS',
       grossAmountMinor: '5000',
       holdFunds: true,
-    }).expect(201);
+      sourceType: 'FREIGHT',
+    }).expect(403);
+    expect(disabled.body.code).toBe('FORBIDDEN');
     const wallet = await request(http)
       .get('/v1/wallets/me')
       .set('authorization', asPayer())
@@ -120,7 +135,7 @@ describe('transaction and settlement API', () => {
     await asActor({ organizationId: payer }, async () => {
       const visible = await wallets.listHolds(walletId, 'ACTIVE');
       const references = visible.map((hold) => hold.reference);
-      expect(references).toContain(shipping.body.id);
+      expect(references).toEqual([]);
       expect(references).not.toContain(order.body.id);
       const active = await walletRepository.findActiveHold(harness.prisma.client, {
         organizationId: payer,
@@ -136,12 +151,11 @@ describe('transaction and settlement API', () => {
   });
 
   it('refuses a hold with no payee, because nothing would ever release it', async () => {
-    const response = await request(http)
-      .post('/v1/transactions')
-      .set('authorization', asPayer())
-      .set('idempotency-key', id('api-txn-nopayee'))
-      .send({ transactionType: 'LOGISTICS', grossAmountMinor: '500', holdFunds: true })
-      .expect(422);
+    const response = await createTransaction({
+      counterpartyOrganizationId: undefined,
+      grossAmountMinor: '500',
+      holdFunds: true,
+    }).expect(422);
 
     expect(response.body.code).toBe('BUSINESS_RULE_VIOLATION');
   });
@@ -176,14 +190,15 @@ describe('transaction and settlement API', () => {
     const reference = id('api-txn-overdraft');
     const response = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
+      .set('x-internal-token', orderOwner)
       .set('idempotency-key', reference)
       .send({
         transactionType: 'MARKETPLACE_ORDER',
         counterpartyOrganizationId: payee,
         grossAmountMinor: '999999999999999',
         currency: 'IRR',
-        sourceType: 'APITEST',
+        sourceType: 'ORDER',
+        holdNotAfter: ORDER_HOLD_DEADLINE,
         sourceReference: reference,
         holdFunds: true,
       })
@@ -288,7 +303,13 @@ describe('transaction and settlement API', () => {
       .post('/v1/transactions')
       .set('authorization', token)
       .set('idempotency-key', id('api-auditor'))
-      .send({ transactionType: 'LOGISTICS', grossAmountMinor: '1', holdFunds: false })
+      .send({
+        transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
+        grossAmountMinor: '1',
+        holdFunds: false,
+      })
       .expect(403);
   });
 
@@ -350,10 +371,7 @@ describe('transaction and settlement API', () => {
   });
 
   it('stops settlement completely once an objection is registered', async () => {
-    // Not an order's obligation: that one is disputed only through its order
-    // (docs/24 Q-138, `transaction-dispute-source.int-spec.ts`).
     const created = await createTransaction({
-      transactionType: 'LOGISTICS',
       grossAmountMinor: '4000',
       holdFunds: true,
     }).expect(201);
@@ -376,7 +394,7 @@ describe('transaction and settlement API', () => {
 
     const disputed = await request(http)
       .post(`/v1/transactions/${transactionId}/dispute`)
-      .set('authorization', asPayer())
+      .set('x-internal-token', orderOwner)
       .set('idempotency-key', id('api-disp'))
       .send({ reason: 'The delivered quantity does not match the recorded obligation.' })
       .expect(200);
@@ -389,8 +407,8 @@ describe('transaction and settlement API', () => {
       .send({ transactionId })
       .expect(409);
 
-    // Only a platform role resolves a dispute — an organization administrator
-    // cannot lift its own objection back into the settlement queue.
+    // Only the order workflow can record this decision. The payer and a
+    // platform operator cannot settle it by submitting a direct resolution.
     await request(http)
       .post(`/v1/transactions/${transactionId}/resolve-dispute`)
       .set('authorization', asPayer())
@@ -398,12 +416,26 @@ describe('transaction and settlement API', () => {
       .send({ resolution: 'The quantity was confirmed by the delivery note.' })
       .expect(403);
 
-    const resolved = await request(http)
+    await request(http)
       .post(`/v1/transactions/${transactionId}/resolve-dispute`)
       .set('authorization', asPlatform())
+      .set('idempotency-key', id('api-disp-direct'))
+      .send({
+        resolution: 'The quantity was confirmed by the delivery note.',
+        disputeId: disputed.body.disputeId,
+      })
+      .expect(422);
+
+    const resolved = await request(http)
+      .post(`/v1/transactions/${transactionId}/resolve-dispute`)
+      .set('x-internal-token', orderOwner)
       .set('idempotency-key', id('api-disp-resolve'))
-      .send({ resolution: 'The quantity was confirmed by the delivery note.' })
+      .send({
+        resolution: 'The quantity was confirmed by the delivery note.',
+        disputeId: disputed.body.disputeId,
+      })
       .expect(200);
+    expect(resolved.body.resolvedDisputeId).toBe(disputed.body.disputeId);
     // Resolving unblocks; it does not pay. Releasing the money stays a
     // separate, deliberate act.
     expect(resolved.body.status).toBe('PENDING_SETTLEMENT');

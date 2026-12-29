@@ -1,7 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
+import { cleanup, id, ORDER_HOLD_DEADLINE } from './helpers';
 
 /**
  * One idempotency key, reused on a second resource (docs/06 § 6.8).
@@ -30,12 +30,16 @@ describe('idempotency key reuse across resources', () => {
   async function transaction(holdFunds: boolean): Promise<string> {
     const created = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
       .set('idempotency-key', id('idt-create'))
       .send({
-        // Not an order's obligation, which only the order saga disputes
-        // (docs/24 Q-138): the payer disputes it here.
-        transactionType: 'LOGISTICS',
+        transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
+        ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
         counterpartyOrganizationId: payee,
         grossAmountMinor: '1500',
         currency: 'IRR',
@@ -59,7 +63,7 @@ describe('idempotency key reuse across resources', () => {
    */
   async function expectKeyBoundToTarget(
     route: (target: string) => string,
-    authorization: string,
+    caller: { authorization: string } | { 'x-internal-token': string },
     body: Record<string, unknown>,
     first: string,
     second: string,
@@ -69,14 +73,14 @@ describe('idempotency key reuse across resources', () => {
 
     const done = await request(http)
       .post(route(first))
-      .set('authorization', authorization)
+      .set(caller)
       .set('idempotency-key', key)
       .send(body)
       .expect(successStatus);
 
     const replay = await request(http)
       .post(route(first))
-      .set('authorization', authorization)
+      .set(caller)
       .set('idempotency-key', key)
       .send(body)
       .expect(successStatus);
@@ -84,7 +88,7 @@ describe('idempotency key reuse across resources', () => {
 
     const reused = await request(http)
       .post(route(second))
-      .set('authorization', authorization)
+      .set(caller)
       .set('idempotency-key', key)
       .send(body)
       .expect(409);
@@ -116,7 +120,7 @@ describe('idempotency key reuse across resources', () => {
     const [a, b] = [await transaction(false), await transaction(false)];
     await expectKeyBoundToTarget(
       (t) => `/v1/transactions/${t}/cancel`,
-      asPayer(),
+      { authorization: asPayer() },
       { reason: 'withdrawn before anything moved' },
       a,
       b,
@@ -130,7 +134,7 @@ describe('idempotency key reuse across resources', () => {
     const [a, b] = [await transaction(true), await transaction(true)];
     await expectKeyBoundToTarget(
       (t) => `/v1/transactions/${t}/dispute`,
-      asPayer(),
+      { 'x-internal-token': await internalToken('marketplace-service', { organizationId: payer }) },
       { reason: 'The delivered quantity does not match the order.' },
       a,
       b,
@@ -144,7 +148,7 @@ describe('idempotency key reuse across resources', () => {
     const [a, b] = [await transaction(true), await transaction(true)];
     await expectKeyBoundToTarget(
       (t) => `/v1/transactions/${t}/refund`,
-      asPayee(),
+      { authorization: asPayee() },
       { reason: 'returned by the payee' },
       a,
       b,
@@ -169,7 +173,7 @@ describe('idempotency key reuse across resources', () => {
 
     await expectKeyBoundToTarget(
       (t) => `/v1/payment-intents/${t}/refund`,
-      asPlatformInPayer(),
+      { authorization: asPlatformInPayer() },
       { reason: 'refunded by a platform administrator' },
       a,
       b,

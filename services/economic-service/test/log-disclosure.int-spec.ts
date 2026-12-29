@@ -2,8 +2,8 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { Writable } from 'node:stream';
 import { expectNotDisclosed } from '@rasta/testing';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
+import { cleanup, id, ORDER_HOLD_DEADLINE } from './helpers';
 
 /**
  * What the service logs when it refuses a spend: the wallet and a reason,
@@ -74,15 +74,21 @@ describe('refused spends in the debug log', () => {
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', asPayer());
     const response = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
       .set('idempotency-key', id('log-hold'))
       .send({
-        transactionType: 'MAINTENANCE_SERVICE',
-        businessLine: 'MAINTENANCE',
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
         counterpartyOrganizationId: payee,
         grossAmountMinor: HOLD_REQUESTED,
         currency: 'IRR',
         holdFunds: true,
+        holdNotAfter: ORDER_HOLD_DEADLINE,
       })
       .expect(422);
     expect(response.body.code).toBe('INSUFFICIENT_BALANCE');
@@ -99,11 +105,16 @@ describe('refused spends in the debug log', () => {
   it('logs no figure for a settlement with no hold that the balance cannot cover', async () => {
     const created = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
       .set('idempotency-key', id('log-obligation'))
       .send({
-        transactionType: 'MAINTENANCE_SERVICE',
-        businessLine: 'MAINTENANCE',
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
         counterpartyOrganizationId: payee,
         grossAmountMinor: SETTLE_REQUESTED,
         currency: 'IRR',
