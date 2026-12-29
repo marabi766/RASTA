@@ -6,11 +6,11 @@ import type { ShipmentSide } from '@/server/inventory';
 // carried across screens or combined into a side-specific history.
 const listCursor = z.string().regex(/^SHP_[0-9A-HJKMNP-TV-Z]{1,26}$/);
 const SHIPMENT_ID_LENGTH = 'SHP_'.length + 26;
-const shipmentId = listCursor.length(SHIPMENT_ID_LENGTH);
+export const shipmentIdSchema = listCursor.length(SHIPMENT_ID_LENGTH);
 const MAX_CURSORS = 16;
 const MAX_POSITION_LENGTH = 'consignee'.length + MAX_CURSORS * (1 + SHIPMENT_ID_LENGTH);
 const historySchema = z
-  .array(shipmentId)
+  .array(shipmentIdSchema)
   .min(2)
   .max(MAX_CURSORS)
   .refine((ids) => new Set(ids).size === ids.length);
@@ -39,7 +39,7 @@ export function shipmentNavigation(
   let next: string | undefined;
   if (nextCursor && listCursor.safeParse(nextCursor).success && !ids.includes(nextCursor)) {
     const canAppend =
-      shipmentId.safeParse(cursor).success && shipmentId.safeParse(nextCursor).success;
+      shipmentIdSchema.safeParse(cursor).success && shipmentIdSchema.safeParse(nextCursor).success;
     next = canAppend ? encode(side, [...ids, nextCursor].slice(-MAX_CURSORS)) : nextCursor;
   }
   return {
@@ -63,6 +63,6 @@ export function shipmentPosition(
 ): ShipmentPosition | undefined {
   if (side === null) return undefined;
   const ids = readCursors(side, cursor);
-  if (cursor !== undefined && !shipmentId.safeParse(ids.at(-1)).success) return undefined;
+  if (cursor !== undefined && !shipmentIdSchema.safeParse(ids.at(-1)).success) return undefined;
   return { from: 'inventory', side, scursor: encode(side, ids) };
 }

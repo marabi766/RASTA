@@ -40,6 +40,7 @@ import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
 import { fetchSuppliers, type SupplierSummary } from '@/server/suppliers';
+import { verifiedShipmentHref } from '@/app/inventory/shipment-order-link';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -194,6 +195,11 @@ export default async function OrderPage({
       : undefined,
   ]);
 
+  const shipmentHref =
+    result.kind === 'OK' && result.data.id === id && side && shipments
+      ? await verifiedShipmentHref(session, query, result.data, side, shipments)
+      : undefined;
+
   return renderOrderPage(
     session,
     <OrderDetailScreen
@@ -220,6 +226,7 @@ export default async function OrderPage({
       demoMode={demoMode}
     />,
     queueHref,
+    shipmentHref,
   );
 }
 
@@ -299,6 +306,7 @@ function renderOrderPage(
   session: WebSession,
   detail: ReactElement | null,
   queueHref = '/orders',
+  shipmentHref?: string,
 ): ReactElement {
   return (
     <AppShell
@@ -319,7 +327,12 @@ function renderOrderPage(
             : 'این پیوند برای سازمان فعلی معتبر نیست. سفارش را از فهرست سفارش‌ها باز کنید.'
         }
       />
-      <div className="mt-2">
+      <div className="mt-2 flex flex-wrap gap-2">
+        {shipmentHref ? (
+          <ButtonLink href={shipmentHref} tone="quiet" referrerPolicy="no-referrer">
+            بازگشت به محموله
+          </ButtonLink>
+        ) : null}
         <ButtonLink href={queueHref} tone="quiet">
           بازگشت به فهرست سفارش‌ها
         </ButtonLink>

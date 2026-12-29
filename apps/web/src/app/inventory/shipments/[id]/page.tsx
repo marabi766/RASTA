@@ -37,6 +37,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
 import { shipmentPosition, type ShipmentPosition } from '../../shipment-navigation';
+import { shipmentOrderOrigin } from '../../shipment-order-link';
 import { ShipmentScreen } from './ShipmentScreen';
 
 /**
@@ -188,6 +189,11 @@ export default async function ShipmentPage({
           canOperate={mayOperateInventory(caller)}
           consigneeOnly={consigneeOnly}
           orderRole={orderRole}
+          orderOrigin={
+            shipment.kind === 'OK' && orderRole && position
+              ? shipmentOrderOrigin(session, shipment.data, position)
+              : undefined
+          }
           csrfToken={session.csrfToken}
           binding={submissionBinding(session)}
           context={context}
