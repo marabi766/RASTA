@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { axe } from 'jest-axe';
 
 import { mintStockFocus } from '@/app/marketplace/offers/stock-focus';
+import SupplierPage from '@/app/suppliers/[id]/page';
 import {
   INVENTORY_NO_STOCK_FOR_ADJUSTMENT,
   INVENTORY_READ_ONLY_NOTE,
@@ -29,7 +30,7 @@ import { submitInventoryCommand } from './inventory-actions';
 import InventoryPage from './page';
 import ShipmentPage from './shipments/[id]/page';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
@@ -49,6 +50,12 @@ import { withContext } from '@/lib/page-context';
 jest.mock('./inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/unresolved-request', () => ({
+  ...jest.requireActual<typeof import('@/server/unresolved-request')>(
+    '@/server/unresolved-request',
+  ),
+  readUnresolved: jest.fn().mockResolvedValue({ kind: 'NONE' }),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -1384,8 +1391,8 @@ describe('seller offers from warehouse stock', () => {
   const retryHref = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&side=origin`;
   const changeHref = `/inventory?productId=${productId}&side=origin`;
 
-  it('keeps the signed seller selection opaque across warehouse navigation and selection', () => {
-    const reader = { ...seller, accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'OPERATOR']) };
+  function stockFocusFor(reader: WebSession): string {
+    if (!reader.organizationId) throw new Error('Expected a pinned seller');
     const stockFocus = mintStockFocus(
       reader,
       {
@@ -1393,7 +1400,7 @@ describe('seller offers from warehouse stock', () => {
         revision: '2026-10-20T12:00:00.000Z',
         id: 'OFR_PRIVATE_A',
         productId,
-        supplierOrganizationId: 'ORG_A',
+        supplierOrganizationId: reader.organizationId,
         unitPriceMinor: '9007199254740993',
         currency: 'IRR',
         availableQuantity: 0,
@@ -1404,6 +1411,238 @@ describe('seller offers from warehouse stock', () => {
       { status: 'LOW_STOCK', offerQ: 'قطعهٔ ویژه', productId },
     );
     if (!stockFocus) throw new Error('Expected a signed stock selection');
+    return stockFocus;
+  }
+
+  describe('supplier performance from stock', () => {
+    const organizationId = 'ORG-SELLER';
+    const other = 'ORG-OTHER';
+    const owner: WebSession = {
+      ...seller,
+      organizationId,
+      accessToken: actingAccessToken(other, [], {
+        org_ids: [organizationId, other],
+        org_roles: [
+          `${organizationId}:SUPPLIER`,
+          `${organizationId}:OPERATOR`,
+          `${other}:SUPPLIER`,
+        ],
+      }),
+    };
+    const supplier = {
+      id: 'SUP_1',
+      organizationId,
+      displayName: 'تأمین‌کنندهٔ نمونه',
+      status: 'ACTIVE',
+      capabilities: [],
+      qualifiedFor: [],
+      registeredAt: '2026-08-01T08:00:00.000Z',
+    };
+    const directory = { items: [supplier], hasMore: false, nextCursor: null };
+    const selected = { ...props, query: { ...props.query, context: pageContext(owner) } };
+    const label = /مشاهدهٔ عملکرد تأمین‌کننده/;
+    const gateway = jest.mocked(callGateway);
+    const lookup = `/v1/suppliers?limit=2&organizationId=${organizationId}`;
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      gateway.mockReset();
+    });
+
+    afterEach(() => {
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    });
+
+    function expectScopedReads(viewer: WebSession): void {
+      for (const [{ credential, method }] of gateway.mock.calls) {
+        expect(method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(credential)).toEqual({
+          authorization: `Bearer ${viewer.accessToken}`,
+          'x-organization-id': organizationId,
+        });
+      }
+    }
+
+    it('opens the pinned seller’s panel without losing the signed stock selection or inventing a score', async () => {
+      const stockFocus = stockFocusFor(owner);
+      gateway.mockResolvedValueOnce({ data: directory, correlationId: 'directory' });
+      render(
+        await inventoryView(
+          {
+            ...filtered,
+            selection: selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])),
+            query: { ...filtered.query, context: pageContext(owner), stockFocus },
+          },
+          owner,
+        ),
+      );
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name: label });
+      expect(link).toHaveAttribute(
+        'href',
+        `/suppliers/SUP_1?ctx=${pageContext(owner)}#supplier-performance`,
+      );
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+      clickReadLink(link);
+      expect(screen.getByRole('row', { name: new RegExp(productId) })).toBeVisible();
+      expect(screen.getByRole('link', { name: 'بازگشت به پیشنهاد انتخاب‌شده' })).toHaveAttribute(
+        'href',
+        `/marketplace/offers?stockFocus=${stockFocus}&ctx=${pageContext(owner)}`,
+      );
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
+      const target = new URL(link.href);
+      async function follow(active: WebSession): Promise<void> {
+        cleanup();
+        jest.mocked(currentSession).mockResolvedValueOnce(active);
+        const page = await SupplierPage({
+          params: Promise.resolve({ id: supplier.id }),
+          searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+        });
+        render(<>{page.props.children}</>);
+      }
+      await follow({ ...owner, organizationId: other });
+      expect(document.body.innerHTML).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه/);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      gateway
+        .mockResolvedValueOnce({
+          data: { ...supplier, qualifications: [], suspensions: [] },
+          correlationId: 'record',
+        })
+        .mockResolvedValueOnce({
+          data: {
+            supplierId: supplier.id,
+            organizationId,
+            status: 'UNAVAILABLE',
+            reason: 'NO_ACTIVE_FORMULA',
+          },
+          correlationId: 'performance',
+        });
+      await follow(owner);
+      const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+      expect(panel.querySelector(target.hash)).toHaveTextContent('عملکرد تأمین‌کننده');
+      expect(panel).toHaveTextContent('هنوز فرمول امتیازدهی فعال نشده است.');
+      expect(panel).not.toHaveTextContent(/[۰-۹0-9]/);
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+        lookup,
+        '/v1/suppliers/SUP_1',
+        '/v1/suppliers/SUP_1/performance',
+      ]);
+      expectScopedReads(owner);
+    });
+
+    it('does one scoped lookup and renders one action for multiple stock rows', async () => {
+      gateway.mockResolvedValueOnce({ data: directory, correlationId: 'directory' });
+      render(await inventoryView(selected, owner));
+      expect(screen.getAllByRole('link', { name: label })).toHaveLength(1);
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
+      expectScopedReads(owner);
+    });
+
+    it('never sends a seller with platform directory access to another organization', async () => {
+      const viewer = {
+        ...owner,
+        accessToken: actingAccessToken(organizationId, ['SUPPLIER', 'OPERATOR', 'UNION_ADMIN']),
+      };
+      gateway.mockResolvedValueOnce({
+        data: { ...directory, items: [{ ...supplier, organizationId: other }] },
+        correlationId: 'directory',
+      });
+      render(
+        await inventoryView(
+          { ...selected, query: { ...selected.query, context: pageContext(viewer) } },
+          viewer,
+        ),
+      );
+      expect(screen.queryByRole('link', { name: label })).toBeNull();
+      expect(document.body.innerHTML).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه/);
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([lookup]);
+      expectScopedReads(viewer);
+    });
+
+    it.each([
+      ['empty', { items: [] }],
+      ['ambiguous', { items: [supplier, { ...supplier, id: 'SUP_2' }] }],
+      ['incomplete', { hasMore: true, nextCursor: 'SUP_2' }],
+      ['contradictory cursor', { nextCursor: 'SUP_2' }],
+      ['malformed', { hasMore: undefined }],
+      ['blank name', { items: [{ ...supplier, displayName: '  ' }] }],
+      ['foreign', { items: [{ ...supplier, organizationId: other }] }],
+      ['mixed', { items: [supplier, { ...supplier, id: 'SUP_2', organizationId: other }] }],
+      ['unsafe identifier', { items: [{ ...supplier, id: 'SUP_1/other' }] }],
+      ['denied', new GatewayRequestError(403, 'denied')],
+      ['interrupted', new Error('private upstream text')],
+    ] as const)(
+      'leaves stock usable without a link for a %s directory response',
+      async (_, result) => {
+        if (result instanceof Error) gateway.mockRejectedValueOnce(result);
+        else
+          gateway.mockResolvedValueOnce({
+            data: { ...directory, ...result },
+            correlationId: 'directory',
+          });
+        render(await inventoryView(selected, owner));
+        expect(screen.getByRole('row', { name: /PRD_1/ })).toBeVisible();
+        expect(screen.getByText('گزارش عملکرد تأمین‌کننده در دسترس نیست.')).toBeVisible();
+        expect(screen.queryByRole('link', { name: label })).toBeNull();
+        expect(document.body.innerHTML).not.toMatch(
+          /supplier-performance|SUP_[12]|تأمین‌کنندهٔ نمونه|private upstream text/,
+        );
+        expect(gateway).toHaveBeenCalledTimes(1);
+        expectScopedReads(owner);
+      },
+    );
+
+    it.each([
+      { roles: ['OPERATOR'] },
+      { roles: ['SUPPLIER'] },
+      { roles: ['SUPPLIER', 'OPERATOR', 'AUDITOR'] },
+      { roles: ['UNION_ADMIN', 'OPERATOR'] },
+    ])(
+      'skips directory reads outside supplier or inventory authority $roles',
+      async ({ roles }) => {
+        const viewer = { ...owner, accessToken: actingAccessToken(organizationId, roles) };
+        render(
+          await inventoryView(
+            { ...selected, query: { ...selected.query, context: pageContext(viewer) } },
+            viewer,
+          ),
+        );
+        expect(screen.queryByRole('link', { name: label })).toBeNull();
+        expect(gateway).not.toHaveBeenCalled();
+      },
+    );
+
+    it('skips directory reads for disabled supplier navigation, stale context or denied stock', async () => {
+      await jest.mocked(provincePageEnabled).withImplementation(
+        (path) => path !== '/suppliers',
+        async () => {
+          render(await inventoryView(selected, owner));
+          expect(screen.queryByRole('link', { name: label })).toBeNull();
+          cleanup();
+        },
+      );
+      const { rerender } = render(await inventoryView(props, owner));
+      rerender(
+        await inventoryView(
+          { ...selected, query: { ...selected.query, warehouse: 'WHS_OTHER' } },
+          owner,
+        ),
+      );
+      rerender(
+        await inventoryView(
+          { ...selected, selection: selection(OK_WAREHOUSE, { kind: 'FORBIDDEN' }) },
+          owner,
+        ),
+      );
+      expect(screen.queryByRole('link', { name: label })).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    });
+  });
+
+  it('keeps the signed seller selection opaque across warehouse navigation and selection', () => {
+    const reader = { ...seller, accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'OPERATOR']) };
+    const stockFocus = stockFocusFor(reader);
     const query = {
       context: pageContext(reader),
       productId,
