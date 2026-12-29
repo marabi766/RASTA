@@ -3,24 +3,30 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 
 import legacyDecline from '../../../packages/testing/fixtures/legacy-top-up-decline.json';
 import type { IdempotencyKey } from '../src/generated/prisma';
+import { LedgerRepository } from '../src/ledger/ledger.repository';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { PaymentReconciliationRepository } from '../src/payment/payment-reconciliation.repository';
 import { PaymentService } from '../src/payment/payment.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { hashRequestBody, IdempotencyStore } from '../src/shared/idempotency';
-import { ENV, PAYMENT_PROVIDER } from '../src/tokens';
+import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { WalletController } from '../src/wallet/wallet.controller';
 import { WalletRepository } from '../src/wallet/wallet.repository';
 import { WalletService } from '../src/wallet/wallet.service';
+import { PLATFORM_ORGANIZATION_ID, silentLogger } from './helpers';
 
 const organizationId = 'ORG-DEH-0001';
 const walletId = 'WLT_00000000000000000000000001';
 const key = 'legacy-decline-replay';
 const authorization = 'Bearer synthetic-replay-credential';
-// Fixed wire vector. The stored legacy response remains unchanged.
+// Named failure from the closed set of mock-provider directives. Keep the
+// legacy wire shape, but do not turn an unexplained decline into evidence.
+const providerDecline = { ...legacyDecline, failureReason: 'PROVIDER_DECLINED' };
+const instrument = 'fail:PROVIDER_DECLINED';
+// Fixed wire vector independently checked with the portal's signedTopUp fixture.
 const signedDecline = {
-  ...legacyDecline,
-  receiptProof: '812ccfb6b260ee98dca25e9f1674e04ca0bbd03053fd0a7ed8dd0e5f51fc3552',
+  ...providerDecline,
+  receiptProof: '35113cdaaa43a40f13fce0db6eea5411af71fb648c0935d751995376b8be385c',
 };
 const context: RequestContext = {
   organizationId,
@@ -36,7 +42,7 @@ const context: RequestContext = {
 };
 
 const scope = { organizationId, endpoint: 'POST /v1/wallets/:id/top-up', key };
-const body = { amountMinor: '50000' };
+const body = { amountMinor: '50000', instrument };
 type Age = 'active' | 'expired';
 
 // Let the real store encounter a unique conflict,
@@ -55,7 +61,7 @@ function keyTable(age: Age) {
     }),
     claimToken: null,
     responseStatus: 201,
-    responseBody: legacyDecline,
+    responseBody: providerDecline,
     expiresAt: age === 'expired' ? new Date(0) : new Date('2099-01-01T00:00:00Z'),
   };
   let row: Row | null = original;
@@ -98,7 +104,7 @@ async function setup(age: Age) {
       walletId,
       amountMinor: '50000',
       currency: 'IRR',
-      instrument: null,
+      instrument,
     }),
     status: 'FAILED',
     amountMinor: 50000n,
@@ -106,7 +112,9 @@ async function setup(age: Age) {
     provider: 'mock',
     simulated: true,
     transactionId: null,
-    failureReason: 'DECLINED',
+    providerReference: null as string | null,
+    refundedAt: null,
+    failureReason: providerDecline.failureReason,
   };
   const table = keyTable(age);
   const claims = {
@@ -153,14 +161,27 @@ async function setup(age: Age) {
       { provide: WalletService, useValue: { getById, credit } },
       { provide: WalletRepository, useValue: { lock } },
       { provide: PAYMENT_PROVIDER, useValue: provider },
-      { provide: ENV, useValue: { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } },
-      { provide: LedgerService, useValue: {} },
+      {
+        provide: ENV,
+        useValue: {
+          ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+          ECONOMIC_PLATFORM_ORGANIZATION_ID: PLATFORM_ORGANIZATION_ID,
+        },
+      },
+      { provide: LOGGER, useValue: silentLogger },
+      // Replays resolve the platform's clearing account even for a declined
+      // payment. Exercise the real owner mapping without posting a journal.
+      LedgerRepository,
+      LedgerService,
       { provide: PaymentReconciliationRepository, useValue: {} },
     ],
   }).compile();
 
   const controller = moduleRef.get(WalletController);
-  const submit = (actor = context, request = body): Promise<unknown> =>
+  const submit = (
+    actor = context,
+    request: { amountMinor: string; instrument?: string } = body,
+  ): Promise<unknown> =>
     runWithContext(actor, () => controller.topUp(walletId, key, request, authorization));
   return { moduleRef, submit, provider, wallet, intent, tx, lock, credit, ...table };
 }
@@ -224,7 +245,7 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
       data: expect.objectContaining({
         state: 'COMPLETED',
         responseStatus: 201,
-        responseBody: legacyDecline,
+        responseBody: providerDecline,
         claimToken: expect.stringContaining(':receipt-v1:'),
       }),
     });
@@ -240,7 +261,7 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
     });
 
     it('withholds a stored receipt with a different amount', async () => {
-      fixture.original.responseBody = { ...legacyDecline, amountMinor: '50001' };
+      fixture.original.responseBody = { ...providerDecline, amountMinor: '50001' };
       await expect(fixture.submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       expect(fixture.idempotencyKey.updateMany).not.toHaveBeenCalled();
     });
@@ -267,7 +288,7 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
       const saved = fixture.current();
       if (!saved) throw new Error('Missing recovered response');
       fixture.intent.failureReason = 'CAPTURE_DECLINED';
-      saved.responseBody = { ...legacyDecline, failureReason: fixture.intent.failureReason };
+      saved.responseBody = { ...providerDecline, failureReason: fixture.intent.failureReason };
       await expect(fixture.submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       expect(fixture.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     });
@@ -289,7 +310,7 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
   });
 
   it('refuses another amount under the same key', async () => {
-    await expect(fixture.submit(context, { amountMinor: '50001' })).rejects.toMatchObject({
+    await expect(fixture.submit(context, { ...body, amountMinor: '50001' })).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
     expect(fixture.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -325,20 +346,47 @@ describe.each(['active', 'expired'] as const)('%s top-up key', (age) => {
   it('never discloses an uncertain marker as a terminal decline', async () => {
     fixture.intent.failureReason = 'CAPTURED_REFUND_UNKNOWN';
     fixture.original.responseBody = {
-      ...legacyDecline,
+      ...providerDecline,
       failureReason: fixture.intent.failureReason,
     };
     await expect(fixture.submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(fixture.idempotencyKey.updateMany).not.toHaveBeenCalled();
   });
 
+  it('withholds a legacy decline when the original instrument gave no decline evidence', async () => {
+    const { intent, submit, original, idempotencyKey } = fixture;
+    const request = { amountMinor: body.amountMinor };
+    original.requestHash = hashRequestBody({ id: walletId, body: request });
+    original.responseBody = legacyDecline;
+    intent.requestHash = hashRequestBody({
+      walletId,
+      ...request,
+      currency: 'IRR',
+      instrument: null,
+    });
+    intent.failureReason = legacyDecline.failureReason;
+    await expect(submit(context, request)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+  });
+
   it('retains the unresolved intent across retries without answering a decline', async () => {
     const { intent, submit, idempotencyKey, original, current } = fixture;
+    // An authorized attempt owns a reference and could not have carried an
+    // authorization-refusal directive. The remaining uncertainty is the refund.
+    const request = { amountMinor: body.amountMinor };
+    original.requestHash = hashRequestBody({ id: walletId, body: request });
+    intent.requestHash = hashRequestBody({
+      walletId,
+      ...request,
+      currency: 'IRR',
+      instrument: null,
+    });
     intent.status = 'AUTHORIZED';
+    intent.providerReference = 'mock_' + intent.id;
     intent.failureReason = 'CAPTURED_REFUND_UNKNOWN';
     const code = age === 'active' ? 'INTERNAL_ERROR' : 'BUSINESS_RULE_VIOLATION';
-    await expect(submit()).rejects.toMatchObject({ code });
-    await expect(submit()).rejects.toMatchObject({ code });
+    await expect(submit(context, request)).rejects.toMatchObject({ code });
+    await expect(submit(context, request)).rejects.toMatchObject({ code });
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
     expect(current()).toBe(age === 'active' ? original : null);
     expect(intent).toMatchObject({

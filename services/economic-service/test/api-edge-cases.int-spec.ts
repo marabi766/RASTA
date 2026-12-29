@@ -228,7 +228,7 @@ describe('economic edge cases', () => {
       expect(rule.body.label).toBe('نمونه — نیازمند تصویب');
     });
 
-    it('is refused when it would close before it opened', async () => {
+    it('refuses a disabled logistics rate before checking its dates', async () => {
       const response = await request(http)
         .post('/v1/commissions/rules')
         .set('Idempotency-Key', ulid())
@@ -236,6 +236,22 @@ describe('economic edge cases', () => {
         .send({
           organizationId: payee,
           businessLine: 'LOGISTICS',
+          rateBasisPoints: 100,
+          validFrom: new Date(Date.now() + 86_400_000).toISOString(),
+          validTo: new Date().toISOString(),
+        })
+        .expect(403);
+      expect(response.body.code).toBe('FORBIDDEN');
+    });
+
+    it('is refused when it would close before it opened', async () => {
+      const response = await request(http)
+        .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
+        .set('authorization', asSystem())
+        .send({
+          organizationId: payee,
+          businessLine: 'INSURANCE',
           rateBasisPoints: 100,
           validFrom: new Date(Date.now() + 86_400_000).toISOString(),
           validTo: new Date().toISOString(),
@@ -263,7 +279,7 @@ describe('economic edge cases', () => {
         .post('/v1/commissions/rules')
         .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
-        .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 100 })
+        .send({ organizationId: org, businessLine: 'INSURANCE', rateBasisPoints: 100 })
         .expect(201);
       const inAnHour = new Date(Date.now() + 60 * 60 * 1000).toISOString();
 
@@ -327,7 +343,7 @@ describe('economic edge cases', () => {
         .set('authorization', asSystem())
         .send({
           organizationId: org,
-          businessLine: 'LOGISTICS',
+          businessLine: 'INSURANCE',
           rateBasisPoints: 90,
           validFrom: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
           validTo: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
@@ -335,13 +351,13 @@ describe('economic edge cases', () => {
         .expect(422);
       expect(backdated.body.code).toBe('BUSINESS_RULE_VIOLATION');
 
-      // The previous test ended this organization's LOGISTICS rule now, so a
+      // The previous test ended this organization's INSURANCE rule now, so a
       // new one may start; ended in its turn, it is past moving.
       const ended = await request(http)
         .post('/v1/commissions/rules')
         .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
-        .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 90 })
+        .send({ organizationId: org, businessLine: 'INSURANCE', rateBasisPoints: 90 })
         .expect(201);
       await request(http)
         .patch(`/v1/commissions/rules/${ended.body.id}`)

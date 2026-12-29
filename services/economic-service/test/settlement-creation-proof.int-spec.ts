@@ -1,3 +1,4 @@
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { Prisma, PrismaClient } from '../src/generated/prisma';
 import type { PrismaService } from '../src/prisma/prisma.service';
@@ -11,6 +12,7 @@ import {
   fundWallet,
   newPrisma,
   ownerDatabaseUrl,
+  ORDER_HOLD_DEADLINE,
   PLATFORM_ORGANIZATION_ID,
   tenants,
   wire,
@@ -98,6 +100,20 @@ describe('the proof of a settlement at its creation (real database, runtime role
   const stranger = `${org.c}-FU97`;
   let accounts: Accounts;
 
+  it('keeps a legacy logistics obligation outside this provincial settlement flow', async () => {
+    await expect(
+      asActor({ organizationId: payer }, () =>
+        wiring.transactions.create({
+          transactionType: 'LOGISTICS',
+          counterpartyOrganizationId: chargedPayee,
+          grossAmountMinor: GROSS.toString(),
+          currency: 'IRR',
+          holdFunds: false,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
   const rule = (organizationId: string, rateBasisPoints: number) =>
     asActor({ organizationId: payer, roles: ['SYSTEM_ADMIN'] }, () =>
       wiring.commissions.createRule({
@@ -141,6 +157,18 @@ describe('the proof of a settlement at its creation (real database, runtime role
     return id;
   };
 
+  // Marketplace alone originates an ORDER. The unmodified runtime role below still
+  // performs the settlement, so its transaction, parties and journals are real.
+  const asOrderOwner = <T>(work: () => Promise<T>) =>
+    runWithContext(
+      createSystemContext({
+        organizationId: payer,
+        callerService: 'marketplace-service',
+        correlationId: ulid(),
+      }),
+      work,
+    );
+
   /** An authorised transaction, through the service: ready to settle, nothing else true yet. */
   async function pending(
     options: {
@@ -148,19 +176,17 @@ describe('the proof of a settlement at its creation (real database, runtime role
       holdFunds?: boolean;
       line?: boolean;
       authorised?: boolean;
-      type?: 'MARKETPLACE_ORDER' | 'LOGISTICS';
     } = {},
   ) {
-    const {
-      to = chargedPayee,
-      holdFunds = false,
-      line = true,
-      authorised = true,
-      type = 'MARKETPLACE_ORDER',
-    } = options;
-    const transaction = await asActor({ organizationId: payer }, () =>
+    const { to = chargedPayee, holdFunds = false, line = true, authorised = true } = options;
+    const orderId = 'ORD_' + ulid();
+    const transaction = await asOrderOwner(() =>
       wiring.transactions.create({
-        transactionType: type,
+        transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        idempotencyKey: 'order:' + orderId + ':create',
+        ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
         ...(line ? { businessLine: 'PARTS' as const } : {}),
         counterpartyOrganizationId: to,
         grossAmountMinor: GROSS.toString(),
@@ -1552,13 +1578,22 @@ describe('the proof of a settlement at its creation (real database, runtime role
 
         // `resolveDispute target=HELD`, which the database then refused.
         it('sends no resolved dispute back to HELD', async () => {
-          // Not an order's: those are disputed only by the order saga.
-          const transactionId = await unauthorisedPending({ type: 'LOGISTICS', line: false });
+          const transactionId = await unauthorisedPending({ line: false });
           await planted(transactionId, await row());
-          const disputed = await asActor({ organizationId: payer }, () =>
+          // Only the signed owner can dispute an order. The rejected direct call must not move it.
+          await expect(
+            asActor({ organizationId: payer }, () =>
+              wiring.transactions.dispute(transactionId, { reason: 'itest' }),
+            ),
+          ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION', status: 422 });
+          expect(await rowsOf(transactionId)).toMatchObject({
+            settlements: 0n,
+            status: 'PENDING_SETTLEMENT',
+          });
+          const disputed = await asOrderOwner(() =>
             wiring.transactions.dispute(transactionId, { reason: 'itest' }),
           );
-          const resolved = await asActor({ organizationId: payer }, () =>
+          const resolved = await asOrderOwner(() =>
             wiring.transactions.resolveDispute(transactionId, {
               resolution: 'itest',
               disputeId: disputed.disputeId!,
