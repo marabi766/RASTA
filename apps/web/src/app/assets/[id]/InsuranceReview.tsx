@@ -2291,6 +2291,10 @@ function ReadOnlyReceipt({
 type ReceiptChoice = { receipt: SavedReceipt; label: string };
 const COMPARE_BOTH_SALES = 'مقایسهٔ هر دو رسید با پیشنهادهای تازه';
 
+function recoveredSaleChoice(receipt: SavedReceipt): ReceiptChoice {
+  return { receipt, label: 'انتخاب رسید بازیابی‌شده' };
+}
+
 function savedSaleRequest(
   references: string[],
   first: ReceiptChoice,
@@ -2636,20 +2640,20 @@ function FreshSaleComparison({
   );
 }
 
-function SaleComparisonActions({
-  review,
-  saleContext,
-  references,
-  pair,
-  choices,
-  samples,
-}: {
-  review: ReceiptScope;
-  saleContext: SaleContext;
+type SaleComparisonOptions = {
   references: string[];
   pair?: ReceiptPair | undefined;
   choices: ReceiptChoice[];
   samples: Labels;
+};
+
+function HistorySaleComparisonActions({
+  review,
+  saleContext,
+  ...options
+}: SaleComparisonOptions & {
+  review: ReceiptScope;
+  saleContext: SaleContext;
 }): ReactElement | null {
   const sale = useSyncExternalStore(
     subscribeToSaleReviews,
@@ -2658,6 +2662,7 @@ function SaleComparisonActions({
   );
   if (!sale) {
     if (!saleContext.comparisonHref) return null;
+    const { references, pair, choices, samples } = options;
     return (
       <FreshSaleComparison
         href={saleContext.comparisonHref}
@@ -2667,10 +2672,25 @@ function SaleComparisonActions({
       />
     );
   }
+  function compare(request: RefreshRequest): void {
+    if (!sale || findSaleReview(review, saleContext) !== sale) return;
+    void sale.refreshOffers(request);
+  }
+  return <SaleComparisonActions {...options} onCompare={compare} />;
+}
+
+function SaleComparisonActions({
+  references,
+  pair,
+  choices,
+  samples,
+  onCompare,
+}: SaleComparisonOptions & {
+  onCompare: (request: RefreshRequest) => void;
+}): ReactElement {
   const [first, second] = choices;
   function compare(choice: ReceiptChoice, other?: ReceiptChoice): void {
-    if (!sale || findSaleReview(review, saleContext) !== sale) return;
-    void sale.refreshOffers(savedSaleRequest(references, choice, other));
+    onCompare(savedSaleRequest(references, choice, other));
   }
   return (
     <>
@@ -2823,7 +2843,7 @@ function ReceiptPairResult({
     label: 'انتخاب ' + receiptLabel(reference),
   });
   const saleActions = saleContext && (
-    <SaleComparisonActions
+    <HistorySaleComparisonActions
       review={review}
       saleContext={saleContext}
       references={references}
@@ -3466,12 +3486,12 @@ function ReadOnlyReceiptList({
             />
           )}
           {saleContext && (
-            <SaleComparisonActions
+            <HistorySaleComparisonActions
               review={review}
               saleContext={saleContext}
               references={references}
               samples={samples}
-              choices={[{ receipt: result, label: 'انتخاب رسید بازیابی‌شده' }]}
+              choices={[recoveredSaleChoice(result)]}
             />
           )}
         </>
@@ -3496,6 +3516,7 @@ type LostReceiptProps = RenewalLinks & {
   overlapCandidates: ReviewProps['overlapCandidates'];
   pageContext?: string | undefined;
   freshSaleComparison?: ReactElement | null;
+  onCompareSale?: ((request: RefreshRequest) => void) | undefined;
   policyLabel?: string;
   compact?: boolean;
   onStart?: () => void;
@@ -3531,6 +3552,7 @@ function LostReceipt(props: LostReceiptProps): ReactElement {
       renewalComparisonHref={comparisonHref}
       pageContext={pageContext}
       overlapCandidates={scopedSale ? props.overlapCandidates : undefined}
+      onCompareSale={scopedSale ? props.onCompareSale : undefined}
     />
   );
 }
@@ -3545,6 +3567,7 @@ function LostReceiptLookup({
   pageContext,
   overlapCandidates,
   freshSaleComparison,
+  onCompareSale,
   policyLabel = '',
   compact = false,
   onStart,
@@ -3616,6 +3639,13 @@ function LostReceiptLookup({
           />
           {renewal ? (
             <RenewalComparisonLink href={renewalComparisonHref} isCurrent={isCurrent} />
+          ) : onCompareSale ? (
+            <SaleComparisonActions
+              references={[]}
+              choices={[recoveredSaleChoice(result)]}
+              samples={samples}
+              onCompare={onCompareSale}
+            />
           ) : (
             freshSaleComparison
           )}
@@ -4576,7 +4606,8 @@ function OfferReview({
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = isReference(review.recoveryKey) ? recoverySlot(review.recoveryKey) : undefined;
-  const saved = useSavedReferences(slot) ?? [];
+  const references = useSavedReferences(slot);
+  const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
   const [recovering, setRecovering] = useState(false);
   const isActive = useReceiptScopeActive();
@@ -4782,6 +4813,13 @@ function OfferReview({
         renewalHref={renewalHref}
         renewalComparisonHref={renewalComparisonHref}
         isCurrent={() => isActive() && matchesReceiptList(slot, saved)}
+        onCompareSale={
+          saleQuote && recovering && state.kind === 'IDLE' && references?.length === 0
+            ? (request) => {
+                if (isActive()) void refreshOffers(request);
+              }
+            : undefined
+        }
         overlapCandidates={overlapCandidates}
         pageContext={reopenedSale?.context}
         compact={!renewal && !requireSelection && choices.length > 0 && !recovering}

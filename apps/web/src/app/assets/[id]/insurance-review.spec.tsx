@@ -284,6 +284,124 @@ describe('new sale after losing the tab receipt', () => {
     offer: { ...offer, premiumMinor: '9223372036854775806' },
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+  const compare = {
+    name: `مقایسهٔ انتخاب رسید بازیابی‌شده (${samples.sampleB}) با پیشنهادهای تازه`,
+  };
+  const changedOffer = { ...offer, premiumMinor: '510001', deductibleMinor: '35001' };
+  const currentOffers = {
+    kind: 'COMPARISON',
+    quote: {
+      source: 'FIXTURE',
+      window: coverageWindow,
+      offers: { sampleA: offer, sampleB: changedOffer },
+    },
+    tokens: { sampleA: 'fresh-sale-a', sampleB: 'fresh-sale-b' },
+  } as const;
+
+  async function recoverForComparison(): Promise<ReturnType<typeof render>> {
+    recovery.mockResolvedValueOnce(receipt);
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    await screen.findByRole('button', compare);
+    return page;
+  }
+
+  it('compares a lost simulated sale on demand and reviews only the explicitly selected fresh offer', async () => {
+    recovery.mockResolvedValueOnce(receipt);
+    refreshOffers.mockResolvedValueOnce(currentOffers);
+    const { container } = render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+    fireEvent.click(await screen.findByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(screen.queryByText(issued)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', compare));
+    const select = await screen.findByRole('button', selectFreshSecond);
+    expect(
+      refreshOffers.mock.calls.map(([asset, policy, key, form]) => [asset, policy, key, ...form]),
+    ).toEqual([[sale.assetId, null, sale.recoveryKey, [CSRF_FIELD, sale.csrfToken]]]);
+    const prior = screen.getByRole('region', previousComparison);
+    expect(prior).toHaveFocus();
+    expect(prior).toHaveTextContent('انتخاب رسید بازیابی‌شده');
+    expect(prior).toHaveTextContent('مبالغ پیشنهاد تازه با رسید تفاوت دارند');
+    for (const terms of [receipt.offer, changedOffer]) {
+      expect(prior).toHaveTextContent(formatMoney(terms.premiumMinor));
+      expect(prior).toHaveTextContent(formatMoney(terms.deductibleMinor));
+    }
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    fireEvent.click(select);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+
+    action.mockResolvedValueOnce({ ...freshSecond, offer: changedOffer });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect([...reviewCall(0)[3]]).toEqual([
+      [CSRF_FIELD, sale.csrfToken],
+      [BASELINE_FIELD, currentOffers.tokens.sampleB],
+    ]);
+    expect(readPolicies).not.toHaveBeenCalled();
+    expect(container.innerHTML).not.toContain(receipt.policyLookup);
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it.each([
+    { recoveryKey: 'other-owner' },
+    { csrfToken: 'other-session' },
+    { assetId: 'AST-OTHER' },
+  ])('clears recovered terms and the fresh selection on a change to %o', async (change) => {
+    refreshOffers.mockResolvedValueOnce(currentOffers);
+    const page = await recoverForComparison();
+    fireEvent.click(screen.getByRole('button', compare));
+    fireEvent.click(await screen.findByRole('button', selectFreshSecond));
+    expect(screen.getByRole('button', reviewSecond)).toBeEnabled();
+    expect(page.container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    page.rerender(<InsuranceReview {...saleProps} review={{ ...sale, ...change }} />);
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(page.container).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(page.container).not.toHaveTextContent(formatMoney(changedOffer.premiumMinor));
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('discards a late fresh comparison after the asset changes', async () => {
+    let finish!: (value: typeof currentOffers) => void;
+    refreshOffers.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const page = await recoverForComparison();
+    fireEvent.click(screen.getByRole('button', compare));
+    expect(refreshOffers).toHaveBeenCalledTimes(1);
+    page.rerender(<InsuranceReview {...saleProps} review={{ ...sale, assetId: 'AST-OTHER' }} />);
+    await act(async () => finish(currentOffers));
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(page.container).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(page.container).not.toHaveTextContent(formatMoney(changedOffer.premiumMinor));
+    expect(screen.queryByRole('button', selectFreshSecond)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('does not replace a pending request that appeared since recovery', async () => {
+    await recoverForComparison();
+    const button = screen.getByRole('button', compare);
+    const slot = 'rasta:insurance:sale-scope';
+    sessionStorage.setItem(slot, 'new-pending');
+    fireEvent.click(button);
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', compare)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe('new-pending');
+    expect(action).not.toHaveBeenCalled();
+  });
 
   async function openMatches(policies: InsuranceActions.ReceiptPolicyMatch[]): Promise<void> {
     recovery.mockResolvedValueOnce(receipt);
@@ -790,6 +908,7 @@ describe('new sale after losing the tab receipt', () => {
     expect(await screen.findByRole('heading', heading)).toBeVisible();
     expect(screen.queryByRole('group', policyStatus)).toBeNull();
     expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+    expect(screen.queryByRole('button', compare)).toBeNull();
     expect(verifyPolicy).not.toHaveBeenCalled();
     expect(action).not.toHaveBeenCalled();
   });
