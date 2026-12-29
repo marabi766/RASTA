@@ -1887,7 +1887,7 @@ describe('the proof of a settlement at its creation (real database, runtime role
       });
 
       describe('a refund told a hold that is not what it refunds', () => {
-        const refundOf = (holdId: string) =>
+        const refundOf = (holdId: string, transactionId: string) =>
           asActor({ organizationId: payer }, () =>
             wiring.prisma.transaction(async (tx) => {
               const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
@@ -1895,7 +1895,8 @@ describe('the proof of a settlement at its creation (real database, runtime role
                 wallet: locked!,
                 holdId,
                 referenceType: 'TRANSACTION',
-                transactionId: `TXN_${ulid()}`,
+                transactionId,
+                grossAmountMinor: GROSS,
                 note: 'itest',
                 resolvedBy: 'itest',
               });
@@ -1919,7 +1920,7 @@ describe('the proof of a settlement at its creation (real database, runtime role
           const reference = `REF_${ulid()}`;
           const hold = await planted(reference, row());
           const before = await balancesOf(payer);
-          await expect(refundOf(hold)).rejects.toMatchObject({
+          await expect(refundOf(hold, reference)).rejects.toMatchObject({
             code,
           });
           expect(await holdsOf(reference)).toEqual([{ id: hold, status: 'ACTIVE' }]);

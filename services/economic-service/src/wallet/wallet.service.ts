@@ -60,6 +60,30 @@ export function matchesPaymentRefundHold(
 export const HOLD_NOT_FUNDED =
   'This hold cannot be used as recorded: nothing moves until an operator has looked; see the transaction-hold-decision runbook';
 
+/** Funding proves the hold's own amount, not the terms of the locked transaction. */
+export function assertTransactionRefundHold(
+  hold: WalletHold,
+  wallet: LockedWallet,
+  transactionId: string,
+  grossAmountMinor: bigint,
+): void {
+  if (
+    !hold.id ||
+    hold.status !== 'ACTIVE' ||
+    hold.referenceType !== 'TRANSACTION' ||
+    hold.reference !== transactionId ||
+    hold.organizationId !== wallet.organizationId ||
+    hold.walletId !== wallet.id ||
+    hold.currency !== wallet.currency ||
+    hold.amountMinor <= 0n ||
+    hold.amountMinor !== grossAmountMinor
+  ) {
+    throw RastaError.businessRule('The held funds do not match this transaction', {
+      transactionId,
+    });
+  }
+}
+
 /**
  * Wallets, holds, and the hold/release cycle the product document requires
  * (docs/10 § 10.5).
@@ -509,7 +533,7 @@ export class WalletService {
       note: string;
       resolvedBy: string;
     } & (
-      | { referenceType: 'TRANSACTION' }
+      | { referenceType: 'TRANSACTION'; grossAmountMinor: bigint }
       | { referenceType: typeof REFUND_HOLD_REFERENCE_TYPE; intent: RefundIntent }
     ),
   ): Promise<{ journalId: string; amountMinor: bigint; balances: Balances } | null> {
@@ -533,10 +557,12 @@ export class WalletService {
     ) {
       throw RastaError.internal('A refund does not match the requested hold');
     }
-    // Already resolved — by a concurrent request, or by a retry of this one.
-    // Reporting "nothing to do" rather than throwing keeps the caller
-    // idempotent without it having to distinguish the two.
+    // A wallet retry cannot release twice. A caller expecting a fresh
+    // compensation must not advance the transaction on this result.
     if (hold.status !== 'ACTIVE') return null;
+    if (input.referenceType === 'TRANSACTION') {
+      assertTransactionRefundHold(hold, input.wallet, input.transactionId, input.grossAmountMinor);
+    }
     // The journal below debits escrow: of a hold nothing funded, that is the
     // wallet's other obligations' money (`wallet_hold_funded`, D-130). The
     // database refuses the same (`trg_wallet_hold_resolved_only_funded`).

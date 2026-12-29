@@ -6,6 +6,7 @@ import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService, type SettlementRow } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { toTransactionDetailView } from '../shared/views';
+import { WalletService } from '../wallet/wallet.service';
 import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
 import { TransactionRepository } from './transaction.repository';
@@ -70,6 +71,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     businessLine: null as string | null,
     status: 'HELD',
     fundsHeld: true,
+    grossAmountMinor: orderFact.grossAmountMinor as bigint,
     currency: 'IRR',
     counterpartyOrganizationId: payee,
   };
@@ -98,12 +100,22 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     createForSource: jest.fn(),
     transition: jest.fn(),
   };
-  const wallet = { id: 'WAL_1', organizationId: payer };
+  const wallet = { id: 'WAL_1', organizationId: payer, currency: row.currency };
+  const hold = {
+    id: 'HOLD_1',
+    status: 'ACTIVE',
+    walletId: wallet.id,
+    organizationId: payer,
+    reference: id,
+    referenceType: 'TRANSACTION',
+    amountMinor: row.grossAmountMinor,
+    currency: wallet.currency,
+  };
   const walletRepository = {
     findByOrganizationUnscoped: jest.fn().mockResolvedValue(wallet),
     recomputeFromLedger: jest.fn(),
     lock: jest.fn().mockResolvedValue([wallet]),
-    findActiveHold: jest.fn().mockResolvedValue({ id: 'HOLD_1' }),
+    findActiveHold: jest.fn().mockResolvedValue(hold),
   };
   const wallets = {
     getOrOpen: jest.fn(),
@@ -191,6 +203,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     commissions,
     walletRepository,
     wallet,
+    hold,
     wallets,
     repository,
     settle,
@@ -340,6 +353,96 @@ it.each([parts, rewards])('conceals other tenants’ orders under %s', async (pr
   expectNoEffects();
 });
 
+// Keep the real wallet read and compensation in the transaction's unit of work.
+function useRefundWallet(setup: ReturnType<typeof fixture>, change: object = {}) {
+  const repository = {
+    findHoldById: jest.fn().mockResolvedValue({ ...setup.hold, ...change }),
+    isHoldFunded: jest.fn().mockResolvedValue(true),
+    resolveHold: jest.fn().mockResolvedValue(1),
+    recomputeFromLedger: setup.walletRepository.recomputeFromLedger,
+  };
+  const wallets = new WalletService(
+    repository as never,
+    setup.ledger as never,
+    {} as never,
+    { RASTA_PROVINCE_PROFILE: parts } as never,
+  );
+  setup.wallets.refundHold.mockImplementation(wallets.refundHold.bind(wallets));
+  return repository;
+}
+
+describe('transaction refund evidence', () => {
+  const mismatches = [
+    ['short hold', { amountMinor: orderFact.grossAmountMinor - 1n }],
+    ['excess hold', { amountMinor: orderFact.grossAmountMinor + 1n }],
+    ['different reference', { reference: 'TX_2' }],
+    ['different currency', { currency: 'USD' }],
+  ] as const;
+
+  it.each(mismatches)('rejects a %s before requesting compensation', async (_, change) => {
+    const setup = fixture(parts);
+    Object.assign(setup.hold, change);
+    await expect(
+      runWithContext(admin(payee), () => setup.service.refund(id, 'refund')),
+    ).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(setup.wallets.refundHold).not.toHaveBeenCalled();
+    expect(setup.repository.transition).not.toHaveBeenCalled();
+    expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(mismatches)('rejects a %s on the wallet re-read before posting', async (_, change) => {
+    const setup = fixture(parts);
+    const repository = useRefundWallet(setup, change);
+    await expect(
+      runWithContext(admin(payee), () => setup.service.refund(id, 'refund')),
+    ).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(repository.findHoldById).toHaveBeenCalledWith(setup.tx, setup.hold.id, payer);
+    expect(repository.isHoldFunded).not.toHaveBeenCalled();
+    expect(repository.resolveHold).not.toHaveBeenCalled();
+    expect(repository.recomputeFromLedger).not.toHaveBeenCalled();
+    expect(setup.ledger.resolveAccount).not.toHaveBeenCalled();
+    expect(setup.ledger.post).not.toHaveBeenCalled();
+    expect(setup.repository.transition).not.toHaveBeenCalled();
+    expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([{ currency: 'USD' }, { organizationId: payee }, { id: 'WAL_2' }])(
+    'rejects a substituted locked wallet %j',
+    async (change) => {
+      const setup = fixture(parts);
+      setup.walletRepository.lock.mockResolvedValue([{ ...setup.wallet, ...change }]);
+      await expect(
+        runWithContext(admin(payee), () => setup.service.refund(id, 'refund')),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(setup.walletRepository.findActiveHold).not.toHaveBeenCalled();
+      expect(setup.wallets.refundHold).not.toHaveBeenCalled();
+      expect(setup.repository.transition).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, { amountMinor: orderFact.grossAmountMinor - 1n }])(
+    'does not transition or announce an incomplete compensation (%p)',
+    async (result) => {
+      const setup = fixture(parts);
+      setup.wallets.refundHold.mockResolvedValue(result);
+      await expect(
+        runWithContext(admin(payee), () => setup.service.refund(id, 'refund')),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(setup.wallets.refundHold).toHaveBeenCalledTimes(1);
+      expect(setup.repository.transition).not.toHaveBeenCalled();
+      expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+    },
+  );
+});
+
 it.each<[ProvinceProfileInput, string, string | null]>([
   [parts, order, null],
   [rfq, 'PROCUREMENT_ORDER', null],
@@ -358,6 +461,14 @@ it.each<[ProvinceProfileInput, string, string | null]>([
       await expect(service.refund(id, 'refund')).rejects.toBe(stop);
     });
     expect(wallets.refundHold).toHaveBeenCalledTimes(1);
+    expect(wallets.refundHold).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        transactionId: id,
+        referenceType: 'TRANSACTION',
+        grossAmountMinor: row.grossAmountMinor,
+      }),
+    );
     await runWithContext(admin(payer), async () => {
       // An eligible payer reaches replay verification, but HELD cannot prove a settlement.
       await expect(settle()).rejects.toMatchObject({
@@ -1327,6 +1438,7 @@ describe('transaction command replay', () => {
 
   function confirmation(human = false) {
     const setup = commandFixture(parts, 'retained');
+    setup.hold.amountMinor = gross;
     const row = Object.assign(setup.row, {
       status: 'PENDING_SETTLEMENT',
       grossAmountMinor: gross,
@@ -1548,6 +1660,55 @@ describe('transaction command replay', () => {
     return { controller, record, idempotencyKey };
   }
 
+  it('refunds the exact locked gross once across payee replays, even above the safe integer range', async () => {
+    const setup = confirmation(true);
+    const { row, hold, ledger, tx } = setup;
+    Object.assign(row, {
+      status: 'HELD',
+      settlementAuthorisedAt: null,
+      settlementAuthorisedBy: null,
+      settlementAuthorisationKey: null,
+    });
+    const wallet = useRefundWallet(setup);
+    ledger.resolveAccount.mockImplementation((_tx, purpose: AccountPurpose) => ({
+      id: purpose,
+      organizationId: payer,
+    }));
+    ledger.post.mockResolvedValue({ id: 'JRN_REFUND' });
+    const { controller } = recordingStore(setup);
+    const issue = () =>
+      runWithContext({ ...admin(payee), issuer: 'issuer', subject: 'subject' }, () =>
+        controller.refund(id, key, { reason: 'requested' }),
+      );
+    const receipt = await issue();
+    expect(receipt.status).toBe('REFUNDED');
+    await expect(issue()).resolves.toStrictEqual(receipt);
+    expect(ledger.post).toHaveBeenCalledTimes(1);
+    const entry = { organizationId: payer, amountMinor: gross, currency: row.currency };
+    expect(ledger.post).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        organizationId: payer,
+        transactionId: id,
+        journalType: 'FUNDS_REFUNDED',
+        entries: [
+          { ...entry, accountId: 'ESCROW', direction: 'DEBIT' },
+          { ...entry, accountId: 'WALLET', direction: 'CREDIT' },
+        ],
+      }),
+      admin(payee).userId,
+    );
+    expect(wallet.resolveHold).toHaveBeenCalledTimes(1);
+    expect(wallet.resolveHold).toHaveBeenCalledWith(
+      tx,
+      hold,
+      expect.objectContaining({ status: 'REFUNDED', resolvedJournalId: 'JRN_REFUND' }),
+    );
+    expect(wallet.recomputeFromLedger).toHaveBeenCalledTimes(1);
+    expect(setup.repository.transition).toHaveBeenCalledTimes(1);
+    expect(ledger.enqueue).toHaveBeenCalledTimes(2);
+  });
+
   describe.each(['refund', 'cancel'] as const)('%s replay', (command) => {
     const refund = command === 'refund';
     const actorField = refund ? 'refundedBy' : 'cancelledBy';
@@ -1666,6 +1827,7 @@ describe('transaction command replay', () => {
         fundsHeld: refund,
         ...noAuthority,
       });
+      wallets.refundHold.mockResolvedValue({ amountMinor: row.grossAmountMinor });
       const { controller, record, idempotencyKey } = recordingStore(setup);
       const caller = { ...admin(refund ? payee : payer), issuer: 'issuer', subject: 'subject' };
       const issue = (actor = caller) =>

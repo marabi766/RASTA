@@ -2,6 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
+import { ECONOMIC_EVENTS } from '../src/events/events';
 import { PrismaClient } from '../src/generated/prisma';
 import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, coverByHand, id, ORDER_HOLD_DEADLINE, ownerDatabaseUrl } from './helpers';
@@ -281,6 +282,13 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       .set('authorization', asPayer())
       .set('idempotency-key', id('thd-settle'))
       .send({ transactionId });
+
+  const refund = (transactionId: string, key = id('thd-fund-refund')) =>
+    request(http)
+      .post(`/v1/transactions/${transactionId}/refund`)
+      .set('authorization', asPayee())
+      .set('idempotency-key', key)
+      .send({ reason: 'The supplier returns the money.' });
 
   const money = (transactionId: string) =>
     asRuntime(async (client) => ({
@@ -811,22 +819,153 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       },
     );
 
-    it('a funded hold short of the gross has one way out, the runbook’s: refund, then CONFIRMED', async () => {
+    const refundState = (transactionId: string) =>
+      asRuntime(async (client) => ({
+        transaction: await client.transaction.findUniqueOrThrow({
+          where: { id: transactionId, organizationId: payer },
+          select: { status: true, refundedAt: true, refundedBy: true, failureReason: true },
+        }),
+        hold: await client.walletHold.findFirstOrThrow({
+          where: {
+            organizationId: payer,
+            walletId,
+            referenceType: 'TRANSACTION',
+            reference: transactionId,
+          },
+          select: {
+            id: true,
+            status: true,
+            amountMinor: true,
+            currency: true,
+            placedJournalId: true,
+            resolvedJournalId: true,
+            resolvedAt: true,
+            resolvedBy: true,
+          },
+        }),
+        balances: await client.wallet.findUniqueOrThrow({
+          where: { id: walletId, organizationId: payer },
+          select: {
+            ledgerBalanceMinor: true,
+            availableBalanceMinor: true,
+            pendingBalanceMinor: true,
+          },
+        }),
+        journals: await client.journal.findMany({
+          where: { organizationId: payer, transactionId },
+          orderBy: { id: 'asc' },
+          select: {
+            id: true,
+            journalType: true,
+            entries: {
+              where: { organizationId: payer },
+              orderBy: { id: 'asc' },
+              select: { accountId: true, direction: true, amountMinor: true, currency: true },
+            },
+          },
+        }),
+        events: await client.outboxMessage.findMany({
+          where: {
+            organizationId: payer,
+            // The stored envelope carries all three aggregates' transaction IDs in its payload.
+            payload: { path: ['payload', 'transactionId'], equals: transactionId },
+          },
+          orderBy: { id: 'asc' },
+          select: { id: true, eventName: true, aggregateId: true },
+        }),
+      }));
+
+    it('the payee refunds a matching funded hold once on replay, then the operator can confirm it', async () => {
       const transactionId = await bare('HELD');
       await listed(transactionId, 'HELD_UNPROVEN');
-      await fundedHold(transactionId, AMOUNT - 1n);
+      await fundedHold(transactionId);
       await expect(decide(transactionId, 'VOIDED')).rejects.toThrow(
         /active funded hold of its own/,
       );
-      await request(http)
-        .post(`/v1/transactions/${transactionId}/refund`)
-        .set('authorization', asPayee())
-        .set('idempotency-key', id('thd-short-refund'))
-        .send({ reason: 'The supplier returns the money.' })
-        .expect(200);
+      const before = await refundState(transactionId);
+      const key = id('thd-match-refund');
+      const first = await refund(transactionId, key).expect(200);
+      expect(first.body).toMatchObject({ id: transactionId, status: 'REFUNDED' });
+      const after = await refundState(transactionId);
+      expect(after.transaction).toMatchObject({
+        status: 'REFUNDED',
+        refundedAt: expect.any(Date),
+        refundedBy: expect.any(String),
+      });
+      expect(after.hold).toMatchObject({
+        id: before.hold.id,
+        status: 'REFUNDED',
+        resolvedBy: after.transaction.refundedBy,
+        resolvedAt: expect.any(Date),
+      });
+      expect(after.balances).toEqual({
+        ledgerBalanceMinor: before.balances.ledgerBalanceMinor,
+        availableBalanceMinor: before.balances.availableBalanceMinor + AMOUNT,
+        pendingBalanceMinor: before.balances.pendingBalanceMinor - AMOUNT,
+      });
+      expect(after.journals).toHaveLength(before.journals.length + 1);
+      const funding = before.journals.find((journal) => journal.id === before.hold.placedJournalId);
+      expect(funding?.journalType).toBe('FUNDS_HELD');
+      expect(funding?.entries).toHaveLength(2);
+      const returned = after.journals.filter((journal) => journal.journalType === 'FUNDS_REFUNDED');
+      expect(returned).toHaveLength(1);
+      expect(returned[0]!.id).toBe(after.hold.resolvedJournalId);
+      expect(returned[0]!.entries).toHaveLength(2);
+      for (const entry of funding!.entries) {
+        expect(returned[0]!.entries).toContainEqual({
+          accountId: entry.accountId,
+          direction: entry.direction === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+          amountMinor: AMOUNT,
+          currency: 'IRR',
+        });
+      }
+      const previous = new Set(before.events.map((event) => event.id));
+      const emitted = after.events.filter((event) => !previous.has(event.id));
+      expect(emitted).toHaveLength(3);
+      expect(emitted).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventName: ECONOMIC_EVENTS.JOURNAL_POSTED,
+            aggregateId: returned[0]!.id,
+          }),
+          expect.objectContaining({
+            eventName: ECONOMIC_EVENTS.FUNDS_RELEASED,
+            aggregateId: before.hold.id,
+          }),
+          expect.objectContaining({
+            eventName: ECONOMIC_EVENTS.TRANSACTION_STATUS_CHANGED,
+            aggregateId: transactionId,
+          }),
+        ]),
+      );
+      const replay = await refund(transactionId, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      expect(await refundState(transactionId)).toEqual(after);
       const [answer] = await decide(transactionId, 'CONFIRMED');
       expect(answer!.status).toBe('REFUNDED');
     });
+
+    it.each([AMOUNT - 1n, AMOUNT + 1n])(
+      'a funded hold of %p against a different gross cannot move money, change state or emit events',
+      async (amount) => {
+        const transactionId = await bare('HELD');
+        await listed(transactionId, 'HELD_UNPROVEN');
+        await fundedHold(transactionId, amount);
+        await expect(decide(transactionId, 'VOIDED')).rejects.toThrow(
+          /active funded hold of its own/,
+        );
+        const before = await refundState(transactionId);
+        expect(before.transaction.status).toBe('HELD');
+        expect(before.hold).toMatchObject({
+          amountMinor: amount,
+          status: 'ACTIVE',
+          resolvedJournalId: null,
+        });
+        const refused = await refund(transactionId).expect(422);
+        expect(refused.body.code).toBe('BUSINESS_RULE_VIOLATION');
+        expect(await refundState(transactionId)).toEqual(before);
+      },
+    );
 
     it('with a decision in flight, a settlement waits for it and moves nothing on what it voided', async () => {
       const transactionId = await escrowed();
@@ -1058,13 +1197,6 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       });
       return journalId;
     };
-
-    const refund = (transactionId: string) =>
-      request(http)
-        .post(`/v1/transactions/${transactionId}/refund`)
-        .set('authorization', asPayee())
-        .set('idempotency-key', id('thd-fund-refund'))
-        .send({ reason: 'The supplier returns the money.' });
 
     const refundedAsRuntime = (holdId: string, journalId: string) =>
       asRuntime((client) =>
