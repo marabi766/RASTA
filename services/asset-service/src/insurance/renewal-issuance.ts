@@ -178,7 +178,7 @@ const selection = reviewed.extend({
     .pipe(windowSchema),
 });
 const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
-  selection: selection.omit({ adapterBinding: true }),
+  selection: selection.omit({ adapterBinding: true, coverageOverlap: true }),
   operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
 });
 
@@ -270,10 +270,11 @@ export class InsuranceSimulations {
             );
     if (result.status === 'RECOVERED') {
       if (!token || 'selection' in body) throw RastaError.forbidden();
-      const { adapterBinding, ...reviewed } = result.selection;
+      const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
       const { sample, window, offer } = reviewed;
       const renewal = body.operation === 'RENEWAL_RECOVERY';
-      if (renewal && adapterBinding !== undefined) throw RastaError.forbidden();
+      if (renewal && (adapterBinding !== undefined || coverageOverlap !== undefined))
+        throw RastaError.forbidden();
       // Only a request-specific proof of the matched sale adapter crosses HTTP.
       // Renewals and legacy unbound fixtures keep their original receipt tuple.
       const saleAdapterProof =
@@ -340,6 +341,9 @@ export class InsuranceSimulations {
           offer.currency,
           offer.premiumMinor,
           offer.deductibleMinor,
+          ...('coverageOverlap' in body.selection && body.selection.coverageOverlap
+            ? [body.selection.coverageOverlap]
+            : []),
           ...('adapterBinding' in body.selection && body.selection.adapterBinding
             ? [body.selection.adapterBinding]
             : []),

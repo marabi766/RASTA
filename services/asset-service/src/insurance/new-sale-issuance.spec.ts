@@ -37,6 +37,7 @@ const originalAsset = {
   status: 'ACTIVE',
   ownershipGeneration: 0,
   transfers: [],
+  policies: [],
 };
 const returnedAsset = {
   ...originalAsset,
@@ -194,6 +195,52 @@ describe('isolated new-sale simulation', () => {
     );
     expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
   });
+
+  it.each([false, true])(
+    'stops dispatch if overlap changes after claiming (reviewed overlap %s)',
+    async (disclosed) => {
+      const { issue, status, input, store, adapters, compare, findFirst, simulate } =
+        await pairedSale();
+      const covered = {
+        ...originalAsset,
+        policies: [
+          {
+            organizationId: actor.organizationId,
+            assetId: command.assetId,
+            ownershipGeneration: 0,
+            deletedAt: null,
+            status: 'ACTIVE',
+            coverage: window.coverage,
+            validFrom: new Date(window.validFrom),
+            validTo: new Date(window.validTo),
+          },
+        ],
+      };
+      const reviewed = {
+        ...input,
+        selection: { ...input.selection, ...(disclosed && { coverageOverlap: true }) },
+      };
+      findFirst.mockResolvedValue(disclosed ? covered : originalAsset);
+      const claim = store.claim.bind(store);
+      const claims = jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+        const token = await claim(request);
+        findFirst.mockResolvedValue(disclosed ? originalAsset : covered);
+        return token;
+      });
+
+      await expect(issue(reviewed)).rejects.toMatchObject({
+        status: 422,
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+      await expect(issue(reviewed)).resolves.toEqual({ status: 'UNVERIFIED' });
+      await expect(status(reviewed)).resolves.toEqual({ status: 'UNVERIFIED' });
+      expect(claims).toHaveBeenCalledTimes(1);
+      expect(compare).toHaveBeenCalledTimes(2);
+      expect(adapters.sampleA.simulate).not.toHaveBeenCalled();
+      expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+    },
+  );
 
   it('requires the selected quote before claiming and again before dispatch', async () => {
     const { issue, status, input, store, adapters, compare, simulate } = await pairedSale();
@@ -502,6 +549,7 @@ describe('isolated new-sale simulation', () => {
       status: 'ACTIVE',
       ownershipGeneration: 1,
       transfers: [{ id: 'moved' }],
+      policies: [],
     });
     await expect(issue()).rejects.toMatchObject({ status: 404 });
     expect(simulate).toHaveBeenCalledTimes(1);
@@ -520,7 +568,7 @@ describe('isolated new-sale simulation', () => {
     expect(simulate).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects key reuse across actors, assets, offers, prices and coverage windows', async () => {
+  it('rejects key reuse across actors, assets, offers, prices, overlap and coverage windows', async () => {
     const { issue, simulate } = setup();
     const first = issue();
     const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
@@ -530,6 +578,7 @@ describe('isolated new-sale simulation', () => {
     for (const change of [
       { sample: 'sampleB', offer: offers.sampleB },
       { offer: { ...selection.offer, premiumMinor: '1' } },
+      { coverageOverlap: true },
       { window: fixtureSaleWindow(new Date(window.validFrom)) },
     ]) {
       await expect(
@@ -570,7 +619,7 @@ describe('isolated new-sale simulation', () => {
     await expect(
       issue({ ...command, selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } }),
     ).resolves.toMatchObject({ status: 'SIMULATED' });
-    expect(compare).toHaveBeenCalledWith(command.assetId, undefined, expect.any(String));
+    expect(compare).toHaveBeenCalledWith(command.assetId, undefined, expect.any(String), true);
   });
 
   it.each([

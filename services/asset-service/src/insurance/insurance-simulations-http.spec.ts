@@ -51,6 +51,16 @@ const key = 'sample-simulation-key';
 const now = new Date('2028-02-28T15:00:00Z');
 const window = fixtureSaleWindow(now);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA } as const;
+const overlappingPolicy = {
+  organizationId: 'org-a',
+  assetId,
+  ownershipGeneration: 0,
+  deletedAt: null,
+  status: 'ACTIVE',
+  coverage: window.coverage,
+  validFrom: new Date(window.validFrom),
+  validTo: new Date(window.validTo),
+};
 const enabled = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
   '{"provinceId":"sample","modules":["insurance"]}',
 );
@@ -73,6 +83,9 @@ function expectedProof(token: string, reference: string, body: SimulationRequest
         offer.currency,
         offer.premiumMinor,
         offer.deductibleMinor,
+        ...('coverageOverlap' in body.selection && body.selection.coverageOverlap
+          ? [body.selection.coverageOverlap]
+          : []),
         ...('adapterBinding' in body.selection && body.selection.adapterBinding
           ? [body.selection.adapterBinding]
           : []),
@@ -86,6 +99,7 @@ describe('POST insurance-simulations', () => {
   let app: INestApplication;
   let insurance: InsuranceService;
   let attempts: ReturnType<typeof attemptDelegate>;
+  let salePolicies: (typeof overlappingPolicy)[];
   const findFirst = jest.fn();
   const writePolicy = jest.fn();
   const publish = jest.fn();
@@ -191,9 +205,16 @@ describe('POST insurance-simulations', () => {
         'queueMicrotask',
       ],
     });
+    salePolicies = [];
     findFirst.mockImplementation(({ where }) =>
       where.organizationId === 'org-a' && where.id === assetId && where.deletedAt === null
-        ? { organizationId: 'org-a', status: 'ACTIVE', ownershipGeneration: 0, transfers: [] }
+        ? {
+            organizationId: 'org-a',
+            status: 'ACTIVE',
+            ownershipGeneration: 0,
+            transfers: [],
+            policies: salePolicies,
+          }
         : null,
     );
     attempts = attemptDelegate();
@@ -303,6 +324,27 @@ describe('POST insurance-simulations', () => {
 
   it('recovers one bound new-sale receipt only by status after disconnect and a lookup outage', async () => {
     await checkStatusRecovery({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
+  });
+
+  it('keeps the reviewed overlap bound through disconnect and status recovery', async () => {
+    salePolicies = [overlappingPolicy];
+    const disclosed = {
+      selection: { ...selection, coverageOverlap: true },
+      receipt: 'BOUND_V1',
+    } as const;
+    await checkStatusRecovery(disclosed, 'sample-credential');
+    salePolicies = [];
+    jest.setSystemTime(new Date(window.validFrom));
+    const compare = jest.spyOn(insurance, 'compareQuotes');
+    const replay = await authorized().send(disclosed).expect(200);
+    expect(replay.body).toMatchObject({ status: 'SIMULATED' });
+    await authorized()
+      .send({ ...disclosed, operation: 'NEW_SALE_STATUS' })
+      .expect(200, replay.body);
+    await authorized().send(statusRequest).expect(409);
+    expect(compare).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(2);
   });
 
   async function checkLocalRecovery(body: SimulationRequest, token: string): Promise<void> {
@@ -904,7 +946,10 @@ describe('POST insurance-simulations', () => {
       'isolates a saved %s receipt from the opposite status operation',
       async (savedOperation) => {
         const renewal = await review();
-        const sale = { selection, receipt: 'BOUND_V1' } as const;
+        const sale = {
+          selection: { ...selection, coverageOverlap: true },
+          receipt: 'BOUND_V1',
+        } as const;
         const saleStatus = { ...sale, operation: 'NEW_SALE_STATUS' } as const;
         const renewalStatus = { ...renewal, operation: 'RENEWAL_STATUS' } as const;
         const savedBody = savedOperation === 'new sale' ? sale : renewal;
@@ -1524,6 +1569,9 @@ describe('POST insurance-simulations', () => {
         .send({ ...body, receipt: undefined })
         .expect(400);
       await submit()
+        .send({ ...body, selection: { ...body.selection, coverageOverlap: true } })
+        .expect(400);
+      await submit()
         .send({
           ...body,
           selection: { ...body.selection, offer: { ...body.selection.offer, premiumMinor: '1' } },
@@ -1953,6 +2001,9 @@ describe('POST insurance-simulations', () => {
       .expect(422);
     expect(changed.text).not.toContain(offer.premiumMinor);
     await post()
+      .send({ selection: { ...selection, coverageOverlap: true } })
+      .expect(422);
+    await post()
       .send({ selection: { ...selection, window: stale } })
       .expect(422);
     expect(attempts.createMany).not.toHaveBeenCalled();
@@ -1968,6 +2019,11 @@ describe('POST insurance-simulations', () => {
       .send({ selection: { ...selection, kind: 'AUTO' } })
       .expect(400);
     await post().send({ selection, organizationId: 'org-b' }).expect(400);
+    for (const coverageOverlap of [false, null, 'true', { id: 'private' }]) {
+      await post()
+        .send({ selection: { ...selection, coverageOverlap } })
+        .expect(400);
+    }
     await authorized()
       .send({ selection, ownershipBinding: 'x'.repeat(43) })
       .expect(400);
