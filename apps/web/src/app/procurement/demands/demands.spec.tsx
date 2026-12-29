@@ -467,7 +467,7 @@ describe('buyer demand pages', () => {
 
   it('keeps the previous pages through detail review and an empty final page', async () => {
     useUnresolvedStore(memoryUnresolvedStore());
-    const secondCursor = 'second+/=&page';
+    const secondCursor = 'second+/=&page-🛞';
     const nextByCursor = new Map([
       [null, secondCursor],
       [secondCursor, 'third-page'],
@@ -542,6 +542,7 @@ describe('buyer demand pages', () => {
     expect(routeParams(pageLink('همه وضعیت‌ها'))).toEqual({});
 
     const malformed: PageParams[] = [
+      { ...first, cursor: 'C\ud800' },
       { ...second, history: 'invalid!' },
       { ...second, history: ['repeated', 'repeated'] },
       { ...second, history: 'x'.repeat(2305) },
@@ -652,6 +653,7 @@ describe('buyer demand pages', () => {
   });
 
   it.each([
+    ['a cursor with an unpaired surrogate', { cursor: '\udfffC' }],
     ['unknown status and repeated cursor', { status: 'UNKNOWN', cursor: ['one', 'two'] }],
     ['repeated status and blank cursor', { status: ['WITHDRAWN', 'SUBMITTED'], cursor: ' ' }],
   ] satisfies [string, PageParams][])(

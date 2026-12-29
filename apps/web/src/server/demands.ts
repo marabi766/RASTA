@@ -59,10 +59,15 @@ const demandSchema = z.object({
 });
 export type DemandRecord = z.infer<typeof demandSchema>;
 
+// Standalone links trim whitespace and URLSearchParams replaces lone surrogates.
+// Either change would send a different cursor from the one bound to the history.
+export const demandCursorSchema = discoveryCursorSchema.refine(
+  (cursor) => cursor.trim() === cursor && !/\p{Surrogate}/u.test(cursor),
+);
+
 const demandPageSchema = z.object({
   items: z.array(demandSchema),
-  // Every continuation must round-trip through the route, including standalone links.
-  nextCursor: discoveryCursorSchema.refine((cursor) => cursor.trim() === cursor).nullable(),
+  nextCursor: demandCursorSchema.nullable(),
 });
 
 const aggregationFields = z.object({

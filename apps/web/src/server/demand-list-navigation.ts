@@ -1,7 +1,7 @@
 import { isDemandStatus, type DemandStatus } from '@/lib/demand-commands';
+import { demandCursorSchema } from './demands';
 import type { PageParams } from './page-context';
 import { discoveryPosition, type DiscoveryPagination } from './rfq-discovery-history';
-import { discoveryCursorSchema } from './rfq-links';
 import type { WebSession } from './session';
 
 export interface DemandListNavigation {
@@ -27,7 +27,7 @@ export function demandListNavigation(
   const cursor =
     hasHistory && params.status !== undefined && !status
       ? undefined
-      : discoveryCursorSchema.safeParse(rawCursor).data;
+      : demandCursorSchema.safeParse(rawCursor).data;
   const {
     cursor: current,
     history,
