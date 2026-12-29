@@ -1202,6 +1202,8 @@ describe('HTTP fixture renewal', () => {
       assetId,
       organizationId: 'org-a',
       ownershipGeneration: 2,
+      insurerName: 'بیمه نمونه',
+      policyNumber: id('POL'),
       coverage: 'THIRD_PARTY',
       status: 'ACTIVE',
       validFrom: new Date(Date.now() - dayMs),
@@ -1212,6 +1214,7 @@ describe('HTTP fixture renewal', () => {
       organizationId: policy.organizationId,
       ownershipGeneration: policy.ownershipGeneration,
       status: 'ACTIVE',
+      transfers: [{ id: id('TRF') }, { id: id('TRF') }],
       policies: [policy],
     };
     const findFirst = jest.fn().mockResolvedValue(asset);
@@ -1421,6 +1424,32 @@ describe('HTTP fixture renewal', () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it.each([{ insurerName: 'بیمه اصلاحی' }, { policyNumber: 'SAMPLE-CORRECTED' }])(
+    'withholds a saved receipt after a source correction on both actions %#',
+    async (correction) => {
+      const { post, issue, status, asset, simulate, lookup, claim, audit } = await setup();
+      const receipt = await post().send(issue).expect(200);
+      const { reference } = z
+        .object({ status: z.literal('SIMULATED'), reference: z.string().min(1) })
+        .parse(receipt.body);
+      const [source] = asset.policies;
+      if (!source) throw new Error('Missing fixture policy');
+      const identifiers = [source.insurerName, source.policyNumber, ...Object.values(correction)];
+      Object.assign(source, correction);
+      for (const body of [issue, status]) {
+        const conflict = await post().send(body).expect(409);
+        expect(conflict.text).not.toContain(reference);
+        for (const identifier of identifiers) expect(conflict.text).not.toContain(identifier);
+      }
+      for (const identifier of identifiers) {
+        expect(JSON.stringify(audit.mock.calls)).not.toContain(identifier);
+      }
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+    },
+  );
+
   it('rechecks role, tenant, caller and ownership on both actions before disclosing a receipt', async () => {
     const { post, issue, status, asset, read, simulate, lookup } = await setup();
     const receipt = await post().send(issue).expect(200);
@@ -1441,6 +1470,7 @@ describe('HTTP fixture renewal', () => {
     expect(read).not.toHaveBeenCalled();
     // Even when the policy follows the vehicle back, the old key is bound
     // to the generation that reviewed it.
+    asset.transfers.push({ id: id('TRF') }, { id: id('TRF') });
     for (const body of [issue, status]) {
       await post()
         .send({ ...body, ownershipGeneration: asset.ownershipGeneration })

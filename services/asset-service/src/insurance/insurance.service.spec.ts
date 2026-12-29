@@ -435,6 +435,8 @@ describe('InsuranceService', () => {
           where: { assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
           select: {
             id: true,
+            insurerName: true,
+            policyNumber: true,
             organizationId: true,
             assetId: true,
             deletedAt: true,

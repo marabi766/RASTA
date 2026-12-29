@@ -154,7 +154,7 @@ describe('opt-in local insurance fixture evidence', () => {
           saleBindings,
         }),
         renewalReceiptContext: async () => ({ window, ownershipBinding: renewal.ownershipBinding }),
-        assertRenewalStatusAccess: jest.fn().mockResolvedValue(undefined),
+        assertRenewalStatusAccess: jest.fn().mockResolvedValue(renewal.ownershipBinding),
       };
       // Only the simulated database rows and the directory survive replacement.
       const prisma = { client: { idempotencyKey: attemptDelegate() } } as unknown as PrismaService;

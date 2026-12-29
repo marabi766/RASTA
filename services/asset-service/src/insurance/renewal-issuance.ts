@@ -42,14 +42,12 @@ const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
 
-function renewalHash(scope: string, userId: string, review: Review, adapterId?: string): string {
-  // Generation-only callers have no opaque review binding to pin the provider.
-  return hashRequest({
-    scope,
-    userId,
-    ...review,
-    ...('ownershipGeneration' in review && adapterId && { adapterId }),
-  });
+function renewalHash(
+  scope: string,
+  userId: string,
+  review: BoundReview & { ownershipGeneration?: number; adapterId?: string },
+): string {
+  return hashRequest({ scope, userId, ...review });
 }
 
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
@@ -119,8 +117,6 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
   ): Promise<PreparedSimulation> {
     const { assetId, renewalPolicyId, selection } = review;
     const provider = this.insurance.renewalAdapters?.[selection.sample];
-    const requestHash = renewalHash(scope, userId, review, provider?.adapterId);
-
     const ownership =
       'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration;
     const boundLookup = operation === 'lookup' && typeof ownership === 'string';
@@ -131,26 +127,48 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         throw RastaError.notFound('Asset', assetId);
       }
     };
-    const checkPolicy = async (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> => {
-      await this.insurance.assertRenewalStatusAccess(
+    const checkPolicy = async (
+      reviewed: number | string,
+      purpose: 'RECEIPT' | 'RECONCILE',
+    ): Promise<string> => {
+      const binding = await this.insurance.assertRenewalStatusAccess(
         assetId,
         renewalPolicyId,
-        ownership,
+        reviewed,
         selection,
         purpose,
       );
       checkAdapter();
+      return binding;
     };
+    // Generation-only clients cannot attest to the source before submission.
+    // Pin it at the first authorized read for this attempt and all later retries.
+    const receiptPurpose = boundLookup ? 'RECEIPT' : 'RECONCILE';
+    const ownershipBinding = await checkPolicy(ownership, receiptPurpose);
+    const requestHash = renewalHash(scope, userId, {
+      ...review,
+      ownershipBinding,
+      ...('ownershipGeneration' in review && provider && { adapterId: provider.adapterId }),
+    });
     const validateTerms = async (): Promise<void> => {
-      const current = await this.insurance.compareQuotes(assetId, renewalPolicyId, ownership);
+      const current = await this.insurance.compareQuotes(
+        assetId,
+        renewalPolicyId,
+        ownershipBinding,
+      );
       checkAdapter();
       this.assertFresh(current, selection);
     };
     // Only explicit bound status can outlive policy eligibility. On a retry the
     // stored request hash proves the original terms, never current ownership.
-    const recheckReceipt = (): Promise<void> => checkPolicy(boundLookup ? 'RECEIPT' : 'RECONCILE');
-    const recheck = boundLookup ? checkPolicy : validateTerms;
-    await recheckReceipt();
+    const recheckReceipt = async (): Promise<void> => {
+      await checkPolicy(ownershipBinding, receiptPurpose);
+    };
+    const recheck = boundLookup
+      ? async (): Promise<void> => {
+          await checkPolicy(ownershipBinding, 'RECONCILE');
+        }
+      : validateTerms;
     return {
       ...(provider && { provider }),
       request: {
