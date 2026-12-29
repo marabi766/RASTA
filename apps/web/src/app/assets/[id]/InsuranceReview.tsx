@@ -3323,7 +3323,7 @@ function RenewalComparisonLink({
   );
 }
 
-type KnownReceiptResult = RecoveredReceipt | { kind: 'RENEWAL_CHANGED' } | string | null;
+type KnownReceiptResult = RecoveredReceipt | { kind: 'TERMS_CHANGED' } | string | null;
 
 function KnownReceipt({
   review,
@@ -3332,6 +3332,7 @@ function KnownReceipt({
   renewalHref,
   renewalComparisonHref,
   saleContext,
+  freshSaleComparison,
   slot,
   references,
   pendingReference = '',
@@ -3343,6 +3344,7 @@ function KnownReceipt({
     slot: string;
     references: string[];
     pendingReference?: string;
+    freshSaleComparison?: ReactElement | null;
     policyLabel: string;
   }): ReactElement {
   const input = useRef<HTMLInputElement>(null);
@@ -3368,9 +3370,9 @@ function KnownReceipt({
       if (!current()) return null;
       if (status?.kind === 'SIMULATED') return { reference, receipt: status };
       if (status?.kind === 'STATUS_TERMS_CHANGED') {
-        if (!renewal || pendingReference) return reviewMessage(status);
+        if (pendingReference) return reviewMessage(status);
         return status.confirmation === reference
-          ? { kind: 'RENEWAL_CHANGED' }
+          ? { kind: 'TERMS_CHANGED' }
           : RECEIPT_RETRY_MESSAGE;
       }
       if (status?.kind === 'REFUSED') return reviewMessage(status);
@@ -3441,7 +3443,12 @@ function KnownReceipt({
               <Alert tone="info">
                 {typeof result === 'string' ? result : STATUS_TERMS_CHANGED_MESSAGE}
               </Alert>
-              {typeof result !== 'string' && <RenewalComparisonLink href={renewalComparisonHref} />}
+              {typeof result !== 'string' &&
+                (renewal ? (
+                  <RenewalComparisonLink href={renewalComparisonHref} />
+                ) : (
+                  freshSaleComparison
+                ))}
             </>
           )}
           <Button type="submit" tone="secondary" disabled={pending} aria-busy={pending}>
@@ -3802,6 +3809,13 @@ function ReceiptHistoryContent({
     window.dispatchEvent(new Event(RECEIPT_CHANGE));
     return true;
   }
+  const freshSaleComparison = saleContext?.comparisonHref ? (
+    <FreshSaleComparison
+      href={saleContext.comparisonHref}
+      recoveryKey={recoveryKey}
+      references={references}
+    />
+  ) : null;
   let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
     manualLookup = (
@@ -3809,6 +3823,7 @@ function ReceiptHistoryContent({
         key={JSON.stringify([historyKey, renewalComparisonHref])}
         review={review}
         saleContext={saleContext}
+        freshSaleComparison={freshSaleComparison}
         refresh={refresh}
         renewalHref={renewalHref}
         renewalComparisonHref={renewalComparisonHref}
@@ -3822,13 +3837,6 @@ function ReceiptHistoryContent({
     );
     if (!offerBothLookups) return manualLookup;
   }
-  const freshSaleComparison = saleContext?.comparisonHref ? (
-    <FreshSaleComparison
-      href={saleContext.comparisonHref}
-      recoveryKey={recoveryKey}
-      references={references}
-    />
-  ) : null;
   const isCurrent = (): boolean => isActive() && matchesReceiptList(slot, references);
   const changedStatusComparison = renewal
     ? !pending &&
