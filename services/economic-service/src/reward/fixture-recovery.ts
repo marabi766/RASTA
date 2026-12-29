@@ -54,15 +54,32 @@ const retained = tenantScope.extend({
     }),
   ),
 });
+
+/** Event identity survives removal of a delivered batch. A settlement may
+ * be reissued, but an event must never move to another settlement. */
+export function bindPurchaseEvents(
+  known: Readonly<Record<string, string>>,
+  purchases: readonly Pick<z.infer<typeof completionRecord>, 'id' | 'aggregateId'>[],
+): Record<string, string> | null {
+  const bindings = { ...known };
+  for (const { id, aggregateId } of purchases) {
+    if (Object.hasOwn(bindings, id) && bindings[id] !== aggregateId) return null;
+    bindings[id] = aggregateId;
+  }
+  return bindings;
+}
+
 export const retainedSignals = retained.refine(
   ({ organizationId, purchases, issuances }) =>
+    bindPurchaseEvents({}, purchases) !== null &&
     purchases.every(
       ({ organizationId: tenant, payload: event }) =>
         tenant === organizationId &&
         event.tenantId === organizationId &&
         event.payload.organizationId === organizationId &&
         event.payload.payerOrganizationId === organizationId,
-    ) && issuances.every((signal) => signal.organizationId === organizationId),
+    ) &&
+    issuances.every((signal) => signal.organizationId === organizationId),
 );
 const scanLimits = {
   purchaseLimit: start.shape.purchaseLimit.unwrap().optional(),
@@ -96,23 +113,24 @@ export function withinSignalLimits(batches: readonly Batch[]): boolean {
 export function distinctSignals(
   incoming: Batch,
   pending: readonly Batch[],
-  completed: { purchases: string[]; issuances: string[] },
+  completed: { purchases: string[]; issuances: string[]; bindings: Record<string, string> },
 ): Batch | null {
+  if (
+    !bindPurchaseEvents(completed.bindings, [
+      ...pending.flatMap((batch) => batch.purchases),
+      ...incoming.purchases,
+    ])
+  )
+    return null;
   const settlements = new Set(completed.purchases);
   const issuances = new Set(completed.issuances);
-  const events = new Map<string, string>();
   for (const batch of pending) {
-    for (const { id, aggregateId } of batch.purchases) {
-      events.set(id, aggregateId);
-      settlements.add(aggregateId);
-    }
+    for (const { aggregateId } of batch.purchases) settlements.add(aggregateId);
     for (const { issuanceId } of batch.issuances) issuances.add(issuanceId);
   }
   const fresh: Batch = { ...incoming, purchases: [], issuances: [] };
   for (const purchase of incoming.purchases) {
-    const { id, aggregateId } = purchase;
-    if (events.has(id) && events.get(id) !== aggregateId) return null;
-    events.set(id, aggregateId);
+    const { aggregateId } = purchase;
     if (settlements.has(aggregateId)) continue;
     settlements.add(aggregateId);
     fresh.purchases.push(purchase);

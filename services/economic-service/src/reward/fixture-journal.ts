@@ -7,6 +7,7 @@ import { moduleSelected } from '../config/province-profile';
 import { settlementIdSchema } from '../settlement/dto';
 import {
   admitted,
+  bindPurchaseEvents,
   distinctSignals,
   type FixtureEnv,
   pageBudget,
@@ -33,6 +34,7 @@ import {
 } from './issuance-posting-simulation';
 import { issuanceDeliveryRefusal } from './issuance-reversal-simulation';
 import {
+  completionRecord,
   dispatchVerifiedPurchase,
   purchaseDelivery,
   type PurchaseDelivery,
@@ -135,19 +137,35 @@ const issuanceKey = z.looseObject({
   ...tenantScope.shape,
   issuanceId: insuranceIssuanceSignalSchema.shape.issuanceId,
 });
-const completedPurchases = z.strictObject({
+const completed = z.strictObject({
   version: z.literal(version),
   provinceId: z.string().min(1),
-  checkpoint: tenantScope
-    .extend({ postings: purchaseRows, excluded: purchaseRows.nonempty().optional() })
-    .refine(
-      ({ organizationId, postings, excluded = [] }) =>
-        (postings.length > 0 || excluded.length > 0) &&
-        postings.every(({ purchase }) => purchase.organizationId === organizationId) &&
-        excluded.every(({ purchase }) => purchase.organizationId === organizationId),
-    ),
 });
-const completedIssuances = completedPurchases.extend({
+const purchaseCheckpoint = tenantScope
+  .extend({ postings: purchaseRows, excluded: purchaseRows.nonempty().optional() })
+  .refine(
+    ({ organizationId, postings, excluded = [] }) =>
+      (postings.length > 0 || excluded.length > 0) &&
+      postings.every(({ purchase }) => purchase.organizationId === organizationId) &&
+      excluded.every(({ purchase }) => purchase.organizationId === organizationId),
+  );
+function purchaseSettlements({
+  postings,
+  excluded = [],
+}: z.infer<typeof purchaseCheckpoint>): string[] {
+  return [...postings, ...excluded].map(({ purchase }) => purchase.settlementId);
+}
+const completedPurchases = completed
+  .extend({
+    checkpoint: purchaseCheckpoint,
+    // Older checkpoints and seeded postings have no settlement event ID.
+    bindings: z.record(completionRecord.shape.id, settlementIdSchema).optional(),
+  })
+  .refine(({ checkpoint, bindings = {} }) => {
+    const settlements = new Set(purchaseSettlements(checkpoint));
+    return Object.values(bindings).every((id) => settlements.has(id));
+  });
+const completedIssuances = completed.extend({
   checkpoint: tenantScope
     .extend({
       awards: z.array(z.looseObject({ grant: issuanceKey })),
@@ -166,7 +184,11 @@ type Delivery = { batch: z.infer<typeof stagedSignals>; cutoff: number };
 type PendingDelivery = Delivery & {
   evidence?: z.infer<typeof recoveryCheckpoint>['evidence'] | undefined;
 };
-type Persist = (pending: string | null, change?: PendingChange) => boolean;
+type Persist = (
+  pending: string | null,
+  change?: PendingChange,
+  confirmedPurchases?: number,
+) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
 type ScopedHead = Head & { provinceId: string };
 type PostingSnapshot = { purchases: string | null; issuances: string | null };
@@ -184,8 +206,12 @@ function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
 }
 
-function postingRecord(provinceId: string, checkpoint: unknown): string {
-  return encode(JSON.stringify({ version, provinceId, checkpoint }));
+function postingRecord(
+  provinceId: string,
+  checkpoint: unknown,
+  bindings?: Record<string, string>,
+): string {
+  return encode(JSON.stringify({ version, provinceId, checkpoint, bindings }));
 }
 
 function pendingRecord(
@@ -304,6 +330,9 @@ export class RewardFixtureJournal {
       const histories = this.#postingHistories(organizationId, provinceId);
       if (!histories) return null;
       const { purchases, insurance, matches } = histories;
+      const known = purchases?.bindings ?? {};
+      const bindings = 'organizationId' in signal ? bindPurchaseEvents(known, [signal]) : known;
+      if (!bindings) return { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
       const scope = { organizationId };
       const store = purchases
         ? PurchasePostingFixtureStore.restoreTenant(fixture.reversalDb, scope, purchases.checkpoint)
@@ -324,9 +353,13 @@ export class RewardFixtureJournal {
       // A late completion can discover an offset even when it adds zero points.
       const checkpoint = store.checkpointTenant(scope, purchases?.checkpoint);
       if (!checkpoint || (!checkpoint.postings.length && !checkpoint.excluded?.length)) return null;
-      if (purchases && isDeepStrictEqual(purchases.checkpoint, checkpoint))
+      if (
+        purchases &&
+        isDeepStrictEqual(known, bindings) &&
+        isDeepStrictEqual(purchases.checkpoint, checkpoint)
+      )
         return this.#confirmReplay(organizationId, matches) ? result : null;
-      const record = postingRecord(provinceId, checkpoint);
+      const record = postingRecord(provinceId, checkpoint, bindings);
       if (Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
       assertWorkerActive();
       const saved = this.store.savePurchase(organizationId, (snapshot) =>
@@ -497,6 +530,10 @@ export class RewardFixtureJournal {
     const histories = this.#histories(saved);
     if (!histories) return null;
     const { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes } = histories;
+    const arrivals = 'batch' in saved ? saved.batch.purchases : [];
+    const known = purchases?.bindings ?? {};
+    const bindings = bindPurchaseEvents(known, arrivals);
+    if (!bindings) return null;
     const { provinceId } = saved;
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const scope = { organizationId };
@@ -559,7 +596,7 @@ export class RewardFixtureJournal {
         );
         return replacePending ? { issuances, replacePending } : null;
       };
-    return (pending, change) => {
+    return (pending, change, confirmedPurchases = arrivals.length) => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (
         !this.#allowed(organizationId) ||
@@ -571,9 +608,15 @@ export class RewardFixtureJournal {
       const current = collect();
       if (!current) return false;
       const { purchase, issuance } = current;
+      // On a retry only the confirmed prefix leaves the pending record.
+      const confirmed =
+        confirmedPurchases === arrivals.length
+          ? bindings
+          : bindPurchaseEvents(known, arrivals.slice(0, confirmedPurchases));
+      if (!confirmed) return false;
       const purchaseRecord =
         purchase && (purchase.postings.length || purchase.excluded?.length)
-          ? serialize(purchase)
+          ? postingRecord(provinceId, purchase, confirmed)
           : null;
       const issuanceRecord =
         issuance &&
@@ -639,11 +682,8 @@ export class RewardFixtureJournal {
       const outstanding = saved?.queued.map((delivery) => delivery.batch) ?? [];
       if (saved && 'batch' in saved) outstanding.unshift(saved.batch);
       const fresh = distinctSignals(batch, outstanding, {
-        purchases: purchases
-          ? [...purchases.checkpoint.postings, ...(purchases.checkpoint.excluded ?? [])].map(
-              ({ purchase }) => purchase.settlementId,
-            )
-          : [],
+        bindings: purchases?.bindings ?? {},
+        purchases: purchases ? purchaseSettlements(purchases.checkpoint) : [],
         issuances: issuances
           ? [
               ...issuances.checkpoint.awards.map(({ grant }) => grant.issuanceId),
@@ -740,16 +780,14 @@ export class RewardFixtureJournal {
     persist: Persist,
   ): boolean {
     const batch = remainingSignals(saved.batch, delivery);
-    if (
-      batch.purchases.length === saved.batch.purchases.length &&
-      batch.issuances.length === saved.batch.issuances.length
-    )
-      return persist(saved.record);
+    const confirmedPurchases = saved.batch.purchases.length - batch.purchases.length;
+    if (!confirmedPurchases && batch.issuances.length === saved.batch.issuances.length)
+      return persist(saved.record, undefined, confirmedPurchases);
     const { cutoff, provinceId } = saved;
     const evidence = recovery.deliveryEvidence(batch, cutoff, this.env);
     if (!evidence) return false;
     const record = pendingRecord(provinceId, { batch, cutoff, evidence }, saved.queued);
-    return !!record && persist(saved.record, { replacePending: record });
+    return !!record && persist(saved.record, { replacePending: record }, confirmedPurchases);
   }
 
   /** Clear or promote the head in the same write as its final histories.
