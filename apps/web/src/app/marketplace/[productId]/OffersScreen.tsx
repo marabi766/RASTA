@@ -41,6 +41,7 @@ import {
   OfferEstimate,
   OfferSelection,
   PlaceOrderForm,
+  type PlaceOrderFormProps,
   SortQuantity,
   SupplierComparisonLink,
 } from './PlaceOrderForm';
@@ -324,6 +325,7 @@ function OfferRows({
 
 function OrderSection({
   context,
+  reviewParams,
   orderable,
   ordering,
   productId,
@@ -332,6 +334,7 @@ function OrderSection({
   suppliers,
 }: {
   context: string;
+  reviewParams: PlaceOrderFormProps['reviewParams'];
   product: Product;
   suppliers: ReadonlyMap<string, SupplierSummary>;
   orderable: readonly Offer[];
@@ -376,6 +379,7 @@ function OrderSection({
           csrfToken={ordering.csrfToken}
           submissionId={ordering.mintSubmissionId()}
           context={context}
+          reviewParams={reviewParams}
           newOrderHref={newOrderHref}
           productId={productId}
           binding={ordering.binding}
@@ -435,10 +439,10 @@ export function OffersScreen({
     </ButtonLink>
   );
   const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
-  const retryParams = sellerPreview
-    ? { ...comparison, ...sellerPreview }
-    : q || category || limit || sort || quantity || cursor
-      ? comparison
+  const reviewParams = sellerPreview ? { ...comparison, ...sellerPreview } : comparison;
+  const retryParams =
+    sellerPreview || q || category || limit || sort || quantity || cursor
+      ? reviewParams
       : OFFERS_NAVIGATION;
   const retryLink = (label: string): React.JSX.Element => (
     <ButtonLink
@@ -629,6 +633,7 @@ export function OffersScreen({
       {product.kind === 'OK' && offers.kind === 'OK' && ordering ? (
         <OrderSection
           context={context}
+          reviewParams={reviewParams}
           orderable={orderable}
           product={product.data}
           suppliers={suppliers}

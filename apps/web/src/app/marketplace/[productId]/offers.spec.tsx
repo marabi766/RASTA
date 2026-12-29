@@ -15,6 +15,7 @@ import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import { drawnOffer } from '@/server/offer-stamp';
 import type { WebSession } from '@/server/session';
+import { isBoundSubmissionId } from '@/server/submission';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
@@ -632,6 +633,69 @@ describe('reading the offers page', () => {
     const product = navigationLink(results, PRODUCT.name);
     expect(Object.fromEntries(new URL(product.href).searchParams)).toEqual(submitted);
     expect(submitPlaceOrder).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('reopens a repriced comparison only for its buyer organization and requires a fresh choice', async () => {
+    const buyer = buyerSession();
+    const catalogue = boundQuery(buyer, { ...FILTERS, cursor: CURSOR, sort: 'PRICE_ASC' });
+    const comparison = { ...catalogue, offerSort: 'LEAD_TIME_ASC' };
+    mockReads();
+    const view = await readPage(buyer, PRODUCT.id, {
+      ...comparison,
+      quantity: '2',
+      offerId: OFFER.id,
+      returnTo: '//outside.test',
+      focus: 'unverified',
+    });
+    const checkout = within(comparisonForm(view, 'ثبت سفارش'));
+    fireEvent.change(checkout.getByRole('textbox'), { target: { value: '۰۰۷' } });
+    fireEvent.click(view.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    const submit = jest.mocked(submitPlaceOrder);
+    submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+    fireEvent.click(checkout.getByRole('button', { name: 'ثبت سفارش' }));
+    const name = 'دیدن دوبارهٔ پیشنهادها';
+    expect(await view.findByRole('link', { name })).toBeVisible();
+    const url = new URL(navigationLink(view, name).href);
+    expect(url.pathname).toBe('/marketplace/' + PRODUCT.id);
+    const params = Object.fromEntries(url.searchParams);
+    expect(params).toEqual({ ...comparison, quantity: '7' });
+    expect(view.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(view.queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
+    const firstId = submit.mock.calls[0]![1].get(SUBMISSION_FIELD);
+    expect(isBoundSubmissionId(firstId, buyer)).toBe(true);
+    view.unmount();
+
+    jest.mocked(callGateway).mockClear();
+    const switched = await readPage(buyerSession('ORG-OTHER'), PRODUCT.id, params);
+    expect(switched.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeInTheDocument();
+    expect(switched.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(callGateway).not.toHaveBeenCalled();
+    switched.unmount();
+
+    const revised = { ...CATALOGUE_OFFER, unitPriceMinor: '500000', version: 2 };
+    mockReads(undefined, { offers: [revised] });
+    const fresh = await readPage(buyer, PRODUCT.id, params);
+    expect(resultsQuery(fresh)).toEqual({ ...catalogue, quantity: '7' });
+    expect(Object.fromEntries(new FormData(comparisonForm(fresh, 'ترتیب پیشنهادها')))).toEqual(
+      params,
+    );
+    const form = comparisonForm(fresh, 'ثبت سفارش');
+    const button = within(form).getByRole('button', { name: 'ثبت سفارش' });
+    expect(within(form).getByRole('textbox')).toHaveValue('7');
+    expect(within(form).getByRole('combobox')).toHaveValue('');
+    expect(button).toBeDisabled();
+    fireEvent.click(fresh.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    expect(form).toHaveTextContent(`جمع برآوردی: ${formatMoney(3500000n)}`);
+    expect(button).toBeEnabled();
+    const next = new FormData(form);
+    expect(isBoundSubmissionId(next.get(SUBMISSION_FIELD), buyer)).toBe(true);
+    expect(next.get(SUBMISSION_FIELD)).not.toBe(firstId);
+    expect(next.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+    expect(drawnOffer(buyer, next.get(offerStampField(revised.id)), revised.id)).toMatchObject({
+      version: revised.version,
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
