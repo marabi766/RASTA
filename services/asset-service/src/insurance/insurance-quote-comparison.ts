@@ -29,11 +29,17 @@ export type LocalQuoteAdapter = InsuranceProvider &
 export function saleAdapterBinding(
   ownershipBinding: string,
   sample: Sample,
-  adapter: SaleAdapter,
+  adapter: SaleAdapter | undefined,
 ): string {
+  // The local fixture has no adapter ID. Keep its binding distinct from every configured ID.
   return createHash('sha256')
     .update(
-      JSON.stringify(['rasta:insurance-adapter:v1', ownershipBinding, sample, adapter.adapterId]),
+      JSON.stringify([
+        'rasta:insurance-adapter:v1',
+        ownershipBinding,
+        sample,
+        adapter?.adapterId ?? null,
+      ]),
     )
     .digest('base64url');
 }

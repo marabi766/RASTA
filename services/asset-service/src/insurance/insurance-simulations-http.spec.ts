@@ -946,8 +946,16 @@ describe('POST insurance-simulations', () => {
       'isolates a saved %s receipt from the opposite status operation',
       async (savedOperation) => {
         const renewal = await review();
+        const response = await request(app.getHttpServer())
+          .get(quotePath)
+          .set('Authorization', `Bearer ${token}`)
+          .query({ includeOverlap: 'true' })
+          .expect(200);
+        const { saleBindings, coverageOverlap } = insuranceQuoteResponseSchema.parse(response.body);
+        if (!saleBindings || !coverageOverlap) throw new Error('Missing reviewed sale terms');
+        expect(response.text).not.toContain('private-transfer');
         const sale = {
-          selection: { ...selection, coverageOverlap: true },
+          selection: { ...selection, coverageOverlap, adapterBinding: saleBindings.sampleA },
           receipt: 'BOUND_V1',
         } as const;
         const saleStatus = { ...sale, operation: 'NEW_SALE_STATUS' } as const;

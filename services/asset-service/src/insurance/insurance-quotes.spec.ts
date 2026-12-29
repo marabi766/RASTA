@@ -29,7 +29,11 @@ import {
   DEFAULT_TRANSFER_INSURANCE_POLICY,
   type TransferInsurancePolicy,
 } from './ownership';
-import { FixtureInsuranceComparison, type InsuranceQuoteResponse } from './insurance-quotes';
+import {
+  FixtureInsuranceComparison,
+  type InsuranceQuoteResponse,
+  insuranceQuoteResponseSchema,
+} from './insurance-quotes';
 import {
   InsuranceQuoteComparison,
   type LocalInsuranceQuoteAdapters,
@@ -1178,6 +1182,7 @@ describe('GET insurance-quotes', () => {
         organizationId: actor.organizationId,
         status: 'ACTIVE',
         ownershipGeneration: 2,
+        transfers: [{ id: 'private-outbound' }, { id: 'private-return' }],
         policies,
       });
     }
@@ -1199,26 +1204,34 @@ describe('GET insurance-quotes', () => {
         { validTo: new Date(start + 1) },
         { validFrom: new Date(end - 1), validTo: futureEnd },
         { validFrom: new Date(start), validTo: new Date(end) },
-      ])('adds only a warning and keeps the original offers %#', async (interval) => {
-        withPolicies({ ...policy, ...interval });
-        const legacy = await request(app.getHttpServer()).get(path).expect(200);
-        const response = await request(app.getHttpServer())
-          .get(overlapPath)
-          .expect(200)
-          .expect('Cache-Control', 'private, no-store');
-        expect(response.body).toEqual({
-          ...insuranceComparisonSchema.parse(legacy.body),
-          coverageOverlap: true,
-        });
-        expect(findFirst).toHaveBeenLastCalledWith({
-          where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
-          select: expect.objectContaining({
-            policies: expect.objectContaining({
-              where: expect.objectContaining({ organizationId: 'ORG_A', assetId, deletedAt: null }),
+      ])(
+        'adds the warning and review bindings without changing the offers %#',
+        async (interval) => {
+          withPolicies({ ...policy, ...interval });
+          const legacy = await request(app.getHttpServer()).get(path).expect(200);
+          const response = await request(app.getHttpServer())
+            .get(overlapPath)
+            .expect(200)
+            .expect('Cache-Control', 'private, no-store');
+          expect(response.body).toEqual({
+            ...insuranceComparisonSchema.parse(legacy.body),
+            coverageOverlap: true,
+            saleBindings: { sampleA: expect.any(String), sampleB: expect.any(String) },
+          });
+          expect(findFirst).toHaveBeenLastCalledWith({
+            where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
+            select: expect.objectContaining({
+              policies: expect.objectContaining({
+                where: expect.objectContaining({
+                  organizationId: 'ORG_A',
+                  assetId,
+                  deletedAt: null,
+                }),
+              }),
             }),
-          }),
-        });
-      });
+          });
+        },
+      );
 
       it.each([
         { validTo: new Date(start) },
@@ -1235,7 +1248,9 @@ describe('GET insurance-quotes', () => {
         insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
         withPolicies({ ...policy, ...override });
         const response = await request(app.getHttpServer()).get(overlapPath).expect(200);
-        expect(insuranceComparisonSchema.parse(response.body).window).toEqual(expectedWindow);
+        const { saleBindings, ...comparison } = insuranceQuoteResponseSchema.parse(response.body);
+        expect(saleBindings).toBeDefined();
+        expect(insuranceComparisonSchema.parse(comparison).window).toEqual(expectedWindow);
       });
     });
 

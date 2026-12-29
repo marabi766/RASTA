@@ -329,13 +329,18 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         matches: ({ key, requestHash, createdAt }) => {
           const window = fixtureSaleWindow(createdAt);
           return (['sampleA', 'sampleB'] as const)
-            .map((sample): NewSaleSelection => ({
-              kind: 'REVIEWED',
-              sample,
-              window,
-              offer: fixtureOffers[sample],
-              ...(saleBindings && { adapterBinding: saleBindings[sample] }),
-            }))
+            .flatMap((sample): NewSaleSelection[] => {
+              const selection: NewSaleSelection = {
+                kind: 'REVIEWED',
+                sample,
+                window,
+                offer: fixtureOffers[sample],
+              };
+              const bound = { ...selection, adapterBinding: saleBindings[sample] };
+              // Older fixture receipts have no adapter binding. Their complete
+              // request hash must still match this actor and ownership history.
+              return this.saleAdapters ? [bound] : [bound, selection];
+            })
             .flatMap((selection): NewSaleSelection[] => [
               selection,
               { ...selection, coverageOverlap: true },
@@ -383,17 +388,19 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     expectedOwnership?: string,
   ): Promise<PreparedSimulation> {
     // Both issue and status can replay a durable receipt after the quote expires.
-    const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(
-      assetId,
-      expectedOwnership,
-    );
+    const { ownershipBinding, ownershipGeneration, saleBindings } =
+      await this.insurance.newSaleStatusAccess(assetId, expectedOwnership);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
     const provider = this.saleAdapters?.[selection.sample];
-    const expected = provider && saleAdapterBinding(ownershipBinding, selection.sample, provider);
+    const legacy = !provider && selection.adapterBinding === undefined;
+    const expected = saleAdapterBinding(ownershipBinding, selection.sample, provider);
     const checkAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): void => {
-      if (selection.adapterBinding !== expected || bindings?.[selection.sample] !== expected) {
+      if (
+        (!legacy && selection.adapterBinding !== expected) ||
+        bindings?.[selection.sample] !== expected
+      ) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
     };
@@ -408,6 +415,11 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     // Check both price and coverage on each side of the durable claim. A
     // completed receipt still belongs to the review that authorized dispatch.
     const validateTerms = async (): Promise<void> => {
+      // Unbound fixture commands can only start a claim for the original
+      // owner. Existing receipts remain readable by their exact request hash.
+      if (legacy && ownershipGeneration !== 0) {
+        throw RastaError.businessRule('Insurance offer changed or unavailable');
+      }
       const {
         saleBindings: bindings,
         coverageOverlap,

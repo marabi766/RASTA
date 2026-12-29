@@ -6,6 +6,7 @@ import { attemptDelegate } from '../../test/insurance-attempt-store';
 import { hashRequest } from '../asset/idempotency';
 import type { PrismaService } from '../prisma/prisma.service';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
+import { saleAdapterBinding } from './insurance-quote-comparison';
 import { fixtureOffers, fixtureSaleWindow, type InsuranceQuoteResponse } from './insurance-quotes';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
@@ -114,6 +115,10 @@ describe('opt-in local insurance fixture evidence', () => {
   ] as const)(
     'recovers only the original %s receipt after a lost reply and restart',
     async (_, Adapter, command) => {
+      const saleBindings = {
+        sampleA: saleAdapterBinding(renewal.ownershipBinding, 'sampleA', undefined),
+        sampleB: saleAdapterBinding(renewal.ownershipBinding, 'sampleB', undefined),
+      };
       const insurance = {
         compareQuotes: async (
           _assetId: string,
@@ -125,9 +130,14 @@ describe('opt-in local insurance fixture evidence', () => {
           source: 'FIXTURE',
           window,
           offers: fixtureOffers,
+          ...(_overlap && { saleBindings }),
           ...(bindOwnership && { ownershipBinding: renewal.ownershipBinding }),
         }),
-        newSaleStatusAccess: async () => ({ ownershipBinding: renewal.ownershipBinding }),
+        newSaleStatusAccess: async () => ({
+          ownershipBinding: renewal.ownershipBinding,
+          ownershipGeneration: 0,
+          saleBindings,
+        }),
         renewalReceiptContext: async () => ({ window, ownershipBinding: renewal.ownershipBinding }),
         assertRenewalStatusAccess: jest.fn().mockResolvedValue(undefined),
       };

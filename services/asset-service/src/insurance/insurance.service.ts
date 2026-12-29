@@ -223,15 +223,12 @@ function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolic
 }
 
 function saleBindings(
-  ownershipBinding: string | undefined,
+  ownershipBinding: string,
   adapters: InsuranceQuoteComparison['newSaleAdapters'],
-): Pick<InsuranceQuoteResponse, 'saleBindings'> {
-  if (!ownershipBinding || !adapters) return {};
+): NonNullable<InsuranceQuoteResponse['saleBindings']> {
   return {
-    saleBindings: {
-      sampleA: saleAdapterBinding(ownershipBinding, 'sampleA', adapters.sampleA),
-      sampleB: saleAdapterBinding(ownershipBinding, 'sampleB', adapters.sampleB),
-    },
+    sampleA: saleAdapterBinding(ownershipBinding, 'sampleA', adapters?.sampleA),
+    sampleB: saleAdapterBinding(ownershipBinding, 'sampleB', adapters?.sampleB),
   };
 }
 
@@ -390,10 +387,14 @@ export class InsuranceService {
   async newSaleStatusAccess(
     assetId: string,
     reviewedOwnership?: string,
-  ): Promise<Pick<InsuranceQuoteResponse, 'ownershipBinding' | 'saleBindings'>> {
+  ): Promise<{
+    ownershipBinding: string;
+    ownershipGeneration: number;
+    saleBindings: NonNullable<InsuranceQuoteResponse['saleBindings']>;
+  }> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
-    const { ownershipBinding } = await this.comparisonContext({
+    const { ownershipBinding, ownershipGeneration } = await this.comparisonContext({
       organizationId,
       assetId,
       renewalPolicyId: undefined,
@@ -402,7 +403,11 @@ export class InsuranceService {
       bindOwnership: true,
     });
     if (!ownershipBinding) throw RastaError.notFound('Asset', assetId);
-    return { ownershipBinding, ...saleBindings(ownershipBinding, quotes.newSaleAdapters) };
+    return {
+      ownershipBinding,
+      ownershipGeneration,
+      saleBindings: saleBindings(ownershipBinding, quotes.newSaleAdapters),
+    };
   }
 
   // Receipt discovery has no browser binding to compare. Derive it from
@@ -472,20 +477,24 @@ export class InsuranceService {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const adapters = renewalPolicyId === undefined ? quotes.newSaleAdapters : undefined;
+    const bindSale = renewalPolicyId === undefined && (includeOverlap || !!adapters);
     const request = {
       organizationId,
       assetId,
       renewalPolicyId,
       reviewedOwnership,
       includeOverlap,
-      bindOwnership: bindOwnership || !!adapters,
+      bindOwnership: bindOwnership || bindSale,
     };
     const initial = await this.comparisonContext(request);
     const comparison = await quotes.compareWindow(initial.window);
 
     // Recheck the ownership episode and policy eligibility after both providers settle.
     const current = await this.comparisonContext(request, initial.ownershipGeneration);
-    if (initial.ownershipBinding !== current.ownershipBinding) {
+    if (
+      initial.ownershipBinding !== current.ownershipBinding ||
+      (bindSale && !current.ownershipBinding)
+    ) {
       throw RastaError.notFound('Asset', assetId);
     }
     if (
@@ -498,7 +507,10 @@ export class InsuranceService {
       ...comparison,
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
-      ...saleBindings(current.ownershipBinding, adapters),
+      ...(bindSale &&
+        current.ownershipBinding && {
+          saleBindings: saleBindings(current.ownershipBinding, adapters),
+        }),
     };
   }
 
