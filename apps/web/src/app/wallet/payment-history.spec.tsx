@@ -1695,8 +1695,19 @@ const retryReference = 'تلاش دوباره برای دریافت شناسهٔ
 const failedReference = 'دریافت شناسهٔ پرداخت درخواست پیشین ممکن نشد';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
 const exactRecheckLabel = 'بررسی دوبارهٔ وضعیت همین پرداخت';
+const returnToTopUp = 'بازگشت به هشدار افزایش موجودی';
 const referencePath = '/v1/wallets/WLT-A/top-up/reference';
 const lookupId = 'wallet-payment-lookup';
+
+function expectHeldTopUpReturn(html: string): void {
+  const links = html.match(/<a [^>]*href="#top-up"[^>]*>[^<]*<\/a>/g) ?? [];
+  expect(links).toEqual([expect.stringContaining(returnToTopUp)]);
+  expect(html.match(/id="top-up"/g)).toHaveLength(1);
+  const confirmations = html.match(/<input [^>]*name="confirmDuplicate"[^>]*>/g) ?? [];
+  expect(confirmations).toHaveLength(1);
+  expect(confirmations[0]).toContain('required');
+  expect(confirmations[0]).not.toContain('checked');
+}
 
 it('does not send a reference lookup for an unauthorized reader or malformed hold', async () => {
   const key = mintSubmissionId(session());
@@ -1825,8 +1836,10 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   });
   const link = historyTarget(restored, exactRecheckLabel);
   expect(link).toEqual({ ctx, paymentId: exactId, paymentRefresh: 'true' });
+  expect(restored).not.toContain(returnToTopUp);
   expect(detailReads()).toEqual([]);
   const opened = await render(link);
+  expectHeldTopUpReturn(opened);
   const again = historyTarget(opened, exactRecheckLabel);
   expect(again).toEqual({ ctx, paymentId: exactId });
   expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
@@ -1834,10 +1847,12 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   expect(creditReads()).toEqual([]);
   detailResponse = () => Response.json({ ...payment, id: exactId });
   const unmatched = await render(again);
+  expectHeldTopUpReturn(unmatched);
   expect(unmatched).toContain(creditUnknown);
   expect(unmatched).not.toContain(creditPosted);
   transactionResponse = () => Response.json({ ...topUp, sourceReference: exactId });
   const captured = await render(historyTarget(unmatched, exactRecheckLabel));
+  expectHeldTopUpReturn(captured);
   expect(captured).toContain(creditPosted);
   expect(captured).not.toContain(payment.providerReference);
   expect(captured).toContain('رها کردن و ثبت درخواست تازه');
@@ -1846,6 +1861,59 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
+
+it('revalidates the return to the held top-up warning on each payment reload', async () => {
+  const before = await prepareHeldWallet();
+  const readAt = Date.now();
+  const original = await readHeldSnapshot(readAt);
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  detailResponse = () => Response.json({ ...pending, id: exactId, status: 'AUTHORIZED' });
+  const selected = historyTarget(await render(), exactRecheckLabel);
+  expectHeldTopUpReturn(await render(selected));
+
+  referenceResponse = unavailable;
+  const down = await render(selected);
+  expect(down).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(down).toContain(retryReference);
+  expect(down).not.toContain(returnToTopUp);
+  referenceResponse = (key) =>
+    Response.json(ownerReference(key, payment.amountMinor, { organizationId: 'ORG-B' }));
+  const foreign = await render(selected);
+  expect(foreign).toContain(failedReference);
+  expect(foreign).not.toContain(returnToTopUp);
+
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  const recovered = await render(selected);
+  expectHeldTopUpReturn(recovered);
+  expect(recovered).not.toContain(creditPosted);
+  expect(creditReads()).toEqual([]);
+  expect(await readHeldSnapshot(readAt)).toEqual(original);
+  expectReadOnlyRequests(requests.slice(before));
+});
+
+it.each([
+  { id: payment.id, amountMinor: payment.amountMinor },
+  { id: exactId, amountMinor: '9007199254740992' },
+])(
+  'does not link a mismatched review ($id, $amountMinor) to the hold',
+  async ({ id, amountMinor }) => {
+    const before = await prepareHeldWallet();
+    referenceResponse = (key) => Response.json(ownerReference(key));
+    detailResponse = () => Response.json({ ...pending, id, amountMinor, status: 'AUTHORIZED' });
+    const html = await render({
+      ctx: pageContext(session()),
+      paymentId: id,
+      paymentIntentId: exactId,
+      callback: 'success',
+    });
+    expect(html).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+    expect(historyTarget(html, exactRecheckLabel).paymentId).toBe(exactId);
+    expect(html).not.toContain(returnToTopUp);
+    expect(html).not.toContain(creditPosted);
+    expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+    expectReadOnlyRequests(requests.slice(before));
+  },
+);
 
 it('recovers the same verified intent on repeated reads without resubmitting the held top-up', async () => {
   const before = await prepareHeldWallet();
@@ -2072,6 +2140,7 @@ it('drops the reference on denied history or detail without exposing or settling
   const denied = await render(link);
   expect(noticeRecheck(denied)).toEqual({ ctx: link.ctx, unresolved: 'true' });
   expect(denied).not.toContain(exactId);
+  expect(denied).not.toContain(returnToTopUp);
   historyResponse = () => Response.json({}, { status: 403 });
   const blocked = await render();
   expect(blocked).not.toContain(exactId);

@@ -198,11 +198,13 @@ function RefundCaseLink({
 
 function PaymentDetailView({
   result,
+  reviewingHeldTopUp,
   caseHref,
   transactionHref,
   reversal,
 }: {
   result: ReadResult<PaymentDetail>;
+  reviewingHeldTopUp: boolean;
   caseHref?: string;
   transactionHref: (payment: PostedPayment) => string;
   reversal?: { open: boolean; href: string };
@@ -305,6 +307,17 @@ function PaymentDetailView({
           )}
           {row.refundJournal === 'UNVERIFIED' && (
             <Alert tone="warning">ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.</Alert>
+          )}
+          {reviewingHeldTopUp && (
+            <Alert tone="info">
+              <p>
+                این پرداخت مربوط به درخواست پیشین افزایش موجودی شماست. رها کردن درخواست به تأیید
+                جداگانهٔ شما نیاز دارد.
+              </p>
+              <ButtonLink tone="secondary" href="#top-up">
+                بازگشت به هشدار افزایش موجودی
+              </ButtonLink>
+            </Alert>
           )}
         </div>
       );
@@ -435,6 +448,7 @@ export function PaymentHistory({
   selectedCaseHref,
   offerLookup,
   selection,
+  reviewingHeldTopUp,
   postingUnavailable,
   review,
   refreshSelection,
@@ -452,6 +466,7 @@ export function PaymentHistory({
   selectedCaseHref?: string;
   offerLookup: boolean;
   selection?: PaymentSelection;
+  reviewingHeldTopUp: boolean;
   postingUnavailable?: boolean;
   review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
   refreshSelection?: PaymentSource;
@@ -594,6 +609,7 @@ export function PaymentHistory({
       {selection && (
         <PaymentDetailView
           result={selection.result}
+          reviewingHeldTopUp={reviewingHeldTopUp}
           caseHref={selectedCaseHref}
           reversal={reversal}
           transactionHref={(row) =>

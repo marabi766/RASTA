@@ -440,6 +440,11 @@ export default async function WalletPage({
   // A callback or lookup may select a payment outside this page. Only its
   // verified detail can supply a case target. Keep the list and counts intact.
   const detail = selectedDetail(selection);
+  const reviewingHeldTopUp =
+    topUp?.kind === 'HELD' &&
+    heldReference?.kind === 'OK' &&
+    detail?.id === heldReference.data &&
+    detail.amountMinor === topUp.values.amountMinor;
   const direct = !fromPosting && !fromReview ? detail : undefined;
   const source = detail ? refreshSelection : undefined;
   const paymentContext: PaymentContext = {
@@ -478,6 +483,7 @@ export default async function WalletPage({
           canReadPaymentDetail(payments)
         }
         selection={selection}
+        reviewingHeldTopUp={reviewingHeldTopUp}
         postingUnavailable={fromPosting && !selection}
         review={review ?? undefined}
         refreshSelection={refreshSelection}
