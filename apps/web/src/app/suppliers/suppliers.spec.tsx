@@ -916,7 +916,17 @@ describe('supplier reads from the response to the page', () => {
       expect(document.querySelector('form')).toBeNull();
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
       expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
-      expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
+      if (parseQuery(origin).fromProduct) {
+        const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
+        expect(back.pathname).toBe('/marketplace/PRD_1');
+        expect(back.hash).toBe('');
+        expect(parseQuery(back.search.slice(1))).toEqual(
+          boundQuery(owner, parseQuery(comparison.replace('fromProduct=PRD_1&', ''))),
+        );
+        expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+      } else {
+        expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
+      }
       const href = retryHref(
         screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }),
         origin,
@@ -1351,7 +1361,22 @@ describe('supplier reads from the response to the page', () => {
         return href;
       }
 
-      it('restores a comparison across a record outage and a throttled performance read', async () => {
+      it('drops the comparison from both links when the marketplace is disabled', async () => {
+        const previous = process.env.RASTA_PROVINCE_PROFILE;
+        try {
+          process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+            provinceId: 'sample',
+            modules: ['inventory'],
+          });
+          await failedDetailRead(503, recordHref(`${comparison}&fromOffer=OFR_1`));
+          expectOwnerReads(detailPath);
+        } finally {
+          if (previous === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+          else process.env.RASTA_PROVINCE_PROFILE = previous;
+        }
+      });
+
+      it('returns to filtered results without an anchor until retry verifies the supplier', async () => {
         const origin = `${comparison}&fromOffer=OFR_1`;
         const record = await failedDetailRead(503, recordHref(origin), origin);
         const performance = await failedPerformanceRead(429, record, origin);
