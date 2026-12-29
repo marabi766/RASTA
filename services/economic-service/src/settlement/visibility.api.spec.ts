@@ -236,6 +236,27 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     },
   );
 
+  it.each([
+    [row.payerOrganizationId, row.grossAmountMinor - 1n, row.currency],
+    [row.payeeOrganizationId, row.grossAmountMinor, 'USD'],
+  ] as const)(
+    'hides a wallet debit and conflicting release terms from the %s',
+    async (party, amountMinor, currency) => {
+      organizationId = party;
+      settlement.findFirst.mockResolvedValue(row);
+      walletHold.findMany.mockResolvedValue([
+        { status: 'RELEASED', resolvedJournalId: row.journalId, amountMinor, currency },
+      ]);
+      const { body } = await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(404);
+      expect(body.code).toBe('NOT_FOUND');
+      const error = JSON.stringify(body);
+      expect(error).not.toContain(row.journalId);
+      expect(error).not.toContain(row.grossAmountMinor.toString());
+      expect(error).not.toContain(amountMinor.toString());
+      expect(error).not.toContain(currency);
+    },
+  );
+
   it('keeps a failed journal query distinguishable from missing evidence', async () => {
     settlement.findFirst.mockResolvedValue(row);
     journal.findFirst.mockRejectedValue(new Error('journal unavailable'));
