@@ -22,6 +22,7 @@ import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.m
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
 import {
+  ledgerFingerprints,
   offlineRecovery,
   paymentFingerprints,
   returnJourney,
@@ -215,6 +216,7 @@ const records = {
       organizationId,
       id: 'entry-' + i,
       journalId: 'synthetic-journal',
+      accountId: 'account-' + i,
       direction: i === 0 ? 'DEBIT' : 'CREDIT',
       amountMinor: paymentMinor.toString(),
       currency: 'IRR',
@@ -485,13 +487,14 @@ async function verifyPinnedRecovery(t, fault, guided = false) {
   assert.deepEqual(report.healthRecheck, guided ? { route: quotation, status: 200 } : undefined);
   assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
   assert.deepEqual(state.restores, databases);
-  // Initial restore and final verification, plus both sides of the launch check.
-  assert.deepEqual(
-    state.readbacks,
-    Array(guided ? 4 : 2)
+  // Verify ledger links at each selection and again after the launcher check.
+  assert.deepEqual(state.readbacks, [
+    ...databases,
+    ...Array(4).fill('rasta_economic'),
+    ...Array(guided ? 3 : 1)
       .fill(databases)
       .flat(),
-  );
+  ]);
   assert.notEqual(candidatePin, pin);
   assert.deepEqual(report.recovery, {
     pin,
@@ -546,7 +549,7 @@ function assertNoPurchaseOrderDetails(output) {
 function assertNoPaymentDetails(output) {
   assert.doesNotMatch(
     output,
-    /intent-[01]|task-[01]|resolution-[01]|entry-[01]|synthetic-journal|private synthetic|amountMinor|evidenceReference/,
+    /intent-[01]|task-[01]|resolution-[01]|entry-[01]|account-[01]|journal-[01]|accountId|journalId|ORG-DRILL-|detached|USD|synthetic-journal|private synthetic|amountMinor|evidenceReference/,
   );
   assert.ok(!output.includes(paymentMinor.toString()));
   for (const [, ...hashes] of transactions.rasta_economic)
@@ -621,9 +624,10 @@ async function economicCheck(source) {
   return check;
 }
 
-test('economic SQL checks every task and resolution against the same tenant and payment intent', async () => {
-  for (const source of [profile, rewarded]) {
-    const { sql } = await economicCheck(source);
+test('economic SQL checks every task, resolution and ledger leg before hashing tenant rows', async () => {
+  const base = TRANSACTION_CHECKS.get('rasta_economic');
+  assert.ok(base);
+  for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
     const query = sql.replace(/\s+/g, ' ');
     const guards = query.matchAll(/CASE WHEN bool_and\(EXISTS \( (.*?) \)\) THEN encode/g);
     assert.deepEqual(
@@ -635,6 +639,9 @@ test('economic SQL checks every task and resolution against the same tenant and 
           'JOIN public.payment_intent p ON p.organization_id = k.organization_id AND p.id = k.payment_intent_id ' +
           'WHERE k.organization_id = t.organization_id AND k.id = t.task_id ' +
           'AND k.payment_intent_id = t.payment_intent_id',
+        'SELECT 1 FROM public.journal j WHERE j.id = t.journal_id ) AND EXISTS ( ' +
+          'SELECT 1 FROM public.ledger_account a ' +
+          'WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency',
       ],
     );
   }
@@ -1495,6 +1502,56 @@ test('refund loss or reassignment fails even with intact payment, reward and led
   }
 });
 
+test('shared journals require an existing header and each leg’s own tenant account and currency', async (t) => {
+  for (const source of [profile, rewarded]) {
+    const { restored, economicFile } = await offlineRestore(t, source);
+    const {
+      rows,
+      records: [a, b],
+    } = JSON.parse(readFileSync(economicFile, 'utf8'));
+    const [left, right] = [a[3], b[3]];
+    for (const [debit, credit, journal] of [
+      [left.entries[0], right.entries[0], left.journal],
+      [right.entries[1], left.entries[1], right.journal],
+    ]) {
+      assert.equal(debit.direction, 'DEBIT');
+      assert.equal(credit.direction, 'CREDIT');
+      assert.equal(debit.journalId, journal.id);
+      assert.equal(credit.journalId, journal.id);
+      assert.notEqual(debit.organizationId, credit.organizationId);
+      assert.notEqual(debit.accountId, credit.accountId);
+      assert.equal(debit.currency, credit.currency);
+      assert.equal(debit.amountMinor, credit.amountMinor);
+    }
+    const hashes = [left, right].map(({ entries }) =>
+      createHash('sha256').update(JSON.stringify(entries)).digest('hex'),
+    );
+    assert.deepEqual(ledgerFingerprints([left, right]), hashes);
+    assert.deepEqual(ledgerFingerprints([left, { ...right, journal: null }]), [null, null]);
+    await restored.recheck('economic');
+    assertNoPaymentDetails(JSON.stringify(restored));
+    const { account, entries } = left;
+    for (const change of [
+      { journal: null },
+      { account: null },
+      { account: { ...account, id: 'detached' } },
+      { account: { ...account, organizationId: right.account.organizationId } },
+      { account: { ...account, currency: 'USD' } },
+      { entries: [] },
+      { entries: entries.with(1, { ...entries[1], journalId: 'missing' }) },
+      { entries: entries.with(1, { ...entries[1], accountId: right.account.id }) },
+      { entries: entries.with(1, { ...entries[1], organizationId: right.organizationId }) },
+      { entries: entries.with(1, { ...entries[1], currency: 'USD' }) },
+    ]) {
+      const damaged = { ...left, ...change };
+      assert.equal(ledgerFingerprints([damaged, right])[0], null);
+      writeFileSync(economicFile, JSON.stringify({ rows, records: [a.with(3, damaged), b] }));
+      await assert.rejects(restored.recheck('economic'), economicFailure);
+      await assert.rejects(restored.recheck(), economicFailure);
+    }
+  }
+});
+
 test('offline recovery requires the tenant, task and intent to agree even with the ledger intact', async (t) => {
   for (const source of [profile, rewarded]) {
     const { restored, economicFile } = await offlineRestore(t, source);
@@ -1996,7 +2053,7 @@ for (const fault of [
         'misrouted',
         disposable(source),
       ),
-      { message: 'Province rollback drill failed during recovery verification.' },
+      { stopped: true, message: 'Province rollback drill failed during rollback.' },
     );
     assert.equal(selections, 3);
     assert.deepEqual(source.state.restores, databases);
@@ -2872,14 +2929,25 @@ function verifyReadbacks(operations, passes) {
     'transactions rasta_marketplace',
     'transactions rasta_procurement',
   ];
+  // Selection and the launcher check each pin economic evidence before startup.
+  const withBootChecks = (/** @type {string[]} */ full) => {
+    const economic = full.filter((op) => op.includes('rasta_economic'));
+    return [
+      ...full,
+      ...economic,
+      ...economic,
+      ...(passes === 3 ? full : []),
+      ...(passes === 1 ? [] : [...economic, ...economic, ...full]),
+    ];
+  };
   assert.deepEqual(
     operations.filter((op) => op.startsWith('transactions ')),
-    Array(passes).fill(owners).flat(),
+    withBootChecks(owners),
   );
   const checks = restored.filter((op) => op.startsWith('marker ')).map((op) => op + '/' + revision);
   assert.deepEqual(
     operations.filter((op) => op.startsWith('marker ')),
-    Array(passes).fill(checks).flat(),
+    withBootChecks(checks),
   );
 }
 
@@ -3090,10 +3158,17 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   const mismatch = retry();
   const swapped = failedAttempt(mismatch, 'swap-last', 'tenant marker check', last);
   assert.match(swapped.steps, /both tenant markers.*swapped/);
-  assert.equal(
-    swapped.operations.filter((op) => op.startsWith('marker ')).length,
-    4 * databases.length,
-  );
+  const markers = swapped.operations.filter((op) => op.startsWith('marker '));
+  // Both full passes reach every database. Only economic has four extra pre-boot reads.
+  const bootReads = 4;
+  assert.equal(markers.length, (2 * databases.length + bootReads) * tenants.length);
+  for (const db of databases) {
+    const passes = db === 'rasta_economic' ? 2 + bootReads : 2;
+    for (const tenant of tenants) {
+      const marker = 'marker ' + db + '/' + tenant + '/' + revision;
+      assert.equal(markers.filter((op) => op === marker).length, passes);
+    }
+  }
   const secondReport = readFileSync(join(mismatch.root, 'report.json'));
   const clean = verifySnapshotRollback(t, undefined, retry());
   assert.equal(
@@ -3259,7 +3334,18 @@ for (const [fault, phase, database] of [
     writeFileSync(join(root, fault), '');
     const result = execute();
     verifySnapshotFailure(result, phase, database);
-    assert.equal(result.operations.filter((op) => op === 'transactions ' + database).length, 2);
+    const economic = database === 'rasta_economic';
+    const boots = readFileSync(join(root, 'boots'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => line.split(' ')[0]);
+    assert.deepEqual(
+      boots,
+      economic ? ['previous', 'candidate'] : ['previous', 'candidate', 'previous'],
+    );
+    const reads = result.operations.filter((op) => op === 'transactions ' + database);
+    // Economic is read at restore and every selection, marketplace at restore and recovery.
+    assert.equal(reads.length, economic ? 4 : 2);
     assert.equal(result.operations.at(-1), 'transactions ' + database);
     assert.equal(result.report.cleanup.passed, true);
   });

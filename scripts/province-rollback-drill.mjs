@@ -992,7 +992,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       markerDigest: restored.markerDigest,
       recheck: restored.recheck,
     };
-    const insuredBackup = modules.includes(INSURANCE_MODULE) ? backup : undefined;
+    /** @returns {Promise<void>} */
+    async function checkBeforeBoot() {
+      if (!backup) return;
+      if (modules.includes(INSURANCE_MODULE)) await backup.recheck(INSURANCE_MODULE);
+      await backup.recheck('economic');
+    }
     const seed = backup ? Buffer.from(backup.markerDigest, 'hex') : SEED;
     writeFileSync(data, seed, { flag: 'wx' });
     if (withRewards) {
@@ -1032,9 +1037,9 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       put(next, bundle.selection);
       renameSync(next, active);
       onSelection?.(root);
-      // The pinned receipt alone cannot detect an ownership change since the
-      // last boot. Check insurance here and keep the full recovery checks below.
-      if (insuredBackup) await insuredBackup.recheck(INSURANCE_MODULE);
+      // Re-read ownership and ledger links after selection. The pinned
+      // receipt alone cannot detect a change since the previous boot.
+      await checkBeforeBoot();
     }
 
     /** @param {Bundle} expected @returns {{cwd: string, env: {RASTA_PROVINCE_PROFILE: string}}} */
@@ -1108,7 +1113,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     async function restartPrevious() {
       await select(previous);
       checkLauncher();
-      if (insuredBackup) await insuredBackup.recheck(INSURANCE_MODULE);
+      await checkBeforeBoot();
       return checkPrevious(true);
     }
 

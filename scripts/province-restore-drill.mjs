@@ -380,7 +380,8 @@ CROSS JOIN LATERAL (
   WHERE r.organization_id = tenant AND r.source_type = 'RETURN_REQUEST'
 ) AS refund`;
 
-// Each ledger leg belongs to its own organization, even in a shared journal.
+// A settlement journal can span tenants. Its ID is global, while the
+// account must belong to the leg's own organization and currency.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
@@ -405,7 +406,12 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
          AND k.payment_intent_id = t.payment_intent_id
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.journal j WHERE j.id = t.journal_id
+     ) AND EXISTS (
+       SELECT 1 FROM public.ledger_account a
+       WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}${returnRefunds ? ', refund.records, refund.links' : ''}
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds ? RETURN_REFUND_SQL : ''};`;
@@ -972,7 +978,7 @@ export async function restoreProvinceDrill(bundle, drill, action) {
  * @param {Bundle} bundle
  * @param {Drill} drill
  * @param {RecoveryPlan} [plan]
- * @returns {Promise<{databases: string[], dumpManifestSha256: string, markerDigest: string, recheck: (scope?: 'insurance') => Promise<void>}>}
+ * @returns {Promise<{databases: string[], dumpManifestSha256: string, markerDigest: string, recheck: (scope?: 'insurance' | 'economic') => Promise<void>}>}
  */
 export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
@@ -1221,9 +1227,19 @@ export async function restoreProvinceFixtures(
         .digest('hex'),
       async recheck(scope) {
         try {
+          const prior = current;
           checking('destination check');
           await checkInventory();
-          if (scope === 'insurance') {
+          if (scope === 'economic') {
+            if (!source || !checks.has(ECONOMIC)) {
+              checking(TRANSACTION_CHECK, ECONOMIC);
+              throw new Error();
+            }
+            await readMarkers(ECONOMIC);
+            // A pre-boot check cannot establish full recovery.
+            checking(prior.phase, prior.database);
+            return;
+          } else if (scope === 'insurance') {
             if (!source || !checks.has(ASSET)) {
               checking(INSURANCE_CHECK, ASSET);
               throw new Error();
