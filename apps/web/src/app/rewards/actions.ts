@@ -28,12 +28,15 @@ import {
   lookupPurchase,
   lookupPurchaseDetails,
   lookupPurchaseEvaluations,
+  lookupPurchaseOutcome,
   lookupPurchaseReversal,
   lookupPurchaseReversalDetails,
   lookupPurchaseReversals,
   lookupPurchaseStatement,
   type PurchaseDetailsResult,
   type PurchaseEvaluationsResult,
+  type PurchaseLookupIntent,
+  type PurchaseLookupResult,
   type PurchaseReceiptResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
@@ -332,11 +335,15 @@ export async function findPurchasePoints(
   form: FormData,
   intent: PurchaseStatementIntent,
 ): Promise<PurchaseStatementResult>;
+export async function findPurchasePoints(
+  form: FormData,
+  intent: PurchaseLookupIntent,
+): Promise<PurchaseLookupResult>;
 export async function findPurchasePoints(form: FormData): Promise<void>;
 export async function findPurchasePoints(
   form: FormData,
-  intent?: PurchaseStatementIntent,
-): Promise<void | PurchaseStatementResult> {
+  intent?: PurchaseLookupIntent,
+): Promise<void | PurchaseLookupResult> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards');
@@ -352,7 +359,8 @@ export async function findPurchasePoints(
     !(form instanceof FormData) ||
     (returns.length > 0 && (!purchaseReturn || intent !== undefined || form.has('recheck'))) ||
     (intent !== undefined &&
-      ((intent !== 'statement' && intent !== 'breakdown') || form.has('recheck'))) ||
+      ((intent !== 'statement' && intent !== 'breakdown' && intent !== 'outcome') ||
+        form.has('recheck'))) ||
     [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
     form.getAll('orderId').length + form.getAll('recheck').length !== 1 ||
     !verifyCsrf(session, form).ok ||
@@ -360,6 +368,7 @@ export async function findPurchasePoints(
   ) {
     redirect(pageHref(session, purchasePath, { history, purchaseReturn, lookup: 'stale' }));
   }
+  if (intent === 'outcome') return lookupPurchaseOutcome(session, form.get('orderId'));
   if (intent !== undefined) return lookupPurchaseStatement(session, form.get('orderId'), intent);
   const result = form.has('recheck')
     ? await recheckPurchase(session, form.get('recheck'))
