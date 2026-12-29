@@ -864,6 +864,7 @@ describe('payment from a reconciliation case', () => {
   const recheckRefund = 'بررسی دوبارهٔ ثبت سند برگشت در دفتر کل';
   let walletReads: typeof requests;
   let walletId: string;
+  let walletResponse: () => Response;
   let paymentRows: unknown[];
   let historyResponse: () => Response;
   let paymentResponse: () => Response;
@@ -875,6 +876,7 @@ describe('payment from a reconciliation case', () => {
     useUnresolvedStore(memoryUnresolvedStore());
     walletReads = [];
     walletId = 'WLT-A';
+    walletResponse = () => Response.json({ ...walletFor(actor.organizationId), id: walletId });
     paymentRows = [];
     historyResponse = () => Response.json({ items: paymentRows });
     paymentResponse = () => Response.json(payment);
@@ -888,7 +890,7 @@ describe('payment from a reconciliation case', () => {
       walletReads.push({ url, init, session: actor });
       switch (url.pathname) {
         case '/v1/wallets/me':
-          return Response.json({ ...walletFor(actor.organizationId), id: walletId });
+          return walletResponse();
         case '/v1/wallets/provider':
           return Response.json({ provider: 'mock', simulated });
         case '/v1/payment-intents':
@@ -938,6 +940,7 @@ describe('payment from a reconciliation case', () => {
   describe('read-only refund case from payment history', () => {
     const capturedAt = '2026-10-10T06:00:00.000Z';
     const refunded = { ...payment, createdAt: capturedAt, capturedAt };
+    const unposted = { ...refunded, refundJournal: 'UNVERIFIED', refundJournalPostedAt: null };
     const refund = {
       ...refunded,
       status: 'CAPTURED',
@@ -966,6 +969,9 @@ describe('payment from a reconciliation case', () => {
     };
     const label = 'مشاهدهٔ پروندهٔ بازپرداخت';
     const refreshLabel = 'به‌روزرسانی وضعیت پرونده';
+    const refreshPayment = 'به‌روزرسانی وضعیت پرداخت';
+    const retryPayment = 'تلاش دوباره برای دریافت وضعیت پرداخت';
+    const ownerPaths = [walletPath, paymentPath, creditPath];
     const retryLabel = 'تلاش دوباره برای دریافت وضعیت پرونده';
     const disclosureRetryLabel = 'بررسی دوبارهٔ وضعیت شبیه‌سازی پرداخت';
     const readOnly = 'این پرونده فقط برای مشاهده است.';
@@ -978,6 +984,11 @@ describe('payment from a reconciliation case', () => {
       response = newerPage;
       detailResponse = active;
     });
+
+    function useUnpostedRefund(): void {
+      paymentResponse = () => Response.json(unposted);
+      creditResponse = () => Response.json(originalCredit(refunded));
+    }
 
     async function fromWallet(): Promise<Record<string, string>> {
       return follow(await wallet({}), label, '/wallet/reconciliation#refund-detail');
@@ -1392,11 +1403,11 @@ describe('payment from a reconciliation case', () => {
       const retry = getFormFields(await render(refresh), retryLabel);
       detailStatus = 200;
       detailResponse = done;
+      paymentResponse = () => Response.json(refunded);
+      creditResponse = () => Response.json(originalCredit(refunded));
       const target = toHistory(await render(retry));
       expect(target).toEqual(origin);
       paymentRows = [];
-      paymentResponse = () => Response.json(refunded);
-      creditResponse = () => Response.json(originalCredit(refunded));
       walletReads = [];
       const html = await wallet(target);
       expect(html).toContain('بازپرداخت تکمیل شد');
@@ -1846,15 +1857,15 @@ describe('payment from a reconciliation case', () => {
         expect(refresh).toEqual(origin);
 
         detailResponse = { ...next, requeues: [requeue] };
+        useUnpostedRefund();
         const html = await render(refresh);
         expect(html).toContain(message);
         expect(html).toContain(readOnly);
         expect(html).toContain('پولی جابه‌جا نمی‌شود');
         expect(html).not.toMatch(/در انتظار بررسی است|بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت/);
-        if (next === done) expect(html).not.toContain('<form');
-        else expect(getFormFields(html, refreshLabel)).toEqual(origin);
+        expect(getFormFields(html, next === done ? refreshPayment : refreshLabel)).toEqual(origin);
         expect(toHistory(html)).toEqual(origin);
-        expect(walletReads).toEqual([]);
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual(next === done ? ownerPaths : []);
         expect(requests.map(({ url }) => url.pathname)).toEqual([
           detailPath(0),
           DISCLOSURE,
@@ -1889,17 +1900,18 @@ describe('payment from a reconciliation case', () => {
     }
 
     it.each([408, 429, 500, 502, 503, 504])(
-      'retries only the scoped case read after a %i',
+      'retries the scoped case read after a %i before checking the closed payment',
       async (code) => {
         const retry = await interruptedRecheck(code);
         const beforeRetry = requests.length;
         detailStatus = 200;
         detailResponse = done;
+        useUnpostedRefund();
         const html = await render(retry);
         expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
-        expect(html).not.toContain('<form');
+        expect(getFormFields(html, refreshPayment)).toEqual(retry);
         expect(toHistory(html)).toEqual(retry);
-        expect(walletReads).toEqual([]);
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual(ownerPaths);
         expect(requests.slice(beforeRetry).map(({ url }) => url.pathname)).toEqual([
           detailPath(0),
           DISCLOSURE,
@@ -1977,12 +1989,10 @@ describe('payment from a reconciliation case', () => {
     it('keeps an off-page closed case selected through refresh and requires verified ledger evidence', async () => {
       paymentRows = [refunded];
       detailResponse = done;
+      useUnpostedRefund();
       const origin = await fromWallet();
       const target = toHistory(await render(origin));
       paymentRows = [];
-      paymentResponse = () =>
-        Response.json({ ...refunded, refundJournal: 'UNVERIFIED', refundJournalPostedAt: null });
-      creditResponse = () => Response.json(originalCredit(refunded));
       const html = await wallet(target);
       expect(html).toContain('بازپرداخت در سامانه گزارش شده است');
       expect(html).toContain('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.');
@@ -2032,17 +2042,20 @@ describe('payment from a reconciliation case', () => {
       ]);
     });
 
-    it.each([
+    const mismatchedPayments = [
       { id: 'PAY-OTHER' },
       { organizationId: 'ORG-B' },
       { walletId: 'WLT-B' },
       { createdAt: '2026-10-10T05:59:59.999Z' },
       { status: 'CAPTURED', refundedAt: null },
-    ])(
+    ];
+
+    it.each(mismatchedPayments)(
       'rejects a replaced or regressed off-page payment before reading its credit (%j)',
       async (mismatch) => {
         paymentRows = [refunded];
         detailResponse = done;
+        useUnpostedRefund();
         const target = toHistory(await render(await fromWallet()));
         paymentRows = [];
         paymentResponse = () => Response.json({ ...refunded, ...mismatch });
@@ -2129,18 +2142,220 @@ describe('payment from a reconciliation case', () => {
       expect(html).not.toContain(failureReason);
     });
 
-    it.each([
-      ['already refunded', refunded],
-      ['resolved after selection', refund],
-    ] as const)('reports a closed case without asserting settlement (%s)', async (_, row) => {
-      paymentRows = [row];
-      const target = await fromWallet();
-      detailResponse = done;
-      const html = await render(target);
-      expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
-      expect(detailTimes(html)).toContain(decidedAt);
-      expect(html).toContain(readOnly);
-      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+    describe('owner payment status on a closed case', () => {
+      const reported = 'درگاه بازپرداخت را گزارش کرده است.';
+      const unverified = 'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.';
+      const posted = 'سند برگشت این پرداخت در دفتر کل ثبت شد.';
+      async function selectCase(): Promise<Record<string, string>> {
+        const origin = await fromWallet();
+        expect(Object.keys(origin).sort()).toEqual(['ctx', 'refundCase']);
+        walletReads = [];
+        detailResponse = done;
+        paymentResponse = () => Response.json(refunded);
+        creditResponse = () => Response.json(originalCredit(refunded));
+        return origin;
+      }
+
+      function expectClosed(html: string): void {
+        expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
+        expect(html).toContain(readOnly);
+        expect(html).toContain('پولی جابه‌جا نمی‌شود');
+        expect(html).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت|ORG-B|WLT-B|PAY-OTHER/);
+        expect(html).not.toContain(payment.transactionId);
+        expect(html).not.toContain(payment.walletId);
+        expect(html).not.toContain(payment.amountMinor);
+        expect(html).not.toContain(formatMoney(payment.amountMinor));
+        for (const [url] of html.matchAll(/(?:href|action)="[^"]*"/g)) {
+          expect(url).not.toContain(payment.id);
+          expect(url).not.toMatch(/paymentId|transactionId|ticket/);
+        }
+        for (const { url } of walletReads) {
+          expect(url.search).toBe(url.pathname === walletPath ? '?currency=IRR' : '');
+        }
+      }
+
+      it.each([
+        ['already refunded', refunded],
+        ['resolved after selection', refund],
+      ] as const)('checks the ledger independently on refresh (%s)', async (_, row) => {
+        paymentRows = [row];
+        const origin = await selectCase();
+        paymentResponse = () => Response.json(unposted);
+        const html = await render(origin);
+        expectClosed(html);
+        expect(html).toContain(reported);
+        expect(html).toContain(unverified);
+        expect(html).not.toContain(posted);
+        expect(detailTimes(html)).toEqual([decidedAt]);
+        const fields = getFormFields(html, refreshPayment);
+        expect(fields).toEqual(origin);
+        expect(toHistory(html)).toEqual(origin);
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual(ownerPaths);
+
+        paymentRows = [];
+        paymentResponse = () => Response.json(refunded);
+        const verified = await render(fields);
+        expectClosed(verified);
+        expect(verified).toContain(reported);
+        expect(verified).toContain(posted);
+        expect(verified).not.toContain(unverified);
+        expect(verified).not.toContain('<form');
+        expect(detailTimes(verified)).toEqual([decidedAt, refunded.refundJournalPostedAt]);
+        expect(toHistory(verified)).toEqual(origin);
+        expect(requests.map(({ url }) => url.pathname)).toEqual([
+          detailPath(0),
+          DISCLOSURE,
+          detailPath(0),
+          DISCLOSURE,
+        ]);
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual([...ownerPaths, ...ownerPaths]);
+      });
+
+      it.each([
+        ['REFUNDED_NOT_REVERSED', reported],
+        ['REFUND_DECLINED_RELEASE_PENDING', 'درگاه درخواست بازپرداخت را رد کرده است.'],
+        ['REFUND_REQUESTED', 'درخواست بازپرداخت در حال بررسی است.'],
+        ['REFUND_UNKNOWN', 'نتیجهٔ بازپرداخت هنوز مشخص نیست.'],
+        [null, 'نتیجهٔ بازپرداخت هنوز مشخص نیست.'],
+      ] as const)(
+        'uses the owner outcome, never the closure or history row (%s)',
+        async (failureReason, message) => {
+          const origin = await selectCase();
+          paymentResponse = () => Response.json({ ...refund, failureReason });
+          const html = await render(origin);
+          expectClosed(html);
+          expect(html).toContain(message);
+          if (message !== reported) expect(html).not.toContain(reported);
+          expect(html).toContain(unverified);
+          expect(detailTimes(html)).toEqual([decidedAt]);
+          expect(getFormFields(html, refreshPayment)).toEqual(origin);
+        },
+      );
+
+      it.each([
+        { organizationId: 'ORG-B' },
+        { sourceReference: 'PAY-OTHER' },
+        { grossAmountMinor: '9007199254740992' },
+      ])('withholds posting proof for an unrelated credit (%j)', async (mismatch) => {
+        const origin = await selectCase();
+        creditResponse = () => Response.json({ ...originalCredit(refunded), ...mismatch });
+        const html = await render(origin);
+        expectClosed(html);
+        expect(html).toContain(reported);
+        expect(html).toContain(unverified);
+        expect(html).not.toContain(posted);
+        expect(detailTimes(html)).toEqual([decidedAt]);
+        expect(getFormFields(html, refreshPayment)).toEqual(origin);
+      });
+
+      it.each(mismatchedPayments)(
+        'refuses a replaced or regressed payment (%j)',
+        async (mismatch) => {
+          paymentRows = [refunded];
+          const origin = await selectCase();
+          paymentResponse = () => Response.json({ ...refunded, ...mismatch });
+          const html = await render(origin);
+          expectClosed(html);
+          expectRefusedCase(html, origin, 'اطلاعات این پرداخت قابل تأیید نیست');
+          expect(html).not.toContain('نتیجهٔ درگاه پرداخت');
+          expect(detailTimes(html)).toEqual([decidedAt]);
+          expect(walletReads.map(({ url }) => url.pathname)).toEqual([walletPath, paymentPath]);
+        },
+      );
+
+      it.each([401, 403, 404, 409])('stops a refused payment refresh on %i', async (status) => {
+        const origin = await selectCase();
+        paymentResponse = () => Response.json(unposted);
+        const refresh = getFormFields(await render(origin), refreshPayment);
+        walletReads = [];
+        paymentResponse = () => Response.json({ ...refunded, organizationId: 'ORG-B' }, { status });
+        const html = await render(refresh);
+        expectClosed(html);
+        expectRefusedCase(
+          html,
+          origin,
+          status === 409 ? 'وضعیت فعلی پرداخت دریافت نشد' : 'اطلاعات این پرداخت در دسترس نیست.',
+        );
+        expect(html).not.toContain(reported);
+        expect(detailTimes(html)).toEqual([decidedAt]);
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual([walletPath, paymentPath]);
+      });
+
+      it('stops at a foreign wallet before reading the payment', async () => {
+        const origin = await selectCase();
+        walletResponse = () => Response.json(walletFor('ORG-B'));
+        const html = await render(origin);
+        expectClosed(html);
+        expectRefusedCase(html, origin, 'اطلاعات این پرداخت قابل تأیید نیست');
+        expect(walletReads.map(({ url }) => url.pathname)).toEqual([walletPath]);
+      });
+
+      it.each(['wallet', 'payment'])(
+        'keeps closure visible and rechecks authorization after a %s outage',
+        async (source) => {
+          const origin = await selectCase();
+          const unavailable = (): Response => Response.json(refunded, { status: 503 });
+          if (source === 'wallet') walletResponse = unavailable;
+          else paymentResponse = unavailable;
+          const html = await render(origin);
+          expectClosed(html);
+          expect(html).toContain('وضعیت فعلی پرداخت دریافت نشد');
+          expect(html).toContain('UPSTREAM_503');
+          expect(html).not.toContain('نتیجهٔ درگاه پرداخت');
+          expect(detailTimes(html)).toEqual([decidedAt]);
+          const retry = getFormFields(html, retryPayment);
+          expect(retry).toEqual(origin);
+          expect(walletReads.map(({ url }) => url.pathname)).toEqual(
+            source === 'wallet' ? [walletPath] : [walletPath, paymentPath],
+          );
+
+          walletReads = [];
+          walletResponse = () => Response.json(walletFor('ORG-A'));
+          paymentResponse = () => Response.json(refunded);
+          const recovered = await render(retry);
+          expectClosed(recovered);
+          expect(recovered).toContain(reported);
+          expect(recovered).toContain(posted);
+          expect(recovered).not.toContain('<form');
+          expect(detailTimes(recovered)).toEqual([decidedAt, refunded.refundJournalPostedAt]);
+          expect(requests.map(({ url }) => url.pathname)).toEqual([
+            detailPath(0),
+            DISCLOSURE,
+            detailPath(0),
+            DISCLOSURE,
+          ]);
+          expect(walletReads.map(({ url }) => url.pathname)).toEqual(ownerPaths);
+        },
+      );
+
+      it('rejects a mixed, unauthorized or foreign payment retry before any read', async () => {
+        const origin = await selectCase();
+        paymentResponse = () => Response.json({}, { status: 503 });
+        const retry = getFormFields(await render(origin), retryPayment);
+        walletReads = [];
+        const beforeRetry = requests.length;
+        expectRefusedCase(await render({ ...retry, paymentId: 'PAY-OTHER' }), origin, stale);
+        actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+        expectRefusedCase(await render(retry), origin, 'دسترسی ندارید');
+        actor = session('ORG-B');
+        expectRefusedCase(await render(retry), origin, stale);
+        expect(requests).toHaveLength(beforeRetry);
+        expect(walletReads).toEqual([]);
+      });
+
+      it('withholds all financial reads when simulation is no longer confirmed', async () => {
+        const origin = await selectCase();
+        paymentResponse = () => Response.json(unposted);
+        const refresh = getFormFields(await render(origin), refreshPayment);
+        walletReads = [];
+        disclosure = { simulated: false };
+        const html = await render(refresh);
+        expect(detailTimes(html)).toEqual([decidedAt]);
+        expect(html).not.toContain('نتیجهٔ درگاه پرداخت');
+        expect(html).not.toContain('<form');
+        expect(toHistory(html)).toEqual({});
+        expect(walletReads).toEqual([]);
+      });
     });
 
     it.each([
@@ -2247,18 +2462,20 @@ describe('payment from a reconciliation case', () => {
       disclosure = Response.json({ simulated: true }, { status: 503 });
       const retry = disclosureRetry(await render(origin), origin);
       detailResponse = done;
+      useUnpostedRefund();
       const closed = await render(retry);
       expect(closed).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
       const again = disclosureRetry(closed, origin);
+      expect(walletReads).toEqual([]);
 
       disclosure = { simulated: true };
       const recovered = await render(again);
       expect(recovered).toContain('پولی جابه‌جا نمی‌شود');
-      expect(recovered).not.toContain('<form');
+      expect(getFormFields(recovered, refreshPayment)).toEqual(origin);
       expect(recovered).not.toContain('بازپرداخت تکمیل شد');
       const target = toHistory(recovered);
       expect(target).toEqual(origin);
-      expect(walletReads).toEqual([]);
+      expect(walletReads.map(({ url }) => url.pathname)).toEqual(ownerPaths);
       expect(requests.map(({ url }) => url.pathname)).toEqual([
         detailPath(0),
         DISCLOSURE,
@@ -2268,6 +2485,7 @@ describe('payment from a reconciliation case', () => {
         DISCLOSURE,
       ]);
 
+      walletReads = [];
       paymentRows = [];
       paymentResponse = () =>
         Response.json({ ...refunded, refundJournal: 'UNVERIFIED', refundJournalPostedAt: null });

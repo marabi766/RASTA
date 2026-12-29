@@ -9,6 +9,7 @@ import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext, type PageParamsResult } from '@/server/page-context';
+import { fetchPaymentIntent, type PaymentDetail } from '@/server/payment-intents';
 import { readWalletOrigin } from './wallet-origin';
 import {
   ALL_PROPOSALS,
@@ -27,7 +28,9 @@ import {
   type RefundQueue,
 } from '@/server/refund-reconciliation';
 import { actingScope } from '@/server/session-organization';
+import { fetchWallet, type ReadResult } from '@/server/wallet';
 import {
+  Alert,
   AppShell,
   Button,
   ButtonLink,
@@ -358,14 +361,81 @@ function Queue({
   }
 }
 
+function gatewayOutcome(progress: PaymentDetail['progress']): string {
+  switch (progress) {
+    case 'REFUNDED':
+    case 'REFUNDED_NOT_REVERSED':
+      return 'درگاه بازپرداخت را گزارش کرده است.';
+    case 'REFUND_DECLINED_RELEASE_PENDING':
+      return 'درگاه درخواست بازپرداخت را رد کرده است.';
+    case 'REFUND_REQUESTED':
+      return 'درخواست بازپرداخت در حال بررسی است.';
+    default:
+      return 'نتیجهٔ بازپرداخت هنوز مشخص نیست.';
+  }
+}
+
+function canReviewPayment(payment: ReadResult<PaymentDetail> | undefined): boolean {
+  return (
+    !payment ||
+    payment.kind === 'OK' ||
+    (payment.kind === 'UNAVAILABLE' && RETRYABLE_READ_STATUSES.has(payment.status))
+  );
+}
+
+function ClosedPaymentStatus({ payment }: { payment: ReadResult<PaymentDetail> }): JSX.Element {
+  switch (payment.kind) {
+    case 'FORBIDDEN':
+    case 'NOT_FOUND':
+      return <Alert>اطلاعات این پرداخت در دسترس نیست.</Alert>;
+    case 'MALFORMED':
+    case 'UNAVAILABLE':
+      return (
+        <ErrorState
+          title={
+            payment.kind === 'MALFORMED'
+              ? 'اطلاعات این پرداخت قابل تأیید نیست'
+              : 'وضعیت فعلی پرداخت دریافت نشد'
+          }
+          code={payment.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${payment.status}`}
+          correlationId={payment.correlationId}
+        />
+      );
+  }
+  const row = payment.data;
+  return (
+    <dl className="grid gap-3 sm:grid-cols-2">
+      <div>
+        <dt className="text-sm text-content-muted">نتیجهٔ درگاه پرداخت</dt>
+        <dd>{gatewayOutcome(row.progress)}</dd>
+      </div>
+      <div>
+        <dt className="text-sm text-content-muted">سند برگشت در دفتر کل</dt>
+        <dd>
+          {row.refundJournal === 'POSTED' ? (
+            <>
+              سند برگشت این پرداخت در دفتر کل ثبت شد.{' '}
+              <LocalTime instant={row.refundJournalPostedAt} />
+            </>
+          ) : (
+            'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.'
+          )}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
 function PaymentCase({
   result,
   mode,
   context,
+  payment,
 }: {
   result: PaymentRefundCase;
   mode: DemoMode;
   context: string;
+  payment: ReadResult<PaymentDetail> | undefined;
 }): JSX.Element {
   function statusForm(refundCase: string, label: string): JSX.Element {
     return (
@@ -413,24 +483,32 @@ function PaymentCase({
   }
   const { paymentIntentId } = result.selection.caseTarget;
   const { refundCase } = result.selection.fields;
+  function statusAction(): JSX.Element | null {
+    if (mode === 'UNKNOWN') return statusForm(refundCase, 'بررسی دوبارهٔ وضعیت شبیه‌سازی پرداخت');
+    if (mode !== 'SIMULATED') return null;
+    if (result.kind !== 'DONE') return statusForm(refundCase, 'به‌روزرسانی وضعیت پرونده');
+    if (payment?.kind === 'OK' && payment.data.refundJournal !== 'POSTED')
+      return statusForm(refundCase, 'به‌روزرسانی وضعیت پرداخت');
+    if (payment?.kind === 'UNAVAILABLE' && RETRYABLE_READ_STATUSES.has(payment.status))
+      return statusForm(refundCase, 'تلاش دوباره برای دریافت وضعیت پرداخت');
+    return null;
+  }
   return (
     <div className="space-y-4" dir="rtl">
       <PaymentDisclosure mode={mode} />
       <Section
         headingId={DETAIL_HEADING}
         title={
-          <>
-            وضعیت رسیدگی به پرداخت <Identifier>{paymentIntentId}</Identifier>
-          </>
+          canReviewPayment(payment) ? (
+            <>
+              وضعیت رسیدگی به پرداخت <Identifier>{paymentIntentId}</Identifier>
+            </>
+          ) : (
+            'وضعیت رسیدگی به پروندهٔ بازپرداخت'
+          )
         }
         description="این پرونده فقط برای مشاهده است."
-        actions={
-          mode === 'UNKNOWN'
-            ? statusForm(refundCase, 'بررسی دوبارهٔ وضعیت شبیه‌سازی پرداخت')
-            : mode === 'SIMULATED' &&
-              result.kind !== 'DONE' &&
-              statusForm(refundCase, 'به‌روزرسانی وضعیت پرونده')
-        }
+        actions={statusAction()}
       >
         {result.kind === 'DONE' ? (
           <>
@@ -438,6 +516,7 @@ function PaymentCase({
               رسیدگی در <LocalTime instant={result.doneAt} /> بسته شد.
             </p>
             <p>بسته شدن پرونده به معنی تأیید تسویه نیست.</p>
+            {payment && <ClosedPaymentStatus payment={payment} />}
           </>
         ) : result.kind === 'PENDING' ? (
           <p>
@@ -497,11 +576,29 @@ export default async function ReconciliationPage({
     const context = pageContext(session);
     const selection = 'selection' in result ? result.selection : undefined;
     const mode = selection ? await fetchDemoMode(session) : 'UNKNOWN';
+    let payment: ReadResult<PaymentDetail> | undefined;
+    if (result.kind === 'DONE' && mode === 'SIMULATED') {
+      const { caseTarget } = result.selection;
+      const wallet = await fetchWallet(session);
+      payment =
+        wallet.kind === 'OK'
+          ? await fetchPaymentIntent(
+              session,
+              wallet.data,
+              caseTarget.paymentIntentId,
+              undefined,
+              caseTarget,
+            )
+          : wallet;
+    }
     const walletHref = walletReviewHref(
       context,
-      mode === 'SIMULATED' ? selection?.fields : undefined,
+      mode === 'SIMULATED' && canReviewPayment(payment) ? selection?.fields : undefined,
     );
-    return shell(<PaymentCase result={result} mode={mode} context={context} />, walletHref);
+    return shell(
+      <PaymentCase result={result} mode={mode} context={context} payment={payment} />,
+      walletHref,
+    );
   }
 
   const { queueTrail: token } = page.params;
