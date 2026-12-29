@@ -175,7 +175,7 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   );
   assert.doesNotMatch(
     stdout,
-    /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor|attachment-[01]|document-[01]|documentId|documentRemovedAt|2026-12-02T12:00:00/i,
+    /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor|attachment-[01]|document-[01]|documentId|documentRemovedAt|validFrom|validTo|2026-01-01T|2027-01-01T|2026-12-02T12:00:00/i,
   );
   assert.doesNotMatch(
     stdout,
@@ -1428,6 +1428,97 @@ function checkBackupChange(field, planned) {
 for (const field of BACKUP_FIELDS) {
   checkBackupChange(field, false);
   checkBackupChange(field, true);
+}
+
+// Simulate a source that already contains bad dates. Pin the changed policy
+// before compression so the restored row matches its source fingerprint.
+/**
+ * @param {string} label
+ * @param {number} tenant
+ * @param {unknown} validFrom
+ * @param {unknown} validTo
+ * @returns {Promise<typeof offlineRecovery>}
+ */
+async function pinnedPolicyRecovery(label, tenant, validFrom, validTo) {
+  const fixture = new URL('./province-offline-recovery.mjs', import.meta.url);
+  fixture.searchParams.set('policy', label);
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url !== fixture.href) return next(url, context);
+      const original = readFileSync(fixture, 'utf8');
+      const marker = 'const archive = gzipSync(';
+      assert.ok(original.includes(marker));
+      const source = original.replace(
+        marker,
+        `
+        if (database === ASSET) {
+          const policy = records[${tenant}][0];
+          delete policy.validFrom;
+          delete policy.validTo;
+          Object.assign(policy, ${JSON.stringify({ validFrom, validTo })});
+          expected[database][${tenant}][1] = rowDigest(policy);
+        }
+        ${marker}`,
+      );
+      return { format: 'module', shortCircuit: true, source };
+    },
+  });
+  try {
+    return (await import(fixture.href)).offlineRecovery;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+const policyStart = '2026-01-01T00:00:00.000Z';
+const policyEnd = '2027-01-01T00:00:00.000Z';
+for (const [label, tenant, validFrom, validTo] of /** @type {const} */ ([
+  ['valid', 0, '2026-11-30T23:59:59.999Z', '2026-12-01T00:00:00.000Z'],
+  ['missing start', 0, undefined, policyEnd],
+  ['missing end', 1, policyStart, undefined],
+  ['null start', 0, null, policyEnd],
+  ['impossible start', 1, '2026-02-30T00:00:00.000Z', policyEnd],
+  ['invalid end', 0, policyStart, 'not-a-date'],
+  ['local end', 1, policyStart, '2027-01-01T00:00:00.000'],
+  ['empty period', 1, policyStart, policyStart],
+  ['inverted period', 0, policyEnd, policyStart],
+])) {
+  test('insurance rollback with matching source and backup dates — ' + label, async (t) => {
+    const root = mkdtempSync(join(import.meta.dirname, '.province-offline-test-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const recovery = await pinnedPolicyRecovery(label, tenant, validFrom, validTo);
+    const profile = JSON.stringify({ provinceId: 'آزمایش', modules: [...PREVIOUS, 'insurance'] });
+    const adapter = await recovery(root, profile, checkoutRevision());
+    const runs = watchGateway(t);
+    /** @type {string[]} */
+    const slots = [];
+    const attempt = rollbackProvinceDrill(
+      (dir) => {
+        slots.push(selection(dir).slot);
+      },
+      'planned-rollback',
+      { ...adapter, insuranceProfile: true },
+    );
+    if (label === 'valid') {
+      const report = await attempt;
+      assert.equal(report.restored, 'previous');
+      assert.ok(report.recovery && 'replaced' in report.recovery);
+      assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
+      assert.deepEqual(
+        runs.map(({ step }) => step),
+        ['previous', 'candidate', 'previous --check', 'previous'],
+      );
+      assert.doesNotMatch(JSON.stringify(report), /validFrom|validTo|2026-|2027-/);
+    } else {
+      await assert.rejects(attempt, { message: 'Province rollback drill failed during restore.' });
+      assert.deepEqual(slots, []);
+      assert.deepEqual(runs, []);
+    }
+    const file = join(root, 'restored', 'rasta_asset', 'rows.json');
+    const policy = JSON.parse(readFileSync(file, 'utf8')).records[tenant][0];
+    assert.equal(policy.validFrom, validFrom);
+    assert.equal(policy.validTo, validTo);
+  });
 }
 
 // The public CLI profile omits inventory. Select a stocked previous build in

@@ -1414,7 +1414,14 @@ test('insurance preflight requires trusted policy, claim, document and asset evi
 
 test('intact insurance passes both readbacks and swapped policy, claim, document or asset fingerprints stop the first with private guidance', async (t) => {
   const policies = tenants.map((organizationId, i) => [
-    { organizationId, id: 'policy-' + i, assetId: 'asset-' + i, ownershipGeneration: 0 },
+    {
+      organizationId,
+      id: 'policy-' + i,
+      assetId: 'asset-' + i,
+      ownershipGeneration: 0,
+      validFrom: '2026-01-01T00:00:00.000Z',
+      validTo: '2027-01-01T00:00:00.000Z',
+    },
     { organizationId, id: 'claim-' + i, assetId: 'asset-' + i, policyId: 'policy-' + i },
     {
       organizationId,
@@ -2139,6 +2146,7 @@ test('unchanged quotations cannot mask missing, swapped or rewritten purchase or
 
 test('offline insurance restores both linked tenants and rejects changed policies, claims or links on recheck', async (t) => {
   const { restored, file } = await offlineRestore(t, insured);
+  await restored.recheck('insurance');
   const {
     rows,
     records: [a, b],
@@ -2148,10 +2156,21 @@ test('offline insurance restores both linked tenants and rejects changed policie
     assert.equal(claim.organizationId, tenants[i]);
     assert.equal(claim.policyId, policy.id);
     assert.equal(claim.assetId, policy.assetId);
+    assert.equal(policy.validFrom, '2026-01-01T00:00:00.000Z');
+    assert.equal(policy.validTo, '2027-01-01T00:00:00.000Z');
     assert.equal(typeof policy.premiumMinor, 'string');
     assert.equal(typeof claim.claimedAmountMinor, 'string');
   }
   const changedMinor = (BigInt(a[0].premiumMinor) + 1n).toString();
+  // Even an ordered period must match both original endpoints to the millisecond.
+  for (const changed of [
+    [a.with(0, { ...a[0], validFrom: '2026-01-01T00:00:00.001Z' }), b],
+    [a, b.with(0, { ...b[0], validTo: '2026-12-31T23:59:59.999Z' })],
+  ]) {
+    writeFileSync(file, JSON.stringify({ rows, records: changed }));
+    await assert.rejects(restored.recheck('insurance'), insuranceFailure);
+    await assert.rejects(restored.recheck(), insuranceFailure);
+  }
   for (const damaged of [
     undefined,
     [a],
