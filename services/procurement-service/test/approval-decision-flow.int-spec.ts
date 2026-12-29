@@ -79,6 +79,7 @@ import { barrier, HOUR, startRfqApi, type RfqHarness, waitForLockWaiter } from '
 
 const reviewerRole = 'UNION_ADMIN';
 const role = 'ORGANIZATION_ADMIN';
+const selectorUserId = 'USR_SELECTOR';
 const label = 'بررسی سفارش';
 
 function selector(organizationId: string) {
@@ -485,10 +486,12 @@ async function requestRound(
   { id, selection, rfqQuantity }: Pick<CompetitiveRfq, 'id' | 'selection' | 'rfqQuantity'>,
   supplierOrganizationId: string,
   authorities: readonly string[],
+  requestKey = key(),
 ) {
   const amountMinor = (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString();
   const accepted = await requester
-    .post('/v1/rfqs/' + id + '/purchase-order', selection, key())
+    .post('/v1/rfqs/' + id + '/purchase-order', selection, requestKey)
+    .expect('Cache-Control', 'private, no-store')
     .expect(202);
   const { approvalId } = accepted.body as { approvalId: string };
   expect(accepted.body).toStrictEqual({ approvalId });
@@ -739,6 +742,29 @@ const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
 
 type ApprovalEvents = Awaited<ReturnType<typeof approvalEvents>>;
 
+function expectRequested(
+  event: ApprovalEvents[number],
+  organizationId: string,
+  rfqId: string,
+  approvalId: string,
+): void {
+  expect(event).toMatchObject({
+    eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+    partitionKey: rfqId,
+  });
+  expect(
+    purchaseOrderApprovalActionPayloadSchema.parse(
+      eventEnvelopeSchema.parse(event.payload).payload,
+    ),
+  ).toMatchObject({
+    action: 'REQUESTED',
+    approvalId,
+    organizationId,
+    rfqId,
+    actorId: selectorUserId,
+  });
+}
+
 function expectDenials(
   audits: ApprovalEvents,
   authority: string,
@@ -882,7 +908,109 @@ it('freezes the five-unit group at the winning sealed revision through approval 
 it('refuses a grouped grant after membership loss and issues one immutable PO on restored review and replay', () =>
   groupedRound('MEMBERSHIP_LOSS'));
 
-async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Promise<void> {
+it('denies a revoked selector after grouped sealed comparison and replays one restored selection pending independent approval', () =>
+  groupedRound('SELECTOR_MEMBERSHIP_LOSS'));
+
+async function denyRevokedSelection(
+  h: RfqHarness,
+  evaluated: CompetitiveRfq,
+  buyer: ReturnType<typeof client>,
+  requestKey: string,
+) {
+  const { organizationId, id, selection, rival, original, rfqQuantity } = evaluated;
+  const group = await captureGroup(h, evaluated);
+  const db = h.api.prisma.client;
+  const reader = h.admin(organizationId, selectorUserId);
+  // The selector can compare the frozen ranks but did not score either quotation.
+  const comparison = await reader
+    .evaluation(id)
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200, {
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      ownScoring: [],
+      rows: [
+        { quotationId: selection.quotationId, totalScaled: '1000000', rank: 1, tied: false },
+        { quotationId: rival.quotationId, totalScaled: '500000', rank: 2, tied: false },
+      ],
+    });
+
+  // Keep the signed buyer token. The live issuer role now belongs only to another tenant.
+  const foreign = newOrganizationId();
+  const memberships = h.api.get(OpeningMemberships);
+  const read = memberships.read.bind(memberships);
+  const live = jest.spyOn(memberships, 'read').mockImplementation(async (actorId) => {
+    const current = await read(actorId);
+    if (actorId !== selectorUserId) return current;
+    return { ...current, memberships: [{ organizationId: foreign, roles: [role] }] };
+  });
+  const path = '/v1/rfqs/' + id + '/purchase-order';
+  const evidence = jest.spyOn(h.api.get(RfqEvidenceClient), 'fetchChain').mockClear();
+  const denied = await buyer.post(path, selection, requestKey).expect(403);
+  expect(live).toHaveBeenCalledWith(selectorUserId);
+  expect(evidence).not.toHaveBeenCalled();
+  const { path: refusedPath, ...body } = denied.body;
+  expect(refusedPath).toBe(path);
+  expect(body).toMatchObject({ code: 'INSUFFICIENT_ROLE' });
+  expectNotDisclosed(body, [
+    organizationId,
+    foreign,
+    selectorUserId,
+    id,
+    ...group.privateValues,
+    original.supplierOrganizationId,
+    rival.supplierOrganizationId,
+    selection.quotationId,
+    rival.quotationId,
+    ...confidential,
+    (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString(),
+    requestKey,
+  ]);
+  expect(
+    await db.$queryRaw`
+      SELECT state FROM idempotency_key
+      WHERE organization_id=${organizationId} AND key=${requestKey}`,
+  ).toStrictEqual([]);
+  expect(
+    await db.$queryRaw`
+      SELECT id FROM purchase_order_approval_request
+      WHERE organization_id=${organizationId} AND rfq_id=${id}`,
+  ).toStrictEqual([]);
+  expect(
+    await db.$queryRaw`
+      SELECT approval_id FROM purchase_order_approval_decision
+      WHERE organization_id=${organizationId} AND rfq_id=${id}`,
+  ).toStrictEqual([]);
+  expect(
+    await db.$queryRaw`
+      SELECT id FROM purchase_order WHERE organization_id=${organizationId} AND rfq_id=${id}`,
+  ).toStrictEqual([]);
+  expect(await approvalEvents(db, organizationId)).toStrictEqual([]);
+  expect(await h.events(organizationId, 'PURCHASE_ORDER_ISSUED')).toStrictEqual([]);
+  expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+    ...group.rfqFields,
+    status: 'EVALUATED',
+    version: selection.expectedVersion,
+  });
+  await group.checkUnchanged();
+
+  live.mockRestore();
+  await reader
+    .evaluation(id)
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200, comparison.body);
+  await buyer
+    .get(path + '-approvals')
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200, { items: [] });
+  await buyer.post(path + '/receipt', selection, requestKey).expect(404);
+  return group;
+}
+
+async function groupedRound(
+  challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS' | 'SELECTOR_MEMBERSHIP_LOSS',
+): Promise<void> {
   const h = await startCompetitiveRfqApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
@@ -898,12 +1026,18 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
     const authority = newOrganizationId();
     await activatePolicy(h, organizationId, [authority]);
     app = await isolated(api.app, { verifier });
-    const buyer = client({ app }, token(organizationId, 'USR_SELECTOR', role));
+    const buyer = client({ app }, token(organizationId, selectorUserId, role));
+    const requestKey = key();
+    const group =
+      challenge === 'SELECTOR_MEMBERSHIP_LOSS'
+        ? await denyRevokedSelection(h, evaluated, buyer, requestKey)
+        : undefined;
     const { approvalId, checkHistory, amountMinor } = await requestRound(
       buyer,
       evaluated,
       original.supplierOrganizationId,
       [authority],
+      requestKey,
     );
     const reviewer = signedReviewer({ app }, token, issuer, approvalId);
     const decisionKey = key();
@@ -938,7 +1072,37 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
     const memberships = api.get(OpeningMemberships);
     const read = memberships.read.bind(memberships);
     const live = jest.spyOn(memberships, 'read');
-    if (challenge === 'SUBSTITUTION') {
+    if (challenge === 'SELECTOR_MEMBERSHIP_LOSS') {
+      expectRequested(requested[0]!, organizationId, id, approvalId);
+      expectNotDisclosed(requested, [
+        ...suppliers,
+        selection.quotationId,
+        rival.quotationId,
+        ...confidential,
+        amountMinor,
+        terms.matrixDigest,
+        requestKey,
+      ]);
+      const path = '/v1/rfqs/' + id + '/purchase-order';
+      await buyer
+        .post(path, selection, requestKey)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(202, { approvalId });
+      expect(live).toHaveBeenCalledWith(selectorUserId);
+      await buyer
+        .post(path + '/receipt', selection, requestKey)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { approvalId });
+      expect(
+        await db.$queryRaw`
+          SELECT id, quotation_id AS "quotationId", status, current_step_order AS cursor, terms
+          FROM purchase_order_approval_request
+          WHERE organization_id=${organizationId} AND rfq_id=${id}`,
+      ).toStrictEqual([
+        { id: approvalId, quotationId: selection.quotationId, status: 'PENDING', cursor: 1, terms },
+      ]);
+      expect(await approve.observe()).toStrictEqual(terms);
+    } else if (challenge === 'SUBSTITUTION') {
       // One rial less rounds to the same JS Number. Keep the submitted total consistent.
       const changedPrice = BigInt(terms.unitPriceMinor) - 1n;
       const changedTerms = {
@@ -1007,9 +1171,11 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
     await checkOrder(db, organizationId, id, approvalId, false, amountMinor);
     expect(await approvalEvents(db, organizationId)).toStrictEqual(requested);
     expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+      ...group?.rfqFields,
       status: 'EVALUATED',
       version: selection.expectedVersion,
     });
+    await group?.checkUnchanged();
     const denials = await approvalEvents(db, authority);
 
     if (challenge === 'MEMBERSHIP_LOSS') {
@@ -1045,12 +1211,17 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
         { quotationId: terms.quotationId, status: 'SELECTED' },
       ]);
       expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+        ...group?.rfqFields,
         status: 'AWARDED',
         version: selection.expectedVersion + 1,
       });
+      await group?.checkUnchanged();
       expect(actions[0]).toStrictEqual(requested[0]);
       expect(await approvalEvents(db, authority)).toStrictEqual(denials);
-      expectNotDisclosed([actions, stored.events], [...confidential, decisionKey, amountMinor]);
+      expectNotDisclosed(
+        [actions, stored.events],
+        [...confidential, ...(group?.privateValues ?? []), requestKey, decisionKey, amountMinor],
+      );
       return { ...stored, actions };
     };
     // Count only proofs fetched for this decision, excluding the request and observation.
@@ -1160,7 +1331,7 @@ async function signedRound(
     const lostKey = key();
     app = await isolated(api.app, { verifier, lostKey });
     const http = { app };
-    const buyer = client(http, token(organizationId, 'USR_SELECTOR', role));
+    const buyer = client(http, token(organizationId, selectorUserId, role));
     const { approvalId, checkHistory, amountMinor } = await requestRound(
       buyer,
       evaluated,
@@ -1222,21 +1393,7 @@ async function signedRound(
 
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     const intermediate = await checkState('PENDING');
-    expect(intermediate[0]).toMatchObject({
-      eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
-      partitionKey: id,
-    });
-    expect(
-      purchaseOrderApprovalActionPayloadSchema.parse(
-        eventEnvelopeSchema.parse(intermediate[0]!.payload).payload,
-      ),
-    ).toMatchObject({
-      action: 'REQUESTED',
-      approvalId,
-      organizationId,
-      rfqId: id,
-      actorId: 'USR_SELECTOR',
-    });
+    expectRequested(intermediate[0]!, organizationId, id, approvalId);
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     expect(await checkState('PENDING')).toStrictEqual(intermediate);
 
