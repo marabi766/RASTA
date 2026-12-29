@@ -52,6 +52,7 @@ import {
   OrderRefundReview,
   PaymentHistory,
   reconcilePaymentHistory,
+  refundCaseTargets,
   selectedDetail,
 } from './PaymentHistory';
 import {
@@ -436,31 +437,23 @@ export default async function WalletPage({
       : { cursor: history.kind === 'UNAVAILABLE' ? cursor : undefined },
     paymentTrail,
   );
-  const caseRows = scope !== 'rejected' && history.kind === 'OK' ? history.data.items : undefined;
-  // A callback or lookup may select a payment outside this page. Only its
-  // verified detail can supply a case target. Keep the list and counts intact.
   const detail = selectedDetail(selection);
   const reviewingHeldTopUp =
     topUp?.kind === 'HELD' &&
     heldReference?.kind === 'OK' &&
     detail?.id === heldReference.data &&
     detail.amountMinor === topUp.values.amountMinor;
-  const direct = !fromPosting && !fromReview ? detail : undefined;
   const source = detail ? refreshSelection : undefined;
   const paymentContext: PaymentContext = {
     ...paymentSelectionHistory(paymentHistoryParams(filter, navigation.current), source),
     ...source,
     paymentView: detail?.refundJournal === 'POSTED' ? requestedView : undefined,
   };
-  const offPage =
-    direct && caseRows && !caseRows.some(({ id }) => id === direct.id) ? direct : undefined;
+  const direct = !fromPosting && !fromReview ? detail : undefined;
+  const targets = scope !== 'rejected' ? refundCaseTargets(history, direct) : undefined;
   const caseLinks =
-    caseRows &&
-    paymentRefundCaseLinks(
-      session,
-      offPage ? [...caseRows, offPage] : caseRows,
-      paymentHistoryParams(filter, navigation.current),
-    );
+    targets &&
+    paymentRefundCaseLinks(session, targets.rows, paymentHistoryParams(filter, navigation.current));
   return shell(
     <>
       {screen(
@@ -473,7 +466,7 @@ export default async function WalletPage({
         session={session}
         result={history}
         caseLinks={caseLinks}
-        selectedCaseHref={offPage && caseLinks?.get(offPage.id)}
+        selectedCaseHref={targets?.offPageId && caseLinks?.get(targets.offPageId)}
         offerLookup={
           topUp?.kind === 'HELD' &&
           heldReference?.kind === 'NOT_FOUND' &&

@@ -4,6 +4,7 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { formatJalaliDateTime, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import {
+  canReadPaymentDetail,
   pendingRefund as pendingRefundProgress,
   type PaymentDetail,
   type PaymentHistoryFilter,
@@ -122,6 +123,20 @@ export function selectedDetail(selection?: PaymentSelection): PaymentDetail | un
   if (selection?.result.kind !== 'OK') return undefined;
   const detail = selection.result.data;
   return detail.id === selection.id ? detail : undefined;
+}
+
+// A verified callback or lookup may be the only case target during a list
+// outage. Keep these targets separate from the visible rows and refund counts.
+export function refundCaseTargets(
+  history: ReadResult<PaymentPage>,
+  direct?: PaymentDetail,
+): { rows: PaymentPage['items']; offPageId?: string } | undefined {
+  if (!canReadPaymentDetail(history)) return undefined;
+  const rows = history.kind === 'OK' ? history.data.items : [];
+  if (direct && !rows.some(({ id }) => id === direct.id)) {
+    return { rows: [...rows, direct], offPageId: direct.id };
+  }
+  return rows.length ? { rows } : undefined;
 }
 
 // fetchPaymentSelection checks the later owner read against the original list.
