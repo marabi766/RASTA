@@ -272,6 +272,10 @@ export default async function WalletPage({
           transactions.kind === 'OK' ? transactions.data : undefined,
         )
       : undefined;
+  const orderReviews =
+    scope !== 'rejected' && simulated && wallet.kind === 'OK' && transactions.kind === 'OK'
+      ? await walletOrderReviews(session, wallet.data, transactions.data)
+      : undefined;
   const screen = (
     paymentTransactions?: readonly string[],
     reference?: ReadResult<string>,
@@ -310,11 +314,7 @@ export default async function WalletPage({
       transactionNavigation={transactionList.navigation(selectedPosting)}
       paymentContext={paymentContext}
       paymentTransactions={paymentTransactions}
-      orderReviews={
-        scope !== 'rejected' && simulated && wallet.kind === 'OK' && transactions.kind === 'OK'
-          ? walletOrderReviews(session, wallet.data, transactions.data)
-          : undefined
-      }
+      orderReviews={orderReviews}
       provider={provider}
       query={{ ...query, context }}
       csrfToken={session.csrfToken}

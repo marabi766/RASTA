@@ -18,6 +18,7 @@ import { readSettlementEvidence } from './settlement-evidence';
 import { signPayload, verifyPayload } from './signed-payload';
 import { fetchTransaction, isPostedStatus, type Transaction } from './transactions';
 import { requestDigest } from './unresolved-request';
+import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
 import {
   fetchPaymentProvider,
   fetchWallet,
@@ -30,6 +31,8 @@ import {
 } from './wallet';
 
 const HOLD_ORDER_BATCH_SIZE = 4;
+// Each order review already batches the shipment and reversal reads within it.
+const REFUND_ORDER_BATCH_SIZE = 2;
 
 /** Navigation evidence only. A hold cannot establish a posting or a settlement. */
 export async function readWalletHoldOrders(
@@ -164,18 +167,24 @@ function targetDigest(session: WebSession, settlementId: string, returnId: strin
   return requestDigest(session, PURPOSE, { settlementId, returnId });
 }
 
-export function walletOrderReviews(
+export interface WalletOrderLinks {
+  readonly orderHref: string;
+  readonly returnHref?: string;
+}
+
+export async function walletOrderReviews(
   session: WebSession,
   wallet: Wallet,
   page: TransactionPage,
-): ReadonlyMap<string, string> {
-  const links = new Map<string, string>();
+): Promise<ReadonlyMap<string, WalletOrderLinks>> {
+  const links = new Map<string, WalletOrderLinks>();
   if (
     page.items.length > TRANSACTIONS_PER_PAGE ||
     !canReview(session) ||
     financialReader(session)?.organizationId !== wallet.organizationId
   )
     return links;
+  const reversed: { origin: Ticket; status: string; orderHref: string }[] = [];
   for (const row of page.items) {
     const supplier = walletOrderSupplier(row);
     const orderId = row.sourceReference;
@@ -198,15 +207,31 @@ export function walletOrderReviews(
     )
       continue;
     const posting = postingDigest(session, wallet, orderId, supplier, row.grossAmountMinor);
-    links.set(
-      row.id,
-      pageHref(session, '/wallet#payment-history', {
-        walletRefund: signPayload(
-          session,
-          PURPOSE,
-          { transactionId: row.id, posting, listing: listingDigest(session, row) },
-          TTL_SECONDS,
-        ),
+    const origin = { transactionId: row.id, posting, listing: listingDigest(session, row) };
+    const orderHref = pageHref(session, '/wallet#payment-history', {
+      walletRefund: signPayload(session, PURPOSE, origin, TTL_SECONDS),
+    });
+    links.set(row.id, { orderHref });
+    if (row.status === 'REVERSED' || row.status === 'PARTIALLY_REVERSED')
+      reversed.push({ origin, status: row.status, orderHref });
+  }
+
+  // Keep the order links above if optional reads have already taken a gateway timeout.
+  const deadline = performance.now() + MAX_REQUEST_TIMEOUT_MS;
+  for (let offset = 0; offset < reversed.length; offset += REFUND_ORDER_BATCH_SIZE) {
+    if (performance.now() >= deadline) break;
+    const batch = reversed.slice(offset, offset + REFUND_ORDER_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async ({ origin, status, orderHref }) => {
+        const review = await verifiedReview(session, wallet, origin, status);
+        // A wallet row identifies the original payment, never a reversal by amount
+        // or position. Count legacy credits too, even though they have no proof link.
+        const posted = review?.rows.filter(({ postedMinor }) => postedMinor !== null);
+        if (posted?.length === 1 && posted[0]?.transactionHref)
+          links.set(origin.transactionId, {
+            orderHref,
+            returnHref: `${posted[0].href}#return-summary`,
+          });
       }),
     );
   }
@@ -217,6 +242,7 @@ async function verifiedPayment(
   session: WebSession,
   wallet: Wallet,
   origin: Ticket,
+  listedStatus?: string,
 ): Promise<Transaction | null> {
   const result = await fetchTransaction(session, origin.transactionId);
   if (result.kind !== 'OK') return null;
@@ -224,6 +250,7 @@ async function verifiedPayment(
   const supplier = payment.counterpartyOrganizationId;
   const orderId = payment.sourceReference;
   if (
+    (listedStatus !== undefined && payment.status !== listedStatus) ||
     payment.transactionType !== 'MARKETPLACE_ORDER' ||
     (payment.businessLine !== null && payment.businessLine !== 'PARTS') ||
     payment.sourceType !== 'ORDER' ||
@@ -261,7 +288,16 @@ export async function readWalletRefundReview(
 ): Promise<WalletRefundReview | null> {
   const origin = readTicket(session, params);
   if (!origin || financialReader(session)?.organizationId !== wallet.organizationId) return null;
-  const payment = await verifiedPayment(session, wallet, origin);
+  return verifiedReview(session, wallet, origin);
+}
+
+async function verifiedReview(
+  session: WebSession,
+  wallet: Wallet,
+  origin: Ticket,
+  listedStatus?: string,
+): Promise<WalletRefundReview | null> {
+  const payment = await verifiedPayment(session, wallet, origin, listedStatus);
   if (!payment?.settlement || !payment.sourceReference) return null;
   const orderId = payment.sourceReference;
   const settlementId = payment.settlement.id;

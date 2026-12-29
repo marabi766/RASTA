@@ -35,6 +35,7 @@ import type {
   WalletHold,
   WalletTransactionQuery,
 } from '@/server/wallet';
+import type { WalletOrderLinks } from '@/server/wallet-return';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { demoModeOf } from '@/lib/demo-mode';
 import { providerNotice } from '@/lib/wallet-fields';
@@ -86,7 +87,7 @@ export interface WalletScreenProps {
   readonly transactionNavigation?: TransactionNavigation;
   readonly paymentContext?: PaymentContext;
   readonly paymentTransactions?: readonly string[];
-  readonly orderReviews?: ReadonlyMap<string, string>;
+  readonly orderReviews?: ReadonlyMap<string, WalletOrderLinks>;
   readonly provider: ReadResult<PaymentProviderDisclosure>;
   readonly scopeRejected?: boolean;
   readonly paymentRetry?: {
@@ -358,7 +359,7 @@ function TransactionRows({
   page: TransactionPage;
   query: InContext<WalletTransactionQuery>;
   paymentTransactions?: readonly string[];
-  orderReviews?: ReadonlyMap<string, string>;
+  orderReviews?: WalletScreenProps['orderReviews'];
 }) {
   return (
     <>
@@ -404,7 +405,10 @@ function TransactionRows({
                       بررسی پرداخت و بازپرداخت
                     </Link>
                   )}
-                  <OrderLink href={orderReviews?.get(transaction.id)}>
+                  <OrderLink href={orderReviews?.get(transaction.id)?.returnHref}>
+                    مشاهدهٔ جزئیات بازگشت کالا
+                  </OrderLink>
+                  <OrderLink href={orderReviews?.get(transaction.id)?.orderHref}>
                     بررسی بازپرداخت سفارش
                   </OrderLink>
                 </td>
