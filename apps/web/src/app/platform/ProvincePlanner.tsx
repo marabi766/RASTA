@@ -93,17 +93,18 @@ const reviewMessages = {
   unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
 };
 type ImportMode = 'replace' | 'add';
+interface FileConfirmation {
+  // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
+  readonly draft: ReadonlySet<ProvinceModule>;
+  readonly mode: ImportMode;
+  // Null adds the entire file. Replacement starts with an empty set of local choices.
+  readonly choices: ReadonlySet<ProvinceModule> | null;
+}
 interface FileCandidate {
   readonly stage: 'original' | 'missing' | 'corrected';
   readonly selected: ReadonlySet<ProvinceModule>;
   readonly missing: readonly ModuleOption[];
-  // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
-  readonly confirmation?: {
-    readonly draft: ReadonlySet<ProvinceModule>;
-    readonly mode: ImportMode;
-    // Null includes the entire file. An empty set deliberately adds nothing.
-    readonly choices: ReadonlySet<ProvinceModule> | null;
-  };
+  readonly confirmation?: FileConfirmation;
 }
 interface StalePlanReview {
   readonly stage: 'stale';
@@ -538,6 +539,29 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
   };
 }
 
+function previewImport(
+  options: readonly ModuleOption[],
+  file: ReadonlySet<ProvinceModule>,
+  { draft, mode, choices }: FileConfirmation,
+) {
+  // Only additions bring their prerequisites automatically. Replacement keeps exactly
+  // the local modules chosen for this file, so a dropped prerequisite must block it.
+  const closure = mode === 'add' && choices ? dependencyClosure(options, choices) : null;
+  const retained = mode === 'add' ? draft : [...draft].filter((id) => choices?.has(id));
+  const next = new Set([...retained, ...(closure ?? file)]);
+  const plan = compare(options, next);
+  const diff = selectionChanges(options, draft, next);
+  return {
+    next,
+    plan,
+    diff,
+    kept: modulesOnlyIn(options, next, file),
+    closure,
+    required: closure && choices ? diff.added.filter((item) => !choices.has(item.id)) : [],
+    blocked: !diff.changed || (mode === 'replace' && !plan.valid),
+  };
+}
+
 function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElement {
   const { added, removed, valid, changed, nextServices, newServices, retiredServices } = plan;
   return (
@@ -579,7 +603,11 @@ function FileImpact({
       {!plan.valid &&
         (compare(options, plan.closure).valid ? (
           <>
-            <p>برای دریافت فایل طرح، پیش‌نیازهای پیش‌نویس را تکمیل کنید.</p>
+            <p>
+              {replacing
+                ? 'برای جایگزینی، پیش‌نیازها را هم حفظ کنید یا انتخاب ماژول وابسته را بردارید. اگر پیش‌نیازی در فهرست نیست، ابتدا آن را به پیش‌نویس بیفزایید.'
+                : 'برای دریافت فایل طرح، پیش‌نیازهای پیش‌نویس را تکمیل کنید.'}
+            </p>
             <PrerequisiteList options={options} selected={plan.closure} missing={plan.missing} />
           </>
         ) : (
@@ -587,60 +615,72 @@ function FileImpact({
         ))}
       <p className="text-sm leading-7 text-content-muted">
         هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. تنظیمات فعال استان تغییر نمی‌کند.
-        {replacing && ' با اعمال کل طرح، پیش‌نویس فعلی شما جایگزین می‌شود.'}
+        {replacing && ' با جایگزینی، فقط انتخاب‌های پیش‌نویس شما عوض می‌شوند.'}
       </p>
     </>
   );
 }
 
-function FileAdditions({
+function FileChoices({
+  mode,
   available,
   choices,
   required,
   onChange,
 }: {
+  mode: ImportMode;
   available: readonly ModuleOption[];
   choices: ReadonlySet<ProvinceModule> | null;
   required: readonly ModuleOption[];
   onChange: (choices: ReadonlySet<ProvinceModule> | null) => void;
 }): ReactElement {
   const group = useId();
+  const adding = mode === 'add';
   return (
     <fieldset className="mb-3 min-w-0">
-      <legend className="font-semibold text-content">ماژول‌های جدید فایل</legend>
-      <div className="flex flex-wrap gap-x-5 text-sm text-content">
-        <label htmlFor={group + '-all'} className="flex min-h-11 cursor-pointer items-center gap-2">
-          <input
-            id={group + '-all'}
-            aria-labelledby={group + '-all-label'}
-            type="radio"
-            name={group}
-            className="size-5 accent-accent"
-            checked={choices === null}
-            onChange={() => onChange(null)}
-          />
-          <span id={group + '-all-label'}>افزودن همه</span>
-        </label>
-        <label
-          htmlFor={group + '-some'}
-          className="flex min-h-11 cursor-pointer items-center gap-2"
-        >
-          <input
-            id={group + '-some'}
-            aria-labelledby={group + '-some-label'}
-            type="radio"
-            name={group}
-            className="size-5 accent-accent"
-            checked={choices !== null}
-            onChange={() => onChange(new Set())}
-          />
-          <span id={group + '-some-label'}>انتخاب جداگانه</span>
-        </label>
-      </div>
+      <legend className="font-semibold text-content">
+        {adding ? 'ماژول‌های جدید فایل' : 'حفظ ماژول‌های پیش‌نویس'}
+      </legend>
+      {adding && (
+        <div className="flex flex-wrap gap-x-5 text-sm text-content">
+          <label
+            htmlFor={group + '-all'}
+            className="flex min-h-11 cursor-pointer items-center gap-2"
+          >
+            <input
+              id={group + '-all'}
+              aria-labelledby={group + '-all-label'}
+              type="radio"
+              name={group}
+              className="size-5 accent-accent"
+              checked={choices === null}
+              onChange={() => onChange(null)}
+            />
+            <span id={group + '-all-label'}>افزودن همه</span>
+          </label>
+          <label
+            htmlFor={group + '-some'}
+            className="flex min-h-11 cursor-pointer items-center gap-2"
+          >
+            <input
+              id={group + '-some'}
+              aria-labelledby={group + '-some-label'}
+              type="radio"
+              name={group}
+              className="size-5 accent-accent"
+              checked={choices !== null}
+              onChange={() => onChange(new Set())}
+            />
+            <span id={group + '-some-label'}>انتخاب جداگانه</span>
+          </label>
+        </div>
+      )}
       {choices && (
         <>
           <p className="text-sm leading-6 text-content-muted">
-            پیش‌نیازهای ماژول‌های انتخابی به‌طور خودکار افزوده می‌شوند.
+            {adding
+              ? 'پیش‌نیازهای ماژول‌های انتخابی به‌طور خودکار افزوده می‌شوند.'
+              : 'این ماژول‌ها در طرح فایل نیستند. هر کدام را که می‌خواهید در پیش‌نویس بماند، انتخاب کنید.'}
           </p>
           {available.map((item) => {
             const automatic = required.some((dep) => dep.id === item.id);
@@ -654,7 +694,7 @@ function FileAdditions({
                   id={group + '-' + item.id}
                   type="checkbox"
                   className="size-5 shrink-0 accent-accent"
-                  aria-label={'افزودن ' + item.label + ' از فایل'}
+                  aria-label={adding ? 'افزودن ' + item.label + ' از فایل' : 'حفظ ' + item.label}
                   checked={automatic || choices.has(item.id)}
                   disabled={automatic}
                   onChange={(event) => {
@@ -711,17 +751,10 @@ export function ProvincePlanner({
   const draftDiff = incoming ? selectionChanges(options, selected, incoming.selected) : null;
   const confirmation = incoming?.confirmation?.draft === selected ? incoming.confirmation : null;
   const mode = confirmation?.mode;
-  // Close only the file choices. An unrelated gap in the draft still needs its own review.
-  const choices = confirmation?.choices ?? null;
-  const closure = choices ? dependencyClosure(options, choices) : null;
-  const combined =
-    mode === 'add' && incoming ? new Set([...selected, ...(closure ?? incoming.selected)]) : null;
-  const combinedPlan = combined ? compare(options, combined) : null;
-  const additions = combined
-    ? modulesOnlyIn(options, combined, selected)
-    : (draftDiff?.added ?? []);
-  const required = choices ? additions.filter((item) => !choices.has(item.id)) : [];
-  const emptySelection = combined !== null && additions.length === 0;
+  const adding = mode === 'add';
+  const reviewed =
+    incoming && confirmation ? previewImport(options, incoming.selected, confirmation) : null;
+  const available = adding ? draftDiff?.added : draftDiff?.removed;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
   const fileSummary = useRef<HTMLParagraphElement>(null);
@@ -831,16 +864,20 @@ export function ProvincePlanner({
 
   function reviewFile(mode: ImportMode): void {
     if (!incoming || !draftDiff || (mode === 'add' && !draftDiff.added.length)) return;
-    if (mode === 'add' || (changed && draftDiff.changed)) {
-      setReview({ ...incoming, confirmation: { mode, draft: selected, choices: null } });
-      return;
-    }
-    applyFile(incoming.selected);
+    setReview({
+      ...incoming,
+      confirmation: { mode, draft: selected, choices: mode === 'add' ? null : new Set() },
+    });
   }
 
-  function applyFile(next: ReadonlySet<ProvinceModule>): void {
-    if (!draftDiff || emptySelection) return;
-    if (draftDiff.changed) {
+  function applyFile(): void {
+    if (!incoming || !draftDiff || reviewed?.blocked) return;
+    if (!reviewed && draftChanged && draftDiff.changed) {
+      reviewFile('replace');
+      return;
+    }
+    const next = reviewed?.next ?? incoming.selected;
+    if ((reviewed?.diff ?? draftDiff).changed) {
       updateDraft(next, 'import');
     } else if (moduleUndo) {
       // Reapplying the same file may retain import undo, but ends module edits.
@@ -1006,7 +1043,7 @@ export function ProvincePlanner({
                   />
                 </Alert>
               )}
-              {filePlan && !combinedPlan && (
+              {filePlan && !confirmation && (
                 <div className="mt-4">
                   <p
                     ref={fileSummary}
@@ -1025,27 +1062,28 @@ export function ProvincePlanner({
                   />
                 </div>
               )}
-              {confirmation && incoming && draftDiff && (
+              {confirmation && incoming && reviewed && available && (
                 <section
-                  aria-label={combinedPlan ? 'پیش‌نمایش افزودن به پیش‌نویس' : 'مقایسه با پیش‌نویس'}
+                  aria-label={adding ? 'پیش‌نمایش افزودن به پیش‌نویس' : 'مقایسه با پیش‌نویس'}
                   ref={confirmationSummary}
                   tabIndex={-1}
                   className="mt-3"
                 >
-                  {combined && draftDiff.added.length > 1 && (
-                    <FileAdditions
-                      available={draftDiff.added}
-                      choices={choices}
-                      required={required}
+                  {available.length > (adding ? 1 : 0) && (
+                    <FileChoices
+                      mode={confirmation.mode}
+                      available={available}
+                      choices={confirmation.choices}
+                      required={reviewed.required}
                       onChange={(next) =>
                         setReview({ ...incoming, confirmation: { ...confirmation, choices: next } })
                       }
                     />
                   )}
                   <Alert
-                    tone={combinedPlan?.valid ? 'info' : 'warning'}
+                    tone={adding && reviewed.plan.valid ? 'info' : 'warning'}
                     title={
-                      combinedPlan
+                      adding
                         ? 'ماژول‌های جدید به پیش‌نویس افزوده شوند؟'
                         : 'پیش‌نویس فعلی جایگزین شود؟'
                     }
@@ -1054,37 +1092,45 @@ export function ProvincePlanner({
                         <Button type="button" tone="secondary" onClick={discardFile}>
                           انصراف
                         </Button>
-                        <Button
-                          type="button"
-                          disabled={emptySelection}
-                          onClick={() => applyFile(combined ?? incoming.selected)}
-                        >
-                          {combinedPlan ? 'افزودن ماژول‌ها به پیش‌نویس' : 'جایگزینی پیش‌نویس'}
+                        <Button type="button" disabled={reviewed.blocked} onClick={applyFile}>
+                          {adding ? 'افزودن ماژول‌ها به پیش‌نویس' : 'جایگزینی پیش‌نویس'}
                         </Button>
                       </>
                     }
                   >
-                    {(combinedPlan || draftDiff.removed.length === 0) && (
+                    {reviewed.diff.removed.length === 0 && (
                       <p>هیچ ماژولی از پیش‌نویس حذف نمی‌شود.</p>
                     )}
                     <dl>
-                      {changes(
-                        combinedPlan ? 'انتخاب‌های خارج از فایل که حفظ می‌شوند' : 'حذف از پیش‌نویس',
-                        draftDiff.removed,
-                      )}
-                      {changes('افزودن به پیش‌نویس', additions)}
+                      {changes('انتخاب‌های خارج از فایل که حفظ می‌شوند', reviewed.kept)}
+                      {changes('حذف از پیش‌نویس', reviewed.diff.removed)}
+                      {changes('افزودن به پیش‌نویس', reviewed.diff.added)}
                     </dl>
-                    {emptySelection && <p>برای افزودن، دست‌کم یک ماژول را انتخاب کنید.</p>}
-                    {closure && required.length > 0 && (
+                    {!reviewed.diff.changed && (
+                      <p>
+                        {adding
+                          ? 'برای افزودن، دست‌کم یک ماژول را انتخاب کنید.'
+                          : 'با این انتخاب‌ها پیش‌نویس تغییری نمی‌کند.'}
+                      </p>
+                    )}
+                    {reviewed.closure && reviewed.required.length > 0 && (
                       <>
                         <p className="font-semibold">پیش‌نیازهایی که خودکار افزوده می‌شوند</p>
-                        <PrerequisiteList options={options} selected={closure} missing={required} />
+                        <PrerequisiteList
+                          options={options}
+                          selected={reviewed.closure}
+                          missing={reviewed.required}
+                        />
                       </>
                     )}
-                    {combinedPlan && !emptySelection && (
+                    {(reviewed.diff.changed || (!adding && !reviewed.plan.valid)) && (
                       <>
-                        <p className="font-semibold">تفاوت پیش‌نویس ترکیبی با وضعیت فعلی</p>
-                        <FileImpact plan={combinedPlan} options={options} />
+                        <p className="font-semibold">
+                          {adding
+                            ? 'تفاوت پیش‌نویس ترکیبی با وضعیت فعلی'
+                            : 'تفاوت پیش‌نویس جایگزین با وضعیت فعلی'}
+                        </p>
+                        <FileImpact plan={reviewed.plan} options={options} replacing={!adding} />
                       </>
                     )}
                   </Alert>
@@ -1111,8 +1157,13 @@ export function ProvincePlanner({
                       پیش‌نمایش افزودن ماژول‌های فایل
                     </Button>
                   )}
-                  {incoming && (
+                  {!draftChanged && draftDiff && draftDiff.removed.length > 0 && (
                     <Button type="button" tone="secondary" onClick={() => reviewFile('replace')}>
+                      انتخاب ماژول‌های فعلی برای حفظ
+                    </Button>
+                  )}
+                  {incoming && draftDiff && (
+                    <Button type="button" tone="secondary" onClick={applyFile}>
                       {incoming.stage === 'corrected'
                         ? 'اعمال طرح اصلاح‌شده در پیش‌نویس'
                         : 'پیش‌نمایش طرح فایل'}
