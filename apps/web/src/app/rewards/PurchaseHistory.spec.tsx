@@ -19,6 +19,7 @@ import { actingAccessToken } from '@/test/session-token';
 import {
   purchaseHistoryAction,
   submitHistoryPurchaseLookup,
+  submitPurchaseOutcomes,
   submitPurchaseStatementRefresh,
   submitPurchaseStatements,
 } from './actions';
@@ -1475,12 +1476,14 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
     const mixed = refreshForm(ref);
     mixed.append('refreshRef', token);
     expect(await submitPurchaseStatements(mixed)).toEqual({ kind: 'invalid' });
+    expect(await submitPurchaseOutcomes(mixed)).toEqual({ kind: 'invalid' });
   }
   const repeated = refreshForm(ref);
   repeated.append('refreshRef', ref);
   expect(await submitPurchaseStatementRefresh(repeated)).toEqual({ kind: 'invalid' });
   expect(await submitHistoryPurchaseLookup(repeated)).toEqual({ kind: 'invalid' });
   expect(await submitPurchaseStatements(repeated)).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseOutcomes(repeated)).toEqual({ kind: 'invalid' });
   for (const field of [
     CSRF_FIELD,
     SUBMISSION_FIELD,
@@ -1496,6 +1499,7 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
     expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
     expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
     expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
+    expect(await submitPurchaseOutcomes(form)).toEqual({ kind: 'forbidden' });
   }
   expect(gateway).toHaveBeenCalledTimes(1);
 });
@@ -1512,6 +1516,7 @@ it.each([
   });
   expect(await submitHistoryPurchaseLookup(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
   expect(await submitPurchaseStatements(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseOutcomes(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
@@ -1541,11 +1546,13 @@ it('rechecks the fixture and current role for row and batch reads', async () => 
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
   expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
   expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitPurchaseOutcomes(form)).toEqual({ kind: 'forbidden' });
   process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
   session.mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
   expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
   expect(await submitPurchaseStatements(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitPurchaseOutcomes(form)).toEqual({ kind: 'forbidden' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
@@ -1691,13 +1698,16 @@ it('allows a full signed page, strips IDs and rejects empty, oversized and mixed
     statements: items.map(() => ({ kind: 'found', totals: posted })),
   });
   expect(await submitPurchaseStatements(request())).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseOutcomes(request())).toEqual({ kind: 'invalid' });
   const extra = purchase('5');
   const fresh = await selectionForm({ ...second, items: [extra], nextCursor: extra.orderId });
   const another = fresh.get('refreshRef')!;
   form.append('refreshRef', another);
   expect(await submitPurchaseStatements(form)).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseOutcomes(form)).toEqual({ kind: 'invalid' });
   fresh.append('refreshRef', form.get('refreshRef')!);
   expect(await submitPurchaseStatements(fresh)).toEqual({ kind: 'invalid' });
+  expect(await submitPurchaseOutcomes(fresh)).toEqual({ kind: 'invalid' });
   expect(gateway).toHaveBeenCalledTimes(3);
 });
 
@@ -1721,4 +1731,252 @@ it.each([
   reply(data);
   expect(await submitPurchaseStatements(form)).toEqual({ kind: 'unavailable' });
   expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+const outcomesPath = '/v1/rewards/me/purchase/outcomes/batch';
+const checkOutcomes = /بررسی نتیجهٔ امتیاز .* سفارش انتخاب‌شده/;
+const postedOutcome = { ...posted, eligible: true, status: 'POSTED', grantCount: 1 };
+const refundOutcome = {
+  ...reversed,
+  eligible: true,
+  status: 'COMPENSATED',
+  grantCount: 2,
+  receiptRef: 'a'.repeat(64),
+};
+const refundRow = { orderId, outcome: refundOutcome };
+const correctedRow = {
+  orderId: otherId,
+  outcome: { ...corrected, eligible: true, status: 'COMPENSATED', grantCount: 1 },
+};
+const noRule = { eligible: false, status: 'NO_ELIGIBLE_RULE', addedPoints: '0' };
+const reversedBeforeAward = { eligible: true, status: 'REVERSED_BEFORE_AWARD', addedPoints: '0' };
+
+it('refreshes only selected outcomes in page order, preserving a masked row between two confirmed orders', async () => {
+  const untouched = purchase('3');
+  await showFirst({ ...second, items: [item, untouched, sameSuffix.items[1]!, secondOrder] });
+  const rows = screen.getAllByRole('listitem');
+  const choices = screen.getAllByRole('checkbox', { name: selectRows });
+  expect(screen.queryByRole('button', { name: checkOutcomes })).toBeNull();
+  for (const index of [3, 2, 0]) fireEvent.click(choices[index]!);
+  const results = {
+    source: 'FIXTURE',
+    items: [
+      refundRow,
+      { orderId: otherId, outcome: null },
+      { orderId: secondOrder.orderId, outcome: postedOutcome },
+    ],
+  };
+  reply(results);
+  const check = screen.getByRole('button', { name: 'بررسی نتیجهٔ امتیاز ۳ سفارش انتخاب‌شده' });
+  fireEvent.click(check);
+  await within(rows[0]!).findByText('کسر امتیاز این خرید تأیید شد.');
+  expect(rows[0]).toHaveTextContent('تعداد پاداش‌های ثبت‌شده: ۲');
+  expectChanges(rows[0]!, ['۰', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳']);
+  expect(screen.getAllByText(/بابت اصلاح این سفارش،/)).toHaveLength(1);
+  expect(rows[1]).toHaveTextContent('امتیاز خالص۷۵');
+  expect(within(rows[1]!).queryByLabelText(comparison)).toBeNull();
+  expect(rows[2]).toHaveTextContent('نتیجهٔ آزمایشی این سفارش قابل تأیید نیست.');
+  expect(within(rows[2]!).queryByText('امتیاز خالص')).toBeNull();
+  expect(within(rows[2]!).queryByLabelText(comparison)).toBeNull();
+  expect(rows[3]).toHaveTextContent('ثبت امتیاز این خرید تأیید شد.');
+  expect(rows[3]).toHaveTextContent('تعداد پاداش‌های ثبت‌شده: ۱');
+  expectChanges(rows[3]!, ['۰', '۰', '۰']);
+  expect(screen.getByText(/قابل خرج کردن نیستند/)).toBeInTheDocument();
+  expect(gateway).toHaveBeenCalledTimes(2);
+  const call = gateway.mock.calls[1]![0];
+  expect(call.path).toBe(outcomesPath);
+  expect(call.method).toBe('POST');
+  expect(call.body).toEqual({ orderIds: [orderId, otherId, secondOrder.orderId] });
+  expect(call.idempotencyKey).toBeUndefined();
+  expect(credentialHeaders(call.credential)).toEqual({
+    authorization: 'Bearer ' + member().accessToken,
+    'x-organization-id': 'ORG-A',
+  });
+  for (const value of [
+    orderId,
+    otherId,
+    secondOrder.orderId,
+    untouched.orderId,
+    refundOutcome.receiptRef,
+  ])
+    expect(document.body.innerHTML).not.toContain(value);
+
+  reply(results);
+  fireEvent.click(check);
+  await within(rows[0]!).findByText('امتیازهای این سفارش تغییری نکرده‌اند.');
+  expectChanges(rows[0]!, ['۰', '۰', '۰']);
+  expect(screen.queryByText(/بابت اصلاح این سفارش،/)).toBeNull();
+  expect(within(rows[0]!).getByLabelText('امتیازهای فعلی سفارش')).toHaveTextContent('امتیاز خالص۰');
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it('preserves the last confirmed totals through unavailability and applies a late refund once across retries', async () => {
+  await showFirst(second);
+  const choice = screen.getByRole('checkbox', { name: selectRows });
+  fireEvent.click(choice);
+  const check = screen.getByRole('button', { name: checkOutcomes });
+  const outcomeOf = (outcome: unknown): void =>
+    reply({ source: 'FIXTURE', items: [{ orderId: secondOrder.orderId, outcome }] });
+  outcomeOf(postedOutcome);
+  fireEvent.click(check);
+  await screen.findByText('ثبت امتیاز این خرید تأیید شد.');
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(check);
+  await screen.findByText(/دریافت نتیجهٔ امتیاز انجام نشد/);
+  expect(choice).toBeChecked();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('ثبت امتیاز این خرید تأیید شد.')).toBeNull();
+  outcomeOf(null);
+  fireEvent.click(check);
+  await screen.findByText(/قابل تأیید نیست/);
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  const refunded = {
+    ...postedOutcome,
+    status: 'COMPENSATED',
+    compensationPoints: '-75',
+    netPoints: '0',
+  };
+  outcomeOf(refunded);
+  fireEvent.click(check);
+  await screen.findByText('بابت اصلاح این سفارش، ۷۵ امتیاز آزمایشی کسر شده است.');
+  expectChanges(screen.getByRole('listitem'), ['۰', '−۷۵', '−۷۵']);
+  outcomeOf(refunded);
+  fireEvent.click(check);
+  await screen.findByText('امتیازهای این سفارش تغییری نکرده‌اند.');
+  expect(screen.queryByText(/بابت اصلاح این سفارش،/)).toBeNull();
+  expectChanges(screen.getByRole('listitem'), ['۰', '۰', '۰']);
+  expect(gateway.mock.calls.slice(1).map(([call]) => call.path)).toEqual(
+    Array(5).fill(outcomesPath),
+  );
+});
+
+it('distinguishes no eligible rule from reversal before award without inventing point totals', async () => {
+  await showFirst(sameSuffix);
+  for (const choice of screen.getAllByRole('checkbox', { name: selectRows }))
+    fireEvent.click(choice);
+  reply({
+    source: 'FIXTURE',
+    items: [
+      { orderId, outcome: noRule },
+      { orderId: otherId, outcome: reversedBeforeAward },
+    ],
+  });
+  fireEvent.click(screen.getByRole('button', { name: checkOutcomes }));
+  const rows = screen.getAllByRole('listitem');
+  await within(rows[0]!).findByText(/هیچ قاعدهٔ امتیازدهی/);
+  expect(rows[1]).toHaveTextContent(/پیش از ثبت پاداش برگشت خورد/);
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByLabelText(comparison)).toBeNull();
+  expect(screen.queryByText(/بابت اصلاح این سفارش،/)).toBeNull();
+});
+
+it('projects all five ordered outcomes without identifiers, receipt evidence or grant authority', async () => {
+  const third = purchase('3');
+  const fourth = purchase('4');
+  const items = [...sameSuffix.items, secondOrder, third, fourth];
+  const form = await selectionForm({ ...first, items, nextCursor: fourth.orderId });
+  reply({
+    source: 'FIXTURE',
+    items: [
+      refundRow,
+      correctedRow,
+      { orderId: secondOrder.orderId, outcome: postedOutcome },
+      { orderId: third.orderId, outcome: null },
+      { orderId: fourth.orderId, outcome: reversedBeforeAward },
+    ],
+  });
+  expect(await submitPurchaseOutcomes(form)).toStrictEqual({
+    kind: 'batch',
+    outcomes: [
+      { kind: 'found', status: 'COMPENSATED', grantCount: 2, totals: reversed },
+      { kind: 'found', status: 'COMPENSATED', grantCount: 1, totals: corrected },
+      { kind: 'found', status: 'POSTED', grantCount: 1, totals: posted },
+      { kind: 'missing' },
+      { kind: 'unposted', status: 'REVERSED_BEFORE_AWARD' },
+    ],
+  });
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(gateway.mock.calls[1]![0].body).toEqual({ orderIds: items.map((row) => row.orderId) });
+});
+
+const outcomeBatch = { source: 'FIXTURE', items: [refundRow, correctedRow] };
+it.each([
+  { ...outcomeBatch, source: 'LIVE' },
+  { ...outcomeBatch, credit: '75' },
+  { ...outcomeBatch, items: [refundRow] },
+  { ...outcomeBatch, items: [refundRow, correctedRow, refundRow] },
+  { ...outcomeBatch, items: [correctedRow, refundRow] },
+  { ...outcomeBatch, items: [refundRow, refundRow] },
+  { ...outcomeBatch, items: [refundRow, { orderId: secondOrder.orderId, outcome: null }] },
+  { ...outcomeBatch, items: [refundRow, { ...correctedRow, organizationId: 'ORG-B' }] },
+  ...[
+    { ...postedOutcome, status: 'COMPENSATED' },
+    { ...postedOutcome, grantCount: 0 },
+    { ...postedOutcome, receiptRef: refundOutcome.receiptRef },
+    { ...refundOutcome, receiptRef: 'invalid' },
+    { ...refundOutcome, status: 'POSTED' },
+    { ...refundOutcome, netPoints: '1' },
+    { ...refundOutcome, userId: 'USR-B' },
+    { ...noRule, eligible: true },
+    { ...reversedBeforeAward, addedPoints: '75' },
+  ].map((outcome) => ({ ...outcomeBatch, items: [refundRow, { orderId: otherId, outcome }] })),
+])(
+  'rejects a mismatched outcome batch in full without leaking valid siblings (#%#)',
+  async (data) => {
+    const form = await selectionForm();
+    reply(data);
+    expect(await submitPurchaseOutcomes(form)).toStrictEqual({ kind: 'unavailable' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each(['organization changed', 'signed out', 'access denied'])(
+  'clears reviewed outcomes and all page evidence on %s',
+  async (reason) => {
+    await showFirst(sameSuffix);
+    for (const choice of screen.getAllByRole('checkbox', { name: selectRows }))
+      fireEvent.click(choice);
+    const check = screen.getByRole('button', { name: checkOutcomes });
+    reply(outcomeBatch);
+    fireEvent.click(check);
+    await screen.findAllByText('کسر امتیاز این خرید تأیید شد.');
+    if (reason === 'organization changed') session.mockResolvedValue(member('ORG-B'));
+    if (reason === 'signed out') {
+      session.mockResolvedValueOnce(null);
+      jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    }
+    if (reason === 'access denied')
+      gateway.mockRejectedValueOnce(
+        new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: otherId }),
+      );
+    fireEvent.click(check);
+    await screen.findByRole('alert');
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.queryByText(more)).toBeNull();
+    expect(screen.queryByRole('button', { name: checkOutcomes })).toBeNull();
+    expect(document.body.innerHTML).not.toContain(otherId);
+    expect(gateway).toHaveBeenCalledTimes(reason === 'access denied' ? 3 : 2);
+  },
+);
+
+it('blocks duplicate outcome reads and discards results after navigation', async () => {
+  await showFirst(sameSuffix);
+  const finish = holdHistory();
+  const choices = screen.getAllByRole('checkbox', { name: selectRows });
+  for (const choice of choices) fireEvent.click(choice);
+  const check = screen.getByRole('button', { name: checkOutcomes });
+  fireEvent.click(check);
+  expect(check).toBeDisabled();
+  expect(screen.getByRole('button', { name: checkSelection })).toBeDisabled();
+  for (const choice of choices) expect(choice).toBeDisabled();
+  fireEvent.click(check);
+  await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
+  reply(second);
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('222222');
+  await act(async () => finish(outcomeBatch));
+  expect(screen.getByRole('checkbox', { name: selectRows })).not.toBeChecked();
+  expect(screen.getByRole('listitem')).toHaveTextContent('امتیاز خالص۷۵');
+  expect(screen.queryByText(/کسر امتیاز این خرید تأیید شد/)).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(3);
 });

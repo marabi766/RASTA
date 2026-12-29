@@ -9,14 +9,17 @@ import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-ref
 import type {
   PurchaseHistoryResult,
   PurchaseHistoryResume,
+  PurchaseLookupResult,
   PurchaseStatementResult,
 } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
 import {
   submitHistoryPurchaseLookup,
+  submitPurchaseOutcomes,
   submitPurchaseStatementRefresh,
   submitPurchaseStatements,
 } from './actions';
+import { PurchaseOutcomeSummary } from './PurchaseLookup';
 
 const messages = {
   ...SESSION_REFUSAL_MESSAGES,
@@ -34,7 +37,8 @@ function points(value: string): string {
 type HistoryPage = Extract<PurchaseHistoryResult, { kind: 'page' }>;
 type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
 type HistoryItem = Pick<HistoryPage['items'][number], 'suffix' | 'refreshRef'> & {
-  statement: PurchaseStatementResult | 'loading';
+  evidence: PurchaseLookupResult | 'loading';
+  source: 'statement' | 'outcome';
   previous: Totals | null;
   selected: boolean;
 };
@@ -45,7 +49,7 @@ type HistoryTrail = readonly (string | null)[];
 type LoadedPage = Omit<HistoryPage, 'items'> & {
   items: HistoryItem[];
   trail: HistoryTrail;
-  checking?: 'row' | 'page' | 'selection';
+  checking?: 'row' | 'page' | 'selection' | 'outcomes';
   lookup?: { ref: string; status: LookupStatus } | null;
 };
 type HistoryState =
@@ -56,16 +60,19 @@ type HistoryState =
 function checkStatus({ checking, items }: LoadedPage): string {
   if (checking === 'row') return 'در حال بررسی یک سفارش…';
   if (checking === 'selection') return 'در حال بررسی هم‌زمان سفارش‌های انتخاب‌شده…';
+  if (checking === 'outcomes') return 'در حال بررسی نتیجهٔ امتیاز سفارش‌های انتخاب‌شده…';
   if (checking === 'page') {
-    const remaining = items.filter(({ statement }) => statement === 'loading').length;
+    const remaining = items.filter(({ evidence }) => evidence === 'loading').length;
     return `در حال بررسی صورت‌حساب‌ها… ${toPersianDigits(String(remaining))} صورت‌حساب باقی مانده است. با تغییر یا بارگیری دوبارهٔ صفحه، بررسی متوقف می‌شود.`;
   }
   const checked = items.filter(({ previous }) => previous !== null);
   if (!checked.length)
     return 'برای دیدن اصلاحات تازه، صورت‌حساب هر سفارش را با آخرین دریافت موفق آن مقایسه کنید.';
   const compared = checked.filter(
-    ({ statement }) => statement !== 'loading' && statement.kind === 'found',
+    ({ evidence }) => evidence !== 'loading' && evidence.kind === 'found',
   ).length;
+  if (checked.some(({ source }) => source === 'outcome'))
+    return `امتیازهای ${toPersianDigits(String(compared))} سفارش از ${toPersianDigits(String(checked.length))} سفارش بررسی‌شده با آخرین دریافت موفق مقایسه شد.`;
   return `از ${toPersianDigits(String(checked.length))} سفارش بررسی‌شده، ${toPersianDigits(String(compared))} صورت‌حساب با آخرین دریافت موفق مقایسه شد.`;
 }
 
@@ -134,6 +141,29 @@ function StatementPoints({
   );
 }
 
+function RowEvidence({ item }: { item: HistoryItem }): React.ReactNode {
+  const { evidence, previous, source } = item;
+  const outcome = source === 'outcome';
+  if (evidence === 'loading')
+    return outcome ? 'در حال دریافت نتیجهٔ امتیاز…' : 'در حال دریافت صورت‌حساب…';
+  if (evidence.kind === 'missing')
+    return outcome
+      ? 'نتیجهٔ آزمایشی این سفارش قابل تأیید نیست.'
+      : 'صورت‌حساب آزمایشی این سفارش پیدا نشد.';
+  if (evidence.kind !== 'found' && evidence.kind !== 'unposted')
+    return outcome
+      ? 'دریافت نتیجهٔ امتیاز انجام نشد. دوباره تلاش کنید.'
+      : 'دریافت صورت‌حساب انجام نشد.';
+  return (
+    <>
+      {'status' in evidence && <PurchaseOutcomeSummary result={evidence} />}
+      {evidence.kind === 'found' && (
+        <StatementPoints totals={evidence.totals} previous={previous} />
+      )}
+    </>
+  );
+}
+
 function HistoryRow({
   item,
   position,
@@ -151,13 +181,13 @@ function HistoryRow({
   lookup: LookupStatus | undefined;
   openAwards: () => void;
 }): React.JSX.Element {
-  const { statement, previous } = item;
+  const { evidence, source } = item;
   const labelId = useId();
   const row = ' برای سفارش ردیف ' + toPersianDigits(String(position));
   const awardsLabel =
     lookup === 'unavailable' ? 'تلاش دوباره برای جزئیات پاداش' : 'مشاهدهٔ جزئیات پاداش';
   const label =
-    statement !== 'loading' && statement.kind === 'unavailable'
+    source === 'statement' && evidence !== 'loading' && evidence.kind === 'unavailable'
       ? 'تلاش دوباره'
       : 'به‌روزرسانی صورت‌حساب';
   return (
@@ -177,15 +207,7 @@ function HistoryRow({
         </strong>
       </Label>
       <div role="status" aria-atomic="true">
-        {statement === 'loading' ? (
-          'در حال دریافت صورت‌حساب…'
-        ) : statement.kind === 'found' ? (
-          <StatementPoints totals={statement.totals} previous={previous} />
-        ) : statement.kind === 'missing' ? (
-          'صورت‌حساب آزمایشی این سفارش پیدا نشد.'
-        ) : (
-          'دریافت صورت‌حساب انجام نشد.'
-        )}
+        <RowEvidence item={item} />
       </div>
       <div className="flex flex-wrap gap-2">
         <Button
@@ -312,39 +334,49 @@ export function PurchaseHistory({
     active.current = operation;
     let items = page.items.map<HistoryItem>((item) => {
       if (!targets.includes(item)) return item;
-      const { statement, previous } = item;
+      const { evidence, previous } = item;
       return {
         ...item,
-        statement: 'loading',
-        previous:
-          statement !== 'loading' && statement.kind === 'found' ? statement.totals : previous,
+        source: checking === 'outcomes' ? 'outcome' : 'statement',
+        evidence: 'loading',
+        previous: evidence !== 'loading' && evidence.kind === 'found' ? evidence.totals : previous,
       };
     });
     // Keep progressive page checks, but submit the entire selection in one read.
-    const groups = checking === 'selection' ? [targets] : targets.map((item) => [item]);
+    const groups =
+      checking === 'selection' || checking === 'outcomes'
+        ? [targets]
+        : targets.map((item) => [item]);
     for (const group of groups) {
       setResult({ ...page, items, checking, lookup: null });
       const refs = group.map((item) => item.refreshRef);
-      const statement =
-        checking === 'selection'
-          ? await readRows(refs, submitPurchaseStatements)
-          : await readRows(refs, submitPurchaseStatementRefresh);
+      const response =
+        checking === 'outcomes'
+          ? await readRows(refs, submitPurchaseOutcomes)
+          : checking === 'selection'
+            ? await readRows(refs, submitPurchaseStatements)
+            : await readRows(refs, submitPurchaseStatementRefresh);
       if (active.current !== operation) return;
       if (
-        statement.kind === 'REFUSED' ||
-        statement.kind === 'forbidden' ||
-        statement.kind === 'invalid'
+        response.kind === 'REFUSED' ||
+        response.kind === 'forbidden' ||
+        response.kind === 'invalid'
       ) {
         active.current = null;
-        const reason = statement.kind === 'REFUSED' ? statement.reason : statement.kind;
+        const reason = response.kind === 'REFUSED' ? response.reason : response.kind;
         setResult({ kind: reason === 'invalid' ? 'stale' : reason });
         return;
       }
+      const results =
+        response.kind === 'batch'
+          ? 'outcomes' in response
+            ? response.outcomes
+            : response.statements
+          : group.map(() => response);
       items = items.map((item) => {
         const index = refs.indexOf(item.refreshRef);
         if (index < 0) return item;
-        const result = statement.kind === 'batch' ? statement.statements[index] : statement;
-        return { ...item, statement: result ?? { kind: 'unavailable' } };
+        return { ...item, evidence: results[index] ?? { kind: 'unavailable' } };
       });
     }
     active.current = null;
@@ -380,7 +412,8 @@ export function PurchaseHistory({
           items: response.items.map(({ suffix, refreshRef, ...totals }) => ({
             suffix,
             refreshRef,
-            statement: { kind: 'found', totals },
+            evidence: { kind: 'found', totals },
+            source: 'statement',
             previous: null,
             selected: false,
           })),
@@ -414,7 +447,8 @@ export function PurchaseHistory({
   const selected = page?.items.filter((item) => item.selected) ?? [];
   const failed =
     page?.items.filter(
-      ({ statement }) => statement !== 'loading' && statement.kind === 'unavailable',
+      ({ source, evidence }) =>
+        source === 'statement' && evidence !== 'loading' && evidence.kind === 'unavailable',
     ) ?? [];
   const selectionAction = selected.every((item) => failed.includes(item))
     ? 'تلاش دوباره برای'
@@ -494,6 +528,17 @@ export function PurchaseHistory({
                     ? `${selectionAction} ${toPersianDigits(String(selected.length))} سفارش انتخاب‌شده`
                     : 'بررسی دوبارهٔ صورت‌حساب‌های این صفحه'}
                 </Button>
+                {selected.length > 0 && (
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    className="min-h-11"
+                    disabled={!!page.checking}
+                    onClick={() => void recheck(selected, 'outcomes')}
+                  >
+                    بررسی نتیجهٔ امتیاز {toPersianDigits(String(selected.length))} سفارش انتخاب‌شده
+                  </Button>
+                )}
                 {selected.length > 0 ? (
                   <Button
                     type="button"

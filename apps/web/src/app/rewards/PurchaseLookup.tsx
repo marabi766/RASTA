@@ -145,16 +145,30 @@ export function PointTotals({
   );
 }
 
+export function PurchaseOutcomeSummary({
+  result,
+}: {
+  result: Extract<PurchaseLookupResult, { status: string }>;
+}): React.JSX.Element {
+  return (
+    <>
+      <p>{outcomeDescriptions[result.status]}</p>
+      {result.kind === 'found' && (
+        <p>تعداد پاداش‌های ثبت‌شده: {points(String(result.grantCount))}</p>
+      )}
+    </>
+  );
+}
+
 function PurchaseStatement({ intent, result, previous }: Statement): React.JSX.Element | null {
   if (result.kind === 'loading') return null;
   if ('status' in result)
     return (
       <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
         <h3 className="font-bold">نتیجهٔ آزمایشی این سفارش</h3>
-        <p>{outcomeDescriptions[result.status]}</p>
+        <PurchaseOutcomeSummary result={result} />
         {result.kind === 'found' && (
           <>
-            <p>تعداد پاداش‌های ثبت‌شده: {points(String(result.grantCount))}</p>
             <p className="text-sm">{fixtureNotice}</p>
             {previous && <p className="font-bold">{comparison(previous.totals, result.totals)}</p>}
             <PointTotals totals={result.totals} />

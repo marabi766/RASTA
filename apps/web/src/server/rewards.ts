@@ -1465,10 +1465,17 @@ export type PurchaseStatementResult =
       receiptHandle?: string;
     }
   | HistoryReadFailure;
-type PurchaseOutcomeResult =
+type PurchaseReadFailure = { kind: 'forbidden' | 'invalid' | 'unavailable' };
+type PurchaseOutcomeRow =
+  | { kind: 'missing' }
   | { kind: 'unposted'; status: 'NO_ELIGIBLE_RULE' | 'REVERSED_BEFORE_AWARD' }
-  | { kind: 'found'; status: 'POSTED' | 'COMPENSATED'; grantCount: number; totals: StatementTotals }
-  | HistoryReadFailure;
+  | {
+      kind: 'found';
+      status: 'POSTED' | 'COMPENSATED';
+      grantCount: number;
+      totals: StatementTotals;
+    };
+type PurchaseOutcomeResult = PurchaseOutcomeRow | PurchaseReadFailure;
 export type PurchaseLookupResult = PurchaseStatementResult | PurchaseOutcomeResult;
 export type PurchaseReceiptResult =
   { kind: 'confirmed'; receiptRef: string; recheckRef: string } | HistoryReadFailure;
@@ -2270,7 +2277,10 @@ export async function lookupPurchaseOutcome(
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
-  const outcome = reply.data.outcome;
+  return purchaseOutcomeRow(reply.data.outcome);
+}
+
+function purchaseOutcomeRow(outcome: z.infer<typeof purchaseOutcome> | null): PurchaseOutcomeRow {
   if (!outcome) return { kind: 'missing' };
   if ('addedPoints' in outcome) return { kind: 'unposted', status: outcome.status };
   // Receipt evidence stays private until the signed breakdown is independently matched.
@@ -2480,12 +2490,16 @@ export type PurchaseStatementsResult =
       kind: 'batch';
       statements: ({ kind: 'found'; totals: StatementTotals } | { kind: 'missing' })[];
     }
-  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+  | PurchaseReadFailure;
 
-export async function refreshHistoryStatements(
+export type PurchaseOutcomesResult =
+  { kind: 'batch'; outcomes: PurchaseOutcomeRow[] } | PurchaseReadFailure;
+
+async function readHistoryBatch<T extends { orderId: string }>(
   session: WebSession,
   form: FormData,
-): Promise<PurchaseStatementsResult> {
+  { path, item, fallback }: { path: string; item: z.ZodType<T>; fallback: string },
+): Promise<{ kind: 'batch'; items: T[] } | PurchaseReadFailure> {
   const actor = historyActor(session, form, 'refreshRef');
   if (!actor) return { kind: 'forbidden' };
   const references = form.getAll('refreshRef');
@@ -2506,26 +2520,55 @@ export async function refreshHistoryStatements(
 
   const reply = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/purchase/statements',
+    path,
     idempotency: 'NONE',
     body: { orderIds },
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
       // Check every association before stripping the private IDs for the browser.
       items: z
-        .array(z.strictObject({ orderId: purchaseOrderId, statement: statementTotals.nullable() }))
+        .array(item)
         .length(orderIds.length)
         .refine((items) => items.every((item, index) => item.orderId === orderIds[index])),
     }),
-    mapping: { paths: {}, fallback: 'دریافت صورت‌حساب‌های خرید انجام نشد.' },
+    mapping: { paths: {}, fallback },
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  return { kind: 'batch', items: reply.data.items };
+}
+
+export async function refreshHistoryStatements(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseStatementsResult> {
+  const result = await readHistoryBatch(session, form, {
+    path: '/v1/rewards/me/purchase/statements',
+    item: z.strictObject({ orderId: purchaseOrderId, statement: statementTotals.nullable() }),
+    fallback: 'دریافت صورت‌حساب‌های خرید انجام نشد.',
+  });
+  if (result.kind !== 'batch') return result;
   return {
     kind: 'batch',
-    statements: reply.data.items.map(({ statement }) =>
+    statements: result.items.map(({ statement }) =>
       statement ? { kind: 'found', totals: statement } : { kind: 'missing' },
     ),
+  };
+}
+
+export async function refreshHistoryOutcomes(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseOutcomesResult> {
+  const result = await readHistoryBatch(session, form, {
+    path: '/v1/rewards/me/purchase/outcomes/batch',
+    item: z.strictObject({ orderId: purchaseOrderId, outcome: purchaseOutcome.nullable() }),
+    fallback: 'دریافت نتیجهٔ امتیاز خریدها انجام نشد.',
+  });
+  if (result.kind !== 'batch') return result;
+  return {
+    kind: 'batch',
+    outcomes: result.items.map(({ outcome }) => purchaseOutcomeRow(outcome)),
   };
 }
 
