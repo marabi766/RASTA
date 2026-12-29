@@ -8,7 +8,12 @@ import { groupDigits, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { IssuanceHistory } from '@/server/rewards';
 import { Button } from '@/ui';
-import { type IssuanceOutcomesActionResult, submitIssuanceOutcomes } from './actions';
+import {
+  type IssuanceOutcomesActionResult,
+  type IssuanceStatementsActionResult,
+  submitIssuanceOutcomes,
+  submitIssuanceStatements,
+} from './actions';
 import { IssuancePoints } from './IssuancePoints';
 
 type Summary = IssuanceHistory['summary'];
@@ -19,9 +24,12 @@ type RefreshRow = Award & {
   recheckRef?: string;
   action: React.JSX.Element;
 };
+type BatchMode = 'outcomes' | 'statements';
+type BatchResult = IssuanceOutcomesActionResult | IssuanceStatementsActionResult;
 type Batch = {
   keys: string[];
-  result?: IssuanceOutcomesActionResult | { kind: 'loading' };
+  mode?: BatchMode;
+  result?: BatchResult | { kind: 'loading' };
 };
 type Snapshot = { summary: Summary; visible: ReadonlyMap<string, Award> };
 const RefreshAction = createContext<{
@@ -62,19 +70,29 @@ export function IssuanceSelection(): React.JSX.Element | null {
 }
 
 function BatchFeedback({
+  mode,
   result,
   targets,
 }: {
+  mode: Batch['mode'];
   result: Batch['result'];
   targets: readonly Award[];
 }): React.JSX.Element | null {
   if (!result) return null;
-  if (result.kind === 'loading') return <p role="status">در حال بررسی صدورهای انتخاب‌شده…</p>;
-  if (result.kind !== 'batch') {
+  const statements = mode === 'statements';
+  if (result.kind === 'loading')
+    return (
+      <p role="status">
+        {statements ? 'در حال دریافت صورت‌حساب‌ها…' : 'در حال بررسی صدورهای انتخاب‌شده…'}
+      </p>
+    );
+  if (result.kind !== 'batch' && result.kind !== 'statements') {
     const messages = {
       invalid: 'انتخاب معتبر نیست یا زمان بررسی گذشته است. سابقهٔ صدور را به‌روز کنید.',
       forbidden: 'دسترسی به سابقهٔ صدور تأیید نشد. صفحه را دوباره باز کنید.',
-      unavailable: 'نتیجهٔ بررسی گروهی تأیید نشد. دوباره تلاش کنید.',
+      unavailable: statements
+        ? 'صورت‌حساب صدورها تأیید نشد. دوباره تلاش کنید.'
+        : 'نتیجهٔ بررسی گروهی تأیید نشد. دوباره تلاش کنید.',
     };
     return (
       <p role="alert">
@@ -86,24 +104,39 @@ function BatchFeedback({
   }
   return (
     <div role="status" className="space-y-2">
-      <p>نتیجهٔ بررسی گروهی (شبیه‌سازی)؛ امتیازها قابل خرج یا تبدیل به اعتبار نیستند.</p>
+      {statements ? (
+        <p>
+          صورت‌حساب شبیه‌سازی‌شده فقط امتیاز ثبت‌شده و اصلاحات آن را نشان می‌دهد. واجد شرایط بودن
+          به‌تنهایی به معنای ثبت امتیاز نیست. امتیازها قابل خرج یا تبدیل به اعتبار نیستند.
+        </p>
+      ) : (
+        <p>نتیجهٔ بررسی گروهی (شبیه‌سازی)؛ امتیازها قابل خرج یا تبدیل به اعتبار نیستند.</p>
+      )}
       <p>برای مشاهدهٔ تغییرات در فهرست و جمع امتیازها، سابقهٔ صدور را به‌روز کنید.</p>
-      <ul aria-label="نتیجهٔ بررسی صدورهای انتخاب‌شده" className="divide-y divide-border">
+      <ul
+        aria-label={statements ? 'صورت‌حساب صدورهای انتخاب‌شده' : 'نتیجهٔ بررسی صدورهای انتخاب‌شده'}
+        className="divide-y divide-border"
+      >
         {targets.map(({ number, compensationPoints }, index) => {
-          const outcome = result.outcomes[index];
+          const outcome =
+            result.kind === 'statements' ? result.statements[index] : result.outcomes[index];
           return (
             <li key={number} className="space-y-2 py-3">
               <h4 className="font-medium">صدور {number}</h4>
               {!outcome ? (
-                <p>نتیجه‌ای برای این صدور در سابقهٔ شما پیدا نشد.</p>
-              ) : outcome.status === 'REVOKED_BEFORE_AWARD' ? (
+                <p>
+                  {statements
+                    ? 'صورت‌حساب این صدور در سابقهٔ شما پیدا نشد.'
+                    : 'نتیجه‌ای برای این صدور در سابقهٔ شما پیدا نشد.'}
+                </p>
+              ) : 'addedPoints' in outcome ? (
                 <p>این صدور پیش از ثبت امتیاز باطل شد و امتیازی اضافه نشد.</p>
               ) : (
                 <>
                   {outcome.compensationPoints !== String(compensationPoints) && (
                     <p>اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.</p>
                   )}
-                  <IssuancePoints values={outcome} />
+                  <IssuancePoints values={outcome} statement={statements} />
                 </>
               )}
             </li>
@@ -189,9 +222,10 @@ export function IssuanceRefresh({
   const retry =
     result?.kind === 'unavailable' ||
     (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
-  const blocked = pending || (!!result && result.kind !== 'batch' && !retry);
+  const blocked =
+    pending || (!!result && result.kind !== 'batch' && result.kind !== 'statements' && !retry);
 
-  async function checkSelected(): Promise<void> {
+  async function checkSelected(mode: BatchMode): Promise<void> {
     if (
       !selection ||
       blocked ||
@@ -204,19 +238,20 @@ export function IssuanceRefresh({
     form.set(CSRF_FIELD, selection.csrf);
     form.set(SUBMISSION_FIELD, selection.submission);
     for (const target of targets) form.append('recheckRef', target.recheckRef);
-    const request: Batch = { keys: batch.keys, result: { kind: 'loading' } };
+    const request: Batch = { keys: batch.keys, mode, result: { kind: 'loading' } };
     setBatch(request);
-    let response: IssuanceOutcomesActionResult;
+    let response: BatchResult;
     try {
-      response = await submitIssuanceOutcomes(form);
+      response =
+        mode === 'statements'
+          ? await submitIssuanceStatements(form)
+          : await submitIssuanceOutcomes(form);
     } catch (error) {
       unstable_rethrow(error);
       response = { kind: 'unavailable' };
     }
     // A refresh, navigation or session change invalidates an in-flight batch.
-    setBatch((current) =>
-      current === request ? { keys: request.keys, result: response } : current,
-    );
+    setBatch((current) => (current === request ? { ...request, result: response } : current));
   }
 
   const selectionControls =
@@ -235,13 +270,26 @@ export function IssuanceRefresh({
             type="button"
             className="min-h-11"
             disabled={blocked || !targets.length}
-            onClick={checkSelected}
+            onClick={() => checkSelected('outcomes')}
           >
-            {retry ? 'تلاش دوباره برای بررسی گروهی' : 'بررسی صدورهای انتخاب‌شده'}
+            {retry && batch.mode === 'outcomes'
+              ? 'تلاش دوباره برای بررسی گروهی'
+              : 'بررسی صدورهای انتخاب‌شده'}
+          </Button>
+          <Button
+            type="button"
+            tone="secondary"
+            className="min-h-11"
+            disabled={blocked || !targets.length}
+            onClick={() => checkSelected('statements')}
+          >
+            {retry && batch.mode === 'statements'
+              ? 'تلاش دوباره برای دریافت صورت‌حساب‌ها'
+              : 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده'}
           </Button>
           <span>{toPersianDigits(String(targets.length))} صدور انتخاب شده است.</span>
         </div>
-        <BatchFeedback result={result} targets={targets} />
+        <BatchFeedback mode={batch.mode} result={result} targets={targets} />
       </div>
     ) : null;
 

@@ -497,6 +497,14 @@ const issuanceSummary = z.strictObject({
     .regex(/^(0|-[1-9]\d*)$/, { abort: true }),
   remainingPoints: issuanceTotal,
 });
+// An individual statement can only reverse the full posting, after the cap.
+const issuanceStatement = issuanceSummary
+  .extend({ originalPoints: positiveIssuancePoints })
+  .refine(({ originalPoints, compensationPoints, remainingPoints }) =>
+    compensationPoints === '0'
+      ? remainingPoints === originalPoints
+      : compensationPoints === '-' + originalPoints && remainingPoints === '0',
+  );
 const issuanceRow = originalPosting
   .extend({
     compensationPoints: z.int().nonpositive(),
@@ -894,14 +902,10 @@ function openIssuanceTarget(
   );
 }
 
-export type IssuanceOutcomesResult =
-  | { kind: 'batch'; outcomes: z.infer<typeof issuanceOutcome>['outcome'][] }
-  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
-
-export async function refreshIssuanceOutcomes(
+function reviewedIssuances(
   session: WebSession,
   references: readonly unknown[],
-): Promise<IssuanceOutcomesResult> {
+): { issuanceIds: string[]; selections: IssuanceSelection[] } | { kind: 'forbidden' | 'invalid' } {
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
   if (!references.length || references.length > ISSUANCE_OUTCOME_LIMIT) return { kind: 'invalid' };
@@ -918,6 +922,66 @@ export async function refreshIssuanceOutcomes(
     issuanceIds.push(target.issuanceId);
     selections.push(target.selection);
   }
+  return { issuanceIds, selections };
+}
+
+export type IssuanceStatementsResult =
+  | { kind: 'statements'; statements: (z.infer<typeof issuanceStatement> | null)[] }
+  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+
+export async function refreshIssuanceStatements(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<IssuanceStatementsResult> {
+  const reviewed = reviewedIssuances(session, references);
+  if ('kind' in reviewed) return reviewed;
+  const { issuanceIds, selections } = reviewed;
+  // This POST is a private read. A null slot discloses no posting or reason.
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/statements',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { issuanceIds },
+    mapping: { paths: {}, fallback: 'دریافت صورت‌حساب صدور ممکن نشد.' },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      items: z
+        .array(
+          z.strictObject({
+            issuanceId: issuanceReference,
+            statement: issuanceStatement.nullable(),
+          }),
+        )
+        .length(issuanceIds.length)
+        .refine((items) =>
+          items.every(({ issuanceId, statement }, index) => {
+            const expected = selections[index];
+            if (!expected || issuanceId !== issuanceIds[index]) return false;
+            return (
+              !statement ||
+              (issuancePosting(issuanceId, statement.originalPoints) === expected.posting &&
+                (!expected.compensated || statement.compensationPoints !== '0'))
+            );
+          }),
+        ),
+    }),
+  });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'unavailable' };
+  return { kind: 'statements', statements: result.data.items.map(({ statement }) => statement) };
+}
+
+export type IssuanceOutcomesResult =
+  | { kind: 'batch'; outcomes: z.infer<typeof issuanceOutcome>['outcome'][] }
+  | { kind: 'forbidden' | 'invalid' | 'unavailable' };
+
+export async function refreshIssuanceOutcomes(
+  session: WebSession,
+  references: readonly unknown[],
+): Promise<IssuanceOutcomesResult> {
+  const reviewed = reviewedIssuances(session, references);
+  if ('kind' in reviewed) return reviewed;
+  const { issuanceIds, selections } = reviewed;
   // This owner read is ordered. Validate the entire reply before stripping
   // its identifiers. A posted award can be compensated, never un-compensated.
   const result = await writeThroughGateway(session, {

@@ -14,8 +14,10 @@ import {
   fixture,
   issuanceUrl,
   issued,
+  issuedStatement,
   member,
   mixed,
+  reversedStatement,
   revoked,
 } from '@/test/reward-issuance';
 import {
@@ -114,13 +116,40 @@ function issuanceRegion(): HTMLElement {
   return screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
 }
 
-describe('selected issuance outcomes', () => {
+describe('selected issuance reads', () => {
   const check = { name: 'بررسی صدورهای انتخاب‌شده' };
   const retry = { name: 'تلاش دوباره برای بررسی گروهی' };
   const results = { name: 'نتیجهٔ بررسی صدورهای انتخاب‌شده' };
   const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
   const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
   const reply = { source: 'FIXTURE', items: [first, second] };
+  const statements = { name: 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده' };
+  const statementList = { name: 'صورت‌حساب صدورهای انتخاب‌شده' };
+  const posted = { issuanceId: issued.issuanceId, statement: issuedStatement };
+  const offset = { issuanceId: revoked.issuanceId, statement: reversedStatement };
+  const reads = [
+    {
+      path: 'outcomes',
+      check,
+      retry,
+      results,
+      first,
+      second,
+      corrected: { ...first, outcome: issuedAfterCompensation },
+    },
+    {
+      path: 'statements',
+      check: statements,
+      retry: { name: 'تلاش دوباره برای دریافت صورت‌حساب‌ها' },
+      results: statementList,
+      first: posted,
+      second: offset,
+      corrected: {
+        ...posted,
+        statement: { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' },
+      },
+    },
+  ];
 
   function group(): ReturnType<typeof within> {
     return within(screen.getByRole('region', { name: 'بررسی گروهی صدورها' }));
@@ -130,26 +159,39 @@ describe('selected issuance outcomes', () => {
     return within(issuanceRegion()).getByRole('checkbox', { name: 'انتخاب صدور ' + number });
   }
 
-  it('reads mixed outcomes once as the owner in visible order, without disclosing identifiers', async () => {
+  it.each(reads)('reads owner $path once in visible order without leaking IDs', async (read) => {
+    const { path, check, results, first, second } = read;
     const session = member();
     render(await page(fixture, session, 200, 'all'));
     fireEvent.click(within(issuanceRegion()).getByText('جزئیات ۲ مورد صدور'));
     expect(group().getByRole('button', check)).toBeDisabled();
     fireEvent.click(choice('۲'));
     fireEvent.click(choice('۱'));
-    gateway.mockClear().mockResolvedValueOnce(json(reply));
+    gateway.mockClear().mockResolvedValueOnce(json({ source: 'FIXTURE', items: [first, second] }));
     fireEvent.click(group().getByRole('button', check));
     const list = await group().findByRole('list', results);
     const rows = within(list).getAllByRole('listitem');
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toHaveTextContent(/صدور ۱.*۱۵٬۰۰۰.*−۲٬۶۵۵.*۱۲٬۳۴۵/);
-    expect(rows[1]).toHaveTextContent(/صدور ۲.*۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+    if (path === 'statements') {
+      expect(list.closest('[dir="rtl"]')).not.toBeNull();
+      expect(rows[0]).toHaveTextContent(
+        /صدور ۱.*امتیاز ثبت‌شده پس از اعمال سقف.*۱۲٬۳۴۵.*اصلاح بابت ابطال.*۰.*امتیاز باقی‌مانده.*۱۲٬۳۴۵/,
+      );
+      expect(rows[1]).toHaveTextContent(/صدور ۲.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+      expect(list).not.toHaveTextContent(/۱۵٬۰۰۰|۲٬۶۵۵|۵٬۰۰۰|۲٬۹۹۹/);
+      expect(group().getByRole('status')).toHaveTextContent(
+        /واجد شرایط بودن به‌تنهایی به معنای ثبت امتیاز نیست/,
+      );
+    } else {
+      expect(rows[0]).toHaveTextContent(/صدور ۱.*۱۵٬۰۰۰.*−۲٬۶۵۵.*۱۲٬۳۴۵/);
+      expect(rows[1]).toHaveTextContent(/صدور ۲.*۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+    }
     expect(group().getByRole('status')).toHaveTextContent(
       /شبیه‌سازی.*قابل خرج یا تبدیل به اعتبار نیستند/,
     );
     expect(gateway).toHaveBeenCalledTimes(1);
     const [url, init] = gateway.mock.calls[0]!;
-    expect(String(url)).toBe(issuanceUrl + '/outcomes');
+    expect(String(url)).toBe(issuanceUrl + '/' + path);
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -190,7 +232,26 @@ describe('selected issuance outcomes', () => {
     expect(gateway).toHaveBeenCalledTimes(1);
   });
 
-  it('clears prior points on an outage and stops retries once the session is lost', async () => {
+  it('clears outcomes when switching to statements and discloses no points or cause for a private miss', async () => {
+    render(await page(mixed));
+    fireEvent.click(choice('۱'));
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json({ ...reply, items: [first] }))
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [{ ...posted, statement: null }] }));
+    fireEvent.click(group().getByRole('button', check));
+    await group().findByRole('list', results);
+    fireEvent.click(group().getByRole('button', statements));
+    expect(group().queryByRole('list', results)).toBeNull();
+    const list = await group().findByRole('list', statementList);
+    expect(list).toHaveTextContent('صورت‌حساب این صدور در سابقهٔ شما پیدا نشد.');
+    expect(list.querySelector('dl')).toBeNull();
+    expect(list).not.toHaveTextContent(/باطل|واجد شرایط|۱۲٬۳۴۵/);
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(reads)('$path clears points on outage and stops on session loss', async (read) => {
+    const { check, retry, results, first } = read;
     render(await page(mixed));
     fireEvent.click(choice('۱'));
     gateway.mockClear().mockResolvedValueOnce(json({ ...reply, items: [first] }));
@@ -217,16 +278,15 @@ describe('selected issuance outcomes', () => {
     expect(gateway).toHaveBeenCalledTimes(1);
   });
 
-  it('retries only the chosen visible row and marks a new compensation without rewriting the totals', async () => {
+  it.each(reads)('$path retries a selection without changing history totals', async (read) => {
+    const { path, check, retry, results, corrected } = read;
     render(await page(mixed));
     expect(within(issuanceRegion()).getAllByRole('checkbox')).toEqual([choice('۱'), choice('۳')]);
     fireEvent.click(choice('۱'));
     gateway
       .mockClear()
       .mockResolvedValueOnce(json({}, { status: 503 }))
-      .mockResolvedValueOnce(
-        json({ ...reply, items: [{ ...first, outcome: issuedAfterCompensation }] }),
-      );
+      .mockResolvedValueOnce(json({ ...reply, items: [corrected] }));
     fireEvent.click(group().getByRole('button', check));
     expect(choice('۱')).toBeDisabled();
     expect(group().getByRole('button', check)).toBeDisabled();
@@ -241,7 +301,7 @@ describe('selected issuance outcomes', () => {
     expect(issuanceRegion()).toHaveTextContent(/۱۴٬۵۰۰.*−۲٬۱۰۰.*۱۲٬۴۰۰/);
     expect(gateway.mock.calls.map(([url, init]) => [String(url), init.body])).toEqual(
       Array(2).fill([
-        issuanceUrl + '/outcomes',
+        issuanceUrl + '/' + path,
         JSON.stringify({ issuanceIds: [issued.issuanceId] }),
       ]),
     );
@@ -281,14 +341,15 @@ describe('selected issuance outcomes', () => {
     expect(gateway.mock.calls[0]![1].body).toBe(JSON.stringify({ issuanceIds }));
   });
 
-  it('drops the previous result on a fresh check and rejects an out-of-order reply in full', async () => {
+  it.each(reads)('$path clears prior results and rejects a reordered reply', async (read) => {
+    const { check, results, first, second } = read;
     render(await page(fixture, member(), 200, 'all'));
     fireEvent.click(within(issuanceRegion()).getByText('جزئیات ۲ مورد صدور'));
     fireEvent.click(choice('۱'));
     fireEvent.click(choice('۲'));
     gateway
       .mockClear()
-      .mockResolvedValueOnce(json(reply))
+      .mockResolvedValueOnce(json({ ...reply, items: [first, second] }))
       .mockResolvedValueOnce(json({ ...reply, items: [second, first] }));
     fireEvent.click(group().getByRole('button', check));
     await group().findByRole('list', results);
@@ -299,7 +360,8 @@ describe('selected issuance outcomes', () => {
     expect(gateway).toHaveBeenCalledTimes(2);
   });
 
-  it('ignores a late response from a previous read even if the same row is selected again', async () => {
+  it.each(reads)('$path ignores a late reply even after reselecting a row', async (read) => {
+    const { check, results, first } = read;
     const view = render(await page(mixed));
     let finish!: (value: Response) => void;
     const deferred = new Promise<Response>((resolve) => {

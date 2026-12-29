@@ -62,6 +62,7 @@ export function IssuancePoints(
   props:
     | {
         values: IssuanceBreakdown | IssuanceHistory['summary'] | IssuanceHistory['history'][number];
+        statement?: boolean;
       }
     | { originalPoints: number },
 ): React.JSX.Element {
@@ -91,7 +92,9 @@ export function IssuancePoints(
       )}
       <div>
         <dt className="text-sm text-content-muted">
-          {breakdown ? 'امتیاز ثبت‌شده پس از اعمال سقف' : 'امتیاز اولیه'}
+          {breakdown || ('values' in props && props.statement)
+            ? 'امتیاز ثبت‌شده پس از اعمال سقف'
+            : 'امتیاز اولیه'}
         </dt>
         <dd>{toPersianDigits(groupDigits(String(original)))}</dd>
       </div>
