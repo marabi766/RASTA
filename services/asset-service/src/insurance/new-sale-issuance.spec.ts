@@ -555,6 +555,119 @@ describe('isolated new-sale simulation', () => {
     }
   });
 
+  it('dispatches once on concurrent retry when the reviewed price returns and the other quote stays offline', async () => {
+    const offer = { ...offers.sampleA, premiumMinor: '9007199254740993' };
+    const sampleA = offlineAdapter('offline-a', offer);
+    const sampleB = offlineAdapter('offline-b', offers.sampleB);
+    const adapters = { sampleA, sampleB };
+    const attempts = attemptDelegate();
+    const claims = jest.spyOn(attempts, 'createMany');
+    const live = setup(undefined, undefined, adapters, attempts);
+    const record = jest.spyOn(live.insurance, 'recordPolicy');
+    const review = await runWithContext(actor, () =>
+      live.insurance.compareQuotes(command.assetId, undefined, undefined, true, true),
+    );
+    expect(review.offers).toEqual({ sampleA: offer, sampleB: offers.sampleB });
+    if (!review.saleBindings || review.offers.sampleA.status !== 'AVAILABLE') {
+      throw new Error('Missing bound local offer');
+    }
+    const reviewed = {
+      ...selection,
+      window: review.window,
+      offer: review.offers.sampleA,
+      adapterBinding: review.saleBindings.sampleA,
+    };
+    const input = { ...command, selection: reviewed };
+    const confirm = () =>
+      runWithContext(actor, () =>
+        live.insurance.simulateNewSale(input.assetId, input.idempotencyKey, reviewed),
+      );
+    sampleB.quote.mockRejectedValue(new Error('Pricing is offline'));
+    sampleA.quote.mockResolvedValueOnce({
+      window,
+      offer: { ...offer, premiumMinor: '9007199254740992' },
+    });
+    await expect(confirm()).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(claims).not.toHaveBeenCalled();
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+
+    const [receipt, duplicate] = await Promise.all([confirm(), confirm()]);
+    expect(receipt).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(duplicate).toEqual(receipt);
+    jest.setSystemTime(new Date(window.validFrom));
+    sampleA.quote.mockRejectedValue(new Error('Pricing is offline'));
+    const cold = setup(undefined, undefined, adapters, attempts);
+    const replayRecord = jest.spyOn(cold.insurance, 'recordPolicy');
+    await expect(cold.issue(input, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+    // The local adapter binding is user-specific and checked before any receipt read.
+    await expect(cold.issue(input, { userId: 'USR-OTHER' })).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    await expect(cold.issue(input)).resolves.toEqual(receipt);
+    await expect(cold.status(input)).resolves.toEqual(receipt);
+    await expect(
+      runWithContext(actor, () => cold.insurance.recoverNewSale(input.assetId)),
+    ).resolves.toEqual({
+      ...receipt,
+      status: 'RECOVERED',
+      ownershipBinding: review.ownershipBinding,
+      selection: input.selection,
+    });
+    for (const local of [sampleA, sampleB]) {
+      expect(local.quote).toHaveBeenCalledTimes(4);
+      expect(local.lookup).not.toHaveBeenCalled();
+    }
+    // The same price in the new UTC window cannot authorize an expired review.
+    sampleA.quote.mockResolvedValue({ window: fixtureSaleWindow(new Date()), offer });
+    await expect(cold.issue({ ...input, idempotencyKey: 'expired-key' })).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    expect(replayRecord).not.toHaveBeenCalled();
+    expect(live.simulate).not.toHaveBeenCalled();
+    expect(cold.simulate).not.toHaveBeenCalled();
+  });
+
+  it('seals a changed deductible after claim even when the unselected quote drops out', async () => {
+    const { issue, status, insurance, input, store, adapters, simulate } = await pairedSale();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const claim = store.claim.bind(store);
+    const claims = jest.spyOn(store, 'claim').mockImplementationOnce(async (request, at) => {
+      const token = await claim(request, at);
+      adapters.sampleB.quote.mockRejectedValueOnce(new Error('Pricing is offline'));
+      adapters.sampleA.quote.mockResolvedValueOnce({
+        window,
+        offer: { ...offers.sampleA, deductibleMinor: '2000001' },
+      });
+      return token;
+    });
+    await expect(issue(input)).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(issue(input)).resolves.toEqual(unverified);
+    await expect(status(input)).resolves.toEqual(unverified);
+    await expect(
+      runWithContext(actor, () => insurance.recoverNewSale(input.assetId)),
+    ).resolves.toEqual(unverified);
+    expect(claims).toHaveBeenCalledTimes(1);
+    for (const local of [adapters.sampleA, adapters.sampleB]) {
+      expect(local.simulate).not.toHaveBeenCalled();
+      expect(local.lookup).not.toHaveBeenCalled();
+    }
+    expect(simulate).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
   it('requires the selected quote before claiming and again before dispatch', async () => {
     const { issue, status, input, store, adapters, compare, simulate } = await pairedSale();
     const claim = store.claim.bind(store);

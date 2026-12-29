@@ -21,6 +21,7 @@ import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
   NewSaleIssuanceAdapter,
+  type FixtureDispatchScenario,
 } from '../src/insurance/new-sale-issuance';
 import {
   fixtureOffers,
@@ -306,43 +307,160 @@ describe('durable fixture issuance', () => {
     }
   });
 
+  async function reviewLocalSale(scenario: FixtureDispatchScenario) {
+    const seed = await seedSale();
+    freezeReviewDate();
+    const acknowledgements = new InMemoryFixtureAcknowledgements();
+    const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
+    const offer = {
+      ...fixtureOffers.sampleB,
+      premiumMinor: '9007199254740993',
+      deductibleMinor: '3456789',
+    };
+    const adapter = (adapterId: string) => ({
+      adapterId,
+      quote: jest.fn(async () => ({ window: comparison.window, offer })),
+      simulate: jest.fn(provider.simulate.bind(provider)),
+      lookup: jest.fn(provider.lookup.bind(provider)),
+    });
+    const quotes = { sampleA: adapter('offline-a'), sampleB: adapter('offline-b') };
+    const live = saleServices(first, undefined, quotes).service;
+    const { window, offers, ownershipBinding, saleBindings } = await asActor(seed.actor, () =>
+      live.compareQuotes(seed.assetId, undefined, undefined, true, true),
+    );
+    if (!saleBindings || !ownershipBinding || offers.sampleB.status !== 'AVAILABLE') {
+      throw new Error('Missing bound local offer');
+    }
+    // Both quotes start at the same price. Only the reviewed adapter may receive the sale.
+    expect(offers.sampleA).toEqual(offer);
+    expect(offers.sampleB).toEqual(offer);
+    const reviewed = {
+      kind: 'REVIEWED',
+      sample: 'sampleB',
+      window,
+      offer: offers.sampleB,
+      adapterBinding: saleBindings.sampleB,
+    } as const;
+    return { seed, live, quotes, accepted, reviewed, ownershipBinding };
+  }
+
+  it('replays only the authorized local sale when the unselected quote fails during repricing', async () => {
+    const { seed, live, quotes, accepted, reviewed, ownershipBinding } =
+      await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, org, where, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    sampleA.quote.mockClear().mockRejectedValue(new Error('Pricing is offline'));
+    sampleB.quote.mockClear();
+    const key = randomUUID();
+    const result = await asActor(actor, () => live.simulateNewSale(assetId, key, reviewed));
+    const requestHash = hashRequest({
+      scope: hashRequest({ ...where, key }),
+      userId: actor.userId,
+      assetId,
+      selection: reviewed,
+      ownershipBinding,
+    });
+    expect(sampleA.quote).toHaveBeenCalledTimes(2);
+    expect(sampleB.quote).toHaveBeenCalledTimes(2);
+    expect(accepted).toHaveBeenCalledTimes(1);
+    const [{ reference }] = accepted.mock.calls[0]!;
+    const receipt = { status: 'SIMULATED', reference: 'SIM-' + reference };
+    expect(result).toEqual(receipt);
+
+    jest.setSystemTime(new Date(reviewed.window.validFrom));
+    sampleB.quote.mockRejectedValue(new Error('Pricing is offline'));
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const replay = () => replica.simulateNewSale(assetId, key, reviewed);
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, replay)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, organizationId: org.b }, replay)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor(actor, replay)).resolves.toEqual(result);
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
+    ).resolves.toEqual(result);
+    await expect(asActor(actor, () => replica.recoverNewSale(assetId))).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: receipt.reference,
+      selection: reviewed,
+      ownershipBinding,
+    });
+    expect(sampleB.simulate.mock.calls).toEqual([[requestHash]]);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    for (const local of [sampleA, sampleB]) {
+      expect(local.quote).toHaveBeenCalledTimes(2);
+      expect(local.lookup).not.toHaveBeenCalled();
+    }
+    const attempts = await asActor(actor, () =>
+      restarted.client.idempotencyKey.findMany({ where }),
+    );
+    expect(attempts).toMatchObject([{ requestHash, state: 'COMPLETED', responseBody: result }]);
+    expectNotDisclosed(attempts, [
+      reviewed.offer.premiumMinor,
+      reviewed.offer.deductibleMinor,
+      reviewed.adapterBinding,
+    ]);
+    await expectNoPolicyEffects();
+  });
+
+  it('blocks changed selected terms on either side of the claim while the other quote is offline', async () => {
+    const { seed, live, quotes, accepted, reviewed } = await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, where, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    const { window, offer } = reviewed;
+    const key = randomUUID();
+    const confirm = () => asActor(actor, () => live.simulateNewSale(assetId, key, reviewed));
+    const changed = { status: 422, code: 'BUSINESS_RULE_VIOLATION' };
+    sampleA.quote.mockRejectedValue(new Error('Pricing is offline'));
+    // These premiums differ by one rial but collapse to the same JavaScript Number.
+    sampleB.quote.mockResolvedValueOnce({
+      window,
+      offer: { ...offer, premiumMinor: '9007199254740992' },
+    });
+    await expect(confirm()).rejects.toMatchObject(changed);
+    await expect(asActor(actor, () => first.client.idempotencyKey.count({ where }))).resolves.toBe(
+      0,
+    );
+
+    sampleB.quote
+      .mockResolvedValueOnce({ window, offer })
+      .mockResolvedValueOnce({ window, offer: { ...offer, deductibleMinor: '3456790' } });
+    await expect(confirm()).rejects.toMatchObject(changed);
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed)),
+    ).resolves.toEqual(unverified);
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
+    ).resolves.toEqual(unverified);
+    await expect(asActor(actor, () => replica.recoverNewSale(assetId))).resolves.toEqual(
+      unverified,
+    );
+    const attempts = await asActor(actor, () =>
+      restarted.client.idempotencyKey.findMany({ where }),
+    );
+    expect(attempts).toMatchObject([{ state: 'COMPLETED', responseBody: unverified }]);
+    expect(accepted).not.toHaveBeenCalled();
+    for (const local of [sampleA, sampleB]) {
+      expect(local.simulate).not.toHaveBeenCalled();
+      expect(local.lookup).not.toHaveBeenCalled();
+    }
+    await expectNoPolicyEffects();
+  });
+
   it.each([1, 2])(
     'recovers only a unique accepted local quote after reply loss and expiry (%i attempts)',
     async (attemptCount) => {
-      const { actor, where, assetId, expectNoPolicyEffects } = await seedSale();
-      freezeReviewDate();
-      const acknowledgements = new InMemoryFixtureAcknowledgements();
-      const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
-      const provider = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
-      const offer = {
-        ...fixtureOffers.sampleB,
-        premiumMinor: '9007199254740993',
-        deductibleMinor: '3456789',
-      };
-      const adapter = (adapterId: string) => ({
-        adapterId,
-        quote: jest.fn(async () => ({ window: comparison.window, offer })),
-        simulate: jest.fn(provider.simulate.bind(provider)),
-        lookup: jest.fn(provider.lookup.bind(provider)),
-      });
-      const sampleA = adapter('offline-a');
-      const sampleB = adapter('offline-b');
-      const quotes = { sampleA, sampleB };
-      const live = saleServices(first, undefined, quotes).service;
-      const { window, offers, ownershipBinding, saleBindings } = await asActor(actor, () =>
-        live.compareQuotes(assetId, undefined, undefined, true, true),
+      const { seed, live, quotes, accepted, reviewed, ownershipBinding } = await reviewLocalSale(
+        'LOSE_REPLY_AFTER_ACCEPTANCE',
       );
-      if (!saleBindings || !ownershipBinding || offers.sampleB.status !== 'AVAILABLE') {
-        throw new Error('Missing bound local offer');
-      }
-      expect(offers.sampleB).toEqual(offer);
-      const reviewed = {
-        kind: 'REVIEWED',
-        sample: 'sampleB',
-        window,
-        offer: offers.sampleB,
-        adapterBinding: saleBindings.sampleB,
-      } as const;
+      const { actor, where, assetId, expectNoPolicyEffects } = seed;
+      const { sampleA, sampleB } = quotes;
+      const { window, offer } = reviewed;
       const uncertain = { status: 'UNVERIFIED' };
       for (let attempt = 0; attempt < attemptCount; attempt++) {
         await expect(
