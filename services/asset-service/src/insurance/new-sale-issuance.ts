@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { assetIdSchema, ERROR_CODES } from '@rasta/contracts';
@@ -326,6 +326,64 @@ function newSaleHash(
   return hashRequest({ scope, userId, assetId, selection, ownershipBinding });
 }
 
+// Only the two rial amounts vary outside the closed set of review candidates.
+// Keep them opaque in the claim and bind them to the live ownership context
+// and this exact request. Access checks and the full review hash still apply.
+const ivBytes = 12;
+const amountBytes = 8; // Each validated amount has at most 19 decimal digits.
+const authTagBytes = 16;
+const keyBytes = 32;
+const offerCipher = 'aes-256-gcm';
+const offerContext = 'rasta:insurance-new-sale-offer:v3';
+
+function offerKey(ownershipBinding: string, requestHash: string): Buffer {
+  return Buffer.from(hkdfSync('sha256', ownershipBinding, requestHash, offerContext, keyBytes));
+}
+
+function protectOffer(
+  offer: NewSaleSelection['offer'],
+  ownershipBinding: string,
+  requestHash: string,
+): string {
+  const iv = randomBytes(ivBytes);
+  const cipher = createCipheriv(offerCipher, offerKey(ownershipBinding, requestHash), iv);
+  const amounts = Buffer.alloc(2 * amountBytes);
+  amounts.writeBigUInt64BE(BigInt(offer.premiumMinor));
+  amounts.writeBigUInt64BE(BigInt(offer.deductibleMinor), amountBytes);
+  return Buffer.concat([iv, cipher.update(amounts), cipher.final(), cipher.getAuthTag()]).toString(
+    'base64url',
+  );
+}
+
+function restoreOffer(
+  encoded: string,
+  ownershipBinding: string,
+  requestHash: string,
+): NewSaleSelection['offer'] | undefined {
+  try {
+    const bytes = Buffer.from(encoded, 'base64url');
+    if (bytes.toString('base64url') !== encoded) return undefined;
+    const decipher = createDecipheriv(
+      offerCipher,
+      offerKey(ownershipBinding, requestHash),
+      bytes.subarray(0, ivBytes),
+    );
+    decipher.setAuthTag(bytes.subarray(-authTagBytes));
+    const amounts = Buffer.concat([
+      decipher.update(bytes.subarray(ivBytes, -authTagBytes)),
+      decipher.final(),
+    ]);
+    return newSaleSelectionSchema.shape.offer.safeParse({
+      status: 'AVAILABLE',
+      currency: 'IRR',
+      premiumMinor: amounts.readBigUInt64BE().toString(),
+      deductibleMinor: amounts.readBigUInt64BE(amountBytes).toString(),
+    }).data;
+  } catch {
+    return undefined;
+  }
+}
+
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
 > {
@@ -337,14 +395,17 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       throw RastaError.notFound('Asset', assetId);
     }
 
-    // The durable claim predates dispatch. Rebuild only the closed fixture
-    // terms for that UTC day. The stored hash, never today's policies, identifies
-    // whether the original review included an overlap disclosure.
+    // The claim predates dispatch. Only older or fixed fixture claims can
+    // omit the price. Match the original UTC day, adapter and overlap by hash.
     const match = () =>
       this.attempts.uniqueRecovery<NewSaleSelection>({
         kind: 'newSale',
         tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
-        matches: ({ key, requestHash, createdAt }) => {
+        matches: ({ key, requestHash, createdAt }, protectedOffer) => {
+          const offer = protectedOffer
+            ? restoreOffer(protectedOffer, ownershipBinding, requestHash)
+            : undefined;
+          if (protectedOffer && !offer) return [];
           const window = fixtureSaleWindow(createdAt);
           return (['sampleA', 'sampleB'] as const)
             .flatMap((sample): NewSaleSelection[] => {
@@ -352,7 +413,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
                 kind: 'REVIEWED',
                 sample,
                 window,
-                offer: fixtureOffers[sample],
+                offer: offer ?? fixtureOffers[sample],
               };
               const bound = { ...selection, adapterBinding: saleBindings[sample] };
               // Older fixture receipts have no adapter binding. Their complete
@@ -450,12 +511,19 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       this.assertFresh(comparison, selection);
     };
 
+    const requestHash = newSaleHash(scope, userId, assetId, selection, ownershipBinding);
+    const storeOffer =
+      provider !== undefined ||
+      hashRequest(selection.offer) !== hashRequest(fixtureOffers[selection.sample]);
     return {
       ...(provider && { provider }),
       // Reconciliation checks the original adapter and owner even when current prices change.
       request: {
         key: scope,
-        requestHash: newSaleHash(scope, userId, assetId, selection, ownershipBinding),
+        requestHash,
+        ...(storeOffer && {
+          protectOffer: () => protectOffer(selection.offer, ownershipBinding, requestHash),
+        }),
         recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
         recheckNewSale: recheckReceipt,
         ...(legacy && { unboundFixture: true }),

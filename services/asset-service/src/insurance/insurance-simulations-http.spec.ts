@@ -1657,7 +1657,7 @@ describe('POST insurance-simulations', () => {
     const token = 'sample-credential';
     const outage = 'private sibling outage';
     const caller = () => post().set('Authorization', `Bearer ${token}`);
-    const reply = async (binding: string) => ({
+    const reply = async (binding: string): Promise<unknown> => ({
       source: 'FIXTURE',
       binding,
       reference: randomUUID(),
@@ -1848,6 +1848,100 @@ describe('POST insurance-simulations', () => {
           .expect(409);
         expectRevalidation(sale, rejected.body, changed.premiumMinor, changed.deductibleMinor);
         expect(selected.simulate).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['timed out', 'interrupted', 'ambiguous'])(
+      'recovers only a unique accepted adapter price after UTC rollover without repricing (%s)',
+      async (completion) => {
+        const { body, selected, sibling } = await reviewSale('sampleB', false);
+        const shared = new InMemoryFixtureAcknowledgements();
+        const accepted = jest.spyOn(shared, 'recordIfAbsent');
+        const provider = new FixtureNewSaleProvider(shared, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+        selected.simulate.mockImplementation(provider.simulate.bind(provider));
+        selected.lookup.mockImplementation(provider.lookup.bind(provider));
+        const uncertain = { status: 'UNVERIFIED' };
+        if (completion === 'interrupted') {
+          jest.mocked(attempts.updateMany).mockRejectedValueOnce(new Error('Lost completion'));
+          await caller().send(body).expect(500);
+        } else {
+          await caller().send(body).expect(200, uncertain);
+        }
+        if (completion === 'ambiguous') {
+          await caller().set('Idempotency-Key', randomUUID()).send(body).expect(200, uncertain);
+        }
+        expect(accepted).toHaveBeenCalledTimes(completion === 'ambiguous' ? 2 : 1);
+        const [{ reference }] = accepted.mock.calls[0]!;
+        for (const adapter of [selected, sibling]) {
+          adapter.quote.mockClear().mockRejectedValue(new Error(outage));
+        }
+        jest.setSystemTime(new Date(window.validFrom));
+        salePolicies = [];
+        await restart(
+          service(enabled, undefined, { quotes: { sampleA: sibling, sampleB: selected } }),
+        );
+        const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+        if (completion === 'ambiguous') {
+          await caller().send(recovery).expect(200, uncertain);
+          expect(selected.lookup).not.toHaveBeenCalled();
+          expect(selected.simulate).toHaveBeenCalledTimes(2);
+          expect(sibling.lookup).not.toHaveBeenCalled();
+          expect(sibling.simulate).not.toHaveBeenCalled();
+          expect(selected.quote).not.toHaveBeenCalled();
+          expect(sibling.quote).not.toHaveBeenCalled();
+          return;
+        }
+        await caller().set('test-user', 'another').send(recovery).expect(200, uncertain);
+        await caller().set('test-org', 'org-b').send(recovery).expect(404);
+        const [claim] = await attempts.findMany({
+          where: { organizationId: 'org-a', endpoint: 'insurance:new-sale:fixture:v1' },
+          take: 1,
+        });
+        const parts = claim!.claimToken.split('.');
+        expect(parts[0]).toBe('v3');
+        parts[2] = (parts[2]!.startsWith('A') ? 'B' : 'A') + parts[2]!.slice(1);
+        jest
+          .mocked(attempts.findMany)
+          .mockResolvedValueOnce([{ ...claim!, claimToken: parts.join('.') }]);
+        await caller().send(recovery).expect(200, uncertain);
+        expect(selected.lookup).not.toHaveBeenCalled();
+
+        const { adapterBinding, coverageOverlap, ...selection } = body.selection;
+        expect(coverageOverlap).toBe(true);
+        const recover = () =>
+          caller().set('Idempotency-Key', randomUUID()).send(recovery).expect(200);
+        for (const response of [await recover(), await recover()]) {
+          expect(response.body).toMatchObject({
+            status: 'RECOVERED',
+            reference: 'SIM-' + reference,
+            saleAdapterProof: expect.any(String),
+            receiptProof: expect.any(String),
+          });
+          expect(response.body.selection).toEqual(selection);
+          expectNotDisclosed(response.body, [adapterBinding, selected.adapterId, outage]);
+        }
+        expect(selected.lookup.mock.calls).toEqual(selected.simulate.mock.calls);
+        expect(selected.simulate).toHaveBeenCalledTimes(1);
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+        expect(sibling.lookup).not.toHaveBeenCalled();
+        expect(sibling.simulate).not.toHaveBeenCalled();
+        expect(selected.quote).not.toHaveBeenCalled();
+        expect(sibling.quote).not.toHaveBeenCalled();
+        expectNotDisclosed(
+          [
+            audit.mock.calls,
+            jest.mocked(attempts.createMany).mock.calls,
+            jest.mocked(attempts.updateMany).mock.calls,
+          ],
+          [
+            token,
+            key,
+            adapterBinding,
+            selected.adapterId,
+            first.premiumMinor,
+            first.deductibleMinor,
+          ],
+        );
       },
     );
 
