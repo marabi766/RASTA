@@ -3411,6 +3411,8 @@ const load = createRequire(process.argv[1]);
 const api = load('../services/economic-service/dist/reward/fixture-store.js');
 const { PurchasePostingFixtureStore, PurchasePostingSimulation } =
   load('../services/economic-service/dist/reward/purchase-posting-simulation.js');
+const { IssuancePostingFixtureStore, IssuancePostingSimulation } =
+  load('../services/economic-service/dist/reward/issuance-posting-simulation.js');
 const { getContext } = load('../packages/nest-common/dist/index.js');
 const { openPendingFixtureStore, pendingFixtureFile } = api;
 const fault = process.env.JOURNAL_TEST_FAULT;
@@ -3512,6 +3514,92 @@ PurchasePostingFixtureStore.restoreTenant = function (db, scope, saved) {
   }
   return result;
 };
+const issuances = new Map();
+const issuance = IssuancePostingSimulation.prototype;
+const revoke = issuance.deliverRevocation;
+issuance.deliverRevocation = async function (event, at) {
+  const result = await revoke.call(this, event, at);
+  const id = event.organizationId;
+  if (!reopened) {
+    assert.equal(result.status, 'SIMULATED');
+    assert.equal(issuances.has(id), false);
+    issuances.set(id, {
+      original: this, event: structuredClone(event), points: -result.addedPoints,
+      statements: [], replays: 0,
+    });
+  } else if (getContext().organizationId !== id) {
+    if (fault === 'foreign revocation') {
+      injected = true;
+      return { status: 'REPLAY', addedPoints: 0 };
+    }
+  } else {
+    const entry = issuances.get(id);
+    assert.notEqual(this, entry.original);
+    assert.deepEqual(event, entry.event);
+    entry.replays++;
+    if (fault === 'duplicate revocation') {
+      injected = true;
+      return { status: 'SIMULATED', addedPoints: -entry.points };
+    }
+    if (!fault) assert.deepEqual(result, { status: 'REPLAY', addedPoints: 0 });
+  }
+  return result;
+};
+const issuanceStatement = issuance.myStatement;
+issuance.myStatement = function (id) {
+  const statement = issuanceStatement.call(this, id);
+  const { organizationId, userId } = getContext();
+  const entry = issuances.get(organizationId);
+  if (reopened && statement) {
+    entry.statements.push([entry.replays, structuredClone(statement)]);
+    if (entry.replays && fault === 'changed issuance balance') {
+      injected = true;
+      return { ...statement, remainingPoints: '1' };
+    }
+  } else if (reopened && fault === (userId === 'USR-TEST-OWNER' ?
+      'foreign issuance statement' : 'peer issuance statement')) {
+    injected = true;
+    return { private: 'other beneficiary' };
+  }
+  return statement;
+};
+const issuanceCheckpoint = issuance.checkpointTenant;
+issuance.checkpointTenant = function (scope, province) {
+  const checkpoint = issuanceCheckpoint.call(this, scope, province);
+  if (fault === 'changed issuance after replay' && issuances.get(scope.organizationId)?.replays) {
+    injected = true;
+    checkpoint.awards[0].evidence.offsets[0].revokedAt = '2026-04-01T00:00:01.000Z';
+  }
+  return checkpoint;
+};
+const restoreIssuance = IssuancePostingFixtureStore.restore;
+IssuancePostingFixtureStore.restore = function (owner, scope, saved, at) {
+  const tenant = saved.organizationId;
+  const { original, offsets: [offset] } = saved.awards[0].evidence;
+  const entry = issuances.get(tenant);
+  let invalid;
+  if (scope.organizationId !== getContext().organizationId) invalid = 'spoofed issuance scope';
+  else if (scope.organizationId !== tenant) invalid = 'foreign issuance restore';
+  else if (offset.organizationId !== tenant) invalid = 'mixed issuance tenant';
+  else if (offset.points !== -original.frozenPoints) invalid = 'accepted damaged issuance offset';
+  if (!invalid && fault === 'unconfirmed revocation') {
+    owner = { ...owner, async readIssuance() { injected = true; return null; } };
+  }
+  const result = restoreIssuance.call(this, owner, scope, saved, at);
+  if (invalid) {
+    assert.equal(result, null);
+    if (fault === invalid) {
+      injected = true;
+      return {};
+    }
+  } else {
+    assert.deepEqual(saved, entry.persisted);
+    assert.equal(original.frozenPoints, entry.points);
+    assert.equal(saved.awards[0].evidence.offsets.length, 1);
+    entry.restored = Boolean(result);
+  }
+  return result;
+};
 api.openPendingFixtureStore = (dir) => {
   const store = openPendingFixtureStore(dir);
   if (!directory) {
@@ -3520,6 +3608,24 @@ api.openPendingFixtureStore = (dir) => {
   }
   if (!removed || directory !== dir || !existsSync(join(dir, pendingFixtureFile))) throw Error();
   reopened = true;
+  const readIssuances = id => {
+    const value = store.readIssuances(id);
+    if (id !== getContext().organizationId) {
+      if (fault === 'issuance tenant leak') {
+        injected = true;
+        return 'private award';
+      }
+      return value;
+    }
+    const saved = JSON.parse(value);
+    issuances.get(id).persisted = saved;
+    if (id === 'ORG-DRILL-B' && fault === 'damaged second issuance') {
+      injected = true;
+      saved.awards[0].evidence.original.frozenPoints++;
+      return JSON.stringify(saved);
+    }
+    return value;
+  };
   const faults = {
     'lost purchase': { readPurchases: () => undefined },
     'wrong issuance': { readIssuances: () => 'private award' },
@@ -3531,9 +3637,9 @@ api.openPendingFixtureStore = (dir) => {
     'foreign claim': { create: () => true },
     'foreign acknowledgement': { remove: () => true },
   };
-  if (!Object.hasOwn(faults, fault)) return store;
+  if (!Object.hasOwn(faults, fault)) return { ...store, readIssuances };
   injected = true;
-  return { ...store, ...faults[fault] };
+  return { ...store, readIssuances, ...faults[fault] };
 };
 const unlink = files.unlink;
 files.unlink = async (path) => {
@@ -3575,6 +3681,14 @@ process.on('exit', () => {
       assert.deepEqual(statements, [[0, expected], [1, expected]]);
       assert.equal(replays, 1);
       assert.equal(rejectedDamage, true);
+    }
+    assert.equal(issuances.size, 2);
+    for (const [id, credit] of [['ORG-DRILL-A', '13'], ['ORG-DRILL-B', '17']]) {
+      const { statements, replays, restored } = issuances.get(id);
+      const expected = { originalPoints: credit, compensationPoints: '-' + credit, remainingPoints: '0' };
+      assert.equal(restored, true);
+      assert.deepEqual(statements, [[0, expected], [1, expected]]);
+      assert.equal(replays, 1);
     }
   }
 });
@@ -3649,6 +3763,19 @@ for (const fault of [
   'reappearing delivery',
   'lost purchase',
   'wrong issuance',
+  'damaged second issuance',
+  'issuance tenant leak',
+  'spoofed issuance scope',
+  'foreign issuance restore',
+  'mixed issuance tenant',
+  'accepted damaged issuance offset',
+  'peer issuance statement',
+  'foreign issuance statement',
+  'foreign revocation',
+  'unconfirmed revocation',
+  'duplicate revocation',
+  'changed issuance after replay',
+  'changed issuance balance',
   'tenant leak',
   'foreign claim',
   'foreign acknowledgement',
