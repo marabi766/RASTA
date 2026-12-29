@@ -29,6 +29,7 @@ import {
   ORDER_COMPLETED_RULE,
   ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CONFIRMED_SUPPLIER_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
@@ -147,6 +148,7 @@ const RULES = [
   ORDER_COMPLETED_RULE,
   ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CONFIRMED_SUPPLIER_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
@@ -233,6 +235,7 @@ describe('rule catalogue', () => {
   it.each([
     ORDER_CANCELLED_SUPPLIER_RULE,
     ORDER_COMPLETED_SUPPLIER_RULE,
+    ORDER_CONFIRMED_SUPPLIER_RULE,
     ORDER_CREATED_SUPPLIER_RULE,
     ORDER_DISPUTED_SUPPLIER_RULE,
     ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
@@ -306,6 +309,7 @@ describe('rule catalogue', () => {
   });
 
   describe.each([
+    ORDER_CONFIRMED_RULE,
     RETURN_REQUESTED_RULE,
     RETURN_CANCELLED_RULE,
     RETURN_AUTHORIZED_RULE,
@@ -331,6 +335,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    ORDER_CONFIRMED_RULE,
     RETURN_REQUESTED_RULE,
     RETURN_AUTHORIZED_RULE,
     RETURN_REJECTED_RULE,
@@ -709,6 +714,9 @@ describe('rule catalogue', () => {
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_FUNDS_HELD_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(ORDER_CONFIRMED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_FAILED_SUPPLIER_RULE.ruleKey)).toBe(

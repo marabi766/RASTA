@@ -50,6 +50,7 @@ import {
   ORDER_COMPLETED_RULE,
   ORDER_COMPLETED_SUPPLIER_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CONFIRMED_SUPPLIER_RULE,
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
@@ -1217,22 +1218,24 @@ describe('DispatcherConsumer.handle', () => {
       const placed = orderCreated(buyer, supplier);
       const orderId = placed.aggregateId;
       const payload = { ...placed.payload, quotationAmount: '123456789', note: 'PRIVATE-NOTE' };
-      await runWithContext(marketplaceContext, () =>
-        consumer.handle({ ...placed, payload }, marketplace),
-      );
-      await consumer.handle(
-        {
-          ...confirmation,
-          aggregateId: orderId,
-          streamKey: orderId,
-          streamSeq: 2,
-          payload: { ...confirmation.payload, orderId },
-        },
-        marketplace,
-      );
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle({ ...placed, payload }, marketplace);
+        await consumer.handle(
+          {
+            ...confirmation,
+            aggregateId: orderId,
+            streamKey: orderId,
+            streamSeq: 2,
+            payload: { ...confirmation.payload, orderId },
+          },
+          marketplace,
+        );
+      });
+      expect(ingest).toHaveBeenCalledTimes(4);
       const intent = ingest.mock.calls[0]![0];
       const received = ingest.mock.calls[1]![0];
       const accepted = ingest.mock.calls[2]![0];
+      const acknowledged = ingest.mock.calls[3]![0];
       expect(intent).toMatchObject({
         organizationId: buyer,
         ruleKey: 'order.created',
@@ -1243,6 +1246,8 @@ describe('DispatcherConsumer.handle', () => {
         severity: 'INFO',
       });
       expect(accepted.ruleKey).toBe('order.confirmed');
+      expect(acknowledged.ruleKey).toBe('order.confirmed-supplier');
+      expect(acknowledged.dedupeKey).not.toBe(received.dedupeKey);
       expect(received).toMatchObject({
         organizationId: supplier,
         ruleKey: 'order.created-supplier',
@@ -1348,6 +1353,7 @@ describe('DispatcherConsumer.handle', () => {
     it.each([
       { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
       { record: awaitingConfirmation, ruleKey: 'order.funds-held-supplier' },
+      { record: confirmation, ruleKey: 'order.confirmed-supplier' },
       { record: event, ruleKey: 'order.fulfilled-supplier' },
       { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
       { record: completion, ruleKey: 'order.completed-supplier' },
@@ -1387,6 +1393,7 @@ describe('DispatcherConsumer.handle', () => {
       orderCreated(buyer, supplier),
       ...supplierReturns.map(({ record }) => record),
       awaitingConfirmation,
+      confirmation,
       failure,
       event,
       receipt,
@@ -1470,18 +1477,23 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
-    it('announces supplier acceptance with only the buyer order link', async () => {
+    it('announces acceptance to both parties with only their order link', async () => {
       const { consumer, ingest, logger } = setup();
       const payload = {
         ...confirmation.payload,
+        recipientOrganizationId: 'ORG-FOREIGN',
         totalAmountMinor: '918273645',
         note: 'PRIVATE-NOTE',
       };
-      await consumer.handle({ ...confirmation, payload }, marketplace);
+      await runWithContext(marketplaceContext, () =>
+        consumer.handle({ ...confirmation, payload }, marketplace),
+      );
+      expect(ingest).toHaveBeenCalledTimes(2);
       const intent = ingest.mock.calls[0]![0];
       expect(intent).toMatchObject({
         organizationId: buyer,
         ruleKey: 'order.confirmed',
+        sourceEventId: confirmation.eventId,
         subjectType: 'Order',
         subjectId: confirmation.aggregateId,
         sourceTopic: marketplace.topic,
@@ -1496,7 +1508,34 @@ describe('DispatcherConsumer.handle', () => {
       });
       expectNotDisclosed(
         [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        [supplier, 'PRIVATE-NOTE', '918273645'],
+        [supplier, 'ORG-FOREIGN', 'PRIVATE-NOTE', '918273645'],
+        { input: payload },
+      );
+      const seller = ingest.mock.calls[1]![0];
+      expect(seller).toMatchObject({
+        organizationId: supplier,
+        ruleKey: 'order.confirmed-supplier',
+        sourceEventId: confirmation.eventId + ':order.confirmed-supplier',
+        subjectType: 'Order',
+        subjectId: confirmation.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(seller.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(seller.contextData).toEqual({ orderId: confirmation.aggregateId });
+      expect(emailTemplateForRule(seller.ruleKey)).toBeUndefined();
+      const sellerNotice = renderInApp(ORDER_CONFIRMED_SUPPLIER_RULE.template, seller.contextData);
+      expect(sellerNotice).toEqual({
+        title: 'پذیرش سفارش قطعات ثبت شد',
+        body: 'برای پیگیری سفارش، جزئیات آن را ببینید.',
+        actionPath: '/orders/' + confirmation.aggregateId,
+      });
+      expectNotDisclosed(
+        [
+          { ...seller, sourceStreamSeq: seller.sourceStreamSeq?.toString() },
+          sellerNotice,
+          logger.lines,
+        ],
+        [buyer, 'ORG-FOREIGN', 'PRIVATE-NOTE', '918273645'],
         { input: payload },
       );
     });
@@ -1518,35 +1557,49 @@ describe('DispatcherConsumer.handle', () => {
         { eventVersion: 2 },
         { aggregateType: 'Offer' },
         { aggregateId: 'ORD_' + ulid() },
+        { eventId: confirmation.eventId + ':order.confirmed-supplier' },
         { streamKey: 'ORD_' + ulid() },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
         ...invalidTimes.map((confirmedAt) => ({ payload: { ...payload, confirmedAt } })),
       ]) {
         await expect(
-          consumer.handle({ ...confirmation, ...override }, retry),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...confirmation, ...override }, retry),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await expect(consumer.handle(confirmation, delivery)).rejects.toBeInstanceOf(
-        PoisonEventError,
-      );
+      await expect(
+        runWithContext(marketplaceContext, () => consumer.handle(confirmation, delivery)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, ['PRIVATE-DATE', supplier], {
         input: { ...payload, confirmedAt: 'PRIVATE-DATE' },
       });
     });
 
-    it('keeps legacy fulfillment without stream metadata in the buyer organization', async () => {
-      const { consumer, ingest } = setup();
-      const legacy = { ...event, streamKey: undefined, streamSeq: undefined };
-      await runWithContext(marketplaceContext, () => consumer.handle(legacy, marketplace));
-      expect(ingest).toHaveBeenCalledTimes(1);
-      expect(ingest.mock.calls[0]![0]).toMatchObject({
-        organizationId: buyer,
-        ruleKey: 'order.fulfilled',
-        sourceEventId: event.eventId,
-        sourceStreamSeq: null,
-      });
-    });
+    it.each([
+      { record: event, ruleKey: 'order.fulfilled' },
+      { record: confirmation, ruleKey: 'order.confirmed' },
+    ])(
+      'keeps legacy $ruleKey without stream metadata in the buyer organization',
+      async ({ record, ruleKey }) => {
+        const { consumer, ingest } = setup();
+        const legacy = { ...record, streamKey: undefined, streamSeq: undefined };
+        await runWithContext(marketplaceContext, () => consumer.handle(legacy, marketplace));
+        expect(ingest).toHaveBeenCalledTimes(1);
+        expect(ingest.mock.calls[0]![0]).toMatchObject({
+          organizationId: buyer,
+          ruleKey,
+          sourceEventId: record.eventId,
+          sourceStreamSeq: null,
+        });
+      },
+    );
 
     it('sends each party a private receipt-pending notice with only the order link', async () => {
       const { consumer, ingest, logger } = setup();

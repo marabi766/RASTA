@@ -731,6 +731,7 @@ describe('notification dedupe window', () => {
 
   const recoveryEvents = [
     ...supplierReturns,
+    'ORDER_CONFIRMED',
     'ORDER_FULFILLED',
     'ORDER_COMPLETED',
     'ORDER_FAILED',
@@ -744,6 +745,11 @@ describe('notification dedupe window', () => {
       cancelledFrom,
     })),
   ];
+  const recoveryRuleKeys: Partial<Record<(typeof recoveryCases)[number]['name'], string>> = {
+    ...returnRuleKeys,
+    ORDER_CONFIRMED: 'order.confirmed',
+    ORDER_FULFILLED: 'order.fulfilled',
+  };
   it.each(recoveryCases)('recovers a rolled-back supplier %p exactly once', async (scenario) => {
     const db = new DatabaseSync(':memory:');
     try {
@@ -755,9 +761,28 @@ describe('notification dedupe window', () => {
           ? returnReceipts(buyer, supplier, scenario.cancelledFrom).cancelled
           : supplierEvent(name, buyer, supplier);
       const intents: Prisma.NotificationIntentCreateInput[] = [];
+      const { fixture, sellerFixture } = dispatchFixtures();
+      const buyerRule = recoveryRuleKeys[name];
+      const delivery = buyerRule
+        ? { buyerRule, purchaser: fixture(), seller: sellerFixture(buyerRule + '-supplier') }
+        : undefined;
+      if (delivery) {
+        delivery.purchaser.recipients[0]!.role = 'PROCUREMENT_USER';
+        delivery.seller.recipients.push(
+          { userId: 'four', role: 'SUPPLIER', email: null }, // Also an auditor.
+          { userId: 'revoked', role: 'SUPPLIER', email: null },
+        );
+        delivery.seller.preferences.push({
+          userId: 'revoked',
+          scope: 'RULE',
+          scopeKey: delivery.buyerRule + '-supplier',
+          channel: 'IN_APP',
+          enabled: true,
+        });
+      }
       const failure = new Error('Supplier write unavailable');
       let failOnce = true;
-      const { repository } = dedupeRepository(
+      const { repository, create } = dedupeRepository(
         db,
         () => start,
         (row) => {
@@ -785,6 +810,16 @@ describe('notification dedupe window', () => {
         const buyerRows = stored.all(buyer);
         expect(buyerRows).toHaveLength(1);
         expect(stored.all(supplier)).toHaveLength(0);
+        if (delivery) {
+          Object.assign(delivery.purchaser.intent, intents[0]);
+          await delivery.purchaser.run();
+          expect(delivery.purchaser.inbox).toHaveBeenCalledTimes(1);
+          // Membership ends before replay, but the explicit opt-in still exists.
+          delivery.seller.resolve.mockResolvedValue({
+            recipients: delivery.seller.recipients.filter(({ userId }) => userId !== 'revoked'),
+            truncated: false,
+          });
+        }
         await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
@@ -805,20 +840,31 @@ describe('notification dedupe window', () => {
         }
         expect(getOrganizationId()).toBe(buyer);
       });
-      if (isSupplierReturn(name) || name === 'ORDER_FULFILLED') {
+      if (delivery) {
+        expect(create).toHaveBeenCalledTimes(3);
         expect(intents).toHaveLength(2);
-        const { fixture, sellerFixture } = dispatchFixtures();
-        const purchaser = fixture();
-        purchaser.recipients[0]!.role = 'PROCUREMENT_USER';
-        const buyerRule = name === 'ORDER_FULFILLED' ? 'order.fulfilled' : returnRuleKeys[name];
-        const path = name === 'ORDER_FULFILLED' ? '/orders/' : '/returns/';
-        const supplierRule = buyerRule + '-supplier';
-        for (const [h, intent, organizationId, ruleKey] of [
-          [purchaser, intents[0], buyer, buyerRule],
-          [sellerFixture(supplierRule), intents[1], supplier, supplierRule],
+        const { purchaser, seller } = delivery;
+        Object.assign(seller.intent, intents[1]);
+        await seller.run();
+        expect(seller.resolve).toHaveBeenCalledTimes(1);
+        expect(seller.resolve).toHaveBeenCalledWith(
+          expect.objectContaining({
+            organizationId: supplier,
+            fresh: true,
+            excludedRoles: ['AUDITOR'],
+          }),
+        );
+        expect(seller.findPreferences).toHaveBeenCalledTimes(1);
+        expect(seller.findPreferences).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { organizationId: supplier, userId: { in: ['one', 'two'] } },
+          }),
+        );
+        const path = isSupplierReturn(name) ? '/returns/' : '/orders/';
+        for (const [h, organizationId, ruleKey] of [
+          [purchaser, buyer, delivery.buyerRule],
+          [seller, supplier, delivery.buyerRule + '-supplier'],
         ] as const) {
-          Object.assign(h.intent, intent);
-          await h.run();
           expect(h.inbox).toHaveBeenCalledTimes(1);
           expect(h.inbox).toHaveBeenCalledWith({
             data: [
@@ -932,6 +978,7 @@ describe('notification dedupe window', () => {
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
+    'ORDER_CONFIRMED',
     'ORDER_CANCELLED',
     'ORDER_FULFILLED',
     'ORDER_RECEIPT_CONFIRMED',
@@ -964,6 +1011,7 @@ describe('notification dedupe window', () => {
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
     if (name === 'ORDER_FUNDS_HELD') return orderFundsHeld.makeEvent(buyer, supplier);
+    if (name === 'ORDER_CONFIRMED') return orderConfirmed(buyer, supplier);
     if (name === 'OFFER_UPDATED') return offerUpdated(supplier);
     if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
     return supplierTransition(name, { organizationId: supplier });
@@ -1024,6 +1072,7 @@ describe('notification dedupe window', () => {
         isReturn ||
         name === 'ORDER_CREATED' ||
         name === 'ORDER_FUNDS_HELD' ||
+        name === 'ORDER_CONFIRMED' ||
         name === 'ORDER_CANCELLED' ||
         name === 'ORDER_FULFILLED' ||
         name === 'ORDER_RECEIPT_CONFIRMED' ||
@@ -1062,6 +1111,7 @@ describe('notification dedupe window', () => {
           ...returnRuleKeys,
           ORDER_CREATED: 'order.created',
           ORDER_FUNDS_HELD: 'order.funds-held',
+          ORDER_CONFIRMED: 'order.confirmed',
           ORDER_CANCELLED: 'order.cancelled',
           ORDER_FULFILLED: 'order.fulfilled',
           ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
@@ -2090,6 +2140,12 @@ describe('notification dispatch transaction', () => {
       body: 'جزئیات سفارش را بررسی کنید و در صورت پذیرش، آن را تأیید کنید.',
     },
     {
+      ruleKey: 'order.confirmed-supplier',
+      envelope: (supplier: string) => orderConfirmed('ORG-BUYER', supplier),
+      title: 'پذیرش سفارش قطعات ثبت شد',
+      body: 'برای پیگیری سفارش، جزئیات آن را ببینید.',
+    },
+    {
       ruleKey: 'order.disputed-supplier',
       envelope: (supplier: string) => orderDisputes[0]!.makeEvent('ORG-BUYER', supplier),
       title: 'برای سفارش قطعات اختلاف ثبت شد',
@@ -2226,6 +2282,7 @@ describe('notification dispatch transaction', () => {
   });
 
   it.each([
+    { makeEvent: orderConfirmed, buyerRule: 'order.confirmed' },
     ...returnDecisions.map(({ makeEvent, ruleKey }) => ({ makeEvent, buyerRule: ruleKey })),
     { makeEvent: returnReceived, buyerRule: 'return.received' },
     { makeEvent: returnInspected, buyerRule: 'return.inspected' },
@@ -2237,7 +2294,7 @@ describe('notification dispatch transaction', () => {
       const event = makeEvent('ORG-BUYER', organizationId);
       const decision = decideIntake(event, marketplaceSource, financeRules);
       if (decision.kind !== 'INTENT' || !decision.additional) {
-        throw new Error('Expected a supplier return receipt');
+        throw new Error('Expected a supplier receipt');
       }
       const h = fixture();
       Object.assign(h.intent, decision.additional.intent);
@@ -2978,6 +3035,7 @@ describe('provincial notification claims', () => {
         'order.funds-held',
         'order.funds-held-supplier',
         'order.confirmed',
+        'order.confirmed-supplier',
         'order.fulfilled',
         'order.fulfilled-supplier',
         'order.receipt-confirmed',
@@ -3036,6 +3094,7 @@ describe('provincial notification claims', () => {
         'order.funds-held',
         'order.funds-held-supplier',
         'order.confirmed',
+        'order.confirmed-supplier',
         'order.fulfilled',
         'order.fulfilled-supplier',
         'order.receipt-confirmed',

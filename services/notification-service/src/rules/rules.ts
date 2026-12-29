@@ -1433,13 +1433,35 @@ export const ORDER_FUNDS_HELD_RULE: NotificationRule<z.infer<typeof orderFundsHe
   },
 };
 
-export const ORDER_CONFIRMED_RULE: NotificationRule<z.infer<typeof orderConfirmedPayload>> = {
+const orderConfirmation = {
   ...buyerOrderRule,
-  ruleKey: 'order.confirmed',
   eventName: 'ORDER_CONFIRMED',
   eventVersion: 1,
   payloadSchema: orderConfirmedPayload,
   dedupeBucket: () => 'confirmed',
+} as const;
+
+export const ORDER_CONFIRMED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderConfirmedPayload>
+> = {
+  ...orderConfirmation,
+  ...supplierReceipt,
+  ruleKey: 'order.confirmed-supplier',
+  skipIfStreamAbsent: true,
+  sourceIdentity: orderSourceIdentity,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...orderTemplate,
+    key: 'order.confirmed-supplier.in-app',
+    title: 'پذیرش سفارش قطعات ثبت شد',
+    body: 'برای پیگیری سفارش، جزئیات آن را ببینید.',
+  },
+};
+
+export const ORDER_CONFIRMED_RULE: NotificationRule<z.infer<typeof orderConfirmedPayload>> = {
+  ...orderConfirmation,
+  ruleKey: 'order.confirmed',
+  additionalRecipient: ORDER_CONFIRMED_SUPPLIER_RULE,
   template: {
     ...orderTemplate,
     key: 'order.confirmed.in-app',
