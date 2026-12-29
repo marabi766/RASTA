@@ -79,7 +79,7 @@ const { OpeningOnlyScreen, OwnerBidsSection } =
   require('./[id]/OwnerSections') as typeof import('./[id]/OwnerSections');
 const { OwnTenderDetailScreen } =
   require('./[id]/TenderDetailScreen') as typeof import('./[id]/TenderDetailScreen');
-const { OPENED_BIDS, UNOPENED_BIDS } =
+const { CLOSED_TENDER, OPENED_BIDS, UNOPENED_BIDS } =
   require('@/test/owner-fixtures') as typeof import('@/test/owner-fixtures');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -128,9 +128,9 @@ const offered = (tree: ReactNode): string[] =>
     (element.props as { offered: { command: string }[] }).offered.map(({ command }) => command),
   );
 
-function run(view?: string): Promise<ReactElement> {
+function run(view?: string, id = 'TND_1'): Promise<ReactElement> {
   return TenderPage({
-    params: Promise.resolve({ id: 'TND_1' }),
+    params: Promise.resolve({ id }),
     searchParams: Promise.resolve(boundQuery(mockSession.current, view ? { view } : {})),
   });
 }
@@ -161,6 +161,60 @@ it('once the bids are opened it is shown them, and offered nothing', async () =>
   const tree = await run('own');
   expect(offered(tree)).toEqual([]);
   expect(ofType(tree, OwnerBidsSection)).toHaveLength(1);
+});
+
+it.each([
+  {
+    change: 'switching to a project role without opening authority',
+    roles: ['ORGANIZATION_ADMIN'],
+    tender: { kind: 'OK', data: CLOSED_TENDER },
+    reads: ['fetchTender', 'fetchTenderCriteria'],
+  },
+  {
+    change: 'adding the auditor role',
+    roles: ['FLEET_MANAGER', 'AUDITOR'],
+    tender: { kind: 'NOT_FOUND' },
+    reads: ['fetchTender', 'fetchAuthoritySteps'],
+  },
+])('$change hides bids until opening authority returns', async ({ roles, tender, reads }) => {
+  const { tenderId } = UNOPENED_BIDS;
+  const opener = signedInWith(['FLEET_MANAGER']);
+  mockSession.current = opener;
+  mockAnswers.fetchTender = tender;
+  mockAnswers.fetchOwnerBids = { kind: 'OK', data: UNOPENED_BIDS };
+  const before = await run('own', tenderId);
+  expect(mockFetched).toEqual(['fetchOwnerBids', 'fetchAuthoritySteps']);
+  expect(mockArgs.fetchOwnerBids?.[1]).toBe(tenderId);
+  expect(ofType(before, OpeningOnlyScreen)).toHaveLength(1);
+  expect(ofType(before, OwnerBidsSection).map(({ props }) => props)).toMatchObject([
+    { bids: { kind: 'OK', data: UNOPENED_BIDS } },
+  ]);
+  expect(offered(before)).toEqual(['PROPOSE_OPENING', 'OPEN_BIDS', 'WITHDRAW_PROPOSAL']);
+
+  // Opened rows are available if the page mistakenly asks for them.
+  mockFetched.length = 0;
+  mockSession.current = signedInWith(roles);
+  mockAnswers.fetchOwnerBids = { kind: 'OK', data: OPENED_BIDS };
+  const denied = await run('own', tenderId);
+  expect(mockFetched).toEqual(reads);
+  expect(mockArgs.fetchTender?.[1]).toBe(tenderId);
+  expect(ofType(denied, OwnTenderDetailScreen).map(({ props }) => props)).toMatchObject([
+    { result: tender },
+  ]);
+  expect(ofType(denied, OpeningOnlyScreen)).toHaveLength(0);
+  expect(ofType(denied, OwnerBidsSection)).toHaveLength(0);
+  expect(offered(denied)).toEqual([]);
+
+  mockFetched.length = 0;
+  mockSession.current = opener;
+  const restored = await run('own', tenderId);
+  expect(mockFetched).toEqual(['fetchOwnerBids', 'fetchAuthoritySteps']);
+  expect(mockArgs.fetchOwnerBids?.[1]).toBe(tenderId);
+  expect(ofType(restored, OpeningOnlyScreen)).toHaveLength(1);
+  expect(ofType(restored, OwnerBidsSection).map(({ props }) => props)).toMatchObject([
+    { bids: { kind: 'OK', data: OPENED_BIDS } },
+  ]);
+  expect(offered(restored)).toEqual([]);
 });
 
 it('another organization’s tender or a missing one is the absence the tender read would show', async () => {
@@ -296,7 +350,7 @@ it('an owner who reads the tender keeps the owner’s page; a reader who does no
 });
 
 it('the owner’s page draws the withdrawal of the proposal the bids view shows, bound to it, and none when none stands (PR-350 r1 F1)', async () => {
-  const { CLOSED_TENDER, PROPOSED_AT } =
+  const { PROPOSED_AT } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('@/test/owner-fixtures') as typeof import('@/test/owner-fixtures');
   const { verifyOwnerStamp } =
