@@ -383,6 +383,10 @@ async function inventoryOverview(
     warehouse,
     productId: invalidProduct ? undefined : productId,
     stockFocus,
+    pickingFocus:
+      !stockFocus && productId && !invalidProduct && typeof params.pickingFocus === 'string'
+        ? params.pickingFocus
+        : undefined,
     warehouseCursor: discovery.cursor,
     warehouseHistory: discovery.history,
     cursor: stock.cursor,

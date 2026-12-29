@@ -1,6 +1,7 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import { readStockFocus } from '@/app/marketplace/offers/stock-focus';
 import { SELLER_OFFERS } from '@/app/nav';
+import { pickingReturnHref } from '@/app/orders/OrdersScreen';
 import { cursorPaginationSchema } from '@rasta/contracts';
 import Link from 'next/link';
 import type { ReactElement } from 'react';
@@ -73,6 +74,8 @@ export interface InventoryQuery {
   readonly productId?: string;
   /** Opaque seller selection, checked against this session and product by the page. */
   readonly stockFocus?: string;
+  /** Opaque seller picking row, valid only for the originating product and session. */
+  readonly pickingFocus?: string;
   /** Paging of the warehouse list. */
   readonly warehouseCursor?: string;
   /** Previous discovery cursors belong to the list, independent of the selected warehouse. */
@@ -193,6 +196,14 @@ export function inventoryHref(
   if (merged.stockFocus && merged.productId && merged.productId === query.productId) {
     params.set('stockFocus', merged.stockFocus);
   }
+  if (
+    merged.pickingFocus &&
+    !merged.stockFocus &&
+    merged.productId &&
+    merged.productId === query.productId
+  ) {
+    params.set('pickingFocus', merged.pickingFocus);
+  }
   if (merged.warehouseCursor) {
     params.set('wcursor', merged.warehouseCursor);
     if (merged.warehouseHistory) {
@@ -286,6 +297,7 @@ export function InventoryScreen(props: InventoryScreenProps): ReactElement | Pro
   if (
     typeof window === 'undefined' &&
     (props.query.stockFocus !== undefined ||
+      props.query.pickingFocus !== undefined ||
       hasOfferTarget(visibleSelection(props), props.query.productId))
   ) {
     return currentSession().then((session) => inventoryView(props, session));
@@ -297,18 +309,24 @@ export function inventoryView(
   props: InventoryScreenProps,
   session: WebSession | null,
 ): ReactElement {
-  const { warehouses, query, shipments = null, shipmentSides = [], write } = props;
+  const { warehouses, query: requested, shipments = null, shipmentSides = [], write } = props;
+  const denied =
+    accessDenied(warehouses) ||
+    accessDenied(props.selection?.warehouse) ||
+    accessDenied(props.selection?.stock);
   if (
-    query.stockFocus !== undefined &&
+    requested.stockFocus !== undefined &&
     (!session ||
-      pageContext(session) !== query.context ||
-      !query.productId ||
-      readStockFocus(session, query.stockFocus)?.productId !== query.productId ||
-      accessDenied(warehouses) ||
-      accessDenied(props.selection?.warehouse) ||
-      accessDenied(props.selection?.stock))
+      pageContext(session) !== requested.context ||
+      !requested.productId ||
+      readStockFocus(session, requested.stockFocus)?.productId !== requested.productId ||
+      denied)
   )
     return <NoAccessState />;
+  // Picking is optional navigation. Discard invalid context before building any links.
+  const pickingReturn =
+    session && !requested.stockFocus && !denied ? pickingReturnHref(session, requested) : null;
+  const query = pickingReturn ? requested : { ...requested, pickingFocus: undefined };
   const selection = visibleSelection(props);
   const roles = session && sessionWriteRoles(session);
   const choosingWarehouse = query.stockFocus && !query.warehouse && warehouses.kind === 'OK';
@@ -336,6 +354,16 @@ export function inventoryView(
                 : 'انبار را انتخاب کنید.'}{' '}
               موجودی محصول بین همهٔ پیشنهادهای فروش آن مشترک است.
             </p>
+            {pickingReturn ? (
+              // Native fragment navigation reveals the row inside the collapsed picking summary.
+              <a
+                className="mt-1 block w-fit font-medium underline"
+                href={pickingReturn}
+                referrerPolicy="no-referrer"
+              >
+                بازگشت به جمع اقلام سفارش‌ها
+              </a>
+            ) : null}
             {canManageOffers ? (
               <OfferManagementLink
                 context={query.context}
@@ -364,7 +392,7 @@ export function inventoryView(
       {shipments ? (
         <ShipmentsSection
           result={shipments}
-          query={{ ...query, stockFocus: undefined }}
+          query={{ ...query, stockFocus: undefined, pickingFocus: undefined }}
           sides={shipmentSides}
         />
       ) : null}
@@ -379,6 +407,7 @@ function WarehouseReadError({
     warehouse,
     productId,
     stockFocus,
+    pickingFocus,
     warehouseCursor,
     warehouseHistory,
     shipmentSide,
@@ -402,7 +431,15 @@ function WarehouseReadError({
 
   // Retry only this read's selection, without stale row cursors or command state.
   const href = inventoryHref(
-    { context, productId, stockFocus, warehouseCursor, warehouseHistory, shipmentSide },
+    {
+      context,
+      productId,
+      stockFocus,
+      pickingFocus,
+      warehouseCursor,
+      warehouseHistory,
+      shipmentSide,
+    },
     { warehouse: selected ? warehouse : undefined },
   );
   return (
@@ -981,7 +1018,7 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
 }
 
 function StockRecoveryLink({
-  query: { context, warehouse, productId, stockFocus, shipmentSide },
+  query: { context, warehouse, productId, stockFocus, pickingFocus, shipmentSide },
   action,
 }: {
   query: InContext<InventoryQuery>;
@@ -993,7 +1030,7 @@ function StockRecoveryLink({
 
   // Start a fresh GET without replaying paging positions or a command confirmation.
   const href = inventoryHref(
-    { context, productId, stockFocus, shipmentSide },
+    { context, productId, stockFocus, pickingFocus, shipmentSide },
     { warehouse: action === 'retry' ? warehouse : undefined },
   );
   return (

@@ -321,6 +321,36 @@ describe('/inventory', () => {
     ]);
   });
 
+  it('isolates the seller pick from stock reads, commands and shipment navigation', async () => {
+    const params = {
+      productId: ITEM.productId,
+      warehouse: WAREHOUSE_ID,
+      pickingFocus: 'invalid-pick',
+      side: 'origin',
+      scursor: 'SHP_A',
+    };
+    const { screen, write } = await inventory(params);
+    expect(screen.query.pickingFocus).toBe(params.pickingFocus);
+    expect(mockArgs.fetchStock?.slice(1)).toEqual([WAREHOUSE_ID, undefined, ITEM.productId]);
+    expect(mockArgs.fetchShipments?.[1]).toEqual({ side: 'origin', cursor: 'SHP_A' });
+    expect(write.pageHref).not.toContain('pickingFocus');
+    const html = renderToStaticMarkup(await InventoryScreen(screen));
+    expect(html).not.toMatch(/invalid-pick|pickingFocus|بازگشت به جمع اقلام سفارش‌ها/);
+    expect(html).toContain('محموله‌های قبلی');
+    for (const changes of [
+      { pickingFocus: ['a', 'b'] },
+      { productId: undefined },
+      { productId: [ITEM.productId, ITEM.productId] },
+    ]) {
+      const tree = await InventoryPage({
+        searchParams: Promise.resolve({ ...inContext(params), ...changes }),
+      });
+      const props = ofType(tree, InventoryScreen)[0]!
+        .props as import('./InventoryScreen').InventoryScreenProps;
+      expect(props.query.pickingFocus).toBeUndefined();
+    }
+  });
+
   it.each([{ items: [] }, { items: [ITEM] }])(
     'renders one seller return link for filtered stock (case %#)',
     async ({ items }) => {
