@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import { deepStrictEqual } from 'node:assert';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
@@ -267,6 +268,15 @@ describe('asset registration under an Idempotency-Key', () => {
         const dto = machine();
         const key = id('KEY');
         const original = await create(withValue(1), key);
+        const expected = withValue(1).specifications;
+        const saved = await prisma.client.$queryRaw<{ saved: string; receipt: string }[]>`
+          SELECT a.specifications::text AS saved, (k.response_body->'specifications')::text AS receipt
+          FROM asset a JOIN idempotency_key k ON k.organization_id=a.organization_id
+          WHERE a.organization_id=${org.a} AND a.id=${original.id} AND k.key=${key} AND k.state='COMPLETED'`;
+        expect(saved).toHaveLength(1);
+        deepStrictEqual(JSON.parse(saved[0]!.saved), expected);
+        deepStrictEqual(JSON.parse(saved[0]!.receipt), expected);
+        deepStrictEqual(original.specifications, expected);
 
         await expect(create(withValue(2), key)).rejects.toMatchObject({
           code: 'IDEMPOTENCY_KEY_REUSED',
@@ -680,6 +690,10 @@ describe('asset registration under an Idempotency-Key', () => {
 
       const first = await send(1);
       expect(first.status).toBe(201);
+      deepStrictEqual(first.body.specifications, JSON.parse(raw(1)).specifications);
+      const retry = await send(1);
+      expect(retry.status).toBe(201);
+      deepStrictEqual(retry.body, first.body);
       const second = await send(2);
       expect(second.status).toBe(409);
       expect(second.body.code).toBe('IDEMPOTENCY_KEY_REUSED');

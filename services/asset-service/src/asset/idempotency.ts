@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
+import { jsonColumn } from './json-column';
 import { isUniqueViolation } from './asset.repository';
 import { idempotentReplaysTotal } from '../observability/metrics';
 import { SERVICE_NAME, type AssetEnv } from '../config/env';
@@ -340,7 +341,8 @@ export class IdempotencyStore {
         // update, still matching the original UUID in the predicate.
         ...(binding ? { claimToken: binding } : {}),
         responseStatus: status,
-        responseBody: body as object,
+        responseBody:
+          endpoint === CREATE_ASSET_ENDPOINT ? jsonColumn(body as object) : (body as object),
         expiresAt: this.expiry(new Date()),
       },
     });

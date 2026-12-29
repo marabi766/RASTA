@@ -28,6 +28,7 @@ import {
   type AssetStatus,
   type TransitionActor,
 } from './lifecycle';
+import { jsonColumn } from './json-column';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
   ATTACH_DOCUMENT_ENDPOINT,
@@ -346,7 +347,7 @@ export class AssetService {
             model: dto.model ?? null,
             serialNumber: dto.serialNumber ?? null,
             manufactureYear: dto.manufactureYear ?? null,
-            specifications: dto.specifications as object,
+            specifications: jsonColumn(dto.specifications),
             // Registration alone does not make an asset usable. It becomes
             // ACTIVE only once its dossier is complete, which is the check in
             // `activate`.
@@ -517,7 +518,7 @@ export class AssetService {
             ...('model' in changes ? { model: changes.model } : {}),
             ...('manufactureYear' in changes ? { manufactureYear: changes.manufactureYear } : {}),
             ...(changes.specifications !== undefined
-              ? { specifications: changes.specifications as object }
+              ? { specifications: jsonColumn(changes.specifications) }
               : {}),
             updatedBy: actor,
             version: { increment: 1 },

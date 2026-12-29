@@ -11,6 +11,7 @@ import request from 'supertest';
 import { ulid } from 'ulid';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
 import {
@@ -381,7 +382,7 @@ describe('recording an insurance policy, an inspection or a document reference u
       renewed,
     ).expect(409);
     expect(changed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
-    expect(changed.text).not.toMatch(/900719925474099|synthetic|receiptProof/);
+    expectNotDisclosed(changed.text, ['900719925474099', 'synthetic', 'receiptProof']);
     expect(await rows(route, assetId)).toEqual([view.id]);
     expect(await events(route, assetId)).toEqual({ [route.recordedEvent]: 1 });
     expect(await timeline(assetId, route.recordedEvent)).toBe(1);
@@ -401,7 +402,7 @@ describe('recording an insurance policy, an inspection or a document reference u
         AND key = ${k} AND state = 'COMPLETED'`;
     expect(updated).toBe(1);
     const refused = await post(path, body, k, { credential: 'synthetic-renewed' }).expect(503);
-    expect(refused.text).not.toMatch(/9999999|synthetic|receiptProof|recordedAt/);
+    expectNotDisclosed(refused.text, ['9999999', 'synthetic', 'receiptProof', 'recordedAt']);
     expect(await footprint(route)).toEqual(before);
     expect(await rows(route, assetId)).toEqual([first.body.id]);
   });
@@ -636,7 +637,12 @@ describe('recording an insurance policy, an inspection or a document reference u
     const before = await footprint(route);
     const stored = await asActor(manager, () =>
       prisma.client.idempotencyKey.findFirstOrThrow({
-        where: { organizationId: org.a, endpoint: RECORD_POLICY_ENDPOINT, key: k, state: 'COMPLETED' },
+        where: {
+          organizationId: org.a,
+          endpoint: RECORD_POLICY_ENDPOINT,
+          key: k,
+          state: 'COMPLETED',
+        },
         select: { responseBody: true },
       }),
     );
@@ -661,8 +667,7 @@ describe('recording an insurance policy, an inspection or a document reference u
       expect(changed.count).toBe(1);
       const rejected = await submit().expect(503);
       expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
-      expect(rejected.text).not.toContain(first.body.id);
-      expect(rejected.text).not.toContain(first.body.premiumMinor);
+      expectNotDisclosed(rejected.text, [first.body.id, first.body.premiumMinor]);
     }
     expect(await footprint(route)).toEqual(before);
   });
