@@ -414,6 +414,36 @@ describe('PostgreSQL approval decision scope', () => {
     await expect(frozen()).resolves.toEqual(original);
   });
 
+  it('rolls back an orphaned decision and a consumed grant without an issued order', async () => {
+    const { target, read, evidence, attempt, audits } = await pending();
+    const { organizationId, rfqId, id, authorityOrganizationId } = target;
+    const { actor, context } = caller(authorityOrganizationId, ulid());
+    const db = h.api.prisma.client;
+    // This row has a valid binding. The missing cursor advance is detected
+    // at commit, after the append, and the entire write is rolled back.
+    await expect(db.$executeRaw`
+      INSERT INTO purchase_order_approval_decision
+        (organization_id, rfq_id, approval_id, step_order, authority_organization_id,
+         step_role, actor, decision, decided_at, request_id, correlation_id)
+      VALUES (${organizationId}, ${rfqId}, ${id}, 1, ${authorityOrganizationId},
+              ${role}, ${JSON.stringify(actor)}::jsonb, 'APPROVED', clock_timestamp(),
+              ${context.requestId}, ${context.correlationId})
+    `).rejects.toThrow('decision and cursor must commit together');
+    await expect(read()).resolves.toEqual([{ status: 'PENDING', current_step_order: 1 }]);
+    await expect(evidence()).resolves.toEqual([]);
+    await expect(audits()).resolves.toEqual([]);
+    await expect(attempt(undefined, 'PENDING')).resolves.toBe(1);
+    await expect(attempt(undefined, 'APPROVED', { currentStepOrder: 3 })).resolves.toBe(1);
+    const committed = await evidence();
+    await expect(db.$executeRaw`
+      UPDATE purchase_order_approval_request SET status='CONSUMED'
+      WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND id=${id}
+    `).rejects.toThrow('incomplete or inconsistent award');
+    await expect(read()).resolves.toEqual([{ status: 'APPROVED', current_step_order: null }]);
+    await expect(evidence()).resolves.toEqual(committed);
+    await expect(audits()).resolves.toHaveLength(2);
+  });
+
   it('rolls back evidence, cursor and outbox on audit failure and permits a retry', async () => {
     const { attempt, read, evidence, audits } = await pending();
     const failure = new Error('audit failed after enqueue');

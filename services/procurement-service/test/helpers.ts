@@ -137,6 +137,14 @@ const GUARDED = [
   // A quotation's chain, then the quotation (plan PR 8): both before the invitation they name.
   // The pending approval references its exact quotation via fk_po_request_quotation.
   // Remove only this test's buyer rows in the owner transaction before the quote.
+  // Order evidence references the frozen approval; remove children first
+  // only in the disposable database's owner cleanup transaction.
+  ['purchase_order_quotation_result', ['tg_po_evidence_preserve']],
+  ['purchase_order_standing_check', ['tg_po_evidence_preserve']],
+  ['purchase_order_line', ['tg_po_evidence_preserve']],
+  ['purchase_order', ['tg_po_evidence_preserve']],
+  ['purchase_order_approval_decision', ['tg_po_evidence_preserve']],
+  ['purchase_order_approval_observation', ['tg_po_evidence_preserve']],
   ['purchase_order_approval_request', ['tg_po_request_preserve']],
   ['quotation_receipt', ['tg_quotation_receipt_guard']],
   ['quotation', ['tg_quotation_guard']],

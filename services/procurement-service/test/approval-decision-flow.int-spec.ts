@@ -653,9 +653,14 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       expectNotDisclosed(audits, [approvalId]);
     };
     await refused(newOrganizationId());
-    const revoked = jest
-      .spyOn(api.get(OpeningMemberships), 'read')
-      .mockResolvedValue({ memberships: [], asOf: (await h.clock.now(db)).toISOString() });
+    // Only the reviewer lost its grant. The buyer must still be able to
+    // check that no purchase order was issued after the rejection.
+    const memberships = api.get(OpeningMemberships);
+    const read = memberships.read.bind(memberships);
+    const revoked = jest.spyOn(memberships, 'read').mockImplementation(async (id) => {
+      const current = await read(id);
+      return id === caller.userId ? { ...current, memberships: [] } : current;
+    });
     await refused(authority);
     expect(revoked).toHaveBeenCalledWith(caller.userId);
 
@@ -862,6 +867,13 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
 
     const requested = await approvalEvents(db, organizationId);
     expect(requested).toHaveLength(1);
+    // The caller already supplied this exact URL. Bind it independently;
+    // the rest of the error body and all audit records must omit even the ID.
+    function refusal(r: request.Response, action: 'observation' | 'decision') {
+      const { path, ...body } = r.body;
+      expect(path).toBe('/v1/purchase-order-approvals/' + approvalId + '/' + action);
+      return body;
+    }
     const privateValues = [
       organizationId,
       approvalId,
@@ -911,7 +923,12 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
       const refusals = await approvalEvents(db, foreign);
       expectDenials(refusals, foreign, approvalId, userId, ['NOT_FOUND']);
       expectNotDisclosed(
-        [changed.body, unobserved.body, denied.body, refusals],
+        [
+          refusal(changed, 'observation'),
+          refusal(unobserved, 'decision'),
+          refusal(denied, 'decision'),
+          refusals,
+        ],
         [...privateValues, authority, changedTerms.unitPriceMinor, changedTerms.amountMinor],
       );
     } else {
@@ -934,7 +951,7 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
         requestId: denied.headers['x-request-id'],
         correlationId: denied.headers['x-correlation-id'],
       });
-      expectNotDisclosed(denied.body, [...privateValues, authority, userId]);
+      expectNotDisclosed(refusal(denied, 'decision'), [...privateValues, authority, userId]);
       expectNotDisclosed(refusals, privateValues);
     }
     await checkHistory('PENDING', 1);
@@ -1318,7 +1335,13 @@ it.each(['GRANT', 'REJECT'] as const)(
       ]);
       const responses = Promise.allSettled([first, loser.decide().expect(409)]);
       try {
-        await waitForLockWaiter(api, /FROM rfq WHERE organization_id .*FOR UPDATE/i);
+        // Decision recovery takes the first shared RFQ/request lock before
+        // the exclusive lock. pg_stat_activity may truncate the FOR SHARE
+        // suffix; identify the blocked read by the two exact scoped joins.
+        await waitForLockWaiter(
+          api,
+          /FROM purchase_order_approval_observation o JOIN rfq f ON f\.organization_id = o\.organization_id AND f\.id = o\.rfq_id JOIN purchase_order_approval_request r ON r\.organization_id = o\.organization_id/i,
+        );
       } finally {
         held.release();
         await responses;
@@ -1375,8 +1398,9 @@ it.each(['GRANT', 'REJECT'] as const)(
         expect(
           await runWithContext(
             { ...selector(authority), ...winner.evidence.actor, roles: [reviewerRole] },
-            () =>
-              db.idempotencyKey.findMany({
+            // Consume Prisma's lazy read before the reviewer's tenant scope ends.
+            async () =>
+              await db.idempotencyKey.findMany({
                 where: {
                   organizationId: authority,
                   endpoint: 'POST /v1/purchase-order-approvals/{id}/decision',

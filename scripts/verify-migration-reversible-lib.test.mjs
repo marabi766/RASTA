@@ -412,6 +412,29 @@ test('approval request checks storage on deploy and reversal and permissions onl
   assert.doesNotMatch(down, /\$probe\$/);
 });
 
+test('procurement verifies the conditional cursor and immutability on every award table', () => {
+  const up = assertionScript(EXPECTED.procurement, true, SCHEMA);
+  const down = assertionScript(EXPECTED.procurement, false, SCHEMA);
+  for (const name of [
+    'purchase_order_approval_observation',
+    'purchase_order_approval_decision',
+    'purchase_order',
+    'purchase_order_line',
+    'purchase_order_standing_check',
+    'purchase_order_quotation_result',
+  ]) {
+    assert.ok(up.includes("table % is missing', '" + name + "'"), name);
+    assert.ok(down.includes("table % is still present', '" + name + "'"), name);
+    assert.ok(up.includes("'" + name + "'::regclass"), name);
+  }
+  assert.ok(up.includes("AND c.conname = 'ck_po_request_cursor'"));
+  assert.ok(up.includes('current_step_order IS NOT NULL'));
+  assert.ok(up.includes("tgname = 'tg_po_evidence_preserve'"));
+  assert.ok(up.includes('tgtype = 58'));
+  assert.ok(up.includes("tgfoid = 'po_request_check_cursor()'::regprocedure"));
+  assert.doesNotMatch(down, /\$probe\$/);
+});
+
 test('approval request accepts the guarded pair with default or explicit runtime DML', () => {
   assert.deepEqual(checkRequest(REQUEST_UP, REQUEST_DOWN), []);
   const grant =

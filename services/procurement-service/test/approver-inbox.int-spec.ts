@@ -727,7 +727,7 @@ describe('PostgreSQL approver inbox', () => {
     checkPendingRound('evaluated'));
   it('moves the inbox across a skipped threshold and excludes the former reviewer', () =>
     checkPendingRound('advanced'));
-  it('filters duplicate current ordinals before applying the role filter', () =>
+  it('rejects duplicate current ordinals at write or filters them on the request-only schema', () =>
     checkPendingRound('duplicate'));
   it('withholds open and withdrawn quotations', () => checkPendingRound('withdrawn'));
 
@@ -864,28 +864,61 @@ describe('PostgreSQL approver inbox', () => {
     const { prisma, app } = h.api;
     const env = app.get<ProcurementEnv>(ENV);
     const keys = app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER);
-    const { approvalId, stored } = await runWithContext(buyer, () =>
-      prisma.transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
-        const rfq = await tx.rfq.findFirstOrThrow({ where: { organizationId, id: rfqId } });
-        const stored = evaluated
-          ? {
-              ...draft,
-              terms: {
-                ...draft.terms,
-                rank: 1,
-                rfqVersion: rfq.version,
-                matrixDigest: (await evaluation.frozenEvaluation(tx, keys, rfq)).matrixDigest,
-              },
-            }
-          : draft;
-        const result = await recordApprovalRequest(tx, stored, {
-          clock: h.clock,
-          enqueueAudit: createEnqueueRequestAudit(env),
+    const write = () =>
+      runWithContext(buyer, () =>
+        prisma.transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
+          const rfq = await tx.rfq.findFirstOrThrow({ where: { organizationId, id: rfqId } });
+          const stored = evaluated
+            ? {
+                ...draft,
+                terms: {
+                  ...draft.terms,
+                  rank: 1,
+                  rfqVersion: rfq.version,
+                  matrixDigest: (await evaluation.frozenEvaluation(tx, keys, rfq)).matrixDigest,
+                },
+              }
+            : draft;
+          const result = await recordApprovalRequest(tx, stored, {
+            clock: h.clock,
+            enqueueAudit: createEnqueueRequestAudit(env),
+          });
+          return { ...result, stored };
+        }),
+      );
+    if (state === 'duplicate') {
+      // Run the same regression on both sides of the evidence migration. Legacy
+      // requests can have two reviewers at one ordinal. New writes must fail
+      // atomically, even though only one of the roles matches the caller.
+      const [schema] = await runWithContext(buyer, () =>
+        prisma.transaction(
+          (tx) =>
+            tx.$queryRaw<{ evidence: boolean }[]>`
+            SELECT to_regclass('public.purchase_order_approval_decision') IS NOT NULL AS evidence`,
+        ),
+      );
+      expect(schema).toBeDefined();
+      if (schema!.evidence) {
+        await expect(write()).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Could not store purchase order approval',
         });
-        return { ...result, stored };
-      }),
-    );
+        const requests = await runWithContext(buyer, () =>
+          prisma.transaction(
+            (tx) =>
+              tx.$queryRaw`SELECT id FROM purchase_order_approval_request
+               WHERE organization_id = ${organizationId} AND rfq_id = ${rfqId}`,
+          ),
+        );
+        expect(requests).toEqual([]);
+        await expect(h.events(organizationId, 'PURCHASE_ORDER_APPROVAL_ACTION')).resolves.toEqual(
+          [],
+        );
+        return;
+      }
+    }
+    const { approvalId, stored } = await write();
     const memberships = h.api.get(OpeningMemberships);
     const reader = createApproverInboxReader({
       access: h.api.get(ProcurementAccess),

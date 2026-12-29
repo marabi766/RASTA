@@ -2786,6 +2786,14 @@ BEGIN
 END`;
 
 const APPROVAL_REQUEST = 'purchase_order_approval_request';
+const AWARD_TABLES = [
+  'purchase_order_approval_decision',
+  'purchase_order_approval_observation',
+  'purchase_order',
+  'purchase_order_line',
+  'purchase_order_quotation_result',
+  'purchase_order_standing_check',
+];
 const APPROVAL_MIGRATION = '20261219170000_purchase_order_approval_request';
 const APPROVAL_COLUMNS = [
   'organization_id',
@@ -2910,10 +2918,11 @@ function approvalRequestRollbackProblems(forward, sql) {
 // nothing about the buyer or whether the quotation belongs to this RFQ.
 const APPROVAL_REQUEST_PROBE = `
 DECLARE
-  requests CONSTANT regclass := 'purchase_order_approval_request'::regclass;
+  requests regclass := 'purchase_order_approval_request'::regclass;
+  evidence regclass;
 BEGIN
   IF EXISTS (
-    SELECT 1 FROM unnest(ARRAY['${APPROVAL_COLUMNS.join("', '")}']) AS required(col)
+    SELECT 1 FROM unnest(ARRAY['${APPROVAL_COLUMNS.filter((col) => col !== 'current_step_order').join("', '")}']) AS required(col)
     WHERE NOT EXISTS (SELECT FROM pg_attribute
       WHERE attrelid = requests AND attname = required.col AND attnotnull AND NOT attisdropped)
   ) THEN
@@ -2932,19 +2941,43 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'missing tenant or RFQ binding on approval request';
   END IF;
+  -- The cursor is mandatory for every pending step, and absent at terminal states.
+  IF NOT EXISTS (
+    SELECT FROM pg_attribute a JOIN pg_constraint c ON c.conrelid = a.attrelid
+    WHERE a.attrelid = requests AND a.attname = 'current_step_order' AND NOT a.attisdropped
+      AND a.atttypid = 'integer'::regtype AND NOT a.attnotnull
+      AND c.conname = 'ck_po_request_cursor' AND c.contype = 'c' AND c.convalidated
+      AND pg_get_expr(c.conbin,c.conrelid) = '((status = ''PENDING''::text) = (current_step_order IS NOT NULL))'
+  ) OR NOT EXISTS (
+    SELECT FROM pg_trigger WHERE tgrelid = requests AND tgname = 'tg_po_request_cursor'
+      AND tgenabled IN ('O','A') AND tgtype = 23 AND tgfoid = 'po_request_check_cursor()'::regprocedure
+  ) THEN
+    RAISE EXCEPTION 'missing or unguarded approval cursor';
+  END IF;
+  FOREACH evidence IN ARRAY ARRAY['${AWARD_TABLES.join("'::regclass, '")}'::regclass] LOOP
+    -- 58 = BEFORE UPDATE OR DELETE OR TRUNCATE, statement-level.
+    IF NOT EXISTS (
+      SELECT FROM pg_trigger WHERE tgrelid = evidence AND tgname = 'tg_po_evidence_preserve'
+        AND tgenabled IN ('O','A') AND tgtype = 58 AND tgfoid = 'po_request_preserve_history()'::regprocedure
+    ) THEN RAISE EXCEPTION 'missing immutable order evidence on %', evidence;
+    END IF;
+  END LOOP;
   -- The bootstrap's default DML grants apply only in public. In the scratch
   -- schema check the ceiling, including PUBLIC, grant options and column ACLs.
-  IF has_table_privilege('rasta_procurement', requests, 'TRUNCATE, REFERENCES, TRIGGER')
-  OR EXISTS (
-    SELECT FROM pg_class t, LATERAL aclexplode(t.relacl) acl
-    WHERE t.oid = requests AND acl.grantee <> t.relowner
-      AND (acl.grantee <> 'rasta_procurement'::regrole OR acl.is_grantable
-           OR lower(acl.privilege_type) NOT IN ('${PROCUREMENT_DML.join("', '")}'))
-  ) OR EXISTS (
-    SELECT FROM pg_attribute WHERE attrelid = requests AND attacl IS NOT NULL
-  ) THEN
-    RAISE EXCEPTION 'excessive approval request privileges';
-  END IF;
+  FOREACH requests IN ARRAY ARRAY['purchase_order_approval_request'::regclass,
+    '${AWARD_TABLES.join("'::regclass, '")}'::regclass] LOOP
+    IF has_table_privilege('rasta_procurement', requests, 'TRUNCATE, REFERENCES, TRIGGER')
+    OR EXISTS (
+      SELECT FROM pg_class t, LATERAL aclexplode(t.relacl) acl
+      WHERE t.oid = requests AND acl.grantee <> t.relowner
+        AND (acl.grantee <> 'rasta_procurement'::regrole OR acl.is_grantable
+             OR lower(acl.privilege_type) NOT IN ('${PROCUREMENT_DML.join("', '")}'))
+    ) OR EXISTS (
+      SELECT FROM pg_attribute WHERE attrelid = requests AND attacl IS NOT NULL
+    ) THEN
+      RAISE EXCEPTION 'excessive approval request privileges';
+    END IF;
+  END LOOP;
 END`;
 
 /**
@@ -4700,6 +4733,7 @@ export const EXPECTED = {
       'approval_policy',
       'approval_policy_audit',
       APPROVAL_REQUEST,
+      ...AWARD_TABLES,
     ],
     types: [],
     triggers: [
@@ -4731,6 +4765,15 @@ export const EXPECTED = {
       'tg_approval_policy_guard',
       'tg_approval_policy_preserve',
       'tg_approval_policy_audit_guard',
+      'tg_po_request_preserve',
+      'tg_po_observation_bind',
+      'tg_po_decision_bind',
+      'tg_po_request_cursor',
+      'tg_po_decision_cursor',
+      'tg_po_check_consumption',
+      'tg_po_check_issue',
+      'tg_po_check_quotation',
+      'tg_po_evidence_preserve',
     ],
     functions: [
       'demand_aggregation_guard',
@@ -4745,6 +4788,12 @@ export const EXPECTED = {
       'quotation_receipt_check',
       'approval_policy_guard',
       'approval_policy_preserve_history',
+      'po_request_preserve_history',
+      'po_verify_step_binding',
+      'po_request_check_cursor',
+      'po_decision_require_cursor',
+      'po_check_issued_set',
+      'po_check_quotation_scope',
     ],
     indexes: [
       'ux_demand_aggregation_org_id',
@@ -4770,6 +4819,8 @@ export const EXPECTED = {
       'ux_po_policy_sequence',
       'ux_po_policy_active',
       'ix_po_policy_hierarchy',
+      'ux_po_request_live',
+      'ux_po_single_selected',
     ],
     constraints: [
       'fk_demand_request_aggregation',
@@ -4795,6 +4846,12 @@ export const EXPECTED = {
       'ck_po_policy_evidence',
       'ck_po_policy_audit_versions',
       'fk_po_policy_audit_policy',
+      'ck_po_request_policy',
+      'ck_po_request_cursor',
+      'uq_po_request_scope',
+      'fk_po_request_quotation',
+      'fk_po_observation_scope',
+      'fk_po_decision_scope',
       // COM-007 PR 2: demands still to follow an ended window, the sweeper's claim, a cancellation.
       'ck_demand_aggregation_follow',
       'ck_demand_aggregation_sweep_claim',
