@@ -553,6 +553,19 @@ function verifiedPurchases(
   return Prisma.sql`
     WITH candidates AS (
       SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
+             -- Match purchase-settlement.ts without hiding ambiguous candidates from count(*).
+             EXISTS (
+               SELECT 1 FROM journal original
+                WHERE original.organization_id = ${organizationId} AND original.id = s.journal_id
+                  AND original.transaction_id = t.id AND original.journal_type = 'SETTLEMENT'
+                  AND original.reverses_id IS NULL AND original.id <> ''
+                  AND original.posted_by = s.settled_by AND original.posted_by <> ''
+                  AND original.posted_at = s.settled_at AND s.settled_at = t.settled_at
+                  AND NOT EXISTS (
+                    SELECT 1 FROM journal reversal
+                     WHERE reversal.organization_id = ${organizationId} AND reversal.reverses_id = original.id
+                  )
+             ) AS original_posted,
              s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
              ${exact ? Prisma.sql`, r.id AS reversal_id, r.status::text AS case_status` : Prisma.empty}
              ${detail ? Prisma.sql`, count(*) OVER () AS matches` : Prisma.empty}
@@ -610,6 +623,7 @@ function verifiedPurchases(
                ELSE FALSE END) IS TRUE)
       ) evidence
       WHERE ${detail ? Prisma.sql`t.matches = 1 AND` : Prisma.empty} btrim(t.settlement_id) <> ''
+        AND t.original_posted
         ${'grantId' in lookup ? Prisma.sql`AND t.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}` : Prisma.empty}
         AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
         AND evidence.commission <= t.commission_amount_minor

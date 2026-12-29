@@ -211,6 +211,36 @@ describe('recovery of posted purchase points', () => {
       expectNoEffect();
     });
 
+    it('rechecks the original posting on retry and refuses missing or unavailable evidence', async () => {
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([purchase])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([purchase])
+        .mockRejectedValueOnce(new Error('private posting evidence'));
+
+      await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
+      await expect(inTransaction()).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+        message: 'A required service is temporarily unavailable',
+      });
+      expectNoEffect();
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(6);
+      for (const index of [2, 5]) {
+        const query = tx.$queryRaw.mock.calls[index]?.[1] as { sql: string; values: unknown[] };
+        expect(query.sql).toContain('original.organization_id = ? AND original.id = s.journal_id');
+        expect(query.sql).toContain(
+          "original.transaction_id = t.id AND original.journal_type = 'SETTLEMENT'",
+        );
+        expect(query.sql).toContain(
+          'reversal.organization_id = ? AND reversal.reverses_id = original.id',
+        );
+        expect(query.sql).toContain('AND t.original_posted');
+        expect(query.values).toContain(organizationId);
+      }
+    });
+
     it.each(['conflict', 'balance', 'level', 'sequence', 'audit', 'mismatched receipt'])(
       'throws a sanitized error for settlement rollback on %s failure',
       async (step) => {
