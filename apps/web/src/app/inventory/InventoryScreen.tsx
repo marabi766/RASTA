@@ -2,7 +2,8 @@ import { OrganizationReference } from '@/app/OrganizationReference';
 import { readStockFocus } from '@/app/marketplace/offers/stock-focus';
 import { SELLER_OFFERS } from '@/app/nav';
 import { pickingReturnHref } from '@/app/orders/OrdersScreen';
-import { cursorPaginationSchema } from '@rasta/contracts';
+import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import { cursorPaginationSchema, organizationIdSchema } from '@rasta/contracts';
 import Link from 'next/link';
 import type { ReactElement } from 'react';
 
@@ -33,6 +34,8 @@ import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import { contextHref, withContext, type InContext } from '@/lib/page-context';
 import type { Binding } from '@/lib/unresolved-order';
 import { currentSession } from '@/server/current-session';
+import { webServerEnv } from '@/server/env';
+import { inventoryReadAccess } from '@/server/inventory-access';
 import { pageContext } from '@/server/page-context';
 import { hasSellerRole } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
@@ -40,6 +43,8 @@ import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import { sellerProductFilter } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { sessionWriteRoles } from '@/server/session-organization';
+import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
+import { fetchSuppliers } from '@/server/suppliers';
 import type {
   MovementPage,
   ReadResult,
@@ -291,6 +296,70 @@ function OfferManagementLink({
   );
 }
 
+const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
+const SUPPLIER_MATCH_LIMIT = 2;
+
+function stockSupplierPerformance(session: WebSession): Promise<ReactElement> | null {
+  if (!provincePageEnabled('/suppliers') || !provincePageEnabled('/inventory')) return null;
+  const actor = supplierActor(session);
+  const scope = supplierRecordScope(session);
+  const organizationId = actor?.organizationId;
+  if (
+    !actor ||
+    !scope ||
+    !organizationId ||
+    !canActAsSupplier(actor, organizationId) ||
+    !organizationIdSchema.safeParse(organizationId).success ||
+    !inventoryReadAccess(actor.roles, webServerEnv()).origin
+  )
+    return null;
+
+  // A second record or an incomplete directory page cannot establish one owner.
+  // Leave the private measurement to the supplier page, which rechecks ownership.
+  return fetchSuppliers(session, {
+    organizationIds: [organizationId],
+    limit: SUPPLIER_MATCH_LIMIT,
+  })
+    .catch(() => undefined)
+    .then((result) => {
+      const page = result?.kind === 'OK' ? result.data : null;
+      const supplier =
+        page && !page.hasMore && page.nextCursor === null && page.items.length === 1
+          ? page.items[0]
+          : undefined;
+      const path =
+        supplier?.organizationId === organizationId &&
+        supplier.displayName.trim() &&
+        SUPPLIER_SEGMENT.test(supplier.id)
+          ? supplierRecordHref(scope, supplier)
+          : null;
+      if (!path) {
+        return (
+          <p dir="rtl" className="text-sm text-content-muted">
+            گزارش عملکرد تأمین‌کننده در دسترس نیست.
+          </p>
+        );
+      }
+      return (
+        <ButtonLink
+          dir="rtl"
+          href={contextHref(
+            pageContext(session),
+            `${path}#supplier-performance`,
+            {},
+            { bindPath: true },
+          )}
+          tone="secondary"
+          target="_blank"
+          rel="noopener noreferrer"
+          referrerPolicy="no-referrer"
+        >
+          مشاهدهٔ عملکرد تأمین‌کننده <span className="text-xs">(زبانهٔ جدید)</span>
+        </ButtonLink>
+      );
+    });
+}
+
 // Stock read access and inventory commands grant no catalogue privileges.
 // Resolve seller access once on the server for the whole stock page.
 export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
@@ -308,7 +377,7 @@ export function InventoryScreen(props: InventoryScreenProps): ReactElement | Pro
 export function inventoryView(
   props: InventoryScreenProps,
   session: WebSession | null,
-): ReactElement {
+): ReactElement | Promise<ReactElement> {
   const { warehouses, query: requested, shipments = null, shipmentSides = [], write } = props;
   const denied =
     accessDenied(warehouses) ||
@@ -339,7 +408,7 @@ export function inventoryView(
     provincePageEnabled(SELLER_OFFERS) &&
     pageContext(session) === query.context,
   );
-  return (
+  const renderView = (supplierPerformance: ReactElement | null): ReactElement => (
     <div className="flex flex-col gap-6">
       {write?.notice ? <Alert tone="success">{INVENTORY_DONE_MESSAGES[write.notice]}</Alert> : null}
       {query.productId && (warehouses.kind === 'OK' || selection?.warehouse.kind === 'OK') ? (
@@ -384,6 +453,7 @@ export function inventoryView(
           query={query}
           write={write}
           canManageOffers={canManageOffers && query.productId === undefined}
+          supplierPerformance={supplierPerformance}
         />
       ) : null}
       {selection?.warehouse.kind === 'OK' && selection.movements ? (
@@ -398,6 +468,14 @@ export function inventoryView(
       ) : null}
     </div>
   );
+  const performance =
+    session &&
+    canManageOffers &&
+    selection?.warehouse.kind === 'OK' &&
+    selection.warehouse.data.id === query.warehouse
+      ? stockSupplierPerformance(session)
+      : null;
+  return performance ? performance.then(renderView) : renderView(null);
 }
 
 function WarehouseReadError({
@@ -551,11 +629,13 @@ function StockSection({
   query,
   write,
   canManageOffers,
+  supplierPerformance,
 }: {
   selection: InventorySelection;
   query: InContext<InventoryQuery>;
   write?: InventoryWriteView;
   canManageOffers: boolean;
+  supplierPerformance: ReactElement | null;
 }) {
   const { warehouse, stock } = selection;
 
@@ -578,7 +658,7 @@ function StockSection({
   const items = page?.items;
 
   return (
-    <Section headingId="stock" title={<>موجودی انبار {title}</>}>
+    <Section headingId="stock" title={<>موجودی انبار {title}</>} actions={supplierPerformance}>
       {write && page ? (
         <div className="mb-4 flex flex-col gap-2">
           {isEmptyWarehouse(page, query) && write.canOperate ? (
