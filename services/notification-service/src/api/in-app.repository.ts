@@ -8,8 +8,11 @@ import { NOTIFICATION_EVENTS } from '../events/published';
 import { SUPPRESSION_REASONS } from '../observability/metrics';
 import {
   ORDER_CANCELLED_RULE as cancelled,
+  ORDER_CANCELLED_SUPPLIER_RULE as supplierCancelled,
   ORDER_FULFILLED_RULE as fulfilled,
+  ORDER_FULFILLED_SUPPLIER_RULE as supplierFulfilled,
   ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
+  ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE as supplierConfirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
   PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
@@ -25,6 +28,8 @@ import {
 import { requireVisible } from './notification.visibility';
 import type { InAppState } from './notification.dto';
 import type { NotificationCursor } from './notification.cursor';
+
+const receiptPrompts = [fulfilled.ruleKey, supplierFulfilled.ruleKey];
 
 /**
  * Reads and transitions on a person's own in-app rows.
@@ -181,10 +186,10 @@ export class InAppRepository {
   }
 
   // Receipt and final cancellation retire the prompt even if fulfillment arrives late.
-  // A cancellation opt-out silences the notice but still records the recipient.
+  // A muted cancellation or supplier update still records the intended recipient.
   // Use that delivery history even after dismissal or a later preference change.
   private activeOrderFilter(): Prisma.Sql {
-    return Prisma.sql`AND (rule_key <> ${fulfilled.ruleKey} OR NOT EXISTS (
+    return Prisma.sql`AND (rule_key NOT IN (${Prisma.join(receiptPrompts)}) OR NOT EXISTS (
       SELECT 1 FROM notification_intent outcome
       JOIN notification_delivery delivery
         ON delivery.organization_id = outcome.organization_id AND delivery.intent_id = outcome.id
@@ -197,12 +202,17 @@ export class InAppRepository {
         AND outcome.status = 'DISPATCHED'
         AND delivery.user_id = in_app_notification.user_id
         AND delivery.channel = 'IN_APP'
-        AND ((outcome.rule_key = ${confirmed.ruleKey} AND outcome.source_event_name = ${confirmed.eventName}
-              AND delivery.status = 'SENT')
-          OR (outcome.rule_key = ${cancelled.ruleKey} AND outcome.source_event_name = ${cancelled.eventName}
-              AND (delivery.status = 'SENT'
-                OR (delivery.status = 'SUPPRESSED'
-                    AND delivery.suppression_reason = ${SUPPRESSION_REASONS.PREFERENCE_OPT_OUT}))))
+        AND (in_app_notification.rule_key, outcome.rule_key, outcome.source_event_name) IN (
+          (${fulfilled.ruleKey}, ${confirmed.ruleKey}, ${confirmed.eventName}),
+          (${fulfilled.ruleKey}, ${cancelled.ruleKey}, ${cancelled.eventName}),
+          (${supplierFulfilled.ruleKey}, ${supplierConfirmed.ruleKey}, ${supplierConfirmed.eventName}),
+          (${supplierFulfilled.ruleKey}, ${supplierCancelled.ruleKey}, ${supplierCancelled.eventName})
+        )
+        AND (delivery.status = 'SENT'
+          OR (delivery.status = 'SUPPRESSED'
+            AND delivery.suppression_reason = ${SUPPRESSION_REASONS.PREFERENCE_OPT_OUT}
+            AND (outcome.rule_key = ${cancelled.ruleKey} OR outcome.rule_key = ${supplierCancelled.ruleKey}
+              OR outcome.rule_key = ${supplierConfirmed.ruleKey})))
     ))`;
   }
 
@@ -216,7 +226,7 @@ export class InAppRepository {
         AND expires_at > ${now.toISOString()}::timestamptz
         AND rule_key IN (${Prisma.join(keys)})
         AND ${this.stateFilter(state)}
-        ${keys.includes(fulfilled.ruleKey) ? this.activeOrderFilter() : Prisma.empty}`;
+        ${receiptPrompts.some((key) => keys.includes(key)) ? this.activeOrderFilter() : Prisma.empty}`;
   }
 
   private inboxScope(
@@ -300,7 +310,7 @@ export class InAppRepository {
     const row = await client.inAppNotification.findFirst({
       where: { ...this.owned(actor, now), id },
     });
-    if (row?.ruleKey !== fulfilled.ruleKey) return row;
+    if (!row || !receiptPrompts.includes(row.ruleKey)) return row;
     const owner = this.verifiedActor(actor);
     const visible = await client.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT id FROM in_app_notification

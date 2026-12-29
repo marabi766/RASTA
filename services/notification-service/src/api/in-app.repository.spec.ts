@@ -6,8 +6,11 @@ import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
   ORDER_CANCELLED_RULE as cancelled,
+  ORDER_CANCELLED_SUPPLIER_RULE as supplierCancelled,
   ORDER_FULFILLED_RULE as fulfilled,
+  ORDER_FULFILLED_SUPPLIER_RULE as supplierFulfilled,
   ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
+  ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE as supplierConfirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
   PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
@@ -98,6 +101,7 @@ describe('in-app deployment scope', () => {
         'order.funds-held-supplier',
         'order.confirmed',
         'order.fulfilled',
+        'order.fulfilled-supplier',
         'order.receipt-confirmed',
         'order.receipt-confirmed-supplier',
         'order.cancelled',
@@ -735,27 +739,33 @@ describe('active order prompts and refund warnings', () => {
     }
   }
 
-  it.each(
-    [confirmed, cancelled].flatMap((rule) =>
-      [true, false].map((first) => ({ rule, first, key: rule.ruleKey })),
-    ),
-  )('retires only the matched prompt for $key, outcome first = $first', async ({ rule, first }) => {
+  const receiptOutcomes = [
+    { prompt: fulfilled, rule: confirmed },
+    { prompt: fulfilled, rule: cancelled },
+    { prompt: supplierFulfilled, rule: supplierConfirmed },
+    { prompt: supplierFulfilled, rule: supplierCancelled },
+  ];
+  const dispatchOrders = receiptOutcomes.flatMap(({ prompt, rule }) =>
+    [true, false].map((first) => ({ prompt, rule, first, key: rule.ruleKey })),
+  );
+
+  it.each(dispatchOrders)('$key retires prompt, first=$first', async ({ prompt, rule, first }) => {
     const order = { subject: 'ORD_1' };
     const outcome = (): void => deliver('R', rule, 2, order);
     if (first) outcome();
-    deliver('Z', fulfilled, 1, order);
-    deliver('A', fulfilled, 1, { subject: 'ORD_2' });
+    deliver('Z', prompt, 1, order);
+    deliver('A', prompt, 1, { subject: 'ORD_2' });
     if (!first) outcome();
     expect(await inbox.listPage({ actor, now, limit: 1 })).toEqual({
       rows: [{ id: 'R' }],
       hasMore: true,
     });
-    expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: fulfilled.ruleKey })).toEqual({
+    expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: prompt.ruleKey })).toEqual({
       rows: [{ id: 'A' }],
       hasMore: false,
     });
     expect(await inbox.unreadCount(actor, 3)).toBe(2);
-    inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: fulfilled.ruleKey });
+    inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: prompt.ruleKey });
     await expect(
       inbox.asActor(() => inbox.repository.findOwned(actor, 'Z', now)),
     ).resolves.toBeNull();
@@ -780,28 +790,28 @@ describe('active order prompts and refund warnings', () => {
 
   const muted = { status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT' };
 
-  it.each([true, false])(
-    'retires only the matching prompt for a muted cancellation, cancellation first = %s',
-    async (first) => {
+  it.each(dispatchOrders.filter(({ rule }) => rule !== confirmed))(
+    'retires only the matching prompt for a muted $key, outcome first = $first',
+    async ({ prompt, rule, first }) => {
       const order = { subject: 'ORD_1' };
-      const cancel = (): void => deliver('C', cancelled, 2, { ...order, ...muted });
-      if (first) cancel();
-      deliver('Z', fulfilled, 1, order);
-      deliver('A', fulfilled, 1, { subject: 'ORD_2' });
-      if (!first) cancel();
+      const outcome = (): void => deliver('C', rule, 2, { ...order, ...muted });
+      if (first) outcome();
+      deliver('Z', prompt, 1, order);
+      deliver('A', prompt, 1, { subject: 'ORD_2' });
+      if (!first) outcome();
       expect(await inbox.listPage({ actor, now, limit: 1 })).toEqual({
         rows: [{ id: 'A' }],
         hasMore: false,
       });
       expect(await inbox.unreadCount(actor, 2)).toBe(1);
       // Repeated evidence for the same order must leave pagination and the count unchanged.
-      deliver('C2', cancelled, 2, { ...order, ...muted });
+      deliver('C2', rule, 2, { ...order, ...muted });
       expect(await inbox.listPage({ actor, now, limit: 1, state: 'UNREAD' })).toEqual({
         rows: [{ id: 'A' }],
         hasMore: false,
       });
       expect(await inbox.unreadCount(actor, 2)).toBe(1);
-      inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: fulfilled.ruleKey });
+      inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: prompt.ruleKey });
       await expect(
         inbox.asActor(() => inbox.repository.findOwned(actor, 'Z', now)),
       ).resolves.toBeNull();
@@ -821,11 +831,11 @@ describe('active order prompts and refund warnings', () => {
     },
   );
 
-  it.each([confirmed, cancelled])(
-    'rejects unrelated or unsupported $ruleKey evidence',
-    async (rule) => {
+  it.each(receiptOutcomes)(
+    'rejects unrelated or unsupported $rule.ruleKey evidence',
+    async ({ prompt, rule }) => {
       const order = { subject: 'ORD_1' };
-      deliver('P', fulfilled, 1, order);
+      deliver('P', prompt, 1, order);
       deliver('B', rule, 2, { ...order, organizationId: 'ORG_B' });
       deliver('C', rule, 2, { ...order, userId: 'USR_B' });
       deliver('D', rule, 2, { ...order, status: 'SUPPRESSED' });
@@ -836,8 +846,9 @@ describe('active order prompts and refund warnings', () => {
       deliver('I', rule, 2, { ...order, ...muted, suppressionReason: 'NO_ADDRESS' });
       deliver('J', rule, 2, { ...order, status: 'FAILED' });
       deliver('K', confirmed, 2, { ...order, ...muted });
+      deliver('L', prompt === fulfilled ? supplierCancelled : cancelled, 2, { ...order, ...muted });
       expect((await inbox.listPage({ actor, now, limit: 1 })).rows).toEqual([{ id: 'P' }]);
-      inbox.findFirst.mockResolvedValue({ id: 'P', ruleKey: fulfilled.ruleKey });
+      inbox.findFirst.mockResolvedValue({ id: 'P', ruleKey: prompt.ruleKey });
       await expect(
         inbox.asActor(() => inbox.repository.findOwned(actor, 'P', now)),
       ).resolves.toMatchObject({ id: 'P' });

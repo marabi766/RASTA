@@ -311,6 +311,7 @@ describe('supplier notice recipients', () => {
     REVIEW_SUBMITTED: reviewSubmitted,
     ORDER_CREATED: (supplier: string) => orderCreated('ORG-BUYER', supplier),
     ORDER_FUNDS_HELD: (supplier: string) => orderFundsHeld.makeEvent('ORG-BUYER', supplier),
+    ORDER_FULFILLED: (supplier: string) => orderFulfilled('ORG-BUYER', supplier),
     ORDER_RECEIPT_CONFIRMED: (supplier: string) =>
       orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
     ORDER_COMPLETED: (supplier: string) => orderCompleted(orderFulfilled('ORG-BUYER', supplier)),
@@ -324,6 +325,7 @@ describe('supplier notice recipients', () => {
     const isOrder =
       name === 'ORDER_CREATED' ||
       name === 'ORDER_FUNDS_HELD' ||
+      name === 'ORDER_FULFILLED' ||
       name === 'ORDER_RECEIPT_CONFIRMED' ||
       name === 'ORDER_COMPLETED';
     const decision =
@@ -377,6 +379,7 @@ describe('supplier notice recipients', () => {
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
+    'ORDER_FULFILLED',
     'ORDER_RECEIPT_CONFIRMED',
     'ORDER_COMPLETED',
   ] as const;

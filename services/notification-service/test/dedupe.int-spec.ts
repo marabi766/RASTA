@@ -113,7 +113,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect((await rowsFor(w.prisma, foreign)).inApp).toHaveLength(0);
   });
 
-  it('delivers one in-app fulfillment notice per buyer recipient across both replay layers', async () => {
+  it('keeps one fulfillment notice per buyer and suppresses a supplier without opt-in on replay', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -137,9 +137,21 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     await current.worker.tick();
 
-    expect(current.recipients.queries).toEqual([
-      expect.objectContaining({ organizationId: buyer, roles: recipients.map(({ role }) => role) }),
-    ]);
+    expect(current.recipients.queries).toHaveLength(2);
+    expect(current.recipients.queries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          organizationId: buyer,
+          roles: recipients.map(({ role }) => role),
+        }),
+        expect.objectContaining({
+          organizationId: supplier,
+          roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+          excludedRoles: ['AUDITOR'],
+          fresh: true,
+        }),
+      ]),
+    );
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({ orderId: event.aggregateId });
@@ -158,7 +170,11 @@ describe('semantic deduplication against PostgreSQL', () => {
       });
       expect(JSON.stringify(notice)).not.toContain('PRIVATE-TRACK');
     }
-    expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
+    const sellerRows = await rowsFor(w.prisma, supplier);
+    expect(sellerRows.inApp).toHaveLength(0);
+    expect(sellerRows.deliveries).toEqual([
+      expect.objectContaining({ status: 'SUPPRESSED', suppressionReason: 'PREFERENCE_OPT_OUT' }),
+    ]);
   });
 
   it.each([
@@ -208,7 +224,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect(seller.inApp).toHaveLength(0);
   });
 
-  it('delivers receipt, completion and settlement notices once per party across retries', async () => {
+  it('delivers fulfillment, receipt, completion and settlement notices once per party across retries', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -220,12 +236,13 @@ describe('semantic deduplication against PostgreSQL', () => {
     const current = wire(undefined, {}, rules, w.prisma);
     current.recipients.answers.set(buyer, [{ userId, role: 'PROCUREMENT_USER' }]);
     current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    const pending = orderFulfilled(buyer, supplier);
     const receipt = orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     const completed = orderCompleted(receipt);
     const other = orderCompleted(orderFulfilled(buyer, supplier));
     const started = orderSettlementStarted(buyer, supplier);
     const failed = orderSettlementFailed(buyer, supplier);
-    const events = [receipt, completed, other, started, failed];
+    const events = [pending, receipt, completed, other, started, failed];
     const topic = SOURCE_TOPICS.marketplace;
     await expect(
       deliver(current, { ...completed, tenantId: supplier }, topic),
@@ -281,6 +298,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect(rows.inApp).toHaveLength(events.length);
     const supplierRows = await rowsFor(w.prisma, supplier);
     const supplierNotices = [
+      { ruleKey: 'order.fulfilled-supplier', subjectId: pending.aggregateId },
       { ruleKey: 'order.receipt-confirmed-supplier', subjectId: receipt.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: completed.aggregateId },
       { ruleKey: 'order.completed-supplier', subjectId: other.aggregateId },
@@ -396,7 +414,8 @@ describe('semantic deduplication against PostgreSQL', () => {
       expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
     }
     const sellerRows = await rowsFor(w.prisma, supplier);
-    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey)).toEqual([key + '-supplier']);
+    const expected = first ? [key + '-supplier'] : [key + '-supplier', 'order.fulfilled-supplier'];
+    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey).sort()).toEqual(expected.sort());
     expect(sellerRows.inApp).toHaveLength(0);
     const inbox = new InAppRepository(
       w.prisma,
