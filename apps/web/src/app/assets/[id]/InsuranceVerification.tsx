@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -53,13 +54,17 @@ type Row = Lookup['history'][number] & {
 type Choice = { row: Row | ReceiptPolicyMatch; refresh: Refresh; pending: boolean };
 const fa = (count: number): string => toPersianDigits(String(count));
 
-function sameScope(left: Refresh, right: Refresh): boolean {
+function samePolicy(left: Refresh, right: Refresh): boolean {
   return (
-    left.token === right.token &&
     left.assetId === right.assetId &&
     left.policyId === right.policyId &&
-    left.csrfToken === right.csrfToken
+    left.csrfToken === right.csrfToken &&
+    left.receiptSnapshot === right.receiptSnapshot
   );
+}
+
+function sameScope(left: Refresh, right: Refresh): boolean {
+  return left.token === right.token && samePolicy(left, right);
 }
 
 function policyState(states: PolicyStates | undefined, scope: Refresh): PolicyState | undefined {
@@ -125,6 +130,7 @@ function fixtureMessage(state: State): string {
 const Verification = createContext<{
   dossier: Dossier | undefined;
   states: PolicyStates;
+  registerReceipt: (scope: Refresh) => () => void;
   check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
 
@@ -298,9 +304,8 @@ function VerificationBatch({
   );
 }
 
-// The history and renewal views render separate copies of the same card.
-// Share a read only within its signed policy view. A full check takes precedence
-// over an outstanding comparison, even if the comparison finishes last.
+// A full check takes precedence over an outstanding comparison, even if the
+// comparison finishes last.
 export function VerificationProvider({
   children,
   dossier,
@@ -308,16 +313,41 @@ export function VerificationProvider({
   children: ReactNode;
   dossier?: Dossier | undefined;
 }): ReactNode {
-  // Receipt lookups have independent verdicts but return to the same pinned dossier.
   const inheritedDossier = useVerificationDossier();
   const [states, setStates] = useState<PolicyStates>(new Map());
   const pending = useRef(new Map<string, CheckRequest>());
+  const receiptViews = useRef(new Set<Refresh>());
+  const registerReceipt = useCallback((scope: Refresh): (() => void) => {
+    const views = receiptViews.current;
+    const checks = pending.current;
+    views.add(scope);
+    return () => {
+      views.delete(scope);
+      // Re-running a lookup retires this view, even if its response is replayed.
+      // Other recipients of the same request still receive their own result.
+      checks.delete(scope.token);
+      setStates((previous) => {
+        if (!policyState(previous, scope)) return previous;
+        const next = new Map(previous);
+        next.delete(scope.token);
+        return next;
+      });
+    };
+  }, []);
+
   async function check(targets: readonly Refresh[], mode: CheckMode = 'full'): Promise<void> {
     const first = targets[0];
+    if (!first || targets.length > MAX_VERIFICATION_SELECTIONS) return;
+    // Capture only current matches. A later receipt lookup has its own new
+    // evidence and token. Only the user's original targets go to the server.
+    const recipients = new Set(targets);
+    for (const view of receiptViews.current) {
+      if (view.receiptSnapshot && targets.some((scope) => samePolicy(view, scope)))
+        recipients.add(view);
+    }
+    const requests = Array.from(recipients, (scope) => ({ scope, mode }));
     if (
-      !first ||
-      targets.length > MAX_VERIFICATION_SELECTIONS ||
-      targets.some((scope) => {
+      requests.some(({ scope }) => {
         const active = pending.current.get(scope.token);
         return (
           active &&
@@ -327,7 +357,6 @@ export function VerificationProvider({
       })
     )
       return;
-    const requests = targets.map((scope) => ({ scope, mode }));
     for (const request of requests) pending.current.set(request.scope.token, request);
     const activeRequests = (): CheckRequest[] =>
       requests.filter((request) => pending.current.get(request.scope.token) === request);
@@ -376,7 +405,9 @@ export function VerificationProvider({
   }
 
   return (
-    <Verification.Provider value={{ states, check, dossier: dossier ?? inheritedDossier }}>
+    <Verification.Provider
+      value={{ states, check, registerReceipt, dossier: dossier ?? inheritedDossier }}
+    >
       {children}
     </Verification.Provider>
   );
@@ -577,8 +608,13 @@ export function MatchedPolicyVerification({
 }): ReactNode {
   const context = useContext(Verification);
   const refresh = policy.verificationRefresh;
+  const registerReceipt = context?.registerReceipt;
+  const eligible = refresh && matchesReceiptScope(review, refresh) ? refresh : undefined;
+  useLayoutEffect(() => {
+    if (eligible?.receiptSnapshot) return registerReceipt?.(eligible);
+  }, [eligible, registerReceipt]);
   if (!refresh) return <p>{issuanceText[policy.issuance]}</p>;
-  if (!matchesReceiptScope(review, refresh)) return <p>{issuanceText.UNAVAILABLE}</p>;
+  if (!eligible) return <p>{issuanceText.UNAVAILABLE}</p>;
   // Receipt date matching is independent of the fixture and of offline issuance.
   // Only an explicit comparison scope belongs here. Retire it on any new read.
   const state = policyState(context?.states, refresh)?.fixture;
