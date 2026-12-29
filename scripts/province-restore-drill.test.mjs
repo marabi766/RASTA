@@ -631,7 +631,7 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'ledger_entry' | 'return_line'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'payment_reconciliation_task' | 'payment_reconciliation_resolution' | 'ledger_entry' | 'return_line'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
@@ -749,11 +749,14 @@ test('economic SQL checks every intent, task, resolution and ledger leg before h
         'SELECT 1 FROM public.wallet w ' +
           'WHERE w.organization_id = t.organization_id AND w.id = t.wallet_id AND w.currency = t.currency',
         'SELECT 1 FROM public.payment_intent p ' +
-          'WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id',
+          'WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id ' +
+          "AND (t.status <> 'DONE' OR (t.done_at IS NOT NULL " +
+          "AND trim(t.resolution) <> '' AND trim(t.resolved_by) <> ''))",
         'SELECT 1 FROM public.payment_reconciliation_task k ' +
           'JOIN public.payment_intent p ON p.organization_id = k.organization_id AND p.id = k.payment_intent_id ' +
           'WHERE k.organization_id = t.organization_id AND k.id = t.task_id ' +
-          'AND k.payment_intent_id = t.payment_intent_id',
+          'AND k.payment_intent_id = t.payment_intent_id ' +
+          "AND (t.status <> 'APPROVED' OR k.status = 'DONE')",
         'SELECT 1 FROM public.journal j WHERE j.id = t.journal_id ) AND EXISTS ( ' +
           'SELECT 1 FROM public.ledger_account a ' +
           'WHERE a.organization_id = t.organization_id AND a.id = t.account_id AND a.currency = t.currency',
@@ -784,6 +787,61 @@ test('one broken wallet link invalidates all intent evidence for just that tenan
     assert.deepEqual(evidence(link), [null, 1]);
   }
 });
+
+for (const [scenario, change, tasks, resolutions] of /** @type {const} */ ([
+  ['accepts pending review, requeue and automatic closure without a proposal', {}, 3, 2],
+  ['rejects DONE without a resolution', { resolution: null }, null, 2],
+  ['rejects DONE with a blank resolution', { resolution: '  ' }, null, 2],
+  ['rejects DONE without an actor', { actor: null }, null, 2],
+  ['rejects DONE with a blank actor', { actor: '  ' }, null, 2],
+  ['rejects DONE without a completion time', { doneAt: null }, null, 2],
+  ['rejects approval of an ESCALATED task', { review: 'APPROVED' }, 3, null],
+  ['rejects approval of a PENDING task', { requeue: 'APPROVED' }, 3, null],
+])) {
+  test(`reconciliation readback ${scenario}`, async (t) => {
+    const { sql } = await economicCheck(profile);
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const readback = db.prepare(`
+      WITH tenants(tenant) AS (VALUES ($a), ($b)),
+           payment_intent(organization_id, id) AS (
+             VALUES ($a, 'first'), ($a, 'second'), ($b, 'third')
+           ),
+           payment_reconciliation_task(
+             organization_id, id, payment_intent_id, status, resolution, resolved_by, done_at
+           ) AS (
+             VALUES ($a, 'auto', 'first', 'DONE', $resolution, $actor, $doneAt),
+                    ($a, 'queued', 'first', 'PENDING', NULL, NULL, NULL),
+                    ($a, 'review', 'second', 'ESCALATED', NULL, NULL, NULL),
+                    ($b, 'closed', 'third', 'DONE', 'REFUNDED', 'approver', '2026-01-02T00:00:00Z')
+           ),
+           payment_reconciliation_resolution(organization_id, task_id, payment_intent_id, status) AS (
+             VALUES ($a, 'queued', 'first', $requeue),
+                    ($a, 'review', 'second', $review),
+                    ($b, 'closed', 'third', 'APPROVED')
+           )
+      SELECT ${fixtureAggregate(sql, 'payment_reconciliation_task')} AS tasks,
+             ${fixtureAggregate(sql, 'payment_reconciliation_resolution')} AS resolutions
+      FROM tenants ORDER BY tenant`);
+    const evidence = readback.all({
+      a: tenants[0],
+      b: tenants[1],
+      resolution: 'NOTHING_TO_RECONCILE',
+      actor: 'sweeper',
+      doneAt: '2026-01-01T00:00:00Z',
+      review: 'PENDING_APPROVAL',
+      requeue: 'REJECTED',
+      ...change,
+    });
+    assert.deepEqual(
+      evidence.map((row) => [row.tasks, row.resolutions]),
+      [
+        [tasks, resolutions],
+        [1, 1],
+      ],
+    );
+  });
+}
 
 /** @param {import('node:test').TestContext} t */
 function restoredLedger(t) {
@@ -3708,6 +3766,8 @@ test('guarded snapshot CLI rejects payment evidence from the other tenant before
   const steps = verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
   assert.match(steps, /wallet in the same organization and currency/);
   assert.match(steps, /same tenant, task and intent/);
+  assert.match(steps, /DONE tasks for a resolution, actor and completion time/);
+  assert.match(steps, /approved resolution must reference a DONE task/);
   assert.match(steps, /Never patch restored rows or regenerate fingerprints/);
   assert.equal(report.cleanup.passed, true);
   assert.deepEqual(operations.slice(-3), [
