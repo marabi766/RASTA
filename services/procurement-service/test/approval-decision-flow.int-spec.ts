@@ -29,6 +29,8 @@ import request from 'supertest';
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
 import type { ProcurementEnv } from '../src/config/env';
+import { aggregationViewSchema, demandViewSchema } from '../src/demand/dto';
+import { demandAggregatedPayload, demandIdsDigest } from '../src/events/events';
 import { PolicyHierarchy } from '../src/policy/policy-hierarchy.client';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -411,7 +413,8 @@ function approvalDecisions(
 ): Promise<unknown[]> {
   return db.$queryRaw<unknown[]>`
     SELECT step_order AS "stepOrder", authority_organization_id AS authority, step_role AS role,
-      actor, decision, reason FROM purchase_order_approval_decision
+      actor, decision, reason, decided_at AS "decidedAt", request_id AS "requestId",
+      correlation_id AS "correlationId" FROM purchase_order_approval_decision
     WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND approval_id=${approvalId}
     ORDER BY step_order`;
 }
@@ -475,13 +478,11 @@ async function checkOrder(
   return { rows, events };
 }
 
+type CompetitiveRfq = Awaited<ReturnType<typeof competitiveRfq>>;
+
 async function requestRound(
   requester: ReturnType<typeof client>,
-  {
-    id,
-    selection,
-    rfqQuantity,
-  }: Pick<Awaited<ReturnType<typeof competitiveRfq>>, 'id' | 'selection' | 'rfqQuantity'>,
+  { id, selection, rfqQuantity }: Pick<CompetitiveRfq, 'id' | 'selection' | 'rfqQuantity'>,
   supplierOrganizationId: string,
   authorities: readonly string[],
 ) {
@@ -736,8 +737,10 @@ const grant = { decision: 'GRANT' } as const;
 type Decision = typeof grant | { decision: 'REJECT'; reason: string };
 const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
 
+type ApprovalEvents = Awaited<ReturnType<typeof approvalEvents>>;
+
 function expectDenials(
-  audits: Awaited<ReturnType<typeof approvalEvents>>,
+  audits: ApprovalEvents,
   authority: string,
   approvalId: string,
   actorId: string,
@@ -815,6 +818,64 @@ function signedReviewer(
   };
 }
 
+async function checkDecisions(
+  db: PrismaService['client'],
+  organizationId: string,
+  rfqId: string,
+  approvalId: string,
+  reviewers: ReturnType<ReturnType<typeof signedReviewer>>[],
+): Promise<ApprovalEvents> {
+  const actions = await approvalEvents(db, organizationId);
+  expect(actions).toHaveLength(1 + reviewers.length);
+  const expected = reviewers.map(({ receipt, evidence }) => {
+    const event = actions[receipt.stepOrder]!;
+    expect(event).toMatchObject({
+      eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+      partitionKey: rfqId,
+    });
+    const decision = purchaseOrderApprovalDecisionPayloadSchema.parse(
+      eventEnvelopeSchema.parse(event.payload).payload,
+    );
+    expect(decision).toMatchObject({
+      ...receipt,
+      action: 'DECIDED',
+      organizationId,
+      rfqId,
+      actorId: evidence.actor.userId,
+      authorityOrganizationId: evidence.authority,
+    });
+    // A replay must retain the original decision's time and request, even for an identical vote.
+    return {
+      ...evidence,
+      decidedAt: new Date(decision.decidedAt),
+      requestId: decision.requestId,
+      correlationId: decision.correlationId,
+    };
+  });
+  expect(await approvalDecisions(db, organizationId, rfqId, approvalId)).toStrictEqual(expected);
+  return actions;
+}
+
+function expectGroupedTerms(
+  terms: ApprovalDetail['terms'],
+  { organizationId, id, selection, original }: CompetitiveRfq,
+): void {
+  expect(terms).toMatchObject({
+    organizationId,
+    rfqId: id,
+    rfqVersion: selection.expectedVersion,
+    quotationId: original.quotationId,
+    supplierOrganizationId: original.supplierOrganizationId,
+    quantity: 5,
+    revision: 2,
+    rank: 1,
+    tied: false,
+    justification: null,
+    unitPriceMinor,
+    amountMinor: '45035996273704965',
+  });
+}
+
 it('freezes the five-unit group at the winning sealed revision through approval and replay', () =>
   groupedRound('SUBSTITUTION'));
 
@@ -850,20 +911,7 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
     const approve = reviewer(authority, userId, 1, decisionKey, grant);
     const detail = await approve.readDetail();
     const { terms } = detail;
-    expect(terms).toMatchObject({
-      organizationId,
-      rfqId: id,
-      rfqVersion: selection.expectedVersion,
-      quotationId: original.quotationId,
-      supplierOrganizationId: original.supplierOrganizationId,
-      quantity: 5,
-      revision: 2,
-      rank: 1,
-      tied: false,
-      justification: null,
-      unitPriceMinor,
-      amountMinor: '45035996273704965',
-    });
+    expectGroupedTerms(terms, evaluated);
 
     const requested = await approvalEvents(db, organizationId);
     expect(requested).toHaveLength(1);
@@ -981,9 +1029,7 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
         amount: terms.amountMinor,
       });
       await checkHistory('APPROVED', null, order);
-      expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual([
-        approve.evidence,
-      ]);
+      const actions = await checkDecisions(db, organizationId, id, approvalId, [approve]);
       expect(
         await db.$queryRaw`
           SELECT status, terms FROM purchase_order_approval_request
@@ -1002,22 +1048,8 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
         status: 'AWARDED',
         version: selection.expectedVersion + 1,
       });
-      const actions = await approvalEvents(db, organizationId);
-      expect(actions).toHaveLength(2);
       expect(actions[0]).toStrictEqual(requested[0]);
       expect(await approvalEvents(db, authority)).toStrictEqual(denials);
-      expect(
-        purchaseOrderApprovalDecisionPayloadSchema.parse(
-          eventEnvelopeSchema.parse(actions[1]!.payload).payload,
-        ),
-      ).toMatchObject({
-        ...approve.receipt,
-        action: 'DECIDED',
-        organizationId,
-        rfqId: id,
-        actorId: userId,
-        authorityOrganizationId: authority,
-      });
       expectNotDisclosed([actions, stored.events], [...confidential, decisionKey, amountMinor]);
       return { ...stored, actions };
     };
@@ -1056,20 +1088,68 @@ async function groupedRound(challenge: 'SUBSTITUTION' | 'MEMBERSHIP_LOSS'): Prom
   }
 }
 
+async function captureGroup(h: RfqHarness, { organizationId, id }: CompetitiveRfq) {
+  const buyer = h.admin(organizationId);
+  const [event] = await h.events(organizationId, 'DEMAND_AGGREGATED');
+  const { aggregationId, productId, demandIdsSha256 } = demandAggregatedPayload.parse(event);
+  const read = async () => {
+    const aggregation = await buyer.aggregation(aggregationId).expect(200);
+    const page = await buyer.demands('?aggregationId=' + aggregationId).expect(200);
+    expect(page.body.nextCursor).toBeNull();
+    return {
+      aggregation: aggregationViewSchema.parse(aggregation.body),
+      demands: demandViewSchema.array().parse(page.body.items),
+    };
+  };
+  const original = await read();
+  expect(original.aggregation).toMatchObject({
+    id: aggregationId,
+    organizationId,
+    productId,
+    status: 'RFQ_ISSUED',
+    rfqId: id,
+    demandCount: 2,
+    totalQuantity: 5,
+  });
+  const demandIds = original.demands.map((demand) => demand.id);
+  expect(demandIdsDigest(demandIds)).toBe(demandIdsSha256);
+  expect(original.demands).toHaveLength(2);
+  for (const quantity of [2, 3]) {
+    expect(original.demands).toContainEqual(
+      expect.objectContaining({ organizationId, productId, aggregationId, quantity }),
+    );
+  }
+  return {
+    rfqFields: { aggregationId, productId, totalQuantity: 5 },
+    privateValues: [aggregationId, productId, ...demandIds, demandIdsSha256],
+    async checkUnchanged(): Promise<void> {
+      expect(await read()).toStrictEqual(original);
+    },
+  };
+}
+
 it('issues one order on final approval, recovers both grants and refuses changed or revoked retries', () =>
   signedRound('APPROVED'));
 
 it('recovers a lost signed final rejection, preserves the first grant and denies revoked retries without issuing a PO', () =>
   signedRound('REJECTED'));
 
-async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
-  const h = await startApprovalApi();
+it('recovers a lost final rejection of a grouped sealed quote without changing the demands, first grant or evaluated RFQ', () =>
+  signedRound('REJECTED', 'COMPETITIVE'));
+
+async function signedRound(
+  outcome: 'APPROVED' | 'REJECTED',
+  bidding: 'SINGLE' | 'COMPETITIVE' = 'SINGLE',
+): Promise<void> {
+  const h = await (bidding === 'COMPETITIVE' ? startCompetitiveRfqApi() : startApprovalApi());
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
   let users: Awaited<ReturnType<typeof signedUsers>> | undefined;
   try {
     const { api } = h;
-    const evaluated = await evaluatedRfq(h, suppliers);
+    const competitive = bidding === 'COMPETITIVE' ? await competitiveRfq(h, suppliers) : undefined;
+    const evaluated = competitive ?? (await evaluatedRfq(h, suppliers));
+    const group = competitive ? await captureGroup(h, competitive) : undefined;
     const { organizationId, id, selection } = evaluated;
     const db = api.prisma.client;
     const { OIDC_ISSUER_URL: issuer, OIDC_AUDIENCE: audience } = api.app.get<ProcurementEnv>(ENV);
@@ -1084,7 +1164,7 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     const { approvalId, checkHistory, amountMinor } = await requestRound(
       buyer,
       evaluated,
-      suppliers[0]!,
+      competitive?.original.supplierOrganizationId ?? suppliers[0]!,
       authorities,
     );
     const path = '/v1/purchase-order-approvals/' + approvalId;
@@ -1110,7 +1190,8 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     const terms = await first.observe();
     expect(pending.body).toStrictEqual({ approvalId, currentStepOrder: 1, terms });
     expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
-    const checkState = async (status: 'PENDING' | typeof outcome): Promise<void> => {
+    if (competitive) expectGroupedTerms(terms, competitive);
+    const checkState = async (status: 'PENDING' | typeof outcome): Promise<ApprovalEvents> => {
       const cursor = status === 'PENDING' ? 2 : null;
       const stored = await checkOrder(
         db,
@@ -1126,15 +1207,21 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
         SELECT status, current_step_order AS cursor, terms FROM purchase_order_approval_request
         WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId}`,
       ).toStrictEqual([{ status: status === 'APPROVED' ? 'CONSUMED' : status, cursor, terms }]);
-      expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual(
-        status === 'PENDING' ? [first.evidence] : [first.evidence, final.evidence],
-      );
+      const rfq = await h.admin(organizationId).rfq(id).expect(200);
+      expect(rfqViewSchema.parse(rfq.body)).toMatchObject({
+        id,
+        organizationId,
+        ...group?.rfqFields,
+        status: status === 'APPROVED' ? 'AWARDED' : 'EVALUATED',
+        version: selection.expectedVersion + Number(status === 'APPROVED'),
+      });
+      await group?.checkUnchanged();
+      const reviewers = status === 'PENDING' ? [first] : [first, final];
+      return checkDecisions(db, organizationId, id, approvalId, reviewers);
     };
 
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
-    await checkState('PENDING');
-    const intermediate = await approvalEvents(db, organizationId);
-    expect(intermediate).toHaveLength(2);
+    const intermediate = await checkState('PENDING');
     expect(intermediate[0]).toMatchObject({
       eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
       partitionKey: id,
@@ -1151,50 +1238,23 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
       actorId: 'USR_SELECTOR',
     });
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
-    await checkState('PENDING');
-    expect(await approvalEvents(db, organizationId)).toStrictEqual(intermediate);
+    expect(await checkState('PENDING')).toStrictEqual(intermediate);
 
     expect(await final.observe()).toStrictEqual(terms);
     await expect(final.decide()).rejects.toMatchObject({ code: 'ECONNRESET' });
     // The final decision must exist before any recovery request reaches the server.
-    await checkState(outcome);
-    const committed = await approvalEvents(db, organizationId);
-    expect(committed).toHaveLength(3);
+    const committed = await checkState(outcome);
     expect(committed.slice(0, 2)).toStrictEqual(intermediate);
-    for (const { receipt, evidence } of [first, final]) {
-      const event = committed[receipt.stepOrder]!;
-      expect(event).toMatchObject({
-        eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
-        partitionKey: id,
-      });
-      expect(
-        purchaseOrderApprovalDecisionPayloadSchema.parse(
-          eventEnvelopeSchema.parse(event.payload).payload,
-        ),
-      ).toMatchObject({
-        ...receipt,
-        action: 'DECIDED',
-        organizationId,
-        rfqId: id,
-        actorId: evidence.actor.userId,
-        authorityOrganizationId: evidence.authority,
-      });
-    }
     expectNotDisclosed(committed, [
       first.decisionKey,
       lostKey,
       reject.reason,
-      answer,
-      unitPriceMinor,
+      ...confidential,
+      ...(group?.privateValues ?? []),
       amountMinor,
     ]);
     const checkUnchanged = async (): Promise<void> => {
-      await checkState(outcome);
-      expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
-      expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
-        status: outcome === 'APPROVED' ? 'AWARDED' : 'EVALUATED',
-        version: selection.expectedVersion + Number(outcome === 'APPROVED'),
-      });
+      expect(await checkState(outcome)).toStrictEqual(committed);
     };
     // Recover the lost rejection before any write retry could repair a missing receipt.
     if (outcome === 'REJECTED') {
@@ -1238,6 +1298,13 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     failures.push((await challenged.decide().expect(404)).body);
     expect(revoked).toHaveBeenCalledWith(reviewerActor.userId);
     codes.push('NOT_FOUND', 'NOT_FOUND');
+    if (outcome === 'REJECTED') {
+      // The revoked signer must not turn the lost rejection into a grant with the same key.
+      revoked.mockClear();
+      failures.push((await challenged.decide(grant).expect(404)).body);
+      expect(revoked).toHaveBeenCalledWith(reviewerActor.userId);
+      codes.push('NOT_FOUND');
+    }
     await other.recover().expect('Cache-Control', 'private, no-store').expect(200, other.receipt);
     await checkUnchanged();
 
@@ -1250,15 +1317,17 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
         organizationId,
         id,
         selection.quotationId,
+        ...(competitive ? [competitive.rival.quotationId] : []),
+        ...(group?.privateValues ?? []),
+        terms.matrixDigest,
         ...suppliers,
         other.evidence.authority,
         first.decisionKey,
         lostKey,
         reject.reason,
         changedReason,
-        answer,
+        ...confidential,
         label,
-        unitPriceMinor,
         amountMinor,
         'APPROVED',
         'REJECTED',
