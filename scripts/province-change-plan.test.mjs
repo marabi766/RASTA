@@ -269,10 +269,14 @@ function offlineLauncher(root) {
    * @param {string} app
    * @param {string | null} databaseSetting
    * @param {'mismatch' | 'disabled' | 'bundle' | 'database'} [issue]
+   * @param {string} [notificationAssetSetting]
    */
-  return function launch(profile, digest, app, databaseSetting, issue) {
+  return function launch(profile, digest, app, databaseSetting, issue, notificationAssetSetting) {
     writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@rasta/' + app }));
-    writeFileSync(join(cwd, 'selection.json'), JSON.stringify({ digest, databaseSetting }));
+    writeFileSync(
+      join(cwd, 'selection.json'),
+      JSON.stringify({ digest, databaseSetting, notificationAssetSetting }),
+    );
     const args = ['--permission', '--allow-fs-read=' + process.cwd(), 'start.mjs'];
     for (const flags of [['--check'], []]) {
       const result = spawnSync(process.execPath, [...args, ...flags], {
@@ -354,6 +358,50 @@ test('forward export feeds the exact target profile to the bundle planner and la
   launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_INVENTORY', 'disabled');
   launch(profile, bundle.digest, 'procurement-service', 'DATABASE_URL_SUPPLIER', 'bundle');
 });
+
+for (const insurance of [true, false]) {
+  test(`insurance ${insurance ? 'enablement' : 'removal'} invalidates stale launch metadata despite unchanged services`, async (t) => {
+    const insured = { ...upgraded, modules: ['insurance', ...upgraded.modules] };
+    const current = insurance ? upgraded : insured;
+    const target = insurance ? insured : upgraded;
+    const { env, root } = fixture(t, current, [...retained, required]);
+    const before = await prepareBundle(env);
+    assert.ok(!('error' in before));
+    const proposal = JSON.stringify({ ...example, source: before.digest, modules: target.modules });
+    const preview = JSON.parse(offline([script], proposal, env));
+    assert.deepEqual(preview.enable, insurance ? ['insurance'] : []);
+    assert.deepEqual(preview.disable, insurance ? [] : ['insurance']);
+    assert.deepEqual(preview.start, []);
+    assert.deepEqual(preview.retireCandidates, []);
+
+    const profile = offline([script], proposal, { ...env, ...forwardMode });
+    assert.equal(profile, JSON.stringify(target) + '\n');
+    const active = { RASTA_PROVINCE_PROFILE: profile };
+    const bundle = await prepareBundle(active);
+    assert.ok(!('error' in bundle));
+    assert.equal(bundle.digest, profileDigest(target));
+    assert.deepEqual(bundle.plan, preview.target);
+    assert.deepEqual(bundle.plan.services, before.plan.services);
+    assert.deepEqual(bundle.plan.databaseSettings, before.plan.databaseSettings);
+    assert.ok(bundle.plan.services.includes('asset'));
+    assert.ok(bundle.plan.services.includes('notification'));
+    assert.equal('notificationAssetSetting' in bundle.plan, insurance);
+    assert.equal(bundle.plan.notificationAssetSetting, insurance ? 'ASSET_SERVICE_URL' : undefined);
+
+    // Neither the old proposal nor its compiled selection can be reused after activation.
+    offline([script], proposal, { ...env, ...active, ...forwardMode }, 1, staleProposal);
+    const launch = offlineLauncher(root);
+    launch(profile, before.digest, 'web', null, 'mismatch');
+    launch(profile, bundle.digest, 'web', null);
+
+    // Even with a fresh digest the notification package must carry the new dependency.
+    // Correct metadata reaches the missing-database guard in this offline fixture.
+    const app = 'notification-service';
+    const setting = 'DATABASE_URL_NOTIFICATION';
+    launch(profile, bundle.digest, app, setting, 'bundle', before.plan.notificationAssetSetting);
+    launch(profile, bundle.digest, app, setting, 'database', bundle.plan.notificationAssetSetting);
+  });
+}
 
 test('only the exact active province and module selection match the validated target evidence', (t) => {
   const { env, root } = fixture(t);
