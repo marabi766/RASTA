@@ -1069,6 +1069,67 @@ describe('InsuranceService', () => {
         },
       );
 
+      it.each([
+        ['DOC_POLICY', 'DOC_OTHER', 'DIFFERENT'],
+        ['DOC_POLICY', null, 'ABSENT'],
+        [null, 'DOC_POLICY', 'LINKED'],
+        ['DOC_OTHER', 'DOC_POLICY', 'LINKED'],
+      ] as const)(
+        'withholds a policy link changed from %s to %s during document verification until a fresh read',
+        async (before, after, result) => {
+          const { h, check, findMany, claim } = await start(enabled);
+          const previous = {
+            ...policy,
+            id: 'POL_PREVIOUS',
+            policyNumber: 'POL-0',
+            validFrom: new Date(policy.validFrom.getTime() - day),
+            validTo: policy.validFrom,
+            documentId: 'DOC_PREVIOUS',
+          };
+          findMany.mockResolvedValue([{ ...policy, documentId: before }, previous]);
+          h.findDocument
+            .mockImplementationOnce(async () => {
+              // The coverage reread has no ordering guarantee.
+              const updated = { ...policy, documentId: after };
+              findMany
+                .mockResolvedValueOnce([previous, updated])
+                .mockResolvedValue([updated, previous]);
+              return registered;
+            })
+            .mockResolvedValue(registered);
+
+          const pending = await check().expect(200);
+          expect(pending.body[0]).not.toHaveProperty('documentLink');
+          expect(pending.body[0]).toMatchObject({
+            id: policy.id,
+            verification: { source: 'FIXTURE', live: 'UNCONFIRMED' },
+            issuance: { source: 'OFFLINE', status: 'UNAVAILABLE' },
+            premiumMinor: dto.premiumMinor,
+          });
+          expect(pending.body[1].documentLink).toEqual({
+            checkId,
+            policyId: previous.id,
+            result: 'DIFFERENT',
+          });
+          expect(findMany).toHaveBeenLastCalledWith({
+            where: { organizationId: DEH1, assetId: ASSET_ID, deletedAt: null },
+            select: expect.objectContaining({ id: true, documentId: true }),
+          });
+
+          const fresh = await check().expect(200);
+          expect(fresh.body[0]).toEqual({
+            ...pending.body[0],
+            documentLink: { checkId, policyId: policy.id, result },
+          });
+          for (const response of [pending, fresh]) {
+            expect(response.text).not.toMatch(/DOC_POLICY|DOC_OTHER|DOC_PREVIOUS|documentId/);
+            expect(response.text).not.toContain(documentCheck);
+          }
+          expect(claim).not.toHaveBeenCalled();
+          expect(h.createPolicy).not.toHaveBeenCalled();
+        },
+      );
+
       it('withholds linkage for inaccessible, ambiguous or out-of-scope dossier selections', async () => {
         const { h, check, findRefs, http } = await start(enabled);
         for (const refs of [

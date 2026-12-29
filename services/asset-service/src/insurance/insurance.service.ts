@@ -854,16 +854,19 @@ export class InsuranceService {
     const checked = checks.some(Boolean);
     const selected =
       check && checked ? await this.selectedDocument(organizationId, assetId, check) : undefined;
-    // Recheck the source identity and coverage after all evidence lookups,
-    // before the final ownership check.
+    // Recheck the source and any requested document association after all evidence lookups.
     let changes: ComparisonPolicy[] = [];
+    let currentDocuments: ReadonlyMap<string, string | null> | undefined;
     if (checked) {
       const coverage = await this.repository.client.insurancePolicy.findMany({
         where,
-        select: comparisonPolicySelect,
+        select: { ...comparisonPolicySelect, ...(selected && { documentId: true }) },
       });
       coverage.forEach(assertScope);
       changes = coverageChanges(rows, coverage);
+      if (selected) {
+        currentDocuments = new Map(coverage.map(({ id, documentId }) => [id, documentId]));
+      }
     }
     // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
     const current = await this.ownedAsset(assetId);
@@ -882,8 +885,11 @@ export class InsuranceService {
       if (!canCompare || changedIds.has(row.id)) return { ...history, renewalEligible: false };
 
       const [verification, issuance] = checks[index] ?? [];
+      // A changed attachment invalidates only this comparison, independently of coverage.
       const result =
-        verification && selected ? documentLinkResult(selected, row.documentId) : undefined;
+        verification && selected && currentDocuments?.get(row.id) === row.documentId
+          ? documentLinkResult(selected, row.documentId)
+          : undefined;
       const decision = this.renewalDecision(ownershipGeneration, row, rows, now, changes);
       return {
         ...history,
