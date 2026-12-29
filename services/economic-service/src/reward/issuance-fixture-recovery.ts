@@ -34,8 +34,8 @@ type Offset = Checkpoint['awards'][number]['evidence']['offsets'][number];
 type Append = (offset: Readonly<Offset>) => Promise<void>;
 type Result = Awaited<ReturnType<IssuanceReversalSimulation['reconcile']>>;
 
-/** Retry only a posted beneficiary's revocation. The journal rechecks owner
- * evidence and both posting histories before acknowledging a write or replay.
+/** Retry against the beneficiary's frozen award, even after its rule is disabled.
+ * The journal checks the posting and owner evidence before a write or replay.
  * A lost acknowledgment (null) requires reopening the journal and retrying. */
 export async function recoverPostedIssuanceRevocation(
   journal: RewardFixtureJournal,
@@ -53,11 +53,9 @@ export async function recoverPostedIssuanceRevocation(
   )
     return null;
   const { organizationId, issuanceId } = scope;
-  const posted = journal.restoreIssuances({ organizationId }, owner, cutoff);
-  if (!posted?.reversal(scope)) return null;
   return journal.dispatchIssuance({ organizationId, issuanceId, status: 'REVOKED' }, cutoff, {
     owner,
-    resolveFixture: () => null,
+    postedBeneficiaryUserId: scope.beneficiaryUserId,
   });
 }
 

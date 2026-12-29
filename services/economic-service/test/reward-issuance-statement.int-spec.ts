@@ -24,6 +24,7 @@ import {
   createPendingFixtureDirectory,
   openPendingFixtureStore,
 } from '../src/reward/fixture-store';
+import { recoverPostedIssuanceRevocation } from '../src/reward/issuance-fixture-recovery';
 import { ParticipationService } from '../src/reward/participation.service';
 import { RecognitionService } from '../src/reward/recognition.service';
 import { RewardController } from '../src/reward/reward.controller';
@@ -43,13 +44,34 @@ import {
 
 const { award } = rows[0];
 const { issuanceId } = award;
+const openingUsage = 2;
+const issuedEvidence = {
+  ...award,
+  kind: 'NEW_SALE',
+  verified: true,
+  simulated: false,
+  issuedAt: '2026-03-31T23:59:59Z',
+  status: 'ISSUED',
+  revokedAt: null,
+};
+const revokedEvidence = {
+  ...issuedEvidence,
+  status: 'REVOKED',
+  revokedAt: '2026-04-01T00:00:00Z',
+};
 const statementPath = '/v1/rewards/me/issuance/statement';
+const peerId = 'USR-TEST-PEER';
+const foreignTenant = 'ORG-TEST-OTHER';
 const actors = new Map([
   ['owner', { organizationId, userId, role: 'DRIVER' }],
-  ['peer', { organizationId, userId: 'USR-TEST-PEER', role: 'DRIVER' }],
-  ['foreign', { organizationId: 'ORG-TEST-OTHER', userId, role: 'DRIVER' }],
+  ['peer', { organizationId, userId: peerId, role: 'DRIVER' }],
+  ['foreign', { organizationId: foreignTenant, userId, role: 'DRIVER' }],
   ['auditor', { organizationId, userId, role: 'AUDITOR' }],
 ]);
+
+function unexpectedOperation(): never {
+  throw new Error('Unexpected broker, legacy source or financial operation');
+}
 
 async function openApi(unexpected: () => never): Promise<INestApplication> {
   const tokenVerifier = {
@@ -106,6 +128,23 @@ async function openApi(unexpected: () => never): Promise<INestApplication> {
   return app;
 }
 
+function statements(app: INestApplication) {
+  const statement = (actor: string) =>
+    request(app.getHttpServer())
+      .post(statementPath)
+      .set('Authorization', 'Bearer ' + actor);
+  const checkOwner = async (compensationPoints: string, remainingPoints: string): Promise<void> => {
+    await statement('owner')
+      .send({ issuanceId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '3', compensationPoints, remainingPoints },
+      });
+  };
+  return { statement, checkOwner };
+}
+
 describe('persisted insurance reward delivery to the authenticated member statement', () => {
   let directory: string;
   beforeEach(() => {
@@ -113,10 +152,144 @@ describe('persisted insurance reward delivery to the authenticated member statem
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-  it('freezes one capped grant and compensates it once across consumer restarts', async () => {
-    const unexpected = jest.fn((): never => {
-      throw new Error('Unexpected broker, legacy source or financial operation');
+  async function postCappedAward() {
+    const readIssuance = jest
+      .fn<Promise<unknown>, [string, string]>()
+      .mockResolvedValue(issuedEvidence);
+    const owner = { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance };
+    const resolveFixture = jest.fn(
+      missedAwards(new Set(), [rows[0]], undefined, openingUsage).resolveFixture,
+    );
+    const open = () => openPendingFixtureStore(directory);
+    const issue = (id: string) =>
+      runWithContext(system, () =>
+        new RewardFixtureJournal(open(), fixtureEnv).dispatchIssuance(
+          { organizationId, issuanceId: id, status: 'ISSUED' },
+          asOf,
+          { owner, resolveFixture },
+        ),
+      );
+    const snapshot = () => runWithContext(system, () => open().readIssuances(organizationId));
+    const recover = (store = open()) =>
+      runWithContext(system, () =>
+        recoverPostedIssuanceRevocation(
+          new RewardFixtureJournal(store, fixtureEnv),
+          owner,
+          award,
+          asOf,
+        ),
+      );
+    await expect(issue(issuanceId)).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: 3,
+      frozenPoints: 3,
     });
+    // A disabled rule leaves the resolver with no eligible rule for new awards.
+    resolveFixture.mockReturnValue(null);
+    readIssuance.mockResolvedValue(revokedEvidence);
+    return { open, snapshot, issue, recover, owner, readIssuance, resolveFixture };
+  }
+
+  it('does not turn a stale posted award into a pre-award cancellation', async () => {
+    const { snapshot, recover } = await postCappedAward();
+    const emptyDirectory = createPendingFixtureDirectory();
+    try {
+      const empty = openPendingFixtureStore(emptyDirectory);
+      // Only the first read sees the old award. The durable head no longer has it.
+      const readIssuances = jest.fn(empty.readIssuances).mockReturnValueOnce(snapshot());
+      await expect(recover({ ...empty, readIssuances })).resolves.toBeNull();
+      expect(runWithContext(system, () => empty.readIssuances(organizationId))).toBeNull();
+    } finally {
+      rmSync(emptyDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses issuance signals through the posted revocation path', async () => {
+    const { open, snapshot, owner, readIssuance } = await postCappedAward();
+    const granted = snapshot();
+    const journal = new RewardFixtureJournal(open(), fixtureEnv);
+    await expect(
+      runWithContext(system, () =>
+        journal.dispatchIssuance({ organizationId, issuanceId, status: 'ISSUED' }, asOf, {
+          owner,
+          postedBeneficiaryUserId: userId,
+        }),
+      ),
+    ).resolves.toBeNull();
+    expect(readIssuance).toHaveBeenCalledTimes(1);
+    expect(snapshot()).toBe(granted);
+  });
+
+  it('recovers only the frozen credit after the award rule is disabled', async () => {
+    const unexpected = jest.fn(unexpectedOperation);
+    const app = await openApi(unexpected);
+    try {
+      const { open, snapshot, issue, recover, owner, readIssuance, resolveFixture } =
+        await postCappedAward();
+      const rewards = app.get(RewardService);
+      runWithContext(system, () =>
+        rewards.restoreFixtureStatements(open(), { issuances: { owner, asOf } }),
+      );
+      const { statement, checkOwner } = statements(app);
+      const granted = snapshot();
+      await checkOwner('0', '3');
+
+      const checkRefusals = async (): Promise<void> => {
+        const before = snapshot();
+        readIssuance.mockRejectedValueOnce(new Error('Owner unavailable'));
+        await expect(recover()).resolves.toStrictEqual({
+          status: 'REFUSED',
+          reason: 'UPSTREAM_UNAVAILABLE',
+        });
+        expect(snapshot()).toBe(before);
+        for (const evidence of [
+          issuedEvidence,
+          { ...revokedEvidence, organizationId: foreignTenant },
+          { ...revokedEvidence, beneficiaryUserId: peerId },
+          { ...revokedEvidence, revokedAt: '2026-04-03T00:00:00Z' },
+        ]) {
+          readIssuance.mockResolvedValueOnce(evidence);
+          await expect(recover()).resolves.toStrictEqual({
+            status: 'REFUSED',
+            reason: 'SOURCE_UNCONFIRMED',
+          });
+          expect(snapshot()).toBe(before);
+        }
+      };
+      await checkRefusals();
+      await checkOwner('0', '3');
+      await expect(recover()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -3 });
+      const compensated = snapshot();
+      expect(compensated).not.toBe(granted);
+      await checkOwner('-3', '0');
+      await checkRefusals();
+      await expect(recover()).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      expect(snapshot()).toBe(compensated);
+      expect(resolveFixture).toHaveBeenCalledTimes(1);
+
+      // The next month has an unused cap. Only the disabled rule prevents this award.
+      const next = { ...issuedEvidence, ...rows[1].award, issuedAt: '2026-04-01T12:00:00Z' };
+      readIssuance.mockResolvedValue(next);
+      const excluded = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      await expect(issue(next.issuanceId)).resolves.toStrictEqual(excluded);
+      expect(resolveFixture).toHaveBeenLastCalledWith(next);
+      const afterExclusion = snapshot();
+      await expect(issue(next.issuanceId)).resolves.toStrictEqual(excluded);
+      expect(resolveFixture).toHaveBeenCalledTimes(2);
+      expect(snapshot()).toBe(afterExclusion);
+      await statement('owner')
+        .send({ issuanceId: next.issuanceId })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { source: 'FIXTURE', statement: null });
+      await checkOwner('-3', '0');
+      expect(unexpected).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('freezes one capped grant and compensates it once across consumer restarts', async () => {
+    const unexpected = jest.fn(unexpectedOperation);
     const app = await openApi(unexpected);
     try {
       const rewards = app.get(RewardService);
@@ -126,24 +299,15 @@ describe('persisted insurance reward delivery to the authenticated member statem
 
       const issued = { organizationId, issuanceId, status: 'ISSUED' };
       const revoked = { ...issued, status: 'REVOKED' };
-      const revokedAt = '2026-04-01T00:00:00Z';
+      const { revokedAt } = revokedEvidence;
       let cancelled = false;
       const callers: unknown[] = [];
       const readIssuance = jest.fn(async (tenant: string, id: string): Promise<unknown> => {
         callers.push(tryGetContext());
         if (tenant !== organizationId || id !== issuanceId) return null;
-        return {
-          ...award,
-          kind: 'NEW_SALE',
-          verified: true,
-          simulated: false,
-          issuedAt: '2026-03-31T23:59:59Z',
-          status: cancelled ? 'REVOKED' : 'ISSUED',
-          revokedAt: cancelled ? revokedAt : null,
-        };
+        return cancelled ? revokedEvidence : issuedEvidence;
       });
       const owner = { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance };
-      const openingUsage = 2;
       const resolveFixture = jest.fn(
         missedAwards(new Set(), [rows[0]], undefined, openingUsage).resolveFixture,
       );
@@ -169,22 +333,7 @@ describe('persisted insurance reward delivery to the authenticated member statem
         }
       }
       const snapshot = () => runWithContext(system, () => open().readIssuances(organizationId));
-      const statement = (actor: string) =>
-        request(app.getHttpServer())
-          .post(statementPath)
-          .set('Authorization', 'Bearer ' + actor);
-      const checkOwner = async (
-        compensationPoints: string,
-        remainingPoints: string,
-      ): Promise<void> => {
-        await statement('owner')
-          .send({ issuanceId })
-          .expect('Cache-Control', 'private, no-store')
-          .expect(200, {
-            source: 'FIXTURE',
-            statement: { originalPoints: '3', compensationPoints, remainingPoints },
-          });
-      };
+      const { statement, checkOwner } = statements(app);
       const checkIsolation = async (): Promise<void> => {
         const foreign = await statement('foreign').send({ issuanceId }).expect(403);
         for (const field of [
@@ -203,6 +352,7 @@ describe('persisted insurance reward delivery to the authenticated member statem
       };
 
       await expect(deliver(issued)).resolves.toBeUndefined();
+      resolveFixture.mockReturnValue(null);
       const granted = snapshot();
       expect(granted).toEqual(expect.any(String));
       await checkOwner('0', '3');

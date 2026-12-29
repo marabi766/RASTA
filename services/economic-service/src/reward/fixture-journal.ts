@@ -45,6 +45,11 @@ import type { ReversalReader } from './purchase-reversal-simulation';
 /** A fixed historical cutoff or a synchronous clock supplied by the local worker. */
 export type IssuanceEvaluationTime = Date | (() => Date);
 
+type PostedIssuanceRevocation = {
+  owner: IssuanceFixture['owner'];
+  postedBeneficiaryUserId: string;
+};
+
 type PostingChange = { expected: string | null; record: string | null };
 type ReconcileRevocations = (
   snapshot: PostingSnapshot,
@@ -338,7 +343,7 @@ export class RewardFixtureJournal {
   async dispatchIssuance(
     input: unknown,
     asOf: Date,
-    { owner, resolveFixture }: IssuanceFixture,
+    fixture: IssuanceFixture | PostedIssuanceRevocation,
   ): Promise<IssuanceDelivery | null> {
     try {
       const signal = insuranceIssuanceSignalSchema.safeParse(input).data;
@@ -354,6 +359,9 @@ export class RewardFixtureJournal {
       const histories = this.#postingHistories(organizationId, provinceId);
       if (!histories) return null;
       const { issuances, parts, matches } = histories;
+      const { owner } = fixture;
+      const postedOnly = 'postedBeneficiaryUserId' in fixture;
+      const resolveFixture = postedOnly ? undefined : fixture.resolveFixture;
       const scope = { organizationId };
       const instant = new Date(cutoff);
       const store = issuances
@@ -366,6 +374,18 @@ export class RewardFixtureJournal {
           )
         : new IssuancePostingFixtureStore(owner, resolveFixture);
       if (!store?.matchesProvince(provinceId)) return null;
+      // Check the beneficiary on the snapshot used for the offset. A recovery
+      // must never retain a cancellation for an issuance without a posted grant.
+      if (
+        postedOnly &&
+        (signal.status !== 'REVOKED' ||
+          !store.reversal({
+            organizationId,
+            issuanceId: signal.issuanceId,
+            beneficiaryUserId: fixture.postedBeneficiaryUserId,
+          }))
+      )
+        return null;
       const simulation = new IssuancePostingSimulation(store);
       const result = await new LocalIssuanceDispatcher(simulation, this.env).dispatch(
         signal,
