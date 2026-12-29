@@ -658,10 +658,25 @@ function fixtureAggregate(sql, table) {
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
     .find((part) => part.includes('FROM public.' + table + ' t WHERE'));
   assert.ok(column);
-  // Run the actual correlated check on synthetic IDs only. SQLite MIN over
-  // EXISTS (0 or 1) is bool_and. Count rows in place of the PostgreSQL digest.
+  // SQLite MIN over EXISTS (0 or 1) is bool_and. Exercise the ledger digest
+  // with SQLite JSON equivalents, keeping the large amounts inside SQL.
+  const check = column.replaceAll('public.', '').replace('bool_and(', 'min(');
+  if (table === 'ledger_entry') {
+    return check
+      .replace('encode(sha256(convert_to(', 'sha256(')
+      .replace(", 'UTF8')), 'hex')", ')')
+      .replaceAll('jsonb_agg(', 'json_group_array(')
+      .replace(
+        'to_jsonb(t)',
+        'json_array(t.id, t.journal_id, t.organization_id, t.account_id, t.currency, t.direction, t.amount_minor)',
+      )
+      .replace('to_jsonb(j)', 'json_array(j.id, j.organization_id, j.description)')
+      .replaceAll('::text', '')
+      .replaceAll('COLLATE "C"', 'COLLATE BINARY');
+  }
+  // The other fixtures only need counts in place of the PostgreSQL digest.
   const digest = `encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')`;
-  return column.replaceAll('public.', '').replace('bool_and(', 'min(').replace(digest, 'count(*)');
+  return check.replace(digest, 'count(*)');
 }
 
 for (const [scenario, link, product, expected] of /** @type {const} */ ([
@@ -763,6 +778,7 @@ test('economic SQL checks every intent, task, resolution and ledger leg before h
   assert.ok(base);
   for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
     const query = sql.replace(/\s+/g, ' ');
+    assert.match(query, /jsonb_agg\(to_jsonb\(j\) ORDER BY j\.id COLLATE "C"\)/);
     const guards = query.matchAll(/CASE WHEN bool_and\(EXISTS \( (.*?) \)\) THEN encode/g);
     assert.deepEqual(
       Array.from(guards, ([, condition]) => condition),
@@ -868,12 +884,16 @@ for (const [scenario, change, tasks, resolutions] of /** @type {const} */ ([
 function restoredLedger(t) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
+  db.function('sha256', (value) =>
+    typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null,
+  );
   db.exec(`
-    CREATE TABLE journal(id TEXT PRIMARY KEY, organization_id TEXT);
+    CREATE TABLE journal(id TEXT PRIMARY KEY, organization_id TEXT, description TEXT);
     CREATE TABLE ledger_account(id TEXT PRIMARY KEY, organization_id TEXT, currency TEXT);
     CREATE TABLE ledger_entry(id TEXT PRIMARY KEY, journal_id TEXT, organization_id TEXT,
                               account_id TEXT, currency TEXT, direction TEXT, amount_minor INTEGER);
-    INSERT INTO journal VALUES ('synthetic-journal', 'ORG-DRILL-A'), ('unrelated', 'platform');
+    INSERT INTO journal VALUES
+      ('synthetic-journal', 'ORG-DRILL-A', 'private synthetic journal'), ('unrelated', 'platform', NULL);
     INSERT INTO ledger_account VALUES
       ('account-0', 'ORG-DRILL-A', 'IRR'), ('account-1', 'ORG-DRILL-B', 'IRR'),
       ('usd-0', 'ORG-DRILL-A', 'USD'), ('usd-1', 'ORG-DRILL-B', 'USD'), ('fees', 'platform', 'IRR');
@@ -883,13 +903,16 @@ function restoredLedger(t) {
     ('entry-0', 'synthetic-journal', $a, 'account-0', 'IRR', 'DEBIT', $minor),
     ('entry-1', 'synthetic-journal', $b, 'account-1', 'IRR', 'CREDIT', $minor)`,
   ).run({ a: tenants[0], b: tenants[1], minor: paymentMinor });
-  /** @param {string} sql @returns {import('node:sqlite').SQLOutputValue[]} */
-  function evidence(sql) {
+  /** @param {string} sql @param {'count' | 'pin'} [mode] */
+  function evidence(sql, mode = 'count') {
     const expression = fixtureAggregate(sql, 'ledger_entry');
     const readback = db.prepare(`
       WITH tenants(tenant) AS (VALUES ($a), ($b))
-      SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
-    return readback.all({ a: tenants[0], b: tenants[1] }).map((row) => row.evidence);
+      SELECT ${expression} AS pin, (SELECT count(*) FROM ledger_entry WHERE organization_id = tenant) AS legs
+      FROM tenants ORDER BY tenant`);
+    return readback
+      .all({ a: tenants[0], b: tenants[1] })
+      .map(({ pin, legs }) => (mode === 'count' && pin !== null ? legs : pin));
   }
   return { db, evidence };
 }
@@ -903,9 +926,10 @@ for (const [scenario, change, expected] of /** @type {const} */ ([
     [1, 1],
   ],
   ['rejects a missing leg', "DELETE FROM ledger_entry WHERE id = 'entry-0'", [null, null]],
+  ['rejects a missing header', "DELETE FROM journal WHERE id = 'synthetic-journal'", [null, null]],
   [
     'rejects an empty owned journal',
-    "INSERT INTO journal VALUES ('empty', 'ORG-DRILL-A')",
+    "INSERT INTO journal VALUES ('empty', 'ORG-DRILL-A', NULL)",
     [null, 1],
   ],
   ['rejects non-positive legs', 'UPDATE ledger_entry SET amount_minor = 0', [null, null]],
@@ -919,7 +943,7 @@ for (const [scenario, change, expected] of /** @type {const} */ ([
   ],
   [
     'rejects opposite one-rial imbalances even when each book and the total net to zero',
-    `INSERT INTO journal VALUES ('reverse', 'ORG-DRILL-B');
+    `INSERT INTO journal VALUES ('reverse', 'ORG-DRILL-B', NULL);
      INSERT INTO ledger_entry SELECT 'reverse-' || id, 'reverse', organization_id, account_id, currency,
        CASE direction WHEN 'DEBIT' THEN 'CREDIT' ELSE 'DEBIT' END, amount_minor FROM ledger_entry;
      UPDATE ledger_entry SET amount_minor = amount_minor - 1 WHERE organization_id = 'ORG-DRILL-A';`,
@@ -937,12 +961,85 @@ for (const [scenario, change, expected] of /** @type {const} */ ([
   });
 }
 
+const ledgerColumn = 4; // tenant, intent, task, resolution, ledger
+
+test('restored ledger pins only the headers referenced by each tenant’s legs', async (t) => {
+  const base = TRANSACTION_CHECKS.get('rasta_economic');
+  assert.ok(base);
+  for (const { sql } of [base, await economicCheck(profile), await economicCheck(rewarded)]) {
+    const { db, evidence } = restoredLedger(t);
+    db.exec(`
+      INSERT INTO journal VALUES ('local', 'ORG-DRILL-A', 'private synthetic local');
+      INSERT INTO ledger_entry VALUES
+        ('local-0', 'local', 'ORG-DRILL-A', 'account-0', 'IRR', 'DEBIT', 1),
+        ('local-1', 'local', 'ORG-DRILL-A', 'account-0', 'IRR', 'CREDIT', 1);
+    `);
+    const before = evidence(sql, 'pin');
+    db.exec("UPDATE journal SET description = 'changed' WHERE id = 'unrelated'");
+    assert.deepEqual(evidence(sql, 'pin'), before);
+    db.exec("UPDATE journal SET description = 'changed' WHERE id = 'local'");
+    const [a, b] = evidence(sql, 'pin');
+    assert.notEqual(a, before[0]);
+    assert.equal(b, before[1]);
+    db.exec("UPDATE ledger_entry SET amount_minor = 2 WHERE journal_id = 'local'");
+    const [changedA, unchangedB] = evidence(sql, 'pin');
+    assert.notEqual(changedA, a);
+    assert.equal(unchangedB, b);
+    assert.deepEqual(evidence(sql), [3, 1]);
+  }
+});
+
+/** @param {import('node:test').TestContext} t @param {string} sql */
+function crossBookFixture(t, sql) {
+  const source = fixture(t, 'clean', profile, true);
+  const { db, evidence } = restoredLedger(t);
+  const before = evidence(sql, 'pin');
+  const trusted = JSON.parse(source.bundle.restoreManifest);
+  for (const [i, pin] of before.entries())
+    trusted.transactions.rasta_economic[i][ledgerColumn] = pin;
+  source.bundle.restoreManifest = JSON.stringify(trusted);
+  const { run } = source.drill;
+  source.drill.run = async (command, args, options) => {
+    const output = await run(command, args, options);
+    if (options.database !== 'rasta_economic' || options.input !== sql) return output;
+    assert.equal(options.privateOutput, true);
+    const [database, rows] = JSON.parse(output);
+    for (const [i, pin] of evidence(sql, 'pin').entries()) rows[i][ledgerColumn] = pin;
+    return JSON.stringify([database, rows]);
+  };
+  return { db, evidence, before, restore: () => disposable(source).restore(recoveryPlan(profile)) };
+}
+
+for (const [field, change] of [
+  ['owner', "UPDATE journal SET organization_id = 'ORG-DRILL-B' WHERE id = 'synthetic-journal'"],
+  [
+    'description',
+    "UPDATE journal SET description = 'private synthetic change' WHERE id = 'synthetic-journal'",
+  ],
+]) {
+  test(`restore and recheck reject a changed cross-book journal ${field} with identical balanced legs`, async (t) => {
+    const { sql } = await economicCheck(profile);
+    const clean = crossBookFixture(t, sql);
+    const restored = await clean.restore();
+    await restored.recheck('economic');
+    assertNoPaymentDetails(JSON.stringify(restored));
+    clean.db.exec(change);
+    assert.deepEqual(clean.evidence(sql), [1, 1]);
+    await assert.rejects(restored.recheck('economic'), economicFailure);
+    for (const [i, pin] of clean.evidence(sql, 'pin').entries())
+      assert.notEqual(pin, clean.before[i]);
+
+    const altered = crossBookFixture(t, sql);
+    altered.db.exec(change);
+    await assert.rejects(altered.restore(), economicFailure);
+  });
+}
+
 test('a new unbalanced platform leg blocks the first gateway boot with both tenant digests intact', async (t) => {
   const source = fixture(t, 'clean', profile, true);
   const { db, evidence } = restoredLedger(t);
   const { sql } = await economicCheck(profile);
   const { run } = source.drill;
-  const ledgerColumn = 4; // tenant, intent, task, resolution, ledger
   /** @type {ReturnType<typeof evidence>[]} */
   const reads = [];
   source.drill.run = async (command, args, options) => {
