@@ -64,25 +64,20 @@ type Check =
   | { kind: 'loading' | 'unavailable'; mode: CheckMode }
   | Extract<IssuanceStatementsActionResult, { kind: 'statements' }>;
 
-function canCheckReceipt({ outcome, review }: ReviewedRow): boolean {
-  return (
-    outcome?.status === 'COMPENSATED' &&
-    (!review ||
-      review.kind === 'found' ||
-      review.kind === 'receiptConfirmed' ||
-      review.kind === 'receiptMissing')
-  );
+function selectableStatus({
+  outcome,
+  review,
+}: ReviewedRow): NonNullable<ListedRow['outcome']>['status'] | undefined {
+  if (!outcome) return undefined;
+  if (!review) return outcome.status;
+  if (review.kind === 'revokedBeforeAward') return 'REVOKED_BEFORE_AWARD';
+  if (review.kind === 'found' || review.kind === 'receiptConfirmed') return review.points.status;
+  if (review.kind === 'receiptMissing' && outcome.status === 'COMPENSATED') return outcome.status;
+  return undefined;
 }
 
-function beforeAward({ outcome, review }: ReviewedRow): boolean {
-  return (
-    !!outcome &&
-    (review ? review.kind === 'revokedBeforeAward' : outcome.status === 'REVOKED_BEFORE_AWARD')
-  );
-}
-
-function canSelect(row: ReviewedRow): boolean {
-  return canCheckReceipt(row) || beforeAward(row);
+function canCheckReceipt(row: ReviewedRow): boolean {
+  return selectableStatus(row) === 'COMPENSATED';
 }
 
 function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): ReviewedRow {
@@ -101,9 +96,9 @@ function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): Rev
       outcome: review.points,
     }),
   };
-  return canSelect(updated) && beforeAward(updated) === beforeAward(row)
-    ? updated
-    : { ...updated, selected: false };
+  // A statement selection must never opt into receipt review after a later compensation.
+  const status = selectableStatus(updated);
+  return status && status === selectableStatus(row) ? updated : { ...updated, selected: false };
 }
 
 function ReviewedRows({
@@ -126,7 +121,7 @@ function ReviewedRows({
   // Navigation unmounts the whole review, including the selection and any in-flight results.
   const [rows, setRows] = useState<ReviewedRow[]>(revocations);
   const [check, setCheck] = useState<Check>({ kind: 'idle' });
-  const selected = rows.filter((row) => row.selected && canSelect(row));
+  const selected = rows.filter((row) => row.selected && selectableStatus(row));
   const receipts = selected.filter(canCheckReceipt);
   const pending = rows.some((row) => row.pending);
 
@@ -207,7 +202,7 @@ function ReviewedRows({
     );
   return (
     <>
-      {rows.some(canSelect) && (
+      {rows.some(selectableStatus) && (
         <div className="space-y-2">
           <p className="text-sm text-content-muted">
             برای مشاهدهٔ صورت‌حساب، حداکثر {points(receiptLimit)} ردیف را انتخاب کنید. بررسی رسید
@@ -238,6 +233,7 @@ function ReviewedRows({
       <ol className="space-y-2">
         {rows.map((row, index) => {
           const { recheckRef, outcome } = row;
+          const status = selectableStatus(row);
           const number = points(offset + index + 1);
           const selectionLabel = `انتخاب رسید کسر امتیاز ردیف ${number}`;
           const disabled = pending || (!row.selected && selected.length >= receiptLimit);
@@ -248,7 +244,7 @@ function ReviewedRows({
               key={revocations[index]?.recheckRef}
               className="space-y-2 rounded-lg bg-surface-base p-3"
             >
-              {beforeAward(row) && (
+              {(status === 'POSTED' || status === 'REVOKED_BEFORE_AWARD') && (
                 <Button
                   type="button"
                   tone="quiet"
@@ -259,7 +255,7 @@ function ReviewedRows({
                   {row.selected ? 'لغو انتخاب' : 'انتخاب'} ردیف {number} برای صورت‌حساب
                 </Button>
               )}
-              {canCheckReceipt(row) && (
+              {status === 'COMPENSATED' && (
                 <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm">
                   <input
                     type="checkbox"
