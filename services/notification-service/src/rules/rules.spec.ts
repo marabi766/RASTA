@@ -65,6 +65,7 @@ import {
   RETURN_REQUESTED_RULE,
   RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
+  RETURN_RESOLVED_SUPPLIER_RULE,
   REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
@@ -176,6 +177,7 @@ const RULES = [
   RETURN_REQUESTED_RULE,
   RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
+  RETURN_RESOLVED_SUPPLIER_RULE,
   REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
@@ -230,6 +232,7 @@ describe('rule catalogue', () => {
     RETURN_REQUESTED_SUPPLIER_RULE,
     RETURN_CANCELLED_SUPPLIER_RULE,
     RETURN_IN_TRANSIT_SUPPLIER_RULE,
+    RETURN_RESOLVED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
@@ -310,7 +313,12 @@ describe('rule catalogue', () => {
     });
   });
 
-  it.each([RETURN_REQUESTED_RULE, RETURN_CANCELLED_RULE, RETURN_IN_TRANSIT_RULE])(
+  it.each([
+    RETURN_REQUESTED_RULE,
+    RETURN_CANCELLED_RULE,
+    RETURN_IN_TRANSIT_RULE,
+    RETURN_RESOLVED_RULE,
+  ])(
     'keeps $ruleKey supplier consent separate from the buyer and excludes auditors',
     (buyerRule) => {
       const rule = buyerRule.additionalRecipient;
@@ -650,6 +658,9 @@ describe('rule catalogue', () => {
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(RETURN_IN_TRANSIT_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(RETURN_RESOLVED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_CREATED_SUPPLIER_RULE.ruleKey)).toBe(

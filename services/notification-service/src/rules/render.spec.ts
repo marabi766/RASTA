@@ -1,5 +1,9 @@
 import { renderInApp, RenderError, type InAppTemplate } from './render';
-import { INSURANCE_EXPIRING_RULE, RETURN_RESOLVED_RULE } from './rules';
+import {
+  INSURANCE_EXPIRING_RULE,
+  RETURN_RESOLVED_RULE,
+  RETURN_RESOLVED_SUPPLIER_RULE,
+} from './rules';
 
 const template: InAppTemplate = {
   key: 'test.in-app',
@@ -48,24 +52,27 @@ describe('strict in-app rendering (ADR-054 § 10)', () => {
     });
   });
 
-  it('links a resolved return to its own request and renders only physical resolution copy', () => {
-    const rendered = renderInApp(RETURN_RESOLVED_RULE.template, {
-      returnRequestId: 'return-test-1',
-      orderId: 'order-test-2',
-      buyerOrganizationId: 'buyer-test-3',
-      supplierOrganizationId: 'supplier-test-4',
-      buyerName: 'خریدار آزمایشی',
-      supplierName: 'تأمین‌کننده آزمایشی',
-      refundAmount: '123456',
-      paymentStatus: 'بازپرداخت انجام شد',
-    });
+  it.each([RETURN_RESOLVED_RULE, RETURN_RESOLVED_SUPPLIER_RULE])(
+    'links $ruleKey to its request and renders only physical resolution copy',
+    (rule) => {
+      const rendered = renderInApp(rule.template, {
+        returnRequestId: 'return-test-1',
+        orderId: 'order-test-2',
+        buyerOrganizationId: 'buyer-test-3',
+        supplierOrganizationId: 'supplier-test-4',
+        buyerName: 'خریدار آزمایشی',
+        supplierName: 'تأمین‌کننده آزمایشی',
+        refundAmount: '123456',
+        paymentStatus: 'بازپرداخت انجام شد',
+      });
 
-    expect(rendered).toEqual({
-      title: 'تکلیف کالای مرجوعی مشخص شد',
-      body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
-      actionPath: '/returns/return-test-1',
-    });
-  });
+      expect(rendered).toEqual({
+        title: 'تکلیف کالای مرجوعی مشخص شد',
+        body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+        actionPath: '/returns/return-test-1',
+      });
+    },
+  );
 
   it('links to the received return and renders receipt-only copy with extra context', async () => {
     const { RETURN_RECEIVED_RULE } = await import('./rules');

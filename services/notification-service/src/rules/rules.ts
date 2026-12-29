@@ -1172,18 +1172,39 @@ export const RETURN_INSPECTED_RULE: NotificationRule<ReturnInspectedPayload> = {
   },
 };
 
-export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
+const returnResolution = {
   ...buyerReturnRule,
-  ruleKey: 'return.resolved',
   eventName: RETURN_REQUEST_EVENTS.RETURN_RESOLVED,
   payloadSchema: returnResolvedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'resolved',
+} as const;
+
+const returnResolutionTemplate = {
+  ...returnTemplate,
+  title: 'تکلیف کالای مرجوعی مشخص شد',
+} as const;
+
+export const RETURN_RESOLVED_SUPPLIER_RULE: AdditionalRecipient<ReturnResolvedPayload> = {
+  ...returnResolution,
+  ...supplierReceipt,
+  ruleKey: 'return.resolved-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
   template: {
-    ...returnTemplate,
+    ...returnResolutionTemplate,
+    key: 'return.resolved-supplier.in-app',
+  },
+};
+
+export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
+  ...returnResolution,
+  ruleKey: 'return.resolved',
+  additionalRecipient: RETURN_RESOLVED_SUPPLIER_RULE,
+  template: {
+    ...returnResolutionTemplate,
     key: 'return.resolved.in-app',
-    title: 'تکلیف کالای مرجوعی مشخص شد',
   },
 };
 
