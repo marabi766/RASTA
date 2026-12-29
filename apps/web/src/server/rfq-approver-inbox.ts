@@ -20,7 +20,7 @@ import {
   type PageParamsResult,
 } from './page-context';
 import { tokenPerson } from './realm-roles';
-import { observationTransport } from './rfq-approver-transport';
+import type { ApproverTransport } from './rfq-approver-transport';
 import { rfqEnabled } from './rfq-capability';
 import type { WebSession } from './session';
 import { sessionAuthority, tenantCredential } from './session-organization';
@@ -122,7 +122,7 @@ const confirmation = z.strictObject({
 });
 
 type Scope = { key: Buffer; memberships: readonly string[] };
-function approverScope(session: WebSession): Scope | null {
+export function approverScope(session: WebSession): Scope | null {
   const authority = sessionAuthority(session);
   const person = tokenPerson(session.accessToken);
   if (
@@ -240,13 +240,13 @@ export async function readApproverContinuation(
     return { kind: 'EXPIRED' };
   const context = await pageParamsWithContext(session, Object.fromEntries(params));
   if (context.kind !== 'valid') return { kind: 'EXPIRED' };
-  return readApproverInbox(session, context, filters);
+  return readApproverInbox(session, context, { search: filters });
 }
 
 export async function readApproverInbox(
   session: WebSession,
   context: PageParamsResult,
-  search?: ApprovalFilters,
+  { search, transport }: { search?: ApprovalFilters; transport?: ApproverTransport | null } = {},
 ): Promise<Inbox> {
   const scope = approverScope(session);
   if (!scope) return { kind: 'FORBIDDEN' };
@@ -276,7 +276,7 @@ export async function readApproverInbox(
       const detail = await readDetail(session, step, memberships, correlationId);
       if (detail === 'UNAVAILABLE') return { kind: 'UNAVAILABLE', correlationId };
       if (detail === 'STALE') return { kind: 'STALE', returnHref };
-      const review = observationTransport()
+      const review = transport
         ? await new EncryptJWT({ review: step })
             .setProtectedHeader(HEADER)
             .setExpirationTime(session.accessTokenExpiresAt)
@@ -389,8 +389,8 @@ export type ObservationResult =
 export async function recordApprovalReview(
   session: WebSession,
   form: FormData,
+  transport: ApproverTransport | null,
 ): Promise<ObservationResult> {
-  const transport = observationTransport();
   if (!transport || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
     return { kind: 'UNAVAILABLE' };
   const input = confirmation.safeParse(Object.fromEntries(form));
@@ -412,6 +412,7 @@ export async function recordApprovalReview(
   if (typeof detail === 'string') return { kind: 'UNAVAILABLE' };
 
   // The shared writer also accepts other empty 2xx replies.
+  const { fetchImpl } = transport;
   let recorded = false;
   const result = await writeThroughGateway(session, {
     path: LIST + '/' + detail.approvalId + '/observation',
@@ -420,8 +421,8 @@ export async function recordApprovalReview(
     mapping: { paths: {} },
     schema: z.undefined(),
     fetchImpl: async (url, init) => {
-      refuseAlteredEnvironment(transport);
-      const response = await transport(url, init);
+      refuseAlteredEnvironment(fetchImpl);
+      const response = await fetchImpl(url, init);
       recorded = response.status === REVIEW_RECORDED;
       return response;
     },

@@ -8,6 +8,7 @@ import { webServerEnv } from '@/server/env';
 import { pageParamsWithContext } from '@/server/page-context';
 import { tokenPerson, type TokenAuthority } from '@/server/realm-roles';
 import { approverInboxHref, INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
+import { approverTransport } from '@/server/rfq-approver-transport';
 import { rfqEnabled } from '@/server/rfq-capability';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
@@ -105,6 +106,7 @@ export default async function ApprovalsPage({
   const result = await readApproverInbox(
     session,
     context.kind === 'bare' ? { kind: 'rejected', params: {} } : context,
+    { transport: approverTransport() },
   );
   const steps =
     result.kind === 'OK'
