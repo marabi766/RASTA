@@ -44,7 +44,7 @@ import {
   TableScroll,
   TopBar,
 } from '@/ui';
-import { walletReviewHref } from '../transaction-navigation';
+import { walletReversalHref, walletReviewHref } from '../transaction-navigation';
 import { PaymentEvidence, ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
@@ -365,7 +365,15 @@ function canReviewPayment(payment: ReadResult<PaymentDetail> | undefined): boole
   );
 }
 
-function ClosedPaymentStatus({ payment }: { payment: ReadResult<PaymentDetail> }): JSX.Element {
+function ClosedPaymentStatus({
+  payment,
+  context,
+  refundCase,
+}: {
+  payment: ReadResult<PaymentDetail>;
+  context: string;
+  refundCase: string;
+}): JSX.Element {
   switch (payment.kind) {
     case 'FORBIDDEN':
     case 'NOT_FOUND':
@@ -393,6 +401,15 @@ function ClosedPaymentStatus({ payment }: { payment: ReadResult<PaymentDetail> }
           <>
             سند برگشت این پرداخت در دفتر کل ثبت شد.{' '}
             <LocalTime instant={row.refundJournalPostedAt} />
+            <div className="mt-2">
+              <ButtonLink
+                tone="secondary"
+                href={walletReversalHref(context, {}, { refundCase })}
+                referrerPolicy="no-referrer"
+              >
+                مشاهدهٔ سند برگشت
+              </ButtonLink>
+            </div>
           </>
         ) : undefined
       }
@@ -490,7 +507,9 @@ function PaymentCase({
               رسیدگی در <LocalTime instant={result.doneAt} /> بسته شد.
             </p>
             <p>بسته شدن پرونده به معنی تأیید تسویه نیست.</p>
-            {payment && <ClosedPaymentStatus payment={payment} />}
+            {payment && (
+              <ClosedPaymentStatus payment={payment} context={context} refundCase={refundCase} />
+            )}
           </>
         ) : result.kind === 'PENDING' ? (
           <p>

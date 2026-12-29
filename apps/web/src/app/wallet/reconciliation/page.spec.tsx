@@ -2157,11 +2157,20 @@ describe('payment from a reconciliation case', () => {
         return origin;
       }
 
-      function expectClosed(html: string): void {
+      function reversalFromCase(html: string): Record<string, string> {
+        return follow(html, 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal');
+      }
+
+      function expectClosed(html: string, postedCase?: Record<string, string>): void {
         expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
         expect(html).toContain(readOnly);
         expect(html).toContain('پولی جابه‌جا نمی‌شود');
-        expect(html).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت|ORG-B|WLT-B|PAY-OTHER/);
+        expect(html).not.toMatch(/بازپرداخت تکمیل شد|ORG-B|WLT-B|PAY-OTHER|private-/);
+        if (postedCase) {
+          expect(reversalFromCase(html)).toEqual({ ...postedCase, paymentView: 'reversal' });
+        } else {
+          expect(html).not.toMatch(/مشاهدهٔ سند برگشت|#payment-reversal/);
+        }
         expect(html).not.toContain(payment.transactionId);
         expect(html).not.toContain(payment.walletId);
         expect(html).not.toContain(payment.amountMinor);
@@ -2174,6 +2183,86 @@ describe('payment from a reconciliation case', () => {
           expect(url.search).toBe(url.pathname === walletPath ? '?currency=IRR' : '');
         }
       }
+
+      it('opens the exact off-page reversal on repeated GETs and returns to the same case', async () => {
+        const origin = await selectCase();
+        paymentRows = [];
+        const html = await render(origin);
+        expectClosed(html, origin);
+        expect(toHistory(html)).toEqual(origin);
+        const target = reversalFromCase(html);
+        for (const opened of [await wallet(target), await wallet(target)]) {
+          const reversal = opened.match(
+            /<section\b[^>]*id="payment-reversal"[^>]*>.*?<\/section>/s,
+          )?.[0];
+          expect(reversal).toContain(formatMoney(refunded.amountMinor));
+          expect(reversal).toContain(formatJalaliDateTime(refunded.refundJournalPostedAt));
+          expect(back(opened)).toEqual(origin);
+          expect(follow(opened, 'بستن جزئیات سند برگشت', historyPath)).toEqual(origin);
+        }
+        expect(requests.map(({ url }) => url.pathname)).toEqual([
+          detailPath(0),
+          DISCLOSURE,
+          detailPath(0),
+          detailPath(0),
+        ]);
+        expect(
+          walletReads
+            .map(({ url }) => url.pathname)
+            .filter((path) => path === paymentPath || path === creditPath),
+        ).toEqual([paymentPath, creditPath, paymentPath, creditPath, paymentPath, creditPath]);
+        expect(
+          [...requests, ...walletReads].every(
+            ({ init }) => init.method === 'GET' && init.body === undefined,
+          ),
+        ).toBe(true);
+      });
+
+      it('rechecks the credit and case access when a posted reversal link is reused', async () => {
+        const target = reversalFromCase(await render(await selectCase()));
+        paymentRows = [];
+        creditResponse = () =>
+          Response.json({ ...originalCredit(refunded), sourceReference: 'PAY-OTHER' });
+        const changed = await wallet(target);
+        expect(changed).toContain(unverified);
+        expect(changed).not.toMatch(/id="payment-reversal"|بازپرداخت تکمیل شد|PAY-OTHER|private-/);
+
+        const before = requests.length;
+        const reads = walletReads.length;
+        for (actor of [
+          session('ORG-A', ['ORGANIZATION_ADMIN']),
+          session('ORG-B'),
+          asResolver('USR-OTHER'),
+        ]) {
+          const denied = await wallet({ ...target, ctx: pageContext(actor) });
+          expect(denied).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+          expect(denied).not.toMatch(/id="payment-reversal"|PAY-|TXN-|private-|بازگشت به پرونده/);
+          expect(denied).not.toContain(formatMoney(refunded.amountMinor));
+        }
+        expect(requests).toHaveLength(before);
+        expect(
+          walletReads
+            .slice(reads)
+            .some(
+              ({ url }) =>
+                url.pathname.startsWith('/v1/payment-intents') || url.pathname === creditPath,
+            ),
+        ).toBe(false);
+      });
+
+      it.each([null, '2026-10-10T05:59:59.999Z', '2026-10-10T10:00:00.001Z'])(
+        'withholds the reversal for an unconfirmed posting time (%s)',
+        async (refundJournalPostedAt) => {
+          const origin = await selectCase();
+          paymentResponse = () => Response.json({ ...refunded, refundJournalPostedAt });
+          const html = await render(origin);
+          expectClosed(html);
+          expect(html).toContain(reported);
+          expect(html).toContain(unverified);
+          expect(html).not.toContain(posted);
+          expect(detailTimes(html)).toEqual([decidedAt]);
+        },
+      );
 
       it.each([
         ['already refunded', refunded],
@@ -2196,7 +2285,7 @@ describe('payment from a reconciliation case', () => {
         paymentRows = [];
         paymentResponse = () => Response.json(refunded);
         const verified = await render(fields);
-        expectClosed(verified);
+        expectClosed(verified, origin);
         expect(verified).toContain(reported);
         expect(verified).toContain(posted);
         expect(verified).not.toContain(unverified);
@@ -2314,7 +2403,7 @@ describe('payment from a reconciliation case', () => {
           walletResponse = () => Response.json(walletFor('ORG-A'));
           paymentResponse = () => Response.json(refunded);
           const recovered = await render(retry);
-          expectClosed(recovered);
+          expectClosed(recovered, origin);
           expect(recovered).toContain(reported);
           expect(recovered).toContain(posted);
           expect(recovered).not.toContain('<form');
