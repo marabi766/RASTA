@@ -397,6 +397,41 @@ describe('InsuranceService', () => {
       expect(jest.getTimerCount()).toBe(0);
     });
 
+    it.each(['evidence parsing', 'period comparison'] as const)(
+      'withholds a dossier comparison that expires during %s and retries in scope',
+      async (stage) => {
+        const validTo = new Date(row.validTo);
+        const { read, lookup } = dossier([{ ...row, validTo }]);
+        const key = { ...scope, id: row.id };
+        const evidence = { ...key, ...terms, validFrom: POLICY.validFrom, validTo: POLICY.validTo };
+        // Advance only the monotonic clock while synchronous validation holds the event loop.
+        const clock = jest.spyOn(performance, 'now').mockReturnValue(0);
+        if (stage === 'evidence parsing') {
+          lookup.mockReturnValueOnce({
+            ...evidence,
+            get validTo(): string {
+              clock.mockReturnValue(timeoutMs);
+              return evidence.validTo;
+            },
+          });
+        } else {
+          const end = validTo.getTime();
+          jest.spyOn(validTo, 'getTime').mockImplementationOnce(() => {
+            clock.mockReturnValue(timeoutMs + 1);
+            return end;
+          });
+          lookup.mockReturnValueOnce({ ...evidence, validTo: new Date(end + 1).toISOString() });
+        }
+        lookup.mockReturnValueOnce(evidence);
+
+        expect((await read()).map((policy) => policy.verification)).toStrictEqual([unavailable]);
+        expect(jest.getTimerCount()).toBe(0);
+        expect((await read()).map((policy) => policy.verification)).toStrictEqual([match]);
+        expect(lookup.mock.calls).toStrictEqual([[key], [key]]);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
     it.each([
       ['overlapping', '2029-03-01T00:00:00.000Z', false],
       ['overlapping by one millisecond', '2030-02-28T23:59:59.999Z', false],

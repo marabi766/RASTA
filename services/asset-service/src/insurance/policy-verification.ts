@@ -137,6 +137,8 @@ export async function verifyPolicy(
       if (referenceStart !== start) mismatchedFields.push('validFrom');
       if (referenceEnd !== end) mismatchedFields.push('validTo');
     }
+    // Synchronous parsing and comparison can exhaust the deadline before the timer runs.
+    if (performance.now() >= expiresAt) return unavailable;
     const compared = {
       ...fixture,
       scope: hasPeriod ? 'IDENTITY_AND_PERIOD' : 'IDENTITY_ONLY',
