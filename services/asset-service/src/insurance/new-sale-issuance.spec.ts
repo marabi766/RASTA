@@ -10,6 +10,7 @@ import type { LocalInsuranceQuoteAdapters, SaleAdapters } from './insurance-quot
 import {
   fixtureOffers as offers,
   fixtureSaleWindow,
+  type InsuranceQuoteResponse,
   type NewSaleSelection,
 } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
@@ -237,6 +238,77 @@ describe('isolated new-sale simulation', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('pins each sale adapter while pricing and permits a fresh review after replacement', async () => {
+    const started = gate();
+    const pending = gate();
+    const original = offlineAdapter('offline-a', offers.sampleA);
+    const replacement = offlineAdapter('offline-c', offers.sampleA);
+    const sampleB = offlineAdapter('offline-b', offers.sampleB);
+    original.quote.mockImplementationOnce(async () => {
+      started.release();
+      await pending.wait;
+      return { window, offer: offers.sampleA };
+    });
+    const adapters = { sampleA: original, sampleB };
+    const { insurance } = setup(undefined, undefined, adapters);
+    const quotes = insurance['quotes'];
+    if (!quotes) throw new Error('Missing fixture quotes');
+    // Emulate a mutable registry while the original provider is still pricing.
+    jest.replaceProperty(quotes, 'newSaleAdapters', adapters);
+    const compare = (service: typeof insurance): Promise<InsuranceQuoteResponse> =>
+      runWithContext(actor, () =>
+        service.compareQuotes(command.assetId, undefined, undefined, true, true),
+      );
+    const before = await runWithContext(actor, () =>
+      insurance.newSaleStatusAccess(command.assetId),
+    );
+    const comparing = compare(insurance);
+    await started.wait;
+    adapters.sampleA = replacement;
+    pending.release();
+    const review = await comparing;
+    expect(review.saleBindings).toEqual(before.saleBindings);
+    const reviewed = (quote: InsuranceQuoteResponse, sample: NewSaleSelection['sample']) => {
+      const offer = quote.offers[sample];
+      if (!quote.saleBindings || offer.status !== 'AVAILABLE') throw new Error('Missing fixture');
+      return {
+        ...command,
+        idempotencyKey: `${command.idempotencyKey}-${sample}`,
+        selection: {
+          ...selection,
+          window: quote.window,
+          sample,
+          offer,
+          adapterBinding: quote.saleBindings[sample],
+        },
+      };
+    };
+    const current = setup(undefined, undefined, adapters);
+    const claim = jest.spyOn(current.store, 'claim');
+    const record = jest.spyOn(current.insurance, 'recordPolicy');
+    await expect(current.issue(reviewed(review, 'sampleA'))).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(claim).not.toHaveBeenCalled();
+    expect(replacement.quote).not.toHaveBeenCalled();
+    expect(replacement.simulate).not.toHaveBeenCalled();
+    expect(original.simulate).not.toHaveBeenCalled();
+    await expect(current.issue(reviewed(review, 'sampleB'))).resolves.toMatchObject({
+      status: 'SIMULATED',
+    });
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    const fresh = await compare(current.insurance);
+    expect(fresh.saleBindings?.sampleA).not.toBe(before.saleBindings.sampleA);
+    expect(fresh.saleBindings?.sampleB).toBe(before.saleBindings.sampleB);
+    await expect(current.issue(reviewed(fresh, 'sampleA'))).resolves.toMatchObject({
+      status: 'SIMULATED',
+    });
+    expect(replacement.simulate).toHaveBeenCalledTimes(1);
+    expect(current.simulate).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
   });
 
   it('coalesces concurrent and subsequent retries without disclosing the request', async () => {
