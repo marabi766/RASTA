@@ -36,7 +36,7 @@ const selected = {
   validTo: new Date(window.validTo),
   status: 'ACTIVE',
   premiumMinor: 9007199254740993n,
-  insuredValueMinor: null,
+  insuredValueMinor: null as bigint | null,
   documentId: 'private-document',
   deletedAt: null,
 };
@@ -201,11 +201,18 @@ describe('portal policy verification through the asset service', () => {
     return (await historySelections())[0];
   }
 
-  it('recovers only the signed policy after an unavailable lookup and a list reorder', async () => {
+  it('recovers only the signed policy after reordering even when both sibling adapters stall', async () => {
     const selection = await historySelection();
     policies.reverse();
-    verification.lookup.mockClear().mockImplementation(fixtureVerification.lookup);
-    issuance.lookupPolicy.mockClear();
+    const stalled = new Promise<never>(() => undefined);
+    verification.lookup
+      .mockClear()
+      .mockImplementation((scope) =>
+        scope.id === selected.id ? fixtureVerification.lookup(scope) : stalled,
+      );
+    issuance.lookupPolicy
+      .mockClear()
+      .mockImplementation(async ({ policyId }) => (policyId === selected.id ? null : stalled));
     await expect(
       portal.refreshPolicyVerifications(session, assetId, [selection]),
     ).resolves.toStrictEqual([
@@ -215,7 +222,11 @@ describe('portal policy verification through the asset service', () => {
       { status: 200, cache: 'private, no-store' },
       { status: 200, cache: 'private, no-store' },
     ]);
+    expect(reads.at(-1)?.body).toMatchObject([{ id: selected.id }]);
+    expectNotDisclosed(reads.at(-1)?.body, [sibling.id, sibling.policyNumber]);
+    expect(verification.lookup).toHaveBeenCalledTimes(1);
     expect(verification.lookup).toHaveBeenCalledWith({ ...owner, id: selected.id });
+    expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
     expect(issuance.lookupPolicy).toHaveBeenCalledWith({ ...owner, policyId: selected.id });
     expect(attempts.createMany).not.toHaveBeenCalled();
   });
@@ -239,13 +250,44 @@ describe('portal policy verification through the asset service', () => {
     expect(issuance.lookupPolicy).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['foreign', { ...sibling, organizationId: 'ORG-DEH-0002' }],
+    ['duplicate', { ...sibling, id: selected.id }],
+  ] as const)(
+    'rejects a %s sibling introduced while checking the selected row',
+    async (_label, invalid) => {
+      const selection = await historySelection();
+      verification.lookup.mockImplementation(async (scope) => {
+        await Promise.resolve();
+        policies = [selected, invalid];
+        return fixtureVerification.lookup(scope);
+      });
+      await expect(
+        portal.refreshPolicyVerifications(session, assetId, [selection]),
+      ).resolves.toBeUndefined();
+      expect(reads.at(-1)?.status).toBe(404);
+      expectNotDisclosed(reads.at(-1)?.body, [
+        selected.policyNumber,
+        sibling.policyNumber,
+        selected.premiumMinor.toString(),
+      ]);
+    },
+  );
+
   it('discards a stale selection when the policy changes under the same ID', async () => {
     const selection = await historySelection();
     policies = [{ ...selected, policyNumber: 'REPLACEMENT' }, sibling];
-    verification.lookup.mockImplementation(fixtureVerification.lookup);
+    verification.lookup.mockClear().mockImplementation(fixtureVerification.lookup);
+    issuance.lookupPolicy.mockClear();
     await expect(portal.refreshPolicyVerifications(session, assetId, [selection])).resolves.toEqual(
       [],
     );
+    expect(reads.at(-1)).toMatchObject({ status: 200, body: [] });
+    expect(verification.lookup).not.toHaveBeenCalled();
+    expect(issuance.lookupPolicy).not.toHaveBeenCalled();
+
+    // An ordinary history read still checks the entire replacement dossier.
+    await portal.fetchInsurancePolicies(session, assetId);
     expect(reads.at(-1)).toMatchObject({
       status: 200,
       body: [
@@ -256,6 +298,79 @@ describe('portal policy verification through the asset service', () => {
         { id: sibling.id, verification: unavailable },
       ],
     });
+  });
+
+  it.each([
+    ['premium', { premiumMinor: selected.premiumMinor - 1n }],
+    ['insured value', { insuredValueMinor: 0n }],
+    ['expiry', { status: 'EXPIRED' }],
+    ['prior ownership', { ownershipGeneration: owner.ownershipGeneration + 1 }],
+  ] as const)(
+    'does not consult or disclose evidence after a change of %s',
+    async (_label, change) => {
+      const selection = await historySelection();
+      policies = [{ ...selected, ...change }, sibling];
+      verification.lookup.mockClear();
+      issuance.lookupPolicy.mockClear();
+      await expect(
+        portal.refreshPolicyVerifications(session, assetId, [selection]),
+      ).resolves.toEqual([]);
+      expect(reads.at(-1)).toMatchObject({ status: 200, body: [] });
+      expect(verification.lookup).not.toHaveBeenCalled();
+      expect(issuance.lookupPolicy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('omits a repriced policy from a batch before either lookup', async () => {
+    const selections = await historySelections();
+    policies = [{ ...selected, premiumMinor: selected.premiumMinor - 1n }, sibling];
+    verification.lookup.mockClear();
+    issuance.lookupPolicy.mockClear();
+    await expect(portal.refreshPolicyVerifications(session, assetId, selections)).resolves.toEqual([
+      { policyId: sibling.id, verification: unavailable, issuance: 'UNAVAILABLE' },
+    ]);
+    expect(reads.at(-1)).toMatchObject({ status: 200, body: [{ id: sibling.id }] });
+    expect(verification.lookup).toHaveBeenCalledTimes(1);
+    expect(verification.lookup).toHaveBeenCalledWith({ ...owner, id: sibling.id });
+    expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
+    expect(issuance.lookupPolicy).toHaveBeenCalledWith({ ...owner, policyId: sibling.id });
+  });
+
+  it('withholds issuance if the premium changes during the lookup', async () => {
+    const selection = await historySelection();
+    issuance.lookupPolicy.mockImplementation(async ({ policyId }) => {
+      await Promise.resolve();
+      policies = [{ ...selected, premiumMinor: selected.premiumMinor - 1n }, sibling];
+      return proof(policyId, 'NEW_SALE');
+    });
+    await expect(portal.refreshPolicyVerifications(session, assetId, [selection])).resolves.toEqual(
+      [],
+    );
+    expect(reads.at(-1)).toMatchObject({ status: 200, body: [] });
+  });
+
+  it('uses unselected coverage to block renewal without revealing its policy or looking it up', async () => {
+    jest.setSystemTime(new Date(selected.validTo.getTime() - 1));
+    policies = [
+      selected,
+      {
+        ...sibling,
+        validFrom: selected.validTo,
+        validTo: new Date(selected.validTo.getTime() + 1),
+      },
+    ];
+    const selection = await historySelection();
+    verification.lookup.mockClear();
+    issuance.lookupPolicy.mockClear();
+    await expect(portal.refreshPolicyVerifications(session, assetId, [selection])).resolves.toEqual(
+      [{ policyId: selected.id, verification: unavailable, issuance: 'UNAVAILABLE' }],
+    );
+    expect(reads.at(-1)?.body).toMatchObject([
+      { id: selected.id, renewalEligible: false, renewalUnavailableReason: 'OVERLAP' },
+    ]);
+    expectNotDisclosed(reads.at(-1)?.body, [sibling.id, sibling.policyNumber]);
+    expect(verification.lookup).toHaveBeenCalledTimes(1);
+    expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -298,6 +413,23 @@ describe('portal policy verification through the asset service', () => {
       expect(refreshed).toStrictEqual([
         { policyId: sibling.id, verification: siblingMatch, issuance: 'REVOKED' },
       ]);
+      expect(reads.at(-1)).toMatchObject({
+        status: 200,
+        cache: 'private, no-store',
+        body: [
+          {
+            id: sibling.id,
+            verification: siblingMatch,
+            issuance: { policyId: sibling.id, status: 'REVOKED' },
+          },
+        ],
+      });
+      expectNotDisclosed(reads.at(-1)?.body, [selected.id, selected.policyNumber]);
+
+      // Repeat the same race on an ordinary read. History retains the
+      // original row without attaching either stale result to it.
+      policies = [selected, sibling];
+      await portal.fetchInsurancePolicies(session, assetId);
       const response = reads.at(-1);
       expect(response).toMatchObject({
         status: 200,
@@ -347,7 +479,7 @@ describe('portal policy verification through the asset service', () => {
     verification.lookup.mockClear();
     issuance.lookupPolicy.mockClear();
     await expect(refresh()).resolves.toEqual([]);
-    expect(reads.at(-1)?.status).toBe(200);
+    expect(reads.at(-1)).toMatchObject({ status: 200, body: [] });
     expect(verification.lookup).not.toHaveBeenCalled();
     expect(issuance.lookupPolicy).not.toHaveBeenCalled();
   });
@@ -589,9 +721,17 @@ describe('portal policy verification through the asset service', () => {
       ).resolves.toStrictEqual([
         { policyId: sibling.id, verification: unavailable, issuance: 'ISSUED' },
       ]);
-      issuance.lookupPolicy.mockResolvedValue(linked);
+      verification.lookup.mockClear();
+      issuance.lookupPolicy.mockClear().mockResolvedValue(linked);
       await expect(refresh()).resolves.toStrictEqual([
         { policyId: selected.id, verification: match, issuance: 'ISSUED' },
+      ]);
+      expect(verification.lookup).toHaveBeenCalledTimes(1);
+      expect(verification.lookup).toHaveBeenCalledWith({ ...owner, id: selected.id });
+      expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
+      expect(issuance.lookupPolicy).toHaveBeenCalledWith({ ...owner, policyId: selected.id });
+      expect(reads.at(-1)?.body).toMatchObject([
+        { id: selected.id, issuance: { policyId: selected.id, status: 'ISSUED' } },
       ]);
       policies = [sibling, selected, ...(renewalId ? [prior] : [])];
       await expect(

@@ -7,17 +7,33 @@ import {
   POLICY_IDENTITY_FIELDS,
 } from './policy-verification';
 
+const MAX_VERIFICATION_SELECTIONS = 50;
+const CHECK_LENGTH = 43;
+const checkDigest = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const verificationChecks = z
+  .string()
+  .max(MAX_VERIFICATION_SELECTIONS * (CHECK_LENGTH + 1) - 1)
+  .refine((value) => {
+    const checks = value.split('.');
+    return (
+      checks.length <= MAX_VERIFICATION_SELECTIONS &&
+      distinctFields(checks) &&
+      checks.every((check) => checkDigest.safeParse(check).success)
+    );
+  });
+
 export const policyListQuerySchema = z
   .strictObject({
     checkId: z.uuid().optional(),
-    documentCheck: z
-      .string()
-      .regex(/^[A-Za-z0-9_-]{43}$/)
-      .optional(),
+    documentCheck: checkDigest.optional(),
+    verificationChecks: verificationChecks.optional(),
   })
-  .refine(
-    ({ checkId, documentCheck }) => (checkId === undefined) === (documentCheck === undefined),
+  .refine(({ checkId, documentCheck, verificationChecks }) =>
+    checkId === undefined
+      ? documentCheck === undefined && verificationChecks === undefined
+      : (documentCheck === undefined) !== (verificationChecks === undefined),
   );
+export type PolicyListQuery = z.infer<typeof policyListQuerySchema>;
 
 const documentLink = z.strictObject({
   checkId: z.uuid(),

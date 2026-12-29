@@ -1700,7 +1700,7 @@ const VERIFICATION_PURPOSE = 'insurance-fixture-status';
 const verificationSelection = z.object({
   assetId: assetIdSchema,
   policyId,
-  snapshot: z.string(),
+  snapshot: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   view: z.string().uuid(),
 });
 
@@ -1709,13 +1709,22 @@ function verificationSnapshot(
   assetId: string,
   row: InsurancePolicySummary,
 ): string {
-  const fields = POLICY_COMPARISON_FIELDS.map((field) => row[field]);
-  return insuranceDigest(
-    'verification',
-    session,
-    assetId,
-    JSON.stringify([row.id, row.status, ...fields]),
-  ).toString('base64url');
+  // The owned asset API can match this exact row before consulting either adapter.
+  // Keep the original rial strings, including the distinction between null and zero.
+  return createHmac('sha256', session.accessToken)
+    .update(
+      JSON.stringify([
+        'rasta:insurance-policy:v1',
+        actingOrganizationId(session),
+        assetId,
+        row.id,
+        row.status,
+        ...POLICY_COMPARISON_FIELDS.map((field) => row[field]),
+        row.premiumMinor,
+        row.insuredValueMinor,
+      ]),
+    )
+    .digest('base64url');
 }
 
 // Both history and receipt discovery sign the exact current-owner row they display.
@@ -1731,7 +1740,13 @@ function verificationRefresh(
     policyId: row.id,
     csrfToken: session.csrfToken,
     // Match receipt views without reusing their distinct signed action tokens.
-    ...(view === 'receipt' ? { receiptSnapshot: snapshot } : {}),
+    ...(view === 'receipt'
+      ? {
+          receiptSnapshot: insuranceDigest('verification', session, assetId, snapshot).toString(
+            'base64url',
+          ),
+        }
+      : {}),
     token: signPayload(
       session,
       VERIFICATION_PURPOSE,
@@ -1780,7 +1795,20 @@ export async function refreshPolicyVerifications(
       return;
     snapshots.set(id, selection.snapshot);
   }
-  const list = await readPolicyList(session, assetId, policyCheckSchema(organizationId, assetId));
+  // Like documentCheck, challenge each digest afresh. No policy ID, stable
+  // snapshot, signed action token or policy terms belong in the request URL.
+  const checkId = randomUUID();
+  const verificationChecks = Array.from(snapshots.values(), (snapshot) =>
+    createHmac('sha256', session.accessToken)
+      .update(JSON.stringify(['rasta:insurance-verification:v1', checkId, snapshot]))
+      .digest('base64url'),
+  ).join('.');
+  const list = await readPolicyList(
+    session,
+    assetId,
+    policyCheckSchema(organizationId, assetId),
+    new URLSearchParams({ checkId, verificationChecks }),
+  );
   if (list.kind !== 'OK') return;
   const checks: VerificationCheck[] = [];
   for (const row of list.data) {
