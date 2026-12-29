@@ -17,6 +17,7 @@ import type { SupplierComparison } from '@/app/suppliers/supplier-record-link';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney, toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
+import { fingerprintOf } from '@/lib/record-fingerprint';
 import {
   canonicalQuantity,
   EMPTY_PLACE_ORDER_FORM,
@@ -44,6 +45,7 @@ import { setAsideOnOpen } from '@/lib/set-aside-link';
 import { ownText, ownValue } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
+import { saveSortedChoice, takeSortedChoice, type SortChoice } from './offer-sort-choice';
 import {
   maximumQuantity,
   hasPermittedQuantity,
@@ -61,7 +63,7 @@ import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
 // Only a mounted, editable checkout can offer row shortcuts. A retry or a
 // stale snapshot must never let a comparison row replace the original choice.
 interface Choice {
-  version: number;
+  offer: Offer;
   issue: string | null;
   total: bigint | null;
 }
@@ -73,6 +75,7 @@ interface Checkout {
   setQuantity: (quantity: string) => void;
   selected: string;
   choose: (offerId: string) => void;
+  restore: ((offerId: string | undefined) => void) | null;
 }
 
 // Only called for a canonical count and an offer with a payable minimum.
@@ -84,15 +87,100 @@ function quantityIssue(offer: Offer, count: string): string | null {
   return null;
 }
 
-const ActiveCheckout = createContext<Checkout | null>(null);
+function sortedPage(scope: string, sort: string, count: string | null): string {
+  return fingerprintOf(JSON.stringify([scope, sort, count]));
+}
+
+function reviewedOffer(page: string, offer: Offer): string {
+  return fingerprintOf(
+    JSON.stringify([
+      page,
+      offer.id,
+      offer.productId,
+      offer.supplierOrganizationId,
+      offer.version,
+      offer.unitPriceMinor,
+      offer.currency,
+      offer.minimumQuantity,
+      offer.availableQuantity,
+      offer.leadTimeDays,
+    ]),
+  );
+}
+
+const ActiveCheckout = createContext<(Checkout & { scope?: string }) | null>(null);
 const RegisterCheckout = createContext<((checkout: Checkout | null) => void) | null>(null);
 
-export function OfferSelection({ children }: { children: ReactNode }): React.JSX.Element {
+export function OfferSelection({
+  children,
+  scope,
+  sort,
+}: {
+  children: ReactNode;
+  scope?: string;
+  sort?: string;
+}): React.JSX.Element {
   const [checkout, register] = useState<Checkout | null>(null);
+  const saved = useRef<SortChoice | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    // Consume on arrival, including on an unavailable page. The checkout
+    // registers only after checking for an unresolved order.
+    if (saved.current === undefined) saved.current = takeSortedChoice();
+    if (!saved.current || !checkout) return;
+    const { page, terms } = saved.current;
+    saved.current = null;
+    if (
+      !scope ||
+      !sort ||
+      !checkout.restore ||
+      checkout.selected ||
+      page !== sortedPage(scope, sort, checkout.count)
+    )
+      return;
+    const match = Array.from(checkout.choices.values()).find(
+      ({ offer, total }) =>
+        (checkout.quantity === '' || total !== null) && reviewedOffer(page, offer) === terms,
+    );
+    checkout.restore(match?.offer.id);
+  }, [scope, sort, checkout]);
+
   return (
     <RegisterCheckout.Provider value={register}>
-      <ActiveCheckout.Provider value={checkout}>{children}</ActiveCheckout.Provider>
+      <ActiveCheckout.Provider value={checkout && { ...checkout, scope }}>
+        {children}
+      </ActiveCheckout.Provider>
     </RegisterCheckout.Provider>
+  );
+}
+
+export function OfferSortForm({
+  action,
+  sortName,
+  children,
+}: {
+  action: string;
+  sortName: 'sort' | 'offerSort';
+  children: ReactNode;
+}): React.JSX.Element {
+  const checkout = useContext(ActiveCheckout);
+  return (
+    <form
+      method="get"
+      action={action}
+      rel="noreferrer"
+      className="flex flex-wrap items-end gap-4"
+      aria-label="ترتیب پیشنهادها"
+      onSubmit={(event) => {
+        const choice = checkout?.choices.get(checkout.selected);
+        const sort = new FormData(event.currentTarget).get(sortName);
+        if (!checkout?.scope || !choice || typeof sort !== 'string') return saveSortedChoice(null);
+        if (checkout.quantity !== '' && choice.total === null) return saveSortedChoice(null);
+        const page = sortedPage(checkout.scope, sort, checkout.count);
+        saveSortedChoice({ page, terms: reviewedOffer(page, choice.offer) });
+      }}
+    >
+      {children}
+    </form>
   );
 }
 
@@ -185,7 +273,8 @@ export function OfferEstimate({
   version: number;
 }): React.JSX.Element | null {
   const choice = useContext(ActiveCheckout)?.choices.get(offerId);
-  if (choice?.version !== version || (choice.issue === null && choice.total === null)) return null;
+  if (choice?.offer.version !== version || (choice.issue === null && choice.total === null))
+    return null;
   return (
     <div className="mt-1 font-medium">
       {choice.total === null ? choice.issue : `جمع برآوردی: ${formatMoney(choice.total)}`}
@@ -204,7 +293,7 @@ export function ChooseOffer({
 }): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
   const choice = checkout?.choices.get(offerId);
-  if (!checkout || choice?.version !== version) return null;
+  if (!checkout || choice?.offer.version !== version) return null;
   const selected = checkout.selected === offerId;
   return (
     <div className="mt-2">
@@ -526,6 +615,7 @@ function OrderEntry({
   submissionId: string;
 }) {
   const [offerId, setOfferId] = useState(values.offerId);
+  const [reviewRequired, setReviewRequired] = useState(false);
   const [quantity, setQuantity] = useState(values.quantity);
   const [mismatched, setMismatched] = useState(false);
   const offer = offers.find((item) => item.id === offerId);
@@ -565,7 +655,7 @@ function OrderEntry({
       ) {
         const issue = count === null ? null : quantityIssue(item, count);
         const total = count !== null && !issue ? BigInt(item.unitPriceMinor) * BigInt(count) : null;
-        choices.set(item.id, { version: item.version, issue, total });
+        choices.set(item.id, { offer: item, issue, total });
       }
     }
     register({
@@ -574,6 +664,13 @@ function OrderEntry({
       count,
       setQuantity,
       selected: offerId,
+      restore:
+        state.kind === 'IDLE'
+          ? (id) => {
+              if (id) setOfferId(id);
+              else setReviewRequired(true);
+            }
+          : null,
       choose(id) {
         const choice = choices.get(id);
         if (!choice || (quantity !== '' && choice.total === null)) return;
@@ -582,7 +679,18 @@ function OrderEntry({
       },
     });
     return () => register(null);
-  }, [register, pending, needsRefresh, offers, offerStamps, missing, offerId, quantity, count]);
+  }, [
+    register,
+    pending,
+    needsRefresh,
+    offers,
+    offerStamps,
+    missing,
+    offerId,
+    quantity,
+    count,
+    state.kind,
+  ]);
 
   return (
     <form
@@ -633,6 +741,12 @@ function OrderEntry({
       </p>
 
       <FormBanner state={state} />
+      {reviewRequired && !offerId ? (
+        <Alert tone="warning">
+          پیشنهاد انتخاب‌شده تغییر کرده یا دیگر در دسترس نیست. پیشنهادها را دوباره بررسی و انتخاب
+          کنید.
+        </Alert>
+      ) : null}
       {mismatched ? (
         <Alert tone="warning">اطلاعات فرم با خلاصهٔ سفارش یکسان نیست. درخواست ارسال نشد.</Alert>
       ) : null}
