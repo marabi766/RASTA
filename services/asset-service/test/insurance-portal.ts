@@ -48,6 +48,7 @@ interface PortalSession {
   subject: string;
   username: string;
   organizationId: string;
+  role: string;
   accessToken: string;
   csrfToken: string;
 }
@@ -57,6 +58,7 @@ export function portalSession(organizationId: string, role = 'FLEET_MANAGER'): P
     subject: 'USR_1',
     username: 'manager',
     organizationId,
+    role,
     accessToken: actingAccessToken(organizationId, [role]),
     csrfToken: randomUUID(),
   };
@@ -132,6 +134,7 @@ export function connectInsurancePortal(
   currentApp: () => INestApplication,
   hooks: {
     renewalPolicyId?: string;
+    renewalPolicyIds?: readonly string[];
     beforePost?: () => Promise<void>;
     onSimulation?: (response: request.Response, key: string | null, body: unknown) => string;
     onQuote?: (response: request.Response) => void;
@@ -139,6 +142,10 @@ export function connectInsurancePortal(
   },
 ): void {
   const assetPath = `/v1/assets/${assetId}`;
+  const renewalQuote = (policyId: string): string =>
+    `${assetPath}/insurance-quotes?renewalPolicyId=${encodeURIComponent(policyId)}&bindOwnership=true`;
+  const renewalQuotes = new Set(hooks.renewalPolicyIds?.map(renewalQuote));
+  if (hooks.renewalPolicyId) renewalQuotes.add(renewalQuote(hooks.renewalPolicyId));
   jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     const path = url.pathname + url.search;
@@ -147,10 +154,7 @@ export function connectInsurancePortal(
     const post = method === 'POST' && path === `${assetPath}/insurance-simulations`;
     const quote =
       method === 'GET' &&
-      (path === `${assetPath}/insurance-quotes?includeOverlap=true` ||
-        (hooks.renewalPolicyId &&
-          path ===
-            `${assetPath}/insurance-quotes?renewalPolicyId=${hooks.renewalPolicyId}&bindOwnership=true`));
+      (path === `${assetPath}/insurance-quotes?includeOverlap=true` || renewalQuotes.has(path));
     const list = method === 'GET' && path === `${assetPath}/insurance-policies`;
     if (
       url.origin !== env.API_GATEWAY_URL ||
@@ -167,6 +171,7 @@ export function connectInsurancePortal(
     req
       .set(Object.fromEntries(headers.entries()))
       .set('test-org', session.organizationId)
+      .set('test-role', session.role)
       .set('test-user', session.subject);
     if (typeof init.body === 'string') req.send(init.body);
     const response = await req;
