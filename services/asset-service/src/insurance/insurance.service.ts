@@ -540,6 +540,7 @@ export class InsuranceService {
       bindOwnership,
     } = request;
     const needsBinding = bindOwnership || typeof reviewedOwnership === 'string';
+    const includePolicies = renewalPolicyId !== undefined || includeOverlap;
     const asset = await this.repository.client.asset.findFirst({
       where: { id: assetId, organizationId, deletedAt: null },
       select: {
@@ -553,21 +554,20 @@ export class InsuranceService {
             orderBy: { id: 'asc' as const },
           },
         }),
-        policies:
-          renewalPolicyId === undefined && !includeOverlap
-            ? false
-            : {
-                where: {
-                  organizationId,
-                  assetId,
-                  deletedAt: null,
-                  OR: [
-                    ...(renewalPolicyId === undefined ? [] : [{ id: renewalPolicyId }]),
-                    { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
-                  ],
-                },
-                select: comparisonPolicySelect,
+        policies: !includePolicies
+          ? false
+          : {
+              where: {
+                organizationId,
+                assetId,
+                deletedAt: null,
+                OR: [
+                  ...(renewalPolicyId === undefined ? [] : [{ id: renewalPolicyId }]),
+                  { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
+                ],
               },
+              select: comparisonPolicySelect,
+            },
       },
     });
     if (
@@ -586,27 +586,33 @@ export class InsuranceService {
     if (typeof reviewedOwnership === 'number' && reviewedOwnership !== ownershipGeneration) {
       throw RastaError.notFound('Asset', assetId);
     }
-    const ownershipBinding = needsBinding ? this.verifyOwnershipHistory(request, asset) : undefined;
+    const policies = includePolicies
+      ? asset.policies.filter(
+          (row) =>
+            row.organizationId === organizationId &&
+            row.assetId === assetId &&
+            row.deletedAt === null,
+        )
+      : [];
+    const policy =
+      renewalPolicyId === undefined
+        ? undefined
+        : policies.find((row) => row.id === renewalPolicyId);
+    if (renewalPolicyId !== undefined && !policy) throw RastaError.notFound('Asset', assetId);
+    const ownershipBinding = needsBinding
+      ? this.verifyOwnershipHistory(request, asset, policy)
+      : undefined;
     const ownership = { ownershipGeneration, ...(bindOwnership && { ownershipBinding }) };
     const now = new Date();
-    if (renewalPolicyId === undefined && !includeOverlap) {
-      return { ...ownership, window: fixtureSaleWindow(now) };
-    }
-
-    const policies = asset.policies.filter(
-      (row) =>
-        row.organizationId === organizationId && row.assetId === assetId && row.deletedAt === null,
-    );
-    if (renewalPolicyId === undefined) {
+    if (!policy) {
       const window = fixtureSaleWindow(now);
+      if (!includeOverlap) return { ...ownership, window };
       const overlaps = overlapsActiveCoverage(window);
       const warn = policies.some(
         (row) => row.ownershipGeneration === asset.ownershipGeneration && overlaps(row),
       );
       return { ...ownership, window, coverageOverlap: warn };
     }
-    const policy = policies.find((row) => row.id === renewalPolicyId);
-    if (!policy) throw RastaError.notFound('Asset', assetId);
     const decision = this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
     if (!decision) throw RastaError.notFound('Asset', assetId);
     if (!decision.eligible) {
@@ -634,15 +640,14 @@ export class InsuranceService {
     {
       organizationId,
       assetId,
-      renewalPolicyId,
       reviewedOwnership,
     }: {
       organizationId: string;
       assetId: string;
-      renewalPolicyId?: string;
       reviewedOwnership?: number | string;
     },
     asset: { ownershipGeneration: number; transfers?: readonly { id: string }[] },
+    policy: Pick<ComparisonPolicy, 'id' | 'validFrom'> | undefined,
   ): string {
     // Transfer history moves with the asset (ADR-012). Each change appends one
     // unique ID, even on a return at the same timestamp. Refuse a torn read.
@@ -651,8 +656,8 @@ export class InsuranceService {
       throw RastaError.notFound('Asset', assetId);
     }
     // Both renewal offers share one opaque review binding. Pin the ordered
-    // pair before a sample is chosen, preserving the unpaired V1 input.
-    const pair = renewalPolicyId === undefined ? undefined : this.renewalAdapters;
+    // pair before a sample is chosen.
+    const pair = policy ? this.renewalAdapters : undefined;
     const ownershipBinding = createHash('sha256')
       .update(
         JSON.stringify([
@@ -660,7 +665,8 @@ export class InsuranceService {
           organizationId,
           getContext().userId,
           assetId,
-          renewalPolicyId ?? null,
+          // The renewal window depends on expiry alone. An amended start requires a new review.
+          policy ? [policy.id, policy.validFrom.toISOString()] : null,
           asset.transfers.map(({ id }) => id),
           ...(pair ? [pair.sampleA.adapterId, pair.sampleB.adapterId] : []),
         ]),
