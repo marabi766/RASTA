@@ -1899,6 +1899,7 @@ describe('exact purchase lookup', () => {
       const html = await render(Object.fromEntries(url.searchParams));
       expect(gateway).toHaveBeenCalledTimes(1);
       expect(html).toContain(message);
+      expect(html).not.toMatch(/شاخص مشارکت من|سطح و نشان‌های من|موجودی فعلی امتیازهای من/);
       expect(html).not.toContain('جمع ناخالص امتیازهای این خرید');
       expect(html).not.toContain('۱٬۲۰۰ امتیاز');
       expect(html).not.toContain('بررسی دوبارهٔ این خرید');
@@ -2057,10 +2058,11 @@ describe('exact purchase lookup', () => {
   });
 
   it.each([401, 400, 200])(
-    'does not offer outage lookup on denied, invalid or malformed history (%i)',
+    'does not offer outage lookup or independent sections on denied, invalid or malformed history (%i)',
     async (status) => {
-      answer({}, status);
+      answer({}, status, scored, 200, evaluated);
       const html = await render(query);
+      expect(html).not.toMatch(/شاخص مشارکت من|سطح و نشان‌های من|خبره/);
       expect(html).not.toMatch(/name="(?:orderId|reversalId)"/);
       expect(html).not.toContain('name="reversalIds"');
     },
@@ -6423,6 +6425,75 @@ describe('participation history', () => {
     const headers = new Headers(request?.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
     expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+  });
+
+  it('opens earlier participation alongside recognition during a purchase history outage', async () => {
+    const initial = { ctx: pageContext(member()), ...filters };
+    const outage = { ...statement, message: 'private-outage' };
+    answer(outage, 503, { ...history, recentFacts: facts.slice(0, 25) }, 200, evaluated);
+    const first = await render(initial);
+    expect(activityRows(first)).toHaveLength(25);
+    const more = participationLink(first, 'نمایش تا ۱۰۰ فعالیت اخیر');
+    expect(more.hash).toBe('#recent-activities');
+    expect(Object.fromEntries(more.searchParams)).toEqual({
+      ...initial,
+      participationLimit: '100',
+    });
+
+    gateway.mockClear();
+    answer(outage, 503, { ...history, recentFacts: facts.slice(0, 100) }, 200, evaluated);
+    const expanded = await render(Object.fromEntries(more.searchParams));
+    const rows = activityRows(expanded);
+    expect(rows).toHaveLength(100);
+    expect(rows[25]).toContain(countedFact.occurredAt);
+    expect(rows[25]).toContain('اثر بر شاخص <strong>۵</strong>');
+    const less = participationLink(expanded, 'نمایش تا ۲۵ فعالیت اخیر');
+    expect(Object.fromEntries(less.searchParams)).toEqual(initial);
+    for (const html of [first, expanded]) {
+      expect(html).toContain('خبره');
+      expect(html).toContain('همیار');
+      expect(html).toContain('موجودی امتیازها در حال حاضر در دسترس نیست.');
+      expect(html).toContain('دریافت امتیازها ممکن نشد');
+      const retry = participationLink(html, 'تلاش دوباره');
+      expect(retry.pathname + retry.hash).toBe('/rewards#recent-grants');
+      expect(Object.fromEntries(retry.searchParams)).toEqual(initial);
+      expect(html).not.toMatch(
+        /موجودی فعلی امتیازهای من|۱٬۲۳۴|۱٬۲۰۰ امتیاز|private-|PRIVATE_BADGE/,
+      );
+    }
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + cursor,
+      expandedParticipationUrl,
+      rewardsUrl + '/recognition',
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+    }
+  });
+
+  it('keeps only recognition when participation belongs to another organization during a purchase outage', async () => {
+    answer({}, 408, { ...scored, organizationId: 'ORG-B' }, 200, evaluated);
+    const html = await render();
+    expect(html).toContain('خبره');
+    expect(html).not.toMatch(/شاخص مشارکت من|ثبت کارکرد|ORG-B/);
+  });
+
+  it('keeps only participation when recognition belongs to another member during a purchase outage', async () => {
+    answer({}, 429, scored, 200, { ...evaluated, userId: 'USR-B' });
+    const html = await render();
+    expect(html).toContain('ثبت کارکرد');
+    expect(html).not.toMatch(/سطح و نشان‌های من|خبره|همیار|USR-B/);
+  });
+
+  it('withholds independent reads for a rejected page context during a purchase outage', async () => {
+    answer({}, 503, scored, 200, evaluated);
+    const html = await render({ ctx: 'wrong-organization', ...filters, participationLimit: '100' });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expect(html).not.toMatch(/شاخص مشارکت من|سطح و نشان‌های من|ثبت کارکرد|خبره/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).not.toContain(expandedParticipationUrl);
   });
 
   it('retries the expanded read after a 503 with the same filtered grant page', async () => {

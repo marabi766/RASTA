@@ -1250,7 +1250,7 @@ export default async function RewardsPage({
     comparisonInput && (!grantedFrom || !grantedThrough) ? 'INVALID' : comparisonInput;
   // A missed lookup must not repopulate the result with the previous purchase
   // from page one. The owner can explicitly return to their original history.
-  const [result, participation, recognition, issuanceRead] = lookupOnly
+  const [result, participationRead, recognitionRead, issuanceRead] = lookupOnly
     ? ([{ kind: 'LOOKUP' }, null, null, null] as const)
     : await Promise.all([
         fetchMyRewards(
@@ -1276,13 +1276,22 @@ export default async function RewardsPage({
       ]);
   const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
   const retrySelection = purchaseOutage ? result.retrySelection : undefined;
+  // During an outage, show only reads verified for the member in this page context.
+  const scopedPurchaseOutage = purchaseOutage && context !== 'rejected';
+  const participation =
+    result.kind === 'OK' || (scopedPurchaseOutage && participationRead?.kind === 'OK')
+      ? participationRead
+      : null;
+  const recognition =
+    result.kind === 'OK' || (scopedPurchaseOutage && recognitionRead?.kind === 'OK')
+      ? recognitionRead
+      : null;
   const historyOutage =
     issuanceRead?.kind === 'UNAVAILABLE' && isHistoryOutage(issuanceRead.status);
   // Two transient failures still allow a separately authenticated statement in this context.
   const issuance =
     result.kind === 'OK' ||
-    (purchaseOutage &&
-      context !== 'rejected' &&
+    (scopedPurchaseOutage &&
       (issuanceRead?.kind === 'OK' || issuanceRead?.kind === 'ORIGINAL_ONLY' || historyOutage))
       ? issuanceRead
       : null;
@@ -1691,51 +1700,52 @@ export default async function RewardsPage({
           }
           description="اینجا امتیازهای خود را در سازمان فعال می‌بینید. این امتیازها موجودی کیف پول نیستند."
         />
-        {result.kind === 'OK' && participation && recognition && (
-          <>
-            {result.data.balance !== null && (
-              <dl className="rounded-lg border border-border bg-surface-base p-5">
-                <dt className="text-sm text-content-muted">موجودی فعلی امتیازهای من</dt>
-                <dd className="mt-2 text-3xl font-bold tabular-nums">
-                  {points(result.data.balance)}
-                </dd>
-                {purchases && (
-                  <dd className="mt-2 text-sm text-content-muted">
-                    این موجودی همهٔ امتیازهای شما در سازمان فعال را در بر می‌گیرد.
-                  </dd>
-                )}
-              </dl>
+        {result.kind === 'OK' && result.data.balance !== null && (
+          <dl className="rounded-lg border border-border bg-surface-base p-5">
+            <dt className="text-sm text-content-muted">موجودی فعلی امتیازهای من</dt>
+            <dd className="mt-2 text-3xl font-bold tabular-nums">{points(result.data.balance)}</dd>
+            {purchases && (
+              <dd className="mt-2 text-sm text-content-muted">
+                این موجودی همهٔ امتیازهای شما در سازمان فعال را در بر می‌گیرد.
+              </dd>
             )}
-            <Section
-              headingId="participation"
-              title="شاخص مشارکت من"
-              description="این شاخص جدا از امتیازهای پاداش است و قابل خرج یا تبدیل به اعتبار نیست."
-            >
-              <ParticipationDetails
-                result={participation}
-                expanded={participationLimit !== undefined}
-                toggleHref={pageHref(session, '/rewards#recent-activities', {
-                  ...participationHistory,
-                  participationLimit: participationLimit
-                    ? undefined
-                    : String(EXPANDED_PARTICIPATION_LIMIT),
-                })}
-                retryHref={pageHref(session, '/rewards', {
-                  ...participationHistory,
-                  participationLimit: participationLimit?.toString(),
-                })}
-              />
-            </Section>
-            <Section headingId="recognition" title="سطح و نشان‌های من">
-              <RecognitionDetails
-                result={recognition}
-                retryHref={pageHref(session, '/rewards', {
-                  ...historyParams(expanded, returnCursor),
-                  review: undefined,
-                })}
-              />
-            </Section>
-          </>
+          </dl>
+        )}
+        {scopedPurchaseOutage && (
+          <p className="text-sm text-content-muted">موجودی امتیازها در حال حاضر در دسترس نیست.</p>
+        )}
+        {participation && (
+          <Section
+            headingId="participation"
+            title="شاخص مشارکت من"
+            description="این شاخص جدا از امتیازهای پاداش است و قابل خرج یا تبدیل به اعتبار نیست."
+          >
+            <ParticipationDetails
+              result={participation}
+              expanded={participationLimit !== undefined}
+              toggleHref={pageHref(session, '/rewards#recent-activities', {
+                ...participationHistory,
+                participationLimit: participationLimit
+                  ? undefined
+                  : String(EXPANDED_PARTICIPATION_LIMIT),
+              })}
+              retryHref={pageHref(session, '/rewards', {
+                ...participationHistory,
+                participationLimit: participationLimit?.toString(),
+              })}
+            />
+          </Section>
+        )}
+        {recognition && (
+          <Section headingId="recognition" title="سطح و نشان‌های من">
+            <RecognitionDetails
+              result={recognition}
+              retryHref={pageHref(session, '/rewards', {
+                ...historyParams(expanded, returnCursor),
+                review: undefined,
+              })}
+            />
+          </Section>
         )}
         {issuance && (
           <Section
