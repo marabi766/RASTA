@@ -425,6 +425,40 @@ describe('isolated buyer action composition', () => {
   });
 
   it.each([
+    { status: 200, outcome: { kind: 'SUBMITTED', approvalId } },
+    { status: 403, outcome: { kind: 'UNKNOWN_OUTCOME' } },
+  ])(
+    'looks up a lost response on the buyer transport without resubmitting (HTTP $status)',
+    async ({ status, outcome }) => {
+      const input = await reviewedGroup();
+      answer(rfq);
+      answer({ items: [rejected] });
+      bids();
+      answer(terms);
+      command.mockRejectedValueOnce(new TypeError('response lost'));
+      expect(await submitRfqApprovalRequest(input)).toEqual({ kind: 'UNKNOWN_OUTCOME' });
+      expect(command).toHaveBeenCalledTimes(1);
+
+      gateway.mockClear();
+      history.mockClear();
+      command.mockResolvedValueOnce(Response.json({ approvalId }, { status }));
+      expect(await submitRfqApprovalReceiptLookup(input)).toEqual(outcome);
+      expect(command.mock.calls.map(([url]) => String(url))).toEqual([
+        root + '/purchase-order',
+        root + '/purchase-order/receipt',
+      ]);
+      const original = command.mock.calls[0]?.[1];
+      const lookup = command.mock.calls[1]?.[1];
+      expect(lookup).toMatchObject({ method: 'POST', body: original?.body });
+      const key = new Headers(original?.headers).get('idempotency-key');
+      expect(isBoundSubmissionId(key, buyer)).toBe(true);
+      expect(new Headers(lookup?.headers).get('idempotency-key')).toBe(key);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(history).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     ['quotationTag', second.quotationId],
     ['justification', 'تغییر انتخاب'],
     ['csrf', 'invalid'],
@@ -434,6 +468,7 @@ describe('isolated buyer action composition', () => {
     const input = await reviewedGroup();
     input.set(name, name === 'quotationTag' ? rankedQuotationTag(rfq, value) : value);
     expect(await submitRfqApprovalRequest(input)).toEqual(unavailable);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     expect(gateway).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();
   });
@@ -511,6 +546,7 @@ describe('isolated buyer action composition', () => {
     const input = await reviewedGroup();
     jest.mocked(buyerApproval).mockImplementation(runtime.buyerApproval);
     expect(await submitRfqApprovalRequest(input)).toEqual(unavailable);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     expect(gateway).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();
   });
@@ -523,6 +559,8 @@ describe('frozen purchase approval request', () => {
 
   beforeEach(() => {
     post.mockReset();
+    // Bind receipt calls explicitly so the proof checks run with an enabled transport.
+    jest.mocked(buyerApproval).mockReturnValue(runtime.buyerApproval(gateway));
     // Keep bid and policy calls independently observable from the history guard.
     history.mockImplementation(async () => Response.json({ items: [] }));
   });
@@ -547,7 +585,10 @@ describe('frozen purchase approval request', () => {
 
   it('keeps production closed even with a valid proof and checks the session first', async () => {
     const input = await confirmed();
+    jest.mocked(buyerApproval).mockImplementation(runtime.buyerApproval);
     expect(await submitRfqApprovalRequest(input)).toEqual(unavailable);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
+    jest.mocked(buyerApproval).mockClear();
     jest.mocked(currentSession).mockResolvedValueOnce(null);
     expect(await submitRfqApprovalReceiptLookup(input)).toEqual({
       kind: 'REFUSED',
@@ -558,6 +599,7 @@ describe('frozen purchase approval request', () => {
       kind: 'REFUSED',
       reason: 'NO_SESSION',
     });
+    expect(buyerApproval).not.toHaveBeenCalled();
     expect(gateway).not.toHaveBeenCalled();
     expect(history).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
@@ -789,6 +831,8 @@ describe('frozen purchase approval request', () => {
     };
 
     expect(await requestRfqApproval(formerIssuer, input, post)).toEqual(unavailable);
+    jest.mocked(currentSession).mockResolvedValueOnce(formerIssuer);
+    expect(await submitRfqApprovalReceiptLookup(input)).toEqual(unavailable);
     expect(gateway).not.toHaveBeenCalled();
     expect(history).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
