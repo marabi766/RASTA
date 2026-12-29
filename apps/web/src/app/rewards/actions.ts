@@ -9,6 +9,7 @@ import { pageHref } from '@/server/page-context';
 import {
   fetchMyIssuanceRevocations,
   readIssuanceReceipt,
+  readIssuanceReceipts,
   readPendingRefund,
   readPostedRefund,
   readPurchaseHistory,
@@ -22,6 +23,7 @@ import {
   type IssuanceLookupResult,
   type IssuanceOutcomesResult,
   type IssuanceReceiptResult,
+  type IssuanceReceiptsResult,
   type IssuanceRevocationsResult,
   lookupHistoryPurchase,
   lookupIssuance,
@@ -323,6 +325,18 @@ export async function submitIssuanceReceipt(form: FormData): Promise<IssuanceRec
   if (!boundIssuanceRecheck(session, form) || form.getAll('recheckRef').length !== 1)
     return { kind: 'forbidden' };
   return readIssuanceReceipt(session, form.get('recheckRef'));
+}
+
+export type IssuanceReceiptsActionResult =
+  IssuanceReceiptsResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+export async function submitIssuanceReceipts(
+  form: FormData,
+): Promise<IssuanceReceiptsActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundIssuanceRecheck(session, form)) return { kind: 'forbidden' };
+  return readIssuanceReceipts(session, form.getAll('recheckRef'));
 }
 
 export type IssuanceLookupActionResult =
