@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
 import { AssetController } from '../src/asset/asset.controller';
 import { hashRequest, IdempotencyStore } from '../src/asset/idempotency';
+import type { InsurancePolicy } from '../src/generated/prisma';
 import { ClaimService } from '../src/insurance/claim.service';
 import {
   FixtureInsuranceComparison,
@@ -35,6 +36,7 @@ import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
 } from '../src/insurance/new-sale-issuance';
+import type { PolicyVerificationAdapter } from '../src/insurance/policy-verification';
 import { RenewalIssuanceAdapter } from '../src/insurance/renewal-issuance';
 import { asActor, id, newPrisma, tenants } from './helpers';
 import { clearingOwners } from './transfer-clearance.fake';
@@ -72,7 +74,39 @@ async function renewalApp({
   return app;
 }
 
-type PortalPolicy = { organizationId: string; assetId: string; id: string; validTo: Date };
+type PortalPolicy = Pick<
+  InsurancePolicy,
+  | 'organizationId'
+  | 'assetId'
+  | 'id'
+  | 'ownershipGeneration'
+  | 'policyNumber'
+  | 'insurerName'
+  | 'coverage'
+  | 'validFrom'
+  | 'validTo'
+  | 'premiumMinor'
+>;
+
+function startRenewalPortal(
+  repository: AssetRepository,
+  provider: FixtureNewSaleProvider,
+  verification?: PolicyVerificationAdapter,
+): Promise<INestApplication> {
+  return createInsurancePortalApp(
+    repository,
+    createInsuranceService(
+      repository,
+      new AssetService(repository, undefined, clearingOwners()),
+      { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
+      undefined,
+      undefined,
+      provider,
+      undefined,
+      verification,
+    ),
+  );
+}
 
 async function expectRejectedLocally(action: () => Promise<unknown>): Promise<void> {
   const calls = jest.mocked(globalThis.fetch).mock.calls.length;
@@ -133,12 +167,68 @@ async function reviewPortalRenewals(
         .object({ confirmation: z.string().min(1), recoveryReference: z.string().min(1) })
         .parse(reviewed),
       recoveryKey: form.recoveryKey,
+      source,
     };
   };
   const sibling = await review(siblingId, renewalPolicyId);
   const target = await review(renewalPolicyId, siblingId);
   expect(target.recoveryKey).not.toBe(sibling.recoveryKey);
   return { selection, target, sibling };
+}
+
+function observePortalRenewal(
+  repository: AssetRepository,
+  session: ReturnType<typeof portalSession>,
+  policy: PortalPolicy,
+  siblingId: string,
+  currentApp: () => INestApplication,
+  beforePost?: () => Promise<void>,
+) {
+  const { organizationId, assetId, id: renewalPolicyId } = policy;
+  const endpoint = 'insurance:renewal:fixture:v1';
+  const attempts = () =>
+    asActor({ organizationId, userId: session.subject }, () =>
+      repository.client.idempotencyKey.findMany({ where: { organizationId, endpoint }, take: 2 }),
+    );
+  const posts: {
+    key: string | null;
+    body: unknown;
+    status: number;
+    result: unknown;
+    cache: string;
+  }[] = [];
+  const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  const auditEntry = (operation: string, status: string) => ({
+    action: 'insurance.renewal.simulation',
+    operation,
+    organizationId,
+    userId: session.subject,
+    assetId,
+    requestId: 'req-sample',
+    correlationId: 'corr-sample',
+    status,
+  });
+  const reads: string[] = [];
+  const recordRead = (response: request.Response): void => {
+    reads.push(response.headers['cache-control']);
+  };
+  connectInsurancePortal(session, assetId, currentApp, {
+    beforePost,
+    renewalPolicyIds: [renewalPolicyId, siblingId],
+    onPolicies: recordRead,
+    onQuote: recordRead,
+    onSimulation: (response, key, body) => {
+      posts.push({
+        key,
+        body,
+        status: response.status,
+        result: response.body,
+        cache: response.headers['cache-control'],
+      });
+      return response.text;
+    },
+  });
+  return { audit, auditEntry, reads, posts, attempts, endpoint };
 }
 
 async function exercisePortalRenewal(
@@ -150,31 +240,7 @@ async function exercisePortalRenewal(
   const { organizationId, assetId, id: renewalPolicyId } = policy;
   const session = portalSession(organizationId);
   const acknowledgements = new InMemoryFixtureAcknowledgements();
-  const start = (repository: AssetRepository, provider: FixtureNewSaleProvider) =>
-    createInsurancePortalApp(
-      repository,
-      createInsuranceService(
-        repository,
-        new AssetService(repository, undefined, clearingOwners()),
-        { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
-        undefined,
-        undefined,
-        provider,
-      ),
-    );
-  const endpoint = 'insurance:renewal:fixture:v1';
-  const attempts = () =>
-    asActor({ organizationId, userId: session.subject }, () =>
-      restarted.client.idempotencyKey.findMany({ where: { organizationId, endpoint }, take: 2 }),
-    );
-  const posts: {
-    key: string | null;
-    body: unknown;
-    status: number;
-    result: unknown;
-    cache: string;
-  }[] = [];
-  let app = await start(
+  let app = await startRenewalPortal(
     first,
     new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE'),
   );
@@ -182,36 +248,13 @@ async function exercisePortalRenewal(
     const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
     const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
     const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
-    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-    const auditEntry = (operation: string, status: string) => ({
-      action: 'insurance.renewal.simulation',
-      operation,
-      organizationId,
-      userId: session.subject,
-      assetId,
-      requestId: 'req-sample',
-      correlationId: 'corr-sample',
-      status,
-    });
-    const reads: string[] = [];
-    const recordRead = (response: request.Response): void => {
-      reads.push(response.headers['cache-control']);
-    };
-    connectInsurancePortal(session, assetId, () => app, {
-      renewalPolicyIds: [renewalPolicyId, siblingId],
-      onPolicies: recordRead,
-      onQuote: recordRead,
-      onSimulation: (response, key, body) => {
-        posts.push({
-          key,
-          body,
-          status: response.status,
-          result: response.body,
-          cache: response.headers['cache-control'],
-        });
-        return response.text;
-      },
-    });
+    const { audit, auditEntry, reads, posts, attempts, endpoint } = observePortalRenewal(
+      restarted,
+      session,
+      policy,
+      siblingId,
+      () => app,
+    );
     const { selection, target, sibling } = await reviewPortalRenewals(session, policy, siblingId);
     const confirm = (id: string, token: string) =>
       portal.confirmInsuranceSimulation(session, assetId, id, token);
@@ -281,7 +324,7 @@ async function exercisePortalRenewal(
     expect(audit.mock.calls).toEqual([[auditEntry('RENEWAL_SIMULATION', 'UNVERIFIED')]]);
 
     await app.close();
-    app = await start(restarted, new FixtureNewSaleProvider(acknowledgements));
+    app = await startRenewalPortal(restarted, new FixtureNewSaleProvider(acknowledgements));
     audit.mockClear(); // Exclude Nest route registration during restart.
     await expectRejectedLocally(() => status(siblingId, target.recoveryReference));
     await expectRejectedLocally(() => status(renewalPolicyId, sibling.recoveryReference));
@@ -337,6 +380,214 @@ async function exercisePortalRenewal(
       auditEntry('RENEWAL_RECOVERY', 'RECOVERED'),
       auditEntry('RENEWAL_RECOVERY', 'UNVERIFIED'),
     ]);
+  } finally {
+    jest.restoreAllMocks();
+    await app.close();
+  }
+}
+
+const refreshTarget = z.object({ policyId: z.string(), token: z.string().min(1) });
+const unknownVerification = { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' };
+
+async function refreshStoredPolicy(
+  session: ReturnType<typeof portalSession>,
+  policy: PortalPolicy,
+  siblingId: string,
+  verification: jest.Mocked<PolicyVerificationAdapter>,
+) {
+  const { organizationId, assetId, id, ownershipGeneration, policyNumber, insurerName, coverage } =
+    policy;
+  const { data } = z
+    .object({ kind: z.literal('OK'), data: z.array(z.looseObject({ id: z.string() })) })
+    .parse(await portal.fetchInsurancePolicies(session, assetId));
+  const source = data.find((row) => row.id === id);
+  expect(source).toMatchObject({
+    premiumMinor: z.bigint().parse(policy.premiumMinor).toString(),
+    verification: unknownVerification,
+    issuance: 'UNAVAILABLE',
+    verificationRefresh: { assetId, policyId: id, csrfToken: session.csrfToken },
+  });
+  const selection = refreshTarget.parse(source?.verificationRefresh);
+  await expectRejectedLocally(() =>
+    portal.refreshPolicyVerifications(session, assetId, [{ ...selection, policyId: siblingId }]),
+  );
+  const scope = { organizationId, assetId, id, ownershipGeneration };
+  verification.lookup.mockImplementation((request) =>
+    request.id === id
+      ? {
+          ...scope,
+          policyNumber,
+          insurerName,
+          coverage,
+          validFrom: policy.validFrom.toISOString(),
+          validTo: policy.validTo.toISOString(),
+        }
+      : undefined,
+  );
+  const match = { ...unknownVerification, result: 'MATCH', scope: 'IDENTITY_AND_PERIOD' };
+  const refresh = async (): Promise<void> => {
+    verification.lookup.mockClear();
+    await expect(portal.refreshPolicyVerifications(session, assetId, [selection])).resolves.toEqual(
+      [{ policyId: id, verification: match, issuance: 'UNAVAILABLE' }],
+    );
+    expect(verification.lookup).toHaveBeenCalledWith(scope);
+  };
+  await refresh();
+  return { match, refresh };
+}
+
+const successorTimings = ['after simulation', 'after review', 'before POST'] as const;
+
+async function exerciseRefreshedRenewal<T extends PortalPolicy>(
+  repository: AssetRepository,
+  policy: T,
+  siblingId: string,
+  timing: (typeof successorTimings)[number],
+  record: (successor: T) => Promise<void>,
+): Promise<T> {
+  const { organizationId, assetId, id: renewalPolicyId } = policy;
+  const session = portalSession(organizationId);
+  const verification: jest.Mocked<PolicyVerificationAdapter> = { lookup: jest.fn() };
+  const provider = new FixtureNewSaleProvider();
+  const app = await startRenewalPortal(repository, provider, verification);
+  try {
+    const claim = jest.spyOn(NewSaleAttemptStore.prototype, 'claim');
+    const simulate = jest.spyOn(provider, 'simulate');
+    const window = fixtureWindow(policy.validTo);
+    const successor = {
+      ...policy,
+      id: id('INS'),
+      policyNumber: id('POL'),
+      validFrom: new Date(window.validFrom),
+      validTo: new Date(window.validTo),
+    };
+    const { audit, auditEntry, reads, posts, attempts } = observePortalRenewal(
+      repository,
+      session,
+      policy,
+      siblingId,
+      () => app,
+      timing === 'before POST' ? () => record(successor) : undefined,
+    );
+    const { match, refresh } = await refreshStoredPolicy(session, policy, siblingId, verification);
+    // The signed comparison has no renewal authority. Read eligibility again from the dossier.
+    const { selection, target } = await reviewPortalRenewals(session, policy, siblingId);
+    expect(target.source).toMatchObject({
+      id: renewalPolicyId,
+      verification: match,
+      renewalEligible: true,
+    });
+    const confirm = () =>
+      portal.confirmInsuranceSimulation(session, assetId, renewalPolicyId, target.confirmation);
+    const body = {
+      operation: 'RENEWAL_SIMULATION',
+      renewalPolicyId,
+      selection,
+      receipt: 'BOUND_V1',
+      ownershipBinding: expect.any(String),
+    };
+    expect(posts).toHaveLength(0);
+    expect(claim).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    if (timing === 'after simulation') {
+      const simulated = { ...selection, kind: 'SIMULATED', policyLookup: expect.any(String) };
+      const receipt = await confirm();
+      expect(receipt).toEqual(simulated);
+      await expect(confirm()).resolves.toEqual(simulated);
+      expect(posts).toHaveLength(2);
+      expect(posts[0]).toMatchObject({ body, status: 200, cache: 'private, no-store' });
+      expect(posts[1]).toEqual(posts[0]);
+      const { policyLookup } = z.object({ policyLookup: z.string().min(1) }).parse(receipt);
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, renewalPolicyId, policyLookup),
+      ).resolves.toMatchObject({ kind: 'POLICIES', policies: [] });
+
+      // Only a separately recorded successor can appear against a saved receipt.
+      await record(successor);
+      const saved = await portal.recoverInsuranceRenewal(session, assetId, renewalPolicyId);
+      expect(saved).toEqual(simulated);
+      expect(posts.slice(2)).toMatchObject([
+        {
+          body: { operation: 'RENEWAL_RECOVERY', renewalPolicyId, receipt: 'BOUND_V1' },
+          status: 200,
+          cache: 'private, no-store',
+        },
+      ]);
+      const lookup = z.object({ policyLookup: z.string().min(1) }).parse(saved).policyLookup;
+      await expectRejectedLocally(() =>
+        portal.fetchReceiptPolicies(session, assetId, siblingId, lookup),
+      );
+      const linked = await portal.fetchReceiptPolicies(session, assetId, renewalPolicyId, lookup);
+      expect(linked).toMatchObject({
+        kind: 'POLICIES',
+        policies: [
+          {
+            policyNumber: successor.policyNumber,
+            period: { kind: 'EXACT' },
+            issuance: 'UNAVAILABLE',
+            verificationRefresh: { policyId: successor.id, assetId },
+          },
+        ],
+      });
+      const { policies } = z
+        .object({ policies: z.array(z.object({ verificationRefresh: refreshTarget })).length(1) })
+        .parse(linked);
+      await expect(
+        portal.refreshPolicyVerifications(session, assetId, [policies[0].verificationRefresh]),
+      ).resolves.toEqual([
+        { policyId: successor.id, verification: unknownVerification, issuance: 'UNAVAILABLE' },
+      ]);
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      const { reference } = z.object({ reference: z.string().min(1) }).parse(posts[0].result);
+      await expect(attempts()).resolves.toMatchObject([
+        {
+          key: hashRequest({ organizationId, key: z.uuidv4().parse(posts[0].key) }),
+          requestHash: simulate.mock.calls[0][0],
+          state: 'COMPLETED',
+          responseStatus: 200,
+          responseBody: { status: 'SIMULATED', reference },
+        },
+      ]);
+      expect(posts[2].result).toMatchObject({ status: 'RECOVERED', reference, selection });
+      expect(audit.mock.calls).toEqual([
+        [auditEntry('RENEWAL_SIMULATION', 'SIMULATED')],
+        [auditEntry('RENEWAL_SIMULATION', 'SIMULATED')],
+        [auditEntry('RENEWAL_RECOVERY', 'RECOVERED')],
+      ]);
+    } else {
+      if (timing === 'after review') {
+        await record(successor);
+        await refresh();
+        await expect(confirm()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        expect(posts).toHaveLength(0);
+        expect(audit).not.toHaveBeenCalled();
+      } else {
+        await expect(confirm()).resolves.toEqual({
+          kind: 'RETRY',
+          confirmation: target.confirmation,
+        });
+        expect(posts).toMatchObject([{ body, status: 422 }]);
+        expect(audit.mock.calls).toEqual([[auditEntry('RENEWAL_SIMULATION', 'FAILED')]]);
+      }
+      expect(claim).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      await expect(attempts()).resolves.toEqual([]);
+    }
+    await expect(portal.fetchInsurancePolicies(session, assetId)).resolves.toMatchObject({
+      kind: 'OK',
+      data: expect.arrayContaining([
+        expect.objectContaining({
+          id: renewalPolicyId,
+          verification: match,
+          renewalEligible: false,
+          renewalUnavailableReason: 'OVERLAP',
+          renewalBlockingPolicyIds: [successor.id],
+        }),
+      ]),
+    });
+    expect(new Set(reads)).toEqual(new Set(['private, no-store']));
+    return successor;
   } finally {
     jest.restoreAllMocks();
     await app.close();
@@ -494,25 +745,55 @@ describe('durable fixture renewal', () => {
     };
   }
 
-  it('recovers only the selected portal renewal after restart without the original key or issuing a policy', async () => {
+  async function storedPortalPolicies() {
     const { actor, policy, replicas } = await setup('valid');
     const target = await asActor(actor, () =>
       first.client.insurancePolicy.create({
         data: { ...policy, id: id('INS'), policyNumber: id('POL') },
       }),
     );
+    const record = async (successor: InsurancePolicy): Promise<void> => {
+      await asActor(actor, () => first.client.insurancePolicy.create({ data: successor }));
+    };
+    const expectStored = async (
+      attemptCount: number,
+      successor?: InsurancePolicy,
+    ): Promise<void> => {
+      const expected = successor ? [policy, target, successor] : [policy, target];
+      await asActor(actor, async () => {
+        const where = { organizationId: actor.organizationId };
+        const policies = await second.client.insurancePolicy.findMany({ where });
+        expect(policies).toHaveLength(expected.length);
+        expect(policies).toEqual(expect.arrayContaining(expected));
+        await expect(second.client.idempotencyKey.count({ where })).resolves.toBe(attemptCount);
+        await expect(second.client.insuranceClaim.count({ where })).resolves.toBe(0);
+        await expect(second.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
+        await expect(second.client.outboxMessage.count({ where })).resolves.toBe(0);
+      });
+    };
+    return { policy, target, replicas, record, expectStored };
+  }
+
+  it('recovers only the selected portal renewal after restart without the original key or issuing a policy', async () => {
+    const { policy, target, replicas, expectStored } = await storedPortalPolicies();
     await exercisePortalRenewal(replicas[0].repository, replicas[2].repository, target, policy.id);
-    await asActor(actor, async () => {
-      const where = { organizationId: actor.organizationId };
-      const policies = await second.client.insurancePolicy.findMany({ where });
-      expect(policies).toHaveLength(2);
-      expect(policies).toEqual(expect.arrayContaining([policy, target]));
-      await expect(second.client.idempotencyKey.count({ where })).resolves.toBe(1);
-      await expect(second.client.insuranceClaim.count({ where })).resolves.toBe(0);
-      await expect(second.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
-      await expect(second.client.outboxMessage.count({ where })).resolves.toBe(0);
-    });
+    await expectStored(1);
   });
+
+  it.each(successorTimings)(
+    'rechecks a refreshed stored renewal with a successor recorded %s',
+    async (timing) => {
+      const { policy, target, replicas, record, expectStored } = await storedPortalPolicies();
+      const successor = await exerciseRefreshedRenewal(
+        replicas[0].repository,
+        target,
+        policy.id,
+        timing,
+        record,
+      );
+      await expectStored(timing === 'after simulation' ? 1 : 0, successor);
+    },
+  );
 
   it('recovers the actor’s pending renewal beyond 1,024 claims only with complete, unique evidence', async () => {
     const { actor, org, command, replicas, attempts, provider, lookup, simulate } = await setup();
@@ -934,7 +1215,7 @@ describe('HTTP fixture renewal', () => {
     expect(effects).not.toHaveBeenCalled();
   });
 
-  it('keeps portal renewal references scoped across an HTTP restart with the in-memory attempt store', async () => {
+  function portalFixture() {
     const organizationId = tenants().a;
     const assetId = id('AST');
     const policy = {
@@ -944,7 +1225,7 @@ describe('HTTP fixture renewal', () => {
       ownershipGeneration: 0,
       policyNumber: id('POL'),
       insurerName: 'بیمه نمونه',
-      coverage: 'THIRD_PARTY',
+      coverage: 'THIRD_PARTY' as const,
       status: 'ACTIVE',
       validFrom: new Date(Date.now() - dayMs),
       validTo: new Date(Date.now() + dayMs),
@@ -990,8 +1271,30 @@ describe('HTTP fixture renewal', () => {
         transaction: effects,
         enqueueEvent: effects,
       }) as unknown as AssetRepository;
+    return { repository, policy, target, policies };
+  }
+
+  it('keeps portal renewal references scoped across an HTTP restart with the in-memory attempt store', async () => {
+    const { repository, policy, target } = portalFixture();
     await exercisePortalRenewal(repository(), repository(), target, policy.id);
   });
+
+  it.each(successorTimings)(
+    'rechecks a refreshed renewal with a successor recorded %s',
+    async (timing) => {
+      const { repository, policy, target, policies } = portalFixture();
+      const successor = await exerciseRefreshedRenewal(
+        repository(),
+        target,
+        policy.id,
+        timing,
+        async (row) => {
+          policies.push(row);
+        },
+      );
+      expect(policies).toEqual([policy, target, successor]);
+    },
+  );
 
   it('recovers a lost reply only by explicit lookup with one dispatch across retries', async () => {
     const receive = FixtureNewSaleProvider.prototype.simulate;
