@@ -2,7 +2,12 @@ import { spawnSync } from 'node:child_process';
 import { createHash, webcrypto } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { parseProvinceProfile, type ProvinceModule, type ProvinceProfile } from '@rasta/config';
+import {
+  loadProvinceProfile,
+  parseProvinceProfile,
+  type ProvinceModule,
+  type ProvinceProfile,
+} from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
@@ -816,6 +821,242 @@ function holdFileRead(start: () => void): () => Promise<void> {
 function pickPendingFile(contents = raw): () => Promise<void> {
   return holdFileRead(() => pick(file(contents)));
 }
+
+describe('local database preparation for the staged province change', () => {
+  const active: ProvinceModule[] = ['inventory', 'parts'];
+  const env = { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: active }) };
+  const label = 'انتخاب طرح و پیش‌نمایش تغییر';
+  const clear = 'پاک کردن بررسی پیش‌نمایش تغییر';
+  const region = (): HTMLElement =>
+    screen.getByRole('region', { name: 'بررسی پایگاه‌های داده پیش از فعال‌سازی' });
+  const hold = /توقف این سرویس‌ها تا تأیید پشتیبان جاری ممنوع است/;
+  const prepare = /بدون بازنویسی داده‌های موجود آماده کنید/;
+  const retained = /پایگاه‌های این سرویس‌ها را در جای خود حفظ کنید/;
+  const incompatible = /پیش‌نمایش با تغییرات این طرح سازگار نیست/;
+
+  function choose(...files: File[]): void {
+    fireEvent.change(screen.getByLabelText(label), { target: { files } });
+  }
+
+  function mixedDraft(): ReturnType<typeof boot> & { proposal: string; output: string } {
+    const view = boot(active);
+    toggle('تجمیع تقاضاها');
+    toggle('استعلام محرمانهٔ قیمت');
+    toggle('مدیریت موجودی انبار');
+    const proposal = download();
+    const output = runPlannerCli([changePlan], Buffer.from(proposal), env);
+    return { ...view, proposal, output };
+  }
+
+  it('checks a real mixed replacement, protects shared services and holds retirement locally', async () => {
+    const { container, proposal, output } = mixedDraft();
+    expect(JSON.parse(proposal).modules).toEqual(['parts', 'procurement', 'rfq']);
+    await expectLocalOnly(async () => {
+      const panel = region();
+      expect(panel).toHaveAttribute('dir', 'rtl');
+      expect(panel).toHaveTextContent('پیش‌نمایش شناسهٔ استان ندارد');
+      expect(panel).not.toHaveTextContent(prepare);
+      choose(file(output), file(proposal));
+      const review = within(panel);
+      expect((await review.findByText(hold)).nextElementSibling).toHaveTextContent(/^انبار$/);
+      expect(review.getByText(prepare).nextElementSibling).toHaveTextContent(/^تدارکات$/);
+      const shared = review.getByText(retained).nextElementSibling;
+      for (const service of ['تأمین‌کنندگان', 'مالی', 'بازارگاه']) {
+        expect(shared).toHaveTextContent(service);
+      }
+      expect(shared).not.toHaveTextContent(/انبار|تدارکات/);
+      expect(panel).toHaveTextContent('پشتیبان مستقل مقصد');
+      expect(panel).toHaveTextContent('طرح بازگشت را نگه دارید');
+      expect(panel).toHaveTextContent('مجوز فعال‌سازی، توقف سرویس یا حذف داده نیست');
+      expect(review.queryByRole('link')).toBeNull();
+      expect(review.getByRole('button')).toHaveAccessibleName(clear);
+      for (const value of [
+        provinceId,
+        'private-file-name',
+        'rasta_',
+        'DATABASE_URL_',
+        'POSTGRES_PASSWORD_',
+      ]) {
+        expect(panel.innerHTML).not.toContain(value);
+      }
+      expect(download()).toBe(proposal);
+      expect(await axe(container)).toHaveNoViolations();
+    });
+  });
+
+  it('shows only retained databases when the target changes a setting without adding services', async () => {
+    boot(active);
+    toggle('بیمه');
+    const proposal = download();
+    const output = runPlannerCli([changePlan], Buffer.from(proposal), env);
+    expect(output).toContain('ASSET_SERVICE_URL');
+    choose(file(proposal), file(output));
+    const review = within(region());
+    expect((await review.findByText(retained)).nextElementSibling).toHaveTextContent('دارایی‌ها');
+    expect(review.queryByText(prepare)).toBeNull();
+    expect(review.queryByText(hold)).toBeNull();
+    expect(region()).not.toHaveTextContent(/ASSET_SERVICE_URL|کنارگذاشته‌شده/);
+    expect(download()).toBe(proposal);
+  });
+
+  it('withholds database guidance when a companion installation adds services outside the CLI profile', async () => {
+    const installed = {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId,
+        modules: [...active, 'procurement', 'rfq'],
+      }),
+      RASTA_INSTALLED_OPERATIONS_FOR: provinceId,
+    };
+    jest.mocked(provinceProfile).mockReturnValue(loadProvinceProfile(installed));
+    render(<ProvinceConfiguration />);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    toggle('بیمه');
+    const proposal = download();
+    const output = runPlannerCli([changePlan], Buffer.from(proposal), installed);
+    choose(file(proposal), file(output));
+    expect(await within(region()).findByText(/پوشش پیش‌نمایش یکسان نیست/)).toBeInTheDocument();
+    expect(region()).not.toHaveTextContent(retained);
+    expect(download()).toBe(proposal);
+  });
+
+  it('treats a CLI backup report as advisory and never unlocks activation or a reverse download', async () => {
+    const { proposal } = mixedDraft();
+    const current: { services: string[] } = JSON.parse(
+      runPlannerCli([bundlePlan], Buffer.alloc(0), env),
+    );
+    const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+    try {
+      const verified = runPlannerCli([changePlan], Buffer.from(proposal), {
+        ...env,
+        ...syntheticBackup(root, current.services, env),
+      });
+      choose(file(proposal), file(verified));
+      const review = within(region());
+      const retirement = await review.findByText(
+        /پس از تأیید مستقل پشتیبان، انتقال و آزمون عملکرد مقصد/,
+      );
+      expect(retirement.nextElementSibling).toHaveTextContent(/^انبار$/);
+      expect(region()).toHaveTextContent('این صفحه پشتیبان را بررسی نکرده است');
+      expect(review.queryByText(hold)).toBeNull();
+      expect(review.getByRole('button')).toHaveAccessibleName(clear);
+      expect(screen.queryByRole('link', { name: 'دریافت فایل طرح بازگشت' })).toBeNull();
+      expect(download()).toBe(proposal);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes earlier guidance if a replacement preview starts from a different active selection', async () => {
+    const { proposal, output } = mixedDraft();
+    choose(file(proposal), file(output));
+    expect(await within(region()).findByText(hold)).toBeInTheDocument();
+    const modules = ['insurance', ...active];
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, modules]))
+      .digest('hex');
+    const priorPlan = JSON.stringify({ ...JSON.parse(proposal), source });
+    const priorOutput = runPlannerCli([changePlan], Buffer.from(priorPlan), {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+    });
+    expect(JSON.parse(priorOutput).target).toEqual(JSON.parse(output).target);
+    choose(file(proposal), file(priorOutput));
+    expect(region()).not.toHaveTextContent(hold);
+    expect(await within(region()).findByText(incompatible)).toBeInTheDocument();
+    expect(region()).not.toHaveTextContent(retained);
+    expect(download()).toBe(proposal);
+  });
+
+  it('rejects another province’s pair even with identical changes, and a different target with identical services', async () => {
+    const { proposal, output } = mixedDraft();
+    const foreign = 'synthetic-other-province';
+    const source = createHash('sha256')
+      .update(JSON.stringify([foreign, active]))
+      .digest('hex');
+    const otherPlan = JSON.stringify({ ...JSON.parse(proposal), source });
+    const otherOutput = runPlannerCli([changePlan], Buffer.from(otherPlan), {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: foreign, modules: active }),
+    });
+    // The preview has no source field. Its companion proposal must match even when the bytes coincide.
+    expect(otherOutput).toBe(output);
+    choose(file(otherPlan), file(otherOutput));
+    expect(await within(region()).findByText(/طرح انتخابی با استان/)).toBeInTheDocument();
+    expect(region()).not.toHaveTextContent(prepare);
+    expect(region().innerHTML).not.toContain(source);
+    toggle('بیمه');
+    const insured = download();
+    choose(file(insured), file(output));
+    expect(await within(region()).findByText(incompatible)).toBeInTheDocument();
+    expect(region()).not.toHaveTextContent(hold);
+    const matching = runPlannerCli([changePlan], Buffer.from(insured), env);
+    choose(file(insured), file(matching));
+    expect(await within(region()).findByText(hold)).toBeInTheDocument();
+    expect(region().innerHTML).not.toContain('ASSET_SERVICE_URL');
+  });
+
+  it('rejects edited actions, backup claims, settings, rollback rules, duplicate fields and unrelated data', async () => {
+    const { proposal, output } = mixedDraft();
+    const altered = [
+      output.replace('prepare-without-overwrite', 'protect-in-place'),
+      output.replace('unchecked', 'verified'),
+      output.replace('rasta_inventory', 'rasta_economic'),
+      output.replace('DATABASE_URL_', 'private-setting-'),
+      output.replace('save-reverse-proposal', 'private-action'),
+      output.replace('{', '{"kind":"private-field",'),
+      output.replace('{', '{"private-field":"private-value",'),
+    ];
+    for (const candidate of altered) {
+      expect(candidate).not.toBe(output);
+      choose(file(proposal), file(candidate));
+      expect(await within(region()).findByText(incompatible)).toBeInTheDocument();
+      expect(region()).not.toHaveTextContent(retained);
+      expect(region().innerHTML).not.toContain('private-');
+    }
+    expect(download()).toBe(proposal);
+  });
+
+  it('drops accepted and delayed evidence on a draft edit, even after undoing the edit', async () => {
+    const { proposal, output } = mixedDraft();
+    choose(file(proposal), file(output));
+    expect(await within(region()).findByText(hold)).toBeInTheDocument();
+    toggle('پاداش‌ها');
+    expect(region()).not.toHaveTextContent(hold);
+    toggle('پاداش‌ها');
+    expect(download()).toBe(proposal);
+    expect(region()).not.toHaveTextContent(retained);
+    const resume = holdFileRead(() => choose(file(proposal), file(output)));
+    toggle('بیمه');
+    toggle('بیمه');
+    await act(resume);
+    expect(region()).not.toHaveTextContent(retained);
+    expect(screen.queryByRole('button', { name: clear })).toBeNull();
+    reset();
+    expect(screen.queryByLabelText(label)).toBeNull();
+  });
+
+  it('bounds both files and ignores reads superseded by a new selection or clear', async () => {
+    const { proposal, output } = mixedDraft();
+    const resume = holdFileRead(() => choose(file(proposal), file(output)));
+    choose(file(proposal));
+    expect(
+      await within(region()).findByText(/فایل طرح و فایل پیش‌نمایش تغییر را با هم/),
+    ).toBeInTheDocument();
+    await act(resume);
+    expect(region()).not.toHaveTextContent(retained);
+    choose(file(proposal), file(output.padEnd(limit + 1)));
+    expect(await within(region()).findByText(/هر دو فایل باید غیرخالی/)).toBeInTheDocument();
+    choose(file('private-invalid'), file(output));
+    expect(
+      await within(region()).findByText(/ساختار فایل طرح یا پیش‌نمایش معتبر نیست/),
+    ).toBeInTheDocument();
+    expect(region()).not.toHaveTextContent('private-invalid');
+    const finish = holdFileRead(() => choose(file(output), file(proposal)));
+    fireEvent.click(screen.getByRole('button', { name: clear }));
+    await act(finish);
+    expect(screen.getByLabelText(label)).toHaveFocus();
+    expect(region()).not.toHaveTextContent(retained);
+    expect(screen.queryByRole('button', { name: clear })).toBeNull();
+  });
+});
 
 const targetModules: ProvinceModule[] = ['parts', 'procurement', 'rfq'];
 const evidence = {

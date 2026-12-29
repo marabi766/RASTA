@@ -12,11 +12,17 @@ import {
   type ReactNode,
 } from 'react';
 import { z } from 'zod';
-import { provinceServices, type ProvinceModule, type ProvinceService } from '@rasta/config';
+import {
+  provinceNotificationAssetSetting,
+  provinceServices,
+  type ProvinceModule,
+  type ProvinceService,
+} from '@rasta/config';
 
 import { toPersianDigits } from '@/lib/format';
 import { Alert, Button, Section } from '@/ui';
 import { DestinationBackup } from './ProvinceBackup';
+import { databaseName } from './province-backup';
 
 export interface ModuleOption {
   readonly id: ProvinceModule;
@@ -102,6 +108,7 @@ function count(value: number): string {
 const PLAN_FORMAT = 'province-change-v1';
 const EVIDENCE_FORMAT = 'province-change-evidence-v1';
 const MAX_PLAN_BYTES = 4096;
+const PREVIEW_FILE_COUNT = 2;
 const fileLabelClass =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus';
 
@@ -220,6 +227,136 @@ async function profileDigest(
 // The source fingerprint covers the province and active IDs, but not the dependency catalog.
 function comparisonConfiguration(source: string, options: readonly ModuleOption[]): string {
   return JSON.stringify([source, options]);
+}
+
+const previewMessages = {
+  idle: '',
+  reading: 'در حال بررسی طرح و پیش‌نمایش تغییر…',
+  pair: 'فایل طرح و فایل پیش‌نمایش تغییر را با هم انتخاب کنید.',
+  size: 'هر دو فایل باید غیرخالی و حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت باشند.',
+  unreadable: 'خواندن فایل‌ها ممکن نشد. دوباره انتخاب کنید.',
+  invalid: 'ساختار فایل طرح یا پیش‌نمایش معتبر نیست.',
+  proposal: 'طرح انتخابی با استان، وضعیت جاری یا پیش‌نویس این صفحه سازگار نیست.',
+  mismatch: 'پیش‌نمایش با تغییرات این طرح سازگار نیست. خروجی تازهٔ همین طرح را بررسی کنید.',
+  coverage: 'فهرست سرویس‌های این استقرار با پوشش پیش‌نمایش یکسان نیست. بررسی جداگانه لازم است.',
+  unchecked: 'پیش‌نمایش با طرح سازگار است. پشتیبان جاری در پیش‌نمایش بررسی نشده است.',
+  verified:
+    'پیش‌نمایش با طرح سازگار است و از تأیید پشتیبان جاری خبر می‌دهد. این صفحه پشتیبان را بررسی نکرده است.',
+} as const;
+type PreviewStatus = keyof typeof previewMessages;
+
+// The CLI projects modules onto service and setting names. No deployment ID or
+// setting value is needed here. Keep this projection in sync with changePreview.
+function expectedChangePreview(
+  source: string,
+  active: ReadonlySet<ProvinceModule>,
+  selected: ReadonlySet<ProvinceModule>,
+  rollbackBackup: 'unchecked' | 'verified',
+) {
+  const previous = [...active].sort();
+  const modules = [...selected].sort();
+  const target = { provinceId: source, modules };
+  const prior = provinceServices({ provinceId: source, modules: previous });
+  const next = provinceServices(target);
+  const services = [...next].sort();
+  const start = services.filter((service) => !prior.has(service));
+  const retireCandidates = [...prior].filter((service) => !next.has(service)).sort();
+  const database = (service: ProvinceService): string => databaseName({ service, label: service });
+  const stems = services.map((service) => service.replaceAll('-', '_').toUpperCase());
+  const databases = {
+    retained: services.filter((service) => prior.has(service)).map(database),
+    newlyRequired: start.map(database),
+    retiring: retireCandidates.map(database),
+  };
+  return {
+    kind: 'change-preview',
+    enable: modules.filter((id) => !active.has(id)),
+    disable: previous.filter((id) => !selected.has(id)),
+    start,
+    retireCandidates,
+    databases,
+    operatorActions: [
+      {
+        action: 'protect-in-place',
+        databases: databases.retained,
+        onRollback: 'reuse-compatible-live-data',
+      },
+      {
+        action: 'prepare-without-overwrite',
+        databases: databases.newlyRequired,
+        onRollback: 'preserve-target-data',
+      },
+      {
+        action:
+          rollbackBackup === 'verified'
+            ? 'review-retirement-after-cutover'
+            : 'hold-for-verified-backup',
+        databases: databases.retiring,
+        onRollback: 'validate-preserved-data-before-reuse',
+      },
+    ].filter((step) => step.databases.length > 0),
+    rollbackBackup,
+    rollbackPrerequisites: {
+      beforeChange: ['verify-current-backup', 'retain-current-bundle', 'save-reverse-proposal'],
+      beforeRollback: ['verify-independent-target-backup', 'recheck-original-backup'],
+    },
+    target: {
+      modules,
+      services,
+      notificationAssetSetting: provinceNotificationAssetSetting(target),
+      databaseSettings: {
+        runtime: stems.map((stem) => 'DATABASE_URL_' + stem).sort(),
+        migrator: stems
+          .flatMap((stem) => [
+            'DATABASE_URL_' + stem + '_MIGRATOR',
+            'POSTGRES_PASSWORD_' + stem + '_MIGRATOR',
+          ])
+          .sort(),
+      },
+    },
+  };
+}
+
+interface ChangePreviewProps {
+  source: string;
+  proposal: string;
+  active: ReadonlySet<ProvinceModule>;
+  selected: ReadonlySet<ProvinceModule>;
+  plan: ReturnType<typeof compare>;
+}
+
+async function checkChangePreview(
+  files: readonly File[],
+  { source, proposal, active, selected, plan }: ChangePreviewProps,
+): Promise<PreviewStatus> {
+  const [first, second] = files;
+  if (!first || !second) return 'pair';
+  const [a, b] = await Promise.all([readLocalJson(first), readLocalJson(second)]);
+  if (typeof a === 'string') return a;
+  if (typeof b === 'string') return b;
+  // Only the canonical proposal carries the province and active-module fingerprint.
+  const preview = a.raw.trim() === proposal ? b : b.raw.trim() === proposal ? a : null;
+  if (!preview) return 'proposal';
+  const report = z
+    .object({ rollbackBackup: z.enum(['unchecked', 'verified']) })
+    .safeParse(preview.value);
+  if (!report.success) return 'invalid';
+  const { rollbackBackup } = report.data;
+  const expected = expectedChangePreview(source, active, selected, rollbackBackup);
+  // Compare the entire CLI output, including action order and rollback conditions.
+  // Checking the raw input also rejects duplicate fields silently lost in JSON.parse.
+  const raw = preview.raw.trim().replaceAll('\r\n', '\n');
+  if (raw !== JSON.stringify(expected, null, 2) && raw !== JSON.stringify(expected))
+    return 'mismatch';
+  // The CLI sees only the explicit profile. The web catalog can additionally
+  // contain installed companion services, whose databases this file omits.
+  if (
+    plan.nextServices.size !== expected.target.services.length ||
+    plan.newServices.length !== expected.start.length ||
+    plan.retiredServices.length !== expected.retireCandidates.length
+  )
+    return 'coverage';
+  return rollbackBackup;
 }
 
 // A different fingerprint alone cannot distinguish another province from a module change.
@@ -779,6 +916,117 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
     newServices: [...nextServices].filter((label) => !currentServices.has(label)),
     retiredServices: [...currentServices].filter((label) => !nextServices.has(label)),
   };
+}
+
+function ChangePreview(props: ChangePreviewProps): ReactElement {
+  const { plan } = props;
+  const picker = useId();
+  const control = useRef<HTMLInputElement>(null);
+  const ticket = useRef(0);
+  const [status, setStatus] = useState<PreviewStatus>('idle');
+  const matched = status === 'verified' || status === 'unchecked';
+
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
+
+  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const attempt = ++ticket.current;
+    const chosen = event.currentTarget.files;
+    const files = chosen?.length === PREVIEW_FILE_COUNT ? Array.from(chosen) : [];
+    event.currentTarget.value = '';
+    setStatus('reading');
+    const result = await checkChangePreview(files, props);
+    if (attempt === ticket.current) setStatus(result);
+  }
+
+  return (
+    <section
+      dir="rtl"
+      aria-labelledby={picker + '-title'}
+      className="min-w-0 space-y-3 border-t border-border pt-3 text-sm leading-7"
+    >
+      <h3 id={picker + '-title'} className="font-semibold">
+        بررسی پایگاه‌های داده پیش از فعال‌سازی
+      </h3>
+      <p id={picker + '-hint'} className="text-content-muted">
+        فایل همین طرح و خروجی پیش‌فرض <bdi dir="ltr">province-change-plan.mjs</bdi> را با هم انتخاب
+        کنید. هر فایل حداکثر {count(MAX_PLAN_BYTES)} بایت است و در همین مرورگر می‌ماند.
+      </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <label htmlFor={picker} className={fileLabelClass}>
+          <FileSearch size={17} aria-hidden />
+          <span id={picker + '-label'}>انتخاب طرح و پیش‌نمایش تغییر</span>
+          <input
+            ref={control}
+            id={picker}
+            type="file"
+            multiple
+            accept=".json,application/json"
+            aria-labelledby={picker + '-label'}
+            aria-describedby={picker + '-hint'}
+            className="sr-only"
+            onChange={select}
+          />
+        </label>
+        {status !== 'idle' && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              ticket.current++;
+              setStatus('idle');
+              control.current?.focus();
+            }}
+          >
+            <RotateCcw size={16} aria-hidden /> پاک کردن بررسی پیش‌نمایش تغییر
+          </Button>
+        )}
+      </div>
+      <p aria-live="polite" aria-atomic="true">
+        {previewMessages[status]}
+      </p>
+      {matched && (
+        <div className="space-y-2">
+          <p>پیش از تغییر، پشتیبان جاری را بررسی کنید و بستهٔ جاری و طرح بازگشت را نگه دارید.</p>
+          <dl>
+            {changes(
+              'پایگاه‌های این سرویس‌ها را در جای خود حفظ کنید',
+              [...plan.nextServices].filter((label) => !plan.newServices.includes(label)),
+            )}
+            {changes(
+              'ابتدا وجود این پایگاه‌ها را بررسی کنید و آن‌ها را بدون بازنویسی داده‌های موجود آماده کنید',
+              plan.newServices,
+            )}
+            {changes(
+              status === 'verified'
+                ? 'فقط پس از تأیید مستقل پشتیبان، انتقال و آزمون عملکرد مقصد، توقف این سرویس‌ها را بررسی کنید'
+                : 'توقف این سرویس‌ها تا تأیید پشتیبان جاری ممنوع است',
+              plan.retiredServices,
+            )}
+          </dl>
+          {plan.retiredServices.length > 0 && (
+            <p>
+              پایگاه‌های سرویس‌های کنارگذاشته‌شده را نگه دارید و پیش از استفادهٔ دوباره اعتبارسنجی
+              کنید.
+            </p>
+          )}
+          <p>
+            پیش از بازگشت، پشتیبان مستقل مقصد را تأیید و پشتیبان اولیه را دوباره بررسی کنید.
+            داده‌های مقصد را حفظ کنید و سازگاری بستهٔ قبلی با داده‌های جاری را بسنجید. پشتیبان قدیمی
+            را روی داده‌های جاری ننویسید.
+          </p>
+        </div>
+      )}
+      <p className="text-content-muted">
+        پیش‌نمایش شناسهٔ استان ندارد. تطبیق محتوا منشأ فایل را اثبات نمی‌کند و مجوز فعال‌سازی، توقف
+        سرویس یا حذف داده نیست.
+      </p>
+    </section>
+  );
 }
 
 function previewImport(
@@ -2060,6 +2308,14 @@ export function ProvincePlanner({
                     برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا نیست.
                   </p>
                   <PlanDownload contents={proposal} />
+                  <ChangePreview
+                    key={JSON.stringify([comparisonConfiguration(source, options), proposal])}
+                    source={source}
+                    proposal={proposal}
+                    active={active}
+                    selected={selected}
+                    plan={plan}
+                  />
                 </div>
               )}
             </section>
