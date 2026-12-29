@@ -2,7 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped, tryGetContext } from '@rasta/nest-common';
 import { IdempotencyStore } from '../src/shared/idempotency';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, id } from './helpers';
 
 // The limit is 30 s in service; the suite is not going to wait that long.
@@ -48,7 +48,15 @@ describe('a hold frozen between its last deadline check and its COMMIT', () => {
   });
 
   it('commits nothing: no obligation, and the key freed for a retry to be judged', async () => {
-    const reference = id('REF');
+    const available = async () => {
+      const response = await request(http)
+        .get('/v1/wallets/me')
+        .set('authorization', asPayer())
+        .expect(200);
+      return (response.body as { availableBalanceMinor: string }).availableBalanceMinor;
+    };
+    const balance = await available();
+    const reference = id('ORD');
     const key = id('idle-key');
     const proto = IdempotencyStore.prototype as unknown as {
       complete: (this: unknown, ...args: unknown[]) => Promise<void>;
@@ -65,15 +73,18 @@ describe('a hold frozen between its last deadline check and its COMMIT', () => {
     try {
       const answer = await request(http)
         .post('/v1/transactions')
-        .set('authorization', asPayer())
+        .set(
+          'x-internal-token',
+          await internalToken('marketplace-service', { organizationId: payer }),
+        )
         .set('idempotency-key', key)
         .send({
-          transactionType: 'LOGISTICS',
+          transactionType: 'MARKETPLACE_ORDER',
           counterpartyOrganizationId: payee,
           grossAmountMinor: '7000',
           currency: 'IRR',
           holdFunds: true,
-          sourceType: 'FREIGHT',
+          sourceType: 'ORDER',
           sourceReference: reference,
           holdNotAfter: '2999-01-01T00:00:00.000Z',
         });
@@ -86,5 +97,6 @@ describe('a hold frozen between its last deadline check and its COMMIT', () => {
       harness.prisma.client.transaction.count({ where: { sourceReference: reference } }),
     );
     expect(rows).toBe(0);
+    expect(await available()).toBe(balance);
   });
 });
