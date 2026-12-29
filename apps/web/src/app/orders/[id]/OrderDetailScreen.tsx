@@ -146,7 +146,7 @@ export interface OrderDetailScreenProps {
   };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
-  /** Omitted when the buyer cannot access supplier records. */
+  /** Omitted unless this party can read the relevant supplier record. */
   readonly supplierPerformance?:
     | { readonly kind: 'MATCHED'; readonly name: string; readonly href: string }
     | { readonly kind: 'UNMATCHED' }
@@ -618,6 +618,23 @@ export function OrderDetailScreen({
           <StatusBadge status={order.status} label={orderStatusLabel(order.status)} />
         </div>
 
+        {!isBuyer && supplierPerformance !== undefined && (
+          <p dir="rtl" className="mt-3 text-sm text-content-muted">
+            {supplierPerformance.kind === 'MATCHED' ? (
+              <ButtonLink
+                href={supplierPerformance.href}
+                tone="secondary"
+                target="_blank"
+                rel="noopener noreferrer"
+                referrerPolicy="no-referrer"
+              >
+                مشاهدهٔ عملکرد تأمین‌کننده <span className="text-xs">(زبانهٔ جدید)</span>
+              </ButtonLink>
+            ) : (
+              'گزارش عملکرد تأمین‌کننده در دسترس نیست.'
+            )}
+          </p>
+        )}
         {isBuyer && supplierPerformance !== undefined && (
           <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
             {supplierPerformance.kind === 'MATCHED' && (

@@ -22,12 +22,13 @@ import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms, stampOffer } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
 import { rewardsEnabled } from '@/server/rewards';
 import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId, mintSubmissionId, submissionBinding } from '@/server/submission';
-import type { SupplierSummary } from '@/server/suppliers';
+import type { SupplierPerformance, SupplierSummary } from '@/server/suppliers';
 import { landing as readLanding } from '@/test/landing';
 import { ORDER_ID } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
@@ -58,6 +59,10 @@ jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/unresolved-request', () => ({
   readUnresolved: jest.fn().mockResolvedValue({ kind: 'NONE' }),
 }));
+jest.mock('@/server/province', () => {
+  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...actual, provincePageEnabled: jest.fn(actual.provincePageEnabled) };
+});
 jest.mock('@/server/rewards', () => {
   const actual = jest.requireActual<typeof import('@/server/rewards')>('@/server/rewards');
   return { ...actual, rewardsEnabled: jest.fn(actual.rewardsEnabled) };
@@ -903,7 +908,7 @@ describe('finding the supplier’s own offers from an order', () => {
   });
 });
 
-describe('supplier performance from buyer orders', () => {
+describe('supplier performance from order details', () => {
   const seller: SupplierSummary = {
     id: 'SUP_9',
     organizationId: 'ORG-SELLER',
@@ -943,8 +948,38 @@ describe('supplier performance from buyer orders', () => {
     organizationId: seller.organizationId,
     accessToken: actingAccessToken(seller.organizationId, ['SUPPLIER', 'UNION_ADMIN']),
   };
+  const owner: WebSession = {
+    ...sellerViewer,
+    accessToken: actingAccessToken(foreign.organizationId, [], {
+      org_ids: [seller.organizationId, foreign.organizationId],
+      org_roles: [`${seller.organizationId}:SUPPLIER`, `${foreign.organizationId}:SUPPLIER`],
+    }),
+  };
+  const measured = {
+    supplierId: seller.id,
+    organizationId: seller.organizationId,
+    status: 'MEASURED',
+    score: '92.40',
+    formulaVersion: 2,
+    windowStart: '2026-08-01T00:00:00.000Z',
+    windowEnd: '2026-09-01T00:00:00.000Z',
+    calculatedAt: '2026-09-01T00:00:00.000Z',
+    eligibleSampleCount: 12,
+    coverageBp: 10000,
+    components: [
+      {
+        component: 'ON_TIME',
+        configuredWeightBp: 10000,
+        effectiveWeightBp: 10000,
+        componentScoreCentis: 9240,
+        sampleCount: 12,
+      },
+    ],
+  } satisfies SupplierPerformance;
   const gateway = jest.mocked(callGateway);
   const linkName = { name: 'بخش عملکرد تأمین‌کننده' };
+  const ownLinkName = { name: /مشاهدهٔ عملکرد تأمین‌کننده/ };
+  const ownUnavailable = 'گزارش عملکرد تأمین‌کننده در دسترس نیست.';
   const backName = { name: 'بازگشت به سفارش خرید' };
   const directoryName = { name: 'بازگشت به فهرست تأمین‌کنندگان' };
   const unavailable = 'پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.';
@@ -953,6 +988,7 @@ describe('supplier performance from buyer orders', () => {
   const queue = { role: 'BUYER', status: 'CONFIRMED', cursor: 'ORD_PREV' };
   const directory = '/v1/suppliers?limit=200&organizationId=ORG-SELLER';
   const supplierPath = `/v1/suppliers/${seller.id}`;
+  const performancePath = `${supplierPath}/performance`;
   const orderPath = `/v1/orders/${ORDER_ID}`;
   const supplierReads = () =>
     gateway.mock.calls.map(([r]) => r).filter((r) => r.path.startsWith('/v1/suppliers'));
@@ -1054,10 +1090,12 @@ describe('supplier performance from buyer orders', () => {
       viewer = buyer,
       record = seller,
       current = order,
+      performance,
     }: {
       viewer?: WebSession;
       record?: SupplierSummary | GatewayRequestError;
       current?: typeof order | Error;
+      performance?: SupplierPerformance;
     } = {},
   ): Promise<void> {
     cleanup();
@@ -1074,6 +1112,8 @@ describe('supplier performance from buyer orders', () => {
           correlationId: 'supplier',
         };
       }
+      if (path === performancePath && performance)
+        return { data: performance, correlationId: 'performance' };
       throw new Error('Unexpected supplier read');
     });
     const page = await SupplierPage({
@@ -1086,6 +1126,109 @@ describe('supplier performance from buyer orders', () => {
     expect(gateway.mock.calls.every(([request]) => (request.method ?? 'GET') === 'GET')).toBe(true);
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
+
+  async function ownTarget(): Promise<URL> {
+    await openOrder([foreign, seller], owner);
+    return new URL(href(screen.getByRole('link', ownLinkName)), 'http://portal.test');
+  }
+
+  it('opens only the exact seller’s measured standing despite conflicting role and supplier hints', async () => {
+    const target = await ownTarget();
+    const link = screen.getByRole('link', ownLinkName);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(link.closest('form')).toBeNull();
+    expect(target.pathname).toBe(`/suppliers/${seller.id}`);
+    expect(target.hash).toBe('#supplier-performance');
+    expect([...target.searchParams.entries()]).toEqual([[CONTEXT_PARAM, pageContext(owner)]]);
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+    expect(document.body).toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).toHaveTextContent('حالت نمایشی');
+    const headers = {
+      authorization: `Bearer ${owner.accessToken}`,
+      'x-organization-id': seller.organizationId,
+    };
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(credentialHeaders(supplierReads()[0].credential)).toEqual(headers);
+
+    await openSupplier(target, { viewer: owner, performance: measured });
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      supplierPath,
+      performancePath,
+    ]);
+    for (const request of supplierReads())
+      expect(credentialHeaders(request.credential)).toEqual(headers);
+    const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+    expect(panel).toContainElement(document.getElementById(target.hash.slice(1)));
+    expect(panel).toHaveTextContent('۹۲٫۴۰');
+    expect(screen.queryByRole('link', backName)).toBeNull();
+  });
+
+  it('explains missing measurements without presenting a score', async () => {
+    await openSupplier(await ownTarget(), {
+      viewer: owner,
+      performance: {
+        supplierId: seller.id,
+        organizationId: seller.organizationId,
+        status: 'UNAVAILABLE',
+        reason: 'INSUFFICIENT_DATA',
+      },
+    });
+    const panel = screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
+    expect(panel).toHaveTextContent('تعداد سفارش‌های واجد شرایط برای محاسبهٔ امتیاز کافی نیست.');
+    expect(panel).not.toHaveTextContent('امتیاز کل از ۱۰۰');
+  });
+
+  it.each([
+    ['organization', { ...measured, organizationId: foreign.organizationId }],
+    ['supplier', { ...measured, supplierId: foreign.id }],
+  ] as const)('rejects a measurement for another %s', async (_case, performance) => {
+    await openSupplier(await ownTarget(), { viewer: owner, performance });
+    expect(supplierReads().map((request) => request.path)).toEqual([supplierPath, performancePath]);
+    expect(document.body).not.toHaveTextContent('۹۲٫۴۰');
+    expect(document.body).not.toHaveTextContent('امتیاز کل از ۱۰۰');
+  });
+
+  it('rejects the seller link before any read after switching organizations with the same role', async () => {
+    const target = await ownTarget();
+    await openSupplier(target, { viewer: { ...owner, organizationId: foreign.organizationId } });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+  });
+
+  it.each([
+    ['missing', []],
+    ['foreign', [foreign]],
+    ['ambiguous', [seller, { ...seller, id: 'SUP_10' }]],
+    ['invalid path', [{ ...seller, id: 'SUP_9/../SUP_8' }]],
+    ['failed lookup', new GatewayRequestError(503, 'directory-down')],
+  ] as const)('keeps the sale readable and reports unavailable on %s', async (_case, result) => {
+    await openOrder(result, owner);
+    expect(supplierReads().map((request) => request.path)).toEqual([directory]);
+    expect(screen.getByText(ownUnavailable)).toBeVisible();
+    expect(screen.queryByRole('link', ownLinkName)).toBeNull();
+    expect(screen.queryByRole('link', linkName)).toBeNull();
+    expect(screen.queryByRole('link', retryName)).toBeNull();
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expect(document.body).toHaveTextContent('حالت نمایشی');
+  });
+
+  it('omits the seller link and directory read when supplier access is disabled', async () => {
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/suppliers',
+      async () => {
+        await openOrder([seller], owner);
+        expect(screen.getByText(ORDER_ID)).toBeVisible();
+        expect(supplierReads()).toEqual([]);
+        expect(screen.queryByRole('link', ownLinkName)).toBeNull();
+        expect(screen.queryByText(ownUnavailable)).toBeNull();
+      },
+    );
+  });
 
   it('retries the verified buyer order and links only its seller even without measured performance', async () => {
     await openOrder([foreign, seller], buyer, order, await supplierRetryTarget());
@@ -1103,6 +1246,7 @@ describe('supplier performance from buyer orders', () => {
     });
     expect(screen.getByText(seller.displayName).closest('bdi')).toHaveAttribute('dir', 'auto');
     expect(screen.queryByText(foreign.displayName)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', ownLinkName)).toBeNull();
     const link = screen.getByRole('link', linkName);
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
     expect(link.closest('form')).toBeNull();
@@ -1324,7 +1468,17 @@ describe('supplier performance from buyer orders', () => {
 
   it.each([
     ['buyer with a platform role only in another organization', scopedBuyer, order],
-    ['seller', sellerViewer, order],
+    [
+      'platform reader with a supplier role only elsewhere',
+      {
+        ...owner,
+        accessToken: actingAccessToken(seller.organizationId, ['UNION_ADMIN'], {
+          org_ids: [seller.organizationId, foreign.organizationId],
+          org_roles: [`${seller.organizationId}:UNION_ADMIN`, `${foreign.organizationId}:SUPPLIER`],
+        }),
+      },
+      order,
+    ],
     ['non-party platform reader', buyer, { ...order, buyerOrganizationId: 'ORG-OTHER' }],
     ['dual party', buyer, { ...order, supplierOrganizationId: order.buyerOrganizationId }],
   ] as const)(
@@ -1334,6 +1488,8 @@ describe('supplier performance from buyer orders', () => {
       expect(screen.getByText(ORDER_ID)).toBeVisible();
       expect(supplierReads()).toEqual([]);
       expect(screen.queryByRole('link', linkName)).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', ownLinkName)).toBeNull();
+      expect(screen.queryByText(ownUnavailable)).toBeNull();
       expect(screen.queryByText(unavailable)).not.toBeInTheDocument();
       expect(document.body).not.toHaveTextContent(seller.displayName);
     },
