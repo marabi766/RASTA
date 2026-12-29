@@ -463,6 +463,7 @@ async function readInsuranceQuotes(
 }
 
 const HTTP_UNAUTHORIZED = 401;
+const HTTP_UNPROCESSABLE_ENTITY = 422;
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const RECEIPT_POLICIES_PURPOSE = 'insurance-receipt-policies';
@@ -1433,6 +1434,15 @@ export async function confirmInsuranceSimulation(
     // Confirmations and digest-only lookups still require a matching live quote.
     const quotes = await readInsuranceQuotes(session, assetId, renewal);
     if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+    // The policy can become ineligible between the list and the quote. A refused
+    // quote ends this review before dispatch, so do not offer to confirm it again.
+    if (
+      renewal &&
+      operation === 'CONFIRM' &&
+      quotes.kind === 'UNAVAILABLE' &&
+      quotes.status === HTTP_UNPROCESSABLE_ENTITY
+    )
+      return { kind: 'UNAVAILABLE' };
     if (quotes.kind !== 'OK') return readFailure;
     data = quotes.data;
   }
@@ -1471,8 +1481,9 @@ export async function confirmInsuranceSimulation(
       }),
     },
     submissionId,
-    // Eligibility can expire before lookup. A refused check cannot settle the original attempt.
-    unresolvedOn422: operation === 'RENEWAL_STATUS' && !!restored,
+    // The asset service rechecks eligibility even after saving a renewal receipt.
+    // A refusal at submission or bound lookup must keep the original status reference.
+    unresolvedOn422: !!renewal && (operation === 'CONFIRM' || !!restored),
     schema: simulationReceipt,
     mapping: { paths: {} },
   });
