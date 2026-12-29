@@ -204,6 +204,11 @@ function RefundNotice({
     UNLINKED: 'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است.',
     UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست.',
   };
+  const transactionHref = refund.status === 'APPLIED' ? refund.transactionHref : undefined;
+  const settlementHref =
+    refund.status === 'PENDING' || (refund.status === 'APPLIED' && refund.belowReceivedValue)
+      ? refund.settlementHref
+      : undefined;
   return (
     <Alert
       tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
@@ -213,19 +218,15 @@ function RefundNotice({
           <ButtonLink href={detailHref} tone="secondary" referrerPolicy="no-referrer">
             بررسی دوبارهٔ وضعیت بازپرداخت
           </ButtonLink>
-        ) : refund.status === 'APPLIED' && (refund.transactionHref || refund.belowReceivedValue) ? (
+        ) : transactionHref || settlementHref ? (
           <>
-            {refund.transactionHref && (
-              <ButtonLink
-                href={refund.transactionHref}
-                tone="secondary"
-                referrerPolicy="no-referrer"
-              >
+            {transactionHref && (
+              <ButtonLink href={transactionHref} tone="secondary" referrerPolicy="no-referrer">
                 مشاهدهٔ تراکنش بازپرداخت
               </ButtonLink>
             )}
-            {refund.belowReceivedValue && (
-              <ButtonLink href={refund.settlementHref} tone="quiet" referrerPolicy="no-referrer">
+            {settlementHref && (
+              <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
                 بررسی بازپرداخت در تسویه
               </ButtonLink>
             )}

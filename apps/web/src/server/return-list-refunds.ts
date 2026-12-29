@@ -17,9 +17,10 @@ import {
 import type { WebSession } from './session';
 import type { ReturnReversal } from './settlements';
 
-// Only a below-value credit carries a settlement link. Keep the ceiling and journal private.
+// Only verified pending cases and below-value credits link to review. Keep the ceiling and journal private.
 export type ListRefund =
-  | Exclude<ReturnRefund, { status: 'APPLIED' }>
+  | { readonly status: Exclude<ReturnRefund['status'], 'APPLIED' | 'PENDING'> }
+  | { readonly status: 'PENDING'; readonly settlementHref: string }
   | ({
       readonly status: 'APPLIED';
       readonly grossMinor: string;
@@ -89,6 +90,13 @@ export async function readReturnListRefunds(
     );
     if (!checked || checked === 'UNVERIFIED') return;
     const { outcome, settlementId } = checked.record;
+    if (outcome.status === 'PENDING') {
+      refunds.set(row.id, {
+        status: outcome.status,
+        settlementHref: settlementReturnHref(session, settlementId, row.id),
+      });
+      return;
+    }
     if (outcome.status !== 'APPLIED') {
       refunds.set(row.id, { status: outcome.status });
       return;
