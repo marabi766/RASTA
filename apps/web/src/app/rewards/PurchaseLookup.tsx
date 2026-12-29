@@ -5,12 +5,10 @@ import { unstable_rethrow } from 'next/navigation';
 import { useState, type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type {
   PurchaseLookupIntent,
   PurchaseLookupResult,
-  PurchasePoints,
   PurchaseStatementResult,
 } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
@@ -25,6 +23,9 @@ import {
   ReceiptConfirmation,
   receiptSearchMessage,
 } from './PurchaseGrantDetails';
+import { fixtureNotice, PointTotals, statementPoints as points } from './PurchaseStatement';
+
+export { fixtureNotice, PointTotals };
 
 const messages = {
   invalid: 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
@@ -44,9 +45,6 @@ const outcomeDescriptions = {
   NO_ELIGIBLE_RULE: 'هیچ قاعدهٔ امتیازدهی شامل این خرید نشد. امتیازی ثبت نشد.',
   REVERSED_BEFORE_AWARD: 'تسویهٔ این سفارش پیش از ثبت پاداش برگشت خورد. امتیازی ثبت نشد.',
 };
-export const fixtureNotice =
-  'این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.';
-
 export type ReversalReceipt = {
   kind: 'receipt';
   result: PurchaseReceiptActionResult;
@@ -100,12 +98,6 @@ export function ReversalReceiptResult({ result }: ReversalReceipt): React.JSX.El
         : reversalReceiptMessages[result.kind]}
     </p>
   );
-}
-
-function points(value: string): string {
-  return value.startsWith('-')
-    ? MINUS_SIGN + toPersianDigits(groupDigits(value.slice(1)))
-    : toPersianDigits(groupDigits(value));
 }
 
 type FoundStatement = Extract<PurchaseStatementResult, { kind: 'found' }>;
@@ -172,41 +164,6 @@ function deductionChange(previous: Totals | undefined, current: Totals): string 
   if (offset < 0n)
     return `کسری این پاداش نسبت به بررسی پیشین ${points((-offset).toString())} امتیاز آزمایشی کمتر شده است.`;
   return null;
-}
-
-export function PointTotals({
-  totals,
-  perGrant = false,
-}: {
-  totals: PurchasePoints;
-  perGrant?: boolean;
-}): React.JSX.Element {
-  return (
-    <dl className="grid gap-3 wrap-anywhere tabular-nums sm:grid-cols-3">
-      <div>
-        <dt>امتیاز اولیه</dt>
-        <dd>
-          <bdi dir="ltr">{points(totals.originalPoints)}</bdi>
-        </dd>
-      </div>
-      <div>
-        <dt>{perGrant ? 'امتیاز کسرشده' : 'اصلاح امتیاز'}</dt>
-        <dd>
-          {totals.compensationPoints === null ? (
-            'کسری ثبت نشده است'
-          ) : (
-            <bdi dir="ltr">{points(totals.compensationPoints)}</bdi>
-          )}
-        </dd>
-      </div>
-      <div>
-        <dt>{perGrant ? 'امتیاز باقی‌مانده' : 'امتیاز خالص'}</dt>
-        <dd className="font-bold">
-          <bdi dir="ltr">{points(totals.netPoints)}</bdi>
-        </dd>
-      </div>
-    </dl>
-  );
 }
 
 export function PurchaseOutcomeSummary({

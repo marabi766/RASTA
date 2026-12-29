@@ -4581,8 +4581,8 @@ describe('personal purchase grant details', () => {
     delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
   });
 
-  async function choices(): Promise<[string, string, string]> {
-    gateway.mockResolvedValueOnce(Response.json(history));
+  async function choices(source = history): Promise<[string, string, string]> {
+    gateway.mockResolvedValueOnce(Response.json(source));
     const page = await fetchMyRewards(member(), undefined, undefined, 'purchases');
     if (page.kind !== 'OK') throw new Error(page.kind);
     const [a, b, c] =
@@ -4600,6 +4600,226 @@ describe('personal purchase grant details', () => {
     for (const handle of handles) form.append('grantHandle', handle);
     return form;
   }
+
+  describe('owner statements from selected purchase grants', () => {
+    const secondOrder = 'ORD_' + '2'.repeat(26);
+    // Both purchases have the same gross points. Only the source distinguishes them.
+    const equalGrant = { ...other, points: 17 };
+    const equalItem = {
+      grantId: other.id,
+      detail: { ...separate, grossPoints: 17, grants: [equalGrant] },
+    };
+    const orders = {
+      ...history,
+      purchaseSummary: {
+        ...history.purchaseSummary,
+        grossPoints: 34,
+        byRule: [
+          { ruleGrantId: other.id, grossPoints: 29, grantCount: 2 },
+          { ruleGrantId: sibling.id, grossPoints: 5, grantCount: 1 },
+        ],
+      },
+      rewards: history.rewards.map((row) => ({
+        ...row,
+        points: row.id === other.id ? equalGrant.points : row.points,
+        sourceReference: row.id === other.id ? secondOrder : orderId,
+      })),
+    };
+    const applied = {
+      grantId: sibling.id,
+      detail: { ...shared, reversal: { status: 'APPLIED', hasPendingCase: false } },
+    };
+    const deducted = { originalPoints: '17', compensationPoints: '-5', netPoints: '12' };
+
+    beforeEach(() => {
+      process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    });
+
+    async function select(handles: string[]): Promise<string[]> {
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...owner, items: [siblingItem, equalItem, firstItem] }),
+      );
+      const result = await submitPurchaseDetails(detailForm(handles));
+      if (result.kind !== 'batch') throw new Error(result.kind);
+      gateway.mockClear();
+      const output = JSON.stringify(result);
+      for (const id of [orderId, secondOrder, first.id, sibling.id, other.id])
+        expect(output).not.toContain(id);
+      return result.items.map(({ statementHandle }) => {
+        if (!statementHandle) throw new Error('Missing selected grant statement handle');
+        expect(
+          JSON.parse(Buffer.from(statementHandle.split('.')[0]!, 'base64url').toString()),
+        ).toEqual({
+          sealed: expect.any(String),
+          exp: expect.any(Number),
+        });
+        return statementHandle;
+      });
+    }
+
+    function open(grant: string, statement: string, session = member()): FormData {
+      const form = detailForm([grant], session);
+      form.set('statementHandle', statement);
+      return form;
+    }
+
+    it('rechecks the exact grant after a late posted reversal and repeats only owner reads', async () => {
+      const refs = await choices(orders);
+      const handles = await select(refs);
+      expect(new Set(handles).size).toBe(3);
+      const expected = [];
+      for (const [index, order, anchor, item, statement] of [
+        [
+          1,
+          secondOrder,
+          other.id,
+          equalItem,
+          { originalPoints: '17', compensationPoints: '0', netPoints: '17' },
+        ],
+        [0, orderId, first.id, applied, deducted],
+        [0, orderId, first.id, applied, deducted],
+        [2, orderId, first.id, firstItem, deducted],
+      ] as const) {
+        gateway
+          .mockResolvedValueOnce(Response.json({ ...owner, grantId: anchor }))
+          .mockResolvedValueOnce(Response.json({ ...owner, items: [item] }));
+        respond({ statement });
+        await expect(
+          submitPurchaseStatementRefresh(open(refs[index], handles[index]!)),
+        ).resolves.toStrictEqual({
+          kind: 'found',
+          totals: statement,
+        });
+        expected.push(
+          ['/v1/rewards/me/purchase/lookup?includeReservedPoints=true', { orderId: order }],
+          [
+            '/v1/rewards/me/purchase/details?includeReservedPoints=true',
+            { grantIds: [item.grantId] },
+          ],
+          ['/v1/rewards/me/purchase/statement', { orderId: order }],
+        );
+      }
+      expect(
+        gateway.mock.calls.map(([url, init]) => {
+          expect(init).toMatchObject({ method: 'POST', cache: 'no-store' });
+          const headers = new Headers(init?.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+          expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+          expect(headers.has('idempotency-key')).toBe(false);
+          const { pathname, search } = new URL(String(url));
+          return [pathname + search, JSON.parse(String(init?.body))];
+        }),
+      ).toStrictEqual(expected);
+    });
+
+    it('rejects swapped siblings, mixed sources, replay from a foreign login and forged forms before I/O', async () => {
+      const refs = await choices(orders);
+      const handles = await select(refs);
+      const handle = handles[0]!;
+      for (const source of [refs[1], refs[2], (await choices(orders))[0], refs[0] + 'x'])
+        await expect(submitPurchaseStatementRefresh(open(source, handle))).resolves.toEqual({
+          kind: 'invalid',
+        });
+      await expect(submitPurchaseStatementRefresh(open(refs[0], handle + 'x'))).resolves.toEqual({
+        kind: 'invalid',
+      });
+      for (const field of [
+        'orderId',
+        'grantId',
+        'refreshRef',
+        'evaluationHandle',
+        'statementHandle',
+        'grantHandle',
+        CSRF_FIELD,
+        SUBMISSION_FIELD,
+      ]) {
+        const form = open(refs[0], handle);
+        form.append(field, String(form.get(field) ?? secondOrder));
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({
+          kind: field === CSRF_FIELD || field === SUBMISSION_FIELD ? 'forbidden' : 'invalid',
+        });
+      }
+      for (const session of [
+        member('ORG-B'),
+        { ...member(), issuedAt: member().issuedAt + 1 },
+        {
+          ...member(),
+          accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+            sub: 'subject',
+            rasta_uid: 'USR-B',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        await expect(
+          submitPurchaseStatementRefresh(open(refs[0], handle, session)),
+        ).resolves.toEqual({ kind: 'invalid' });
+      }
+      const form = open(refs[0], handle);
+      jest.mocked(currentSession).mockResolvedValueOnce(member('ORG-A', ['DRIVER', 'AUDITOR']));
+      await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'forbidden' });
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'forbidden' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('does not renew the original grant selection when issuing a statement handle', async () => {
+      const refs = await choices(orders);
+      const start = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(start + 59 * 60 * 1000);
+      try {
+        const handles = await select(refs);
+        clock.mockReturnValue(start + 61 * 60 * 1000);
+        await expect(submitPurchaseStatementRefresh(open(refs[0], handles[0]!))).resolves.toEqual({
+          kind: 'invalid',
+        });
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('withholds totals on missing, foreign, changed, or unavailable owner evidence', async () => {
+      const refs = await choices(orders);
+      const handles = await select(refs);
+      const form = open(refs[0], handles[0]!);
+      const anchor = { ...owner, grantId: first.id };
+      const detail = { ...owner, items: [applied] };
+      const changed = { ...first, id: other.id };
+      const replaced = { ...applied, detail: { ...applied.detail, grants: [changed, sibling] } };
+      const down = (): Response => new Response(null, { status: 503 });
+      const denied = Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 });
+      for (const [kind, ...reads] of [
+        ['missing', { ...owner, grantId: null }],
+        ['unavailable', down()],
+        ['unavailable', { ...anchor, organizationId: 'ORG-B' }],
+        ['unavailable', anchor, down()],
+        ['unavailable', anchor, new Response(null, { status: 403 })],
+        ['forbidden', anchor, denied],
+        ['unavailable', anchor, { ...detail, userId: 'USR-B' }],
+        ['unavailable', anchor, { ...owner, items: [applied, applied] }],
+        ['unavailable', anchor, { ...owner, items: [firstItem] }],
+        ['unavailable', { ...owner, grantId: other.id }, detail],
+        ['unavailable', { ...owner, grantId: sibling.id }, { ...owner, items: [replaced] }],
+        ['unavailable', anchor, detail, down()],
+        ['unavailable', anchor, detail, { source: 'FIXTURE', statement: breakdownTotals }],
+      ] as const) {
+        for (const reply of reads)
+          gateway.mockResolvedValueOnce(reply instanceof Response ? reply : Response.json(reply));
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toStrictEqual({ kind });
+        expect(gateway).toHaveBeenCalledTimes(reads.length);
+        gateway.mockClear();
+      }
+    });
+
+    it('omits statement access for non-order history references', async () => {
+      const refs = await choices();
+      gateway.mockResolvedValueOnce(Response.json(batch));
+      const result = await submitPurchaseDetails(detailForm(refs));
+      if (result.kind !== 'batch') throw new Error(result.kind);
+      expect(result.items.every((item) => !item.statementHandle)).toBe(true);
+    });
+  });
 
   it('renders personal choices without exposing purchase and grant IDs or prefetching details', async () => {
     gateway.mockImplementation(async (url) =>

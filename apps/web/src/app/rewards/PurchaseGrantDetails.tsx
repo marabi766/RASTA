@@ -15,6 +15,7 @@ import {
 } from './actions';
 import { GrantFacts } from './GrantFacts';
 import { points } from './PurchasePointsOverview';
+import { PurchaseStatementRefresh } from './PurchaseStatement';
 
 type View = {
   selected: string[];
@@ -191,8 +192,10 @@ export function PurchaseGrantChoice({
 
 function Details({
   result,
+  statement,
 }: {
   result: Extract<PurchaseDetailsActionResult, { kind: 'batch' }>;
+  statement: (index: number, handle: string) => React.ReactNode;
 }): React.JSX.Element {
   return (
     <div className="mt-3 space-y-3 border-t border-border pt-3">
@@ -214,7 +217,7 @@ function Details({
         ))}
       </ul>
       <ol aria-label="جزئیات پاداش‌ها به ترتیب انتخاب" className="divide-y divide-border">
-        {result.items.map((grant) => (
+        {result.items.map((grant, index) => (
           <li
             key={`${grant.purchaseNumber}-${grant.grantNumber}`}
             className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
@@ -223,6 +226,7 @@ function Details({
               پاداش {points(grant.grantNumber)} از خرید {points(grant.purchaseNumber)}
             </h4>
             <GrantFacts grant={grant} detail />
+            {grant.statementHandle && statement(index, grant.statementHandle)}
           </li>
         ))}
       </ol>
@@ -329,7 +333,31 @@ export function PurchaseGrantDetails({
             </p>
           )}
         </div>
-        {result?.kind === 'batch' && <Details result={result} />}
+        {result?.kind === 'batch' && (
+          <Details
+            result={result}
+            statement={(index, handle) => {
+              const reference = selected[index];
+              return (
+                reference && (
+                  <PurchaseStatementRefresh
+                    key={handle}
+                    csrf={csrf}
+                    submission={submission}
+                    sourceField="grantHandle"
+                    sourceHandle={reference}
+                    statementHandle={handle}
+                    onBlocked={(failure) =>
+                      setView((current) =>
+                        current === view ? { selected: [], result: failure } : current,
+                      )
+                    }
+                  />
+                )
+              );
+            }}
+          />
+        )}
       </section>
       {children}
     </Selection.Provider>

@@ -1,12 +1,20 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import { submitPurchaseDetails, type PurchaseDetailsActionResult } from './actions';
+import {
+  submitPurchaseDetails,
+  submitPurchaseStatementRefresh,
+  type PurchaseDetailsActionResult,
+} from './actions';
 import { PurchaseGrantChoice, PurchaseGrantDetails } from './PurchaseGrantDetails';
 
-jest.mock('./actions', () => ({ submitPurchaseDetails: jest.fn() }));
+jest.mock('./actions', () => ({
+  submitPurchaseDetails: jest.fn(),
+  submitPurchaseStatementRefresh: jest.fn(),
+}));
 
 const lookup = jest.mocked(submitPurchaseDetails);
+const refresh = jest.mocked(submitPurchaseStatementRefresh);
 const grantedAt = '2026-04-04T10:00:00.000Z';
 const shared = {
   purchaseNumber: 1,
@@ -23,6 +31,14 @@ const batch = {
     { ...shared, grantNumber: 1, points: 12, reservedPoints: 10 },
   ],
 } satisfies PurchaseDetailsActionResult;
+const linked = {
+  ...batch,
+  items: batch.items.map((item, index) => ({ ...item, statementHandle: 'statement-' + index })),
+};
+const found = {
+  kind: 'found',
+  totals: { originalPoints: '17', compensationPoints: '-5', netPoints: '12' },
+} as const;
 const submit = 'بررسی پاداش‌های انتخاب‌شده';
 const retry = 'تلاش دوباره برای بررسی پاداش‌ها';
 const ordered = 'جزئیات پاداش‌ها به ترتیب انتخاب';
@@ -60,6 +76,65 @@ function selectSiblings(): void {
 
 beforeEach(() => {
   lookup.mockReset();
+  refresh.mockReset();
+});
+
+it('refreshes only the clicked grant in selection order and clears totals on unavailable evidence', async () => {
+  lookup.mockResolvedValueOnce(linked);
+  refresh.mockResolvedValueOnce(found).mockResolvedValueOnce({ kind: 'unavailable' });
+  render(history());
+  selectSiblings();
+  await check();
+  const grants = within(screen.getByRole('list', { name: ordered })).getAllByRole('listitem');
+  await act(async () => {
+    fireEvent.click(within(grants[0]!).getByRole('button'));
+  });
+  expect(Object.fromEntries(refresh.mock.calls[0]![0])).toStrictEqual({
+    [CSRF_FIELD]: 'test-csrf',
+    [SUBMISSION_FIELD]: 'page-a',
+    grantHandle: 'sibling',
+    statementHandle: 'statement-0',
+  });
+  expect(grants[0]).toHaveTextContent(/امتیاز اولیه\s*۱۷.*اصلاح امتیاز\s*−۵.*امتیاز خالص\s*۱۲/);
+  expect(grants[0]).toHaveTextContent('قابل خرج یا تبدیل به اعتبار نیستند');
+  expect(grants[1]).not.toHaveTextContent('امتیاز خالص');
+  await check('به‌روزرسانی صورت‌حساب این خرید');
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(Array.from(refresh.mock.calls[1]![0])).toEqual(Array.from(refresh.mock.calls[0]![0]));
+  expect(grants[0]).not.toHaveTextContent('امتیاز خالص');
+  expect(within(grants[0]!).getByRole('alert')).toHaveTextContent('دریافت صورت‌حساب ممکن نشد');
+});
+
+it('ignores a late refusal after changing the selection and blocks a current invalid handle', async () => {
+  type Result = Awaited<ReturnType<typeof submitPurchaseStatementRefresh>>;
+  let finish!: (value: Result) => void;
+  const pending = new Promise<Result>((resolve) => {
+    finish = resolve;
+  });
+  lookup.mockResolvedValue(linked);
+  refresh.mockReturnValueOnce(pending).mockResolvedValueOnce({ kind: 'invalid' });
+  render(history());
+  selectSiblings();
+  await check();
+  fireEvent.click(screen.getAllByRole('button', { name: 'مشاهدهٔ صورت‌حساب امتیاز این خرید' })[0]!);
+  expect(button('در حال دریافت صورت‌حساب…')).toBeDisabled();
+  fireEvent.click(choice('۱'));
+  fireEvent.click(choice('۱'));
+  await check();
+  await act(async () => {
+    finish({ kind: 'forbidden' });
+    await pending;
+  });
+  expect(choice('۱')).toBeChecked();
+  await act(async () => {
+    fireEvent.click(
+      screen.getAllByRole('button', { name: 'مشاهدهٔ صورت‌حساب امتیاز این خرید' })[1]!,
+    );
+  });
+  expect(refresh.mock.calls[1]![0].get('grantHandle')).toBe('first');
+  expect(refresh.mock.calls[1]![0].get('statementHandle')).toBe('statement-1');
+  expect(screen.queryByRole('list')).toBeNull();
+  expect(choice('۱')).toBeDisabled();
 });
 
 it('limits the selection, retries in click order and shows reservations separately with a single shared total', async () => {
@@ -86,6 +161,7 @@ it('limits the selection, retries in click order and shows reservations separate
   expect(purchases).toHaveTextContent('در انتظار ثبت ۴ امتیاز');
   const grants = within(screen.getByRole('list', { name: ordered })).getAllByRole('listitem');
   expect(grants).toHaveLength(2);
+  expect(within(grants[0]!).queryByRole('button')).toBeNull();
   expect(grants[0]).toHaveTextContent('پاداش ۲ از خرید ۱');
   expect(grants[0]).toHaveTextContent(/ثبت‌شده\s*۵ امتیاز.*امتیاز رزروشده\s*۷.*−۲/);
   expect(grants[1]).toHaveTextContent('پاداش ۱ از خرید ۱');

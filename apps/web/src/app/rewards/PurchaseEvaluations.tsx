@@ -8,12 +8,8 @@ import { formatJalaliDateTime } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { PurchaseEvaluationItem } from '@/server/rewards';
 import { Button } from '@/ui';
-import {
-  type PurchaseEvaluationsActionResult,
-  submitPurchaseEvaluations,
-  submitPurchaseStatementRefresh,
-} from './actions';
-import { fixtureNotice, PointTotals } from './PurchaseLookup';
+import { type PurchaseEvaluationsActionResult, submitPurchaseEvaluations } from './actions';
+import { PurchaseStatementRefresh } from './PurchaseStatement';
 import { points } from './PurchasePointsOverview';
 import { AppliedReversal } from './ReviewedPurchases';
 
@@ -77,71 +73,6 @@ function Outcome({ item }: { item: PurchaseEvaluationItem }): React.JSX.Element 
       </p>
       {reversal && <AppliedReversal reversal={reversal} />}
     </>
-  );
-}
-
-function EvaluationStatement({
-  csrf,
-  submission,
-  evaluationHandle,
-  statementHandle,
-  onBlocked,
-}: {
-  csrf: string;
-  submission: string;
-  evaluationHandle: string;
-  statementHandle: string;
-  onBlocked: (result: PurchaseEvaluationsActionResult) => void;
-}): React.JSX.Element {
-  type Result = Awaited<ReturnType<typeof submitPurchaseStatementRefresh>>;
-  const [result, setResult] = useState<Result | { kind: 'loading' }>();
-  const loading = result?.kind === 'loading';
-  async function openStatement(): Promise<void> {
-    if (loading) return;
-    const form = new FormData();
-    form.set(CSRF_FIELD, csrf);
-    form.set(SUBMISSION_FIELD, submission);
-    form.set('evaluationHandle', evaluationHandle);
-    form.set('statementHandle', statementHandle);
-    setResult({ kind: 'loading' });
-    let response: Result;
-    try {
-      response = await submitPurchaseStatementRefresh(form);
-    } catch (error) {
-      unstable_rethrow(error);
-      response = { kind: 'unavailable' };
-    }
-    if (response.kind === 'invalid' || response.kind === 'forbidden') {
-      onBlocked({ kind: response.kind });
-    } else if (response.kind === 'REFUSED' && requiresReload(response)) {
-      onBlocked(response);
-    } else {
-      setResult(response);
-    }
-  }
-  if (result?.kind === 'missing')
-    return <p role="status">صورت‌حساب این خرید پیدا نشد. ارزیابی را دوباره بررسی کنید.</p>;
-  return (
-    <div className="mt-2 space-y-2" aria-busy={loading}>
-      <Button type="button" tone="secondary" disabled={loading} onClick={openStatement}>
-        {loading
-          ? 'در حال دریافت صورت‌حساب…'
-          : result?.kind === 'found'
-            ? 'به‌روزرسانی صورت‌حساب این خرید'
-            : 'مشاهدهٔ صورت‌حساب امتیاز این خرید'}
-      </Button>
-      {result?.kind === 'found' ? (
-        <div role="status" className="space-y-2">
-          <strong>صورت‌حساب امتیاز آزمایشی این خرید</strong>
-          <p className="text-sm">{fixtureNotice}</p>
-          <PointTotals totals={result.totals} />
-        </div>
-      ) : result?.kind === 'REFUSED' ? (
-        <p role="alert">{SESSION_REFUSAL_MESSAGES[result.reason]}</p>
-      ) : result?.kind === 'unavailable' ? (
-        <p role="alert">دریافت صورت‌حساب ممکن نشد. کمی بعد دوباره تلاش کنید.</p>
-      ) : null}
-    </div>
   );
 }
 
@@ -238,11 +169,12 @@ export function PurchaseEvaluations({
                     item.statementHandle &&
                     row.reference &&
                     submission && (
-                      <EvaluationStatement
+                      <PurchaseStatementRefresh
                         key={item.statementHandle}
                         csrf={csrf}
                         submission={submission}
-                        evaluationHandle={row.reference}
+                        sourceField="evaluationHandle"
+                        sourceHandle={row.reference}
                         statementHandle={item.statementHandle}
                         onBlocked={(failure) =>
                           setView((current) =>

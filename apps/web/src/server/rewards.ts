@@ -280,6 +280,7 @@ function groupPurchases(
   inspectionOwner: string | undefined,
 ): PurchaseGroup[] {
   const batchId = randomUUID();
+  const statements = inspectionOwner && purchaseStatementsEnabled(session);
   const positions = new Map<unknown, number>();
   const groups: PurchaseGroup[] = [];
   for (const { id, sourceReference, points, grantedAt } of rows) {
@@ -304,6 +305,7 @@ function groupPurchases(
           purchaseNumber: index + 1,
           grantNumber: group.grants.length + 1,
           grantId: id,
+          orderId: statements ? purchaseOrderId.safeParse(sourceReference).data : undefined,
           points,
           grantedAt,
         }),
@@ -1873,10 +1875,15 @@ const purchaseDetailTarget = z.strictObject({
   purchaseNumber: positiveCount,
   grantNumber: positiveCount,
   grantId: grantCursor,
+  orderId: purchaseOrderId.optional(),
   points: grant.shape.points,
   grantedAt: utcInstant,
 });
 const purchaseDetailLinks = refundLinks('reward-personal-purchase-details', purchaseDetailTarget);
+const grantStatementLinks = refundLinks(
+  'reward-personal-grant-statement',
+  z.strictObject({ source: purchaseEvidenceRef, snapshot: purchaseSnapshot }),
+);
 const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
 const receiptByReversal = z.strictObject({ reversalId: reversalReference });
 const receiptPosition = z.strictObject({
@@ -4178,7 +4185,7 @@ function readGrantPurchase(
 type SelectedGrant = Pick<
   PurchaseGroup['grants'][number],
   'points' | 'grantedAt' | 'matchesEvaluation' | 'matchesReservationPoints' | 'reservedPoints'
-> & { purchaseNumber: number; grantNumber: number };
+> & { purchaseNumber: number; grantNumber: number; statementHandle?: string };
 
 export type PurchaseDetailsResult =
   | {
@@ -4188,6 +4195,68 @@ export type PurchaseDetailsResult =
       items: SelectedGrant[];
     }
   | { kind: 'invalid' | 'forbidden' | 'unavailable' };
+
+function readSelectedGrants(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof personalPurchaseOwner>>,
+  grantIds: string[],
+) {
+  return writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/details?includeReservedPoints=true',
+    idempotency: 'NONE',
+    body: { grantIds },
+    schema: z.strictObject({
+      ...owner,
+      items: z
+        .array(z.strictObject({ grantId: grantCursor, detail: purchaseDetailSchema(owner) }))
+        .length(grantIds.length),
+    }),
+    mapping: { paths: {}, fallback: 'بررسی پاداش‌های خرید انجام نشد.' },
+  });
+}
+
+function detailSnapshot(detail: PurchaseDetail): string {
+  return grantSnapshot(detail.grants.map(({ id, points }) => ({ grantId: id, points })));
+}
+
+export async function readGrantStatement(
+  session: WebSession,
+  grantHandle: string,
+  statementHandle: string,
+): Promise<PurchaseStatementResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const target = purchaseDetailLinks.read(session, owner.userId, grantHandle)?.target;
+  const proof = grantStatementLinks.read(session, owner.userId, statementHandle)?.target;
+  if (!target?.orderId || !proof || proof.source !== purchaseSelectionDigest(grantHandle))
+    return { kind: 'invalid' };
+
+  // The order lookup can name a sibling. Recheck the selected grant itself and
+  // its purchase membership, allowing compensation to change since selection.
+  const { grantId, orderId } = target;
+  const evidence = await readPurchaseEvidence(session, { orderId });
+  if (evidence.kind === 'forbidden' || evidence.kind === 'unavailable') return evidence;
+  if (evidence.kind !== 'posted') return { kind: 'missing' };
+  const reply = await readSelectedGrants(session, owner, [grantId]);
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  const item = reply.data.items[0];
+  if (item?.grantId !== grantId) return { kind: 'unavailable' };
+  const { detail } = item;
+  const grant = anchoredGrant(detail, grantId);
+  if (
+    !grant ||
+    grant.grantedAt !== target.grantedAt ||
+    !detail.grants.some((row) => row.id === evidence.grantId) ||
+    detailSnapshot(detail) !== proof.snapshot
+  )
+    return { kind: 'unavailable' };
+  const statement = await lookupPurchaseStatement(session, orderId);
+  if (statement.kind === 'found' && statement.totals.originalPoints !== String(detail.grossPoints))
+    return { kind: 'unavailable' };
+  return statement;
+}
 
 export async function lookupPurchaseDetails(
   session: WebSession,
@@ -4209,20 +4278,11 @@ export async function lookupPurchaseDetails(
     targets.push(link.target);
   }
 
-  const grantIds = targets.map((target) => target.grantId);
-  const reply = await writeThroughGateway(session, {
-    method: 'POST',
-    path: '/v1/rewards/me/purchase/details?includeReservedPoints=true',
-    idempotency: 'NONE',
-    body: { grantIds },
-    schema: z.strictObject({
-      ...owner,
-      items: z
-        .array(z.strictObject({ grantId: grantCursor, detail: purchaseDetailSchema(owner) }))
-        .length(grantIds.length),
-    }),
-    mapping: { paths: {}, fallback: 'بررسی پاداش‌های خرید انجام نشد.' },
-  });
+  const reply = await readSelectedGrants(
+    session,
+    owner,
+    targets.map((target) => target.grantId),
+  );
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind === 'INVALID') return { kind: 'invalid' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
@@ -4234,9 +4294,11 @@ export async function lookupPurchaseDetails(
   const items: SelectedGrant[] = [];
   for (const [index, { grantId, detail }] of reply.data.items.entries()) {
     const target = targets[index];
+    const reference = references[index];
     const grant = anchoredGrant(detail, grantId);
     if (
       !target ||
+      typeof reference !== 'string' ||
       target.grantId !== grantId ||
       !grant ||
       grant.points !== target.points ||
@@ -4269,6 +4331,13 @@ export async function lookupPurchaseDetails(
       matchesEvaluation,
       matchesReservationPoints,
       reservedPoints,
+      ...(target.orderId &&
+        purchaseStatementsEnabled(session) && {
+          statementHandle: grantStatementLinks.issue(session, owner.userId.value, {
+            source: purchaseSelectionDigest(reference),
+            snapshot: detailSnapshot(detail),
+          }),
+        }),
     });
   }
   return {
