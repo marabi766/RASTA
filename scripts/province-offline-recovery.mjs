@@ -334,6 +334,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
       }
       case ASSET: {
         const assetId = 'asset-' + i;
+        const ownershipGeneration = 0;
         const policyId = 'policy-' + i;
         const claimId = 'claim-' + i;
         const documents = [null, '2026-12-02T12:00:00.123Z'].map((documentRemovedAt, index) => ({
@@ -347,9 +348,10 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
           createdBy: 'creator-' + i,
         }));
         return [
-          { organizationId, id: policyId, assetId, premiumMinor: amountMinor },
+          { organizationId, id: policyId, assetId, ownershipGeneration, premiumMinor: amountMinor },
           { organizationId, id: claimId, assetId, policyId, claimedAmountMinor: amountMinor },
           documents,
+          { organizationId, id: assetId, ownershipGeneration, name: 'machine-' + i },
         ];
       }
       default:
@@ -434,11 +436,15 @@ function inSequence(start, end) {
 }
 
 /** @param {string} org @param {unknown[]} tables @returns {string[]} */
-function insuranceEvidence(org, [policy, claim, documents, ...extra]) {
+function insuranceEvidence(org, [policy, claim, documents, asset, ...extra]) {
   if (
     extra.length ||
     !tenantRow(policy, org) ||
     !nonempty(policy.assetId) ||
+    !tenantRow(asset, org) ||
+    asset.id !== policy.assetId ||
+    !Number.isSafeInteger(asset.ownershipGeneration) ||
+    asset.ownershipGeneration !== policy.ownershipGeneration ||
     !tenantRow(claim, org) ||
     claim.policyId !== policy.id ||
     claim.assetId !== policy.assetId ||
@@ -455,7 +461,7 @@ function insuranceEvidence(org, [policy, claim, documents, ...extra]) {
     )
   )
     throw new Error();
-  return [rowDigest(policy), rowDigest(claim), rowDigest(documents)];
+  return [rowDigest(policy), rowDigest(claim), rowDigest(documents), rowDigest(asset)];
 }
 
 // Hash the buyer's confirmation with the supplier's fulfilment. The final
@@ -793,8 +799,8 @@ export async function offlineRecovery(root, profile, revision) {
       await checkArchives();
       return {
         ...restored,
-        async recheck() {
-          await restored.recheck();
+        async recheck(scope) {
+          await restored.recheck(scope);
           await checkArchives();
         },
       };

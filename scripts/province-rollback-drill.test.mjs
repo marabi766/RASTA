@@ -584,13 +584,26 @@ function traceCLI(flag, fault, phase, input) {
           ? schedule(phase === 'interrupt' ? () => process.emit('SIGINT') : fn, 1)
           : schedule(fn, delay, ...args);
     }
-    const owner = payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
+    const assetFault = fault === 'missing asset' || fault === 'swapped asset owners';
+    const owner = assetFault ? 'asset' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
       { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset', tombstone: 'asset' }[fault] ?? 'procurement';
+    function damageAsset(data) {
+      const [a, b] = data.records;
+      if (fault === 'missing asset') a.splice(3, 1);
+      else [a[3].organizationId, b[3].organizationId] = [b[3].organizationId, a[3].organizationId];
+    }
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync } = fs;
     fs.renameSync = (from, to) => {
       renameSync(from, to);
-      if (basename(to) === 'active.json') trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
+      if (basename(to) !== 'active.json') return;
+      trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
+      if (assetFault && phase === 'baseline') {
+        const rows = JSON.parse(fs.readFileSync(restored, 'utf8'));
+        damageAsset(rows);
+        writeFileSync(restored, JSON.stringify(rows));
+        trace('altered');
+      }
     };
     let restored, archive, originalChecks, originalInput;
     const originals = new Map();
@@ -604,6 +617,12 @@ function traceCLI(flag, fault, phase, input) {
         restored = file;
         trace('restore');
         if (fault === 'restore') throw new Error('private fixture failure');
+        if (assetFault && phase === 'restore') {
+          const rows = JSON.parse(data.toString());
+          damageAsset(rows);
+          data = JSON.stringify(rows);
+          trace('altered');
+        }
       }
       if (payment && (file.endsWith('/rasta_economic/rows.json') || file.endsWith('/rasta_marketplace/rows.json'))) {
         if (originals.has(file)) trace('replayed write');
@@ -688,16 +707,19 @@ function traceCLI(flag, fault, phase, input) {
         result.stdout = JSON.stringify(routes);
         return result;
       }
-      const damage = phase === 'rollback preflight' ? slot === 'candidate'
+      const damage = phase === 'before candidate' ? slot === 'previous' && checks === 0
+        : phase === 'rollback preflight' ? slot === 'candidate'
+        : phase === 'first check' ? checks === 1 && check
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault)) {
+      if (damage && restored && (assetFault || ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault))) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
           writeFileSync(archive, bytes);
         } else {
           const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
+          if (assetFault) damageAsset(data);
           if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
           if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
           if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
@@ -744,6 +766,9 @@ function traceCLI(flag, fault, phase, input) {
 for (const [flag, fault, phase] of [
   [OFFLINE, 'archive', 'restore'],
   [OFFLINE, 'restore', 'restore'],
+  [GUIDED_INSURANCE, 'missing asset', 'restore'],
+  [GUIDED_INSURANCE, 'swapped asset owners', 'restore'],
+  [GUIDED_INSURANCE, 'swapped asset owners', 'baseline'],
   [OFFLINE, 'quotation', 'recovery verification'],
   [OFFLINE, 'PO quantity', 'recovery verification'],
   [OFFLINE, 'PO unit price', 'recovery verification'],
@@ -773,7 +798,9 @@ for (const [flag, fault, phase] of [
       assert.equal(run.stderr, `Province rollback drill failed during ${phase}.\n`);
     }
     const expected = fault === 'archive' ? [] : ['restore'];
-    if (phase !== 'restore')
+    if (flag === GUIDED_INSURANCE && phase === 'restore') expected.push('altered');
+    if (phase === 'baseline') expected.push('select previous', 'altered');
+    else if (phase !== 'restore')
       expected.push('select previous', 'previous', 'select candidate', 'candidate');
     if (stopped) expected.push('select previous', 'previous--check', 'previous');
     if (phase === 'rollback preflight' || phase === 'recovery verification')
@@ -862,6 +889,44 @@ test('guided recovery verifies the same restored selection without applying it a
   assert.deepEqual(steps, [...STOPPED_STEPS, 'previous--check', 'previous']);
 });
 
+test('a missing asset after baseline blocks the candidate and rollback gateways', () => {
+  const { run, steps } = traceCLI(
+    GUIDED_INSURANCE,
+    'missing asset',
+    'before candidate',
+    'recheck\n',
+  );
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [
+    ...STOPPED_STEPS.slice(0, 3),
+    'altered',
+    'select candidate',
+    'select previous',
+  ]);
+});
+
+test('a missing asset after the candidate stops insurance rollback before launcher validation', () => {
+  const { run, steps } = traceCLI(
+    GUIDED_INSURANCE,
+    'missing asset',
+    'rollback preflight',
+    'recheck\n',
+  );
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, 5), 'altered', 'select previous']);
+});
+
+test('swapped asset owners stop insurance rollback before the previous gateway boots', () => {
+  const { run, steps } = traceCLI(
+    GUIDED_INSURANCE,
+    'swapped asset owners',
+    'first check',
+    'recheck\n',
+  );
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, -1), 'altered']);
+});
+
 test('guided insurance recovery confirms one fresh policy read on the same restored selection', () => {
   const { run, steps } = traceCLI(GUIDED_INSURANCE, '', 'policy trace', 'recheck\n');
   checkOfflineReport(GUIDED_INSURANCE, run);
@@ -932,6 +997,8 @@ for (const fault of ['order outage', 'two outages', 'private body', 'private rou
 for (const [fault, when, ...extra] of [
   ['closed policy', 'probe', 'previous--check', 'previous'],
   ['premium', 'pause', 'altered'],
+  ['missing asset', 'second check', 'previous--check', 'altered'],
+  ['swapped asset owners', 'recovery verification', 'previous--check', 'previous', 'altered'],
   ['claim', 'recovery verification', 'previous--check', 'previous', 'altered'],
   ['tombstone', 'recovery verification', 'previous--check', 'previous', 'altered'],
 ]) {
