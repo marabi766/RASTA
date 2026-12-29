@@ -19,6 +19,7 @@ import {
   InMemoryFixtureAcknowledgements,
   NewSaleIssuanceAdapter,
   type FixtureDispatchScenario,
+  type FixtureReply,
 } from './new-sale-issuance';
 
 const actor: RequestContext = {
@@ -434,6 +435,53 @@ describe('isolated new-sale simulation', () => {
       expect(simulate).not.toHaveBeenCalled();
     },
   );
+
+  it('rejects a late re-quote before claiming and dispatches only the timely sibling', async () => {
+    const sampleA = offlineAdapter('offline-a', offers.sampleA);
+    const sampleB = offlineAdapter('offline-b', offers.sampleB);
+    const { issue, insurance, store, simulate } = setup(undefined, undefined, {
+      sampleA,
+      sampleB,
+      timeoutMs,
+    });
+    const claim = jest.spyOn(store, 'claim');
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const review = await runWithContext(actor, () => insurance.compareQuotes(command.assetId));
+    const reviewed = (sample: NewSaleSelection['sample']) => ({
+      ...command,
+      selection: {
+        kind: 'REVIEWED',
+        sample,
+        window: review.window,
+        offer: review.offers[sample],
+        adapterBinding: review.saleBindings?.[sample],
+      },
+    });
+    let elapsed = 0;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    sampleB.quote.mockResolvedValue({
+      window,
+      get offer(): typeof offers.sampleB {
+        elapsed += timeoutMs;
+        return offers.sampleB;
+      },
+    });
+    try {
+      await expect(issue(reviewed('sampleB'))).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+      expect(claim).not.toHaveBeenCalled();
+      await expect(issue(reviewed('sampleA'))).resolves.toMatchObject({ status: 'SIMULATED' });
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it('requires the selected quote before claiming and again before dispatch', async () => {
     const { issue, status, input, store, adapters, compare, simulate } = await pairedSale();
@@ -1334,6 +1382,58 @@ describe('isolated new-sale simulation', () => {
       await expect(store.finish(request, saved.token, refusal)).resolves.toBe(false);
     });
     await expect(status()).resolves.toMatchObject({ status: 'SIMULATED' });
+  });
+
+  it('keeps sale evidence that expires during reply validation unresolved until a timely lookup', async () => {
+    const { issue, status, simulate, lookup, acknowledge, acknowledgements, insurance, store } =
+      setup();
+    const input = await reviewedCommand(insurance);
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const finish = jest.spyOn(store, 'finish');
+    const confirm = jest.spyOn(store, 'confirmLookup');
+    const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const unresolved = { status: 'UNVERIFIED' };
+    let elapsed = 0;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    const slowReply = (reply: FixtureReply, delayMs: number): FixtureReply => ({
+      ...reply,
+      get reference(): string {
+        elapsed += delayMs;
+        return reply.reference;
+      },
+    });
+    simulate.mockImplementationOnce(async (binding) =>
+      slowReply(await acknowledge(binding), timeoutMs),
+    );
+    try {
+      await expect(issue(input)).resolves.toEqual(unresolved);
+      const [accepted] = write.mock.calls[0];
+      jest.setSystemTime(new Date(window.validFrom));
+      await expect(issue(input)).resolves.toEqual(unresolved);
+      await expect(issue({ ...input, idempotencyKey: 'sample-other' })).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+      expect(lookup).not.toHaveBeenCalled();
+
+      lookup.mockResolvedValueOnce(slowReply(accepted, timeoutMs + 1));
+      await expect(status(input)).resolves.toEqual(unresolved);
+      await expect(issue(input)).resolves.toEqual(unresolved);
+      expect(finish.mock.calls.map(([, , outcome]) => outcome)).toEqual([{ status: 'TIMED_OUT' }]);
+      expect(confirm).not.toHaveBeenCalled();
+
+      const receipt = { status: 'SIMULATED', reference: `SIM-${accepted.reference}` };
+      await expect(status(input)).resolves.toEqual(receipt);
+      await expect(issue(input)).resolves.toEqual(receipt);
+      await expect(status(input)).resolves.toEqual(receipt);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls).toEqual([[accepted.binding], [accepted.binding]]);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('recovers unreadable dispatch evidence only through a separate bound lookup', async () => {

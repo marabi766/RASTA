@@ -375,6 +375,38 @@ describe('asynchronous local comparisons', () => {
     },
   );
 
+  it.each(['valid', 'throwing'])(
+    'isolates a %s quote that expires during reply validation',
+    async (kind) => {
+      const clock = jest.spyOn(performance, 'now').mockReturnValue(0);
+      const comparison = new FixtureInsuranceComparison(
+        { quote: (window) => ({ window, offer }) },
+        {
+          quote: (window) => ({
+            window,
+            get offer(): typeof offer {
+              clock.mockReturnValue(timeoutMs);
+              if (kind === 'throwing') throw new Error('confidential');
+              return offer;
+            },
+          }),
+        },
+        timeoutMs,
+      );
+      try {
+        await expect(comparison.compareWindow(expectedWindow)).resolves.toEqual({
+          source: 'FIXTURE',
+          window: expectedWindow,
+          offers: { sampleA: offer, sampleB: unavailable },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      await expectOutcomes('available', 'timeout');
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
   it('sends only frozen terms and preserves sample identities when replies arrive in reverse order', async () => {
     const request = { ...expectedWindow, assetId, organizationId: actor.organizationId };
     const otherOffer = { ...offer, premiumMinor: '9007199254740994' };

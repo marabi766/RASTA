@@ -302,7 +302,8 @@ export abstract class FixtureIssuanceAdapter<
       // A stalled event loop can resume the provider promise before the overdue timer.
       if (performance.now() >= deadline) return null;
       const { data } = replySchema.safeParse(reply);
-      if (!data || data.binding !== binding) return null;
+      // Reading the evidence must also finish within the original request budget.
+      if (!data || data.binding !== binding || performance.now() >= deadline) return null;
       return Object.freeze({ status: 'SIMULATED', reference: `SIM-${data.reference}` } as const);
     } catch {
       // Transport failures and unreadable replies cannot prove non-acceptance.

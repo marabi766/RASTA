@@ -104,6 +104,12 @@ async function readOffer(
   }
   // Timer dispatch can lag behind a provider's promise on a busy event loop.
   if (reply === deadlineReached || performance.now() >= expiresAt) return { reason: 'timeout' };
+  // Reading untrusted fields can exhaust the remaining budget, even when validation throws.
+  const outcome = validateOffer(reply, window);
+  return performance.now() >= expiresAt ? { reason: 'timeout' } : outcome;
+}
+
+function validateOffer(reply: unknown, window: Readonly<InsuranceWindow>): QuoteOutcome {
   try {
     const { data } = responseSchema.safeParse(reply);
     if (!data) return { reason: 'malformed' };
