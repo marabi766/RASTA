@@ -437,6 +437,42 @@ describe('economic purchase rewards', () => {
     expect(reviewedMockCount(indirect, file)).toBe(actual.length - 1);
   });
 
+  it('allows only the no-write expectation in the local purchase delivery test', () => {
+    const file = 'services/economic-service/src/consumers/reward-trigger.purchase.spec.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const ref = 'f.facts.db.$executeRaw';
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(1);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    expect(reviewed[0]?.decision).toMatch(
+      /^platform-wide: Jest mock assertion .*No database access\.$/,
+    );
+
+    // The raw property alone has the same hash when passed to expect or called indirectly.
+    function noWriteAssertions(text: string): number {
+      const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+      let count = 0;
+      function visit(node: ts.Node): void {
+        if (
+          ts.isExpressionStatement(node) &&
+          node.expression.getText(parsed) === `expect(${ref}).not.toHaveBeenCalled()`
+        ) {
+          count++;
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(parsed);
+      return count;
+    }
+
+    expect(noWriteAssertions(source)).toBe(1);
+    const called = source.replace(ref, '$&(sql)');
+    expect(unclassified(sites(called, file), reviewed)).toHaveLength(1);
+    const indirect = source.replace(ref, '$&.call(db, sql)');
+    expect(sites(indirect, file).map(key)).toEqual(reviewed.map(key));
+    expect(noWriteAssertions(indirect)).toBe(0);
+  });
+
   const allMockReferences = /\.\$(?:query|execute)Raw(?:Unsafe)?\b/g;
   it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
