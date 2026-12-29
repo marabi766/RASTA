@@ -531,6 +531,8 @@ describe('POST insurance-simulations', () => {
           assetId,
           organizationId: 'org-a',
           ownershipGeneration: 7,
+          insurerName: 'بیمه نمونه',
+          policyNumber: 'SEED-POL-0001',
           status: 'ACTIVE',
           coverage: 'THIRD_PARTY',
           deletedAt: null,

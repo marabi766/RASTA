@@ -106,6 +106,8 @@ export type RecordedPolicy = z.infer<typeof recordedPolicySchema>;
 
 interface ComparisonPolicy {
   id: string;
+  insurerName: string;
+  policyNumber: string;
   ownershipGeneration: number;
   coverage: string;
   status: string;
@@ -115,6 +117,8 @@ interface ComparisonPolicy {
 
 const comparisonPolicySelect = {
   id: true,
+  insurerName: true,
+  policyNumber: true,
   organizationId: true,
   assetId: true,
   deletedAt: true,
@@ -136,6 +140,8 @@ function coverageChanges(
     const original = previous.get(row.id);
     if (
       original &&
+      original.insurerName === row.insurerName &&
+      original.policyNumber === row.policyNumber &&
       original.ownershipGeneration === row.ownershipGeneration &&
       original.coverage === row.coverage &&
       original.status === row.status &&
@@ -437,7 +443,7 @@ export class InsuranceService {
     reviewedOwnership: number | string,
     selection: NewSaleSelection,
     purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE',
-  ): Promise<void> {
+  ): Promise<string> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const { window } = selection;
@@ -448,8 +454,9 @@ export class InsuranceService {
       reviewedOwnership,
       purpose: typeof reviewedOwnership === 'string' ? purpose : 'RECONCILE',
       includeOverlap: false,
-      bindOwnership: false,
+      bindOwnership: true,
     });
+    if (!current.ownershipBinding) throw RastaError.notFound('Asset', assetId);
     if (
       current.window.coverage !== window.coverage ||
       current.window.validFrom !== window.validFrom ||
@@ -465,6 +472,7 @@ export class InsuranceService {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
     }
+    return current.ownershipBinding;
   }
 
   async compareQuotes(
@@ -566,7 +574,11 @@ export class InsuranceService {
                   { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
                 ],
               },
-              select: comparisonPolicySelect,
+              select: {
+                ...comparisonPolicySelect,
+                insurerName: renewalPolicyId !== undefined,
+                policyNumber: renewalPolicyId !== undefined,
+              },
             },
       },
     });
@@ -598,7 +610,12 @@ export class InsuranceService {
       renewalPolicyId === undefined
         ? undefined
         : policies.find((row) => row.id === renewalPolicyId);
-    if (renewalPolicyId !== undefined && !policy) throw RastaError.notFound('Asset', assetId);
+    if (
+      renewalPolicyId !== undefined &&
+      (!policy?.insurerName?.trim() || !policy.policyNumber?.trim())
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
     const ownershipBinding = needsBinding
       ? this.verifyOwnershipHistory(request, asset, policy)
       : undefined;
@@ -647,7 +664,7 @@ export class InsuranceService {
       reviewedOwnership?: number | string;
     },
     asset: { ownershipGeneration: number; transfers?: readonly { id: string }[] },
-    policy: Pick<ComparisonPolicy, 'id' | 'validFrom'> | undefined,
+    policy: Pick<ComparisonPolicy, 'id' | 'insurerName' | 'policyNumber' | 'validFrom'> | undefined,
   ): string {
     // Transfer history moves with the asset (ADR-012). Each change appends one
     // unique ID, even on a return at the same timestamp. Refuse a torn read.
@@ -665,8 +682,10 @@ export class InsuranceService {
           organizationId,
           getContext().userId,
           assetId,
-          // The renewal window depends on expiry alone. An amended start requires a new review.
-          policy ? [policy.id, policy.validFrom.toISOString()] : null,
+          // Expiry is checked through the window. Bind the exact source even if its ID and dates survive a correction.
+          policy
+            ? [policy.id, policy.validFrom.toISOString(), policy.insurerName, policy.policyNumber]
+            : null,
           asset.transfers.map(({ id }) => id),
           ...(pair ? [pair.sampleA.adapterId, pair.sampleB.adapterId] : []),
         ]),
@@ -835,8 +854,8 @@ export class InsuranceService {
     const checked = checks.some(Boolean);
     const selected =
       check && checked ? await this.selectedDocument(organizationId, assetId, check) : undefined;
-    // Keep evidence bound to the rows it verified. Refresh only coverage metadata
-    // after all lookups, before the final ownership check.
+    // Recheck the source identity and coverage after all evidence lookups,
+    // before the final ownership check.
     let changes: ComparisonPolicy[] = [];
     if (checked) {
       const coverage = await this.repository.client.insurancePolicy.findMany({

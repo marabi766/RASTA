@@ -33,6 +33,7 @@ const expiry = new Date('2028-03-01T00:00:00Z');
 const timeoutMs = 100;
 const window = fixtureWindow(expiry);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const sourceCorrections = [{ insurerName: 'بیمه اصلاحی' }, { policyNumber: 'SEED-POL-CORRECTED' }];
 const command = {
   assetId: 'AST-A',
   renewalPolicyId: 'INS-A',
@@ -52,6 +53,8 @@ function setup() {
     assetId: command.assetId,
     organizationId: 'ORG-A',
     ownershipGeneration: command.ownershipGeneration,
+    insurerName: 'بیمه نمونه',
+    policyNumber: 'SEED-POL-0001',
     status: 'ACTIVE',
     coverage: 'THIRD_PARTY',
     validFrom: new Date('2027-03-01T00:00:00Z'),
@@ -95,7 +98,7 @@ function setup() {
   const adapter = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
-  const status = () => runWithContext(actor, () => adapter.status(command));
+  const status = (input: unknown = command) => runWithContext(actor, () => adapter.status(input));
   return {
     issue,
     status,
@@ -377,6 +380,7 @@ describe('fixture renewal issuance', () => {
     await expect(issue({ ...command, renewalPolicyId: policy.id })).rejects.toMatchObject(conflict);
     policy.id = command.renewalPolicyId;
     asset.ownershipGeneration++;
+    asset.transfers.push({ id: 'third' });
     await expect(
       issue({ ...command, ownershipGeneration: asset.ownershipGeneration }),
     ).rejects.toMatchObject(conflict);
@@ -408,28 +412,87 @@ describe('fixture renewal issuance', () => {
     expect(simulate).not.toHaveBeenCalled();
   });
 
-  it('blocks a bound renewal when the policy start changes during the claim', async () => {
-    const { issue, insurance, policy, store, simulate, lookup, record } = setup();
-    const { assetId, renewalPolicyId, idempotencyKey } = command;
-    const { ownershipBinding } = await runWithContext(actor, () =>
-      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
-    );
-    const bound = { assetId, renewalPolicyId, idempotencyKey, ownershipBinding, selection };
-    const finish = jest.spyOn(store, 'finish');
-    const claim = store.claim.bind(store);
-    jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
-      const token = await claim(request);
-      policy.validFrom = new Date('2027-03-02T00:00:00Z');
-      return token;
-    });
-    await expect(issue(bound)).rejects.toMatchObject({ status: 404 });
-    expect(finish).toHaveBeenCalledWith(expect.anything(), expect.anything(), {
-      status: 'UNVERIFIED',
-    });
-    expect(simulate).not.toHaveBeenCalled();
-    expect(lookup).not.toHaveBeenCalled();
-    expect(record).not.toHaveBeenCalled();
-  });
+  it.each(sourceCorrections)(
+    'rejects a stale bound review before pending lookup %#',
+    async (correction) => {
+      const {
+        issue,
+        status,
+        recover,
+        insurance,
+        policy,
+        store,
+        simulate,
+        lookup,
+        record,
+        loseReply,
+      } = setup();
+      const { assetId, renewalPolicyId, idempotencyKey } = command;
+      const { ownershipBinding } = await runWithContext(actor, () =>
+        insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+      );
+      const bound = { assetId, renewalPolicyId, idempotencyKey, ownershipBinding, selection };
+      loseReply();
+      const pending = issue(bound);
+      await jest.advanceTimersByTimeAsync(timeoutMs);
+      await expect(pending).resolves.toEqual({ status: 'UNVERIFIED' });
+
+      Object.assign(policy, correction);
+      const read = jest.spyOn(store, 'read');
+      await expect(status(bound)).rejects.toMatchObject({ status: 404 });
+      await expect(issue(bound)).rejects.toMatchObject({ status: 404 });
+      expect(read).not.toHaveBeenCalled();
+      await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(sourceCorrections)(
+    'pins a generation-only attempt to its original source %#',
+    async (correction) => {
+      const { issue, status, policy, simulate, lookup, record, loseReply } = setup();
+      loseReply();
+      const pending = issue();
+      await jest.advanceTimersByTimeAsync(timeoutMs);
+      await expect(pending).resolves.toEqual({ status: 'UNVERIFIED' });
+
+      Object.assign(policy, correction);
+      const conflict = { status: 409, code: 'IDEMPOTENCY_KEY_REUSED' };
+      await expect(status()).rejects.toMatchObject(conflict);
+      await expect(issue()).rejects.toMatchObject(conflict);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ validFrom: new Date('2027-03-02T00:00:00Z') }, ...sourceCorrections])(
+    'blocks a bound renewal when the policy changes during the claim %#',
+    async (correction) => {
+      const { issue, insurance, policy, store, simulate, lookup, record } = setup();
+      const { assetId, renewalPolicyId, idempotencyKey } = command;
+      const { ownershipBinding } = await runWithContext(actor, () =>
+        insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+      );
+      const bound = { assetId, renewalPolicyId, idempotencyKey, ownershipBinding, selection };
+      const finish = jest.spyOn(store, 'finish');
+      const claim = store.claim.bind(store);
+      jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+        const token = await claim(request);
+        Object.assign(policy, correction);
+        return token;
+      });
+      await expect(issue(bound)).rejects.toMatchObject({ status: 404 });
+      expect(finish).toHaveBeenCalledWith(expect.anything(), expect.anything(), {
+        status: 'UNVERIFIED',
+      });
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+    },
+  );
 
   it('blocks a withdrawn offer between review and dispatch', async () => {
     const { issue, status, insurance, simulate, lookup } = setup();

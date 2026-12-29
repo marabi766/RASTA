@@ -662,10 +662,12 @@ describe('asynchronous local comparisons', () => {
     },
   );
 
-  it('refuses a changed ownership binding before returning a renewal', async () => {
-    findFirst
-      .mockResolvedValueOnce(asset)
-      .mockResolvedValue({ ...asset, transfers: [{ id: 'first' }, { id: 'changed' }] });
+  it.each([
+    { transfers: [{ id: 'first' }, { id: 'changed' }] },
+    { policies: [{ ...policy, insurerName: 'بیمه اصلاحی' }] },
+    { policies: [{ ...policy, policyNumber: 'SAMPLE-2' }] },
+  ])('refuses a changed ownership binding before returning a renewal %#', async (change) => {
+    findFirst.mockResolvedValueOnce(asset).mockResolvedValue({ ...asset, ...change });
     const pending = compare(
       new FixtureInsuranceComparison({ quote: delayed }),
       policy.id,
@@ -676,6 +678,18 @@ describe('asynchronous local comparisons', () => {
     await jest.advanceTimersByTimeAsync(replyMs);
     await denied;
   });
+
+  it.each([{ insurerName: ' ' }, { policyNumber: ' ' }])(
+    'rejects an incomplete renewal source before requesting offers %#',
+    async (missing) => {
+      findFirst.mockResolvedValue({ ...asset, policies: [{ ...policy, ...missing }] });
+      const quote = jest.fn();
+      await expect(
+        compare(new FixtureInsuranceComparison({ quote }), policy.id, false, true),
+      ).rejects.toMatchObject({ status: 404 });
+      expect(quote).not.toHaveBeenCalled();
+    },
+  );
 
   it('uses the latest overlap warning at disclosure', async () => {
     findFirst.mockResolvedValueOnce({ ...asset, policies: [] });
@@ -981,6 +995,21 @@ describe('GET insurance-quotes', () => {
         const rows = insurancePolicyListSchema.parse(result.body);
         expect(rows.map((row) => row.issuance?.status)).toEqual(['ISSUED', 'UNAVAILABLE']);
       });
+
+      it.each([{ insurerName: 'بیمه اصلاحی' }, { policyNumber: 'SEED-POL-CORRECTED' }])(
+        'withholds evidence if the policy identity changes during lookup %#',
+        async (correction) => {
+          findMany
+            .mockResolvedValueOnce([sample])
+            .mockResolvedValueOnce([{ ...sample, ...correction }]);
+          const result = await request(app.getHttpServer()).get(url).expect(200);
+          const [row] = insurancePolicyListSchema.parse(result.body);
+          expect(row).toMatchObject({ id: policyId, renewalEligible: false });
+          expect(row).not.toHaveProperty('issuance');
+          expect(row).not.toHaveProperty('verification');
+          expect(lookupPolicy).toHaveBeenCalledTimes(1);
+        },
+      );
 
       it('bounds a stalled source without blocking policy history', async () => {
         jest.useFakeTimers();

@@ -4,7 +4,7 @@
     "operation": "RENEWAL_SIMULATION",
     "receipt": "BOUND_V1",
     "renewalPolicyId": "INS_01J0000000000000000000000A",
-    "ownershipBinding": "80SSwDSP47YEmLaC2lMh-MGs2DThIioBYTj1LZzLsKI",
+    "ownershipBinding": "fZyD2trOKX62CNz0dAQ0XW0OdF9o-nM8gFoAIIaRqWA",
     "selection": {
       "kind": "REVIEWED",
       "sample": "sampleA",
@@ -24,11 +24,11 @@
   "original": {
     "status": "SIMULATED",
     "reference": "SIM-cafde3a6-b098-4478-9dc8-d786d01f5dfe",
-    "receiptProof": "OYbJvsj8LovxnTsw-U_a1JF_7pXLm5ajpJTY78PaWEk"
+    "receiptProof": "bc1gmahC6-zQmUOBn2wADnXcEDmiFfgJqAaJ3miPOJY"
   },
   "rotated": {
     "status": "SIMULATED",
     "reference": "SIM-cafde3a6-b098-4478-9dc8-d786d01f5dfe",
-    "receiptProof": "44XjR_mY5dOHHryvmDrcC0bmYRdquryjSqqkM_67XOg"
+    "receiptProof": "wMjCQhDbgVYTRBHlLfh_2xAOKPcyjd7crgG5jTiBhhY"
   }
 }
