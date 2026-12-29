@@ -437,6 +437,34 @@ test('delayed payment recovers and repeated status checks verify one reconciled 
 const returnToPayment = 'بازگشت به همین پرداخت';
 const settled = 'تسویه‌شده';
 
+// A closed case is not proof of a reversal. Only a separate read of this wallet's
+// payment may supply the posting. The transaction and reversal controls stay in the wallet.
+async function expectCasePosting(page: Page, portal: Portal, mark: number): Promise<void> {
+  const journal = page.locator('dd').filter({ hasText: reversalPosted });
+  await expect(journal).toHaveCount(1);
+  await expect(journal).toBeVisible();
+  const instant = journal.locator('time');
+  await expect(instant).toHaveAttribute('datetime', refundJournalPostedAt);
+  await expect(instant).toHaveText(formatJalaliDateTime(refundJournalPostedAt));
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath, creditPath]);
+  const html = await page.content();
+  assertPrivate(html);
+  for (const forbidden of [
+    completed,
+    posted,
+    originalCredit,
+    creditId,
+    openReversal,
+    'بستن جزئیات سند برگشت',
+    'زمان ثبت سند برگشت',
+    'id="payment-reversal"',
+  ]) {
+    expect(html.includes(forbidden)).toBe(false);
+  }
+  expect(completionTime.test(html)).toBe(false);
+  await expect(page.locator('input[name=ticket]')).toHaveCount(0);
+}
+
 async function openRefundCase(page: Page, portal: Portal): Promise<string> {
   await portal.signIn('admin');
   await page.goto(portal.origin + queue);
@@ -458,14 +486,25 @@ async function openRefundCase(page: Page, portal: Portal): Promise<string> {
   await expect(page.locator('input[name=ticket]')).toHaveCount(0);
   assertNoCreditEvidence(await page.content());
 
-  portal.pinPayment('refunded');
+  const missingRead = portal.paymentReads.length;
+  portal.pinPayment('refundedWithoutJournal');
   await page.getByRole('button', { name: 'به‌روزرسانی وضعیت پرونده' }).click();
   await expect(page.getByText('بسته شدن پرونده به معنی تأیید تسویه نیست.')).toBeVisible();
+  await expect(
+    page.getByText('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.'),
+  ).toBeVisible();
   expect(portal.reads.slice(mark)).toEqual([detailPath, detailPath]);
+  expect(portal.paymentReads.slice(missingRead)).toEqual([walletPath, paymentPath, creditPath]);
   assertNoCreditEvidence(await page.content());
+
+  const freshRead = portal.paymentReads.length;
+  portal.pinPayment('refunded');
+  await page.getByRole('button', { name: 'به‌روزرسانی وضعیت پرداخت', exact: true }).click();
+  await expectCasePosting(page, portal, freshRead);
+  expect(new URL(page.url()).searchParams.get('refundCase')).toBe(refundCase);
   await page.getByRole('link', { name: 'بازگشت به کیف پول', exact: true }).click();
   await expectConfirmedRefund(page);
-  expect(portal.reads.slice(mark)).toEqual([detailPath, detailPath, detailPath]);
+  expect(portal.reads.slice(mark)).toEqual([detailPath, detailPath, detailPath, detailPath]);
   return refundCase;
 }
 
@@ -585,10 +624,11 @@ test('refund case returns through the posted credit and rechecks the same revers
   await page.reload();
   await expectConfirmedRefund(page);
   await expectReversal(page);
+  const freshRead = portal.paymentReads.length;
   await page.getByRole('link', { name: 'بازگشت به پروندهٔ بازپرداخت', exact: true }).click();
   await expect(page.getByText('بسته شدن پرونده به معنی تأیید تسویه نیست.')).toBeVisible();
   expect(new URL(page.url()).searchParams.get('refundCase') === refundCase).toBe(true);
-  assertNoCreditEvidence(await page.content());
+  await expectCasePosting(page, portal, freshRead);
   await page.getByRole('link', { name: 'بازگشت به کیف پول', exact: true }).click();
   await expectConfirmedRefund(page);
   await expectOriginalCreditLink(page, { refundCase });
