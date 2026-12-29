@@ -538,11 +538,30 @@ test('enabling RFQ exports a new selection on the existing procurement bundle', 
   assert.deepEqual(await provinceBundlePlan(active), preview.target);
 });
 
-test('adding rewards to parts and rolling back keeps the economic database in place', async (t) => {
-  const { partsOnly: current, partsWithRewards: enabled } = activation;
+test('adding rewards to parts and rolling back keeps the economic database in place', (t) =>
+  checkPartsActivation(t, 'rewards', activation.partsWithRewards));
+
+test('adding insurance to parts and rolling back toggles the notification asset lookup in place', (t) =>
+  checkPartsActivation(t, 'insurance', activation.partsWithInsurance));
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {'rewards' | 'insurance'} added
+ * @param {typeof base} enabled
+ */
+async function checkPartsActivation(t, added, enabled) {
+  const current = activation.partsOnly;
+  assert.deepEqual(current.modules, ['parts']);
+  assert.deepEqual(enabled.modules, ['parts', added].sort());
   const original = fixture(t, current, retained);
   const before = await prepareBundle(original.env);
   assert.ok(!('error' in before));
+  assert.ok(!('notificationAssetSetting' in before.plan));
+  const activated = {
+    ...before.plan,
+    modules: enabled.modules,
+    ...(added === 'insurance' ? { notificationAssetSetting: 'ASSET_SERVICE_URL' } : {}),
+  };
   const proposal = JSON.stringify({
     ...example,
     source: before.digest,
@@ -553,9 +572,10 @@ test('adding rewards to parts and rolling back keeps the economic database in pl
   const profile = offline([script], proposal, { ...original.env, ...forwardMode });
   assert.equal(profile, JSON.stringify(enabled) + '\n');
   const reverse = offline([script], proposal, { ...original.env, ...exportMode });
+  const activeDigest = profileDigest(enabled);
   assert.equal(
     reverse,
-    JSON.stringify({ ...example, source: profileDigest(enabled), modules: current.modules }) + '\n',
+    JSON.stringify({ ...example, source: activeDigest, modules: current.modules }) + '\n',
   );
   const evidence = offline([script], proposal, { ...original.env, ...evidenceMode });
   assert.deepEqual(await verifyChangeEvidence(evidence, original.env), { error: mismatch });
@@ -567,16 +587,11 @@ test('adding rewards to parts and rolling back keeps the economic database in pl
     invalidBackup,
   );
   const active = { ...fixture(t, enabled, retained).env, ...selection };
+  assert.deepEqual(await provinceBundlePlan(active), activated);
   assert.deepEqual(await verifyChangeEvidence(evidence, active), { kind: 'active-profile-match' });
-  for (const { change, env, enable, disable, modules } of [
-    {
-      change: proposal,
-      env: original.env,
-      enable: ['rewards'],
-      disable: [],
-      modules: enabled.modules,
-    },
-    { change: reverse, env: active, enable: [], disable: ['rewards'], modules: current.modules },
+  for (const { change, env, enable, disable, target } of [
+    { change: proposal, env: original.env, enable: [added], disable: [], target: activated },
+    { change: reverse, env: active, enable: [], disable: [added], target: before.plan },
   ]) {
     const preview = await checkProvinceChange(change, env);
     assert.ok(!('error' in preview));
@@ -584,7 +599,7 @@ test('adding rewards to parts and rolling back keeps the economic database in pl
     assert.deepEqual(preview.disable, disable);
     assert.deepEqual(preview.start, []);
     assert.deepEqual(preview.retireCandidates, []);
-    assert.deepEqual(preview.target, { ...before.plan, modules });
+    assert.deepEqual(preview.target, target);
     assert.deepEqual(preview.databases, { retained, newlyRequired: [], retiring: [] });
     assert.deepEqual(preview.operatorActions, [
       { action: 'protect-in-place', databases: retained, onRollback: 'reuse-compatible-live-data' },
@@ -592,17 +607,48 @@ test('adding rewards to parts and rolling back keeps the economic database in pl
     assert.equal(preview.rollbackBackup, 'verified');
   }
 
-  const previous = offline([script], reverse, {
+  const rollback = {
     ...active,
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
-  });
+  };
+  // Matching modules alone cannot authorize either export or verify activation.
+  const foreign = { provinceId: 'other-test-deployment' };
+  const foreignSource = JSON.stringify({ ...current, ...foreign });
+  const foreignTarget = JSON.stringify({ ...enabled, ...foreign });
+  offline(
+    [script],
+    proposal,
+    { ...original.env, ...forwardMode, RASTA_PROVINCE_PROFILE: foreignSource },
+    1,
+    staleProposal,
+  );
+  offline(
+    [script],
+    reverse,
+    { ...rollback, RASTA_PROVINCE_PROFILE: foreignTarget },
+    1,
+    staleProposal,
+  );
+  const neighbor = { RASTA_PROVINCE_PROFILE: foreignTarget };
+  assert.deepEqual(await verifyChangeEvidence(evidence, neighbor), { error: mismatch });
+
+  const previous = offline([script], reverse, rollback);
   assert.equal(previous, JSON.stringify(current) + '\n');
   const restored = { RASTA_PROVINCE_PROFILE: previous };
   assert.deepEqual(await provinceBundlePlan(restored), before.plan);
   assert.deepEqual(await verifyChangeEvidence(evidence, restored), { error: mismatch });
-});
+
+  // Both exports must bind to their own gateway bundle, even with identical service sets.
+  const launch = offlineLauncher(original.root);
+  launch(profile, activeDigest, 'api-gateway', null);
+  launch(foreignTarget, activeDigest, 'api-gateway', null, 'mismatch');
+  launch(previous, activeDigest, 'api-gateway', null, 'mismatch');
+  launch(previous, before.digest, 'api-gateway', null);
+  launch(foreignSource, before.digest, 'api-gateway', null, 'mismatch');
+  launch(profile, before.digest, 'api-gateway', null, 'mismatch');
+}
 
 test('forward export rejects stale or invalid proposals without emitting a profile', (t) => {
   const { env } = fixture(t);
