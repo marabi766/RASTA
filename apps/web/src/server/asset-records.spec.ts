@@ -30,6 +30,7 @@ import {
   validityWindowOf,
   type InsurancePolicySummary,
 } from './asset-records';
+import { signPayload } from './signed-payload';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
 import { localDateFromIso } from './drivers';
@@ -1823,6 +1824,91 @@ describe('reading', () => {
             return state.policyLookup;
           }
 
+          it('links a recovered signed renewal during a quote outage while blocking a new confirmation', async () => {
+            const pending = await renewalConfirmation();
+            const next = await renewalConfirmation();
+            const confirmation = String(pending.get(SUBMISSION_FIELD));
+            const policies = answering([renewal]);
+            const outage = answering({}, 503);
+            const posts: { key: string | null; body: unknown }[] = [];
+            const result = await withFetch(
+              async (url, init) => {
+                if (String(url) === endpoint + '/insurance-policies')
+                  return policies.impl(url, init);
+                if (init?.method === 'GET')
+                  return (posts.length ? outage : answering(boundRenewal)).impl(url, init);
+                const headers = new Headers(init?.headers);
+                posts.push({
+                  key: headers.get('Idempotency-Key'),
+                  body: JSON.parse(String(init?.body)),
+                });
+                if (posts.length === 1) return answering({}, 504).impl(url, init);
+                return answering(
+                  boundReceipt(headers, 'sampleB', {
+                    validFrom: renewing.window.validFrom,
+                    validTo: renewing.window.validTo,
+                    renewalPolicyId: renewal.id,
+                    ownershipBinding: binding,
+                  }),
+                ).impl(url, init);
+              },
+              async () => {
+                expect(await submit(pending, ASSET, renewal.id)).toEqual({
+                  kind: 'RETRY',
+                  confirmation,
+                });
+                expect(await submit(next, ASSET, renewal.id)).toEqual({
+                  kind: 'RETRY',
+                  confirmation: next.get(SUBMISSION_FIELD),
+                  retryConfirmation: true,
+                });
+                pending.delete(SUBMISSION_FIELD);
+                pending.set(RENEWAL_STATUS_FIELD, confirmation);
+                return submit(pending, ASSET, renewal.id);
+              },
+            );
+            expect(result).toEqual({
+              kind: 'SIMULATED',
+              policyLookup: expect.any(String),
+              sample: 'sampleB',
+              window: renewing.window,
+              offer: selected,
+            });
+            expect(policies.urls).toHaveLength(3);
+            expect(outage.urls).toHaveLength(1);
+            const key = posts[0]?.key;
+            expect(key).toMatch(/^[a-f0-9-]{36}$/);
+            expect(posts).toMatchObject([
+              { key, body: { operation: 'RENEWAL_SIMULATION' } },
+              {
+                key,
+                body: {
+                  operation: 'RENEWAL_STATUS',
+                  renewalPolicyId: renewal.id,
+                  ownershipBinding: binding,
+                },
+              },
+            ]);
+            if (result.kind !== 'SIMULATED') throw new Error('Missing receipt');
+            const records = answering([renewal, { ...candidate, ...renewing.window }]);
+            await withFetch(records.impl, async () => {
+              const { policyLookup } = result;
+              expect(await submitReceiptPolicies(ASSET, otherPolicy, policyLookup, csrf())).toEqual(
+                {
+                  kind: 'UNAVAILABLE',
+                },
+              );
+              expect(records.urls).toHaveLength(0);
+              expect(
+                await submitReceiptPolicies(ASSET, renewal.id, policyLookup, csrf()),
+              ).toMatchObject({
+                kind: 'POLICIES',
+                policies: [{ policyNumber: candidate.policyNumber, period: { kind: 'EXACT' } }],
+              });
+            });
+            expect(records.urls).toEqual([endpoint + '/insurance-policies']);
+          });
+
           it.each([null, renewal.id])(
             'uses one fresh authenticated GET to find every independent record for %s',
             async (source) => {
@@ -2488,6 +2574,23 @@ describe('reading', () => {
           return Object.assign(form, { recoveryReference: result.recoveryReference });
         }
 
+        // Older signed confirmations carried a terms digest without an encrypted snapshot.
+        async function digestOnlyRenewalConfirmation(): Promise<FormData> {
+          const form = await renewalConfirmation();
+          const [body] = String(form.get(SUBMISSION_FIELD)).split('.');
+          const { renewalReference, exp, ...command }: Record<string, unknown> = JSON.parse(
+            Buffer.from(body!, 'base64url').toString(),
+          );
+          expect(renewalReference).toBe(form.recoveryReference);
+          if (typeof exp !== 'number') throw new Error('Missing confirmation expiry');
+          const ttl = exp - Math.floor(Date.now() / 1000);
+          form.set(
+            SUBMISSION_FIELD,
+            signPayload(manager, 'insurance-fixture-simulation', command, ttl),
+          );
+          return form;
+        }
+
         it.each([
           [null, NEW_SALE_STATUS_FIELD],
           [renewal.id, RENEWAL_STATUS_FIELD],
@@ -2639,9 +2742,9 @@ describe('reading', () => {
           ],
           ['missing binding', renewal.id, boundRenewal, renewing, RENEWAL_STATUS_FIELD],
         ] as const)(
-          'keeps a lost reply unresolved after %s without another POST',
+          'keeps a digest-only confirmation unresolved after %s without another POST',
           async (_reason, policy, initial, changed, statusField) => {
-            const form = await (policy ? renewalConfirmation() : confirmationForm());
+            const form = await (policy ? digestOnlyRenewalConfirmation() : confirmationForm());
             const confirmation = String(form.get(SUBMISSION_FIELD));
             const methods: (string | undefined)[] = [];
             let interrupted = false;
@@ -3007,6 +3110,41 @@ describe('reading', () => {
         it('checks a lost renewal reply with the original key and amounts after repricing', () =>
           checkLostRenewal(false));
 
+        it('recovers the signed renewal after repricing only for matching ownership, policy and amounts', () =>
+          checkLostRenewal(false, true));
+
+        it('withholds signed renewal status when the active policy or its ownership check denies access', async () => {
+          const form = await renewalConfirmation();
+          const confirmation = String(form.get(SUBMISSION_FIELD));
+          form.set(RENEWAL_STATUS_FIELD, confirmation);
+          form.delete(SUBMISSION_FIELD);
+          const status = () => submit(form, ASSET, renewal.id);
+          const transferred = answering([{ ...renewal, renewalEligible: false }]);
+          expect(await withFetch(transferred.impl, status)).toMatchObject({ kind: 'UNAVAILABLE' });
+          expect(transferred.urls).toEqual([endpoint + '/insurance-policies']);
+
+          for (const [body, expected] of [
+            [{}, { kind: 'RETRY', confirmation }],
+            [{ code: 'NOT_FOUND', message: 'Asset not found' }, { kind: 'UNAVAILABLE' }],
+          ] as const) {
+            const policies = answering([renewal]);
+            const refused = answering(body, 404);
+            const result = await withFetch(async (url, init) => {
+              if (String(url) === endpoint + '/insurance-policies') return policies.impl(url, init);
+              expect(init?.method).toBe('POST');
+              expect(JSON.parse(String(init?.body))).toMatchObject({
+                operation: 'RENEWAL_STATUS',
+                renewalPolicyId: renewal.id,
+                ownershipBinding: binding,
+              });
+              return refused.impl(url, init);
+            }, status);
+            expect(result).toEqual(expected);
+            expect(policies.urls).toEqual([endpoint + '/insurance-policies']);
+            expect(refused.urls).toEqual([endpoint + '/insurance-simulations']);
+          }
+        });
+
         it('rejects transferred or mismatched ownership before recovering a lost renewal after expiry by status only', () =>
           checkLostRenewal(true));
 
@@ -3100,7 +3238,9 @@ describe('reading', () => {
         it.each(['policies', 'quotes'])(
           'keeps renewal status lookup-only across %s outages',
           async (stage) => {
-            const form = await renewalConfirmation();
+            const form = await (stage === 'quotes'
+              ? digestOnlyRenewalConfirmation()
+              : renewalConfirmation());
             const confirmation = String(form.get(SUBMISSION_FIELD));
             const retry = { kind: 'RETRY', confirmation };
             const methods: (string | undefined)[] = [];
