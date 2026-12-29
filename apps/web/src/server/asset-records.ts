@@ -755,17 +755,28 @@ const reviewBaseline = claimBaselineSchema.extend({
   version: z.string().regex(/^[\w-]{43}$/),
 });
 
-export interface ClaimReviewFormData {
-  status: z.infer<typeof reviewBaseline>['status'];
+export type ClaimReviewFormData = {
   version: string;
   submissionId: string;
   csrfToken: string;
   baseline: string;
   refreshHref: string;
-}
+} & ({ status: 'SUBMITTED' } | { status: 'UNDER_REVIEW'; description: string | null });
 
-// Keep the full filing on the server. A partial response can still support the
-// read-only evidence view, but it cannot authorize a transition.
+const CLAIM_DESCRIPTION_MIN = 10;
+const CLAIM_DESCRIPTION_MAX = 2000;
+
+// The owner returns trimmed plain text. Reject malformed or invisible evidence
+// without rewriting the words covered by the review digest and write receipt.
+const reviewDescription = z
+  .string()
+  .min(CLAIM_DESCRIPTION_MIN)
+  .max(CLAIM_DESCRIPTION_MAX)
+  .refine((text) => text === text.trim() && !BIDI_CONTROL.test(text))
+  .refine((text) => /[^\s\p{M}\p{Cf}]/u.test(text) && !/(?![\t\r\n])[\p{Cc}\p{Cs}]/u.test(text));
+
+// Only the narrative of a decision-ready claim may leave these server-side facts.
+// A partial response can still support the read-only evidence view.
 const reviewFacts = z.object({
   canDecide: z.boolean().optional(),
   documentSetVersion: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
@@ -785,7 +796,7 @@ const reviewFacts = z.object({
   createdAt: claimInstant,
   submittedBy: z.string().min(1),
   claimNumber: z.string().nullable(),
-  description: z.string(),
+  description: reviewDescription,
   claimedAmountMinor: amountMinorSchema.nullable(),
   approvedAmountMinor: z.null(),
   decidedAt: z.null(),
@@ -911,7 +922,12 @@ export async function fetchInsuranceClaims(
     if (row?.evidence?.kind === 'OK') {
       const { status, version } = target;
       row.reviewForm = {
-        status,
+        ...(status === 'UNDER_REVIEW'
+          ? {
+              status,
+              description: row.evidence.data.removed === 0 ? target.facts.description : null,
+            }
+          : { status }),
         version,
         submissionId: reviewSubmissionId,
         csrfToken: session.csrfToken,
@@ -2635,7 +2651,7 @@ const claimFiling = z.object({
       (iso) => Date.parse(iso) <= Date.now(),
       formMessage('زمان حادثه نمی‌تواند در آینده باشد.'),
     ),
-  description: documentNumber('شرح حادثه', 10, 2000),
+  description: documentNumber('شرح حادثه', CLAIM_DESCRIPTION_MIN, CLAIM_DESCRIPTION_MAX),
   claimNumber: z
     .string()
     .trim()
