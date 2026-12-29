@@ -9,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
+  EXPANDED_PARTICIPATION_LIMIT,
   ISSUANCE_OUTCOME_LIMIT,
   PURCHASE_DETAIL_LIMIT,
   PURCHASE_EVALUATION_LIMIT,
@@ -21,6 +22,7 @@ import {
   type PurchaseGroup,
   type ReversalReview,
   RECENT_GRANT_LIMIT,
+  RECENT_PARTICIPATION_LIMIT,
   comparisonRange,
   fetchMyIssuance,
   fetchMyParticipation,
@@ -948,9 +950,13 @@ function IssuanceDetails({
 
 function ParticipationDetails({
   result,
+  expanded,
+  toggleHref,
   retryHref,
 }: {
   result: Awaited<ReturnType<typeof fetchMyParticipation>>;
+  expanded: boolean;
+  toggleHref: string;
   retryHref: string;
 }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
@@ -1086,6 +1092,14 @@ function ParticipationDetails({
       <h3 id="recent-activities" className="mt-5 font-semibold">
         فعالیت‌های اخیر من
       </h3>
+      {totalFacts > RECENT_PARTICIPATION_LIMIT && (
+        <div className="my-2">
+          <ButtonLink href={toggleHref} tone="quiet">
+            نمایش تا {points(expanded ? RECENT_PARTICIPATION_LIMIT : EXPANDED_PARTICIPATION_LIMIT)}{' '}
+            فعالیت اخیر
+          </ButtonLink>
+        </div>
+      )}
       {recentFacts.length === 0 ? (
         <EmptyState
           title={
@@ -1099,6 +1113,9 @@ function ParticipationDetails({
           {recentFacts.length < totalFacts && (
             <p className="text-sm text-content-muted">
               نمایش {points(recentFacts.length)} فعالیت اخیر از {points(totalFacts)} فعالیت این بازه
+              {expanded && totalFacts > EXPANDED_PARTICIPATION_LIMIT && (
+                <>. حداکثر {points(EXPANDED_PARTICIPATION_LIMIT)} فعالیت اخیر قابل نمایش است.</>
+              )}
             </p>
           )}
           {renderHistory(recentFacts)}
@@ -1199,6 +1216,10 @@ export default async function RewardsPage({
       ? Number(params.limit)
       : undefined;
   const expanded = pageLimit !== undefined;
+  const participationLimit =
+    params.participationLimit === String(EXPANDED_PARTICIPATION_LIMIT)
+      ? EXPANDED_PARTICIPATION_LIMIT
+      : undefined;
   const detail = params.detail !== undefined;
   const purchaseReturn =
     typeof params.purchaseReturn === 'string' ? params.purchaseReturn : undefined;
@@ -1249,7 +1270,7 @@ export default async function RewardsPage({
           params.pair,
           params.reviewRef,
         ),
-        fetchMyParticipation(session),
+        fetchMyParticipation(session, participationLimit),
         fetchMyRecognition(session),
         fetchMyIssuance(session, params.issuancePage, params.issuance),
       ]);
@@ -1383,6 +1404,7 @@ export default async function RewardsPage({
   const backHref = returnHref ?? historyHref(expanded, returnCursor);
   const detailToken = typeof params.detail === 'string' ? params.detail : undefined;
   const grantFilter = detailToken && isGrantFilter(params.grants) ? params.grants : undefined;
+  const participationHistory = historyParams(expanded, returnCursor, detailToken, grantFilter);
   // Only resume a verified issuance page. Vary the query on fragment links so
   // another 503 can be retried without just scrolling back to the error.
   const retryIssuance =
@@ -1691,9 +1713,16 @@ export default async function RewardsPage({
             >
               <ParticipationDetails
                 result={participation}
+                expanded={participationLimit !== undefined}
+                toggleHref={pageHref(session, '/rewards#recent-activities', {
+                  ...participationHistory,
+                  participationLimit: participationLimit
+                    ? undefined
+                    : String(EXPANDED_PARTICIPATION_LIMIT),
+                })}
                 retryHref={pageHref(session, '/rewards', {
-                  ...historyParams(expanded, returnCursor),
-                  review: undefined,
+                  ...participationHistory,
+                  participationLimit: participationLimit?.toString(),
                 })}
               />
             </Section>

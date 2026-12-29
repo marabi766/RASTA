@@ -52,6 +52,7 @@ const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
 const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
 const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
 const expandedUrl = rewardsUrl + '?limit=100';
+const expandedParticipationUrl = rewardsUrl + '/participation?limit=100';
 const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
 const expandedPurchasesUrl =
   expandedUrl + '&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
@@ -218,7 +219,8 @@ function answer(
       if (recognition instanceof Error) throw recognition;
       return Response.json(recognition, { status: recognitionStatus });
     }
-    if (String(url) !== rewardsUrl + '/participation') throw new Error('unexpected gateway path');
+    if (String(url) !== rewardsUrl + '/participation' && String(url) !== expandedParticipationUrl)
+      throw new Error('unexpected gateway path');
     if (participation instanceof Error) throw participation;
     return Response.json(participation, { status: participationStatus });
   });
@@ -301,6 +303,7 @@ it.each([
     expect(session).not.toHaveBeenCalled();
     expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyParticipation(member(), 100)).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyRecognition(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(await readers.fetchMyIssuance(member())).toBeNull();
     expect(request).not.toHaveBeenCalled();
@@ -339,6 +342,7 @@ it.each([
   async (session) => {
     jest.mocked(currentSession).mockResolvedValue(session);
     await expect(render()).rejects.toThrow('not found');
+    expect(await fetchMyParticipation(session, 100)).toEqual({ kind: 'FORBIDDEN' });
     expect(gateway).not.toHaveBeenCalled();
   },
 );
@@ -6046,14 +6050,18 @@ it('separates the rolling score, window and weighted contributions from the rewa
   expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
 });
 
+function activityRows(html: string): string[] {
+  const list = html.split('aria-labelledby="recent-activities"')[1]?.split('</ol>')[0];
+  return list?.match(/<li\b.*?<\/li>/gs) ?? [];
+}
+
 it('shows dated, capped and counted activities while keeping the full score for partial history', async () => {
   answer({ balance, rewards: [] }, 200, scored);
   const html = await render();
   expect(html).toContain('>۲۹</dd>');
   expect(html).toContain('نمایش ۲ فعالیت اخیر از ۷ فعالیت این بازه');
   expect(html).toContain('فعالیت‌های اخیر من');
-  const list = html.split('aria-labelledby="recent-activities"')[1]?.split('</ol>')[0];
-  const rows = list?.match(/<li\b.*?<\/li>/g);
+  const rows = activityRows(html);
   expect(rows).toHaveLength(2);
   expect(rows?.[0]).toContain('ثبت کارکرد');
   expect(rows?.[0]).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
@@ -6343,7 +6351,7 @@ async function clickRetry(path: string, failure: string, recover: () => void): P
   }
 }
 
-describe('participation retry after a 503', () => {
+describe('participation history', () => {
   const cursor = rewardId(2);
   const filters = { history: 'purchases', limit: '100', ...grantDates, cursor };
   const statement = {
@@ -6356,6 +6364,126 @@ describe('participation retry after a 503', () => {
     },
     rewards: [{ ...purchaseGrant, grantedAt: '2026-02-28T20:30:00.000Z' }],
   };
+  // The first maintenance activity is just outside the default list. All 100
+  // usage events in this sample exceed the scoring cap, including the 101st row.
+  const facts = Array.from({ length: 101 }, (_, index) => ({
+    ...(index === 25 ? countedFact : cappedFact),
+    occurredAt: index < 25 ? asOf : countedFact.occurredAt,
+    sourceReference: `private-${index}`,
+    creditMinor: '990002',
+  }));
+  const history = { ...scored, breakdown: [{ ...capped, facts: 102 }, uncapped] };
+
+  function participationLink(html: string, label: string): URL {
+    const link = Array.from(html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)).find(
+      ([, , text]) => text === label,
+    );
+    if (!link?.[1]) throw new Error(`Missing participation link: ${label}`);
+    return new URL(link[1].replaceAll('&amp;', '&'), 'http://portal.test');
+  }
+
+  it('opens the 26th activity and reports the 100-row bound without expanding grants', async () => {
+    const grants = { balance, rewards: [grant] };
+    answer(grants, 200, { ...history, recentFacts: facts.slice(0, 25) });
+    const first = await render();
+    expect(first).toContain('نمایش ۲۵ فعالیت اخیر از ۱۰۵ فعالیت این بازه');
+    expect(activityRows(first)).toHaveLength(25);
+    const more = participationLink(first, 'نمایش تا ۱۰۰ فعالیت اخیر');
+    expect(more.hash).toBe('#recent-activities');
+    expect(Object.fromEntries(more.searchParams)).toEqual({
+      ctx: pageContext(member()),
+      participationLimit: '100',
+    });
+
+    gateway.mockClear();
+    answer(grants, 200, { ...history, recentFacts: facts.slice(0, 100) });
+    const expanded = await render(Object.fromEntries(more.searchParams));
+    const rows = activityRows(expanded);
+    expect(rows).toHaveLength(100);
+    expect(rows[25]).toContain(countedFact.occurredAt);
+    expect(rows[25]).toContain('اثر بر شاخص <strong>۵</strong>');
+    expect(activityDetails(expanded, 'تکمیل تعمیر و نگهداری')).toContain(
+      'نمایش ۱ مورد از ۳ فعالیت',
+    );
+    expect(expanded).toContain('نمایش ۱۰۰ فعالیت اخیر از ۱۰۵ فعالیت این بازه');
+    expect(expanded).toContain('حداکثر ۱۰۰ فعالیت اخیر');
+    expect(expanded).toContain('>۲۹</dd>');
+    expect(expanded).not.toMatch(/نمایش تا ۱۰۰ فعالیت اخیر|private-|USR-A|ORG-A/);
+    const less = participationLink(expanded, 'نمایش تا ۲۵ فعالیت اخیر');
+    expect(less.pathname + less.search + less.hash).toBe('/rewards#recent-activities');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      rewardsUrl,
+      expandedParticipationUrl,
+      rewardsUrl + '/recognition',
+    ]);
+    const request = gateway.mock.calls.find(
+      ([url]) => String(url) === expandedParticipationUrl,
+    )?.[1];
+    expect(request).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    const headers = new Headers(request?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+  });
+
+  it('retries the expanded read after a 503 with the same filtered grant page', async () => {
+    const initial = { ctx: pageContext(member()), ...filters };
+    answer(statement, 200, { ...history, recentFacts: facts.slice(0, 25) });
+    const more = participationLink(await render(initial), 'نمایش تا ۱۰۰ فعالیت اخیر');
+    const query = { ...initial, participationLimit: '100' };
+    expect(Object.fromEntries(more.searchParams)).toEqual(query);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(rewardsUrl + '/participation');
+    gateway.mockClear();
+    answer(statement, 200, { message: 'private-error' }, 503);
+    const failed = await render({ ...query, ignored: 'private-input' });
+    expect(failed).toContain('دریافت شاخص مشارکت ممکن نشد');
+    expect(failed).toContain('۱٬۲۰۰ امتیاز');
+    expect(failed).not.toMatch(/private-|مجموع مشارکت|اثر بر شاخص/);
+    const retry = participationLink(failed, 'تلاش دوباره');
+    expect(retry.pathname + retry.hash).toBe('/rewards');
+    expect(Object.fromEntries(retry.searchParams)).toEqual(query);
+
+    answer(statement, 200, { ...history, recentFacts: facts.slice(0, 26) });
+    const recovered = await render(Object.fromEntries(retry.searchParams));
+    expect(recovered).toContain('نمایش ۲۶ فعالیت اخیر از ۱۰۵ فعالیت این بازه');
+    expect(recovered).toContain('۱٬۲۰۰ امتیاز');
+    expect(recovered).not.toMatch(/دریافت شاخص مشارکت ممکن نشد|private-/);
+    const less = participationLink(recovered, 'نمایش تا ۲۵ فعالیت اخیر');
+    expect(Object.fromEntries(less.searchParams)).toEqual(initial);
+    const calls = gateway.mock.calls.map(([url]) => String(url));
+    const page =
+      expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + cursor;
+    expect(calls.filter((url) => url === page)).toHaveLength(2);
+    expect(calls.filter((url) => url === expandedParticipationUrl)).toHaveLength(2);
+  });
+
+  it.each([
+    { recentFacts: facts },
+    { organizationId: 'ORG-B' },
+    { userId: 'USR-B' },
+    { recentFacts: [...facts.slice(0, 25), { ...facts[25], organizationId: 'ORG-B' }] },
+    { recentFacts: [...facts.slice(0, 25), { ...facts[25], effect: 0 }] },
+  ])('rejects invalid expanded participation without hiding grants (case %#)', async (patch) => {
+    answer({ balance, rewards: [grant] }, 200, {
+      ...history,
+      recentFacts: facts.slice(0, 26),
+      ...patch,
+    });
+    const html = await render({ ctx: pageContext(member()), participationLimit: '100' });
+    expect(html).toContain('دریافت شاخص مشارکت ممکن نشد');
+    expect(html).toContain('۱۵ امتیاز');
+    expect(html).not.toMatch(/private-|مجموع مشارکت|اثر بر شاخص/);
+  });
+
+  it.each([
+    { participationLimit: '101' },
+    { participationLimit: ['100', '100'] },
+    { ctx: 'wrong-organization', participationLimit: '100' },
+  ])('only expands a single supported limit in the current context (case %#)', async (query) => {
+    answer({ balance, rewards: [] }, 200, scored);
+    const html = await render({ ctx: pageContext(member()), ...query });
+    expect(html).not.toContain('نمایش تا ۱۰۰ فعالیت اخیر');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(rewardsUrl + '/participation');
+  });
 
   it('discards unrelated input and links directly to the filtered statement', async () => {
     const ctx = pageContext(member());
