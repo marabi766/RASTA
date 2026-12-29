@@ -45,7 +45,12 @@ import { setAsideOnOpen } from '@/lib/set-aside-link';
 import { ownText, ownValue } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
-import { saveSortedChoice, takeSortedChoice, type SortChoice } from './offer-sort-choice';
+import {
+  reviewedOffer,
+  saveSortedChoice,
+  takeSortedChoice,
+  type SortChoice,
+} from './offer-sort-choice';
 import {
   maximumQuantity,
   hasPermittedQuantity,
@@ -91,23 +96,6 @@ function sortedPage(scope: string, sort: string, count: string | null): string {
   return fingerprintOf(JSON.stringify([scope, sort, count]));
 }
 
-function reviewedOffer(page: string, offer: Offer): string {
-  return fingerprintOf(
-    JSON.stringify([
-      page,
-      offer.id,
-      offer.productId,
-      offer.supplierOrganizationId,
-      offer.version,
-      offer.unitPriceMinor,
-      offer.currency,
-      offer.minimumQuantity,
-      offer.availableQuantity,
-      offer.leadTimeDays,
-    ]),
-  );
-}
-
 const ActiveCheckout = createContext<(Checkout & { scope?: string }) | null>(null);
 const RegisterCheckout = createContext<((checkout: Checkout | null) => void) | null>(null);
 
@@ -115,34 +103,42 @@ export function OfferSelection({
   children,
   scope,
   sort,
+  catalogue,
 }: {
   children: ReactNode;
   scope?: string;
   sort?: string;
+  catalogue?: { expectedChoice: SortChoice | null; quantity?: string };
 }): React.JSX.Element {
   const [checkout, register] = useState<Checkout | null>(null);
-  const saved = useRef<SortChoice | null | undefined>(undefined);
+  const arrival = useRef<{ saved: SortChoice | null } | null | undefined>(undefined);
   useLayoutEffect(() => {
     // Consume on arrival, including on an unavailable page. The checkout
     // registers only after checking for an unresolved order.
-    if (saved.current === undefined) saved.current = takeSortedChoice();
-    if (!saved.current || !checkout) return;
-    const { page, terms } = saved.current;
-    saved.current = null;
-    if (
-      !scope ||
-      !sort ||
-      !checkout.restore ||
-      checkout.selected ||
-      page !== sortedPage(scope, sort, checkout.count)
-    )
+    if (arrival.current === undefined) arrival.current = { saved: takeSortedChoice() };
+    if (!arrival.current || !checkout) return;
+    const { saved } = arrival.current;
+    arrival.current = null;
+    if (!scope || !checkout.restore || checkout.selected) return;
+    if (catalogue) {
+      if (
+        !saved ||
+        !catalogue.expectedChoice ||
+        saved.page !== catalogue.expectedChoice.page ||
+        saved.terms !== catalogue.expectedChoice.terms ||
+        checkout.quantity !== (catalogue.quantity ?? '')
+      )
+        return checkout.restore(undefined);
+    } else if (!saved || !sort || saved.page !== sortedPage(scope, sort, checkout.count)) {
       return;
+    }
+    const { page, terms } = saved;
     const match = Array.from(checkout.choices.values()).find(
       ({ offer, total }) =>
         (checkout.quantity === '' || total !== null) && reviewedOffer(page, offer) === terms,
     );
     checkout.restore(match?.offer.id);
-  }, [scope, sort, checkout]);
+  }, [scope, sort, catalogue, checkout]);
 
   return (
     <RegisterCheckout.Provider value={register}>

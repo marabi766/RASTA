@@ -122,6 +122,19 @@ export default async function ProductOffersPage({
   );
   const cursor = intact ? catalogueCursor.safeParse(search.cursor).data : undefined;
   const catalogue = { ...criteria, cursor };
+  // A preference is only a request to check this tab's exact catalogue choice.
+  // A malformed request must not fall through to restoring a sort selection.
+  const pick =
+    search.pick === undefined
+      ? undefined
+      : intact &&
+          (search.cursor === undefined || cursor !== undefined) &&
+          search.offerSort === undefined &&
+          search.from === undefined &&
+          search.focus === undefined &&
+          (search.pick === 'cheapest' || search.pick === 'fastest')
+        ? search.pick
+        : null;
   const offerSort = cursor ? OFFER_SORTS.find((option) => option === search.offerSort) : undefined;
   const sort = offerSort ?? criteria.sort;
 
@@ -157,6 +170,7 @@ export default async function ProductOffersPage({
       sellerPreview={sellerPreviewFor(session, productId, search, roles)}
       sort={sort}
       catalogue={catalogue}
+      pick={pick}
       demoMode={demoMode}
       ordering={
         canOrder

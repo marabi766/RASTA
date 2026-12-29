@@ -228,16 +228,17 @@ describe('the order section', () => {
     });
     cleanup();
     const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
+    const sort = query.offerSort ?? query.sort;
     expect(gateway.mock.calls[1]?.[0].path).toBe(
-      `/v1/products/PRD_1/offers?sort=${query.offerSort ?? query.sort}`,
+      sort ? `/v1/products/PRD_1/offers?sort=${sort}` : '/v1/products/PRD_1/offers',
     );
     for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
     expect(submitPlaceOrder).not.toHaveBeenCalled();
     const form = view.getByRole('form', { name: 'ثبت سفارش' }) as HTMLFormElement;
     const checkout = within(form);
-    expect(checkout.getByRole('textbox')).toHaveValue(query.quantity);
+    expect(checkout.getByRole('textbox')).toHaveValue(query.quantity ?? '');
     const comparison = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
-    expect(comparison).toHaveValue(query.quantity);
+    expect(comparison).toHaveValue(query.quantity ?? '');
     return {
       view,
       form,
@@ -278,6 +279,248 @@ describe('the order section', () => {
     expect(query).toEqual({ ctx, sort, quantity });
     return query as Record<string, string>;
   }
+
+  const cheapest = {
+    ...OFFER('OFR_CHEAP', 'ORG-CHEAP'),
+    unitPriceMinor: '9007199254740992',
+    version: 7,
+  };
+  const fastest = {
+    ...OFFER('OFR_FAST', 'ORG-FAST'),
+    unitPriceMinor: '9007199254740993',
+    leadTimeDays: 2,
+    version: 11,
+  };
+
+  const tied = { ...cheapest, id: 'OFR_Z', supplierOrganizationId: 'ORG-TIE' };
+
+  async function renderCatalogue(
+    session: WebSession,
+    offers: Offer[],
+    filters: Record<string, string>,
+    simulated = true,
+  ) {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const gateway = jest.mocked(callGateway).mockClear();
+    gateway
+      .mockResolvedValueOnce({
+        data: { items: [{ ...PRODUCT, offers }], nextCursor: null },
+        correlationId: 'catalogue',
+      })
+      .mockResolvedValueOnce({ data: { simulated }, correlationId: 'disclosure' });
+    const tree = await MarketplacePage({
+      searchParams: Promise.resolve({ ctx: pageContext(session), ...filters }),
+    });
+    for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
+    return render(<>{(tree.props as { children: ReactNode }).children}</>);
+  }
+
+  it.each(['read-only role', 'non-simulated mode', 'single winner'])(
+    'keeps the comparison link without offer shortcuts for a %s',
+    async (scenario) => {
+      const { env, session } = signedBuyer();
+      try {
+        if (scenario === 'read-only role') {
+          session.accessToken = actingAccessToken(ORDERING.organizationId, ['SUPPLIER']);
+        }
+        const offers =
+          scenario === 'single winner'
+            ? [{ ...cheapest, leadTimeDays: 1 }, fastest]
+            : [cheapest, fastest];
+        const view = await renderCatalogue(session, offers, {}, scenario !== 'non-simulated mode');
+        const table = within(view.getByRole('table'));
+        expect(table.getByRole('link', { name: PRODUCT.name })).toBeVisible();
+        expect(table.queryByRole('button')).toBeNull();
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+      } finally {
+        env.restore();
+      }
+    },
+  );
+
+  async function pickFromCatalogue(
+    session: WebSession,
+    pick: 'cheapest' | 'fastest',
+    withQuantity = true,
+  ) {
+    const ctx = pageContext(session);
+    const filters: Record<string, string> = withQuantity
+      ? { sort: 'PRICE_ASC', quantity: '۰۰۵' }
+      : { q: 'شیلنگ', cursor: `PRD_50.${'c'.repeat(64)}` };
+    const offers = [
+      { ...OFFER('OFR_OWN', ORDERING.organizationId), leadTimeDays: 1 },
+      ...(withQuantity
+        ? [
+            { ...OFFER('OFR_SMALL', 'ORG-SMALL'), availableQuantity: 4, leadTimeDays: 1 },
+            { ...OFFER('OFR_BULK', 'ORG-BULK'), minimumQuantity: 6, leadTimeDays: 1 },
+          ]
+        : []),
+      tied,
+      fastest,
+      cheapest,
+    ];
+    const view = await renderCatalogue(session, offers, filters);
+    const form = view.getByRole('form', { name: /انتخاب پیشنهاد برای/ });
+    if (!(form instanceof HTMLFormElement)) throw new Error('Expected catalogue choice form');
+    expect(form.method).toBe('get');
+    expect(form.getAttribute('action')).toBe('/marketplace/PRD_1');
+    const price = within(form).getByRole<HTMLButtonElement>('button', {
+      name: /انتخاب ارزان‌ترین/,
+    });
+    const speed = within(form).getByRole<HTMLButtonElement>('button', { name: /انتخاب سریع‌ترین/ });
+    expect(price).toHaveTextContent(formatMoney(BigInt(cheapest.unitPriceMinor)));
+    expect(price).toHaveTextContent('۵ روز');
+    expect(speed).toHaveTextContent(formatMoney(BigInt(fastest.unitPriceMinor)));
+    expect(speed).toHaveTextContent('۲ روز');
+    const button = pick === 'cheapest' ? price : speed;
+    const submitted = jest.fn((event: Event) => event.preventDefault());
+    form.addEventListener('submit', submitted, { once: true });
+    fireEvent.click(button);
+    expect(submitted).toHaveBeenCalledTimes(1);
+    // This jsdom ignores FormData's submitter argument. Include the clicked control.
+    const data = new FormData(form);
+    data.append(button.name, button.value);
+    const query = Object.fromEntries(data) as Record<string, string>;
+    expect(query).toEqual({ ctx, ...filters, ...(withQuantity ? { quantity: '5' } : {}), pick });
+    expect(Object.values(window.sessionStorage)).toEqual([
+      expect.stringMatching(/^\d+:[a-z0-9]+\.[a-f0-9]{64}:[a-z0-9]+\.[a-f0-9]{64}$/),
+    ]);
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+    view.unmount();
+    return query;
+  }
+
+  it.each([
+    { pick: 'cheapest', winner: cheapest, other: fastest },
+    { pick: 'fastest', winner: fastest, other: cheapest },
+  ] as const)(
+    'retains the $pick choice and signed version through a quantity edit and sort',
+    async ({ pick, winner, other }) => {
+      const { env, session } = signedBuyer();
+      try {
+        const query = await pickFromCatalogue(session, pick);
+        const before = await loadComparison(query, other, winner);
+        expect(before.checkout.getByRole('combobox')).toHaveValue(winner.id);
+        expect(within(before.rows[1]!).getByRole('button')).toHaveAttribute('aria-pressed', 'true');
+        expect(window.sessionStorage.length).toBe(0);
+        fireEvent.change(before.comparison, { target: { value: '۶' } });
+        const next = applySort(before.sort, pageContext(session), 'LEAD_TIME_ASC', '6');
+        const sorted = await loadComparison(next, winner, other);
+        expect(sorted.checkout.getByRole('combobox')).toHaveValue(winner.id);
+        expect(within(sorted.rows[0]!).getByRole('button')).toHaveAttribute('aria-pressed', 'true');
+        expect(sorted.checkout.getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+          formatMoney(6n * BigInt(winner.unitPriceMinor)),
+        );
+        const data = new FormData(sorted.form);
+        expect(data.getAll('offerId')).toEqual([winner.id]);
+        expect(data.getAll('quantity')).toEqual(['6']);
+        const stamp = data.get(offerStampField(winner.id));
+        expect(drawnOffer(session, stamp, winner.id)).toMatchObject({
+          offerId: winner.id,
+          version: winner.version,
+        });
+        expect(drawnOffer(session, stamp, other.id)).toBeNull();
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        const again = applySort(sorted.sort, pageContext(session), 'PRICE_ASC', '6');
+        const stale = await visit(
+          again,
+          other,
+          ...(pick === 'cheapest' ? [{ ...winner, version: winner.version + 1 }] : []),
+        );
+        expect(stale.checkout.getByText(/پیشنهاد انتخاب‌شده تغییر کرده/)).toBeVisible();
+        expect(new FormData(stale.form).get('offerId')).toBe('');
+        fireEvent.click(stale.checkout.getByRole('button'));
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        fireEvent.click(within(stale.rows[0]!).getByRole('button'));
+        expect(stale.checkout.getByRole('combobox')).toHaveValue(other.id);
+        expect(stale.checkout.getByRole('button')).toBeEnabled();
+        await visit(again, other, winner);
+      } finally {
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
+
+  it.each([
+    { change: 'withdrawn', items: [cheapest] },
+    { change: 'revised', items: [{ ...fastest, version: 12 }, cheapest] },
+    { change: 'repriced', items: [{ ...fastest, unitPriceMinor: '9007199254740994' }, cheapest] },
+    {
+      change: 'unqualified',
+      items: [{ ...fastest, supplierQualification: 'UNAVAILABLE' }, cheapest],
+    },
+    { change: 'substituted', items: [{ ...fastest, supplierOrganizationId: 'ORG-NEW' }, cheapest] },
+    { change: 'out of stock', items: [{ ...fastest, availableQuantity: 4 }, cheapest] },
+    { change: 'overtaken', items: [{ ...cheapest, leadTimeDays: 1 }, fastest] },
+  ])(
+    'requires a new selection if the fastest offer is $change before comparison',
+    async ({ items }) => {
+      const { env, session } = signedBuyer();
+      try {
+        const query = await pickFromCatalogue(session, 'fastest');
+        const fresh = await visit(query, ...items);
+        expect(fresh.checkout.getByText(/پیشنهاد انتخاب‌شده تغییر کرده/)).toBeVisible();
+        expect(new FormData(fresh.form).get('offerId')).toBe('');
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        await visit(query, fastest, cheapest);
+      } finally {
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
+
+  it('keeps the same tied offer on a later catalogue page but waits for an explicit quantity', async () => {
+    const { env, session } = signedBuyer();
+    try {
+      const query = await pickFromCatalogue(session, 'cheapest', false);
+      const result = await loadComparison(query, cheapest, fastest, tied);
+      expect(result.checkout.getByRole('combobox')).toHaveValue(cheapest.id);
+      expect(result.checkout.getByRole('button')).toBeDisabled();
+      fireEvent.change(result.comparison, { target: { value: '۳' } });
+      expect(result.checkout.getByRole('button')).toBeEnabled();
+      expect(new FormData(result.form).get('offerId')).toBe(cheapest.id);
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+    } finally {
+      window.sessionStorage.clear();
+      env.restore();
+    }
+  });
+
+  it.each(['login', 'organization', 'quantity', 'rank', 'invalid pick', 'missing storage'])(
+    'does not restore a catalogue choice after a change to %s',
+    async (change) => {
+      const { env, session } = signedBuyer();
+      try {
+        const query = await pickFromCatalogue(session, 'cheapest');
+        const next = { ...session };
+        if (change === 'login') next.csrfToken = 'new-test-login';
+        if (change === 'organization') {
+          next.organizationId = 'ORG-OTHER-BUYER';
+          next.accessToken = actingAccessToken(next.organizationId, ['PROCUREMENT_USER']);
+        }
+        if (change === 'missing storage') window.sessionStorage.clear();
+        jest.mocked(currentSession).mockResolvedValue(next);
+        const fresh = await visit(
+          {
+            ...query,
+            ctx: pageContext(next),
+            quantity: change === 'quantity' ? '4' : '5',
+            pick:
+              change === 'rank' ? 'fastest' : change === 'invalid pick' ? 'unknown' : 'cheapest',
+          },
+          cheapest,
+          fastest,
+        );
+        expect(fresh.checkout.getByText(/پیشنهاد انتخاب‌شده تغییر کرده/)).toBeVisible();
+        expect(window.sessionStorage.length).toBe(0);
+      } finally {
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
 
   it('links only the active organization’s record while allowing only the other supplier’s order', async () => {
     const { env, session } = signedBuyer();
@@ -356,6 +599,7 @@ describe('the order section', () => {
         expect(gateway.mock.calls[0]?.[0].path).toBe('/v1/products?sort=PRICE_ASC');
         expect(view.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue(quantity);
         const table = view.getByRole('table');
+        expect(within(table).queryByRole('button')).toBeNull();
         if (available) {
           expect(table).toHaveTextContent(formatMoney(300000n));
           expect(table).toHaveTextContent('۵ روز');

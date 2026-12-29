@@ -21,7 +21,13 @@ import {
   MarketplaceScreen,
   type MarketplaceScreenProps,
 } from './MarketplaceScreen';
-import { actingOrganizationId, actingScope } from '@/server/session-organization';
+import {
+  actingOrganizationId,
+  actingScope,
+  sessionWriteRoles,
+} from '@/server/session-organization';
+import { canPlaceOrder } from '@/server/place-order';
+import { submissionBinding } from '@/server/submission';
 import { pageContext, pageParams, type PageParams } from '@/server/page-context';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 
@@ -103,6 +109,7 @@ export default async function MarketplacePage({
       : undefined;
 
   const demoMode = await fetchDemoMode(session);
+  const roles = demoMode === 'SIMULATED' ? sessionWriteRoles(session) : null;
 
   return (
     <AppShell
@@ -117,6 +124,7 @@ export default async function MarketplacePage({
     >
       <MarketplaceScreen
         buyerOrganizationId={actingOrganizationId(session)}
+        choiceBinding={roles && canPlaceOrder(roles) ? submissionBinding(session) : undefined}
         result={result}
         retryContext={retryContext}
         query={{ ...query, quantity: quantity ?? undefined, context: pageContext(session) }}
