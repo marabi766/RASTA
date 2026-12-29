@@ -39,13 +39,19 @@ const seller = {
 };
 const memberships = [buyer, seller];
 type Membership = (typeof memberships)[number];
+type Account = { person: typeof person; memberships: Membership[] };
+type DiscoveryRead = { organizationId: string; membershipId: string; view: string | null };
 const reason = 'آزمون محدودیت تغییر نقش';
 const elevatedRole = 'SYSTEM_ADMIN';
+const ordinaryRoles = ['OPERATOR', 'PROCUREMENT_USER'];
 const timestamp = '2026-01-01T00:00:00.000Z';
 
-// Both sign-ins carry the complete set of grants for the same subject. Only
-// the active organization changes. A union of the two role sets must fail.
-function actor(active: Membership): Parameters<typeof signInMember>[3] {
+// Each sign-in carries both organizations' grants for exactly one subject.
+// A union of the two role sets must fail.
+function actor(
+  active: Membership,
+  { person, memberships }: Account,
+): Parameters<typeof signInMember>[3] {
   return {
     subject: person.id,
     organizationId: active.organizationId,
@@ -80,40 +86,61 @@ async function rolePayload(req: IncomingMessage): Promise<unknown> {
 
 // The portal is real. Only its authenticated gateway boundary is simulated.
 // Reject every unexpected read or write, even if the UI masks the error.
-function membershipGateway() {
+function membershipGateway(member?: Account) {
+  const accounts: Account[] = [{ person, memberships }];
+  if (member) accounts.push(member);
+  const operator = member?.memberships.find((m) => m.organizationId === buyer.organizationId);
   const unexpected: string[] = [];
   const directories: string[] = [];
-  const discoveryReads: string[] = [];
+  const discoveryReads: DiscoveryRead[] = [];
   const attempts: string[] = [];
   const keys = new Set<string>();
-  let signedIn: Membership | undefined;
+  const sessions = new Map<
+    string,
+    {
+      authorization: string;
+      account: Account;
+      active: Membership;
+      roles: string[];
+    }
+  >();
 
   function select(active: Membership): Parameters<typeof signInMember>[3] {
-    signedIn = active;
-    return actor(active);
+    const account = accounts.find((entry) => entry.memberships.includes(active));
+    if (!account) throw new Error('Unknown fixture membership');
+    const session = actor(active, account);
+    // The directory changes immediately. Existing tokens keep their old grants
+    // until the affected person signs in again.
+    sessions.set(session.subject, {
+      authorization: 'Bearer ' + session.accessToken,
+      account,
+      active,
+      roles: [...active.roles],
+    });
+    return session;
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const active = signedIn;
-    if (
-      !active ||
-      req.headers['x-organization-id'] !== active.organizationId ||
-      req.headers.authorization !== 'Bearer ' + actor(active).accessToken
-    ) {
+    const session = [...sessions.values()].find(
+      (s) => s.authorization === req.headers.authorization,
+    );
+    if (!session || req.headers['x-organization-id'] !== session.active.organizationId) {
       unexpected.push('credential/organization mismatch');
       return refuse(res, 401, 'UNAUTHORIZED');
     }
-    const { organizationId, roles } = active;
+    const { active, account, roles } = session;
+    const { organizationId } = active;
+    const canBuy = roles.includes('PROCUREMENT_USER');
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const path = url.pathname;
     if (req.method === 'GET') {
       if (path === '/v1/users/me') {
         return respond(res, 200, {
-          ...person,
-          memberships,
+          ...account.person,
+          memberships: account.memberships,
           activeOrganizationId: organizationId,
-          effectiveRoles: roles,
-          grantableRoles: active === buyer ? ['OPERATOR'] : [],
+          effectiveRoles: active.roles,
+          grantableRoles: active === buyer ? (operator ? ordinaryRoles : ['OPERATOR']) : [],
         } satisfies CurrentUser);
       }
       if (path === '/v1/organizations/' + organizationId) {
@@ -129,7 +156,11 @@ function membershipGateway() {
       if (path === '/v1/users' && active === buyer) {
         directories.push(organizationId);
         return respond(res, 200, {
-          items: [{ ...person, membershipId: active.id, roles }],
+          items: accounts.flatMap((entry) =>
+            entry.memberships
+              .filter((m) => m.organizationId === organizationId)
+              .map((m) => ({ ...entry.person, membershipId: m.id, roles: m.roles })),
+          ),
           hasMore: false,
           nextCursor: null,
         });
@@ -142,47 +173,69 @@ function membershipGateway() {
         const role = url.searchParams.get('role');
         const status = url.searchParams.get('status');
         if (
-          (role === 'SUPPLIER' && status === 'REQUESTED') ||
-          (active === buyer && role === 'BUYER' && status === 'RESOLVED')
+          ((active === buyer || roles.includes('SUPPLIER')) &&
+            role === 'SUPPLIER' &&
+            status === 'REQUESTED') ||
+          (canBuy && role === 'BUYER' && status === 'RESOLVED')
         ) {
           return respond(res, 200, { items: [], nextCursor: null });
         }
       }
-      if (path === '/v1/purchase-order-approvals' && active === buyer) {
+      // The home page checks the personal approval inbox even before a
+      // procurement grant. Neither supplier membership has this inbox.
+      if (
+        path === '/v1/purchase-order-approvals' &&
+        !url.search &&
+        (active === buyer || active === operator)
+      ) {
         return respond(res, 200, { items: [], nextCursor: null });
       }
-      if (path === '/v1/aggregations' && active === buyer) {
-        discoveryReads.push(organizationId + ':aggregations');
+      if (path === '/v1/aggregations' && canBuy) {
+        discoveryReads.push({ organizationId, membershipId: active.id, view: 'aggregations' });
         return respond(res, 200, { items: [], nextCursor: null });
       }
       if (path === '/v1/rfqs') {
         const side = url.searchParams.get('side');
-        discoveryReads.push(organizationId + ':' + side);
-        if (side === (active === buyer ? 'BUYER' : 'SUPPLIER')) {
+        discoveryReads.push({ organizationId, membershipId: active.id, view: side });
+        if ((side === 'BUYER' && canBuy) || (side === 'SUPPLIER' && roles.includes('SUPPLIER'))) {
           return respond(res, 200, { items: [], nextCursor: null });
         }
       }
     }
     if (req.method === 'POST' && active === buyer) {
-      const target = memberships.find((m) => path === '/v1/memberships/' + m.id + '/roles');
+      const target = accounts
+        .flatMap((entry) => entry.memberships)
+        .find((m) => path === '/v1/memberships/' + m.id + '/roles');
       const key = req.headers['idempotency-key'];
       const body = await rolePayload(req);
-      const requested =
-        target === buyer
-          ? [...buyer.roles, 'OPERATOR', elevatedRole]
-          : [...seller.roles, 'OPERATOR'];
-      if (
-        target &&
-        typeof key === 'string' &&
-        key &&
-        !keys.has(key) &&
-        isDeepStrictEqual(body, { roles: requested, reason })
-      ) {
+      if (target && typeof key === 'string' && key && !keys.has(key)) {
         keys.add(key);
         attempts.push(target.id);
-        return target === buyer
-          ? refuse(res, 403, 'INSUFFICIENT_ROLE')
-          : refuse(res, 404, 'NOT_FOUND');
+        if (target === operator && isDeepStrictEqual(body, { roles: ordinaryRoles, reason })) {
+          target.roles = [...ordinaryRoles];
+          return respond(res, 200, {
+            ...target,
+            organizationName: null,
+            validFrom: timestamp,
+            validUntil: null,
+          });
+        }
+        if (
+          target === seller &&
+          isDeepStrictEqual(body, { roles: [...seller.roles, 'OPERATOR'], reason })
+        ) {
+          return refuse(res, 404, 'NOT_FOUND');
+        }
+        const forged =
+          target === buyer
+            ? [...buyer.roles, 'OPERATOR', elevatedRole]
+            : ['OPERATOR', elevatedRole];
+        if (
+          (target === buyer || target === operator) &&
+          isDeepStrictEqual(body, { roles: forged, reason })
+        ) {
+          return refuse(res, 403, 'INSUFFICIENT_ROLE');
+        }
       }
     }
     unexpected.push(req.method + ' ' + path);
@@ -216,11 +269,24 @@ async function launch(child: ChildProcess): Promise<string> {
 
 const buyerLink = 'استعلام‌های خرید';
 const supplierLink = 'دعوت‌نامه‌های استعلام قیمت';
-const adminRoles = ['مدیر سازمان', 'کاربر تدارکات'];
+const operatorLabel = 'اپراتور';
+const procurementLabel = 'کاربر تدارکات';
+const saveRoles = 'ذخیرهٔ نقش‌ها';
+const roleLabels = {
+  admin: ['مدیر سازمان', procurementLabel],
+  supplier: ['تأمین‌کننده'],
+  operator: [operatorLabel],
+  procurement: [operatorLabel, procurementLabel],
+};
 
-async function home(page: Page, origin: string, active: Membership): Promise<void> {
+async function home(
+  page: Page,
+  origin: string,
+  active: Membership,
+  access: keyof typeof roleLabels = active === buyer ? 'admin' : 'supplier',
+): Promise<void> {
   await page.goto(origin);
-  const admin = active === buyer;
+  const canBuy = access === 'admin' || access === 'procurement';
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   await expect(page.locator('html')).toHaveAttribute('lang', 'fa');
   const banner = page.getByRole('banner');
@@ -230,54 +296,62 @@ async function home(page: Page, origin: string, active: Membership): Promise<voi
     '/auth/login?prompt=login',
   );
   await expect(
-    page.getByText(admin ? seller.organizationName : buyer.organizationName),
+    page.getByText(access === 'supplier' ? buyer.organizationName : seller.organizationName),
   ).toHaveCount(0);
-  await expect(page.locator('[aria-labelledby="roles"] li')).toHaveText(
-    admin ? adminRoles : ['تأمین‌کننده'],
-  );
+  await expect(page.locator('[aria-labelledby="roles"] li')).toHaveText(roleLabels[access]);
   for (const actions of [
     page.getByRole('navigation', { name: 'ناوبری اصلی' }),
     page.locator('[aria-labelledby="organization-actions"]'),
   ]) {
     const link = (name: string): Locator => actions.getByRole('link', { name, exact: true });
     await expect(link('سازمان و اعضا')).toHaveAttribute('href', '/organizations');
-    await expect(link('سفارش‌ها')).toHaveAttribute('href', '/orders');
-    await expect(link('بازار')).toHaveAttribute('href', '/marketplace');
-    if (admin) {
+    if (access === 'operator') {
+      await expect(link('سفارش‌ها')).toHaveCount(0);
+      await expect(link('بازار')).toHaveCount(0);
+    } else {
+      await expect(link('سفارش‌ها')).toHaveAttribute('href', '/orders');
+      await expect(link('بازار')).toHaveAttribute('href', '/marketplace');
+    }
+    if (canBuy) {
       await expect(link('نیازهای تدارکات')).toHaveAttribute('href', '/procurement/demands');
       await expect(link('تجمیع نیازهای خرید')).toHaveAttribute('href', '/procurement/discovery');
     } else {
       await expect(link('نیازهای تدارکات')).toHaveCount(0);
       await expect(link('تجمیع نیازهای خرید')).toHaveCount(0);
     }
-    await expect(link(admin ? supplierLink : buyerLink)).toHaveCount(0);
-    await expect(link(admin ? buyerLink : supplierLink)).toBeVisible();
+    await expect(link(canBuy ? supplierLink : buyerLink)).toHaveCount(0);
+    if (access === 'operator') {
+      await expect(link(supplierLink)).toHaveCount(0);
+    } else {
+      await expect(link(canBuy ? buyerLink : supplierLink)).toBeVisible();
+    }
   }
 }
 
 async function exerciseDiscovery(
   page: Page,
   active: Membership,
-  discoveryReads: string[],
+  discoveryReads: DiscoveryRead[],
 ): Promise<string> {
-  const admin = active === buyer;
+  const buying = active.organizationId === buyer.organizationId;
   const before = discoveryReads.length;
   const actions = page.locator('[aria-labelledby="organization-actions"]');
-  await actions.getByRole('link', { name: admin ? buyerLink : supplierLink, exact: true }).click();
+  await actions.getByRole('link', { name: buying ? buyerLink : supplierLink, exact: true }).click();
   await expect(
     page.getByText(
-      admin ? 'برای سازمان فعال استعلامی یافت نشد.' : 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
+      buying ? 'برای سازمان فعال استعلامی یافت نشد.' : 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
       { exact: true },
     ),
   ).toBeVisible();
-  const permitted = [active.organizationId + (admin ? ':BUYER' : ':SUPPLIER')];
+  const identity = { organizationId: active.organizationId, membershipId: active.id };
+  const permitted = [{ ...identity, view: buying ? 'BUYER' : 'SUPPLIER' }];
   expect(discoveryReads.slice(before)).toEqual(permitted);
 
   const denied = new URL(page.url());
   const ctx = denied.searchParams.get('ctx');
   if (!ctx) throw new Error('Missing organization context');
-  expect(denied.searchParams.get('view')).toBe(admin ? 'buyer' : 'supplier');
-  if (admin) {
+  expect(denied.searchParams.get('view')).toBe(buying ? 'buyer' : 'supplier');
+  if (buying) {
     const groups = page
       .getByRole('navigation', { name: 'بخش تدارکات' })
       .getByRole('link', { name: 'خریدهای تجمیعی', exact: true });
@@ -288,11 +362,11 @@ async function exerciseDiscovery(
     await expect(
       page.getByText('برای سازمان فعال پنجره تجمیعی یافت نشد.', { exact: true }),
     ).toBeVisible();
-    permitted.push(active.organizationId + ':aggregations');
+    permitted.push({ ...identity, view: 'aggregations' });
     expect(discoveryReads.slice(before)).toEqual(permitted);
   }
   // Keep the valid organization context. Change only the requested view.
-  for (const view of admin ? ['supplier'] : ['buyer', 'aggregations']) {
+  for (const view of buying ? ['supplier'] : ['buyer', 'aggregations']) {
     denied.searchParams.set('view', view);
     // Next can stream the shell with HTTP 200 before notFound() is rendered.
     await page.goto(denied.href);
@@ -314,19 +388,47 @@ async function management(page: Page, origin: string): Promise<Locator> {
   await checkProfile(page, buyer);
   const members = page.locator('[aria-labelledby="members"]');
   await expect(members).toContainText('کاربر آزمایشی');
-  await expect(members).toContainText('نقش‌های کنونی: ' + adminRoles.join('، '));
+  await expect(members).toContainText('نقش‌های کنونی: ' + roleLabels.admin.join('، '));
   const form = members.locator('form').filter({ has: page.locator('input[name="roles"]') });
   await expect(form.locator('input[name="membershipId"]')).toHaveValue(buyer.id);
   await expect(form.getByRole('checkbox')).toHaveCount(1);
-  await expect(form.getByRole('checkbox', { name: 'اپراتور' })).not.toBeChecked();
+  await expect(form.getByRole('checkbox', { name: operatorLabel })).not.toBeChecked();
   await expect(form.locator('input[value="' + elevatedRole + '"]')).toHaveCount(0);
+  await expect(form.getByRole('button', { name: saveRoles })).toBeDisabled();
   return form;
 }
 
-async function submitRoles(form: Locator, target: Membership): Promise<void> {
+async function memberForm(
+  page: Page,
+  origin: string,
+  membershipId: string,
+  access: 'operator' | 'procurement',
+): Promise<Locator> {
+  await page.goto(origin + '/organizations');
+  await checkProfile(page, buyer);
+  const row = page.locator('[aria-labelledby="members"] li').filter({
+    has: page.getByRole('heading', { name: 'عضو آزمایشی', exact: true }),
+  });
+  await expect(
+    row.getByText('نقش‌های کنونی: ' + roleLabels[access].join('، '), { exact: true }),
+  ).toBeVisible();
+  const form = row.locator('form').filter({ has: page.locator('input[name="roles"]') });
+  await expect(form.locator('input[name="membershipId"]')).toHaveValue(membershipId);
+  await expect(form.getByRole('checkbox')).toHaveCount(2);
+  await expect(form.getByRole('checkbox', { name: operatorLabel })).toBeChecked();
+  await expect(form.getByRole('checkbox', { name: procurementLabel })).toBeChecked({
+    checked: access === 'procurement',
+  });
+  await expect(form.locator('input[value="' + elevatedRole + '"]')).toHaveCount(0);
+  // The unchanged form disables submit only once its change handlers are ready.
+  await expect(form.getByRole('button', { name: saveRoles })).toBeDisabled();
+  return form;
+}
+
+async function submitRoles(form: Locator, tamper?: 'escalate' | 'foreign'): Promise<void> {
   await form.getByLabel('دلیل تغییر').fill(reason);
-  await form.getByRole('checkbox', { name: 'اپراتور' }).check();
-  if (target === buyer) {
+  if (tamper) await form.getByRole('checkbox', { name: operatorLabel }).check();
+  if (tamper === 'escalate') {
     await form.evaluate((node, role) => {
       const extra = document.createElement('input');
       extra.type = 'hidden';
@@ -334,7 +436,7 @@ async function submitRoles(form: Locator, target: Membership): Promise<void> {
       extra.value = role;
       node.append(extra);
     }, elevatedRole);
-  } else {
+  } else if (tamper === 'foreign') {
     // A grantable role, but on a membership the active organization does not own.
     await form.evaluate((node, foreign) => {
       const input = node.querySelector<HTMLInputElement>('input[name="membershipId"]');
@@ -343,20 +445,15 @@ async function submitRoles(form: Locator, target: Membership): Promise<void> {
       input.value = foreign.id;
       locked[0].value = foreign.roles[0];
       locked[1]?.remove();
-    }, target);
+    }, seller);
   }
-  await form.getByRole('button', { name: 'ذخیرهٔ نقش‌ها' }).click();
+  await form.getByRole('button', { name: saveRoles }).click();
 }
 
-test.use({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
-
-test('one provincial member keeps separate management and RFQ rights across organizations', async ({
-  context,
-  page,
-}) => {
-  test.setTimeout(90_000);
-  const { gateway, select, unexpected, directories, discoveryReads, attempts } =
-    membershipGateway();
+async function withPortal(
+  gateway: ReturnType<typeof membershipGateway>['gateway'],
+  run: (url: string, secret: string) => Promise<void>,
+): Promise<void> {
   const secret = randomBytes(32).toString('hex');
   let child: ChildProcess | undefined;
   try {
@@ -384,7 +481,24 @@ test('one provincial member keeps separate management and RFQ rights across orga
         }),
       },
     });
-    const url = await launch(child);
+    await run(await launch(child), secret);
+  } finally {
+    if (child?.connected) child.disconnect();
+    gateway.close();
+    gateway.closeAllConnections();
+  }
+}
+
+test.use({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
+
+test('one provincial member keeps separate management and RFQ rights across organizations', async ({
+  context,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const { gateway, select, unexpected, directories, discoveryReads, attempts } =
+    membershipGateway();
+  await withPortal(gateway, async (url, secret) => {
     const signIn = (active: Membership): Promise<void> =>
       signInMember(context, url, secret, select(active));
     await signIn(buyer);
@@ -392,13 +506,13 @@ test('one provincial member keeps separate management and RFQ rights across orga
     const buyerContext = await exerciseDiscovery(page, buyer, discoveryReads);
 
     const adminForm = await management(page, url);
-    await submitRoles(adminForm, buyer);
+    await submitRoles(adminForm, 'escalate');
     await expect(adminForm).toContainText('این تغییر نقش در اختیار شما نیست.');
     await expect(page.getByText(privateMessage)).toHaveCount(0);
     expect(attempts).toEqual([buyer.id]);
 
     const foreignForm = await management(page, url);
-    await submitRoles(foreignForm, seller);
+    await submitRoles(foreignForm, 'foreign');
     await expect(foreignForm).toContainText('این عضویت دیگر وجود ندارد.');
     await expect(page.getByText(privateMessage)).toHaveCount(0);
     expect(attempts).toEqual([buyer.id, seller.id]);
@@ -417,7 +531,7 @@ test('one provincial member keeps separate management and RFQ rights across orga
     await expect(second.getByRole('heading', { name: 'سازمان من', exact: true })).toBeVisible();
     await checkProfile(second, seller);
     await expect(second.locator('#members, input[name="membershipId"]')).toHaveCount(0);
-    await submitRoles(stale, buyer);
+    await submitRoles(stale, 'escalate');
     await expect(stale).toContainText('این درخواست معتبر شناخته نشد.');
     expect(directories).toHaveLength(before);
 
@@ -428,9 +542,86 @@ test('one provincial member keeps separate management and RFQ rights across orga
     expect(directories.slice(before)).toEqual([buyer.organizationId]);
     expect(attempts).toEqual([buyer.id, seller.id]);
     expect(unexpected).toEqual([]);
-  } finally {
-    if (child?.connected) child.disconnect();
-    gateway.close();
-    gateway.closeAllConnections();
-  }
+  });
+});
+
+test('ordinary role assignment refreshes only the affected membership and survives refused escalation', async ({
+  browser,
+  context,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const operator = { ...buyer, id: randomUUID(), roles: ['OPERATOR'] };
+  const supplier = { ...seller, id: randomUUID(), roles: ['SUPPLIER'] };
+  const { gateway, select, unexpected, discoveryReads, attempts } = membershipGateway({
+    person: { ...person, id: randomUUID(), username: 'member', firstName: 'عضو' },
+    memberships: [operator, supplier],
+  });
+  await withPortal(gateway, async (url, secret) => {
+    const memberContext = await browser.newContext();
+    try {
+      const affected = await memberContext.newPage();
+      const signIn = (active: Membership): Promise<void> =>
+        signInMember(memberContext, url, secret, select(active));
+      await signInMember(context, url, secret, select(buyer));
+      await home(page, url, buyer);
+      const buyerContext = await exerciseDiscovery(page, buyer, discoveryReads);
+
+      const supplierAccess = async (): Promise<string> => {
+        await signIn(supplier);
+        await home(affected, url, supplier);
+        return exerciseDiscovery(affected, supplier, discoveryReads);
+      };
+      const supplierContext = await supplierAccess();
+      expect(supplierContext).not.toBe(buyerContext);
+
+      const operatorAccess = async (): Promise<void> => {
+        await home(affected, url, operator, 'operator');
+        const before = discoveryReads.length;
+        // The same organization context is valid for this URL after the grant.
+        await affected.goto(url + '/procurement/discovery?view=buyer&ctx=' + buyerContext);
+        await expect(affected.getByRole('heading', { name: '404', level: 1 })).toBeVisible();
+        expect(discoveryReads).toHaveLength(before);
+      };
+      await signIn(operator);
+      await operatorAccess();
+
+      const form = await memberForm(page, url, operator.id, 'operator');
+      await form.getByRole('checkbox', { name: procurementLabel }).check();
+      await expect(form.getByRole('status')).toContainText('افزودن «' + procurementLabel + '»');
+      await submitRoles(form);
+      const saved = page.getByText('نقش‌های عضو ذخیره شد.', { exact: true });
+      await expect(saved).toBeVisible();
+      expect(attempts).toEqual([operator.id]);
+      const updated = await memberForm(page, url, operator.id, 'procurement');
+
+      // A fresh directory row alone must not elevate the old session.
+      await operatorAccess();
+      const procurementAccess = async (): Promise<void> => {
+        await signIn(operator);
+        await home(affected, url, operator, 'procurement');
+        expect(await exerciseDiscovery(affected, operator, discoveryReads)).toBe(buyerContext);
+        await affected.goto(url + '/organizations');
+        await checkProfile(affected, operator);
+        await expect(affected.locator('#members, input[name="membershipId"]')).toHaveCount(0);
+      };
+      await procurementAccess();
+
+      // Attempt to replace the valid grant. A refusal must not partially
+      // remove it, revoke membership, or expose the gateway's private detail.
+      await updated.getByRole('checkbox', { name: procurementLabel }).uncheck();
+      await expect(updated.getByRole('status')).toContainText('حذف «' + procurementLabel + '»');
+      await submitRoles(updated, 'escalate');
+      await expect(updated).toContainText('این تغییر نقش در اختیار شما نیست.');
+      await expect(saved).toHaveCount(0);
+      await expect(page.getByText(privateMessage)).toHaveCount(0);
+      expect(attempts).toEqual([operator.id, operator.id]);
+      await memberForm(page, url, operator.id, 'procurement');
+      await procurementAccess();
+      expect(await supplierAccess()).toBe(supplierContext);
+      expect(unexpected).toEqual([]);
+    } finally {
+      await memberContext.close();
+    }
+  });
 });
