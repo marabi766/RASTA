@@ -6,6 +6,7 @@ import { pageContext } from '@/server/page-context';
 import { PAYMENT_PAGE_SIZE, paymentHistoryNavigation } from '@/server/payment-intents';
 import { fetchRefundQueue } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
@@ -373,6 +374,43 @@ function paging(html: string): { ctx: string; cursor: string; awaitingReview?: s
   if (!cursor) throw new Error('Missing next page control');
   return { ...formParams(html, 'صفحهٔ بعد'), cursor };
 }
+
+it('gives each queue row a distinct signed selection without exposing task IDs to the table', async () => {
+  const result = await fetchRefundQueue(actor, { kind: 'valid', params: {} });
+  if (result.kind !== 'OK') throw new Error('Expected the refund queue');
+  expect(new Set(result.items.map((row) => row.selection)).size).toBe(items.length);
+  const rows = JSON.stringify(result.items);
+  expect(items.some(({ id }) => rows.includes(id))).toBe(false);
+});
+
+it.each([
+  { format: 'current', queue: first },
+  { format: 'legacy', queue: newerPage },
+])('keeps the $format task boundary out of the readable cursor payload', async ({ queue }) => {
+  response = queue;
+  const next = paging(await render());
+  const body = Buffer.from(next.cursor.split('.')[0]!, 'base64url').toString('utf8');
+  expect(body.includes(queue.items.at(-1)!.id)).toBe(false);
+  response = empty;
+  await render(next);
+  // An empty continuation restarts the queue once at the first page.
+  const boundaries = requests
+    .filter(({ url }) => url.pathname === QUEUE)
+    .map(({ url }) => url.searchParams.get('cursor'));
+  expect(boundaries).toEqual([null, queue.nextCursor, null]);
+});
+
+it('rejects signed plaintext and unreadable task boundaries before reading the queue', async () => {
+  const purpose = 'wallet-refund-escalations';
+  const ttlSeconds = 15 * 60;
+  for (const payload of [{ cursor: first.nextCursor }, { target: first.nextCursor }]) {
+    const cursor = signPayload(actor, purpose, payload, ttlSeconds);
+    const html = await render({ ctx: pageContext(actor), cursor });
+    expect(html).toContain('دیگر معتبر نیست');
+    expect(html.includes(cursor)).toBe(false);
+  }
+  expect(requests).toHaveLength(0);
+});
 
 it('reads both refund kinds and advances using only the signed task boundary', async () => {
   const html = await render();

@@ -325,7 +325,7 @@ function Queue({
                 </thead>
                 <tbody>
                   {result.items.map((row) => (
-                    <tr key={row.id} className="border-t border-border">
+                    <tr key={row.selection} className="border-t border-border">
                       <td className="p-3">
                         <Identifier>{row.paymentIntentId}</Identifier>
                       </td>

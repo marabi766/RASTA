@@ -3,7 +3,7 @@ import { formatMoney } from '../src/lib/format/money';
 import { STRANGER } from '../src/test/return-fixtures';
 import { expect, type Locator, type Page } from './expect';
 import {
-  test,
+  test as base,
   type Portal,
   amountMinor,
   remainingMinor,
@@ -21,6 +21,45 @@ import {
   refundJournalPostedAt,
 } from './fixtures/refund-reconciliation';
 
+// A signed token can contain the four-character prefix by chance. Match both
+// the current task IDs and the older payment-based IDs.
+const taskIdentifier = /PRT_(?:[0-9A-HJKMNP-TV-Z]{26}|PAY[-_])/;
+
+const test = base.extend({
+  page: async ({ page }, provide) => {
+    // React keys are present in the server payload even when the DOM is clean.
+    // Keep only the failing surface in diagnostics, never the URL or body.
+    const checks: Promise<string | null>[] = [];
+    let taskInUrl = false;
+    const checkUrl = (url: string): void => {
+      taskInUrl ||= taskIdentifier.test(decodeURIComponent(url));
+    };
+    page.on('request', (request) => checkUrl(request.url()));
+    page.on('framenavigated', (frame) => checkUrl(frame.url()));
+    // Check delivered responses. Navigating away can discard a speculative
+    // prefetch from the browser's buffer, even after its headers arrived.
+    page.on('requestfinished', (request) => {
+      const response = request.existingResponse();
+      if (!response) return;
+      const type = response.headers()['content-type']?.split(';')[0];
+      if (type !== 'text/html' && type !== 'text/x-component' && type !== 'application/json')
+        return;
+      const prefetch =
+        type === 'text/x-component' && request.headers()['next-router-prefetch'] === '1';
+      checks.push(
+        response.text().then(
+          (body) => (taskIdentifier.test(body) ? type : null),
+          () => (prefetch ? null : `unreadable ${type}`),
+        ),
+      );
+    });
+    await provide(page);
+    expect(taskInUrl).toBe(false);
+    expect(checks.length).toBeGreaterThan(0);
+    expect((await Promise.all(checks)).filter(Boolean)).toEqual([]);
+  },
+});
+
 test.use({ locale: 'fa-IR', timezoneId: 'Asia/Tehran', trace: 'off' });
 
 const queue = '/wallet/reconciliation';
@@ -33,6 +72,7 @@ function details(page: Page, id = payment): Locator {
 }
 
 function assertPrivate(content: string): void {
+  expect(taskIdentifier.test(content)).toBe(false);
   expect(content.match(/private-[a-z]+|NOT_REACHED|PR[RQ]_[0-9]{26}/g) ?? []).toEqual([]);
   expect(content.includes(reason)).toBe(false);
 }
@@ -415,10 +455,12 @@ test('delayed payment recovers and repeated status checks verify one reconciled 
   portal.pinPayment('refunded');
   const recovered = portal.paymentReads.length;
   await retry.click();
-  await expect(status.filter({ hasText: completed })).toBeVisible();
+  await expectConfirmedRefund(page);
+  await expectOriginalCreditLink(page);
   expect(portal.paymentReads.slice(recovered)).toEqual([walletPath, paymentPath, creditPath]);
   const receipt = portal.paymentReads.length;
   await page.getByRole('link', { name: openReversal, exact: true }).click();
+  await expectConfirmedRefund(page);
   await expectReversal(page);
   await expectOriginalCreditLink(page);
   expect(portal.paymentReads.slice(receipt)).toEqual([walletPath, paymentPath, creditPath]);
@@ -641,9 +683,18 @@ test('refund case returns through the posted credit and rechecks the same revers
   }
 
   portal.pinPayment('refunded');
+  const recoveredCase = portal.reads.length;
+  const recoveredPayment = portal.paymentReads.length;
   await page.reload();
   await expectConfirmedRefund(page);
   await expectReversal(page);
+  await expectOriginalCreditLink(page, { refundCase });
+  expect(portal.reads.slice(recoveredCase)).toEqual([detailPath]);
+  expect(portal.paymentReads.slice(recoveredPayment)).toEqual([
+    walletPath,
+    paymentPath,
+    creditPath,
+  ]);
   const freshRead = portal.paymentReads.length;
   await page.getByRole('link', { name: 'بازگشت به پروندهٔ بازپرداخت', exact: true }).click();
   await expect(page.getByText('بسته شدن پرونده به معنی تأیید تسویه نیست.')).toBeVisible();

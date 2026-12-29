@@ -180,7 +180,18 @@ const taskId = z
     const suffix = id.slice(TASK_PREFIX.length);
     return ULID_REGEX.test(suffix) || paymentId.safeParse(suffix).success;
   });
-const cursorPayload = z.object({ cursor: taskId });
+// A signed boundary is readable in links, return trails and action tickets.
+// Seal the task ID separately and keep the original signature and expiry checks.
+const cursorPayload = z.object({ target: z.string().max(MAX_QUEUE_CURSOR_LENGTH) });
+
+function queueCursorKey(session: WebSession, purpose: string): string {
+  return requestDigest(session, purpose, {
+    organizationId: actingOrganizationId(session),
+    actorId: resolverId(session),
+    csrfToken: session.csrfToken,
+  });
+}
+
 const escalation = z.strictObject({
   id: taskId,
   paymentIntentId: paymentId,
@@ -265,7 +276,9 @@ const reconciliation = z.strictObject({
 });
 
 type Escalation = z.infer<typeof escalation>;
-type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
+type QueueItem = Pick<Escalation, 'paymentIntentId' | 'kind' | 'attempts' | 'escalatedAt'> & {
+  selection: string;
+};
 export type RefundDetail = {
   paymentIntentId: string;
   proposalTarget: {
@@ -718,7 +731,7 @@ export async function fetchRefundQueue(
   if (!flag.success || !filter.success || !history.success) return { kind: 'STALE' };
   const kind = filter.data;
   const awaitingReview = flag.data === 'true';
-  // Keep existing full-queue links valid. A task may belong to both queues.
+  // A task may belong to multiple queues. Bind links to the active filters.
   const scope = (awaitingReview ? ':awaitingReview' : '') + (kind ? ':kind:' + kind : '');
   const cursorPurpose = CURSOR_PURPOSE + scope;
   const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
@@ -727,9 +740,10 @@ export async function fetchRefundQueue(
   const seen = new Set<string>();
   if (page.params.cursor !== undefined) {
     const payload = verifyPayload(session, cursorPurpose, page.params.cursor, cursorPayload);
-    if (!payload) return { kind: 'STALE' };
-    query.set('cursor', payload.cursor);
-    seen.add(payload.cursor);
+    const cursor = payload && open(payload.target, queueCursorKey(session, cursorPurpose), taskId);
+    if (!cursor) return { kind: 'STALE' };
+    query.set('cursor', cursor);
+    seen.add(cursor);
   }
   const purpose = `${SELECTION_PURPOSE}${scope}:${query.get('cursor') ?? ''}`;
   const selection = verifyPayload(session, purpose, page.params.selection, selectionPayload);
@@ -776,7 +790,6 @@ export async function fetchRefundQueue(
       kind: 'OK',
       detail,
       items: items.map((row) => ({
-        id: row.id,
         paymentIntentId: row.paymentIntentId,
         kind: row.kind,
         attempts: row.attempts,
@@ -784,7 +797,12 @@ export async function fetchRefundQueue(
         selection: signPayload(session, purpose, { snapshot: snapshot(row) }, LINK_TTL_SECONDS),
       })),
       nextCursor: nextCursor
-        ? signPayload(session, cursorPurpose, { cursor: nextCursor }, LINK_TTL_SECONDS)
+        ? signPayload(
+            session,
+            cursorPurpose,
+            { target: seal(nextCursor, queueCursorKey(session, cursorPurpose)) },
+            LINK_TTL_SECONDS,
+          )
         : null,
     };
   } catch (error) {
