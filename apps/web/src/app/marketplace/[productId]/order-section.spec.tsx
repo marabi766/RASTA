@@ -211,7 +211,7 @@ describe('the order section', () => {
     return { env, session };
   }
 
-  async function visit(query: Record<string, string>, ...items: Offer[]) {
+  async function loadComparison(query: Record<string, string>, ...items: Offer[]) {
     const sellers = items.map((item) => qualified(item.supplierOrganizationId));
     const gateway = jest.mocked(callGateway).mockClear();
     gateway
@@ -228,21 +228,55 @@ describe('the order section', () => {
     });
     cleanup();
     const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
-    expect(gateway.mock.calls[1]?.[0].path).toBe(`/v1/products/PRD_1/offers?sort=${query.sort}`);
+    expect(gateway.mock.calls[1]?.[0].path).toBe(
+      `/v1/products/PRD_1/offers?sort=${query.offerSort ?? query.sort}`,
+    );
     for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
     expect(submitPlaceOrder).not.toHaveBeenCalled();
-    const checkout = within(view.getByRole('form', { name: 'ثبت سفارش' }));
-    expect(checkout.getByRole('combobox')).toHaveValue('');
-    expect(checkout.getByRole('button')).toBeDisabled();
+    const form = view.getByRole('form', { name: 'ثبت سفارش' }) as HTMLFormElement;
+    const checkout = within(form);
     expect(checkout.getByRole('textbox')).toHaveValue(query.quantity);
     const comparison = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
     expect(comparison).toHaveValue(query.quantity);
     return {
+      view,
+      form,
       checkout,
       comparison,
       rows: within(view.getByRole('table')).getAllByRole('row').slice(1),
       sort: view.getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement,
     };
+  }
+
+  async function visit(query: Record<string, string>, ...items: Offer[]) {
+    const result = await loadComparison(query, ...items);
+    expect(result.checkout.getByRole('combobox')).toHaveValue('');
+    expect(result.checkout.getByRole('button')).toBeDisabled();
+    return result;
+  }
+
+  function submitSort(form: HTMLFormElement, sort: string): FormData {
+    expect(form.method).toBe('get');
+    expect(form.getAttribute('action')).toBe('/marketplace/PRD_1');
+    fireEvent.change(within(form).getByRole('combobox'), { target: { value: sort } });
+    const submitted = jest.fn((event: Event) => event.preventDefault());
+    form.addEventListener('submit', submitted, { once: true });
+    fireEvent.click(within(form).getByRole('button'));
+    expect(submitted).toHaveBeenCalledTimes(1);
+    return new FormData(form);
+  }
+
+  function applySort(
+    form: HTMLFormElement,
+    ctx: string,
+    sort: string,
+    quantity: string,
+  ): Record<string, string> {
+    const data = submitSort(form, sort);
+    expect([...data.keys()].sort()).toEqual(['ctx', 'quantity', 'sort']);
+    const query = Object.fromEntries(data);
+    expect(query).toEqual({ ctx, sort, quantity });
+    return query as Record<string, string>;
   }
 
   it('links only the active organization’s record while allowing only the other supplier’s order', async () => {
@@ -356,27 +390,12 @@ describe('the order section', () => {
       const cheaper = OFFER('OFR_1', 'ORG-SELLER');
       const second = { ...OFFER('OFR_2', 'ORG-FRESH'), unitPriceMinor: '9007199254740993' };
 
-      function apply(
-        form: HTMLFormElement,
-        sort: string,
-        quantity: string,
-      ): Record<string, string> {
-        expect(form.method).toBe('get');
-        expect(form.getAttribute('action')).toBe('/marketplace/PRD_1');
-        fireEvent.change(within(form).getByRole('combobox'), { target: { value: sort } });
-        const submitted = jest.fn((event: Event) => event.preventDefault());
-        form.addEventListener('submit', submitted, { once: true });
-        fireEvent.click(within(form).getByRole('button'));
-        expect(submitted).toHaveBeenCalledTimes(1);
-        const data = new FormData(form);
-        expect([...data.keys()].sort()).toEqual(['ctx', 'quantity', 'sort']);
-        const query = Object.fromEntries(data);
-        expect(query).toEqual({ ctx, sort, quantity });
-        return query as Record<string, string>;
-      }
-
       const repeat = await visit({ ctx, sort: 'PRICE_ASC', quantity: '3' }, cheaper, second);
-      const byTime = await visit(apply(repeat.sort, 'LEAD_TIME_ASC', '3'), cheaper, second);
+      const byTime = await visit(
+        applySort(repeat.sort, ctx, 'LEAD_TIME_ASC', '3'),
+        cheaper,
+        second,
+      );
       expect(byTime.rows[0]).toHaveTextContent(formatMoney(900000n));
       fireEvent.change(byTime.comparison, { target: { value: '۵' } });
       fireEvent.click(within(byTime.rows[0]!).getByRole('button'));
@@ -384,14 +403,14 @@ describe('the order section', () => {
 
       const repriced = { ...second, version: 2, unitPriceMinor: '9007199254740995' };
       const reduced = { ...cheaper, version: 2, availableQuantity: 4 };
-      const desc = await visit(apply(byTime.sort, 'PRICE_DESC', '5'), repriced, reduced);
+      const desc = await visit(applySort(byTime.sort, ctx, 'PRICE_DESC', '5'), repriced, reduced);
       expect(desc.rows[0]).toHaveTextContent(`جمع برآوردی: ${formatMoney(45035996273704975n)}`);
       expect(desc.rows[1]).toHaveTextContent('موجودی کافی نیست');
       expect(desc.rows[1]).not.toHaveTextContent('جمع برآوردی');
 
       fireEvent.change(desc.checkout.getByRole('textbox'), { target: { value: '۴' } });
       const asc = await visit(
-        apply(desc.sort, 'PRICE_ASC', '4'),
+        applySort(desc.sort, ctx, 'PRICE_ASC', '4'),
         { ...reduced, version: 3, unitPriceMinor: '320001' },
         repriced,
       );
@@ -401,6 +420,193 @@ describe('the order section', () => {
       env.restore();
     }
   });
+
+  const alternative = OFFER('OFR_1', 'ORG-FIRST');
+  const selected = OFFER('OFR_2', 'ORG-SECOND');
+
+  it('keeps the second supplier and edited count across a sort and submits the refreshed form once', async () => {
+    const { env, session } = signedBuyer();
+    const submit = jest.mocked(submitPlaceOrder);
+    try {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const ctx = pageContext(session);
+      const second = {
+        ...selected,
+        unitPriceMinor: '9007199254740993',
+        leadTimeDays: 2,
+        version: 7,
+      };
+      const before = await visit({ ctx, sort: 'PRICE_ASC', quantity: '3' }, alternative, second);
+      const original = new FormData(before.form);
+      fireEvent.click(within(before.rows[1]!).getByRole('button'));
+      fireEvent.change(before.checkout.getByRole('textbox'), { target: { value: '۵' } });
+      const query = applySort(before.sort, ctx, 'PRICE_DESC', '5');
+      // Only a timestamp and two fingerprints may survive the GET.
+      expect(Object.values(window.sessionStorage)).toEqual([
+        expect.stringMatching(/^\d+:[a-z0-9]+\.[a-f0-9]{64}:[a-z0-9]+\.[a-f0-9]{64}$/),
+      ]);
+
+      const sorted = await loadComparison(query, second, alternative);
+      expect(sorted.checkout.getByRole('combobox')).toHaveValue(second.id);
+      expect(within(sorted.rows[0]!).getByRole('button')).toHaveAttribute('aria-pressed', 'true');
+      expect(within(sorted.rows[1]!).getByRole('button')).toHaveAttribute('aria-pressed', 'false');
+      expect(sorted.checkout.getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+        formatMoney(45035996273704965n),
+      );
+      const refreshed = new FormData(sorted.form);
+      expect(refreshed.get(SUBMISSION_FIELD)).not.toBe(original.get(SUBMISSION_FIELD));
+      const confirm = sorted.checkout.getByRole('button');
+      expect(confirm).toBeEnabled();
+      submit.mockResolvedValueOnce({
+        kind: 'OFFER_CHANGED',
+        correlationId: 'COR_STALE',
+        reviewQuantity: '5',
+      });
+      fireEvent.click(confirm);
+      expect(
+        await sorted.view.findByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' }),
+      ).toBeVisible();
+      expect(submit).toHaveBeenCalledTimes(1);
+      const payload = submit.mock.calls[0]![1];
+      expect(payload.getAll('offerId')).toEqual([second.id]);
+      expect(payload.getAll('quantity')).toEqual(['5']);
+      expect(payload.get(SUBMISSION_FIELD)).toBe(refreshed.get(SUBMISSION_FIELD));
+      expect(payload.get(CSRF_FIELD)).toBe(session.csrfToken);
+      expect(payload.has('unitPriceMinor')).toBe(false);
+      const stamp = payload.get(offerStampField(second.id));
+      expect(stamp).toBe(refreshed.get(offerStampField(second.id)));
+      expect(drawnOffer(session, stamp, second.id)).toMatchObject({
+        offerId: second.id,
+        version: second.version,
+      });
+      expect(drawnOffer(session, stamp, alternative.id)).toBeNull();
+    } finally {
+      submit.mockReset();
+      window.sessionStorage.clear();
+      env.restore();
+    }
+  });
+
+  it('restores a dropdown choice only once when sorting within a catalogue continuation', async () => {
+    const { env, session } = signedBuyer();
+    try {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const initial = {
+        ctx: pageContext(session),
+        sort: 'PRICE_ASC',
+        cursor: `PRD_50.${'c'.repeat(64)}`,
+        quantity: '3',
+      };
+      const before = await visit(initial, alternative, selected);
+      fireEvent.change(before.checkout.getByRole('combobox'), { target: { value: selected.id } });
+      fireEvent.change(before.comparison, { target: { value: '۰۰۵' } });
+      const query = { ...initial, offerSort: 'PRICE_DESC', quantity: '5' };
+      expect(Object.fromEntries(submitSort(before.sort, query.offerSort))).toEqual(query);
+      const sorted = await loadComparison(query, selected, alternative);
+      expect(sorted.checkout.getByRole('combobox')).toHaveValue(selected.id);
+      await visit(query, selected, alternative);
+    } finally {
+      window.sessionStorage.clear();
+      env.restore();
+    }
+  });
+
+  it.each(['login', 'organization', 'quantity', 'sort', 'expired', 'storage denied'])(
+    'discards a sort choice outside its original context (%s)',
+    async (change) => {
+      const { env, session } = signedBuyer();
+      try {
+        jest.mocked(currentSession).mockResolvedValue(session);
+        const ctx = pageContext(session);
+        const before = await visit(
+          { ctx, sort: 'PRICE_ASC', quantity: '3' },
+          alternative,
+          selected,
+        );
+        fireEvent.click(within(before.rows[1]!).getByRole('button'));
+        const denied =
+          change === 'storage denied'
+            ? jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+                throw new DOMException('Storage disabled', 'SecurityError');
+              })
+            : undefined;
+        let query: Record<string, string>;
+        try {
+          query = applySort(before.sort, ctx, 'PRICE_DESC', '3');
+        } finally {
+          denied?.mockRestore();
+        }
+        if (change === 'expired') {
+          const key = window.sessionStorage.key(0)!;
+          const saved = window.sessionStorage.getItem(key)!;
+          window.sessionStorage.setItem(key, saved.replace(/^\d+:/, '1:'));
+        }
+        const next = { ...session };
+        if (change === 'login') next.csrfToken = 'new-test-login';
+        if (change === 'organization') {
+          next.organizationId = 'ORG-OTHER-BUYER';
+          next.accessToken = actingAccessToken(next.organizationId, ['PROCUREMENT_USER']);
+        }
+        jest.mocked(currentSession).mockResolvedValue(next);
+        await visit(
+          {
+            ...query,
+            ctx: pageContext(next),
+            quantity: change === 'quantity' ? '4' : '3',
+            sort: change === 'sort' ? 'LEAD_TIME_ASC' : 'PRICE_DESC',
+          },
+          selected,
+          alternative,
+        );
+        jest.mocked(currentSession).mockResolvedValue(session);
+        await visit(query, selected, alternative);
+      } finally {
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
+
+  it.each([
+    ['withdrawn', []],
+    ['revised', [{ ...selected, version: 2 }]],
+    ['repriced without a version bump', [{ ...selected, unitPriceMinor: '300001' }]],
+    ['from another supplier', [{ ...selected, supplierOrganizationId: 'ORG-THIRD' }]],
+    ['no longer orderable', [{ ...selected, supplierOrganizationId: ORDERING.organizationId }]],
+    ['no longer qualified', [{ ...selected, supplierQualification: 'UNAVAILABLE' }]],
+    ['short of stock', [{ ...selected, availableQuantity: 4 }]],
+    ['still in stock with a new limit', [{ ...selected, availableQuantity: 10 }]],
+    ['subject to a higher minimum', [{ ...selected, minimumQuantity: 2 }]],
+    ['slower', [{ ...selected, leadTimeDays: 6 }]],
+  ] as const)(
+    'requires a new choice after sorting when the selected offer is %s',
+    async (_, items) => {
+      const { env, session } = signedBuyer();
+      try {
+        jest.mocked(currentSession).mockResolvedValue(session);
+        const ctx = pageContext(session);
+        const before = await visit(
+          { ctx, sort: 'PRICE_ASC', quantity: '3' },
+          alternative,
+          selected,
+        );
+        fireEvent.change(before.checkout.getByRole('combobox'), { target: { value: selected.id } });
+        fireEvent.change(before.comparison, { target: { value: '۵' } });
+        const query = applySort(before.sort, ctx, 'LEAD_TIME_ASC', '5');
+        const sorted = await visit(query, ...items, alternative);
+        expect(sorted.checkout.getByText(/پیشنهاد انتخاب‌شده تغییر کرده/)).toBeVisible();
+        fireEvent.click(sorted.checkout.getByRole('button'));
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        fireEvent.click(within(sorted.rows.at(-1)!).getByRole('button'));
+        expect(sorted.checkout.getByRole('combobox')).toHaveValue(alternative.id);
+        expect(sorted.checkout.getByRole('button')).toBeEnabled();
+        await visit(query, selected, alternative);
+      } finally {
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
 
   it('omits invalid or cleared input from sorting without restoring the repeat count', () => {
     const { getByRole } = screen(page(first), { ...ORDERING, initialQuantity: '5' });

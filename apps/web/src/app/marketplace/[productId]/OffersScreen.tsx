@@ -31,6 +31,7 @@ import {
 } from '@/lib/offer-supplier-standing';
 import { formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
+import { fingerprintOf } from '@/lib/record-fingerprint';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
 import type { SELLER_PREVIEW } from '../seller-preview';
@@ -40,6 +41,7 @@ import {
   ComparisonQuantity,
   OfferEstimate,
   OfferSelection,
+  OfferSortForm,
   PlaceOrderForm,
   type PlaceOrderFormProps,
   SortQuantity,
@@ -135,13 +137,7 @@ function SortControl({
   preservedQuantity?: string;
 }): React.JSX.Element {
   return (
-    <form
-      method="get"
-      action={action}
-      rel="noreferrer"
-      className="flex flex-wrap items-end gap-4"
-      aria-label="ترتیب پیشنهادها"
-    >
+    <OfferSortForm action={action} sortName={sortName}>
       <ContextField context={context} />
       {filters}
       {preservedQuantity ? (
@@ -159,7 +155,7 @@ function SortControl({
       </label>
 
       <Button type="submit">اعمال</Button>
-    </form>
+    </OfferSortForm>
   );
 }
 
@@ -441,13 +437,13 @@ export function OffersScreen({
       (offers.kind === 'OK' && !validOfferSnapshot(productId, offers.data.items)))
   ) {
     return (
-      <>
+      <OfferSelection>
         <PageHeader title="مقایسهٔ پیشنهادها" />
         {backToResults}
         <DemoModeNotice mode={demoMode} />
         <Alert tone="warning">اطلاعات پیشنهادها معتبر نیست. صفحه را تازه کنید.</Alert>
         {retry}
-      </>
+      </OfferSelection>
     );
   }
   // Resolve scope and the return target once for both the table and the selected offer.
@@ -493,6 +489,26 @@ export function OffersScreen({
             confirmedForOrder(offer, standing.state),
         )
       : [];
+  // Only the offer sort and edited quantity may change on this GET.
+  const sortScope =
+    ordering && orderable.length && product.kind === 'OK'
+      ? fingerprintOf(
+          JSON.stringify([
+            ordering.binding.session,
+            ordering.binding.owner,
+            context,
+            productId,
+            product.data.unit,
+            q,
+            category,
+            limit,
+            cursor,
+            cursor ? catalogue.sort : undefined,
+            sellerPreview?.from,
+            sellerPreview?.focus,
+          ]),
+        )
+      : undefined;
   const title =
     product.kind === 'OK'
       ? product.data.name
@@ -501,7 +517,7 @@ export function OffersScreen({
         : 'مقایسهٔ پیشنهادها';
 
   return (
-    <OfferSelection>
+    <OfferSelection scope={sortScope} sort={sort}>
       <PageHeader
         className="wrap-anywhere"
         title={<IsolatedText>{title}</IsolatedText>}
