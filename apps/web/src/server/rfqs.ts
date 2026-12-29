@@ -222,20 +222,65 @@ export function fetchRfqs(
     'MALFORMED',
   );
 }
+
+// Keep the grouped demand out of the readable confirmation payload.
+function groupTag(rfq: RfqDetail, aggregationId: string): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rfq-approval-group/v1',
+        rfq.organizationId,
+        rfq.id,
+        aggregationId,
+        rfq.productId,
+        rfq.procurementNature,
+        rfq.totalQuantity,
+      ]),
+    )
+    .digest('base64url');
+}
+
+async function readDetail<T>(
+  session: WebSession,
+  id: string,
+  side: RfqSide | undefined,
+  projectDetail: (rfq: RfqDetail, aggregationId: string) => T,
+): Promise<ReadResult<T>> {
+  if (!rfqIdSchema.safeParse(id).success) return { kind: 'NOT_FOUND' };
+  // Capture the validated ID before redaction. Project only an authorized result.
+  let aggregationId: string | null = null;
+  const result = await read(
+    session,
+    `/v1/rfqs/${encodeURIComponent(id)}`,
+    detail,
+    side,
+    (row, authorizeAndRedact) => {
+      aggregationId = row.aggregationId;
+      return row.id === id && authorizeAndRedact(row);
+    },
+    'NOT_FOUND',
+  );
+  if (result.kind !== 'OK') return result;
+  if (aggregationId === null) return { kind: 'NOT_FOUND' };
+  return { kind: 'OK', data: projectDetail(result.data, aggregationId) };
+}
+
 export function fetchRfq(
   session: WebSession,
   id: string,
   side?: RfqSide,
 ): Promise<ReadResult<RfqDetail>> {
-  if (!rfqIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'NOT_FOUND' });
-  return read(
-    session,
-    `/v1/rfqs/${encodeURIComponent(id)}`,
-    detail,
-    side,
-    (row, authorizeAndRedact) => row.id === id && authorizeAndRedact(row),
-    'NOT_FOUND',
-  );
+  return readDetail(session, id, side, (rfq) => rfq);
+}
+
+export function fetchRfqForApproval(
+  session: WebSession,
+  id: string,
+): Promise<ReadResult<RfqDetail & { group: string }>> {
+  return readDetail(session, id, 'BUYER', (rfq, aggregationId) => ({
+    ...rfq,
+    group: groupTag(rfq, aggregationId),
+  }));
 }
 
 // ADR-070 §4. Reject unexpected fields, especially on the sealed projection.
