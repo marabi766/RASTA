@@ -1,0 +1,257 @@
+import 'reflect-metadata';
+import { rmSync } from 'node:fs';
+import { type INestApplication, VersioningType } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import { DLQ_REASONS } from '@rasta/contracts';
+import {
+  AllExceptionsFilter,
+  AUTH_OPTIONS,
+  AuthGuard,
+  EXCEPTION_FILTER_LOGGER,
+  type HandlerOutcome,
+  RequestContextMiddleware,
+  RolesGuard,
+  runWithContext,
+  tryGetContext,
+} from '@rasta/nest-common';
+import request from 'supertest';
+import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
+import { LedgerService } from '../src/ledger/ledger.service';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { RewardFixtureJournal } from '../src/reward/fixture-journal';
+import {
+  createPendingFixtureDirectory,
+  openPendingFixtureStore,
+} from '../src/reward/fixture-store';
+import { ParticipationService } from '../src/reward/participation.service';
+import { RecognitionService } from '../src/reward/recognition.service';
+import { RewardController } from '../src/reward/reward.controller';
+import { RewardService } from '../src/reward/reward.service';
+import { IdempotencyStore } from '../src/shared/idempotency';
+import { ENV } from '../src/tokens';
+import { WalletService } from '../src/wallet/wallet.service';
+import {
+  asOf,
+  fixtureEnv,
+  missedAwards,
+  organizationId,
+  rows,
+  system,
+  userId,
+} from './reward-fixture-recovery.fixture';
+
+const { award } = rows[0];
+const { issuanceId } = award;
+const statementPath = '/v1/rewards/me/issuance/statement';
+const actors = new Map([
+  ['owner', { organizationId, userId, role: 'DRIVER' }],
+  ['peer', { organizationId, userId: 'USR-TEST-PEER', role: 'DRIVER' }],
+  ['foreign', { organizationId: 'ORG-TEST-OTHER', userId, role: 'DRIVER' }],
+  ['auditor', { organizationId, userId, role: 'AUDITOR' }],
+]);
+
+async function openApi(unexpected: () => never): Promise<INestApplication> {
+  const tokenVerifier = {
+    verifyUserToken: async (sub: string) => {
+      const actor = actors.get(sub);
+      if (!actor) throw new Error('Unknown test identity');
+      return {
+        sub,
+        rastaUserId: actor.userId,
+        organizationId: actor.organizationId,
+        organizationIds: [actor.organizationId],
+        organizationRoles: [actor.organizationId + ':' + actor.role],
+        roles: [],
+        username: 'test',
+        expiresAt: Date.now() + 60_000,
+      };
+    },
+  };
+  const module = await Test.createTestingModule({
+    controllers: [RewardController],
+    providers: [
+      RewardService,
+      { provide: ENV, useValue: fixtureEnv },
+      { provide: ParticipationService, useValue: {} },
+      { provide: RecognitionService, useValue: {} },
+      { provide: IdempotencyStore, useValue: {} },
+      {
+        provide: PrismaService,
+        useValue: {
+          transaction: unexpected,
+          get client() {
+            return unexpected();
+          },
+        },
+      },
+      { provide: LedgerService, useValue: { enqueue: unexpected } },
+      { provide: WalletService, useValue: { credit: unexpected } },
+      { provide: AUTH_OPTIONS, useValue: { serviceName: 'economic-service', tokenVerifier } },
+      { provide: APP_GUARD, useClass: AuthGuard },
+      { provide: APP_GUARD, useClass: RolesGuard },
+      AllExceptionsFilter,
+      {
+        provide: EXCEPTION_FILTER_LOGGER,
+        useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      },
+    ],
+  }).compile();
+  const app = module.createNestApplication({ logger: false });
+  app.enableVersioning({ type: VersioningType.URI });
+  app.useGlobalFilters(module.get(AllExceptionsFilter));
+  const context = new RequestContextMiddleware();
+  app.use(context.use.bind(context));
+  await app.init();
+  return app;
+}
+
+describe('persisted insurance reward delivery to the authenticated member statement', () => {
+  let directory: string;
+  beforeEach(() => {
+    directory = createPendingFixtureDirectory();
+  });
+  afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  it('freezes one capped grant and compensates it once across consumer restarts', async () => {
+    const unexpected = jest.fn((): never => {
+      throw new Error('Unexpected broker, legacy source or financial operation');
+    });
+    const app = await openApi(unexpected);
+    try {
+      const rewards = app.get(RewardService);
+      const prisma = app.get(PrismaService);
+      expect(rewards.grantsEnabled).toBe(false);
+      expect(rewards.grantsAvailable).toBe(false);
+
+      const issued = { organizationId, issuanceId, status: 'ISSUED' };
+      const revoked = { ...issued, status: 'REVOKED' };
+      const revokedAt = '2026-04-01T00:00:00Z';
+      let cancelled = false;
+      const callers: unknown[] = [];
+      const readIssuance = jest.fn(async (tenant: string, id: string): Promise<unknown> => {
+        callers.push(tryGetContext());
+        if (tenant !== organizationId || id !== issuanceId) return null;
+        return {
+          ...award,
+          kind: 'NEW_SALE',
+          verified: true,
+          simulated: false,
+          issuedAt: '2026-03-31T23:59:59Z',
+          status: cancelled ? 'REVOKED' : 'ISSUED',
+          revokedAt: cancelled ? revokedAt : null,
+        };
+      });
+      const owner = { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance };
+      const openingUsage = 2;
+      const resolveFixture = jest.fn(
+        missedAwards(new Set(), [rows[0]], undefined, openingUsage).resolveFixture,
+      );
+      const open = () => openPendingFixtureStore(directory);
+      const journal = () => new RewardFixtureJournal(open(), fixtureEnv);
+      // The API keeps one independent reader while every delivery reopens the durable store.
+      runWithContext(system, () =>
+        rewards.restoreFixtureStatements(open(), { issuances: { owner, asOf } }),
+      );
+      async function deliver(signal: typeof issued): Promise<HandlerOutcome> {
+        const consumer = new RewardTriggerConsumer(
+          unexpected,
+          prisma,
+          rewards,
+          { maintenanceRequest: unexpected, usageRecord: unexpected, statement: unexpected },
+          { owner, resolveFixture, journal: journal() },
+        );
+        try {
+          await consumer.onModuleInit();
+          return await runWithContext(system, () => consumer.handleIssuance(signal, asOf));
+        } finally {
+          await consumer.stop();
+        }
+      }
+      const snapshot = () => runWithContext(system, () => open().readIssuances(organizationId));
+      const statement = (actor: string) =>
+        request(app.getHttpServer())
+          .post(statementPath)
+          .set('Authorization', 'Bearer ' + actor);
+      const checkOwner = async (
+        compensationPoints: string,
+        remainingPoints: string,
+      ): Promise<void> => {
+        await statement('owner')
+          .send({ issuanceId })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, {
+            source: 'FIXTURE',
+            statement: { originalPoints: '3', compensationPoints, remainingPoints },
+          });
+      };
+      const checkIsolation = async (): Promise<void> => {
+        const foreign = await statement('foreign').send({ issuanceId }).expect(403);
+        for (const field of [
+          issuanceId,
+          userId,
+          'originalPoints',
+          'compensationPoints',
+          'remainingPoints',
+        ]) {
+          expect(foreign.text).not.toContain(field);
+        }
+        await statement('peer')
+          .send({ issuanceId })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, { source: 'FIXTURE', statement: null });
+      };
+
+      await expect(deliver(issued)).resolves.toBeUndefined();
+      const granted = snapshot();
+      expect(granted).toEqual(expect.any(String));
+      await checkOwner('0', '3');
+      await checkIsolation();
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+      await expect(deliver(issued)).resolves.toBe('SKIPPED');
+      expect(snapshot()).toBe(granted);
+
+      cancelled = true;
+      await expect(deliver(revoked)).resolves.toBeUndefined();
+      const compensated = snapshot();
+      expect(compensated).not.toBe(granted);
+      await checkOwner('-3', '0');
+      await expect(deliver(revoked)).resolves.toBe('SKIPPED');
+      expect(snapshot()).toBe(compensated);
+      await expect(deliver(issued)).rejects.toMatchObject({
+        reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+      });
+
+      const awards = runWithContext(
+        system,
+        () =>
+          journal()
+            .restoreIssuances({ organizationId }, owner, asOf)
+            ?.checkpoint({ organizationId })?.awards,
+      );
+      expect(awards).toMatchObject([
+        {
+          grant: { ...award, points: 5, periodKey: '2026-03', periodCap: 5, opening: openingUsage },
+          evidence: {
+            original: { ...award, frozenPoints: 3 },
+            offsets: [{ ...award, revokedAt, points: -3 }],
+          },
+        },
+      ]);
+      await request(app.getHttpServer()).post(statementPath).send({ issuanceId }).expect(401);
+      await statement('auditor').send({ issuanceId }).expect(403);
+      await checkIsolation();
+      await statement('peer').send({ issuanceId, beneficiaryUserId: userId }).expect(400);
+      await checkOwner('-3', '0');
+      expect(snapshot()).toBe(compensated);
+      expect(readIssuance.mock.calls).toEqual(Array(5).fill([organizationId, issuanceId]));
+      expect(callers).toEqual(Array(5).fill(system));
+      expect(resolveFixture).toHaveBeenCalledTimes(1);
+      expect(rewards.grantsEnabled).toBe(false);
+      expect(rewards.grantsAvailable).toBe(false);
+      expect(unexpected).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
