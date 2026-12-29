@@ -19,11 +19,15 @@ export function demandListNavigation(
 } {
   const rawStatus = typeof params.status === 'string' ? params.status.trim() : undefined;
   const status = isDemandStatus(rawStatus) ? rawStatus : undefined;
+  // Legacy links trim the cursor. A signed trail authenticates its exact target.
+  const hasHistory = params.history !== undefined;
+  const rawCursor =
+    !hasHistory && typeof params.cursor === 'string' ? params.cursor.trim() : params.cursor;
   // An invalid supplied filter cannot authenticate a history from the unfiltered list.
   const cursor =
-    params.history !== undefined && params.status !== undefined && !status
+    hasHistory && params.status !== undefined && !status
       ? undefined
-      : discoveryCursorSchema.safeParse(params.cursor).data;
+      : discoveryCursorSchema.safeParse(rawCursor).data;
   const {
     cursor: current,
     history,

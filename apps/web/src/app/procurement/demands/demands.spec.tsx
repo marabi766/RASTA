@@ -522,14 +522,21 @@ describe('buyer demand pages', () => {
 
   it('resets the cursor on status changes and drops malformed or out-of-scope history', async () => {
     useUnresolvedStore(memoryUnresolvedStore());
-    const gateway = jest.mocked(callGateway).mockResolvedValue({
-      data: { items: [DEMAND], nextCursor: 'second-page' },
-      correlationId: 'demands-page',
-    });
+    const gateway = jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({
+        data: { items: [DEMAND], nextCursor: 'second-page' },
+        correlationId: 'demands-page',
+      })
+      .mockResolvedValue({
+        data: { items: [], nextCursor: null },
+        correlationId: 'demands-end',
+      });
     const first = { ctx: pageContext(buyer), status: DEMAND.status };
     const list = render(await demandList(first));
     const second = routeParams(pageLink('صفحه بعد'));
     list.rerender(await demandList(second));
+    expect(routeParams(pageLink('صفحه قبل'))).toEqual(first);
     const otherStatus = routeParams(pageLink(labels.demandStatusLabel('LAPSED')));
     expect(otherStatus).toEqual({ ...first, status: 'LAPSED' });
     expect(routeParams(pageLink('همه وضعیت‌ها'))).toEqual({});
@@ -537,7 +544,9 @@ describe('buyer demand pages', () => {
     const malformed: PageParams[] = [
       { ...second, history: 'invalid!' },
       { ...second, history: ['repeated', 'repeated'] },
+      { ...second, history: 'x'.repeat(2305) },
       { ...second, cursor: 'other-page' },
+      { ...second, cursor: 'second-page ' },
       { ...second, status: otherStatus.status },
     ];
     for (const params of malformed) {
@@ -546,11 +555,71 @@ describe('buyer demand pages', () => {
       const { searchParams } = new URL(request.path, request.baseUrl);
       expect(searchParams.get('status')).toBe(params.status);
       expect(searchParams.has('cursor')).toBe(false);
+      expect(screen.getByText('نیازی نیست')).toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'صفحه قبل' })).toBeNull();
     }
     list.unmount();
     await renderDetail({ ...second, history: 'invalid!' });
     expect(routeParams(backHref()!)).toEqual(first);
+  });
+
+  it('keeps the original trimming of standalone cursors on the list and detail', async () => {
+    useUnresolvedStore(memoryUnresolvedStore());
+    const gateway = jest.mocked(callGateway).mockResolvedValue({
+      data: { items: [DEMAND], nextCursor: null },
+      correlationId: 'demands-page',
+    });
+    const cursor = 'second +/=&page'.padEnd(512, 'x');
+    const params = { ctx: pageContext(buyer), cursor: ` ${cursor} ` };
+    const list = render(await demandList(params));
+    const [request] = gateway.mock.calls[0]!;
+    expect(new URL(request.path, request.baseUrl).searchParams.get('cursor')).toBe(cursor);
+    expect(routeParams(pageLink(/DMR_1/))).toEqual({ ...params, cursor });
+    list.unmount();
+    await renderDetail(params);
+    expect(routeParams(backHref()!)).toEqual({ ...params, cursor });
+  });
+
+  it('rejects unfiltered history with a malformed filter or a new organization tag', async () => {
+    useUnresolvedStore(memoryUnresolvedStore());
+    const gateway = jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({
+        data: { items: [DEMAND], nextCursor: 'private-cursor' },
+        correlationId: 'demands-page',
+      })
+      .mockResolvedValue({ data: { items: [], nextCursor: null }, correlationId: 'empty' });
+    const list = render(await demandList({}));
+    const second = routeParams(pageLink('صفحه بعد'));
+    expect(second).toEqual({
+      ctx: pageContext(buyer),
+      cursor: 'private-cursor',
+      history: expect.any(String),
+    });
+    const organizationId = 'ORG-OTHER';
+    const other = {
+      ...buyer,
+      organizationId,
+      accessToken: actingAccessToken(organizationId, ['PROCUREMENT_USER'], {
+        sub: buyer.subject,
+        rasta_uid: 'USR_1',
+      }),
+    };
+    const replays: [WebSession, PageParams][] = [
+      [buyer, { ...second, status: 'UNKNOWN' }],
+      [buyer, { ...second, status: [DEMAND.status, DEMAND.status] }],
+      [other, { ...second, ctx: pageContext(other) }],
+    ];
+    for (const [session, params] of replays) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      list.rerender(await demandList(params));
+      const [request] = gateway.mock.calls.at(-1)!;
+      expect(request.credential).toMatchObject({ organizationId: session.organizationId });
+      expect(request.path).not.toMatch(/cursor=|history=|status=/);
+      expect(screen.getByText('نیازی نیست')).toBeInTheDocument();
+      expectNotDisclosed(list.container.innerHTML, ['private-cursor', second.history as string]);
+    }
+    expect(gateway).toHaveBeenCalledTimes(1 + replays.length);
   });
 
   it('returns to the filtered page that linked to the detail', async () => {

@@ -61,12 +61,8 @@ export type DemandRecord = z.infer<typeof demandSchema>;
 
 const demandPageSchema = z.object({
   items: z.array(demandSchema),
-  // The demand route trims query values. An opaque cursor must survive that round trip.
-  nextCursor: z
-    .string()
-    .min(1)
-    .refine((cursor) => cursor.trim() === cursor)
-    .nullable(),
+  // Every continuation must round-trip through the route, including standalone links.
+  nextCursor: discoveryCursorSchema.refine((cursor) => cursor.trim() === cursor).nullable(),
 });
 
 const aggregationFields = z.object({
@@ -163,11 +159,7 @@ const contributionPageSchema = demandPageSchema
   .extend({
     items: z.array(contributionSchema).max(DEMANDS_PER_PAGE),
   })
-  .refine(
-    ({ items, nextCursor }) =>
-      (nextCursor === null || discoveryCursorSchema.safeParse(nextCursor).success) &&
-      new Set(items.map((item) => item.id)).size === items.length,
-  );
+  .refine(({ items }) => new Set(items.map((item) => item.id)).size === items.length);
 
 export interface DemandPage {
   readonly items: readonly DemandRecord[];
