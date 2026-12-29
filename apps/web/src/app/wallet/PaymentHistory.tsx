@@ -68,7 +68,7 @@ export function OrderRefundReview({ review }: { review: WalletRefundReview | nul
               تراکنش پرداخت <Identifier>{review.transactionId}</Identifier>
             </p>
             <ul className="mt-4 space-y-3">
-              {review.rows.map(({ returnId, href, postedMinor }) => (
+              {review.rows.map(({ returnId, href, postedMinor, transactionHref }) => (
                 <li key={returnId} className="space-y-2 border-t border-border pt-3">
                   <p>
                     درخواست بازگشت کالا <Identifier>{returnId}</Identifier>
@@ -84,9 +84,20 @@ export function OrderRefundReview({ review }: { review: WalletRefundReview | nul
                       <bdi>{formatMoney(postedMinor, IRR)}</bdi> به کیف پول خریدار برگشت.
                     </Alert>
                   )}
-                  <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer">
-                    مشاهدهٔ جزئیات بازگشت کالا
-                  </ButtonLink>
+                  <div className="flex flex-wrap gap-2">
+                    <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer">
+                      مشاهدهٔ جزئیات بازگشت کالا
+                    </ButtonLink>
+                    {postedMinor !== null && transactionHref && (
+                      <ButtonLink
+                        href={transactionHref}
+                        tone="secondary"
+                        referrerPolicy="no-referrer"
+                      >
+                        مشاهدهٔ تراکنش بازپرداخت
+                      </ButtonLink>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>

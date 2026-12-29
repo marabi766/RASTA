@@ -271,14 +271,13 @@ export interface ReturnRefundEvidence {
   readonly posting?: Pick<Transaction, 'settledAt' | 'netAmountMinor'>;
 }
 
-export async function readReturnRefundEvidence(
+async function readVerifiedReversal(
   session: WebSession,
   id: string,
   request: ReturnRequest,
   order: ReturnOrder | null,
   shipments: ShipmentAssessment | null,
-  options?: { readonly includeTransaction: boolean },
-): Promise<ReturnRefundEvidence | null> {
+): Promise<{ readonly record: ReturnReversal; readonly ceiling: bigint } | 'UNVERIFIED' | null> {
   const caller = returnCallerOf(session);
   if (
     request.status !== 'RESOLVED' ||
@@ -289,16 +288,15 @@ export async function readReturnRefundEvidence(
   )
     return null;
 
-  const unavailable = { refund: { status: 'UNVERIFIED' } } as const;
   if (request.id !== id || !order?.economicSettlementId || !order.economicTransactionId)
-    return unavailable;
+    return 'UNVERIFIED';
   const ceiling = disposedValue(request, order, shipments);
-  if (ceiling === null || ceiling <= 0n) return unavailable;
+  if (ceiling === null || ceiling <= 0n) return 'UNVERIFIED';
 
   // Only the settlement owner verifies this return's posted reversal journal
   // before reporting APPLIED. A provider refund cannot establish that credit.
   const result = await fetchReturnReversal(session, order.economicSettlementId, id);
-  if (result?.kind !== 'OK') return unavailable;
+  if (result?.kind !== 'OK') return 'UNVERIFIED';
   const record = result.data;
   if (
     record.orderId !== order.id ||
@@ -307,14 +305,29 @@ export async function readReturnRefundEvidence(
     record.settlementId !== order.economicSettlementId ||
     record.payerOrganizationId !== order.buyerOrganizationId ||
     record.payeeOrganizationId !== order.supplierOrganizationId ||
-    record.grossAmountMinor !== order.totalAmountMinor
+    record.grossAmountMinor !== order.totalAmountMinor ||
+    (record.outcome.status === 'APPLIED' && BigInt(record.outcome.grossMinor) > ceiling)
   )
-    return unavailable;
+    return 'UNVERIFIED';
+  return { record, ceiling };
+}
+
+export async function readReturnRefundEvidence(
+  session: WebSession,
+  id: string,
+  request: ReturnRequest,
+  order: ReturnOrder | null,
+  shipments: ShipmentAssessment | null,
+  options?: { readonly includeTransaction: boolean },
+): Promise<ReturnRefundEvidence | null> {
+  const checked = await readVerifiedReversal(session, id, request, order, shipments);
+  if (!checked) return null;
+  if (checked === 'UNVERIFIED') return { refund: { status: 'UNVERIFIED' } };
+  const { record, ceiling } = checked;
   const { outcome } = record;
   if (outcome.status !== 'APPLIED') return { refund: { status: outcome.status } };
-  if (BigInt(outcome.grossMinor) > ceiling) return unavailable;
-  // Only the detail page needs a destination. Its availability cannot change
-  // the journal evidence or add transaction reads to order and list summaries.
+  // Only the detail page needs a separate transaction read. Its availability
+  // cannot change the journal evidence or add reads to list summaries.
   const transaction = options?.includeTransaction
     ? await postedTransaction(session, record)
     : undefined;
@@ -405,6 +418,7 @@ export type OrderReturnOutcome =
   | Exclude<Outcome, { status: 'APPLIED' }>
   | (Pick<Extract<Outcome, { status: 'APPLIED' }>, 'status' | 'grossMinor'> & {
       readonly settlementHref: string;
+      readonly transactionHref?: string;
     });
 
 export interface OrderReturnCredit {
@@ -472,6 +486,7 @@ export async function readOrderReturnCredit(
 
   const settlementId = order.economicSettlementId;
   const byRequest = new Map<string, OrderReturnOutcome>();
+  const seenReversals = new Set<string>();
   let applied = 0n;
   for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
     const batch = resolved.slice(offset, offset + REFUND_BATCH_SIZE);
@@ -479,30 +494,44 @@ export async function readOrderReturnCredit(
       batch.map(async (request) => {
         const listed = await fetchReturnShipments(session, request.id, SHIPMENT_PAGES_PER_RETURN);
         if (listed.kind !== 'OK' || listed.data.items.length !== 1) return null;
-        const refund = await readReturnRefund(
+        const checked = await readVerifiedReversal(
           session,
           request.id,
           request,
           order,
           assessShipments(request, listed),
         );
-        if (!refund || refund.status === 'UNVERIFIED') return null;
-        // Keep the received-value ceiling private to the detail view.
-        const outcome: OrderReturnOutcome =
-          refund.status === 'APPLIED'
-            ? {
-                status: refund.status,
-                grossMinor: refund.grossMinor,
-                settlementHref: settlementReturnHref(session, settlementId, request.id),
-              }
-            : { status: refund.status };
-        return { id: request.id, outcome };
+        if (!checked || checked === 'UNVERIFIED') return null;
+        return { id: request.id, outcome: checked.record.outcome };
       }),
     );
     for (const refund of refunds) {
       if (!refund) return null;
-      byRequest.set(refund.id, refund.outcome);
-      if (refund.outcome.status === 'APPLIED') applied += BigInt(refund.outcome.grossMinor);
+      const { id, outcome } = refund;
+      if (outcome.status !== 'APPLIED') {
+        byRequest.set(id, { status: outcome.status });
+        continue;
+      }
+      // Check the whole order before the wallet narrows it to a selected return.
+      // One posted journal cannot account for two credits, even in separate batches.
+      const { reversalId, grossMinor } = outcome;
+      if (reversalId) {
+        if (seenReversals.has(reversalId)) return null;
+        seenReversals.add(reversalId);
+      }
+      byRequest.set(id, {
+        status: outcome.status,
+        grossMinor,
+        settlementHref: settlementReturnHref(session, settlementId, id),
+        // The wallet already verified this payment. Legacy credits without a
+        // reversal reference establish an amount only.
+        ...(payment &&
+        reversalId &&
+        (payment.status === 'REVERSED' || payment.status === 'PARTIALLY_REVERSED')
+          ? { transactionHref: refundTransactionHref(session, id, payment) }
+          : {}),
+      });
+      applied += BigInt(grossMinor);
     }
   }
   const original = BigInt(order.totalAmountMinor);

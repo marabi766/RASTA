@@ -1,5 +1,5 @@
 import { expectNotDisclosed } from '@rasta/testing';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import { formatMoney } from '@/lib/format';
@@ -1153,6 +1153,8 @@ describe('resolved return to payer settlement', () => {
     const openReturn = 'مشاهدهٔ جزئیات بازگشت کالا';
     const back = 'بازگشت به کیف پول و بررسی دوبارهٔ بازپرداخت';
     const unavailable = /بازپرداختی برای این پرداخت قابل تأیید نیست/;
+    const sibling = { ...request, id: second.id, returnShipmentId: 'RSP_' + 'D'.repeat(26) };
+    const siblingReversalId = 'SRV_' + 'D'.repeat(26);
 
     beforeEach(() => {
       jest.mocked(callGatewayWrite).mockClear();
@@ -1179,6 +1181,57 @@ describe('resolved return to payer settlement', () => {
           searchParams: Promise.resolve(url ? Object.fromEntries(url.searchParams) : {}),
         }),
       );
+    }
+
+    function refundRow(id: string): HTMLElement {
+      const row = screen.getByText(id).closest('li');
+      if (!row) throw new Error('Missing refund row');
+      return row;
+    }
+
+    function expectNoRefundTransaction(container: HTMLElement = document.body): void {
+      expect(within(container).queryByRole('link', { name: transactionName })).toBeNull();
+      expect(
+        container.querySelector('a[href^="/transactions/"], a[href*="returnOrigin"]'),
+      ).toBeNull();
+      expect(document.body).not.toHaveTextContent(
+        /واریز موفق|انتقال بانکی انجام شد|پرداخت بانکی موفق/,
+      );
+    }
+
+    async function showPair(
+      url: URL,
+      siblingOutcome: typeof reversal.outcome | typeof pending.outcome,
+    ): Promise<void> {
+      respond(
+        wallet,
+        empty,
+        provider,
+        transaction,
+        settlement,
+        { items: [sibling, request] },
+        order,
+        {
+          items: shipments.items.map((row) => ({
+            ...row,
+            id: sibling.returnShipmentId,
+            returnRequestId: sibling.id,
+          })),
+        },
+        shipments,
+        {
+          ...reversal,
+          returnRequestId: sibling.id,
+          outcome: siblingOutcome,
+        },
+        reversal,
+      );
+      await showWallet(url);
+      expectScopedReads(payer, [
+        ...reviewReads.slice(0, -2),
+        ...reviewReads.slice(-2).flatMap((path) => [path.replace(RETURN_ID, sibling.id), path]),
+      ]);
+      gateway.mockClear();
     }
 
     async function start(items: unknown[] = [original]): Promise<void> {
@@ -1213,9 +1266,11 @@ describe('resolved return to payer settlement', () => {
       gateway.mockClear();
       if (posted) {
         expect(document.body).toHaveTextContent(credit);
+        verifiedTransactionUrl();
       } else {
         expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
         expect(document.body).not.toHaveTextContent(/ریال/);
+        expectNoRefundTransaction();
       }
       const target = follow(openReturn, `/returns/${RETURN_ID}`);
       expect(target.searchParams.get('walletRefund')).not.toBe(
@@ -1293,12 +1348,89 @@ describe('resolved return to payer settlement', () => {
         if (applied) {
           expect(document.body).toHaveTextContent(/ثبت سند برگشت در دفتر کل تأیید شد/);
           expect(document.body).toHaveTextContent(credit);
+          verifiedTransactionUrl();
         } else {
           expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
           expect(document.body).not.toHaveTextContent(/ریال|ثبت سند برگشت در دفتر کل تأیید شد/);
+          expectNoRefundTransaction();
         }
       },
     );
+
+    it('round-trips two equal wallet credits on one payment to their own returns', async () => {
+      await start([transaction]);
+      await showPair(follow(openReview, '/wallet'), {
+        ...reversal.outcome,
+        reversalId: siblingReversalId,
+      });
+      expect(screen.getAllByRole('link', { name: transactionName })).toHaveLength(2);
+      expect(document.body).toHaveTextContent('پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست');
+      expectNotDisclosed(document.body.innerHTML, [
+        reversalId,
+        siblingReversalId,
+        transaction.disputeReason,
+      ]);
+      function entryFor(id: string): URL {
+        const row = refundRow(id);
+        expect(row).toHaveTextContent(credit);
+        return verifiedTransactionUrl(id, row);
+      }
+      const first = entryFor(RETURN_ID);
+      const other = entryFor(sibling.id);
+      respond(transaction, settlement, transaction, settlement);
+      await followTransaction(first);
+      linkedReturn(RETURN_ID);
+      await followTransaction(other);
+      linkedReturn(sibling.id);
+      expectScopedReads(payer, [transactionPath, settlementPath, transactionPath, settlementPath]);
+    });
+
+    it('keeps the posted credit and its transaction off the pending sibling row', async () => {
+      await start([transaction]);
+      await showPair(follow(openReview, '/wallet'), pending.outcome);
+      const row = refundRow(sibling.id);
+      expect(row).toHaveTextContent('بازپرداخت در انتظار تصمیم است');
+      expect(row).not.toHaveTextContent(/ریال/);
+      expectNoRefundTransaction(row);
+      const posted = refundRow(RETURN_ID);
+      expect(posted).toHaveTextContent(credit);
+      verifiedTransactionUrl(RETURN_ID, posted);
+    });
+
+    it('rejects a shared reversal even when the wallet selected just one of the returns', async () => {
+      const target = await fromPayment(true);
+      respond(request, order, shipments, reversal, transaction, settlement, wallet, provider);
+      await detail(payer, target);
+      const review = follow(back, '/wallet');
+      gateway.mockClear();
+      await showPair(review, reversal.outcome);
+      expect(screen.getByText(unavailable)).toBeVisible();
+      expect(document.body).not.toHaveTextContent(credit);
+      expectNoRefundTransaction();
+    });
+
+    it('keeps a legacy credit visible without inferring a transaction from the amount', async () => {
+      await start([transaction]);
+      const review = follow(openReview, '/wallet');
+      respond(
+        wallet,
+        empty,
+        provider,
+        transaction,
+        settlement,
+        { items: [request] },
+        order,
+        shipments,
+        {
+          ...reversal,
+          outcome: { status: 'APPLIED', grossMinor: reversal.outcome.grossMinor },
+        },
+      );
+      await showWallet(review);
+      expectScopedReads(payer, reviewReads);
+      expect(document.body).toHaveTextContent(credit);
+      expectNoRefundTransaction();
+    });
 
     it('does not select duplicate orders, unrelated postings, or self payments', async () => {
       await start([transaction, { ...transaction, id: 'TXN-2' }]);
@@ -1529,7 +1661,17 @@ describe('resolved return to payer settlement', () => {
       await detail(payer, url);
       const review = follow(back, '/wallet');
       gateway.mockClear();
-      for (const outcome of [null, { ...reversal, returnRequestId: second.id }, reversal]) {
+      for (const outcome of [
+        null,
+        { ...reversal, returnRequestId: second.id },
+        { ...reversal, transactionId: 'TXN-2' },
+        { ...reversal, payerOrganizationId: STRANGER },
+        { ...reversal, payeeOrganizationId: STRANGER },
+        { ...reversal, simulated: false },
+        { ...reversal, outcome: { status: 'REJECTED' } },
+        { ...reversal, outcome: { status: 'UNLINKED' } },
+        reversal,
+      ]) {
         respond(
           wallet,
           empty,
@@ -1549,6 +1691,7 @@ describe('resolved return to payer settlement', () => {
         expect(document.body).not.toHaveTextContent(/ریال/);
         expect(document.body).not.toHaveTextContent(RETURN_ID);
         expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+        expectNoRefundTransaction();
       }
     });
   });
@@ -1602,8 +1745,13 @@ describe('resolved return to payer settlement', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
-  function verifiedTransactionUrl(returnId = RETURN_ID): URL {
-    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: transactionName });
+  function verifiedTransactionUrl(
+    returnId = RETURN_ID,
+    container: HTMLElement = document.body,
+  ): URL {
+    const anchor = within(container).getByRole<HTMLAnchorElement>('link', {
+      name: transactionName,
+    });
     expect(anchor).toBeVisible();
     expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(anchor.href);
