@@ -11,6 +11,7 @@ import {
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { disputeResolutions } from '../../test/order-fulfilled';
 import { returnInTransit } from '../../test/return-in-transit';
+import { returnInspected } from '../../test/return-inspected';
 import { returnReceipts } from '../../test/return-receipts';
 import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
 import { emailTemplateForRule } from '../channels/email-templates';
@@ -118,6 +119,7 @@ describe('supplier return intake', () => {
   const { requested } = returnReceipts(buyer, supplier, 'REQUESTED');
   const { returnRequestId, orderId, lines } = requested.payload;
   const transit = returnInTransit(buyer, supplier, orderId);
+  const inspected = returnInspected(buyer, supplier);
   const inTransitAt = '2026-09-23T06:00:00.000Z';
   const source = { topic: SOURCE_TOPICS.marketplace, partition: 0, key: returnRequestId };
   const cases = [
@@ -138,6 +140,23 @@ describe('supplier return intake', () => {
       ruleKey: 'return.in-transit',
       title: 'مرسولهٔ مرجوعی در راه است',
       body: 'برای پیگیری مرسولهٔ ارسالی خریدار، جزئیات مرجوعی را ببینید.',
+    },
+    {
+      event: {
+        ...inspected,
+        aggregateId: returnRequestId,
+        streamKey: returnRequestId,
+        payload: {
+          ...inspected.payload,
+          returnRequestId,
+          orderId,
+          lines,
+          returnShipmentId: transit.payload.returnShipmentId,
+        },
+      },
+      ruleKey: 'return.inspected',
+      title: 'بازرسی کالای مرجوعی ثبت شد',
+      body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
     },
   ];
 
@@ -192,7 +211,7 @@ describe('supplier return intake', () => {
       keys.add(first.intent.dedupeKey);
       keys.add(first.additional.intent.dedupeKey);
     }
-    expect(keys.size).toBe(4);
+    expect(keys.size).toBe(cases.length * 2);
   });
 
   it.each(cases)('rejects misbound or redirected $ruleKey before routing', ({ event }) => {
@@ -200,6 +219,7 @@ describe('supplier return intake', () => {
     for (const override of [
       { tenantId: supplier },
       { tenantId: 'ORG-FOREIGN' },
+      { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
       { payload: { ...payload, supplierOrganizationId: buyer } },
       { payload: { ...payload, recipientOrganizationId: 'ORG-FOREIGN' } },
       { producer: 'inventory-service' },

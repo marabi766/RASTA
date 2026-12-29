@@ -30,6 +30,7 @@ import {
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
+import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
@@ -1276,6 +1277,7 @@ describe('DispatcherConsumer.handle', () => {
         ruleKey: 'return.cancelled-supplier',
       })),
       { record: returnInTransit(buyer, supplier), ruleKey: 'return.in-transit-supplier' },
+      { record: returnInspected(buyer, supplier), ruleKey: 'return.inspected-supplier' },
       { record: returnResolved(buyer, supplier), ruleKey: 'return.resolved-supplier' },
     ];
     const failureAndSettlementReceipts = [
@@ -1338,6 +1340,7 @@ describe('DispatcherConsumer.handle', () => {
       await expect(consumer.handle(record, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
       for (const context of [
         { ...marketplaceContext, organizationId: supplier },
+        { ...marketplaceContext, organizationId: 'ORG-FOREIGN' },
         { ...marketplaceContext, callerService: 'economic-service' },
         { ...marketplaceContext, authType: 'USER' as const },
         { ...marketplaceContext, roles: [] },
