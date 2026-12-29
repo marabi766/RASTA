@@ -16,6 +16,7 @@ import { AssetService } from '../asset/asset.service';
 import { fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
+import { FixtureNewSaleProvider } from './new-sale-issuance';
 import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
 
 const session = portalSession('ORG-DEH-0001');
@@ -77,6 +78,11 @@ describe('portal policy verification through the asset service', () => {
   const verification: jest.Mocked<PolicyVerificationAdapter> = { lookup: jest.fn() };
   const issuance: jest.Mocked<OfflinePolicyIssuanceSource> = { lookupPolicy: jest.fn() };
   const reads: { status: number; body: unknown; cache: string }[] = [];
+  const posts: { key: string | null; body: unknown; status: number }[] = [];
+  const afterPolicies = jest.fn<void, []>();
+  const beforePost = jest.fn<void, []>();
+  const duringClaim = jest.fn<void, []>();
+  let renewalProvider: FixtureNewSaleProvider;
   let app: INestApplication;
   let generation: number;
   let policies: (typeof selected)[];
@@ -89,10 +95,19 @@ describe('portal policy verification through the asset service', () => {
     });
     issuance.lookupPolicy.mockReset().mockResolvedValue(null);
     reads.length = 0;
+    posts.length = 0;
+    afterPolicies.mockReset();
+    beforePost.mockReset();
+    duringClaim.mockReset();
+    renewalProvider = new FixtureNewSaleProvider();
     generation = owner.ownershipGeneration;
     policies = [selected, sibling];
     attempts = attemptDelegate();
-    jest.spyOn(attempts, 'createMany');
+    const claim = attempts.createMany.bind(attempts);
+    jest.spyOn(attempts, 'createMany').mockImplementation((args) => {
+      duringClaim();
+      return claim(args);
+    });
     const asset = () => ({
       id: assetId,
       organizationId: owner.organizationId,
@@ -130,7 +145,7 @@ describe('portal policy verification through the asset service', () => {
       { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
       undefined,
       undefined,
-      undefined,
+      renewalProvider,
       undefined,
       verification,
       issuance,
@@ -139,12 +154,18 @@ describe('portal policy verification through the asset service', () => {
 
     connectInsurancePortal(session, assetId, () => app, {
       renewalPolicyId: prior.id,
+      beforePost: async () => beforePost(),
+      onSimulation: (response, key, body) => {
+        posts.push({ key, body, status: response.status });
+        return response.text;
+      },
       onPolicies: (response) => {
         reads.push({
           status: response.status,
           body: response.body,
           cache: response.headers['cache-control'],
         });
+        afterPolicies();
       },
     });
   });
@@ -281,31 +302,175 @@ describe('portal policy verification through the asset service', () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
+  async function reviewedOffer(kind: 'NEW_SALE' | 'RENEWAL') {
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const renewalId = kind === 'RENEWAL' ? prior.id : null;
+    policies = renewalId ? [prior] : [];
+    const renewal = renewalId
+      ? z
+          .object({
+            data: z.tuple([
+              z.looseObject({ id: z.literal(prior.id), renewalEligible: z.literal(true) }),
+            ]),
+          })
+          .parse(await portal.fetchInsurancePolicies(session, assetId)).data[0]
+      : undefined;
+    const { review } = z
+      .object({
+        review: z.object({ recoveryKey: z.string(), tokens: z.object({ sampleB: z.string() }) }),
+      })
+      .parse(await portal.fetchInsuranceQuotes(session, assetId, renewal));
+    const { confirmation, recoveryReference } = z
+      .object({
+        kind: z.literal('REVIEWED'),
+        confirmation: z.string(),
+        recoveryReference: z.string().min(1),
+      })
+      .parse(await portal.reviewInsuranceQuote(session, assetId, renewalId, review.tokens.sampleB));
+    return { renewalId, review, confirmation, recoveryReference };
+  }
+
+  function confirmRenewal(confirmation: string): Promise<unknown> {
+    return portal.confirmInsuranceSimulation(session, assetId, prior.id, confirmation);
+  }
+
+  function checkRenewal(reference: string): Promise<unknown> {
+    return portal.confirmInsuranceSimulation(
+      session,
+      assetId,
+      prior.id,
+      reference,
+      'RENEWAL_STATUS',
+    );
+  }
+
+  it('simulates one eligible renewal even when the reviewed confirmation is submitted twice', async () => {
+    const simulate = jest.spyOn(renewalProvider, 'simulate');
+    const { confirmation } = await reviewedOffer('RENEWAL');
+    const first = await confirmRenewal(confirmation);
+    expect(first).toMatchObject({ kind: 'SIMULATED', sample: 'sampleB', window });
+    await expect(confirmRenewal(confirmation)).resolves.toEqual(first);
+    expect(posts).toHaveLength(2);
+    expect(posts[0]).toMatchObject({
+      key: expect.any(String),
+      body: { operation: 'RENEWAL_SIMULATION', renewalPolicyId: prior.id },
+      status: 200,
+    });
+    expect(posts[1]).toEqual(posts[0]);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+  });
+
+  describe.each(['cancellation', 'successor'] as const)('renewal after %s', (change) => {
+    function invalidate(): void {
+      policies =
+        change === 'cancellation' ? [{ ...prior, status: 'CANCELLED' }] : [prior, selected];
+    }
+
+    it.each(['policy', 'quote'] as const)(
+      'stops at the fresh %s read without offering to resend the stale review',
+      async (stage) => {
+        const simulate = jest.spyOn(renewalProvider, 'simulate');
+        const { confirmation } = await reviewedOffer('RENEWAL');
+        if (stage === 'policy') invalidate();
+        else afterPolicies.mockImplementationOnce(invalidate);
+        await expect(confirmRenewal(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        expect(posts).toHaveLength(0);
+        expect(simulate).not.toHaveBeenCalled();
+        expect(attempts.createMany).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['request', 'claim'] as const)(
+      'blocks dispatch during the %s and permits only a scoped status check',
+      async (stage) => {
+        const simulate = jest.spyOn(renewalProvider, 'simulate');
+        const { confirmation, recoveryReference } = await reviewedOffer('RENEWAL');
+        if (stage === 'request') beforePost.mockImplementationOnce(invalidate);
+        else duringClaim.mockImplementationOnce(invalidate);
+        await expect(confirmRenewal(confirmation)).resolves.toEqual({
+          kind: 'RETRY',
+          confirmation,
+        });
+        expect(posts).toMatchObject([
+          { body: { operation: 'RENEWAL_SIMULATION', renewalPolicyId: prior.id }, status: 422 },
+        ]);
+        if (change === 'cancellation') {
+          await expect(checkRenewal(recoveryReference)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+          expect(posts).toHaveLength(1);
+        } else {
+          await expect(checkRenewal(recoveryReference)).resolves.toEqual({
+            kind: 'UNVERIFIED',
+            confirmation: recoveryReference,
+          });
+          expect(posts).toHaveLength(2);
+          expect(posts[1]).toMatchObject({
+            key: posts[0]?.key,
+            body: { operation: 'RENEWAL_STATUS', renewalPolicyId: prior.id },
+            status: 200,
+          });
+        }
+        expect(simulate).not.toHaveBeenCalled();
+        expect(attempts.createMany).toHaveBeenCalledTimes(stage === 'claim' ? 1 : 0);
+      },
+    );
+  });
+
+  it('recovers a receipt withheld by a successor during the completion write without inferring issuance', async () => {
+    const simulate = jest.spyOn(renewalProvider, 'simulate');
+    const save = attempts.updateMany.bind(attempts);
+    jest.spyOn(attempts, 'updateMany').mockImplementationOnce((args) => {
+      // The service revalidates both before storing a receipt and before disclosing it.
+      policies = [prior, selected];
+      return save(args);
+    });
+    const { confirmation, recoveryReference } = await reviewedOffer('RENEWAL');
+    await expect(confirmRenewal(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
+    await expect(confirmRenewal(recoveryReference)).resolves.toBeUndefined();
+    await expect(
+      portal.confirmInsuranceSimulation(
+        session,
+        assetId,
+        selected.id,
+        recoveryReference,
+        'RENEWAL_STATUS',
+      ),
+    ).resolves.toBeUndefined();
+    const receipt = await checkRenewal(recoveryReference);
+    const { policyLookup } = z
+      .object({ kind: z.literal('SIMULATED'), policyLookup: z.string() })
+      .parse(receipt);
+    expectNotDisclosed(receipt, [
+      prior.policyNumber,
+      selected.policyNumber,
+      'receiptProof',
+      'ownershipBinding',
+    ]);
+    expect(posts).toMatchObject([
+      { body: { operation: 'RENEWAL_SIMULATION', renewalPolicyId: prior.id }, status: 422 },
+      { body: { operation: 'RENEWAL_STATUS', renewalPolicyId: prior.id }, status: 200 },
+    ]);
+    expect(posts[1]?.key).toBe(posts[0]?.key);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    await expect(
+      portal.fetchReceiptPolicies(session, assetId, prior.id, policyLookup),
+    ).resolves.toMatchObject({
+      kind: 'POLICIES',
+      policies: [
+        {
+          policyNumber: selected.policyNumber,
+          issuance: 'UNAVAILABLE',
+          verificationRefresh: { policyId: selected.id },
+        },
+      ],
+    });
+  });
+
   it.each(['NEW_SALE', 'RENEWAL'] as const)(
     'checks independent policy evidence after recovering a %s simulation',
     async (kind) => {
-      jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-      const renewalId = kind === 'RENEWAL' ? prior.id : null;
-      policies = renewalId ? [prior] : [];
-      const renewal = renewalId
-        ? z
-            .object({
-              data: z.tuple([
-                z.looseObject({ id: z.literal(prior.id), renewalEligible: z.literal(true) }),
-              ]),
-            })
-            .parse(await portal.fetchInsurancePolicies(session, assetId)).data[0]
-        : undefined;
-      const { review } = z
-        .object({
-          review: z.object({ recoveryKey: z.string(), tokens: z.object({ sampleB: z.string() }) }),
-        })
-        .parse(await portal.fetchInsuranceQuotes(session, assetId, renewal));
-      const { confirmation } = z
-        .object({ kind: z.literal('REVIEWED'), confirmation: z.string() })
-        .parse(
-          await portal.reviewInsuranceQuote(session, assetId, renewalId, review.tokens.sampleB),
-        );
+      const { renewalId, review, confirmation } = await reviewedOffer(kind);
       await expect(
         portal.confirmInsuranceSimulation(session, assetId, renewalId, confirmation),
       ).resolves.toMatchObject({ kind: 'SIMULATED' });
