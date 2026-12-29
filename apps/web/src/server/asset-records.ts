@@ -471,7 +471,7 @@ const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
 // Separate both public identifiers from the server-only status encryption key.
 function insuranceDigest(
-  purpose: 'slot' | 'status' | 'history' | 'verification' | 'claim',
+  purpose: 'slot' | 'status' | 'history' | 'verification' | 'claim' | 'renewal-source',
   session: WebSession,
   assetId: string,
   recordId: string | null,
@@ -692,6 +692,7 @@ function amountsOf({ premiumMinor, deductibleMinor }: SampleAmounts): SampleAmou
 const reviewSelection = z.object({
   assetId: assetIdSchema,
   renewalPolicyId: policyId.nullable(),
+  source: opaqueBinding.optional(),
   sample: z.enum(['sampleA', 'sampleB']),
   terms: z.string(),
   original: sampleAmounts.optional(),
@@ -750,6 +751,21 @@ function currentTerms(
 > {
   const { coverage, validFrom, validTo, premiumMinor, insuredValueMinor } = policy;
   return { coverage, validFrom, validTo, premiumMinor, insuredValueMinor };
+}
+
+// Expiry or a new overlap can change eligibility without changing the original
+// policy. Bind its identity and terms without exposing them in a readable token.
+function renewalSourceDigest(
+  session: WebSession,
+  assetId: string,
+  policy: InsurancePolicySummary,
+): string {
+  return insuranceDigest(
+    'renewal-source',
+    session,
+    assetId,
+    JSON.stringify([policy.id, policy.policyNumber, policy.insurerName, currentTerms(policy)]),
+  ).toString('base64url');
 }
 
 export interface InsuranceReviewForm {
@@ -913,6 +929,23 @@ function termsDigest(
     .digest('base64url');
 }
 
+function matchesReview(
+  session: WebSession,
+  selection: z.infer<typeof reviewSelection>,
+  data: InsuranceQuoteResponse | RestoredTerms,
+  renewal?: InsurancePolicySummary,
+  original?: SampleAmounts,
+): boolean {
+  // Existing signed references predate the insurer and policy number binding.
+  // They still require the same policy ID, ownership and original monetary terms.
+  return (
+    termsDigest(data, selection.sample, renewal, original) === selection.terms &&
+    (selection.source === undefined ||
+      (renewal !== undefined &&
+        selection.source === renewalSourceDigest(session, selection.assetId, renewal)))
+  );
+}
+
 function signReviewSelection(
   session: WebSession,
   assetId: string,
@@ -928,6 +961,7 @@ function signReviewSelection(
     {
       assetId,
       renewalPolicyId: renewal?.id ?? null,
+      ...(renewal && { source: renewalSourceDigest(session, assetId, renewal) }),
       sample,
       terms: termsDigest(data, sample, renewal),
       // Signed payloads are readable. Keep current policy terms in the digest only.
@@ -1017,15 +1051,16 @@ type ReviewFailure =
 function changedQuote(
   session: WebSession,
   data: InsuranceQuoteResponse,
-  { assetId, sample, original, terms }: z.infer<typeof reviewSelection>,
+  selection: z.infer<typeof reviewSelection>,
   renewal?: InsurancePolicySummary,
 ): ReviewFailure {
+  const { assetId, sample, original } = selection;
   const offer = data.offers[sample];
   // Restore only signed fixture amounts. Policy, ownership, dates and overlap must still match.
   if (
     offer.status === 'AVAILABLE' &&
     original &&
-    termsDigest(data, sample, renewal, original) === terms
+    matchesReview(session, selection, data, renewal, original)
   ) {
     // A restart authorizes another scoped read only. Confirmation requires that read.
     return {
@@ -1049,6 +1084,7 @@ type VerifiedReceipt = ReviewedTerms & { kind: 'SIMULATED'; policyLookup: string
 const receiptPolicySelection = z.object({
   scope: opaqueBinding,
   window: storedOffer.shape.window,
+  source: opaqueBinding.optional(),
 });
 
 // Only a proof-checked receipt can start this read. No payment, provider reference,
@@ -1056,7 +1092,7 @@ const receiptPolicySelection = z.object({
 function verifiedReceipt(
   session: WebSession,
   assetId: string,
-  renewalPolicyId: string | null,
+  renewal: InsurancePolicySummary | undefined,
   { sample, window, offer }: ReviewedTerms,
 ): VerifiedReceipt {
   return {
@@ -1067,7 +1103,11 @@ function verifiedReceipt(
     policyLookup: signPayload(
       session,
       RECEIPT_POLICIES_PURPOSE,
-      { scope: insuranceRecoveryKey(session, assetId, renewalPolicyId), window },
+      {
+        scope: insuranceRecoveryKey(session, assetId, renewal?.id ?? null),
+        window,
+        ...(renewal && { source: renewalSourceDigest(session, assetId, renewal) }),
+      },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     ),
   };
@@ -1172,7 +1212,7 @@ export async function reviewInsuranceQuote(
   const { sample } = selection;
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
-  if (termsDigest(result.data, sample, renewal) !== selection.terms) {
+  if (!matchesReview(session, selection, result.data, renewal)) {
     return changedQuote(session, result.data, selection, renewal);
   }
   const { window, ownershipBinding, coverageOverlap } = result.data;
@@ -1181,6 +1221,7 @@ export async function reviewInsuranceQuote(
   const command = {
     assetId,
     renewalPolicyId,
+    ...(renewal && { source: renewalSourceDigest(session, assetId, renewal) }),
     sample,
     terms: selection.terms,
     submissionId: randomUUID(),
@@ -1302,7 +1343,7 @@ async function recoverInsuranceReceipt(
     .digest('base64url');
   if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
     return { kind: 'UNAVAILABLE' };
-  return verifiedReceipt(session, assetId, renewalPolicyId, { sample, window, offer });
+  return verifiedReceipt(session, assetId, fresh.renewal, { sample, window, offer });
 }
 
 export async function confirmInsuranceSimulation(
@@ -1337,6 +1378,7 @@ export async function confirmInsuranceSimulation(
         signed &&
         (recovery.submissionId !== signed.submissionId ||
           recovery.terms !== signed.terms ||
+          recovery.source !== signed.source ||
           recovery.sample !== signed.sample ||
           recovery.assetId !== signed.assetId ||
           recovery.renewalPolicyId !== signed.renewalPolicyId)
@@ -1388,13 +1430,13 @@ export async function confirmInsuranceSimulation(
     if (quotes.kind !== 'OK') return readFailure;
     data = quotes.data;
   }
-  const { sample, terms, submissionId } = selection;
+  const { sample, submissionId } = selection;
   const offer = 'offers' in data ? data.offers[sample] : data.offer;
   const ownershipBinding = 'ownershipBinding' in data ? data.ownershipBinding : undefined;
   if (
     offer.status !== 'AVAILABLE' ||
     (renewal && !ownershipBinding) ||
-    termsDigest(data, sample, renewal) !== terms
+    !matchesReview(session, selection, data, renewal)
   ) {
     // A changed quote cannot establish the outcome of an earlier dispatch.
     return operation === 'CONFIRM' && 'offers' in data
@@ -1450,7 +1492,7 @@ export async function confirmInsuranceSimulation(
         .digest('base64url');
       if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
         return retry;
-      return verifiedReceipt(session, assetId, renewalPolicyId, reviewed);
+      return verifiedReceipt(session, assetId, renewal, reviewed);
     }
     case 'FORBIDDEN':
     case 'NOT_FOUND':
@@ -1563,7 +1605,11 @@ export async function fetchReceiptPolicies(
   )
     return;
   const selection = verifyPayload(session, RECEIPT_POLICIES_PURPOSE, token, receiptPolicySelection);
-  if (!selection || selection.scope !== insuranceRecoveryKey(session, assetId, renewalPolicyId))
+  if (
+    !selection ||
+    selection.scope !== insuranceRecoveryKey(session, assetId, renewalPolicyId) ||
+    (renewalPolicyId !== null) !== (selection.source !== undefined)
+  )
     return;
   const result = await readPolicyList(session, assetId, scopedPolicies(organizationId, assetId));
   if (result.kind !== 'OK') return;
@@ -1574,7 +1620,12 @@ export async function fetchReceiptPolicies(
   const formEnd = policyFormMidnight(validTo);
   if (renewalPolicyId !== null) {
     const source = uniquePolicy(result, renewalPolicyId);
-    if (!source || !canRecoverRenewal(source, new Date()) || renewalStart(source.validTo) !== start)
+    if (
+      !source ||
+      !canRecoverRenewal(source, new Date()) ||
+      renewalStart(source.validTo) !== start ||
+      selection.source !== renewalSourceDigest(session, assetId, source)
+    )
       return;
   }
   // Force a fresh page read even if the buyer is already on this history fragment.

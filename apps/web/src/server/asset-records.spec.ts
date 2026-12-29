@@ -35,6 +35,7 @@ import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
 import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
+import { readSource } from '@/test/service-source';
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import {
@@ -1454,6 +1455,7 @@ describe('reading', () => {
         expect(JSON.parse(payload)).toEqual({
           assetId: ASSET,
           renewalPolicyId: renewal.id,
+          source: expect.stringMatching(/^[\w-]{43}$/),
           sample: 'sampleB',
           original,
           terms: expect.stringMatching(/^[\w-]{43}$/),
@@ -1593,6 +1595,14 @@ describe('reading', () => {
           'CHANGED',
         ],
         ['shifted dates', { ...renewal, validTo: both.window.validFrom }, both, 200, 'CHANGED'],
+        [
+          'different policy number',
+          { ...renewal, policyNumber: 'OTHER-01' },
+          renewing,
+          200,
+          'CHANGED',
+        ],
+        ['different insurer', { ...renewal, insurerName: 'دیگر' }, repricedRenewal, 200, 'CHANGED'],
         ['new policy premium', { ...renewal, premiumMinor: '1' }, renewing, 200, 'CHANGED'],
         ['new insured value', { ...renewal, insuredValueMinor: '0' }, renewing, 200, 'CHANGED'],
         ['overlapping dates', renewal, both, 200, 'UNAVAILABLE'],
@@ -1819,10 +1829,177 @@ describe('reading', () => {
             expect(payload).toEqual({
               scope: expect.any(String),
               window: state.window,
+              ...(source && { source: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) }),
               exp: expect.any(Number),
             });
             return state.policyLookup;
           }
+
+          it('recovers the asset API’s exact reviewed receipt after expiry without a new quote or dispatch', async () => {
+            // The asset HTTP spec checks this exact wire exchange against the real adapter.
+            const renewalWire = JSON.parse(
+              readSource(
+                'services',
+                'asset-service',
+                'src',
+                'insurance',
+                'insurance-renewal-receipt.fixture.json',
+              ),
+            ) as {
+              submissionId: string;
+              request: {
+                renewalPolicyId: string;
+                ownershipBinding: string;
+                selection: {
+                  window: typeof comparison.window;
+                  offer: typeof comparison.offers.sampleA;
+                };
+              };
+              original: unknown;
+              rotated: unknown;
+            };
+            const { request, submissionId } = renewalWire;
+            const { window, offer } = request.selection;
+            const session = {
+              ...manager,
+              subject: 'user-sample',
+              organizationId: policyWire.scope.organizationId,
+              accessToken: policyWire.original.bearer,
+            };
+            const source = {
+              ...renewal,
+              id: request.renewalPolicyId,
+              validFrom: '2027-03-01T00:00:00.000Z',
+              validTo: window.validFrom,
+            };
+            const quotes = {
+              ...comparison,
+              window,
+              ownershipBinding: request.ownershipBinding,
+              offers: { ...comparison.offers, sampleA: offer },
+            };
+            const expired = {
+              ...source,
+              status: 'EXPIRED',
+              renewalEligible: false,
+              renewalUnavailableReason: 'EXPIRED',
+            };
+            const posts: unknown[] = [];
+            const reads: string[] = [];
+            let restarted = false;
+            const gateway: typeof fetch = async (url, init) => {
+              if (init?.method === 'GET') {
+                reads.push(String(url));
+                if (String(url) === endpoint + '/insurance-policies')
+                  return answering([restarted ? expired : source]).impl(url, init);
+                return (restarted ? answering({}, 503) : answering(quotes)).impl(url, init);
+              }
+              const headers = new Headers(init?.headers);
+              posts.push({
+                url: String(url),
+                method: init?.method,
+                authorization: headers.get('Authorization'),
+                organization: headers.get('X-Organization-Id'),
+                key: headers.get('Idempotency-Key'),
+                body: JSON.parse(String(init?.body)),
+              });
+              return answering(restarted ? renewalWire.rotated : renewalWire.original).impl(
+                url,
+                init,
+              );
+            };
+
+            jest.setSystemTime(Date.parse(source.validTo) - 1000);
+            jest.mocked(currentSession).mockResolvedValue(session);
+            const page = await withFetch(gateway, () =>
+              fetchInsuranceQuotes(session, ASSET, source),
+            );
+            const baseline = page?.review?.tokens.sampleA;
+            if (!baseline) throw new Error('Missing reviewed offer');
+            const form = csrf();
+            form.set(BASELINE_FIELD, baseline);
+            const send = () => withFetch(gateway, () => submit(form, ASSET, source.id));
+            // Pin only the generated submission key. The portal signs and seals the real form.
+            const crypto = jest.requireActual<typeof import('node:crypto')>('node:crypto');
+            const uuid = jest
+              .spyOn(crypto, 'randomUUID')
+              .mockReturnValue(submissionId as ReturnType<typeof crypto.randomUUID>);
+            const reviewed = await send().finally(() => uuid.mockRestore());
+            if (
+              reviewed.kind !== 'REVIEWED' ||
+              !reviewed.confirmation ||
+              !reviewed.recoveryReference
+            )
+              throw new Error('Missing signed status reference');
+            form.delete(BASELINE_FIELD);
+            form.set(SUBMISSION_FIELD, reviewed.confirmation);
+            const receipt = {
+              kind: 'SIMULATED',
+              policyLookup: expect.any(String),
+              sample: 'sampleA',
+              window,
+              offer,
+            };
+            const original = await send();
+            expect(original).toEqual(receipt);
+
+            restarted = true;
+            reads.length = 0;
+            jest.setSystemTime(Date.parse(source.validTo));
+            jest.mocked(currentSession).mockResolvedValue({
+              ...session,
+              accessToken: policyWire.rotated.bearer,
+            });
+            const status = csrf();
+            status.set(RENEWAL_STATUS_FIELD, reviewed.confirmation);
+            const signed = await withFetch(gateway, () => submit(status, ASSET, source.id));
+            expect(signed).toEqual(receipt);
+            status.set(RENEWAL_STATUS_FIELD, reviewed.recoveryReference);
+            const recovered = await withFetch(gateway, () => submit(status, ASSET, source.id));
+            expect(recovered).toEqual(receipt);
+            expect(reads).toEqual([
+              endpoint + '/insurance-policies',
+              endpoint + '/insurance-policies',
+            ]);
+            const post = {
+              method: 'POST',
+              url: endpoint + '/insurance-simulations',
+              key: submissionId,
+              organization: session.organizationId,
+            };
+            const lookup = {
+              ...post,
+              authorization: `Bearer ${policyWire.rotated.bearer}`,
+              body: { ...request, operation: 'RENEWAL_STATUS' },
+            };
+            expect(posts).toEqual([
+              { ...post, authorization: `Bearer ${session.accessToken}`, body: request },
+              lookup,
+              lookup,
+            ]);
+            for (const result of [original, signed, recovered]) {
+              if (result.kind !== 'SIMULATED') throw new Error('Missing simulated receipt');
+              const records = answering([
+                expired,
+                { ...candidate, ...window, issuance: undefined },
+              ]);
+              expect(
+                await withFetch(records.impl, () =>
+                  submitReceiptPolicies(ASSET, source.id, result.policyLookup, csrf()),
+                ),
+              ).toMatchObject({
+                kind: 'POLICIES',
+                policies: [
+                  {
+                    policyNumber: candidate.policyNumber,
+                    period: { kind: 'EXACT' },
+                    issuance: 'UNAVAILABLE',
+                  },
+                ],
+              });
+              expect(records.urls).toEqual([endpoint + '/insurance-policies']);
+            }
+          });
 
           it('links a recovered signed renewal during a quote outage while blocking a new confirmation', async () => {
             const pending = await renewalConfirmation();
@@ -2169,9 +2346,33 @@ describe('reading', () => {
 
           it('rechecks the renewal source and period, including after a transfer', async () => {
             const token = await lookupFor(renewal.id);
+            // A pre-upgrade follow-up link lacks the source fingerprint. Recovery
+            // must go back through status before matching any policy records.
+            const { scope, window, exp } = JSON.parse(
+              Buffer.from(token.split('.')[0]!, 'base64url').toString(),
+            );
+            const legacy = signPayload(
+              manager,
+              'insurance-receipt-policies',
+              { scope, window },
+              exp - Math.floor(Date.now() / 1000),
+            );
+            const legacyRead = answering([renewal, { ...candidate, ...renewing.window }]);
+            expect(
+              await withFetch(legacyRead.impl, () =>
+                submitReceiptPolicies(ASSET, renewal.id, legacy, csrf()),
+              ),
+            ).toEqual({ kind: 'UNAVAILABLE' });
+            expect(legacyRead.urls).toEqual([]);
             for (const rows of [
               [],
               [{ ...renewal, renewalEligible: false }],
+              [{ ...renewal, policyNumber: 'OTHER-01' }],
+              [{ ...renewal, insurerName: 'دیگر' }],
+              [{ ...renewal, premiumMinor: '0' }],
+              [{ ...renewal, insuredValueMinor: '9007199254740993' }],
+              [{ ...renewal, validFrom: '2026-03-02T00:00:00Z' }],
+              [{ ...renewal, validTo: '2027-01-11T23:59:59Z' }],
               [{ ...renewal, validTo: '2027-01-13T00:00:00Z' }],
             ]) {
               const reply = answering([...rows, { ...candidate, ...renewing.window }]);
@@ -2578,10 +2779,11 @@ describe('reading', () => {
         async function digestOnlyRenewalConfirmation(): Promise<FormData> {
           const form = await renewalConfirmation();
           const [body] = String(form.get(SUBMISSION_FIELD)).split('.');
-          const { renewalReference, exp, ...command }: Record<string, unknown> = JSON.parse(
+          const { renewalReference, source, exp, ...command }: Record<string, unknown> = JSON.parse(
             Buffer.from(body!, 'base64url').toString(),
           );
           expect(renewalReference).toBe(form.recoveryReference);
+          expect(source).toMatch(/^[\w-]{43}$/);
           if (typeof exp !== 'number') throw new Error('Missing confirmation expiry');
           const ttl = exp - Math.floor(Date.now() / 1000);
           form.set(
@@ -2912,6 +3114,14 @@ describe('reading', () => {
           expect(form.recoveryReference).not.toContain(binding);
           expect(form.recoveryReference).not.toContain(selected.premiumMinor);
           for (const [policy, result] of [
+            [
+              { ...renewal, policyNumber: 'OTHER-01' },
+              { kind: 'STATUS_TERMS_CHANGED', confirmation: form.recoveryReference },
+            ],
+            [
+              { ...renewal, insurerName: 'دیگر' },
+              { kind: 'STATUS_TERMS_CHANGED', confirmation: form.recoveryReference },
+            ],
             [
               { ...renewal, premiumMinor: '1' },
               { kind: 'STATUS_TERMS_CHANGED', confirmation: form.recoveryReference },
@@ -3311,6 +3521,12 @@ describe('reading', () => {
             renewal,
           ],
           ['missing binding', repricedRenewal, renewal],
+          ['changed policy number', boundRenewal, { ...renewal, policyNumber: 'OTHER-01' }],
+          [
+            'changed insurer',
+            { ...repricedRenewal, ownershipBinding: binding },
+            { ...renewal, insurerName: 'دیگر' },
+          ],
           [
             'changed dates',
             { ...repriced, ownershipBinding: binding },

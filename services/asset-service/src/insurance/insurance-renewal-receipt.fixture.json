@@ -1,0 +1,34 @@
+{
+  "submissionId": "37e31023-17b2-4afc-a957-d72d3f67dafd",
+  "request": {
+    "operation": "RENEWAL_SIMULATION",
+    "receipt": "BOUND_V1",
+    "renewalPolicyId": "INS_01J0000000000000000000000A",
+    "ownershipBinding": "UT8zwUsRo-D_FTd2cz5F8yp_Jy2ZXI8SHT-7JY_SeZI",
+    "selection": {
+      "kind": "REVIEWED",
+      "sample": "sampleA",
+      "window": {
+        "coverage": "THIRD_PARTY",
+        "validFrom": "2028-03-01T00:00:00.000Z",
+        "validTo": "2029-03-01T00:00:00.000Z"
+      },
+      "offer": {
+        "status": "AVAILABLE",
+        "currency": "IRR",
+        "premiumMinor": "9007199254740993",
+        "deductibleMinor": "2000000"
+      }
+    }
+  },
+  "original": {
+    "status": "SIMULATED",
+    "reference": "SIM-cafde3a6-b098-4478-9dc8-d786d01f5dfe",
+    "receiptProof": "2jcgwd1q6JXKPdWlQaSchg4N_4lei80ntMsjrURN9F8"
+  },
+  "rotated": {
+    "status": "SIMULATED",
+    "reference": "SIM-cafde3a6-b098-4478-9dc8-d786d01f5dfe",
+    "receiptProof": "HcMZ64JDGcOm2Ok6rVzrj03zl-h8Yc-aCAb-IuU_65w"
+  }
+}
