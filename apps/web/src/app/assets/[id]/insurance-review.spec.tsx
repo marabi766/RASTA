@@ -9205,13 +9205,17 @@ describe('saved new-sale simulation in policy history', () => {
       expect(screen.queryByRole('button', confirm)).toBeNull();
     }
 
-    function expectUnverified(): void {
+    function expectNoReceiptEvidence(): void {
       expect(screen.queryByText(/ریال|^رسید شبیه‌سازی|هیچ پرداختی انجام نشد|صادر شده/)).toBeNull();
       expect(history().queryByRole('button', saveSale)).toBeNull();
       expect(screen.queryByRole('button', policyLookup)).toBeNull();
       expect(history().queryByRole('button', compare)).toBeNull();
-      expect(history().queryByRole('link', freshSale)).toBeNull();
       expect(history().getByRole('button', lookup)).toBeEnabled();
+    }
+
+    function expectUnverified(): void {
+      expectNoReceiptEvidence();
+      expect(history().queryByRole('link', freshSale)).toBeNull();
     }
 
     describe('comparing recovered new-sale receipts', () => {
@@ -10301,7 +10305,109 @@ describe('saved new-sale simulation in policy history', () => {
       expect({ ...sessionStorage }).toEqual({ [saved]: reference });
     });
 
-    it('withholds amounts and evidence on foreign, wrong-quote, unverified and CSRF refusals', async () => {
+    describe('changed terms for a manually entered sale', () => {
+      const changed = { kind: 'STATUS_TERMS_CHANGED', confirmation: missing } as const;
+      const warning = /شرایط پیشنهاد تغییر کرده است/;
+
+      beforeEach(() => {
+        csrf.mockReturnValueOnce({ ok: true });
+      });
+
+      it('opens a fresh comparison only for the matching reference without carrying a choice', async () => {
+        check.mockResolvedValueOnce(changed);
+        sessionStorage.setItem(slot + ':comparison', 'previous-choice');
+        const view = render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+
+        expect(await history().findByText(warning)).toBeVisible();
+        expectNoReceiptEvidence();
+        expect(view.container.innerHTML).not.toContain(missing);
+        const reopened = reopenComparison({
+          kind: 'OK',
+          data: currentOffers.quote,
+          review: { ...scope, tokens: currentOffers.tokens },
+        });
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+        view.unmount();
+        render(reopened);
+        expect(screen.getByRole('radio', { name: samples.sampleB })).toBeVisible();
+        expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+        expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+        expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
+          [scope.assetId, null, missing, 'NEW_SALE_STATUS'],
+        ]);
+        expectOnlyStatus(missing);
+      });
+
+      it('requires a new check after editing the reference, even if the original text returns', async () => {
+        check.mockResolvedValueOnce(changed);
+        render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        expect(await history().findByRole('link', freshSale)).toBeVisible();
+        for (const value of ['edited-sale', missing]) {
+          fireEvent.change(history().getByLabelText(field), { target: { value } });
+          expect(history().queryByText(warning)).toBeNull();
+          expectUnverified();
+        }
+        expectOnlyStatus(missing);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it('withholds the changed-terms action for a confirmation belonging to another receipt', async () => {
+        check.mockResolvedValueOnce({ ...changed, confirmation: reference });
+        render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        expect(await history().findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+        expect(history().queryByText(warning)).toBeNull();
+        expectUnverified();
+        expectOnlyStatus(missing);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+
+      it('blocks the fresh link if a sale becomes pending before the click', async () => {
+        sessionStorage.removeItem(saved);
+        check.mockResolvedValueOnce(changed);
+        render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        const link = await history().findByRole('link', freshSale);
+        sessionStorage.setItem(slot, pendingSale);
+        expect(fireEvent.click(link)).toBe(false);
+        expectNoReceiptEvidence();
+        expectOnlyStatus(missing);
+        expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale });
+      });
+
+      it('drops a delayed matching confirmation when the asset changes with the same history', async () => {
+        let finish!: (value: typeof changed) => void;
+        check.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+        const view = render(page());
+        fireEvent.click(history().getByRole('button', enter));
+        submitReference(missing);
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(check).toHaveBeenCalledTimes(1);
+        const other = { ...scope, assetId: 'another-asset' };
+        view.rerender(page({ ...outage, review: other }, 'org-a', other.assetId));
+        fireEvent.click(history().getByRole('button', enter));
+        await act(async () => finish(changed));
+        expect(history().getByLabelText(field)).toHaveValue('');
+        expect(history().queryByText(warning)).toBeNull();
+        expectUnverified();
+        expectOnlyStatus(missing);
+        expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      });
+    });
+
+    it.each([422, outage.status])('hides sale evidence on refusals (HTTP %i)', async (status) => {
       csrf
         .mockReturnValueOnce({ ok: true })
         .mockReturnValueOnce({ ok: true })
@@ -10311,7 +10417,7 @@ describe('saved new-sale simulation in policy history', () => {
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'wrong-quote' })
         .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: 'unverified-sale' });
-      const { container } = render(page());
+      const { container } = render(page({ ...outage, status, review: scope }));
       fireEvent.click(history().getByRole('button', enter));
       const failures = [
         ['foreign-sale', /رسید در دسترس نیست/],
@@ -10322,7 +10428,10 @@ describe('saved new-sale simulation in policy history', () => {
       for (const [value, message] of failures) {
         submitReference(value);
         expect(await history().findByText(message)).toBeVisible();
-        expectUnverified();
+        if (status === outage.status && value === 'wrong-quote') {
+          expectNoReceiptEvidence();
+          expect(history().getByRole('link', freshSale)).toBeVisible();
+        } else expectUnverified();
         expect(container.innerHTML).not.toContain(value);
         expect({ ...sessionStorage }).toEqual({ [saved]: reference });
       }
