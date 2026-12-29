@@ -27,7 +27,7 @@ import {
   orderHoldWhileCancelling,
 } from './order-fulfilled';
 import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
-import { returnAuthorization, returnRejection } from './return-decisions';
+import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
 import { returnInspected } from './return-inspected';
 import { returnReceipts } from './return-receipts';
@@ -120,7 +120,7 @@ describe('preferences decide who is told', () => {
       makeEvent: (buyer: string, supplier: string) =>
         returnReceipts(buyer, supplier, 'REQUESTED').requested,
     },
-    returnRejection,
+    ...returnDecisions,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
@@ -147,6 +147,7 @@ describe('preferences decide who is told', () => {
     const mutedSeller = newUserId();
     const globalOnly = newUserId();
     const unauthorized = newUserId();
+    const supplierAuditor = newUserId();
     const otherTenantOnly = newUserId();
     current.recipients.answers.set(buyer, [
       { userId: purchaser, role: 'PROCUREMENT_USER' },
@@ -158,6 +159,8 @@ describe('preferences decide who is told', () => {
       { userId: mutedSeller, role: 'SUPPLIER' },
       { userId: globalOnly, role: 'ORGANIZATION_ADMIN' },
       { userId: unauthorized, role: 'PROCUREMENT_USER' },
+      { userId: supplierAuditor, role: 'SUPPLIER' },
+      { userId: supplierAuditor, role: 'AUDITOR' },
       { userId: otherTenantOnly, role: 'SUPPLIER' },
     ]);
     current.recipients.answers.set(foreign, [{ userId: otherTenantOnly, role: 'SUPPLIER' }]);
@@ -167,7 +170,7 @@ describe('preferences decide who is told', () => {
       await storePreference({ ...orders, userId, channel: 'EMAIL', enabled: true });
     }
     const consent = { scope: 'RULE', scopeKey: ruleKey + '-supplier', enabled: true } as const;
-    for (const userId of [seller, unauthorized]) {
+    for (const userId of [seller, unauthorized, supplierAuditor]) {
       await storePreference({ ...consent, organizationId: supplier, userId });
     }
     await storePreference({
@@ -256,6 +259,7 @@ describe('preferences decide who is told', () => {
         expect.objectContaining({
           organizationId: supplier,
           roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+          excludedRoles: ['AUDITOR'],
           fresh: true,
         }),
       ]),
@@ -310,10 +314,13 @@ describe('preferences decide who is told', () => {
       const privateFacts = [
         String(event.payload.orderId),
         String(
-          event.payload.requestedBy ?? event.payload.rejectedBy ?? event.payload.returnShipmentId,
+          event.payload.requestedBy ??
+            event.payload.authorizedBy ??
+            event.payload.rejectedBy ??
+            event.payload.returnShipmentId,
         ),
         'PRIVATE-PRODUCT',
-        event.eventName === 'RETURN_REQUESTED' || event.eventName === 'RETURN_REJECTED'
+        ['RETURN_REQUESTED', 'RETURN_AUTHORIZED', 'RETURN_REJECTED'].includes(event.eventName)
           ? 'PRIVATE-LINE'
           : 'PRIVATE-RETURN-LINE',
         ...(event.eventName === 'RETURN_INSPECTED'
@@ -374,7 +381,6 @@ describe('preferences decide who is told', () => {
   const cases = [
     orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
-    returnAuthorization,
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();
@@ -416,7 +422,6 @@ describe('preferences decide who is told', () => {
     });
 
     const event: EventEnvelope<Record<string, unknown>> = testCase.makeEvent(buyer, supplier);
-    const isReturn = event.aggregateType === 'ReturnRequest';
     await deliver(current, event, SOURCE_TOPICS.marketplace);
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
@@ -432,7 +437,7 @@ describe('preferences decide who is told', () => {
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({
-      [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
+      orderId: event.aggregateId,
       ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
     });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
@@ -442,7 +447,7 @@ describe('preferences decide who is told', () => {
       expect(notice).toMatchObject({
         ruleKey: testCase.ruleKey,
         subjectId: event.aggregateId,
-        actionPath: (isReturn ? '/returns/' : '/orders/') + event.aggregateId,
+        actionPath: '/orders/' + event.aggregateId,
       });
       if (event.eventName === 'ORDER_FUNDS_HELD') {
         expectNotDisclosed(

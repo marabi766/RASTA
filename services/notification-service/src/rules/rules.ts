@@ -1074,14 +1074,33 @@ export const RETURN_REQUESTED_RULE: NotificationRule<ReturnRequestedPayload> = {
   },
 };
 
-export const RETURN_AUTHORIZED_RULE: NotificationRule<ReturnAuthorizedPayload> = {
+const returnAuthorization = {
   ...buyerReturnRule,
-  ruleKey: 'return.authorized',
   eventName: RETURN_REQUEST_EVENTS.RETURN_AUTHORIZED,
   payloadSchema: returnAuthorizedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'authorized',
+} as const;
+
+export const RETURN_AUTHORIZED_SUPPLIER_RULE: AdditionalRecipient<ReturnAuthorizedPayload> = {
+  ...returnAuthorization,
+  ...supplierReceipt,
+  ruleKey: 'return.authorized-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...returnTemplate,
+    key: 'return.authorized-supplier.in-app',
+    title: 'پذیرش درخواست مرجوعی ثبت شد',
+    body: 'برای پیگیری ارسال کالا از سوی خریدار، جزئیات مرجوعی را ببینید.',
+  },
+};
+
+export const RETURN_AUTHORIZED_RULE: NotificationRule<ReturnAuthorizedPayload> = {
+  ...returnAuthorization,
+  ruleKey: 'return.authorized',
+  additionalRecipient: RETURN_AUTHORIZED_SUPPLIER_RULE,
   template: {
     ...returnTemplate,
     key: 'return.authorized.in-app',

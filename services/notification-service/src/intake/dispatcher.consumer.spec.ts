@@ -28,7 +28,7 @@ import {
   recognitionRuleChanged,
 } from '../../test/reward-granted';
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
-import { returnAuthorization, returnDecisions, returnRejection } from '../../test/return-decisions';
+import { returnAuthorization, returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
@@ -794,7 +794,7 @@ describe('DispatcherConsumer.handle', () => {
 
     it.each(returnDecisions)(
       'keeps $scenario private and keys retries by recipient, return and outcome',
-      async ({ makeEvent, ruleKey, title }) => {
+      async ({ makeEvent, ruleKey, title, supplierNotice }) => {
         const { consumer, ingest, logger } = setup();
         const decision = makeEvent(buyer, supplier);
         const { payload } = decision;
@@ -806,7 +806,7 @@ describe('DispatcherConsumer.handle', () => {
         });
 
         const intents = ingest.mock.calls.map(([entry]) => entry);
-        const recipients = ruleKey === returnRejection.ruleKey ? [buyer, supplier] : [buyer];
+        const recipients = [buyer, supplier];
         expect(intents.map((entry) => entry.organizationId)).toEqual(
           Array(4).fill(recipients).flat(),
         );
@@ -819,7 +819,7 @@ describe('DispatcherConsumer.handle', () => {
             Array(3).fill(intent.dedupeKey),
           );
           expect(entries[3]!.dedupeKey).not.toBe(intent.dedupeKey);
-          const recipientRule = isBuyer ? ruleKey : 'return.rejected-supplier';
+          const recipientRule = isBuyer ? ruleKey : ruleKey + '-supplier';
           expect(intent).toMatchObject({
             ruleKey: recipientRule,
             templateKey: recipientRule + '.in-app',
@@ -837,8 +837,9 @@ describe('DispatcherConsumer.handle', () => {
           expect(emailTemplateForRule(recipientRule)).toBeUndefined();
           const notice = renderInApp(rule.template, intent.contextData);
           expect(notice).toEqual({
-            title: isBuyer ? title : 'رد درخواست مرجوعی ثبت شد',
-            body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+            ...(isBuyer
+              ? { title, body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.' }
+              : supplierNotice),
             actionPath: '/returns/' + payload.returnRequestId,
           });
           expectNotDisclosed(
@@ -858,7 +859,7 @@ describe('DispatcherConsumer.handle', () => {
 
     it.each(returnDecisions)(
       'refuses a foreign or malformed $scenario before ingest',
-      async ({ makeEvent }) => {
+      async ({ makeEvent, ruleKey }) => {
         const { consumer, ingest, logger } = setup();
         const decision = makeEvent(buyer, supplier);
         const { payload } = decision;
@@ -874,14 +875,11 @@ describe('DispatcherConsumer.handle', () => {
           { aggregateType: 'Order' },
           { aggregateId: 'RET_' + ulid() },
           { streamKey: payload.orderId },
-          ...(decision.eventName === 'RETURN_REJECTED'
-            ? [
-                { eventId: decision.eventId + ':return.rejected-supplier' },
-                { streamKey: undefined },
-                { streamSeq: undefined },
-                { streamSeq: 0 },
-              ]
-            : []),
+          { eventId: decision.eventId + ':' + ruleKey + '-supplier' },
+          { streamKey: undefined },
+          { streamSeq: undefined },
+          { streamSeq: 0 },
+          { streamSeq: 1.5 },
           { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
           { payload: { ...payload, recipientOrganizationId: 'ORG-FOREIGN' } },
           { payload: { ...payload, supplierOrganizationId: undefined } },
@@ -1006,15 +1004,15 @@ describe('DispatcherConsumer.handle', () => {
       const authorized = returnAuthorization.makeEvent(buyer, supplier, orderId);
       const resolved = returnResolved(buyer, supplier, orderId);
       const subject = { aggregateId: returnRequestId, streamKey: returnRequestId };
-      await consumer.handle(
-        {
-          ...authorized,
-          ...subject,
-          payload: { ...authorized.payload, returnRequestId, lines },
-        },
-        marketplace,
-      );
       await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(
+          {
+            ...authorized,
+            ...subject,
+            payload: { ...authorized.payload, returnRequestId, lines },
+          },
+          marketplace,
+        );
         await consumer.handle(received, marketplace);
         await consumer.handle({ ...received, eventId: ulid() }, retry);
         await consumer.handle(
@@ -1029,6 +1027,7 @@ describe('DispatcherConsumer.handle', () => {
       const intents = ingest.mock.calls.map(([intent]) => intent);
       expect(intents.map(({ ruleKey }) => ruleKey)).toEqual([
         'return.authorized',
+        'return.authorized-supplier',
         'return.received',
         'return.received-supplier',
         'return.received',
@@ -1036,12 +1035,12 @@ describe('DispatcherConsumer.handle', () => {
         'return.resolved',
         'return.resolved-supplier',
       ]);
-      expect(intents[3]!.dedupeKey).toBe(intents[1]!.dedupeKey);
       expect(intents[4]!.dedupeKey).toBe(intents[2]!.dedupeKey);
-      expect(new Set(intents.map(({ dedupeKey }) => dedupeKey)).size).toBe(5);
+      expect(intents[5]!.dedupeKey).toBe(intents[3]!.dedupeKey);
+      expect(new Set(intents.map(({ dedupeKey }) => dedupeKey)).size).toBe(6);
       for (const [intent, organizationId, counterparty, title] of [
-        [intents[1]!, buyer, supplier, 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد'],
-        [intents[2]!, supplier, buyer, 'دریافت مرسولهٔ مرجوعی ثبت شد'],
+        [intents[2]!, buyer, supplier, 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد'],
+        [intents[3]!, supplier, buyer, 'دریافت مرسولهٔ مرجوعی ثبت شد'],
       ] as const) {
         expect(intent).toMatchObject({
           organizationId,
@@ -1326,7 +1325,10 @@ describe('DispatcherConsumer.handle', () => {
         record: returnReceipts(buyer, supplier, 'REQUESTED').requested,
         ruleKey: 'return.requested-supplier',
       },
-      { record: returnRejection.makeEvent(buyer, supplier), ruleKey: 'return.rejected-supplier' },
+      ...returnDecisions.map(({ makeEvent, ruleKey }) => ({
+        record: makeEvent(buyer, supplier),
+        ruleKey: ruleKey + '-supplier',
+      })),
       ...cancellationCases.map(({ cancelledFrom }) => ({
         record: returnReceipts(buyer, supplier, cancelledFrom).cancelled,
         ruleKey: 'return.cancelled-supplier',
