@@ -27,6 +27,7 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import { PRODUCT_ID_PATTERN, shipmentStatusLabel } from '@/lib/inventory-commands';
 import { formatQuantity } from '@/lib/inventory-fields';
+import { contextTagFor } from '@/server/context-tag';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readPickingStock, type OrderShipments } from '@/server/inventory';
@@ -35,8 +36,9 @@ import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orde
 import { pageContext, type PageParams } from '@/server/page-context';
 import { hasSellerRole } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
-import type { WebSession } from '@/server/session';
+import { open, seal, type WebSession } from '@/server/session';
 import { sessionAuthority } from '@/server/session-organization';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { OrderLookup } from './OrderLookup';
 
@@ -281,7 +283,83 @@ interface PickingGroup extends ItemIdentity {
   orders: Map<string, number>;
 }
 
-type PickingStock = ReadonlyMap<string, number>;
+interface PickingStock {
+  readonly available: ReadonlyMap<string, number>;
+  readonly inventoryLink: (group: PickingGroup) => { href: string; id?: string } | null;
+}
+
+const PICKING_PURPOSE = 'seller-picking-stock';
+const PICKING_SECONDS = 55 * 60;
+const pickingFocus = z.strictObject({
+  productId: z.string().regex(PRODUCT_ID_PATTERN),
+  group: z.string().regex(/^pick-[A-Za-z0-9_-]{16}$/),
+  status: z.string().optional(),
+  cursor: z.string().optional(),
+});
+
+function pickingSeller(session: WebSession, context: string): string | null {
+  const authority = sessionAuthority(session);
+  return authority?.organizationId &&
+    pageContext(session) === context &&
+    hasSellerRole(authority.roles) &&
+    provincePageEnabled('/orders') &&
+    provincePageEnabled('/inventory') &&
+    inventoryReadAccess(authority.roles, webServerEnv()).origin
+    ? authority.organizationId
+    : null;
+}
+
+function pickingLinks(
+  session: WebSession,
+  query: InContext<OrderListQuery>,
+): PickingStock['inventoryLink'] {
+  const queue = orderQueueParams(query, 'SUPPLIER');
+  const secret = webServerEnv().WEB_SESSION_SECRET;
+  return ({ productId, offerId }) => {
+    if (!PRODUCT_ID_PATTERN.test(productId)) return null;
+    if (!queue) return { href: contextHref(query.context, '/inventory', { productId }) };
+
+    // Offers share a balance. Target the original row even if the groups reorder.
+    // Keep offer IDs and the order history out of inventory URLs and DOM IDs.
+    const { status, cursor } = queue;
+    const key = JSON.stringify([
+      PICKING_PURPOSE,
+      query.context,
+      status,
+      cursor,
+      productId,
+      offerId,
+    ]);
+    const id = `pick-${contextTagFor(secret, key)}`;
+    const sealed = seal({ productId, group: id, status, cursor }, secret);
+    const token = signPayload(session, PICKING_PURPOSE, { sealed }, PICKING_SECONDS);
+    return {
+      id,
+      href: contextHref(query.context, '/inventory', { productId, pickingFocus: token }),
+    };
+  };
+}
+
+/** Rebuild a local seller queue only. The order page reads permissions and picks afresh. */
+export function pickingReturnHref(
+  session: WebSession,
+  {
+    context,
+    productId,
+    pickingFocus: token,
+  }: InContext<{ productId?: string; pickingFocus?: string }>,
+): string | null {
+  if (!token || !productId || !pickingSeller(session, context)) return null;
+  const payload = verifyPayload(session, PICKING_PURPOSE, token, z.object({ sealed: z.string() }));
+  if (!payload) return null;
+  const focus = open(payload.sealed, webServerEnv().WEB_SESSION_SECRET, pickingFocus);
+  if (!focus || focus.productId !== productId) return null;
+  const queue = orderQueueParams(
+    { role: 'SUPPLIER', status: focus.status, cursor: focus.cursor },
+    'SUPPLIER',
+  );
+  return queue ? `${hrefWith({ ...queue, context }, {})}#${focus.group}` : null;
+}
 
 function pickingOrders({ result, query, demoMode }: OrdersScreenProps): Order[] {
   if (result.kind !== 'OK' || query.role !== 'SUPPLIER') return [];
@@ -296,11 +374,9 @@ function orderTitleId(id: string): string {
 
 function PickingSummary({
   orders,
-  stockContext,
   stock,
 }: {
   orders: Order[];
-  stockContext: string | null;
   stock?: PickingStock;
 }): React.JSX.Element | null {
   const groups = new Map<string, PickingGroup>();
@@ -326,7 +402,7 @@ function PickingSummary({
   function preview(key: string, productId: string): React.JSX.Element | null {
     const product = demand.get(productId);
     if (product?.firstKey !== key) return null;
-    const available = stock?.get(productId);
+    const available = stock?.available.get(productId);
     return (
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
         <span>نیاز کل محصول: {formatQuantity(product.required)}</span>
@@ -352,31 +428,41 @@ function PickingSummary({
         این پیش‌نمایش موجودی را رزرو نمی‌کند.
       </p>
       <ul className="text-sm">
-        {Array.from(groups, ([key, group]) => (
-          <li key={key} className="border-t border-border py-3 wrap-anywhere">
-            <div className="flex flex-wrap items-baseline justify-between gap-2 font-medium">
-              <IsolatedText>{group.productName}</IsolatedText>
-              <span>تعداد کل: {toPersianDigits(String(group.total))}</span>
-            </div>
-            <ItemIds item={group} />
-            {preview(key, group.productId)}
-            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
-              {stockContext && PRODUCT_ID_PATTERN.test(group.productId) ? (
-                <Link
-                  className="font-medium text-accent-on-surface underline"
-                  href={contextHref(stockContext, '/inventory', { productId: group.productId })}
-                >
-                  بررسی موجودی محصول در انبار
-                </Link>
-              ) : null}
-              {Array.from(group.orders, ([id, quantity]) => (
-                <a key={id} href={`#${orderTitleId(id)}`} className="underline">
-                  سفارش <Identifier>{id}</Identifier>، تعداد: {toPersianDigits(String(quantity))}
-                </a>
-              ))}
-            </div>
-          </li>
-        ))}
+        {Array.from(groups, ([key, group]) => {
+          const inventory = stock?.inventoryLink(group);
+          return (
+            <li
+              key={key}
+              id={inventory?.id}
+              tabIndex={inventory?.id ? -1 : undefined}
+              className="scroll-mt-4 border-t border-border py-3 wrap-anywhere target:bg-surface target:outline-2 target:outline-accent-on-surface"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2 font-medium">
+                <IsolatedText>{group.productName}</IsolatedText>
+                <span>تعداد کل: {toPersianDigits(String(group.total))}</span>
+              </div>
+              <ItemIds item={group} />
+              {preview(key, group.productId)}
+              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+                {inventory ? (
+                  <Link
+                    className="font-medium text-accent-on-surface underline"
+                    href={inventory.href}
+                    prefetch={false}
+                    referrerPolicy="no-referrer"
+                  >
+                    بررسی موجودی محصول در انبار
+                  </Link>
+                ) : null}
+                {Array.from(group.orders, ([id, quantity]) => (
+                  <a key={id} href={`#${orderTitleId(id)}`} className="underline">
+                    سفارش <Identifier>{id}</Identifier>، تعداد: {toPersianDigits(String(quantity))}
+                  </a>
+                ))}
+              </div>
+            </li>
+          );
+        })}
       </ul>
     </details>
   );
@@ -580,26 +666,19 @@ export async function ordersView(
   // Fulfilment and consignee shipment access grant no warehouse read permission.
   const { query } = props;
   const orders = pickingOrders(props);
-  const authority = session && sessionAuthority(session);
+  if (!session || !orders.length) return renderOrders(props, orders);
+  const seller = pickingSeller(session, query.context);
   const canCheckStock =
-    session &&
-    authority?.organizationId &&
-    orders.length > 0 &&
+    seller &&
     orders.every(
-      (order) =>
-        order.supplierOrganizationId === authority.organizationId &&
-        order.buyerOrganizationId !== authority.organizationId,
-    ) &&
-    pageContext(session) === query.context &&
-    hasSellerRole(authority.roles) &&
-    provincePageEnabled('/inventory') &&
-    inventoryReadAccess(authority.roles, webServerEnv()).origin;
+      (order) => order.supplierOrganizationId === seller && order.buyerOrganizationId !== seller,
+    );
   if (!canCheckStock) return renderOrders(props, orders);
-  const stock = await readPickingStock(
+  const available = await readPickingStock(
     session,
     orders.flatMap((order) => order.lines.map((line) => line.productId)),
   );
-  return renderOrders(props, orders, stock);
+  return renderOrders(props, orders, { available, inventoryLink: pickingLinks(session, query) });
 }
 
 function renderOrders(
@@ -774,7 +853,7 @@ function OrdersBody({
       <StatusFilters query={query} />
       {lookup}
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
-      <PickingSummary orders={picks} stockContext={stock ? query.context : null} stock={stock} />
+      <PickingSummary orders={picks} stock={stock} />
       {rows.length > 0 ? <OrderStageSummary orders={page.items} query={query} /> : null}
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />

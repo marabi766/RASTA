@@ -27,10 +27,11 @@ import {
   type ReadResult,
 } from '@/server/orders';
 
+import { inventoryView, type InventoryScreenProps } from '../inventory/InventoryScreen';
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { provincePageEnabled } from '@/server/province';
-import { OrdersScreen, formatOrderAmount, ordersView } from './OrdersScreen';
+import { OrdersScreen, formatOrderAmount, orderQueueParams, ordersView } from './OrdersScreen';
 import OrdersPage from './page';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
 import { submitOrderCommand } from './[id]/actions';
@@ -1046,11 +1047,17 @@ describe('the list', () => {
       expect(screen.getAllByText('نیاز کل محصول: ۵')).toHaveLength(1);
       expect(screen.getAllByText('کسری: ۰')).toHaveLength(1);
       const name = 'بررسی موجودی محصول در انبار';
+      expect(groups[0].id).not.toBe(groups[1].id);
       for (const group of groups) {
-        expect(within(group).getByRole('link', { name })).toHaveAttribute(
-          'href',
-          pageHref(supplier, '/inventory', { productId }),
-        );
+        const link = within(group).getByRole('link', { name });
+        const url = new URL(link.getAttribute('href')!, 'https://portal.test');
+        expect(url.pathname).toBe('/inventory');
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+          productId,
+          ctx: pageContext(supplier),
+          pickingFocus: expect.any(String),
+        });
+        expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
       }
 
       for (const roles of [['ORGANIZATION_ADMIN'], ['SUPPLIER', 'AUDITOR'], ['OPERATOR']]) {
@@ -1074,6 +1081,151 @@ describe('the list', () => {
       rerender(await ordersView(props, supplier));
       expect(screen.queryByText(name)).toBeNull();
       expect(screen.getByText(unknownStock)).toBeInTheDocument();
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    const backToPicks = 'بازگشت به جمع اقلام سفارش‌ها';
+    const stockLink = 'بررسی موجودی محصول در انبار';
+    function productInventory(target: URL): InventoryScreenProps {
+      const selected = target.searchParams.get('warehouse') ?? undefined;
+      const warehouse = {
+        id: balance.warehouseId,
+        name: 'انبار نمونه',
+        createdAt: ORDER.createdAt,
+      };
+      return {
+        query: {
+          warehouse: selected,
+          productId: target.searchParams.get('productId')!,
+          context: target.searchParams.get('ctx')!,
+          pickingFocus: target.searchParams.get('pickingFocus')!,
+          shipmentSide: 'origin',
+          shipmentCursor: 'SHP_A',
+        },
+        warehouses: { kind: 'OK', data: { items: [warehouse], hasMore: false, nextCursor: null } },
+        selection:
+          selected === warehouse.id
+            ? { warehouse: { kind: 'OK', data: warehouse }, stock: { kind: 'OK', data: complete } }
+            : null,
+        shipmentSides: ['origin'],
+        shipments: { kind: 'OK', data: { items: [], hasMore: false, nextCursor: null } },
+      };
+    }
+
+    it('returns from product stock to the exact shortage row and seller queue after reordering', async () => {
+      const first = pickOrder('ORD_1', 4);
+      const second = pickOrder('ORD_2', 5);
+      const other = { ...second, lines: [{ ...second.lines[0], offerId: 'OFR_2' }] };
+      const filters = {
+        role: 'SUPPLIER',
+        status: 'CONFIRMED',
+        cursor: 'SUPPLIER.CONFIRMED.ORD_A.ORD_B',
+      } as const;
+      const query = { ...filters, context: pageContext(supplier) };
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' });
+      const { rerender, container } = render(
+        await ordersView({ ...picks, query, result: page([first, other]) }, supplier),
+      );
+      fireEvent.click(screen.getByText(pickingTitle));
+      expect(screen.getByText('کسری: ۲')).toBeInTheDocument();
+      const link = screen.getAllByRole('link', { name: stockLink })[1];
+      const group = link.closest('li')!.id;
+      const target = new URL(link.getAttribute('href')!, 'https://portal.test');
+      expect(target.href).not.toMatch(/ORD_A|ORD_B|OFR_2|CONFIRMED/);
+      const inventory = productInventory(target);
+      rerender(inventoryView(inventory, supplier));
+      const back = href(backToPicks);
+      expect(back).toBe(`${pageHref(supplier, '/orders', filters)}#${group}`);
+      const warehouse = container.querySelector<HTMLAnchorElement>('a[href*="warehouse="]')!;
+      expect(new URL(warehouse.href).searchParams.get('pickingFocus')).toBe(
+        inventory.query.pickingFocus,
+      );
+      expect(href('حذف فیلتر محصول')).not.toContain('pickingFocus');
+      expect(href('خروجی')).not.toContain('pickingFocus');
+      expect(href('محموله‌های قبلی')).toBe(
+        `${pageHref(supplier, '/inventory', { productId, side: 'origin' })}#shipments`,
+      );
+
+      const selected = productInventory(new URL(warehouse.href));
+      expect(selected.query.warehouse).toBe(balance.warehouseId);
+      rerender(inventoryView(selected, supplier));
+      expect(href(backToPicks)).toBe(back);
+      const returned = new URL(href(backToPicks), 'https://portal.test');
+      rerender(
+        inventoryView(
+          { ...selected, selection: { ...selected.selection!, stock: { kind: 'FORBIDDEN' } } },
+          supplier,
+        ),
+      );
+      expect(screen.queryByText(backToPicks)).toBeNull();
+      expect(container.querySelector('a[href*="pickingFocus"]')).toBeNull();
+      const queue = orderQueueParams(Object.fromEntries(returned.searchParams), 'SUPPLIER');
+      expect(queue).toEqual(filters);
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-return' });
+      rerender(
+        await ordersView(
+          { ...picks, query: { ...queue!, context: query.context }, result: page([other, first]) },
+          supplier,
+        ),
+      );
+      expect(document.getElementById(returned.hash.slice(1))).toHaveTextContent('OFR_2');
+      expect(href('صفحهٔ قبل')).toBe(
+        pageHref(supplier, '/orders', { ...filters, cursor: 'ORD_A' }),
+      );
+      expectTenantReads(supplier);
+    });
+
+    it('keeps the plain product link when the order history belongs to another queue', async () => {
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' });
+      const query = { ...picks.query, cursor: 'BUYER.all.ORD_A.ORD_B' };
+      render(await ordersView({ ...picks, query }, supplier));
+      fireEvent.click(screen.getByText(pickingTitle));
+      expect(href(stockLink)).toBe(pageHref(supplier, '/inventory', { productId }));
+    });
+
+    it('drops invalid or foreign picking context before rendering inventory links', async () => {
+      gateway.mockResolvedValueOnce({ data: complete, correlationId: 'picking-test' });
+      const { rerender, container } = render(await ordersView(picks, supplier));
+      fireEvent.click(screen.getByText(pickingTitle));
+      const inventory = productInventory(new URL(href(stockLink), 'https://portal.test'));
+      const { query } = inventory;
+      rerender(inventoryView(inventory, supplier));
+      expect(href(backToPicks)).toContain('/orders?role=SUPPLIER');
+      const foreign = {
+        ...supplier,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
+      };
+      for (const [session, changes] of [
+        [supplier, { pickingFocus: query.pickingFocus + 'x' }],
+        [supplier, { productId: productId.replace(/Z$/, 'A') }],
+        [supplier, { context: pageContext(buyer) }],
+        [foreign, { context: pageContext(foreign) }],
+        [{ ...supplier, subject: 'USR_OTHER' }, {}],
+        [{ ...supplier, csrfToken: 'rotated' }, {}],
+        [{ ...supplier, accessToken: 'invalid' }, {}],
+        [
+          {
+            ...supplier,
+            accessToken: actingAccessToken(supplier.organizationId, ['SUPPLIER', 'AUDITOR']),
+          },
+          {},
+        ],
+        [null, {}],
+      ] as const) {
+        rerender(inventoryView({ ...inventory, query: { ...query, ...changes } }, session));
+        expect(screen.queryByText(backToPicks)).toBeNull();
+        expect(container.querySelector('a[href*="pickingFocus"]')).toBeNull();
+        expect(href('خروجی')).toContain('side=origin');
+      }
+      const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60 * 60 * 1000);
+      try {
+        rerender(inventoryView(inventory, supplier));
+        expect(screen.queryByText(backToPicks)).toBeNull();
+        expect(container.querySelector('a[href*="pickingFocus"]')).toBeNull();
+      } finally {
+        later.mockRestore();
+      }
       expect(gateway).toHaveBeenCalledTimes(1);
     });
 
