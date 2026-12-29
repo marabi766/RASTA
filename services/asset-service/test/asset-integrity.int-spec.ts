@@ -267,19 +267,21 @@ describe('asset integrity', () => {
       await waitForBlocked(1);
       // The consumer locks the row before it reads, so it waits behind the
       // decommission and then judges the transition against what committed.
-      const started = asActor(manager(org.a), () =>
-        consumer.handle(envelope('MAINTENANCE_STARTED', assetId, org.a)),
-      );
+      const event = envelope('MAINTENANCE_STARTED', assetId, org.a);
+      const started = asActor(manager(org.a), () => consumer.handle(event));
       await waitForBlocked(2);
       await release();
       await Promise.all([decommission, started]);
 
       expect((await statusOf(assetId)).status).toBe('DECOMMISSIONED');
-      // The history is still recorded, only the status change is refused.
-      const entries = await asActor(manager(org.a), () =>
-        assets.timeline(assetId, { limit: 50 } as never),
-      );
-      expect(entries.items.map((e) => e.eventName)).toContain('MAINTENANCE_STARTED');
+      // The terminal state blocks the transition, not the history. Assert
+      // storage independently of the province profile filtering the timeline.
+      const written = await prisma.client.$queryRaw<
+        { event_name: string; source_service: string }[]
+      >`
+        SELECT event_name, source_service FROM asset_timeline_entry
+        WHERE organization_id = ${org.a} AND asset_id = ${assetId} AND source_event_id = ${event.eventId}`;
+      expect(written).toEqual([{ event_name: event.eventName, source_service: event.producer }]);
     });
 
     it('refuses an edit that races a decommission', async () => {
