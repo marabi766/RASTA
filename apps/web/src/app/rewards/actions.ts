@@ -52,6 +52,7 @@ import {
   type PurchaseStatementResult,
   type PurchaseStatementsResult,
   PURCHASE_HISTORY,
+  readEvaluationStatement,
   readPurchaseReturn,
   recheckPurchase,
   refreshHistoryOutcomes,
@@ -87,7 +88,25 @@ export async function submitPurchaseStatementRefresh(
 ): Promise<PurchaseStatementResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  return refreshHistoryStatement(session, form);
+  if (
+    !(form instanceof FormData) ||
+    (!form.has('evaluationHandle') && !form.has('statementHandle'))
+  )
+    return refreshHistoryStatement(session, form);
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  const evaluations = form.getAll('evaluationHandle');
+  const statements = form.getAll('statementHandle');
+  if (
+    evaluations.length !== 1 ||
+    typeof evaluations[0] !== 'string' ||
+    statements.length !== 1 ||
+    typeof statements[0] !== 'string' ||
+    Array.from(form.keys()).some(
+      (field) => !evaluationFields.has(field) && field !== 'statementHandle',
+    )
+  )
+    return { kind: 'invalid' };
+  return readEvaluationStatement(session, evaluations[0], statements[0]);
 }
 
 export async function submitPurchaseStatements(

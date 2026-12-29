@@ -1820,6 +1820,15 @@ const evaluationLinks = refundLinks(
   'reward-personal-evaluation-selection',
   z.strictObject({ batchId: z.uuid(), ...evaluationLookup.shape }),
 );
+const evaluationStatementLinks = refundLinks(
+  'reward-personal-evaluation-statement',
+  z.strictObject({
+    source: purchaseEvidenceRef,
+    grantId: grantCursor,
+    orderId: purchaseOrderId,
+    pointsDigest: purchaseEvidenceRef,
+  }),
+);
 const purchaseDetailTarget = z.strictObject({
   batchId: z.uuid(),
   purchaseNumber: positiveCount,
@@ -1887,12 +1896,90 @@ const evaluationItem = z.union([
 ]);
 
 export type PurchaseEvaluationItem =
-  | { kind: 'posted'; reversal?: z.infer<typeof purchaseReversal> }
+  | {
+      kind: 'posted';
+      reversal?: z.infer<typeof purchaseReversal>;
+      statementHandle?: string;
+      statementUnavailable?: true;
+    }
   | { kind: 'missing' }
   | { kind: 'evaluated'; notice: z.infer<typeof evaluationNotice> };
 export type PurchaseEvaluationsResult =
   | { kind: 'batch'; items: PurchaseEvaluationItem[] }
   | { kind: 'invalid' | 'forbidden' | 'unavailable' };
+
+function evaluationSource(reference: string): string {
+  return createHash('sha256').update(reference).digest('hex');
+}
+
+// Check availability in one read. Keep the order, award and original selection
+// private, and leave the mutable compensation for the explicit statement read.
+async function evaluationStatements(
+  session: WebSession,
+  posted: Map<string, string>,
+): Promise<{ kind: 'ready'; handles: Map<string, string> } | PurchaseReadFailure> {
+  const handles = new Map<string, string>();
+  const owner = purchaseStatementOwner(session);
+  if (!owner || !posted.size) return { kind: 'ready', handles };
+  const orders = new Map<string, { grantId: string; source: string; originalPoints: string }>();
+  const result = await readPurchaseSources(session, owner, undefined, (grants) => {
+    for (const { id, sourceReference: orderId } of grants) {
+      const source = posted.get(id);
+      if (!source) continue;
+      if (orders.has(orderId)) return 'unavailable';
+      const original = grants
+        .filter((grant) => grant.sourceReference === orderId)
+        .reduce((sum, grant) => sum + BigInt(grant.points), 0n);
+      orders.set(orderId, { grantId: id, source, originalPoints: original.toString() });
+    }
+    return orders.size === posted.size ? 'resolved' : 'continue';
+  });
+  if (result.kind !== 'resolved') return result.kind === 'more' ? { kind: 'unavailable' } : result;
+  const batch = await readPurchaseBatch(session, [...orders.keys()], statementBatchRead);
+  if (batch.kind !== 'batch') return batch;
+  for (const { orderId, statement } of batch.items) {
+    if (!statement) continue;
+    const target = orders.get(orderId);
+    if (!target || target.originalPoints !== statement.originalPoints)
+      return { kind: 'unavailable' };
+    handles.set(
+      target.grantId,
+      evaluationStatementLinks.issue(session, owner.userId.value, {
+        orderId,
+        grantId: target.grantId,
+        source: target.source,
+        pointsDigest: grantPointsDigest([target.originalPoints]),
+      }),
+    );
+  }
+  return { kind: 'ready', handles };
+}
+
+export async function readEvaluationStatement(
+  session: WebSession,
+  evaluationHandle: string,
+  statementHandle: string,
+): Promise<PurchaseStatementResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  // A later recheck must not extend the lifetime of the original selection.
+  const selection = evaluationLinks.read(session, owner.userId, evaluationHandle);
+  const link = evaluationStatementLinks.read(session, owner.userId, statementHandle);
+  if (!selection || !link || link.target.source !== evaluationSource(evaluationHandle))
+    return { kind: 'invalid' };
+  const { evaluatedAt, evaluationRef } = selection.target;
+  const { grantId, orderId, pointsDigest } = link.target;
+  const evidence = await readPurchaseEvidence(session, { evaluatedAt, evaluationRef });
+  if (evidence.kind === 'forbidden' || evidence.kind === 'unavailable') return evidence;
+  if (evidence.kind !== 'posted' || evidence.grantId !== grantId) return { kind: 'missing' };
+  const statement = await lookupPurchaseStatement(session, orderId);
+  if (
+    statement.kind === 'found' &&
+    grantPointsDigest([statement.totals.originalPoints]) !== pointsDigest
+  )
+    return { kind: 'unavailable' };
+  return statement;
+}
 
 export async function lookupPurchaseEvaluations(
   session: WebSession,
@@ -1903,6 +1990,7 @@ export async function lookupPurchaseEvaluations(
   if (!references.length || references.length > PURCHASE_EVALUATION_LIMIT)
     return { kind: 'invalid' };
   const evaluations: z.infer<typeof evaluationLookup>[] = [];
+  const sources: string[] = [];
   let batchId: string | undefined;
   for (const reference of references) {
     if (typeof reference !== 'string') return { kind: 'invalid' };
@@ -1911,6 +1999,7 @@ export async function lookupPurchaseEvaluations(
     const { evaluatedAt, evaluationRef } = link.target;
     if (evaluations.some((row) => row.evaluationRef === evaluationRef)) return { kind: 'invalid' };
     batchId = link.target.batchId;
+    sources.push(evaluationSource(reference));
     evaluations.push({ evaluationRef, evaluatedAt });
   }
 
@@ -1929,11 +2018,26 @@ export async function lookupPurchaseEvaluations(
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  const posted = new Map<string, string>();
+  for (const [index, { grantId }] of reply.data.items.entries()) {
+    if (!grantId) continue;
+    if (posted.has(grantId)) return { kind: 'unavailable' };
+    posted.set(grantId, sources[index]!);
+  }
+  const statements = await evaluationStatements(session, posted);
+  if (statements.kind === 'forbidden') return { kind: 'forbidden' };
   return {
     kind: 'batch',
     items: reply.data.items.map((item): PurchaseEvaluationItem => {
-      if (item.grantId !== null)
-        return { kind: 'posted', ...(item.reversal && { reversal: item.reversal }) };
+      if (item.grantId !== null) {
+        const handle = statements.kind === 'ready' && statements.handles.get(item.grantId);
+        return {
+          kind: 'posted',
+          ...(item.reversal && { reversal: item.reversal }),
+          ...(handle && { statementHandle: handle }),
+          ...(statements.kind !== 'ready' && { statementUnavailable: true }),
+        };
+      }
       if (!('evaluation' in item)) return { kind: 'missing' };
       const { evaluation, outstandingRuleCount, outstandingPoints, reversal } = item;
       return {
@@ -3244,18 +3348,16 @@ async function verifyReceiptBatch(
 
 type ReversalReceiptSelection = z.infer<typeof reversalReceiptSelection>;
 
-// The reversal contract deliberately omits order IDs. Resolve signed grants
-// against the buyer's own whole-order pages, once for the selection, so equal
-// point totals on two different purchases cannot stand in for one another.
-async function resolveReversalOrders(
+type PurchaseSourceGrant = { id: string; sourceReference: string; points: number };
+
+// Neither evaluations nor reversals disclose order IDs. Resolve grants against
+// the buyer's whole-order pages once per selection, never by amount or time.
+async function readPurchaseSources(
   session: WebSession,
   owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
-  selection: ReversalReceiptSelection,
-  items: ReceiptSlot[],
-): Promise<{ kind: 'resolved' } | { kind: 'more'; recheckRef: string } | PurchaseReadFailure> {
-  const resolved = (): boolean =>
-    selection.targets.every((target, i) => 'orderId' in target || !items[i]?.receipt);
-  if (resolved()) return { kind: 'resolved' };
+  after: string | undefined,
+  visit: (grants: PurchaseSourceGrant[]) => 'resolved' | 'continue' | 'unavailable',
+): Promise<{ kind: 'resolved' } | { kind: 'more'; after: string } | PurchaseReadFailure> {
   const query = new URLSearchParams({
     limit: String(receiptPageSize),
     triggerEvent: purchaseTrigger,
@@ -3275,7 +3377,7 @@ async function resolveReversalOrders(
   });
   const seen = new Set<string>();
   const previousOrders = new Set<string>();
-  let cursor = selection.after;
+  let cursor = after;
   if (cursor) seen.add(cursor);
   let remaining = receiptPagesPerRequest;
   do {
@@ -3295,6 +3397,25 @@ async function resolveReversalOrders(
       (nextCursor && (heads.size !== receiptPageSize || [...heads.values()].at(-1) !== nextCursor))
     )
       return { kind: 'unavailable' };
+    const state = visit(rewards);
+    if (state !== 'continue') return { kind: state };
+    if (!nextCursor) return { kind: 'unavailable' };
+    for (const orderId of heads.keys()) previousOrders.add(orderId);
+    cursor = nextCursor;
+  } while (--remaining > 0);
+  return { kind: 'more', after: cursor };
+}
+
+async function resolveReversalOrders(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
+  selection: ReversalReceiptSelection,
+  items: ReceiptSlot[],
+): Promise<{ kind: 'resolved' } | { kind: 'more'; recheckRef: string } | PurchaseReadFailure> {
+  const resolved = (): boolean =>
+    selection.targets.every((target, i) => 'orderId' in target || !items[i]?.receipt);
+  if (resolved()) return { kind: 'resolved' };
+  const result = await readPurchaseSources(session, owner, selection.after, (rewards) => {
     // Remember matches for empty slots too. Their receipt may arrive after this page.
     for (const [index, target] of selection.targets.entries()) {
       if ('orderId' in target) continue;
@@ -3304,20 +3425,18 @@ async function resolveReversalOrders(
       if (
         grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points }))) !== target.snapshot
       )
-        return { kind: 'unavailable' };
+        return 'unavailable';
       const { reversalId, pointsDigest } = target;
       selection.targets[index] = { orderId, reversalId, pointsDigest };
     }
-    if (resolved()) return { kind: 'resolved' };
-    if (!nextCursor) return { kind: 'unavailable' };
-    for (const orderId of heads.keys()) previousOrders.add(orderId);
-    cursor = nextCursor;
-  } while (--remaining > 0);
+    return resolved() ? 'resolved' : 'continue';
+  });
+  if (result.kind !== 'more') return result;
   return {
     kind: 'more',
     recheckRef: reversalReceiptLinks.issue(session, owner.userId.value, {
       targets: selection.targets,
-      after: cursor,
+      after: result.after,
     }),
   };
 }
@@ -3391,15 +3510,17 @@ export async function readPurchaseReversalReceipts(
   };
 }
 
+const statementBatchRead = {
+  path: '/v1/rewards/me/purchase/statements',
+  item: z.strictObject({ orderId: purchaseOrderId, statement: statementTotals.nullable() }),
+  fallback: 'دریافت صورت‌حساب‌های خرید انجام نشد.',
+};
+
 export async function refreshHistoryStatements(
   session: WebSession,
   form: FormData,
 ): Promise<PurchaseStatementsResult> {
-  const result = await readHistoryBatch(session, form, {
-    path: '/v1/rewards/me/purchase/statements',
-    item: z.strictObject({ orderId: purchaseOrderId, statement: statementTotals.nullable() }),
-    fallback: 'دریافت صورت‌حساب‌های خرید انجام نشد.',
-  });
+  const result = await readHistoryBatch(session, form, statementBatchRead);
   if (result.kind !== 'batch') return result;
   return {
     kind: 'batch',

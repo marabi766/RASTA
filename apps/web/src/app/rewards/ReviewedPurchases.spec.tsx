@@ -10,6 +10,7 @@ import {
   lookupPurchaseReversal,
   lookupPurchaseReversalDetails,
   lookupPurchaseReversals,
+  readEvaluationStatement,
   readPendingRefund,
   readPostedRefund,
   readPurchaseReceipt,
@@ -24,6 +25,7 @@ import {
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
+  type PurchaseStatementResult,
   type ReversalReview,
   type UnpostedRefundResult,
 } from '@/server/rewards';
@@ -50,6 +52,7 @@ jest.mock('@/server/rewards', () => ({
   lookupPurchaseReversal: jest.fn(),
   lookupPurchaseReversalDetails: jest.fn(),
   lookupPurchaseReversals: jest.fn(),
+  readEvaluationStatement: jest.fn(),
   readPendingRefund: jest.fn(),
   readPostedRefund: jest.fn(),
   readPurchaseReceipt: jest.fn(),
@@ -128,6 +131,11 @@ async function page(review: ReversalReview, activeSession = session): Promise<Re
 
 describe('selected purchase evaluations', () => {
   const lookup = jest.mocked(lookupPurchaseEvaluations);
+  const statement = jest.mocked(readEvaluationStatement);
+  const open = 'مشاهدهٔ صورت‌حساب امتیاز این خرید';
+  const refresh = 'به‌روزرسانی صورت‌حساب این خرید';
+  const linked = { kind: 'posted', statementHandle: 'private-statement' } as const;
+  const awarded = { originalPoints: '11', compensationPoints: '0', netPoints: '11' };
   const submit = 'بررسی ارزیابی‌های انتخاب‌شده';
   const retry = 'تلاش دوباره برای بررسی ارزیابی‌ها';
   const posted = 'برای این خرید امتیاز ثبت شده است.';
@@ -135,6 +143,7 @@ describe('selected purchase evaluations', () => {
 
   beforeEach(() => {
     lookup.mockReset();
+    statement.mockReset();
   });
 
   async function evaluationPage(activeSession = session, count = 3): Promise<React.JSX.Element> {
@@ -165,6 +174,102 @@ describe('selected purchase evaluations', () => {
   function view(): ReturnType<typeof within> {
     return within(document.getElementById('outstanding-purchases')!);
   }
+
+  it('opens only the linked row and refreshes the award after compensation without exposing references', async () => {
+    lookup.mockResolvedValueOnce({
+      kind: 'batch',
+      items: [
+        { kind: 'missing' },
+        linked,
+        { kind: 'evaluated', notice: { evaluation: 'NO_RULE' } },
+      ],
+    });
+    statement.mockResolvedValueOnce({ kind: 'found', totals: awarded }).mockResolvedValueOnce({
+      kind: 'found',
+      totals: { ...awarded, compensationPoints: '-11', netPoints: '0' },
+    });
+    const { container } = render(await evaluationPage());
+    expect(view().queryByRole('button', { name: open })).not.toBeInTheDocument();
+    for (const box of view().getAllByRole('checkbox').reverse()) fireEvent.click(box);
+    fireEvent.click(view().getByRole('button', { name: submit }));
+    fireEvent.click(await view().findByRole('button', { name: open }));
+    const rows = view().getAllByRole('listitem');
+    const row = within(rows[1]!);
+    await row.findByText('امتیاز اولیه');
+    expect(statement).toHaveBeenCalledWith(session, 'opaque-1', linked.statementHandle);
+    expect(row.getByText('امتیاز اولیه').nextElementSibling).toHaveTextContent('۱۱');
+    expect(row.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent('۱۱');
+    expect(row.getByText(/قابل خرج یا تبدیل به اعتبار نیستند/)).toBeVisible();
+    fireEvent.click(row.getByRole('button', { name: refresh }));
+    expect(await row.findByText('−۱۱')).toHaveAttribute('dir', 'ltr');
+    expect(row.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent('۰');
+    expect(rows[0]).toHaveTextContent(missing);
+    expect(rows[2]).toHaveTextContent('برای این خرید قاعدهٔ امتیازدهی اعمال نشده است.');
+    expect(view().getAllByText('امتیاز اولیه')).toHaveLength(1);
+    expect(statement).toHaveBeenCalledTimes(2);
+    expect(container.innerHTML).not.toMatch(/opaque-|private-statement/);
+  });
+
+  it('clears stale totals on outage and removes the action when the purchase is no longer confirmed', async () => {
+    lookup.mockResolvedValueOnce({ kind: 'batch', items: [linked] });
+    statement
+      .mockResolvedValueOnce({ kind: 'found', totals: awarded })
+      .mockRejectedValueOnce(new Error('private upstream failure'))
+      .mockResolvedValueOnce({ kind: 'missing' });
+    render(await evaluationPage());
+    fireEvent.click(view().getAllByRole('checkbox')[0]!);
+    fireEvent.click(view().getByRole('button', { name: submit }));
+    fireEvent.click(await view().findByRole('button', { name: open }));
+    fireEvent.click(await view().findByRole('button', { name: refresh }));
+    expect(await view().findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب ممکن نشد.');
+    expect(view().queryByText('امتیاز خالص')).not.toBeInTheDocument();
+    fireEvent.click(view().getByRole('button', { name: open }));
+    expect(await view().findByText(/صورت‌حساب این خرید پیدا نشد/)).toBeVisible();
+    expect(view().queryByRole('button', { name: open })).not.toBeInTheDocument();
+    expect(view().getByRole('button', { name: submit })).toBeEnabled();
+  });
+
+  it('drops late statement results after recheck and blocks expired selections', async () => {
+    let finish!: (response: PurchaseStatementResult) => void;
+    statement
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ kind: 'invalid' });
+    lookup
+      .mockResolvedValueOnce({ kind: 'batch', items: [linked] })
+      .mockResolvedValueOnce({
+        kind: 'batch',
+        items: [{ kind: 'posted', statementUnavailable: true }],
+      })
+      .mockResolvedValueOnce({ kind: 'batch', items: [{ ...linked, statementHandle: 'fresh' }] });
+    render(await evaluationPage());
+    const box = view().getAllByRole('checkbox')[0]!;
+    fireEvent.click(box);
+    const check = view().getByRole('button', { name: submit });
+    fireEvent.click(check);
+    fireEvent.click(await view().findByRole('button', { name: open }));
+    const pending = await view().findByRole('button', { name: 'در حال دریافت صورت‌حساب…' });
+    expect(pending).toBeDisabled();
+    fireEvent.click(pending);
+    fireEvent.click(check);
+    expect(await view().findByRole('alert')).toHaveTextContent('صورت‌حساب این خرید در دسترس نیست.');
+    await act(async () => {
+      finish({ kind: 'found', totals: awarded });
+    });
+    expect(statement).toHaveBeenCalledTimes(1);
+    expect(view().queryByText('امتیاز خالص')).not.toBeInTheDocument();
+    expect(view().queryByRole('button', { name: open })).not.toBeInTheDocument();
+    fireEvent.click(check);
+    fireEvent.click(await view().findByRole('button', { name: open }));
+    expect(await view().findByRole('alert')).toHaveTextContent('زمان بررسی گذشته است.');
+    expect(box).toBeDisabled();
+    expect(box).not.toBeChecked();
+    expect(view().queryByText(posted)).not.toBeInTheDocument();
+    expect(statement).toHaveBeenLastCalledWith(session, 'opaque-0', 'fresh');
+  });
 
   it('associates tied rows by page order and keeps missing evidence separate from reserved points', async () => {
     lookup.mockResolvedValueOnce({
@@ -197,6 +302,7 @@ describe('selected purchase evaluations', () => {
     for (const box of boxes.slice().reverse()) fireEvent.click(box);
     fireEvent.click(button);
     await view().findByText(missing);
+    expect(view().queryByRole('button', { name: open })).not.toBeInTheDocument();
     expect(lookup).toHaveBeenCalledWith(session, ['opaque-0', 'opaque-1', 'opaque-2']);
     const rows = view().getAllByRole('listitem');
     expect(rows[0]).toHaveTextContent(posted);
