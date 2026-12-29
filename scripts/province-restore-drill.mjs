@@ -94,7 +94,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     RECONCILIATION_CHECK,
-    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each intent names a wallet in the same organization and currency. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Never patch restored rows or regenerate fingerprints from them.',
+    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each intent names a wallet in the same organization and currency. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Check DONE tasks for a resolution, actor and completion time. Each approved resolution must reference a DONE task. Never patch restored rows or regenerate fingerprints from them.',
   ],
   [
     INSURANCE_CHECK,
@@ -406,6 +406,8 @@ CROSS JOIN LATERAL (
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
+// Automatic closure needs no operator proposal. Only an approved proposal
+// requires its linked task to be DONE (ADR-064).
 /** @param {{purchaseRewards?: boolean, returnRefunds?: boolean}} [options] @returns {string} */
 function economicSql({ purchaseRewards = false, returnRefunds = false } = {}) {
   return `
@@ -421,6 +423,8 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.payment_intent p
        WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id
+         AND (t.status <> 'DONE' OR (t.done_at IS NOT NULL
+           AND trim(t.resolution) <> '' AND trim(t.resolved_by) <> ''))
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_task t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
@@ -428,6 +432,7 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        JOIN public.payment_intent p ON p.organization_id = k.organization_id AND p.id = k.payment_intent_id
        WHERE k.organization_id = t.organization_id AND k.id = t.task_id
          AND k.payment_intent_id = t.payment_intent_id
+         AND (t.status <> 'APPROVED' OR k.status = 'DONE')
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
