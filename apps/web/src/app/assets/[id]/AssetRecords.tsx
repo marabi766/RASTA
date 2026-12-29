@@ -19,7 +19,7 @@ import {
   toPersianDigits,
 } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
+import { documentKindLabel, inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import { ClaimReviewForm } from './ClaimReviewForm';
 import {
@@ -1081,7 +1081,7 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
       </Alert>
     );
   }
-  const { coveragePeriod, attached, removed, dates } = evidence.data;
+  const { coveragePeriod, attached, removed, attachments, reviewUnavailable } = evidence.data;
   return (
     <>
       <p>
@@ -1101,13 +1101,28 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
           {fa(removed)} مدرک حذف شده است. امکان ارائهٔ جایگزین را با مسئول پرونده بررسی کنید.
         </Alert>
       )}
-      {dates && dates.length > 0 && (
+      {reviewUnavailable && (
+        <Alert tone="warning">
+          تطبیق پیوست‌ها با مدارک این دارایی ممکن نشد. پیش از بررسی یا تصمیم، پرونده را بازخوانی
+          کنید.
+        </Alert>
+      )}
+      {attachments && attachments.length > 0 && (
         <div className="flex flex-col gap-1">
           <p>زمان پیوست‌ها به وقت تهران است. محتوای مدارک را در سامانهٔ اسناد بررسی کنید.</p>
           <ol aria-label="زمان ثبت و حذف مدارک" className="flex flex-col gap-1">
-            {dates.map(({ attachedAt, documentRemovedAt }, index) => (
-              <li key={index}>
-                مدرک {fa(index + 1)} · ثبت در <CoverageTime instant={Date.parse(attachedAt)} />
+            {attachments.map(({ attachedAt, documentRemovedAt, document }, index) => (
+              <li key={index} className="break-words">
+                مدرک {fa(index + 1)} ·{' '}
+                {document && (
+                  <>
+                    <strong>
+                      <IsolatedText>{document.title}</IsolatedText>
+                    </strong>{' '}
+                    ({documentKindLabel(document.kind)}) ·{' '}
+                  </>
+                )}
+                ثبت در <CoverageTime instant={Date.parse(attachedAt)} />
                 {documentRemovedAt && (
                   <>
                     {' '}
@@ -1119,7 +1134,14 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
           </ol>
         </div>
       )}
-      {!claim.reviewForm && (
+      {removed > 0 && claim.reviewForm && (
+        <p>با وجود مدرک حذف‌شده، آغاز بررسی و ثبت تصمیم غیرفعال است.</p>
+      )}
+      {reviewUnavailable && evidenceHref && <ClaimEvidenceRetry href={evidenceHref} />}
+      {removed > 0 && claim.reviewForm && (
+        <ClaimEvidenceRetry href={claim.reviewForm.refreshHref} />
+      )}
+      {!claim.reviewForm && !reviewUnavailable && (
         <p>
           {claim.canStartReview
             ? 'با نقش فعلی می‌توانید بررسی پرونده را آغاز کنید.'
@@ -1249,7 +1271,9 @@ function ClaimRows({
               </a>
               <ClaimEvidence claim={claim} />
               {claim.evidence?.kind === 'OK' && claim.reviewForm?.status === claim.status && (
-                <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
+                <fieldset disabled={claim.evidence.data.removed > 0} className="min-w-0">
+                  <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
+                </fieldset>
               )}
               {claim.evidence?.kind === 'OK' &&
                 attachment?.anchor === claim.anchor &&
