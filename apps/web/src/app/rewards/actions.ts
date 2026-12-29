@@ -37,6 +37,7 @@ import {
   type PurchaseEvaluationsResult,
   type PurchaseLookupIntent,
   type PurchaseLookupResult,
+  type PurchaseOutcomesResult,
   type PurchaseReceiptResult,
   type PurchaseReversalDetailsResult,
   type PurchaseReversalResult,
@@ -47,6 +48,7 @@ import {
   PURCHASE_HISTORY,
   readPurchaseReturn,
   recheckPurchase,
+  refreshHistoryOutcomes,
   refreshHistoryStatement,
   refreshHistoryStatements,
   refreshIssuanceOutcomes,
@@ -87,6 +89,14 @@ export async function submitPurchaseStatements(
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   return refreshHistoryStatements(session, form);
+}
+
+export async function submitPurchaseOutcomes(
+  form: FormData,
+): Promise<PurchaseOutcomesResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return refreshHistoryOutcomes(session, form);
 }
 
 function boundLookupForm(session: WebSession, form: FormData): boolean {
