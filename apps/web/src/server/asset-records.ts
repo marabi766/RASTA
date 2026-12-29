@@ -602,6 +602,53 @@ export function openClaimBaseline(
   return payload;
 }
 
+const CLAIM_DOCUMENT_RETURN_PURPOSE = 'insurance-claim-document-return';
+const claimDocumentReturnSchema = z.object({
+  assetId: assetIdSchema,
+  claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
+});
+
+export function sealClaimDocumentReturn(
+  session: WebSession,
+  assetId: string,
+  claimAnchor: string,
+): string {
+  return signPayload(
+    session,
+    CLAIM_DOCUMENT_RETURN_PURPOSE,
+    { assetId, claimAnchor },
+    Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
+  );
+}
+
+// Navigation only. The destination rebuilds the choices from the current dossier and claim.
+export function claimDocumentReturn(
+  session: WebSession,
+  assetId: string,
+  token: unknown,
+  documentId: string,
+): { claimFocus: string; claimDocument: string } | undefined {
+  const target = verifyPayload(
+    session,
+    CLAIM_DOCUMENT_RETURN_PURPOSE,
+    token,
+    claimDocumentReturnSchema,
+  );
+  if (
+    !target ||
+    target.assetId !== assetId ||
+    !insuranceEnabled() ||
+    !actingOrganizationId(session) ||
+    !canReviewInsurance(session, assetId)
+  ) {
+    return undefined;
+  }
+  return {
+    claimFocus: target.claimAnchor,
+    claimDocument: claimDocumentChoice(session, assetId, target.claimAnchor, documentId),
+  };
+}
+
 const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
 function canAttachClaimDocument(status: z.infer<typeof claimStatus>): boolean {
   return status === 'SUBMITTED' || status === 'UNDER_REVIEW';

@@ -17,6 +17,7 @@ import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusa
 
 import { IDLE_DOCUMENT_FORM, type DocumentFormState } from './document-form-state';
 import { submitAttachDocument } from './document-actions';
+import { CLAIM_RETURN_FIELD } from './insurance-form-fields';
 
 /**
  * The attach-document command on a machine's page, as a plain `<form>` around a
@@ -40,6 +41,7 @@ export interface DocumentIdentity {
   /** Minted for this render and bound to this session. */
   readonly submissionId: string;
   readonly insuranceEnabled?: boolean;
+  readonly claimReturn?: string | undefined;
   /** The asset, signed for this session (`sealAssetDocumentBaseline`). */
   readonly baseline: string;
 }
@@ -165,6 +167,15 @@ export function AttachDocumentForm(identity: DocumentIdentity) {
           value={submissionOf(state, identity.submissionId)}
         />
         <input type="hidden" name={BASELINE_FIELD} value={identity.baseline} />
+        {identity.claimReturn && (
+          <>
+            <input type="hidden" name={CLAIM_RETURN_FIELD} value={identity.claimReturn} />
+            <p className="text-sm">
+              پس از ثبت مدرک در پروندهٔ دارایی، به پروندهٔ خسارت برمی‌گردید. برای افزودن مدرک به
+              خسارت، انتخاب خود را آنجا تأیید کنید.
+            </p>
+          </>
+        )}
         {resume ? <input type="hidden" name={UPLOAD_TOKEN_FIELD} value={resume} /> : null}
         <Banner state={state} />
 
@@ -172,8 +183,6 @@ export function AttachDocumentForm(identity: DocumentIdentity) {
           <Field label="نوع مدرک" required error={errors.kind}>
             {(control) => (
               <select
-                {...control}
-                name="kind"
                 // React reads a select's `defaultValue` once, at mount. The form
                 // is reset after every action, and a select whose default moved
                 // since (blank → the kind just chosen) would reset to the
@@ -181,6 +190,8 @@ export function AttachDocumentForm(identity: DocumentIdentity) {
                 // carry no kind. Keying by the default remounts it with the new
                 // one; the text inputs follow their `defaultValue` unaided.
                 key={values.kind}
+                {...control}
+                name="kind"
                 defaultValue={values.kind}
                 className={controlClassName}
               >

@@ -20,14 +20,15 @@ import {
   uploadDocument,
   type FileFingerprint,
 } from '@/server/asset-documents';
+import { claimDocumentReturn } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { mintFlash } from '@/server/flash';
+import { pageHref } from '@/server/page-context';
 import { isBoundSubmissionId, mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 
 import type { DocumentFormState } from './document-form-state';
-import { pageContext } from '@/server/page-context';
-import { withContext } from '@/lib/page-context';
+import { CLAIM_RETURN_FIELD } from './insurance-form-fields';
 
 /**
  * The one path the attach-document command on `/assets/[id]` takes.
@@ -233,11 +234,17 @@ export async function runAttachDocument(
   if (result.kind === 'CREATED') {
     // Redirect, not state: a refreshed page must not resubmit, and the page the
     // person lands on reads the dossier again, so it lists what was attached.
+    const returns = form.getAll(CLAIM_RETURN_FIELD);
+    const target =
+      returns.length === 1
+        ? claimDocumentReturn(session, baseline.assetId, returns[0], documentId)
+        : undefined;
+    const path = `/assets/${encodeURIComponent(baseline.assetId)}`;
     redirect(
-      withContext(
-        pageContext(session),
-        `/assets/${encodeURIComponent(baseline.assetId)}?${FLASH_PARAM}=${mintFlash(session, baseline.assetId, 'documentAttached')}`,
-      ),
+      pageHref(session, target ? `${path}#${target.claimFocus}` : path, {
+        [FLASH_PARAM]: mintFlash(session, baseline.assetId, 'documentAttached'),
+        ...target,
+      }),
     );
   }
 
