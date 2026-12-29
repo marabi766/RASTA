@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { rmSync } from 'node:fs';
-import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
+import { envelopeHeaders, runWithContext, WorkerBoundary } from '@rasta/nest-common';
 import {
   asOf,
   detail,
@@ -788,12 +788,28 @@ describe('pending local reward deliveries', () => {
     return openPendingFixtureStore(directory);
   }
 
+  async function expectInterruptedBetweenOffsets(work: () => Promise<unknown>): Promise<void> {
+    // Let the first rule through, then expire the worker as the second offset starts.
+    const worker = new WorkerBoundary(jest.fn());
+    const active = worker.assertActive.bind(worker);
+    jest
+      .spyOn(worker, 'assertActive')
+      .mockImplementationOnce(active)
+      .mockImplementationOnce(() => {
+        worker.abandon();
+        active();
+      });
+    expect(await worker.run(work)).toBeNull();
+    expect(worker.abandoned).toBe(true);
+  }
+
   it.each([
-    { delivery: 'before retirement', evaluatedAt: new Date(settledAt) },
-    { delivery: 'after retirement', evaluatedAt: asOf },
+    { delivery: 'before retirement', evaluatedAt: new Date(settledAt), retry: 'refund' },
+    { delivery: 'after retirement', evaluatedAt: asOf, retry: 'refund' },
+    { delivery: 'after retirement', evaluatedAt: asOf, retry: 'late settlement' },
   ])(
-    'offsets frozen grants delivered $delivery exactly once on a settled refund after restart',
-    ({ evaluatedAt }) =>
+    'recovers via $retry when interrupted between offsets of grants delivered $delivery',
+    ({ evaluatedAt, retry }) =>
       runWithContext(system, async () => {
         const { purchase, reversalId } = rows[0];
         const { orderId } = purchase;
@@ -847,6 +863,39 @@ describe('pending local reward deliveries', () => {
         ).toStrictEqual(unconfirmed);
         expect(refund.query).not.toHaveBeenCalled();
         expect(checkpoint()).toStrictEqual(pending);
+
+        const disk = openStore();
+        const save = jest.spyOn(disk, 'savePurchase');
+        const interrupted = new RewardFixtureJournal(disk, env);
+        await expectInterruptedBetweenOffsets(() => interrupted.dispatchPurchase(reversal, after));
+        expect(save).not.toHaveBeenCalled();
+        expect(checkpoint()).toStrictEqual(pending);
+
+        // A second interruption must also leave the live owner view unchanged,
+        // even without the journal's final check before saving.
+        const reopened = restored();
+        await expectInterruptedBetweenOffsets(() =>
+          reopened.compensate(organizationId, reversalId),
+        );
+        expect(reopened.checkpoint(purchase)).toStrictEqual(frozen);
+        runWithContext(owner, () => {
+          expect(reopened.myStatement(orderId)).toStrictEqual({
+            originalPoints: '12',
+            compensationPoints: '0',
+            netPoints: '12',
+          });
+          expect(reopened.myCompensationReceipt(orderId)).toBeNull();
+        });
+
+        const foreignGrant = missedAwards(new Set(), [rows[0]], {
+          details: frozen.details,
+          grants: frozen.grants.map((grant, index) =>
+            index === 1 ? { ...grant, id: `RWD_${'9'.repeat(26)}` } : grant,
+          ),
+        });
+        const wrongGrant = { ...foreignGrant.purchaseFixture, readFixture };
+        expect(await journal().dispatchPurchase(reversal, wrongGrant)).toStrictEqual(unconfirmed);
+        expect(checkpoint()).toStrictEqual(pending);
         refund.query.mockRejectedValueOnce(new Error('private owner failure'));
         expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
           status: 'REFUSED',
@@ -859,10 +908,24 @@ describe('pending local reward deliveries', () => {
         expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual(unconfirmed);
         expect(checkpoint()).toStrictEqual(pending);
 
-        expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
-          compensatedGrants: 2,
-        });
+        if (retry === 'late settlement') {
+          expect(await journal().dispatchPurchase(record, after)).toStrictEqual({ addedPoints: 0 });
+        } else {
+          expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
+            compensatedGrants: 2,
+          });
+        }
         const saved = checkpoint();
+        for (const delivery of [reversal, record]) {
+          expect(await journal().dispatchPurchase(delivery, wrongGrant)).toStrictEqual(unconfirmed);
+          expect(checkpoint()).toStrictEqual(saved);
+          refund.query.mockRejectedValueOnce(new Error('private owner failure'));
+          expect(await journal().dispatchPurchase(delivery, after)).toStrictEqual({
+            status: 'REFUSED',
+            reason: 'UPSTREAM_UNAVAILABLE',
+          });
+          expect(checkpoint()).toStrictEqual(saved);
+        }
         expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
           compensatedGrants: 0,
         });
@@ -873,6 +936,7 @@ describe('pending local reward deliveries', () => {
 
         const store = restored();
         const result = store.checkpoint(purchase);
+        expect(result?.compensationRef).toMatch(/^[a-f0-9]{64}$/);
         expect(result?.grants).toStrictEqual(frozen.grants);
         expect(result?.offsets).toStrictEqual(
           frozen.grants.map(({ id, points }) => ({

@@ -6,6 +6,7 @@ import {
   ULID_REGEX,
   userIdSchema,
 } from '@rasta/contracts';
+import { assertWorkerActive, WorkerAbandonedError } from '@rasta/nest-common';
 import { z } from 'zod';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import type { Prisma } from '../generated/prisma';
@@ -73,10 +74,11 @@ type PointTotals = {
   compensationPoints: bigint;
   netPoints: bigint;
 };
+type PointLine = PointTotals & { ruleId: string; grantId: string };
 export type PurchasePointsStatement = PointTotals & {
   orderId: string;
   settlementId: string;
-  lines: (PointTotals & { ruleId: string; grantId: string })[];
+  lines: PointLine[];
 };
 
 function authorized(scope: Scope): Scope | null {
@@ -86,13 +88,25 @@ function authorized(scope: Scope): Scope | null {
     : null;
 }
 
+function pointLine({ id: grantId, ruleId, points }: Grant, compensated: boolean): PointLine {
+  const awardedPoints = BigInt(points);
+  const compensationPoints = compensated ? -awardedPoints : 0n;
+  return {
+    grantId,
+    ruleId,
+    awardedPoints,
+    compensationPoints,
+    netPoints: awardedPoints + compensationPoints,
+  };
+}
+
 /** Only the original posting can supply the opening balance. The reversal
  * snapshot must independently confirm every grant before compensation. */
 export class PurchaseReversalSimulation {
   // Applied partials accumulate in the settlement journals. Recovery rechecks
   // their coverage and can only offset the entire original posting once.
   // Legacy checkpoints can contain exact offsets without a receipt.
-  private compensation: { receiptRef: string | null } | null = null;
+  private compensation: { receiptRef: string | null; lines: readonly PointLine[] } | null = null;
 
   private constructor(
     private readonly db: ReversalReader,
@@ -141,10 +155,16 @@ export class PurchaseReversalSimulation {
     if (!saved.length) return compensationRef === undefined ? seed : null;
     if (saved.length !== seed.grants.length) return null;
     const byGrant = new Map(saved.map(({ grantId, points }) => [grantId, points]));
-    if (seed.grants.some(({ id, points }) => byGrant.get(id) !== (-BigInt(points)).toString()))
+    const lines = seed.grants.map((grant) => pointLine(grant, true));
+    if (
+      lines.some(
+        ({ grantId, compensationPoints }) => byGrant.get(grantId) !== compensationPoints.toString(),
+      )
+    )
       return null;
-    if (compensationRef !== undefined && compensationRef !== seed.receiptReference()) return null;
-    seed.compensation = { receiptRef: compensationRef ?? null };
+    if (compensationRef !== undefined && compensationRef !== seed.receiptReference(lines))
+      return null;
+    seed.compensation = { receiptRef: compensationRef ?? null, lines };
     return seed;
   }
 
@@ -160,12 +180,12 @@ export class PurchaseReversalSimulation {
 
   // Sibling case IDs are delivery triggers. The verified fact is the full
   // settlement reversal against this buyer's exact set of posted grants.
-  private receiptReference(): string {
+  private receiptReference(lines: readonly PointLine[]): string {
     const { organizationId, userId, orderId, settlementId } = this.purchase;
-    const grants = this.grants
+    const grants = lines
       .map(
-        ({ id, ruleId, points }) =>
-          [id, ruleId, points.toString(), (-BigInt(points)).toString()] as const,
+        ({ grantId, ruleId, awardedPoints, compensationPoints }) =>
+          [grantId, ruleId, awardedPoints.toString(), compensationPoints.toString()] as const,
       )
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return createHash('sha256')
@@ -195,17 +215,9 @@ export class PurchaseReversalSimulation {
    * the frozen awards, even when later evidence arrives in a different order. */
   statement(scope: Scope): PurchasePointsStatement | null {
     if (!this.permits(scope)) return null;
-    const lines = this.grants.map(({ id: grantId, ruleId, points }) => {
-      const awardedPoints = BigInt(points);
-      const compensationPoints = this.compensation ? -awardedPoints : 0n;
-      return {
-        grantId,
-        ruleId,
-        awardedPoints,
-        compensationPoints,
-        netPoints: awardedPoints + compensationPoints,
-      };
-    });
+    const lines = this.compensation
+      ? this.compensation.lines.map((line) => ({ ...line }))
+      : this.grants.map((grant) => pointLine(grant, false));
     const awardedPoints = lines.reduce((sum, line) => sum + line.awardedPoints, 0n);
     const compensationPoints = lines.reduce((sum, line) => sum + line.compensationPoints, 0n);
     return {
@@ -326,14 +338,23 @@ export class PurchaseReversalSimulation {
       const confirmed = await this.confirmed(reversalId);
       if (confirmed === false) refuse?.('SOURCE_UNCONFIRMED');
       if (!confirmed || !this.permits(this.purchase)) return null;
-    } catch {
-      refuse?.('UPSTREAM_UNAVAILABLE');
+
+      // A worker can expire between rules. Stage every inverse locally and
+      // publish the lines and receipt together, synchronously after the last read.
+      const lines =
+        this.compensation?.lines ??
+        this.grants.map((grant) => {
+          assertWorkerActive();
+          return pointLine(grant, true);
+        });
+      const receiptRef = this.compensation?.receiptRef ?? this.receiptReference(lines);
+      assertWorkerActive();
+      const added = this.compensation ? 0 : lines.length;
+      if (!this.compensation?.receiptRef) this.compensation = { receiptRef, lines };
+      return added;
+    } catch (error) {
+      if (!(error instanceof WorkerAbandonedError)) refuse?.('UPSTREAM_UNAVAILABLE');
       return null;
     }
-    // Applied siblings share the original grants. Publish the entire set in
-    // one synchronous step after the last await, including on concurrent retries.
-    const added = this.compensation ? 0 : this.grants.length;
-    if (!this.compensation?.receiptRef) this.compensation = { receiptRef: this.receiptReference() };
-    return added;
   }
 }
