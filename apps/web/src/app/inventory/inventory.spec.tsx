@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { mintStockFocus } from '@/app/marketplace/offers/stock-focus';
@@ -238,6 +238,104 @@ describe('warehouse and movement history recovery', () => {
       hasMore: nextCursor !== null,
       nextCursor,
     },
+  });
+
+  describe('movement links to visible stock', () => {
+    const otherItem = { ...ITEM, id: 'SKI_2', productId: 'PRD_2' };
+    const otherWarehouse = 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZY';
+    const movementTable = 'حرکت‌های موجودی انبار';
+    const stockTable = 'موجودی کالاها در انبار';
+    const seller = { ...session, accessToken: actingAccessToken('ORG_A', ['SUPPLIER']) };
+    const positions = {
+      context: pageContext(seller),
+      warehouse: WAREHOUSE_ID,
+      cursor: 'SKI_+/2=',
+      stockHistory: ['SKI_PREVIOUS'],
+      movementCursor,
+      movementHistory: ['SMV_PREVIOUS'],
+    };
+    const props = {
+      warehouses: warehouses([WAREHOUSE]),
+      selection: {
+        ...selection(OK_WAREHOUSE, stock([otherItem, ITEM])),
+        // The source happens to name the wrong stock row.
+        movements: ledger(otherItem.id),
+      },
+      query: positions,
+    };
+
+    it('jumps to the exact stock row, retaining both histories and its seller-only offer path', async () => {
+      const { container } = render(await inventoryView(props, seller));
+      const movements = within(screen.getByRole('table', { name: movementTable }));
+      const link = movements.getByRole('link', { name: 'مشاهدهٔ موجودی محصول PRD_1' });
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(link.closest('form')).toBeNull();
+      const row = within(screen.getByRole('table', { name: stockTable })).getByRole('row', {
+        name: /PRD_1/,
+      });
+      expect(row.id).toBeTruthy();
+      expect(row).toHaveAttribute('tabindex', '-1');
+      expect(link).toHaveAttribute('href', `#${row.id}`);
+
+      const original = window.location.href;
+      try {
+        window.history.replaceState(null, '', inventoryHref(positions, {}));
+        const current = window.location.href;
+        fireEvent.click(link);
+        await waitFor(() => expect(window.location.href).toBe(`${current}#${row.id}`));
+        expect(document.getElementById(window.location.hash.slice(1))).toBe(row);
+      } finally {
+        window.history.replaceState(null, '', original);
+      }
+
+      const offers = within(row).getByRole('link', { name: 'مدیریت پیشنهادهای فروش برای PRD_1' });
+      expect(offers).toHaveAttribute(
+        'href',
+        `/marketplace/offers?productId=PRD_1&ctx=${positions.context}`,
+      );
+      clickReadLink(offers);
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(await axe(container)).toHaveNoViolations();
+    });
+
+    it('lets a stock reader follow the row without granting seller access', async () => {
+      const reader = { ...session, accessToken: actingAccessToken('ORG_A', ['OPERATOR']) };
+      render(
+        await inventoryView(
+          { ...props, query: { ...positions, context: pageContext(reader) } },
+          reader,
+        ),
+      );
+      expect(
+        within(screen.getByRole('table', { name: movementTable })).getByRole('link'),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    });
+
+    it.each([
+      ['off page despite a matching source reference', stock([otherItem], 'SKI_NEXT')],
+      ['ambiguous', stock([ITEM, { ...ITEM, productId: otherItem.productId }])],
+      ['in another warehouse', stock([{ ...ITEM, warehouseId: otherWarehouse }])],
+      ['duplicated across warehouses', stock([{ ...ITEM, warehouseId: otherWarehouse }, ITEM])],
+      ['unavailable', UNAVAILABLE],
+      ['forbidden', { kind: 'FORBIDDEN' } as const],
+    ] as const)('leaves the movement unlinked when stock is %s', (_, result) => {
+      render(<InventoryScreen {...props} selection={{ ...props.selection, stock: result }} />);
+      const movements = within(screen.getByRole('table', { name: movementTable }));
+      expect(movements.getByText(ITEM.id)).toBeInTheDocument();
+      expect(movements.getByText(otherItem.id)).toBeInTheDocument();
+      expect(movements.queryByRole('link')).toBeNull();
+    });
+
+    it.each([{ warehouse: otherWarehouse }, { productId }])(
+      'ignores rows inconsistent with the selected scope %j',
+      (scope) => {
+        render(<InventoryScreen {...props} query={{ ...positions, ...scope }} />);
+        expect(
+          within(screen.getByRole('table', { name: movementTable })).queryByRole('link'),
+        ).toBeNull();
+      },
+    );
   });
 
   describe('warehouse reads', () => {
