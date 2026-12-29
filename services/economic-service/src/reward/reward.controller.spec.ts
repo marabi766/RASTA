@@ -1432,6 +1432,9 @@ describe('personal statements from restored posting fixtures', () => {
       .expect(400);
     const service = harness.app.get(RewardService);
     for (const ids of [[], [orderId, 'bad'], [orderId, orderId], oversized]) {
+      expect(() => runWithContext(fixtureReader, () => service.myPurchaseStatements(ids))).toThrow(
+        expect.objectContaining({ code: 'VALIDATION_FAILED' }),
+      );
       expect(() => runWithContext(fixtureReader, () => service.myPurchaseBreakdowns(ids))).toThrow(
         expect.objectContaining({ code: 'VALIDATION_FAILED' }),
       );
