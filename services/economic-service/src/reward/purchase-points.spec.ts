@@ -522,6 +522,20 @@ describe('purchase settlement reader and composed preview', () => {
       },
     );
 
+    it('refuses two locked settlements before reserving or posting points', async () => {
+      const { reserve, marketplace, tx, onReserved } = reservationFixture();
+      tx.$queryRaw
+        .mockReset()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'TXN_00000000000000000000000004' }, { id: transactionId }])
+        .mockResolvedValueOnce([row]);
+      await expect(reserve()).resolves.toEqual(unconfirmed);
+      expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(onReserved).not.toHaveBeenCalled();
+    });
+
     it.each(['PARTIALLY_REVERSED', 'REVERSED'])(
       'refuses a %s transaction before the first reservation',
       async (status) => {

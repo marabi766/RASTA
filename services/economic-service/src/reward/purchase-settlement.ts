@@ -58,6 +58,16 @@ export function purchaseSettlementReader(
        WHERE t.organization_id = ${organizationId}
          AND t.source_type = ${ORDER_SOURCE_TYPE}
          AND t.source_reference = ${orderId}
+         -- Match lockedPurchaseReader's full set of links. A reversed settlement
+         -- still belongs to this order even when it fails the posting checks.
+         AND 1 = (
+           SELECT COUNT(*) FROM "transaction" candidate
+           JOIN settlement linked ON linked.transaction_id = candidate.id
+            AND linked.organization_id = ${organizationId}
+           WHERE candidate.organization_id = ${organizationId}
+             AND candidate.source_type = ${ORDER_SOURCE_TYPE}
+             AND candidate.source_reference = ${orderId}
+         )
          AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
          AND t.business_line = 'PARTS' AND t.status = 'SETTLED' AND t.currency = 'IRR'
          AND NOT EXISTS (
