@@ -17,7 +17,11 @@ import { LocalFixtureAcknowledgements } from '../src/insurance/fixture-acknowled
 import { saleAdapterBinding } from '../src/insurance/insurance-quote-comparison';
 import { createInsuranceService, InsuranceService } from '../src/insurance/insurance.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
-import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
+import {
+  FixtureNewSaleProvider,
+  InMemoryFixtureAcknowledgements,
+  NewSaleIssuanceAdapter,
+} from '../src/insurance/new-sale-issuance';
 import {
   fixtureOffers,
   fixtureSaleWindow,
@@ -68,6 +72,7 @@ const timeoutMs = 100;
 function saleServices(
   client: ReturnType<typeof newPrisma>,
   fixture?: Parameters<typeof createInsuranceService>[3],
+  quotes?: Parameters<typeof createInsuranceService>[6],
 ) {
   const repository = new AssetRepository(client);
   const assets = new AssetService(repository, undefined, clearingOwners());
@@ -79,6 +84,9 @@ function saleServices(
       RASTA_PROVINCE_PROFILE: { provinceId: 'sample', modules: ['insurance'] },
     },
     fixture,
+    undefined,
+    undefined,
+    quotes,
   );
   return { service, repository, assets };
 }
@@ -297,6 +305,87 @@ describe('durable fixture issuance', () => {
       jest.useRealTimers();
     }
   });
+
+  it.each([1, 2])(
+    'recovers only a unique accepted local quote after reply loss and expiry (%i attempts)',
+    async (attemptCount) => {
+      const { actor, where, assetId, expectNoPolicyEffects } = await seedSale();
+      freezeReviewDate();
+      const acknowledgements = new InMemoryFixtureAcknowledgements();
+      const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+      const provider = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+      const offer = {
+        ...fixtureOffers.sampleB,
+        premiumMinor: '9007199254740993',
+        deductibleMinor: '3456789',
+      };
+      const adapter = (adapterId: string) => ({
+        adapterId,
+        quote: jest.fn(async () => ({ window: comparison.window, offer })),
+        simulate: jest.fn(provider.simulate.bind(provider)),
+        lookup: jest.fn(provider.lookup.bind(provider)),
+      });
+      const sampleA = adapter('offline-a');
+      const sampleB = adapter('offline-b');
+      const quotes = { sampleA, sampleB };
+      const live = saleServices(first, undefined, quotes).service;
+      const { window, offers, ownershipBinding, saleBindings } = await asActor(actor, () =>
+        live.compareQuotes(assetId, undefined, undefined, true, true),
+      );
+      if (!saleBindings || !ownershipBinding || offers.sampleB.status !== 'AVAILABLE') {
+        throw new Error('Missing bound local offer');
+      }
+      expect(offers.sampleB).toEqual(offer);
+      const reviewed = {
+        kind: 'REVIEWED',
+        sample: 'sampleB',
+        window,
+        offer: offers.sampleB,
+        adapterBinding: saleBindings.sampleB,
+      } as const;
+      const uncertain = { status: 'UNVERIFIED' };
+      for (let attempt = 0; attempt < attemptCount; attempt++) {
+        await expect(
+          asActor(actor, () => live.simulateNewSale(assetId, randomUUID(), reviewed)),
+        ).resolves.toEqual(uncertain);
+      }
+      expect(accepted).toHaveBeenCalledTimes(attemptCount);
+      const [{ binding, reference }] = accepted.mock.calls[0]!;
+      for (const local of [sampleA, sampleB]) {
+        local.quote.mockClear().mockRejectedValue(new Error('Pricing is offline'));
+      }
+      jest.setSystemTime(new Date(window.validFrom));
+      const replica = saleServices(restarted, undefined, quotes).service;
+      const recover = () => asActor(actor, () => replica.recoverNewSale(assetId));
+      const expected =
+        attemptCount === 1
+          ? {
+              status: 'RECOVERED',
+              reference: 'SIM-' + reference,
+              selection: reviewed,
+              ownershipBinding,
+            }
+          : uncertain;
+      await expect(recover()).resolves.toEqual(expected);
+      await expect(recover()).resolves.toEqual(expected);
+      expect(sampleB.lookup.mock.calls).toEqual(attemptCount === 1 ? [[binding]] : []);
+      expect(sampleB.simulate).toHaveBeenCalledTimes(attemptCount);
+      expect(sampleA.simulate).not.toHaveBeenCalled();
+      expect(sampleA.lookup).not.toHaveBeenCalled();
+      expect(sampleA.quote).not.toHaveBeenCalled();
+      expect(sampleB.quote).not.toHaveBeenCalled();
+      const attempts = await asActor(actor, () =>
+        restarted.client.idempotencyKey.findMany({ where }),
+      );
+      expect(attempts).toHaveLength(attemptCount);
+      expectNotDisclosed(attempts, [
+        offer.premiumMinor,
+        offer.deductibleMinor,
+        reviewed.adapterBinding,
+      ]);
+      await expectNoPolicyEffects();
+    },
+  );
 
   it('recovers the signed review after a lost completion write, restart and UTC rollover', async () => {
     const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();

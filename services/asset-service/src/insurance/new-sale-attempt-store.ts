@@ -9,6 +9,8 @@ const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
 const recoveryPageSize = 256;
 const digest = /^[a-f0-9]{64}$/;
 const taggedClaim = /^v2\.([a-f0-9]{64})\.(.+)$/;
+// v3 adds the opaque offer (44 bytes, unpadded base64url) to a sale claim.
+const pricedClaim = /^v3\.([a-f0-9]{64})\.([A-Za-z0-9_-]{59})\.(.+)$/;
 const nonce = z.uuidv4();
 // The generic asset sweeper deletes expired rows across endpoints. No lease
 // takeover or TTL recycling is safe after a provider may have seen a request.
@@ -38,14 +40,14 @@ export type Receipt = Extract<Simulation, { status: 'SIMULATED' }>;
 export type AttemptKey = Readonly<
   { key: string; requestHash: string; recoveryTag?: string } & (
     | { recheckRenewal: () => Promise<void> }
-    | { recheckNewSale: () => Promise<void>; unboundFixture?: true }
+    | { recheckNewSale: () => Promise<void>; unboundFixture?: true; protectOffer?: () => string }
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
 type RecoverySearch<T> = { tag: (key: string) => string } & (
   | { kind: 'renewal'; matches: (row: Candidate) => T[] }
-  | { kind: 'newSale'; matches: (row: Candidate & { createdAt: Date }) => T[] }
+  | { kind: 'newSale'; matches: (row: Candidate & { createdAt: Date }, offer?: string) => T[] }
 );
 
 // Scope is independent of the reviewed terms. Salt each tag with its
@@ -62,15 +64,19 @@ export function recoveryTag(
 
 // Preserve the v1 nonce/seal for legacy rows. A new bound claim carries
 // its recovery scope from the pre-dispatch insert through every transition.
-function claimToken(tag: string | undefined, value: string): string {
-  return tag === undefined ? value : `v2.${tag}.${value}`;
+function claimToken(tag: string | undefined, value: string, offer?: string): string {
+  if (tag === undefined) return value;
+  return offer ? `v3.${tag}.${offer}.${value}` : `v2.${tag}.${value}`;
 }
 
-function parseClaim(token: string): { tag: string | undefined; value: string } | undefined {
+type Claim = { tag: string | undefined; value: string; offer?: string };
+
+function parseClaim(token: string, newSale: boolean): Claim | undefined {
+  const priced = newSale ? pricedClaim.exec(token) : null;
   const tagged = taggedClaim.exec(token);
-  const value = tagged?.[2] ?? token;
+  const value = priced?.[3] ?? tagged?.[2] ?? token;
   if (!digest.test(value) && !nonce.safeParse(value).success) return undefined;
-  return { tag: tagged?.[1], value };
+  return { tag: priced?.[1] ?? tagged?.[1], value, offer: priced?.[2] };
 }
 
 export function recheckAccess(request: AttemptKey): Promise<void> {
@@ -88,17 +94,23 @@ function scope(request: AttemptKey): {
 
 // As for asset registration, bind the stored response separately from the
 // JSON column. A substituted reference must never be shown on replay.
-function seal(request: AttemptKey, outcome: Outcome, tag: string | undefined): string {
+function seal(
+  request: AttemptKey,
+  outcome: Outcome,
+  tag: string | undefined,
+  offer?: string,
+): string {
   // Keep the v1 seal stable across restarts. The live guard is never serialized.
   const value = hashRequest({
     ...scope(request),
     requestHash: request.requestHash,
     ...(tag && { recoveryTag: tag }),
+    ...(offer && { offer }),
     ...('recheckRenewal' in request ? { renewal: true } : {}),
     responseStatus,
     outcome,
   });
-  return claimToken(tag, value);
+  return claimToken(tag, value, offer);
 }
 
 export class NewSaleAttemptStore {
@@ -140,10 +152,10 @@ export class NewSaleAttemptStore {
           if (search.kind === 'newSale' && !Number.isFinite(row.createdAt?.getTime()))
             return undefined;
           after = key;
-          const claim = parseClaim(row.claimToken);
+          const claim = parseClaim(row.claimToken, search.kind === 'newSale');
           if (!claim) return undefined;
           if (claim.tag !== undefined && claim.tag !== search.tag(key)) continue;
-          const reviews = search.matches(row);
+          const reviews = search.matches(row, claim.offer);
           // A scoped attempt with unreconstructable terms still counts.
           // Untagged v1 attempts can only be identified by their exact hash.
           if (claim.tag !== undefined && reviews.length === 0) return undefined;
@@ -167,7 +179,7 @@ export class NewSaleAttemptStore {
     if (!row) return null;
     if (row.requestHash !== request.requestHash) throw RastaError.idempotencyKeyReused();
     const token = row.claimToken;
-    const claim = parseClaim(token);
+    const claim = parseClaim(token, 'recheckNewSale' in request);
     if (!claim || (claim.tag !== undefined && claim.tag !== request.recoveryTag)) {
       throw RastaError.internal('Invalid insurance simulation record');
     }
@@ -184,7 +196,7 @@ export class NewSaleAttemptStore {
       row.state !== 'COMPLETED' ||
       row.responseStatus !== responseStatus ||
       !data ||
-      token !== seal(request, data, claim.tag)
+      token !== seal(request, data, claim.tag, claim.offer)
     ) {
       throw RastaError.internal('Invalid insurance simulation record');
     }
@@ -195,7 +207,8 @@ export class NewSaleAttemptStore {
   // This insert must commit independently BEFORE dispatch. A process loss
   // leaves an uncertain claim, never a transaction rollback permitting reissue.
   async claim(request: AttemptKey, createdAt = new Date()): Promise<string | null> {
-    const token = claimToken(request.recoveryTag, randomUUID());
+    const offer = 'recheckNewSale' in request ? request.protectOffer?.() : undefined;
+    const token = claimToken(request.recoveryTag, randomUUID(), offer);
     const { count } = await this.prisma.client.idempotencyKey.createMany({
       data: {
         ...scope(request),
@@ -244,9 +257,9 @@ export class NewSaleAttemptStore {
       await request.recheckRenewal();
     }
     // Only the original claim or an exact unresolved dispatch can be completed.
-    const claim = parseClaim(token);
+    const claim = parseClaim(token, 'recheckNewSale' in request);
     if (!claim || (claim.tag !== undefined && claim.tag !== request.recoveryTag)) return false;
-    const resolving = token === seal(request, unresolvedDispatch, claim.tag);
+    const resolving = token === seal(request, unresolvedDispatch, claim.tag, claim.offer);
     if (resolving && outcome.status !== 'SIMULATED') return false;
     const { count } = await this.prisma.client.idempotencyKey.updateMany({
       where: {
@@ -257,7 +270,7 @@ export class NewSaleAttemptStore {
       },
       data: {
         state: 'COMPLETED',
-        claimToken: seal(request, outcome, request.recoveryTag),
+        claimToken: seal(request, outcome, request.recoveryTag, claim.offer),
         responseStatus,
         responseBody: outcome,
       },
