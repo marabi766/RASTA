@@ -17,6 +17,7 @@ import {
   readPurchaseReceipt,
   readPurchaseReceipts,
   readPurchaseReversalReceipts,
+  readPurchaseReversalStatement,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -48,6 +49,7 @@ import {
   type PurchaseReceiptResult,
   type PurchaseReceiptsResult,
   type PurchaseReversalDetailsResult,
+  type PurchaseReversalStatementResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type PurchaseStatementIntent,
@@ -298,17 +300,44 @@ export async function submitPurchaseReversalLookups(
 export type PurchaseReversalDetailsActionResult =
   PurchaseReversalDetailsResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
+export type PurchaseReversalStatementActionResult =
+  PurchaseReversalStatementResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
 const reversalDetailFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'reversalDetailRef']);
 
 export async function submitPurchaseReversalDetails(
   form: FormData,
-): Promise<PurchaseReversalDetailsActionResult> {
+  mode: 'statement',
+): Promise<PurchaseReversalStatementActionResult>;
+export async function submitPurchaseReversalDetails(
+  form: FormData,
+): Promise<PurchaseReversalDetailsActionResult>;
+export async function submitPurchaseReversalDetails(
+  form: FormData,
+  mode?: 'statement',
+): Promise<PurchaseReversalDetailsActionResult | PurchaseReversalStatementActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  if (Array.from(form.keys()).some((field) => !reversalDetailFields.has(field)))
+  const references = form.getAll('reversalDetailRef');
+  if (mode === undefined) {
+    if (Array.from(form.keys()).some((field) => !reversalDetailFields.has(field)))
+      return { kind: 'invalid' };
+    return lookupPurchaseReversalDetails(session, references);
+  }
+  const pages = form.getAll('statementContinuation');
+  if (
+    mode !== 'statement' ||
+    references.length !== 1 ||
+    typeof references[0] !== 'string' ||
+    pages.length > 1 ||
+    (pages[0] !== undefined && typeof pages[0] !== 'string') ||
+    Array.from(form.keys()).some(
+      (field) => !reversalDetailFields.has(field) && field !== 'statementContinuation',
+    )
+  )
     return { kind: 'invalid' };
-  return lookupPurchaseReversalDetails(session, form.getAll('reversalDetailRef'));
+  return readPurchaseReversalStatement(session, references[0], pages[0]);
 }
 
 export type IssuanceRevocationsActionResult =

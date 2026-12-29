@@ -1947,7 +1947,7 @@ export type PurchaseEvaluationsResult =
   | { kind: 'batch'; items: PurchaseEvaluationItem[] }
   | { kind: 'invalid' | 'forbidden' | 'unavailable' };
 
-function evaluationSource(reference: string): string {
+function purchaseSelectionDigest(reference: string): string {
   return createHash('sha256').update(reference).digest('hex');
 }
 
@@ -2004,7 +2004,7 @@ export async function readEvaluationStatement(
   // A later recheck must not extend the lifetime of the original selection.
   const selection = evaluationLinks.read(session, owner.userId, evaluationHandle);
   const link = evaluationStatementLinks.read(session, owner.userId, statementHandle);
-  if (!selection || !link || link.target.source !== evaluationSource(evaluationHandle))
+  if (!selection || !link || link.target.source !== purchaseSelectionDigest(evaluationHandle))
     return { kind: 'invalid' };
   const { evaluatedAt, evaluationRef } = selection.target;
   const { grantId, orderId, pointsDigest } = link.target;
@@ -2038,7 +2038,7 @@ export async function lookupPurchaseEvaluations(
     const { evaluatedAt, evaluationRef } = link.target;
     if (evaluations.some((row) => row.evaluationRef === evaluationRef)) return { kind: 'invalid' };
     batchId = link.target.batchId;
-    sources.push(evaluationSource(reference));
+    sources.push(purchaseSelectionDigest(reference));
     evaluations.push({ evaluationRef, evaluatedAt });
   }
 
@@ -2204,6 +2204,10 @@ const reversalDetailTarget = z.strictObject({
   snapshot: purchaseSnapshot,
 });
 const reversalDetailLinks = refundLinks('reward-personal-reversal-details', reversalDetailTarget);
+const reversalStatementPages = refundLinks(
+  'reward-personal-reversal-statement-page',
+  z.strictObject({ source: purchaseEvidenceRef, after: grantCursor }),
+);
 // Seal the entire ordered selection together. A detail or lookup retry handle can
 // include unresolved cases and must never authorize a receipt lookup.
 const reversalReceiptTarget = z.strictObject({
@@ -3445,6 +3449,17 @@ async function readPurchaseSources(
   return { kind: 'more', after: cursor };
 }
 
+function matchReversalOrder(
+  rewards: PurchaseSourceGrant[],
+  target: Pick<z.infer<typeof reversalDetailTarget>, 'grantId' | 'snapshot'>,
+): { kind: 'resolved'; orderId: string } | { kind: 'continue' } | { kind: 'unavailable' } {
+  const orderId = rewards.find(({ id }) => id === target.grantId)?.sourceReference;
+  if (!orderId) return { kind: 'continue' };
+  const grants = rewards.filter((row) => row.sourceReference === orderId);
+  const snapshot = grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points })));
+  return snapshot === target.snapshot ? { kind: 'resolved', orderId } : { kind: 'unavailable' };
+}
+
 async function resolveReversalOrders(
   session: WebSession,
   owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
@@ -3458,15 +3473,11 @@ async function resolveReversalOrders(
     // Remember matches for empty slots too. Their receipt may arrive after this page.
     for (const [index, target] of selection.targets.entries()) {
       if ('orderId' in target) continue;
-      const orderId = rewards.find(({ id }) => id === target.grantId)?.sourceReference;
-      if (!orderId) continue;
-      const grants = rewards.filter((row) => row.sourceReference === orderId);
-      if (
-        grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points }))) !== target.snapshot
-      )
-        return 'unavailable';
+      const match = matchReversalOrder(rewards, target);
+      if (match.kind === 'continue') continue;
+      if (match.kind === 'unavailable') return 'unavailable';
       const { reversalId, pointsDigest } = target;
-      selection.targets[index] = { orderId, reversalId, pointsDigest };
+      selection.targets[index] = { orderId: match.orderId, reversalId, pointsDigest };
     }
     return resolved() ? 'resolved' : 'continue';
   });
@@ -4072,6 +4083,72 @@ export async function lookupPurchaseReversalDetails(
     });
   }
   return { kind: 'batch', ...(balance !== undefined && { balance }), items };
+}
+
+export type PurchaseReversalStatementResult =
+  | { kind: 'found'; totals: StatementTotals }
+  | { kind: 'more'; recheckRef: string }
+  | HistoryReadFailure;
+
+// Statement lines carry private references, not grant IDs. Compare the full set
+// of original/offset pairs with multiplicity, independent of presentation order.
+function statementAmounts(lines: PurchasePoints[]): string[] {
+  return lines
+    .map(
+      ({ originalPoints, compensationPoints }) =>
+        originalPoints + ':' + (compensationPoints ?? '0'),
+    )
+    .sort();
+}
+
+export async function readPurchaseReversalStatement(
+  session: WebSession,
+  reference: string,
+  continuation?: string,
+): Promise<PurchaseReversalStatementResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const target = reversalDetailLinks.read(session, owner.userId, reference)?.target;
+  if (!target) return { kind: 'invalid' };
+  let after: string | undefined;
+  if (continuation !== undefined) {
+    const page = reversalStatementPages.read(session, owner.userId, continuation)?.target;
+    if (!page || page.source !== purchaseSelectionDigest(reference)) return { kind: 'invalid' };
+    after = page.after;
+  }
+
+  // The signed selection binds the original awards. Offsets can arrive later,
+  // so recheck the posted reversal on every read, including retries.
+  const details = await lookupPurchaseReversalDetails(session, [reference]);
+  if (details.kind !== 'batch') return details;
+  const item = details.items[0];
+  if (item?.kind === 'missing') return item;
+  if (item?.kind !== 'found') return { kind: 'unavailable' };
+  let orderId: string | undefined;
+  const result = await readPurchaseSources(session, owner, after, (rewards) => {
+    const match = matchReversalOrder(rewards, target);
+    if (match.kind === 'resolved') orderId = match.orderId;
+    return match.kind;
+  });
+  if (result.kind === 'more')
+    return {
+      kind: 'more',
+      recheckRef: reversalStatementPages.issue(session, owner.userId.value, {
+        source: purchaseSelectionDigest(reference),
+        after: result.after,
+      }),
+    };
+  if (result.kind !== 'resolved') return result;
+  if (!orderId) return { kind: 'unavailable' };
+  const statement = await lookupPurchaseStatement(session, orderId, 'breakdown');
+  if (statement.kind !== 'found') return statement;
+  const awards = item.grants.map(({ line }) => line);
+  if (
+    !statement.lines ||
+    !isDeepStrictEqual(statementAmounts(awards), statementAmounts(statement.lines))
+  )
+    return { kind: 'unavailable' };
+  return { kind: 'found', totals: statement.totals };
 }
 
 function anchoredGrant(

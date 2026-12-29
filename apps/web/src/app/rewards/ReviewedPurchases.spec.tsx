@@ -16,6 +16,7 @@ import {
   readPurchaseReceipt,
   readPurchaseReceipts,
   readPurchaseReversalReceipts,
+  readPurchaseReversalStatement,
   readUnpostedRefund,
   type PendingRefundResult,
   type PostedRefundResult,
@@ -23,6 +24,7 @@ import {
   type PurchaseReceiptResult,
   type PurchaseReceiptsResult,
   type PurchaseReversalDetailsResult,
+  type PurchaseReversalStatementResult,
   type PurchaseReversalResult,
   type PurchaseReversalsResult,
   type PurchaseStatementResult,
@@ -58,6 +60,7 @@ jest.mock('@/server/rewards', () => ({
   readPurchaseReceipt: jest.fn(),
   readPurchaseReceipts: jest.fn(),
   readPurchaseReversalReceipts: jest.fn(),
+  readPurchaseReversalStatement: jest.fn(),
   readUnpostedRefund: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -1326,6 +1329,159 @@ describe('private reversal investigation', () => {
       })),
     } as const;
     const success: PurchaseReversalDetailsResult = { kind: 'batch', balance: 0, items: [fresh] };
+
+    describe('statement for the posted purchase', () => {
+      const read = jest.mocked(readPurchaseReversalStatement);
+      const original = process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      const start = 'مشاهدهٔ صورت‌حساب امتیاز این خرید';
+      const heading = 'صورت‌حساب آزمایشی امتیاز همین خرید';
+      const refresh = 'به‌روزرسانی صورت‌حساب این خرید';
+      const retry = 'تلاش دوباره برای دریافت صورت‌حساب این خرید';
+      const statement = { kind: 'found', totals: fresh.totals } as const;
+
+      beforeEach(() => {
+        process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+        read.mockReset();
+      });
+      afterEach(() => {
+        if (original === undefined) delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+        else process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = original;
+      });
+
+      it('shows the original, deduction and remainder only for the fresh read, clearing them on failure', async () => {
+        lookup.mockResolvedValueOnce(snapshot);
+        read
+          .mockResolvedValueOnce({
+            kind: 'found',
+            totals: { originalPoints: '16', compensationPoints: '-7', netPoints: '9' },
+          })
+          .mockResolvedValueOnce(statement)
+          .mockRejectedValueOnce(new Error(reference))
+          .mockResolvedValueOnce({ kind: 'missing' })
+          .mockResolvedValueOnce({ kind: 'forbidden' });
+        render(await page(first));
+        const { input, form, view } = investigation();
+        fireEvent.change(input, { target: { value: reference } });
+        fireEvent.submit(form);
+        const button = await view.findByRole('button', { name: start });
+        expect(button).toHaveAttribute('type', 'button');
+        expect(read).not.toHaveBeenCalled();
+        fireEvent.click(button);
+        expect(view.queryByText('−۷')).toBeNull();
+        const block = (await view.findByText(heading)).closest('[role="status"]');
+        expect(block).toHaveTextContent(/امتیاز اولیه۱۶.*امتیاز کسرشده−۷.*امتیاز باقی‌مانده۹/);
+        for (const value of ['۱۶', '−۷', '۹'])
+          expect(view.getByText(value)).toHaveAttribute('dir', 'ltr');
+        fireEvent.click(view.getByRole('button', { name: refresh }));
+        expect(await view.findByText('−۱۶')).toHaveAttribute('dir', 'ltr');
+        expect(form).toHaveTextContent(/امتیاز اولیه۱۶.*امتیاز کسرشده−۱۶.*امتیاز باقی‌مانده۰/);
+        expect(view.queryByText('−۷')).toBeNull();
+        fireEvent.click(view.getByRole('button', { name: refresh }));
+        expect(await view.findByRole('alert')).toHaveTextContent(
+          'دریافت صورت‌حساب امتیاز این خرید ممکن نشد',
+        );
+        expect(form).not.toHaveTextContent(/−۱۶|−۷|امتیاز باقی‌مانده/);
+        fireEvent.click(view.getByRole('button', { name: retry }));
+        await view.findByText('صورت‌حساب امتیاز این خرید تأیید نشد.');
+        expectPrivateBatch(form, reference, [snapshot.detailRef]);
+        fireEvent.click(view.getByRole('button', { name: retry }));
+        await view.findByText(/دسترسی/);
+        expect(input).toHaveValue('');
+        expect(view.queryByRole('button', { name: retry })).toBeNull();
+        expect(read.mock.calls).toEqual(Array(5).fill([session, snapshot.detailRef, undefined]));
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(details).not.toHaveBeenCalled();
+      });
+
+      it('continues only the selected grant after a temporary failure and removes shared balances', async () => {
+        const ids = [reference, sibling, 'SRV_' + '3'.repeat(26), 'SRV_' + '4'.repeat(26)].join(
+          '\n',
+        );
+        const references = ids.split('\n').map((_, i) => 'sealed-slot-' + i);
+        batch.mockResolvedValueOnce({
+          kind: 'batch',
+          references,
+          items: [
+            { kind: 'pending', hasGrant: true },
+            snapshot,
+            unposted,
+            { ...snapshot, detailRef: 'shared-grant' },
+          ],
+        });
+        details.mockResolvedValueOnce({ ...success, items: [fresh, { kind: 'same', index: 0 }] });
+        read
+          .mockResolvedValueOnce({ kind: 'more', recheckRef: 'private-page' })
+          .mockResolvedValueOnce({ kind: 'unavailable' })
+          .mockResolvedValueOnce(statement);
+        render(await page(first));
+        const { form, input, view } = groupForm();
+        fireEvent.change(input, { target: { value: ids } });
+        fireEvent.submit(form);
+        fireEvent.click(await view.findByRole('button', { name: open }));
+        await view.findByText('موجودی هنگام بررسی ۰ امتیاز');
+        const button = view.getByRole('button', { name: start });
+        expect(button.closest('li')).toHaveTextContent('نتیجهٔ برگشت ۲');
+        fireEvent.click(button);
+        fireEvent.click(
+          await view.findByRole('button', { name: 'ادامهٔ بررسی صورت‌حساب این خرید' }),
+        );
+        expect(form).not.toHaveTextContent(/−۱۶|−۷|موجودی هنگام بررسی/);
+        fireEvent.click(await view.findByRole('button', { name: retry }));
+        expect((await view.findByText(heading)).closest('li')).toHaveTextContent('نتیجهٔ برگشت ۲');
+        expect(view.getByText('−۱۶')).toBeVisible();
+        expect(read.mock.calls).toEqual([
+          [session, snapshot.detailRef, undefined],
+          [session, snapshot.detailRef, 'private-page'],
+          [session, snapshot.detailRef, 'private-page'],
+        ]);
+        expectPrivateBatch(form, ids, [
+          ...references,
+          snapshot.detailRef,
+          'shared-grant',
+          'private-page',
+        ]);
+      });
+
+      it('retires a late statement and denial when the input changes to an unposted refund', async () => {
+        const late: ((response: PurchaseReversalStatementResult) => void)[] = [];
+        read.mockImplementation(() => new Promise((resolve) => late.push(resolve)));
+        lookup
+          .mockResolvedValueOnce(snapshot)
+          .mockResolvedValueOnce({ ...snapshot, detailRef: 'second-ref' })
+          .mockResolvedValueOnce(unposted);
+        render(await page(first));
+        const { input, form, view } = investigation();
+        for (const value of [reference, sibling]) {
+          fireEvent.change(input, { target: { value } });
+          fireEvent.submit(form);
+          fireEvent.click(await view.findByRole('button', { name: start }));
+          expect(view.getByRole('button', { name: 'در حال بررسی صورت‌حساب…' })).toBeDisabled();
+        }
+        fireEvent.change(input, { target: { value: reference } });
+        fireEvent.submit(form);
+        await view.findByText(/هنوز امتیازی برای آن ثبت نشده است/);
+        await act(async () => {
+          late[1]!(statement);
+          late[0]!({ kind: 'forbidden' });
+        });
+        expect(input).toHaveValue(reference);
+        expect(view.queryByRole('button', { name: start })).toBeNull();
+        expect(view.queryByRole('alert')).toBeNull();
+        expect(form).not.toHaveTextContent(/−۱۶|−۷|امتیاز باقی‌مانده/);
+      });
+
+      it('hides the fixture read when disabled, even with a posted match', async () => {
+        delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+        lookup.mockResolvedValueOnce(snapshot);
+        render(await page(first));
+        const { input, form, view } = investigation();
+        fireEvent.change(input, { target: { value: reference } });
+        fireEvent.submit(form);
+        await view.findByText('−۷');
+        expect(view.queryByRole('button', { name: start })).toBeNull();
+        expect(read).not.toHaveBeenCalled();
+      });
+    });
 
     it('replaces older offsets, separates reservations and retries only the sealed detail read', async () => {
       lookup.mockResolvedValueOnce(snapshot);

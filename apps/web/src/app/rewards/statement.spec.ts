@@ -28,6 +28,7 @@ import {
   submitPurchaseReversalDetails,
   submitPurchaseReversalLookup,
   submitPurchaseReversalLookups,
+  type PurchaseReversalStatementActionResult,
   submitUnpostedRefund,
 } from './actions';
 import RewardsPage from './page';
@@ -3405,6 +3406,311 @@ describe('personal purchase reversal lookup', () => {
         if (read.kind !== 'batch') throw new Error('Expected reversal batch');
         return read.items.flatMap((row) => (row.kind === 'found' ? [row.detailRef] : []));
       }
+
+      describe('statement for a matched posted refund', () => {
+        function readStatement(form: FormData): Promise<PurchaseReversalStatementActionResult> {
+          return submitPurchaseReversalDetails(form, 'statement');
+        }
+
+        const awards = detail.grants.map(({ id, points, triggerEvent, grantedAt }) => ({
+          ...owner,
+          id,
+          points,
+          triggerEvent,
+          grantedAt,
+          sourceReference: orderId,
+        }));
+        const history = {
+          balance: { ...owner, totalPoints: 23 },
+          purchaseSummary: { ...owner, triggerEvent: 'ORDER_COMPLETED' },
+          rewards: awards,
+        };
+        const confirmed = { ...owner, items: [item] };
+
+        function respond(...reads: unknown[]): void {
+          for (const read of reads) gateway.mockResolvedValueOnce(Response.json(read));
+        }
+
+        it('reads only the selected purchase, rechecking late offsets without another reversal', async () => {
+          const form = reversalDetails([await fromSingle()]);
+          gateway.mockClear();
+          respond(confirmed, history, {
+            ...breakdownFixture,
+            statement: { ...breakdown, lines: [secondLine, firstLine] },
+          });
+          await expect(readStatement(form)).resolves.toStrictEqual({
+            kind: 'found',
+            totals: breakdownTotals,
+          });
+          const settled = {
+            ...detail,
+            reversal: { status: 'APPLIED', hasPendingCase: false },
+            totalPoints: 0,
+            grants: [detail.grants[0], { ...detail.grants[1], compensationPoints: -11 }],
+          };
+          const offset = { ...breakdownTotals, compensationPoints: '-16', netPoints: '0' };
+          respond(
+            { ...owner, items: [{ ...item, detail: settled }] },
+            { ...history, balance: { ...owner, totalPoints: 0 } },
+            {
+              ...breakdownFixture,
+              statement: {
+                ...offset,
+                lines: [firstLine, { ...secondLine, compensationPoints: '-11', netPoints: '0' }],
+              },
+            },
+          );
+          await expect(readStatement(form)).resolves.toStrictEqual({
+            kind: 'found',
+            totals: offset,
+          });
+          const reads = [
+            [
+              'POST',
+              '/purchase/reversals/details?includeReservedPoints=true',
+              { reversalIds: [reversalId] },
+            ],
+            ['GET', '?limit=100&triggerEvent=ORDER_COMPLETED', undefined],
+            ['POST', '/purchase/breakdown', { orderId, includeLineRefs: true }],
+          ];
+          expect(
+            gateway.mock.calls.map(([url, init]) => {
+              const headers = new Headers(init?.headers);
+              expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+              expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+              expect(headers.has('idempotency-key')).toBe(false);
+              expect(init?.cache).toBe('no-store');
+              return [
+                init?.method ?? 'GET',
+                String(url).replace('http://gateway.test:3000/v1/rewards/me', ''),
+                init?.body && JSON.parse(String(init.body)),
+              ];
+            }),
+          ).toEqual([...reads, ...reads]);
+        });
+
+        it('does not infer a point deduction from an applied refund before an offset is recorded', async () => {
+          respond({
+            ...match,
+            grants: match.grants.map((award) => ({ ...award, compensationPoints: null })),
+          });
+          const read = await submitPurchaseReversalLookup(reversalForm());
+          if (read.kind !== 'found') throw new Error('Expected posted purchase');
+          const withoutOffsets = {
+            ...detail,
+            grants: detail.grants.map((award) => ({ ...award, compensationPoints: null })),
+          };
+          const intact = { originalPoints: '16', compensationPoints: '0', netPoints: '16' };
+          respond({ ...owner, items: [{ ...item, detail: withoutOffsets }] }, history, {
+            ...breakdownFixture,
+            statement: {
+              ...intact,
+              lines: breakdown.lines.map((line) => ({
+                ...line,
+                compensationPoints: '0',
+                netPoints: line.originalPoints,
+              })),
+            },
+          });
+          await expect(readStatement(reversalDetails([read.detailRef]))).resolves.toStrictEqual({
+            kind: 'found',
+            totals: intact,
+          });
+        });
+
+        it('stops before the statement on missing, unposted, foreign or mismatched grants', async () => {
+          const form = reversalDetails([await fromSingle()]);
+          gateway.mockClear();
+          respond({ ...owner, items: [missing] });
+          await expect(readStatement(form)).resolves.toEqual({ kind: 'missing' });
+          for (const row of [
+            waiting,
+            evaluated,
+            another,
+            {
+              ...item,
+              detail: { ...detail, userId: 'USR-B' },
+            },
+            {
+              ...item,
+              detail: {
+                ...detail,
+                grants: [detail.grants[0], { ...detail.grants[1], matchesEvaluation: false }],
+              },
+            },
+          ]) {
+            respond({ ...owner, items: [row] });
+            await expect(readStatement(form)).resolves.toEqual({
+              kind: 'unavailable',
+            });
+          }
+          expect(
+            gateway.mock.calls.every(([url]) => String(url).includes('/reversals/details?')),
+          ).toBe(true);
+          for (const rewards of [
+            [],
+            [awards[0]],
+            [...awards, awards[0]],
+            [awards[0], { ...awards[1], sourceReference: 'ORD_' + '2'.repeat(26) }],
+            [awards[0], { ...awards[1], id: otherId }],
+            [awards[0], { ...awards[1], organizationId: 'ORG-B' }],
+            [awards[0], { ...awards[1], userId: 'USR-B' }],
+          ]) {
+            respond(confirmed, { ...history, rewards });
+            await expect(readStatement(form)).resolves.toEqual({
+              kind: 'unavailable',
+            });
+          }
+          expect(gateway.mock.calls.some(([url]) => String(url).includes('/breakdown'))).toBe(
+            false,
+          );
+        });
+
+        it('refuses inconsistent offsets even when the totals agree, missing statements and outages', async () => {
+          const form = reversalDetails([await fromSingle()]);
+          respond(confirmed, history, {
+            ...breakdownFixture,
+            statement: {
+              ...breakdown,
+              lines: [
+                { ...firstLine, compensationPoints: '-4', netPoints: '1' },
+                { ...secondLine, compensationPoints: '-3', netPoints: '8' },
+              ],
+            },
+          });
+          await expect(readStatement(form)).resolves.toEqual({
+            kind: 'unavailable',
+          });
+          respond(confirmed, history, { ...breakdownFixture, statement: null });
+          await expect(readStatement(form)).resolves.toEqual({ kind: 'missing' });
+          for (const prefix of [[], [confirmed], [confirmed, history]]) {
+            gateway.mockClear();
+            respond(...prefix);
+            gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+            await expect(readStatement(form)).resolves.toEqual({
+              kind: 'unavailable',
+            });
+            expect(gateway).toHaveBeenCalledTimes(prefix.length + 1);
+          }
+          respond(confirmed, history);
+          gateway.mockResolvedValueOnce(Response.json({}, { status: 403 }));
+          await expect(readStatement(form)).resolves.toEqual({
+            kind: 'unavailable',
+          });
+          respond(confirmed, history);
+          gateway.mockResolvedValueOnce(
+            Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+          );
+          await expect(readStatement(form)).resolves.toEqual({
+            kind: 'forbidden',
+          });
+        });
+
+        it('rejects forged fields, switched sessions and disabled reads before contacting the gateway', async () => {
+          const ref = await fromSingle();
+          gateway.mockClear();
+          jest.mocked(currentSession).mockResolvedValueOnce(null);
+          jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+          await expect(readStatement(reversalDetails([ref]))).resolves.toEqual({
+            kind: 'REFUSED',
+            reason: 'NO_SESSION',
+          });
+          const auditor = member('ORG-A', ['AUDITOR', 'DRIVER']);
+          jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+          await expect(readStatement(reversalDetails([ref], auditor))).resolves.toEqual({
+            kind: 'forbidden',
+          });
+          for (const session of [
+            member('ORG-B'),
+            { ...member(), csrfToken: 'changed-login' },
+            {
+              ...member(),
+              accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+                sub: 'subject',
+                rasta_uid: 'USR-B',
+              }),
+            },
+          ]) {
+            jest.mocked(currentSession).mockResolvedValueOnce(session);
+            await expect(readStatement(reversalDetails([ref], session))).resolves.toEqual({
+              kind: 'invalid',
+            });
+          }
+          for (const key of [CSRF_FIELD, SUBMISSION_FIELD]) {
+            const form = reversalDetails([ref]);
+            form.set(key, 'invalid');
+            await expect(readStatement(form)).resolves.toEqual({
+              kind: 'forbidden',
+            });
+          }
+          for (const [field, value] of [
+            ['orderId', orderId],
+            ['reversalDetailRef', ref],
+            ['statementContinuation', ref],
+          ] as const) {
+            const form = reversalDetails([ref]);
+            form.append(field, value);
+            await expect(readStatement(form)).resolves.toEqual({
+              kind: 'invalid',
+            });
+          }
+          await expect(readStatement(reversalDetails([ref + 'x']))).resolves.toEqual({
+            kind: 'invalid',
+          });
+          const paged = reversalDetails([ref]);
+          paged.append('statementContinuation', ref);
+          await expect(submitPurchaseReversalDetails(paged)).resolves.toEqual({ kind: 'invalid' });
+          paged.append('statementContinuation', ref);
+          await expect(readStatement(paged)).resolves.toEqual({ kind: 'invalid' });
+          await expect(
+            Reflect.apply(submitPurchaseReversalDetails, undefined, [
+              reversalDetails([ref]),
+              'unknown',
+            ]),
+          ).resolves.toEqual({ kind: 'invalid' });
+          delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+          await expect(readStatement(reversalDetails([ref]))).resolves.toEqual({
+            kind: 'forbidden',
+          });
+          expect(gateway).not.toHaveBeenCalled();
+        });
+
+        it('binds a private history continuation to one selected refund, even for shared awards', async () => {
+          const refs = await fromBatch([posted, waiting, posted]);
+          const form = reversalDetails([refs[1]!]);
+          gateway.mockClear();
+          respond(confirmed);
+          let cursor = '';
+          for (let page = 0; page < 10; page++) {
+            const rewards = Array.from({ length: 100 }, (_, index) => {
+              const key = String(1000 + page * 100 + index).padStart(26, '0');
+              return { ...awards[0], id: 'RWD_' + key, sourceReference: 'ORD_' + key };
+            });
+            cursor = rewards.at(-1)!.id;
+            respond({ ...history, rewards, nextCursor: cursor });
+          }
+          const next = await readStatement(form);
+          if (next.kind !== 'more') throw new Error(next.kind);
+          expect(next).toEqual({ kind: 'more', recheckRef: expect.any(String) });
+          expect(JSON.parse(String(gateway.mock.calls[0]![1]?.body))).toEqual({
+            reversalIds: [ids[2]],
+          });
+          gateway.mockClear();
+          const switched = reversalDetails([refs[0]!]);
+          switched.set('statementContinuation', next.recheckRef);
+          await expect(readStatement(switched)).resolves.toEqual({
+            kind: 'invalid',
+          });
+          expect(gateway).not.toHaveBeenCalled();
+          form.set('statementContinuation', next.recheckRef);
+          respond(confirmed, history, breakdownFixture);
+          await expect(readStatement(form)).resolves.toStrictEqual({
+            kind: 'found',
+            totals: breakdownTotals,
+          });
+          expect(String(gateway.mock.calls[1]![0])).toContain('&cursor=' + cursor);
+        });
+      });
 
       it('retries the same private read, keeps unknown positions and counts shared awards once', async () => {
         delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;

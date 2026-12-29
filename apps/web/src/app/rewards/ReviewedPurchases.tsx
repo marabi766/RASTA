@@ -16,11 +16,13 @@ import {
   type PurchaseReceiptsActionResult,
   type PurchaseReversalDetailsActionResult as Details,
   type PurchaseReversalLookupActionResult as Lookup,
+  type PurchaseReversalStatementActionResult as Statement,
   type PurchaseReversalsActionResult,
 } from './actions';
 import { GrantFacts } from './GrantFacts';
 import { ReceiptConfirmation } from './PurchaseGrantDetails';
 import {
+  fixtureNotice,
   PointTotals,
   readReversalReceipt,
   ReversalReceiptResult,
@@ -145,7 +147,59 @@ type SelectionRead = {
   receiptHandle: string | undefined;
   result?: Details | { kind: 'loading' };
   receipts?: PurchaseReceiptsActionResult | { kind: 'loading' };
+  statement?: { index: number; result: Statement | { kind: 'loading' }; continuation?: string };
 };
+
+function RefundStatement({
+  result,
+  heading: Heading,
+  busy,
+  onRead,
+}: {
+  result?: Statement | { kind: 'loading' };
+  heading: 'h3' | 'h4';
+  busy: boolean;
+  onRead: () => void;
+}): React.JSX.Element {
+  return (
+    <div className="space-y-2">
+      {result?.kind === 'found' && (
+        <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-4 text-sm">
+          <Heading className="font-bold">صورت‌حساب آزمایشی امتیاز همین خرید</Heading>
+          <PointTotals totals={result.totals} perGrant />
+          <p>کسرهای ثبت‌شدهٔ همهٔ برگشت‌های این خرید در این جمع آمده است.</p>
+          <p className="text-content-muted">{fixtureNotice}</p>
+        </div>
+      )}
+      {result && result.kind !== 'found' && result.kind !== 'loading' && (
+        <p role={result.kind === 'more' ? 'status' : 'alert'}>
+          {result.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[result.reason]
+            : result.kind === 'invalid'
+              ? 'این انتخاب دیگر معتبر نیست. برگشت را دوباره بررسی کنید.'
+              : result.kind === 'more'
+                ? 'برای تطبیق این خرید باید بررسی پاداش‌های پیشین را ادامه دهید.'
+                : result.kind === 'missing'
+                  ? 'صورت‌حساب امتیاز این خرید تأیید نشد.'
+                  : 'دریافت صورت‌حساب امتیاز این خرید ممکن نشد. دوباره تلاش کنید.'}
+        </p>
+      )}
+      {result?.kind !== 'invalid' && (
+        <Button type="button" tone="secondary" disabled={busy} onClick={onRead}>
+          {result?.kind === 'loading'
+            ? 'در حال بررسی صورت‌حساب…'
+            : result?.kind === 'more'
+              ? 'ادامهٔ بررسی صورت‌حساب این خرید'
+              : result?.kind === 'found'
+                ? 'به‌روزرسانی صورت‌حساب این خرید'
+                : result
+                  ? 'تلاش دوباره برای دریافت صورت‌حساب این خرید'
+                  : 'مشاهدهٔ صورت‌حساب امتیاز این خرید'}
+        </Button>
+      )}
+    </div>
+  );
+}
 
 function AwardDetails({
   item,
@@ -190,18 +244,21 @@ export function ReversalResults({
   csrf,
   submission,
   numbers,
+  statements,
   onDenied,
 }: {
   source: Lookup | Batch;
   csrf: string;
   submission: string;
   numbers?: number[];
+  statements: boolean;
   onDenied: (failure: { kind: 'forbidden' } | Extract<Details, { kind: 'REFUSED' }>) => void;
 }): React.JSX.Element {
   const [read, setRead] = useState<SelectionRead>();
   const active = read?.source === source ? read : undefined;
   const result = active?.result;
   const receipts = active?.receipts;
+  const statement = active?.statement;
   const receiptHandle = active
     ? active.receiptHandle
     : source.kind === 'batch' || source.kind === 'found'
@@ -219,7 +276,48 @@ export function ReversalResults({
       ? [index]
       : [],
   );
-  const busy = result?.kind === 'loading' || receipts?.kind === 'loading';
+  const busy =
+    result?.kind === 'loading' ||
+    receipts?.kind === 'loading' ||
+    statement?.result.kind === 'loading';
+
+  async function checkStatement(index: number): Promise<void> {
+    const row = rows[index];
+    if (busy || !statements || row?.kind !== 'found') return;
+    const continuation = statement?.index === index ? statement.continuation : undefined;
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(SUBMISSION_FIELD, submission);
+    form.set('reversalDetailRef', row.detailRef);
+    if (continuation) form.set('statementContinuation', continuation);
+    const request: SelectionRead = {
+      source,
+      receiptHandle,
+      statement: { index, result: { kind: 'loading' } },
+    };
+    setRead(request);
+    let response: Statement;
+    try {
+      response = await submitPurchaseReversalDetails(form, 'statement');
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    if (response.kind === 'forbidden') return onDenied({ kind: 'forbidden' });
+    if (response.kind === 'REFUSED' && response.reason !== 'SESSION_UNAVAILABLE')
+      return onDenied(response);
+    const next =
+      response.kind === 'more'
+        ? response.recheckRef
+        : response.kind === 'unavailable' || response.kind === 'REFUSED'
+          ? continuation
+          : undefined;
+    setRead((current) =>
+      current === request
+        ? { ...request, statement: { index, result: response, continuation: next } }
+        : current,
+    );
+  }
 
   async function load(): Promise<void> {
     if (busy || !selected.length) return;
@@ -291,17 +389,36 @@ export function ReversalResults({
         <p role="status">برای این برگشت رسید کسر کامل امتیاز تأیید نشد.</p>
       );
     }
-    if (row.kind !== 'found' || !result)
-      return <ReversalResult result={row} totalsHeading={heading} />;
+    if (row.kind !== 'found') return <ReversalResult result={row} totalsHeading={heading} />;
+    // Replace the previous selection, including any balance or sibling offsets
+    // from the same purchase. A failed refresh must not restore old points.
+    if (statement && statement.index !== index) return null;
     // A detail read replaces the earlier snapshot, including on an unknown result or outage.
-    if (result.kind !== 'batch') return null;
+    if (result && result.kind !== 'batch') return null;
     const position = selected.findIndex((entry) => entry.index === index);
+    const item = result?.items[position];
+    if (result && !item) return null;
     return (
-      <AwardDetails
-        item={result.items[position]!}
-        numbers={selected.map((entry) => entry.number)}
-        heading={heading}
-      />
+      <div className="space-y-2">
+        {!statement &&
+          (item ? (
+            <AwardDetails
+              item={item}
+              numbers={selected.map((entry) => entry.number)}
+              heading={heading}
+            />
+          ) : (
+            <ReversalResult result={row} totalsHeading={heading} />
+          ))}
+        {statements && !receipts && (!item || item.kind === 'found') && (
+          <RefundStatement
+            result={statement?.result}
+            heading={heading}
+            busy={busy}
+            onRead={() => void checkStatement(index)}
+          />
+        )}
+      </div>
     );
   }
 
@@ -494,6 +611,7 @@ export function PurchaseReversalLookup({
           result.kind !== 'loading' && (
             <ReversalResults
               source={result}
+              statements={receipts}
               csrf={csrf}
               submission={submission}
               onDenied={(failure) =>
