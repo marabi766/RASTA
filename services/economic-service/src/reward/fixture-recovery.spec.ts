@@ -986,6 +986,12 @@ describe('pending local reward deliveries', () => {
       const store = openStore();
       const reopened = new RewardFixtureJournal(store, env);
       expect(reopened.stage(delivery, asOf)).toBe(false);
+      const [next] = nextBatch().purchases;
+      const id = delivery.purchases[0].id;
+      const payload = { ...next.payload, eventId: id };
+      const conflict = { ...next, id, payload, headers: envelopeHeaders(payload) };
+      expect(reopened.stage({ ...delivery, purchases: [conflict] }, asOf)).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
       const purchases = store.readPurchases(organizationId);
       if (!purchases) throw new Error('Missing purchase checkpoint');
       expect(reopened.acceptsPostings(organizationId, { purchases, issuances: null })).toBe(false);

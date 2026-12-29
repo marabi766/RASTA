@@ -845,6 +845,14 @@ describe('durable retained delivery and bounded compensation', () => {
     return { ...start, purchases: [batch.purchases[index]], issuances: [batch.issuances[index]] };
   }
 
+  function withId(
+    purchase: Fixture['batch']['purchases'][number],
+    id: string,
+  ): Fixture['batch']['purchases'][number] {
+    const payload = { ...purchase.payload, eventId: id };
+    return { ...purchase, id, payload, headers: envelopeHeaders(payload) };
+  }
+
   function expectPosition(purchases: unknown, issuances: unknown): void {
     const record = open().read(organizationId);
     if (!record) throw new Error('Missing fixture checkpoint');
@@ -2071,6 +2079,71 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(readIssuance).not.toHaveBeenCalled();
     }));
 
+  it('keeps the completed event bound after the refund scan drains and the journal restarts', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchaseFixture, resolveSettlement } = missedAwards();
+      const journal = () => new RewardFixtureJournal(open(), env);
+      // The settlement event ID need not be derivable from the order or the settlement.
+      const eventId = retainedRecord(backlog[2].purchase).id;
+      const first = { ...delivery(batch, 0), purchases: [withId(batch.purchases[0], eventId)] };
+      const second = delivery(batch, 1);
+      const conflict = withId(second.purchases[0], eventId);
+      expect(journal().stage(first, asOf)).toBe(true);
+      expect(await journal().run(tenant, recovery, 1)).toMatchObject({
+        delivery: { purchases: [{ addedPoints: points }], retry: false },
+        scan: { stopReason: 'EXHAUSTED', pages: [{ purchases: [{ compensatedGrants: 1 }] }] },
+      });
+
+      const saved = open().readPurchases(organizationId);
+      expect(journal().stage(first, asOf)).toBe(false);
+      expect(journal().stage({ ...second, purchases: [conflict] }, asOf)).toBe(false);
+      expect(open().read(organizationId)).toBeNull();
+      expect(await journal().dispatchPurchase(conflict, purchaseFixture)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(open().readPurchases(organizationId)).toBe(saved);
+      expect(await journal().dispatchPurchase(second.purchases[0], purchaseFixture)).toStrictEqual({
+        addedPoints: points,
+      });
+    }));
+
+  it('checks owner evidence on exact direct replay while rejecting a reused completed event', () =>
+    runWithContext(system, async () => {
+      const { batch, purchaseFixture } = missedAwards();
+      const journal = () => new RewardFixtureJournal(open(), env);
+      const [first, second] = batch.purchases;
+      const conflict = withId(second, first.id);
+      expect(journal().stage({ ...batch, purchases: [first, conflict] }, asOf)).toBe(false);
+      expect(await journal().dispatchPurchase(first, purchaseFixture)).toStrictEqual({
+        addedPoints: points,
+      });
+      const saved = open().readPurchases(organizationId);
+      const unavailable = jest.fn().mockRejectedValue(new Error('Unavailable'));
+      expect(
+        await journal().dispatchPurchase(first, {
+          ...purchaseFixture,
+          resolveSettlement: unavailable,
+        }),
+      ).toStrictEqual({ status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' });
+      expect(unavailable).toHaveBeenCalledTimes(1);
+      expect(
+        await runWithContext({ ...system, organizationId: 'ORG-TEST-OTHER' }, () =>
+          journal().dispatchPurchase(first, purchaseFixture),
+        ),
+      ).toStrictEqual({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' });
+      expect(await journal().dispatchPurchase(first, purchaseFixture)).toStrictEqual({
+        addedPoints: 0,
+      });
+      expect(await journal().dispatchPurchase(conflict, purchaseFixture)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(open().readPurchases(organizationId)).toBe(saved);
+      expect(journal().stage(delivery(batch, 1), asOf)).toBe(true);
+    }));
+
   it('rejects conflicting event IDs atomically and filters reissued settlements independently', () =>
     runWithContext(system, async () => {
       const fixture = missedAwards();
@@ -2079,10 +2152,6 @@ describe('durable retained delivery and bounded compensation', () => {
       const journal = new RewardFixtureJournal(store, env);
       const first = delivery(batch, 0);
       const second = delivery(batch, 1);
-      const withId = (purchase: (typeof batch.purchases)[number], id: string) => {
-        const payload = { ...purchase.payload, eventId: id };
-        return { ...purchase, id, payload, headers: envelopeHeaders(payload) };
-      };
       expect(journal.stage(first, asOf)).toBe(true);
       const saved = store.read(organizationId);
       const conflict = withId(second.purchases[0], first.purchases[0].id);
@@ -2324,10 +2393,23 @@ describe('durable retained delivery and bounded compensation', () => {
         scan: null,
       });
       expect(query).not.toHaveBeenCalled();
+      const confirmed = open().readPurchases(organizationId);
+      if (!confirmed) throw new Error('Missing partial purchase history');
+      const [first, second] = batch.purchases;
+      expect(JSON.parse(confirmed.slice(confirmed.indexOf('\n') + 1)).bindings).toStrictEqual({
+        [first.id]: first.aggregateId,
+      });
       expect(await restart(fixture, 2)).toMatchObject({
         delivery: { purchases: [{ addedPoints: 0 }], issuances: [], retry: false },
         scan: { stopReason: 'EXHAUSTED' },
       });
+      const other = retainedRecord(backlog[2].purchase);
+      const reopened = new RewardFixtureJournal(open(), env);
+      for (const { id } of [first, second]) {
+        expect(
+          reopened.stage({ ...start, purchases: [withId(other, id)], issuances: [] }, asOf),
+        ).toBe(false);
+      }
       expect(resolveSettlement.mock.calls).toEqual(
         [...rows, rows[1]].map(({ purchase }) => [organizationId, purchase.settlementId]),
       );
