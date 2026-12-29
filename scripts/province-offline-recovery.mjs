@@ -36,6 +36,7 @@ const MARKETPLACE = 'rasta_marketplace';
 const INVENTORY = 'rasta_inventory';
 const ASSET = 'rasta_asset';
 const ECONOMIC = 'rasta_economic';
+const LEDGER_INDEX = 3;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 
 /**
@@ -295,6 +296,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
         ];
       }
       case ECONOMIC: {
+        const account = { organizationId, id: 'account-' + i, currency: 'IRR' };
         const payments = [
           { organizationId, id: 'intent-' + i, amountMinor, currency: 'IRR' },
           { organizationId, id: 'task-' + i, paymentIntentId: 'intent-' + i },
@@ -304,7 +306,22 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
             taskId: 'task-' + i,
             paymentIntentId: 'intent-' + i,
           },
-          { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
+          {
+            organizationId,
+            account,
+            journal: { organizationId, id: 'journal-' + i },
+            // Each of the two tenants pays the other once. Both legs refer
+            // to the payer's journal and use their own tenant's account.
+            entries: TENANTS.map((_, payer) => ({
+              organizationId,
+              id: 'entry-' + i + '-' + payer,
+              journalId: 'journal-' + payer,
+              accountId: account.id,
+              currency: account.currency,
+              direction: payer === i ? 'DEBIT' : 'CREDIT',
+              amountMinor: (FIRST_RIAL + BigInt(payer)).toString(),
+            })),
+          },
         ];
         const refunds = returnRefunds
           ? [returnJourney(organizationId, i, amountMinor, purchaseFulfilment).refund]
@@ -670,6 +687,51 @@ export function paymentFingerprints(organizationId, [intent, task, resolution]) 
   ];
 }
 
+// Only the leg bytes are pinned. A missing header or a detached account
+// must invalidate even an otherwise unchanged set of legs.
+/** @param {readonly unknown[]} ledgers @returns {(string | null)[]} */
+export function ledgerFingerprints(ledgers) {
+  const journals = new Set(
+    ledgers.flatMap((ledger, index) =>
+      ledger &&
+      typeof ledger === 'object' &&
+      'journal' in ledger &&
+      tenantRow(ledger.journal, TENANTS[index])
+        ? [ledger.journal.id]
+        : [],
+    ),
+  );
+  return ledgers.map((ledger, index) => {
+    const organizationId = TENANTS[index];
+    if (
+      !ledger ||
+      typeof ledger !== 'object' ||
+      !('organizationId' in ledger) ||
+      ledger.organizationId !== organizationId ||
+      !('account' in ledger) ||
+      !('entries' in ledger)
+    )
+      return null;
+    const { account, entries } = ledger;
+    if (
+      !tenantRow(account, organizationId) ||
+      !nonempty(account.currency) ||
+      !Array.isArray(entries) ||
+      !entries.length
+    )
+      return null;
+    const linked = entries.every(
+      (leg) =>
+        tenantRow(leg, organizationId) &&
+        nonempty(leg.journalId) &&
+        journals.has(leg.journalId) &&
+        leg.accountId === account.id &&
+        leg.currency === account.currency,
+    );
+    return linked ? rowDigest(entries) : null;
+  });
+}
+
 /**
  * @param {string} database
  * @param {FixtureTable[][]} records
@@ -683,6 +745,10 @@ function fingerprints(
   { purchaseRewards, returnRefunds, purchaseFulfilment },
   deliveries,
 ) {
+  const ledger =
+    database === ECONOMIC
+      ? ledgerFingerprints(records.map((tables) => tables?.[LEDGER_INDEX]))
+      : [];
   return records.map((tables, index) => {
     const organizationId = TENANTS[index];
     if (database === INVENTORY)
@@ -705,7 +771,8 @@ function fingerprints(
       const evidence = [
         organizationId,
         ...payments,
-        ...tables.slice(payments.length).map(rowDigest),
+        ledger[index],
+        ...tables.slice(LEDGER_INDEX + 1).map(rowDigest),
       ];
       if (returnRefunds) evidence.push(refundReferences(organizationId, tables.at(-1)));
       return evidence;

@@ -171,7 +171,7 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
   assert.doesNotMatch(
     stdout,
-    /(?:intent|task|resolution|journal|return|reversal|transaction|settlement)-[01]|paymentIntentId|taskId|sourceReference|transactionId|settlementId|debitMinor|creditMinor/i,
+    /(?:intent|task|resolution|journal|entry|account|return|reversal|transaction|settlement)-[01]|journalId|accountId|paymentIntentId|taskId|sourceReference|transactionId|settlementId|debitMinor|creditMinor/i,
   );
   assert.doesNotMatch(
     stdout,
@@ -459,8 +459,9 @@ for (const mode of /** @type {const} */ ([ROLLBACK, OFFLINE])) {
 for (const fault of ['missing purchase detail', 'foreign purchase detail']) {
   test('reward rollback withholds restart on ' + fault + ' after reselection', () => {
     const { run, steps } = rewardRollback(fault);
-    assertStopped(run, 'recovery verification');
-    assert.deepEqual(steps.slice(-5), ['previous', fault, 'restarted', 'advanced', 'retained']);
+    assertStopped(run, 'rollback');
+    assert.ok(!steps.includes('restarted'));
+    assert.deepEqual(steps.slice(-5), ['B idle', 'previous', fault, 'advanced', 'retained']);
   });
 }
 
@@ -585,11 +586,16 @@ function traceCLI(flag, fault, phase, input) {
           : schedule(fn, delay, ...args);
     }
     const assetFault = fault === 'missing asset' || fault === 'swapped asset owners';
-    const owner = assetFault ? 'asset' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
+    const ledgerFault = ['missing journal', 'detached account', 'foreign account', 'wrong currency'].includes(fault);
+    const owner = assetFault ? 'asset' : ledgerFault ? 'economic' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
       { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset', tombstone: 'asset' }[fault] ?? 'procurement';
-    function damageAsset(data) {
+    function damageLinks(data) {
       const [a, b] = data.records;
-      if (fault === 'missing asset') a.splice(3, 1);
+      if (fault === 'missing journal') delete b[3].journal;
+      else if (fault === 'detached account') a[3].account.id = 'detached';
+      else if (fault === 'foreign account') a[3].account.organizationId = b[3].account.organizationId;
+      else if (fault === 'wrong currency') a[3].account.currency = 'USD';
+      else if (fault === 'missing asset') a.splice(3, 1);
       else [a[3].organizationId, b[3].organizationId] = [b[3].organizationId, a[3].organizationId];
     }
     const trace = (value) => fs.writeSync(3, value + '\\n');
@@ -598,9 +604,9 @@ function traceCLI(flag, fault, phase, input) {
       renameSync(from, to);
       if (basename(to) !== 'active.json') return;
       trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
-      if (assetFault && phase === 'baseline') {
+      if ((assetFault || ledgerFault) && phase === 'baseline') {
         const rows = JSON.parse(fs.readFileSync(restored, 'utf8'));
-        damageAsset(rows);
+        damageLinks(rows);
         writeFileSync(restored, JSON.stringify(rows));
         trace('altered');
       }
@@ -617,9 +623,9 @@ function traceCLI(flag, fault, phase, input) {
         restored = file;
         trace('restore');
         if (fault === 'restore') throw new Error('private fixture failure');
-        if (assetFault && phase === 'restore') {
+        if ((assetFault || ledgerFault) && phase === 'restore') {
           const rows = JSON.parse(data.toString());
-          damageAsset(rows);
+          damageLinks(rows);
           data = JSON.stringify(rows);
           trace('altered');
         }
@@ -648,7 +654,7 @@ function traceCLI(flag, fault, phase, input) {
       if (payment && !check && !['misrouted', '503'].includes(fault)) {
         const rows = JSON.parse(result.stdout);
         const links = rows.slice(-2);
-        if (/ORG-DRILL|intent-|task-|resolution-|amountMinor|90071992547|transaction-|settlement-|reversal-/.test(options.input))
+        if (/ORG-DRILL|intent-|task-|resolution-|amountMinor|90071992547|transaction-|settlement-|reversal-|journal-|account-|entry-/.test(options.input))
           trace('unsafe projection');
         if (originalInput && originalInput !== options.input) trace('changed gateway input');
         if (slot === 'candidate') {
@@ -712,14 +718,14 @@ function traceCLI(flag, fault, phase, input) {
         : phase === 'first check' ? checks === 1 && check
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && (assetFault || ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault))) {
+      if (damage && restored && (assetFault || ledgerFault || ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault))) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
           writeFileSync(archive, bytes);
         } else {
           const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
-          if (assetFault) damageAsset(data);
+          if (assetFault || ledgerFault) damageLinks(data);
           if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
           if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
           if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
@@ -728,7 +734,7 @@ function traceCLI(flag, fault, phase, input) {
             const line = data.records[0][5];
             line.unitPriceMinor = (BigInt(line.unitPriceMinor) - 1n).toString();
           }
-          if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
+          if (fault === 'journal') data.records[1][3].entries[1].amountMinor = data.records[0][3].entries[0].amountMinor;
           if (fault === 'intent') data.records[1][0].amountMinor = data.records[0][0].amountMinor;
           if (fault === 'task') data.records[1][1].paymentIntentId = data.records[0][0].id;
           if (fault === 'resolution') data.records[1][2].taskId = data.records[0][1].id;
@@ -766,6 +772,12 @@ function traceCLI(flag, fault, phase, input) {
 for (const [flag, fault, phase] of [
   [OFFLINE, 'archive', 'restore'],
   [OFFLINE, 'restore', 'restore'],
+  ...['missing journal', 'detached account', 'foreign account', 'wrong currency'].flatMap(
+    (fault) => [
+      [ROLLBACK, fault, 'restore'],
+      [ROLLBACK, fault, 'baseline'],
+    ],
+  ),
   [GUIDED_INSURANCE, 'missing asset', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'baseline'],
@@ -798,7 +810,8 @@ for (const [flag, fault, phase] of [
       assert.equal(run.stderr, `Province rollback drill failed during ${phase}.\n`);
     }
     const expected = fault === 'archive' ? [] : ['restore'];
-    if (flag === GUIDED_INSURANCE && phase === 'restore') expected.push('altered');
+    if (phase === 'restore' && (flag === GUIDED_INSURANCE || flag === ROLLBACK))
+      expected.push('altered');
     if (phase === 'baseline') expected.push('select previous', 'altered');
     else if (phase !== 'restore')
       expected.push('select previous', 'previous', 'select candidate', 'candidate');
@@ -819,6 +832,23 @@ const STOPPED_STEPS = [
   'previous--check',
   'previous',
 ];
+
+test('foreign ledger ownership after baseline blocks candidate and rollback startup', () => {
+  const { run, steps } = traceCLI(OFFLINE, 'foreign account', 'before candidate');
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [
+    ...STOPPED_STEPS.slice(0, 3),
+    'altered',
+    'select candidate',
+    'select previous',
+  ]);
+});
+
+test('a journal lost during the launcher check blocks the previous gateway', () => {
+  const { run, steps } = traceCLI(ROLLBACK, 'missing journal', 'first check');
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, -1), 'altered']);
+});
 
 test('a healthy candidate losing one restored payment link rolls back without replaying financial writes', () => {
   const { run, steps } = traceCLI(PAYMENT, '', '');
@@ -849,8 +879,8 @@ test('the restored gateway must reproduce both original payment readbacks', () =
 
 test('changed refund evidence during the candidate read cannot qualify as a read-only fault', () => {
   const { run, steps } = traceCLI(PAYMENT, 'refund', 'rollback preflight');
-  assertStopped(run, 'recovery verification');
-  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, 5), 'altered', ...STOPPED_STEPS.slice(5)]);
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, 5), 'altered', 'select previous']);
 });
 
 for (const fault of [
@@ -1196,15 +1226,23 @@ test('planned rollback rechecks data on both sides of the switch and boots the p
           databases: plan.requiredRestores.map(({ database }) => database),
           dumpManifestSha256: 'a'.repeat(64),
           markerDigest: digest,
-          async recheck() {
-            checks.push(selection(directory).slot + '/' + runs.length);
+          /** @param {'insurance'|'economic'} [scope] */
+          async recheck(scope) {
+            checks.push((scope ? scope + '/' : '') + selection(directory).slot + '/' + runs.length);
           },
         };
       },
     },
   );
   assert.equal(existsSync(directory), false);
-  assert.deepEqual(checks, ['candidate/2', 'previous/4']);
+  assert.deepEqual(checks, [
+    'economic/previous/0',
+    'economic/candidate/1',
+    'candidate/2',
+    'economic/previous/2',
+    'economic/previous/3',
+    'previous/4',
+  ]);
   assert.deepEqual(
     slots.map(({ slot }) => slot),
     ['previous', 'candidate', 'previous'],
@@ -1346,7 +1384,9 @@ function checkBackupChange(field, planned) {
               databases: plan.requiredRestores.map(({ database }) => database),
               dumpManifestSha256: 'a'.repeat(64),
               markerDigest: 'b'.repeat(64),
-              async recheck() {
+              /** @param {'insurance'|'economic'} [scope] */
+              async recheck(scope) {
+                if (scope === 'economic') return;
                 rechecked = true;
                 if (planned) tamper();
               },
