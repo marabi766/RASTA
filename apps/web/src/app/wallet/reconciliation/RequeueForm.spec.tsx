@@ -124,14 +124,29 @@ it('automatically checks a lost requeue response and offers only reads after an 
   expect(screen.queryByRole('button', check)).toBeNull();
   const doneAt = '2026-02-01T10:06:00.000Z';
   const refresh = jest.mocked(refreshRequeueStatus);
-  refresh.mockResolvedValueOnce({ kind: 'CLOSED', doneAt });
+  refresh
+    .mockResolvedValueOnce({ kind: 'CLOSED', doneAt, progress: null })
+    .mockResolvedValueOnce({ kind: 'CLOSED', doneAt, progress: 'CAPTURED' });
   fireEvent.click(screen.getByRole('button', followUp));
   const closed = await screen.findByText(/پایان بررسی به معنی تأیید برگشت وجه نیست/);
   expect(closed.querySelector('time')?.dateTime).toBe(doneAt);
-  expect(Object.fromEntries(refresh.mock.calls[0]![0])).toEqual({
-    [CSRF_FIELD]: 'form-token',
-    statusTicket: 'recovered',
-  });
+  expect(screen.getByRole('alert').textContent).toContain('وضعیت فعلی پرداخت قابل تأیید نیست');
+  expect(screen.queryByText('نتیجهٔ درگاه پرداخت')).toBeNull();
+  expect(screen.queryByText('سند برگشت در دفتر کل')).toBeNull();
+  fireEvent.click(screen.getByRole('button', followUp));
+  await screen.findByText('نتیجهٔ بازپرداخت هنوز مشخص نیست.');
+  expect(screen.getByText('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.')).toBeTruthy();
+  expect(
+    screen.queryByText(/درگاه بازپرداخت را گزارش کرده|ثبت سند برگشت وجه در دفتر کل/),
+  ).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(receipt.isConnected).toBe(true);
+  expect(refresh).toHaveBeenCalledTimes(2);
+  for (const [form] of refresh.mock.calls)
+    expect(Object.fromEntries(form)).toEqual({
+      [CSRF_FIELD]: 'form-token',
+      statusTicket: 'recovered',
+    });
 
   expect(submit).toHaveBeenCalledTimes(3);
   expect(submit.mock.calls[0]?.[1].get('confirm')).toBe('requeue');
@@ -212,18 +227,21 @@ it('keeps the receipt through retries, a verified reversal and failed reads with
   const refresh = jest.mocked(refreshRequeueStatus);
   refresh
     .mockResolvedValueOnce({ kind: 'PENDING', attempts: 2, nextAttemptAt })
-    .mockResolvedValueOnce({ kind: 'POSTED', doneAt, postedAt })
+    .mockResolvedValueOnce({ kind: 'POSTED', doneAt, postedAt, progress: 'REFUNDED' })
     .mockRejectedValueOnce(new Error('private-error'))
-    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'POSTED', doneAt, postedAt, progress: 'REFUNDED' });
   render(
     <ReconciliationForm
       operation="requeue"
       csrfToken="form-token"
       ticket="original-ticket"
       submissionId="original-submission"
+      paymentLink={<a href="/wallet?refundSelection=signed">مشاهدهٔ پرداخت در کیف پول</a>}
     />,
   );
 
+  expect(screen.getByRole('link').getAttribute('href')).toBe('/wallet?refundSelection=signed');
   fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'بازگرداندن به صف بررسی' }));
@@ -242,12 +260,17 @@ it('keeps the receipt through retries, a verified reversal and failed reads with
   const pending = await screen.findByText(/پرونده در صف بررسی است/);
   expect(pending.textContent).toContain('۲');
   expect(pending.querySelector('time')?.dateTime).toBe(nextAttemptAt);
+  expect(screen.queryByText('نتیجهٔ درگاه پرداخت')).toBeNull();
   fireEvent.click(check);
   const posted = await screen.findByText(/ثبت سند برگشت وجه در دفتر کل شبیه‌سازی‌شده تأیید شد/);
-  expect(Array.from(posted.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
-    doneAt,
-    postedAt,
-  ]);
+  const gateway = screen.getByText('درگاه بازپرداخت را گزارش کرده است.');
+  expect(gateway.closest('dl')).toBe(posted.closest('dl'));
+  expect(
+    Array.from(
+      posted.closest('[role="status"]')!.querySelectorAll('time'),
+      (time) => time.dateTime,
+    ),
+  ).toEqual([doneAt, postedAt]);
   expect(pending.isConnected).toBe(false);
   for (const readCount of [3, 4]) {
     fireEvent.click(check);
@@ -256,8 +279,16 @@ it('keeps the receipt through retries, a verified reversal and failed reads with
     expect(alert.textContent).toContain('وضعیت کنونی یا سند برگشت وجه');
     expect(alert.textContent).not.toContain('private-error');
     expect(posted.isConnected).toBe(false);
+    expect(gateway.isConnected).toBe(false);
     expect(result.isConnected).toBe(true);
   }
+  fireEvent.click(check);
+  await screen.findByText('درگاه بازپرداخت را گزارش کرده است.');
+  expect(screen.getByText(/ثبت سند برگشت وجه در دفتر کل/).querySelector('time')?.dateTime).toBe(
+    postedAt,
+  );
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('link')).toBeNull();
   for (const [form] of refresh.mock.calls)
     expect(Object.fromEntries(form)).toEqual({
       [CSRF_FIELD]: 'form-token',

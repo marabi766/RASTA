@@ -4,6 +4,7 @@ import { startTransition, useActionState, useId, useState, type JSX } from 'reac
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { PaymentDetail } from '@/server/payment-intents';
 import type { ReconciliationState, RequeueStatus } from '@/server/refund-reconciliation';
 import { Button, controlClassName, Field } from '@/ui';
 import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
@@ -61,6 +62,41 @@ function message(state: ReconciliationState, operation: Operation): string {
   }
 }
 
+function gatewayOutcome(progress: PaymentDetail['progress']): string {
+  switch (progress) {
+    case 'REFUNDED':
+    case 'REFUNDED_NOT_REVERSED':
+      return 'درگاه بازپرداخت را گزارش کرده است.';
+    case 'REFUND_DECLINED_RELEASE_PENDING':
+      return 'درگاه درخواست بازپرداخت را رد کرده است.';
+    case 'REFUND_REQUESTED':
+      return 'درخواست بازپرداخت در حال بررسی است.';
+    default:
+      return 'نتیجهٔ بازپرداخت هنوز مشخص نیست.';
+  }
+}
+
+export function PaymentEvidence({
+  progress,
+  posting,
+}: {
+  progress: PaymentDetail['progress'];
+  posting?: JSX.Element;
+}): JSX.Element {
+  return (
+    <dl className="grid gap-3 sm:grid-cols-2">
+      <div>
+        <dt className="text-sm text-content-muted">نتیجهٔ درگاه پرداخت</dt>
+        <dd>{gatewayOutcome(progress)}</dd>
+      </div>
+      <div>
+        <dt className="text-sm text-content-muted">سند برگشت در دفتر کل</dt>
+        <dd>{posting ?? 'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.'}</dd>
+      </div>
+    </dl>
+  );
+}
+
 function RequeueFollowUp({
   csrfToken,
   statusTicket,
@@ -103,17 +139,31 @@ function RequeueFollowUp({
         </p>
       )}
       {!busy && (status?.kind === 'CLOSED' || status?.kind === 'POSTED') && (
-        <p role="status">
-          بررسی پرونده در{' '}
-          <time dateTime={status.doneAt}>{formatJalaliDateTime(status.doneAt)}</time> پایان یافت.{' '}
-          {status.kind === 'POSTED' ? (
-            <>
-              ثبت سند برگشت وجه در دفتر کل شبیه‌سازی‌شده تأیید شد. زمان ثبت{' '}
-              <time dateTime={status.postedAt}>{formatJalaliDateTime(status.postedAt)}</time>
-            </>
-          ) : (
-            'پایان بررسی به معنی تأیید برگشت وجه نیست.'
+        <div role="status" className="space-y-2">
+          <p>
+            بررسی پرونده در{' '}
+            <time dateTime={status.doneAt}>{formatJalaliDateTime(status.doneAt)}</time> پایان یافت.{' '}
+            {status.kind === 'CLOSED' && 'پایان بررسی به معنی تأیید برگشت وجه نیست.'}
+          </p>
+          {status.progress && (
+            <PaymentEvidence
+              progress={status.progress}
+              posting={
+                status.kind === 'POSTED' ? (
+                  <>
+                    ثبت سند برگشت وجه در دفتر کل شبیه‌سازی‌شده تأیید شد. زمان ثبت{' '}
+                    <time dateTime={status.postedAt}>{formatJalaliDateTime(status.postedAt)}</time>
+                  </>
+                ) : undefined
+              }
+            />
           )}
+        </div>
+      )}
+      {!busy && status?.kind === 'CLOSED' && status.progress === null && (
+        <p role="alert">
+          وضعیت فعلی پرداخت قابل تأیید نیست. می‌توانید دوباره پیگیری کنید. درخواست تازه‌ای ارسال
+          نشد.
         </p>
       )}
     </div>
@@ -125,11 +175,13 @@ export function ReconciliationForm({
   csrfToken,
   ticket,
   submissionId,
+  paymentLink,
 }: {
   operation: Operation;
   csrfToken: string;
   ticket: string;
   submissionId: string;
+  paymentLink?: JSX.Element;
 }): JSX.Element {
   const rejecting = operation === 'reject';
   const proposing = operation === 'propose';
@@ -201,6 +253,8 @@ export function ReconciliationForm({
 
   return (
     <div dir="rtl" className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
+      {/* The signed queue selection expires when the task leaves the queue. */}
+      {!busy && showForm && !retry && paymentLink}
       {state.kind !== 'IDLE' && (
         <p
           role={

@@ -14,6 +14,7 @@ import WalletPage from '../page';
 import { WalletScreen } from '../WalletScreen';
 import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
+import { walletQueueOrigin } from './wallet-origin';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('../WalletScreen', () => ({ WalletScreen: jest.fn(() => null) }));
@@ -3463,6 +3464,17 @@ describe('admin requeue', () => {
       refundJournalPostedAt: '2026-10-10T10:17:00.020Z',
     };
     const credit = originalCredit(payment);
+    const closed = {
+      ...completed,
+      task: { ...completed.task, resolution: 'REFUND_DECLINED' },
+    };
+    const captured = {
+      ...payment,
+      status: 'CAPTURED',
+      refundedAt: null,
+      refundJournal: null,
+      refundJournalPostedAt: null,
+    };
 
     function statusForm(ticket: string): FormData {
       const check = new FormData();
@@ -3487,12 +3499,58 @@ describe('admin requeue', () => {
       return { form, ticket, check: statusForm(ticket) };
     }
 
-    function loadPosting(): void {
-      detailResponse = completed;
+    function loadEvidence(outcome: 'POSTED' | 'CLOSED'): void {
+      const posted = outcome === 'POSTED';
+      detailResponse = posted ? completed : closed;
       evidenceReads.set(walletPath, walletFor('ORG-A'));
-      evidenceReads.set(paymentPath, payment);
+      evidenceReads.set(paymentPath, posted ? payment : captured);
       evidenceReads.set(creditPath, credit);
     }
+
+    it.each(['POSTED', 'CLOSED'] as const)(
+      'retains the wallet origin and queue position after %s',
+      async (outcome) => {
+        actor = asResolver();
+        const ctx = pageContext(actor);
+        const walletOrigin = walletQueueOrigin(
+          actor,
+          payment.walletId,
+          {},
+          { paymentId: payment.id },
+        );
+        if (!walletOrigin) throw new Error('missing wallet origin');
+        const path = '/wallet/reconciliation';
+        response = newerPage;
+        const second = paging(await render({ ctx, walletOrigin }));
+        response = middle;
+        const third = paging(await render(second));
+        expect(third).toMatchObject({ walletOrigin, queueTrail: expect.any(String) });
+        response = first;
+        detailResponse = { ...detail(), resolutions: [] };
+        const opened = await render(selected(await render(third)), true);
+        const resume = follow(opened, 'ادامهٔ رسیدگی در زبانهٔ جدید', path);
+        expect(resume).toEqual(third);
+        expect(opened.match(/مشاهدهٔ پرداخت در کیف پول/g)).toHaveLength(1);
+        const form = decisionForm(opened);
+        form.set('reason', reason);
+        form.set('confirm', 'requeue');
+        onRequeue = jest.fn(() => Response.json(receipt));
+        const result = await submitRequeue(idle, form);
+        if (result.kind !== 'CONFIRMED' || !result.statusTicket) throw new Error('missing receipt');
+        response = { ...empty, items: items.slice(1) };
+        loadEvidence(outcome);
+        expect(await refreshRequeueStatus(statusForm(result.statusTicket))).toMatchObject({
+          kind: outcome,
+        });
+        const resumed = await render(resume);
+        expect(follow(resumed, 'صفحهٔ قبل', path)).toEqual(second);
+        expect(follow(resumed, 'بازگشت به کیف پول', '/wallet#payment-history')).toEqual({
+          ctx,
+          walletOrigin,
+        });
+        expect(onRequeue).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('only reads the exact case on duplicate refresh, then verifies both postings before reporting reversal', async () => {
       const { check } = await confirmedReceipt();
@@ -3506,11 +3564,12 @@ describe('admin requeue', () => {
           nextAttemptAt: task.nextAttemptAt,
         });
       }
-      loadPosting();
+      loadEvidence('POSTED');
       expect(await refreshRequeueStatus(check)).toEqual({
         kind: 'POSTED',
         doneAt,
         postedAt: payment.refundJournalPostedAt,
+        progress: 'REFUNDED',
       });
       const readCase = [DISCLOSURE, detailPath(0)];
       expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
@@ -3530,14 +3589,56 @@ describe('admin requeue', () => {
       const result = await submitRequeue(lost, form);
       if (result.kind !== 'REQUEUE_RECORDED') throw new Error('missing history');
       const check = statusForm(result.statusTicket);
-      const closed = {
-        ...completed,
-        task: { ...completed.task, resolution: 'REFUND_DECLINED' },
-      };
       detailResponse = { ...closed, requeues: [{ ...record, createdAt: proposedAt }] };
       expect(await refreshRequeueStatus(check)).toEqual(unavailable);
-      detailResponse = closed;
-      expect(await refreshRequeueStatus(check)).toEqual({ kind: 'CLOSED', doneAt });
+      loadEvidence('CLOSED');
+      const before = requests.length;
+      expect(await refreshRequeueStatus(check)).toEqual({
+        kind: 'CLOSED',
+        doneAt,
+        progress: 'CAPTURED',
+      });
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+        DISCLOSURE,
+        detailPath(0),
+        walletPath,
+        paymentPath,
+        creditPath,
+      ]);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps only closure on denied, unrelated or conflicting payment reads and retries the same receipt', async () => {
+      const { check } = await confirmedReceipt();
+      const before = requests.length;
+      const invalid = [
+        [walletPath, new Response(null, { status: 403 })],
+        [paymentPath, new Response(null, { status: 403 })],
+        [creditPath, new Response(null, { status: 403 })],
+        [walletPath, walletFor('ORG-B')],
+        [paymentPath, { ...captured, organizationId: 'ORG-B' }],
+        [paymentPath, { ...captured, walletId: 'WLT-B' }],
+        [paymentPath, { ...captured, id: items[1]!.paymentIntentId }],
+        [creditPath, { ...credit, sourceReference: items[1]!.paymentIntentId }],
+        [paymentPath, { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' }],
+        [paymentPath, payment],
+      ] as const;
+      for (const [path, data] of invalid) {
+        loadEvidence('CLOSED');
+        evidenceReads.set(path, data);
+        expect(await refreshRequeueStatus(check)).toEqual({
+          kind: 'CLOSED',
+          doneAt,
+          progress: null,
+        });
+      }
+      loadEvidence('CLOSED');
+      expect(await refreshRequeueStatus(check)).toEqual({
+        kind: 'CLOSED',
+        doneAt,
+        progress: 'CAPTURED',
+      });
+      expect(requests.slice(before).every(({ init }) => init.method === 'GET')).toBe(true);
       expect(onRequeue).toHaveBeenCalledTimes(1);
     });
 
@@ -3609,7 +3710,7 @@ describe('admin requeue', () => {
         ],
       ] as const;
       for (const [path, data] of invalid) {
-        loadPosting();
+        loadEvidence('POSTED');
         evidenceReads.set(path, data);
         expect(await refreshRequeueStatus(check)).toEqual(unavailable);
       }
