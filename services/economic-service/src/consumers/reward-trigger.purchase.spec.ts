@@ -662,6 +662,218 @@ describe('reward trigger local purchase delivery', () => {
       await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBeUndefined();
     }));
 
+  it('rejects a stale settlement writer without blocking a sibling after an early refund', () =>
+    runWithContext(system, async () => {
+      const f = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [], details: [detail] }),
+      );
+      const read = f.facts.purchaseFixture.readReversal;
+      const stale = read(purchase);
+      expect(stale?.status).toBe('SETTLED');
+      jest
+        .spyOn(f.facts.purchaseFixture, 'readReversal')
+        .mockImplementation((scope) => (scope.orderId === orderId ? stale : read(scope)));
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      f.resolveSettlement.mockImplementationOnce(async (...args) => {
+        const source = await f.facts.purchaseFixture.resolveSettlement(...args);
+        await held;
+        return source;
+      });
+      const staleWorker = f.restart();
+      const staleWrite = jest.spyOn(staleWorker.store, 'savePurchase');
+      const delayed = staleWorker.consumer.handlePurchase(completed);
+      const winner = f.restart();
+      await Promise.all([
+        expect(winner.consumer.handlePurchase(refund).finally(release)).rejects.toMatchObject(
+          uncommitted,
+        ),
+        expect(delayed).rejects.toMatchObject(uncommitted),
+      ]);
+      expect(staleWrite).toHaveReturnedWith(false);
+      const before = winner.store.readRefunds?.(organizationId);
+      expect(before).toEqual(expect.any(String));
+      expect(winner.store.readPurchases(organizationId)).toBeNull();
+      const retry = f.restart();
+      const save = jest.spyOn(retry.store, 'saveRefunds');
+      await expect(retry.consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      expect(save).not.toHaveBeenCalled();
+      await expect(f.restart().consumer.handlePurchase(sibling)).resolves.toBeUndefined();
+      expect(winner.store.readRefunds?.(organizationId)).toBe(before);
+      await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+      expect(winner.store.readRefunds?.(organizationId)).toBeNull();
+      const saved = f.restored();
+      expect(saved.checkpointTenant({ organizationId })).toMatchObject({
+        postings: [{ purchase: rows[1].purchase }],
+        excluded: [{ purchase, status: 'REVERSED_BEFORE_AWARD' }],
+      });
+      expect(runWithContext(owner, () => saved.myStatement(orderId))).toBeNull();
+    }));
+
+  it('replaces only the matching refund when two settlements arrive in reverse order', () =>
+    runWithContext(system, async () => {
+      const source = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [], details: [detail] }),
+      );
+      const other = rows[1];
+      const siblingRefund = {
+        ...refund,
+        eventId: sibling.payload.eventId,
+        streamKey: sibling.payload.streamKey,
+        aggregateId: other.reversalId,
+        payload: { reversalId: other.reversalId, status: 'APPLIED' },
+      };
+      const { consumer, store } = source.restart();
+      await expect(consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      const first = store.readRefunds?.(organizationId);
+      expect(first).toEqual(expect.any(String));
+      await expect(source.restart().consumer.handlePurchase(siblingRefund)).rejects.toMatchObject(
+        uncommitted,
+      );
+      expect(store.readRefunds?.(organizationId)).not.toBe(first);
+
+      // Both owner projections still say SETTLED on this fresh worker.
+      const cold = fixture(directory);
+      await expect(cold.restart().consumer.handlePurchase(sibling)).resolves.toBe('SKIPPED');
+      expect(store.readRefunds?.(organizationId)).toBe(first);
+      await expect(cold.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+      expect(store.readRefunds?.(organizationId)).toBeNull();
+      expect(cold.restored().checkpointTenant({ organizationId })).toMatchObject({
+        postings: [],
+        excluded: [
+          { purchase: other.purchase, status: 'REVERSED_BEFORE_AWARD' },
+          { purchase, status: 'REVERSED_BEFORE_AWARD' },
+        ],
+      });
+    }));
+
+  it('rejects a changed order or settlement while the verified refund is the only evidence', () =>
+    runWithContext(system, async () => {
+      const f = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [], details: [detail] }),
+      );
+      const { consumer, store } = f.restart();
+      await expect(consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      const before = store.readRefunds?.(organizationId);
+      expect(before).toEqual(expect.any(String));
+      // Even if both current projections agree, they cannot rebind the saved pair.
+      f.readFixture.mockImplementation(async (scope, claim) => {
+        const evidence = await f.facts.purchaseFixture.readFixture(scope, claim);
+        return evidence && claim ? { ...evidence, settlementId: claim.settlementId } : null;
+      });
+      for (const [signal, changedOrder] of [
+        [completed, rows[1].purchase.orderId],
+        [sibling, orderId],
+      ] as const) {
+        const id = signal.payload.payload.settlementId;
+        const source = await f.facts.purchaseFixture.resolveSettlement(organizationId, id);
+        if (!source) throw new Error('Missing synthetic settlement');
+        f.resolveSettlement.mockResolvedValueOnce({ ...source, orderId: changedOrder });
+        await expect(f.restart().consumer.handlePurchase(signal)).rejects.toMatchObject(
+          unconfirmed,
+        );
+        expect(f.readFixture).not.toHaveBeenCalled();
+        expect(store.readRefunds?.(organizationId)).toBe(before);
+        expect(store.readPurchases(organizationId)).toBeNull();
+      }
+      await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+    }));
+
+  it('keeps a missing original grant unresolved across cold starts even if clearance is stale', () =>
+    runWithContext(system, async () => {
+      const grant = { id: `RWD_${'5'.repeat(26)}`, ruleId: detail.ruleId, points };
+      const f = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [grant], details: [detail] }),
+      );
+      const stale = f.facts.purchaseFixture.readReversal(purchase);
+      expect(stale?.status).toBe('SETTLED');
+      jest.spyOn(f.facts.purchaseFixture, 'readReversal').mockReturnValue(stale);
+      const { consumer, store } = f.restart();
+      await expect(consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      const before = store.readRefunds?.(organizationId);
+      expect(before).toEqual(expect.any(String));
+      for (const signal of [completed, refund, completed]) {
+        await expect(f.restart().consumer.handlePurchase(signal)).rejects.toMatchObject(
+          uncommitted,
+        );
+        expect(store.readRefunds?.(organizationId)).toBe(before);
+        expect(store.readPurchases(organizationId)).toBeNull();
+      }
+    }));
+
+  it('retries an interrupted refund write and refuses unreadable or foreign holds', () =>
+    runWithContext(system, async () => {
+      const f = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [], details: [detail] }),
+      );
+      const { store, consumer } = f.restart();
+      jest.spyOn(store, 'saveRefunds').mockImplementationOnce(() => {
+        throw new Error(privateValue);
+      });
+      await expect(consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      expect(store.readRefunds?.(organizationId)).toBeNull();
+      await expect(f.restart().consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      const held = store.readRefunds?.(organizationId);
+      expect(held).toEqual(expect.any(String));
+
+      const unreadable = f.restart();
+      jest.spyOn(unreadable.store, 'readRefunds').mockReturnValueOnce(undefined);
+      await expect(unreadable.consumer.handlePurchase(completed)).rejects.toMatchObject(
+        uncommitted,
+      );
+      const foreign = f.restart({
+        ...fixtureEnv,
+        RASTA_PROVINCE_PROFILE: { ...fixtureEnv.RASTA_PROVINCE_PROFILE, provinceId: 'other' },
+      });
+      await expect(foreign.consumer.handlePurchase(completed)).rejects.toMatchObject(uncommitted);
+      expect(f.resolveSettlement).not.toHaveBeenCalled();
+      expect(store.readRefunds?.(organizationId)).toBe(held);
+      expect(store.readPurchases(organizationId)).toBeNull();
+      await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+    }));
+
+  it('keeps an early refund tenant-private when recovery claims a late settlement', () =>
+    runWithContext(system, async () => {
+      const f = fixture(
+        directory,
+        missedAwards(undefined, undefined, { grants: [], details: [detail] }),
+      );
+      await expect(f.restart().consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      const { journal, store } = f.restart();
+      const held = store.readRefunds?.(organizationId);
+      if (!held) throw new Error('Missing verified refund');
+      runWithContext({ ...system, organizationId: otherTenant }, () => {
+        expect(store.readRefunds?.(organizationId)).toBeUndefined();
+        expect(store.saveRefunds?.(organizationId, () => held)).toBe(false);
+        expect(store.readRefunds?.(otherTenant)).toBeNull();
+      });
+      expect(store.readRefunds?.(organizationId)).toBe(held);
+      const fresh = missedAwards();
+      expect(fresh.purchaseFixture.readReversal(purchase)?.status).toBe('SETTLED');
+      expect(journal.stage({ organizationId, purchases: [completed], issuances: [] }, asOf)).toBe(
+        true,
+      );
+      await expect(
+        f.restart().journal.resume({ organizationId }, fresh.recovery),
+      ).resolves.toMatchObject({
+        acknowledged: true,
+      });
+      expect(store.readRefunds?.(organizationId)).toBeNull();
+      const saved = f.restored();
+      expect(saved.checkpointTenant({ organizationId })).toMatchObject({
+        postings: [],
+        excluded: [{ purchase, status: 'REVERSED_BEFORE_AWARD' }],
+      });
+      expect(runWithContext(owner, () => saved.myStatement(orderId))).toBeNull();
+    }));
+
   it('retries an early refund until the verified non-award survives restart', () =>
     runWithContext(system, async () => {
       const f = fixture(

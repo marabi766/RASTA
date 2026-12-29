@@ -219,6 +219,10 @@ type ReadFixture = (
 
 const purchaseSchema = scopeSchema.extend({ settlementId: settlementIdSchema });
 type Purchase = z.infer<typeof purchaseSchema>;
+export const earlyRefund = purchaseSchema.omit({ userId: true }).extend({
+  status: z.enum(['BEFORE_AWARD', 'MISSING_POSTING']),
+});
+export type EarlyRefund = z.infer<typeof earlyRefund>;
 
 const settlementClaim = settlementCompletedPayload
   .extend({
@@ -308,7 +312,7 @@ const noRule = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } a
 export type PurchaseCompletionResult = { addedPoints: number } | typeof noRule | null;
 type DeliveryResult = PurchaseCompletionResult | { compensatedGrants: number };
 export interface DirectPurchaseDelivery {
-  beforeAward: 'RETRY';
+  beforeAward(refund: EarlyRefund): void;
   refuse(reason: PurchaseRefusal['reason']): void;
 }
 
@@ -397,10 +401,6 @@ function frozenRules(
   )
     return null;
   return rules;
-}
-
-function settlementKey(organizationId: string, orderId: string, settlementId: string): string {
-  return JSON.stringify([organizationId, orderId, settlementId]);
 }
 
 function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean {
@@ -496,7 +496,9 @@ function trackPosting(
  * read-only evidence source together across handler replacements. */
 export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
-  private readonly reversedSettlements = new Map<string, 'BEFORE_AWARD' | 'MISSING_POSTING'>();
+  private readonly reversedSettlements = new Map<string, EarlyRefund['status']>();
+  private readonly heldOrders = new Map<string, string>();
+  private readonly heldSettlements = new Map<string, string>();
   // A verified settlement cannot be rerouted to another order on redelivery.
   private readonly completions = new Map<
     string,
@@ -523,6 +525,51 @@ export class PurchasePostingFixtureStore {
   >();
 
   constructor(private readonly reversalDb?: ReversalReader) {}
+
+  // Only a journal hold binds the two IDs before a completion. Standalone
+  // simulation evidence can suppress the exact purchase pair only.
+  private refundStatus({
+    organizationId,
+    orderId,
+    settlementId,
+  }: Omit<EarlyRefund, 'status'>): EarlyRefund['status'] | 'CONFLICT' | undefined {
+    const settlement = this.heldOrders.get(JSON.stringify([organizationId, orderId]));
+    const order = this.heldSettlements.get(JSON.stringify([organizationId, settlementId]));
+    if ((settlement && settlement !== settlementId) || (order && order !== orderId))
+      return 'CONFLICT';
+    return this.reversedSettlements.get(JSON.stringify([organizationId, orderId, settlementId]));
+  }
+
+  private rememberRefund(refund: EarlyRefund): void {
+    const { organizationId, orderId, settlementId } = refund;
+    this.reversedSettlements.set(
+      JSON.stringify([organizationId, orderId, settlementId]),
+      refund.status,
+    );
+  }
+
+  /** A verified early refund can only suppress an award for the same purchase. */
+  restoreRefunds(organizationId: string, refunds: readonly EarlyRefund[]): boolean {
+    if (!canAccessPurchaseReservation(organizationId)) return false;
+    for (const refund of refunds) {
+      const { orderId, settlementId } = refund;
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (refund.organizationId !== organizationId) return false;
+      const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
+      const prior = this.refundStatus(refund);
+      if (
+        order?.posted ||
+        (order && order.settlementId !== settlementId) ||
+        (completion && completion.orderId !== orderId) ||
+        prior === 'CONFLICT'
+      )
+        return false;
+      this.heldOrders.set(JSON.stringify([organizationId, orderId]), settlementId);
+      this.heldSettlements.set(JSON.stringify([organizationId, settlementId]), orderId);
+      if (prior !== 'MISSING_POSTING') this.rememberRefund(refund);
+    }
+    return true;
+  }
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     const authorized = authorizedScope(scope);
@@ -1060,16 +1107,21 @@ export class PurchasePostingFixtureStore {
         order = this.orders.get(key);
         if (order && order.settlementId !== settlementId) return null;
         if (!order?.posted) {
-          // A direct journal delivery cannot acknowledge a volatile marker.
-          // Wait for a durable completion or an explicit non-award outcome.
-          if (direct?.beforeAward === 'RETRY' && order?.outcomePosition === undefined) return null;
           // Block stale credit, but never acknowledge grants without their
           // original posting. Recovery must restore it before compensating.
-          const purchaseKey = settlementKey(organizationId, orderId, settlementId);
-          const missing =
-            snapshot.grants.length > 0 ||
-            this.reversedSettlements.get(purchaseKey) === 'MISSING_POSTING';
-          this.reversedSettlements.set(purchaseKey, missing ? 'MISSING_POSTING' : 'BEFORE_AWARD');
+          const prior = this.refundStatus({ organizationId, orderId, settlementId });
+          const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
+          if (prior === 'CONFLICT' || (completion && completion.orderId !== orderId))
+            return unconfirmed(direct);
+          const missing = snapshot.grants.length > 0 || prior === 'MISSING_POSTING';
+          const status = missing ? 'MISSING_POSTING' : 'BEFORE_AWARD';
+          if (direct && order?.outcomePosition === undefined) {
+            // Persist only the suppression. The delivery still needs a
+            // durable settlement outcome before it can be acknowledged.
+            direct.beforeAward({ organizationId, orderId, settlementId, status });
+            return null;
+          }
+          this.rememberRefund({ organizationId, orderId, settlementId, status });
           return missing ? null : 0;
         }
       }
@@ -1110,11 +1162,9 @@ export class PurchasePostingFixtureStore {
     // A fully reversed order can no longer pass reservation. Only a posting
     // verified against this exact completion may take the reconciliation path.
     const route = (): 'VERIFY' | Reversal | null => {
-      if (
-        this.reversedSettlements.get(settlementKey(organizationId, orderId, settlementId)) ===
-        'MISSING_POSTING'
-      )
-        return null;
+      const refund = this.refundStatus(purchase);
+      if (refund === 'CONFLICT') return unconfirmed(direct);
+      if (refund === 'MISSING_POSTING') return null;
       const original = this.completions.get(key);
       if (original && (original.orderId !== orderId || !isDeepStrictEqual(original.claim, claim)))
         return unconfirmed(direct);
@@ -1189,10 +1239,8 @@ export class PurchasePostingFixtureStore {
       throw new Error('Invalid purchase exclusion');
     // Rebuild the same suppression on restore. A stale SETTLED projection
     // cannot undo a verified reversal, and a missing posting still needs recovery.
-    if (row.status === 'REVERSED_BEFORE_AWARD') {
-      const key = settlementKey(organizationId, orderId, settlementId);
-      if (!this.reversedSettlements.has(key)) this.reversedSettlements.set(key, 'BEFORE_AWARD');
-    }
+    if (row.status === 'REVERSED_BEFORE_AWARD' && !this.refundStatus(row.purchase))
+      this.rememberRefund({ organizationId, orderId, settlementId, status: 'BEFORE_AWARD' });
     // A standalone reversal check has no verified settlement claim. Only
     // index a non-award once we can also preserve its place across restart.
     order.outcomePosition = this.appendOutcome(buyerKey(organizationId, userId), orderId);
@@ -1228,6 +1276,8 @@ export class PurchasePostingFixtureStore {
         !matches(prior.rules, details))
     )
       return unconfirmed(direct);
+    const retained = this.refundStatus(purchase);
+    if (retained === 'CONFLICT') return unconfirmed(direct);
     if (!decision.eligible) {
       if (!prior) this.retain(purchase, rules, false, null);
       return noRule;
@@ -1236,9 +1286,6 @@ export class PurchasePostingFixtureStore {
     const state = postingState(purchase, readReversal, direct);
     // A partial refund alone authorizes neither a grant nor a final exclusion.
     if (!state || state === 'PARTIALLY_REVERSED') return null;
-    const retained = this.reversedSettlements.get(
-      settlementKey(organizationId, orderId, settlementId),
-    );
     if (retained === 'MISSING_POSTING') return 0;
     const posted = state === 'SETTLED' && !retained;
     if (prior) return !prior.posted && posted ? null : 0;
@@ -1336,6 +1383,10 @@ export class PurchasePostingSimulation {
 
   restoreForEvidence(scope: unknown, checkpoint: unknown): PurchasePostingFixtureStore | null {
     return this.store.restoreForEvidence(scope, checkpoint);
+  }
+
+  restoreRefunds(organizationId: string, refunds: readonly EarlyRefund[]): boolean {
+    return this.store.restoreRefunds(organizationId, refunds);
   }
 
   postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {

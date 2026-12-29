@@ -1116,103 +1116,115 @@ describe('provincial reward statements through AppModule', () => {
     expect(readIssuance).not.toHaveBeenCalled();
   });
 
-  it('keeps a refund before settlement excluded across cold consumer restarts and stale replays', async () => {
-    const fixture = await purchaseConsumerFixture();
-    const { env, query, readReversal } = fixture;
-    const directory = createPendingFixtureDirectory();
-    const purchase = { ...scope, settlementId };
-    let active: RewardTriggerConsumer | undefined;
-    async function restart() {
-      await active?.stop();
-      await closeHarness();
-      harness = await start(undefined, undefined, env);
-      const worker = await fixture.open(harness.app, directory);
-      active = worker.consumer;
-      return worker;
-    }
-
-    try {
-      harness = await start(undefined, undefined, env);
-      const record = completionSchema.parse(await completionRecord(harness.app));
-      const first = await fixture.open(harness.app, directory);
-      active = first.consumer;
-      async function refund(worker: typeof first, early: boolean): Promise<void> {
-        query
-          .mockClear()
-          .mockResolvedValueOnce([target])
-          .mockResolvedValueOnce([reversedBeforePosting]);
-        const delivery = worker.deliver(applied);
-        if (early)
-          await expect(delivery).rejects.toMatchObject({
-            code: ERROR_CODES.INTERNAL_ERROR,
-            message: 'Purchase delivery was not committed',
-          });
-        else await expect(delivery).resolves.toBe('SKIPPED');
-        expect(query.mock.calls.map(([, selection]) => selection)).toEqual([caseScope, grantScope]);
+  it.each(['REVERSED', 'SETTLED'] as const)(
+    'keeps a refund before settlement excluded across cold restarts with %s evidence',
+    async (status) => {
+      const fixture = await purchaseConsumerFixture();
+      const { env, query, readReversal } = fixture;
+      const directory = createPendingFixtureDirectory();
+      const purchase = { ...scope, settlementId };
+      let active: RewardTriggerConsumer | undefined;
+      async function restart() {
+        await active?.stop();
+        await closeHarness();
+        harness = await start(undefined, undefined, env);
+        const worker = await fixture.open(harness.app, directory);
+        active = worker.consumer;
+        return worker;
       }
 
-      // No completion claim yet. The consumer must leave the refund retryable.
-      await refund(first, true);
-      expect(first.checkpoint()).toEqual({ purchases: null, issuances: null });
-      expect(first.savePurchase).not.toHaveBeenCalled();
-      // With no committed history the reader is closed, including for the owner.
-      await post(harness.app).send({ orderId }).expect(403);
+      try {
+        harness = await start(undefined, undefined, env);
+        const record = completionSchema.parse(await completionRecord(harness.app));
+        const first = await fixture.open(harness.app, directory);
+        active = first.consumer;
+        async function refund(worker: typeof first, early: boolean): Promise<void> {
+          query
+            .mockClear()
+            .mockResolvedValueOnce([target])
+            .mockResolvedValueOnce([reversedBeforePosting]);
+          const delivery = worker.deliver(applied);
+          if (early)
+            await expect(delivery).rejects.toMatchObject({
+              code: ERROR_CODES.INTERNAL_ERROR,
+              message: 'Purchase delivery was not committed',
+            });
+          else await expect(delivery).resolves.toBe('SKIPPED');
+          expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+            caseScope,
+            grantScope,
+          ]);
+        }
 
-      const late = await restart();
-      readReversal.mockReturnValueOnce({
-        ...purchase,
-        status: 'REVERSED',
-        cases: ['APPLIED'],
-        fullyReversed: true,
-      });
-      await expect(late.deliver(record)).resolves.toBe('SKIPPED');
-      expect(readReversal).toHaveBeenLastCalledWith(purchase);
-      expect(late.savePurchase).toHaveBeenCalledTimes(1);
-      const saved = late.checkpoint();
-      expect(saved).toEqual({ purchases: expect.any(String), issuances: null });
-      const history = late.history();
-      expect(history).toMatchObject({
-        postings: [],
-        excluded: [{ purchase, afterPostings: 0, status: 'REVERSED_BEFORE_AWARD' }],
-      });
-      await late.checkStatement();
+        // No completion claim yet. The consumer must leave the refund retryable.
+        await refund(first, true);
+        expect(first.checkpoint()).toEqual({
+          purchases: null,
+          issuances: null,
+          refunds: expect.any(String),
+        });
+        expect(first.savePurchase).not.toHaveBeenCalled();
+        // With no committed history the reader is closed, including for the owner.
+        await post(harness.app).send({ orderId }).expect(403);
 
-      const replay = await restart();
-      await replay.checkStatement();
-      const unavailable = { code: ERROR_CODES.UPSTREAM_UNAVAILABLE };
-      readReversal.mockImplementationOnce(() => {
-        throw new Error('owner unavailable');
-      });
-      await expect(replay.deliver(record)).rejects.toMatchObject(unavailable);
-      query.mockClear().mockRejectedValueOnce(new Error('owner unavailable'));
-      await expect(replay.deliver(applied)).rejects.toMatchObject(unavailable);
-      expect(query.mock.calls.map(([, selection]) => selection)).toEqual([caseScope]);
-      readReversal.mockReturnValueOnce({
-        ...purchase,
-        organizationId: foreign,
-        status: 'SETTLED',
-        cases: [],
-        fullyReversed: false,
-      });
-      await expect(replay.deliver(record)).rejects.toMatchObject({
-        reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
-      });
-      // Both owners now report stale clearance. Replay the completion before
-      // any duplicate refund could re-establish the exclusion in memory.
-      await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
-      await refund(replay, false);
-      await refund(replay, false);
-      await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
-      expect(replay.history()).toStrictEqual(history);
-      expect(replay.checkpoint()).toEqual(saved);
-      expect(replay.savePurchase).not.toHaveBeenCalled();
-      expect(fixture.unexpected).not.toHaveBeenCalled();
-      await replay.checkStatement();
-    } finally {
-      await active?.stop();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+        const late = await restart();
+        if (status === 'REVERSED') {
+          readReversal.mockReturnValueOnce({
+            ...purchase,
+            status,
+            cases: ['APPLIED'],
+            fullyReversed: true,
+          });
+        }
+        await expect(late.deliver(record)).resolves.toBe('SKIPPED');
+        expect(readReversal).toHaveBeenLastCalledWith(purchase);
+        expect(late.savePurchase).toHaveBeenCalledTimes(1);
+        const saved = late.checkpoint();
+        expect(saved).toEqual({ purchases: expect.any(String), issuances: null });
+        const history = late.history();
+        expect(history).toMatchObject({
+          postings: [],
+          excluded: [{ purchase, afterPostings: 0, status: 'REVERSED_BEFORE_AWARD' }],
+        });
+        await late.checkStatement();
+
+        const replay = await restart();
+        await replay.checkStatement();
+        const unavailable = { code: ERROR_CODES.UPSTREAM_UNAVAILABLE };
+        readReversal.mockImplementationOnce(() => {
+          throw new Error('owner unavailable');
+        });
+        await expect(replay.deliver(record)).rejects.toMatchObject(unavailable);
+        query.mockClear().mockRejectedValueOnce(new Error('owner unavailable'));
+        await expect(replay.deliver(applied)).rejects.toMatchObject(unavailable);
+        expect(query.mock.calls.map(([, selection]) => selection)).toEqual([caseScope]);
+        readReversal.mockReturnValueOnce({
+          ...purchase,
+          organizationId: foreign,
+          status: 'SETTLED',
+          cases: [],
+          fullyReversed: false,
+        });
+        await expect(replay.deliver(record)).rejects.toMatchObject({
+          reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+        });
+        // Both owners now report stale clearance. Replay the completion before
+        // any duplicate refund could re-establish the exclusion in memory.
+        await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
+        await refund(replay, false);
+        await refund(replay, false);
+        await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
+        expect(replay.history()).toStrictEqual(history);
+        expect(replay.checkpoint()).toEqual(saved);
+        expect(replay.savePurchase).not.toHaveBeenCalled();
+        expect(fixture.unexpected).not.toHaveBeenCalled();
+        await replay.checkStatement();
+      } finally {
+        await active?.stop();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('keeps one settled refund across a consumer restart, late deliveries and a conflicting completion', async () => {
     const fixture = await purchaseConsumerFixture();

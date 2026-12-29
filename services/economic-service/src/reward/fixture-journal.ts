@@ -40,7 +40,11 @@ import {
   type PurchaseDelivery,
   type PurchaseFixture,
 } from './purchase-dispatcher';
-import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
+import {
+  earlyRefund,
+  type EarlyRefund,
+  PurchasePostingFixtureStore,
+} from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import type { ReversalReader } from './purchase-reversal-simulation';
 
@@ -77,11 +81,18 @@ export interface PendingFixtureStore {
   remove(organizationId: string, expected: string): boolean;
   /** null means no history. An unreadable store returns undefined. */
   readPurchases(organizationId: string): string | null | undefined;
+  readRefunds?(organizationId: string): string | null | undefined;
   readIssuances(organizationId: string): string | null | undefined;
   /** Confirm a direct replay in one read. Pending, denied or unreadable means no snapshot. */
   readIdlePostings?(organizationId: string): PostingSnapshot | null;
   /** Apply a direct delivery against the current histories of an idle tenant. */
   savePurchase?(
+    organizationId: string,
+    advance: (snapshot: PostingSnapshot) => string | null,
+    refunds?: string | null,
+  ): boolean;
+  /** A verified early refund is never a completed purchase or a statement. */
+  saveRefunds?(
     organizationId: string,
     advance: (snapshot: PostingSnapshot) => string | null,
   ): boolean;
@@ -90,13 +101,18 @@ export interface PendingFixtureStore {
     advance: (snapshot: PostingSnapshot) => string | null,
   ): boolean;
   /** Compare the pending revision and all enabled histories in one write.
-   * Omit disabled streams. A null record can only confirm an empty history.
+   * Omit disabled streams. A null posting can only confirm an empty history.
+   * Clear a refund hold only with its matching purchase exclusion.
    * Keep the pending revision unless replacing it or acknowledging it with
    * clearPending. With no pending revision, only install work over unchanged histories. */
   savePostings(
     organizationId: string,
     pending: string | null,
-    changes: { purchases?: PostingChange; issuances?: PostingChange } & PendingChange,
+    changes: {
+      purchases?: PostingChange;
+      issuances?: PostingChange;
+      refunds?: PostingChange;
+    } & PendingChange,
   ): boolean;
   /** After a lost claim, append only verified revocations to the winning history. */
   saveRevocations?(
@@ -141,6 +157,7 @@ const completed = z.strictObject({
   version: z.literal(version),
   provinceId: z.string().min(1),
 });
+const heldRefunds = completed.extend({ refunds: z.array(earlyRefund).nonempty() });
 const purchaseCheckpoint = tenantScope
   .extend({ postings: purchaseRows, excluded: purchaseRows.nonempty().optional() })
   .refine(
@@ -191,7 +208,7 @@ type Persist = (
 ) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
 type ScopedHead = Head & { provinceId: string };
-type PostingSnapshot = { purchases: string | null; issuances: string | null };
+type PostingSnapshot = { purchases: string | null; issuances: string | null; refunds?: string };
 type Saved = ScopedHead & {
   record: string;
   queued: Delivery[];
@@ -212,6 +229,22 @@ function postingRecord(
   bindings?: Record<string, string>,
 ): string {
   return encode(JSON.stringify({ version, provinceId, checkpoint, bindings }));
+}
+
+// Drop a hold only in the same commit as the durable non-award it protects.
+function refundRecord(
+  provinceId: string,
+  held: readonly EarlyRefund[],
+  excluded: readonly { purchase: Pick<EarlyRefund, 'orderId' | 'settlementId'> }[] = [],
+): string | null {
+  if (!held.length) return null;
+  const excludedByOrder = new Map(
+    excluded.map(({ purchase }) => [purchase.orderId, purchase.settlementId]),
+  );
+  const refunds = held.filter(
+    ({ orderId, settlementId }) => excludedByOrder.get(orderId) !== settlementId,
+  );
+  return refunds.length ? encode(JSON.stringify({ version, provinceId, refunds })) : null;
 }
 
 function pendingRecord(
@@ -320,7 +353,8 @@ export class RewardFixtureJournal {
     try {
       const signal = purchaseDelivery.safeParse(input).data;
       const profile = this.env.RASTA_PROVINCE_PROFILE;
-      if (!signal || !this.store.savePurchase) return null;
+      if (!signal || !this.store.savePurchase || !this.store.readRefunds || !this.store.saveRefunds)
+        return null;
       const organizationId = 'organizationId' in signal ? signal.organizationId : signal.tenantId;
       if (!canAccessPurchaseReservation(organizationId))
         return { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
@@ -329,7 +363,7 @@ export class RewardFixtureJournal {
       if (this.store.read(organizationId) !== null) return null;
       const histories = this.#postingHistories(organizationId, provinceId);
       if (!histories) return null;
-      const { purchases, insurance, matches } = histories;
+      const { purchases, insurance, matches, refunds } = histories;
       const known = purchases?.bindings ?? {};
       const bindings = 'organizationId' in signal ? bindPurchaseEvents(known, [signal]) : known;
       if (!bindings) return { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
@@ -337,17 +371,31 @@ export class RewardFixtureJournal {
       const store = purchases
         ? PurchasePostingFixtureStore.restoreTenant(fixture.reversalDb, scope, purchases.checkpoint)
         : new PurchasePostingFixtureStore(fixture.reversalDb);
-      if (!store) return null;
+      if (!store || !store.restoreRefunds(organizationId, refunds)) return null;
       const result = await dispatchVerifiedPurchase(signal, store, fixture, this.env);
       const current = this.env.RASTA_PROVINCE_PROFILE;
       if (
-        !result ||
         !this.#allowed(organizationId) ||
         current.provinceId !== provinceId ||
         !moduleSelected(current, 'parts') ||
         moduleSelected(current, 'insurance') !== insurance
       )
         return null;
+      if (!result) return null;
+      if ('status' in result && result.status === 'EARLY_REFUND') {
+        const { refund } = result;
+        const previous = refunds.find(
+          (item) => item.orderId === refund.orderId && item.settlementId === refund.settlementId,
+        );
+        if (previous?.status === refund.status) return null;
+        const record = refundRecord(provinceId, [
+          ...refunds.filter((item) => item !== previous),
+          refund,
+        ]);
+        assertWorkerActive();
+        this.store.saveRefunds(organizationId, (snapshot) => (matches(snapshot) ? record : null));
+        return null;
+      }
       if ('status' in result && result.reason !== 'NO_ELIGIBLE_RULE') return result;
 
       // A late completion can discover an offset even when it adds zero points.
@@ -362,8 +410,10 @@ export class RewardFixtureJournal {
       const record = postingRecord(provinceId, checkpoint, bindings);
       if (Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
       assertWorkerActive();
-      const saved = this.store.savePurchase(organizationId, (snapshot) =>
-        matches(snapshot) ? record : null,
+      const saved = this.store.savePurchase(
+        organizationId,
+        (snapshot) => (matches(snapshot) ? record : null),
+        refundRecord(provinceId, refunds, checkpoint.excluded),
       );
       return saved ? result : null;
     } catch {
@@ -502,10 +552,21 @@ export class RewardFixtureJournal {
     const source = snapshot ?? {
       purchases: parts ? this.store.readPurchases(organizationId) : null,
       issuances: insurance ? this.store.readIssuances(organizationId) : null,
+      refunds: parts && this.store.readRefunds ? this.store.readRefunds(organizationId) : null,
     };
     const purchaseBytes = parts ? source.purchases : null;
     const issuanceBytes = insurance ? source.issuances : null;
-    if (purchaseBytes === undefined || issuanceBytes === undefined) return null;
+    const refundBytes = parts && 'refunds' in source ? source.refunds : null;
+    if (purchaseBytes === undefined || issuanceBytes === undefined || refundBytes === undefined)
+      return null;
+    const held = refundBytes === null ? null : heldRefunds.parse(decode(refundBytes));
+    if (
+      held &&
+      (held.provinceId !== provinceId ||
+        held.refunds.some((refund) => refund.organizationId !== organizationId))
+    )
+      return null;
+    const refunds = held?.refunds ?? [];
     const purchases =
       purchaseBytes === null ? null : completedPurchases.parse(decode(purchaseBytes));
     const issuances =
@@ -520,9 +581,20 @@ export class RewardFixtureJournal {
     )
       return null;
     const matches = (current: PostingSnapshot): boolean =>
-      (!parts || current.purchases === purchaseBytes) &&
+      (!parts ||
+        (current.purchases === purchaseBytes && (current.refunds ?? null) === refundBytes)) &&
       (!insurance || current.issuances === issuanceBytes);
-    return { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes, matches };
+    return {
+      parts,
+      insurance,
+      purchases,
+      issuances,
+      purchaseBytes,
+      issuanceBytes,
+      refunds,
+      refundBytes,
+      matches,
+    };
   }
 
   /** Refuse an empty or stale live store before dispatch. Commit both
@@ -538,6 +610,9 @@ export class RewardFixtureJournal {
     const { provinceId } = saved;
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const scope = { organizationId };
+    const { refunds, refundBytes } = histories;
+    if (refunds.length && !recovery.restoreRefunds(organizationId, refunds)) return null;
+    let expectedRefunds = refundBytes;
     let previousPurchases: unknown = purchases?.checkpoint;
     let previousIssuances: unknown = issuances?.checkpoint;
     let expectedPurchases = purchaseBytes;
@@ -619,6 +694,7 @@ export class RewardFixtureJournal {
         purchase && (purchase.postings.length || purchase.excluded?.length)
           ? postingRecord(provinceId, purchase, confirmed)
           : null;
+      const nextRefunds = refundRecord(provinceId, refunds, purchase?.excluded);
       const issuanceRecord =
         issuance &&
         (issuance.awards.length || issuance.retained.length || issuance.excluded?.length)
@@ -633,6 +709,10 @@ export class RewardFixtureJournal {
         !this.store.savePostings(organizationId, pending, {
           ...change,
           ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
+          ...(parts &&
+            this.store.readRefunds && {
+              refunds: { expected: expectedRefunds, record: nextRefunds },
+            }),
           ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
         })
       ) {
@@ -644,6 +724,7 @@ export class RewardFixtureJournal {
         return false;
       }
       previousPurchases = purchase;
+      expectedRefunds = nextRefunds;
       previousIssuances = issuance;
       expectedPurchases = purchaseRecord;
       expectedIssuances = issuanceRecord;

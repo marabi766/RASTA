@@ -18,6 +18,7 @@ import {
   matchesCompletion,
 } from './purchase-dispatcher';
 import {
+  type EarlyRefund,
   type PurchaseCompletionResult,
   purchaseHistoryRequest,
   purchaseHistoryMaxLimit,
@@ -537,6 +538,13 @@ export class RewardFixtureRecovery {
     } finally {
       this.#resuming.delete(organizationId);
     }
+  }
+
+  restoreRefunds(organizationId: string, refunds: readonly EarlyRefund[]): boolean {
+    return (
+      this.purchases instanceof PurchasePostingSimulation &&
+      this.purchases.restoreRefunds(organizationId, refunds)
+    );
   }
 
   purchaseCheckpoint(
