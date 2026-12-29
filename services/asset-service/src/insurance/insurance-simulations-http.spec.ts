@@ -8,6 +8,7 @@ import request from 'supertest';
 import { AllExceptionsFilter, getContext, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { expectNotDisclosed } from '@rasta/testing';
+import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import {
   attemptDelegate,
   recoveryHistory,
@@ -22,6 +23,7 @@ import { assetEnvSchema } from '../config/env';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { ClaimService } from './claim.service';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
+import * as renewalWire from './insurance-renewal-receipt.fixture.json';
 import type { LocalInsuranceQuoteAdapters } from './insurance-quote-comparison';
 import {
   fixtureOffers as offers,
@@ -553,6 +555,85 @@ describe('POST insurance-simulations', () => {
       await restart(service(enabled, undefined, { renewal: new FixtureNewSaleProvider(shared) }));
       return body;
     }
+
+    it('replays the portal’s bound receipt after restart, quote withdrawal and bearer rotation', async () => {
+      // Only the fixture reference is deterministic. The API computes both proofs.
+      const { submissionId, original, rotated } = renewalWire;
+      const replies = new InMemoryFixtureAcknowledgements();
+      const renewal = new FixtureNewSaleProvider({
+        recordIfAbsent: (reply) =>
+          replies.recordIfAbsent({ ...reply, reference: original.reference.slice('SIM-'.length) }),
+        lookup: (binding) => replies.lookup(binding),
+      });
+      const offer = {
+        ...offers.sampleA,
+        premiumMinor: renewalWire.request.selection.offer.premiumMinor,
+      };
+      const quotes: LocalInsuranceQuoteAdapters = {
+        sampleA: { quote: (window) => ({ window, offer }) },
+        sampleB: { quote: (window) => ({ window, offer: offers.sampleB }) },
+      };
+      const call = (bearer = policyWire.rotated.bearer) =>
+        post().set('Authorization', `Bearer ${bearer}`).set('Idempotency-Key', submissionId);
+      await restart(service(enabled, undefined, { quotes, renewal }));
+      const body = await review();
+      expect(body).toEqual(renewalWire.request);
+      await call(policyWire.original.bearer).send(body).expect(200, original);
+
+      // Keep only the attempt store. Neither a live quote nor a provider reply survives.
+      const withdrawn = { quote: () => Promise.reject(new Error('withdrawn')) };
+      await restart(service(enabled, undefined, { quotes: { ...quotes, sampleA: withdrawn } }));
+      const current = await request(app.getHttpServer())
+        .get(quotePath)
+        .set('Authorization', `Bearer ${policyWire.rotated.bearer}`)
+        .query({ renewalPolicyId, bindOwnership: 'true' })
+        .expect(200);
+      expect(insuranceQuoteResponseSchema.parse(current.body).offers.sampleA).toEqual({
+        status: 'UNAVAILABLE',
+      });
+      const compare = jest.spyOn(insurance, 'compareQuotes');
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      const unknown = { status: 'UNVERIFIED' };
+      await call().set('Idempotency-Key', randomUUID()).send(status).expect(200, unknown);
+      await recover().send(recovery).expect(200, unknown);
+      await call().send(status).expect('Cache-Control', 'private, no-store').expect(200, rotated);
+      expect(rotated.reference).toBe(original.reference);
+      expect(rotated.receiptProof).not.toBe(original.receiptProof);
+      await call()
+        .send({ ...status, selection: { ...body.selection, offer: offers.sampleA } })
+        .expect(409);
+      await call().set('test-role', 'DRIVER').send(status).expect(403);
+      await call().set('test-org', 'org-b').send(status).expect(404);
+      await call().set('test-user', 'another').send(status).expect(404);
+      const other = 'INS_01J0000000000000000000000B';
+      findFirst.mockResolvedValueOnce({
+        ...asset,
+        policies: [{ ...asset.policies[0], id: other }],
+      });
+      await call()
+        .send({ ...status, renewalPolicyId: other })
+        .expect(404);
+      findFirst.mockResolvedValueOnce(returned);
+      await call().send(status).expect(404);
+      jest.setSystemTime(asset.policies[0]!.validTo);
+      findFirst.mockResolvedValue({ ...asset, policies: expiredPolicies });
+      await call().send(status).expect(200, rotated);
+      expect(compare).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      expectNotDisclosed(audit.mock.calls, [
+        policyWire.original.bearer,
+        policyWire.rotated.bearer,
+        submissionId,
+        body.ownershipBinding,
+        offer.premiumMinor,
+        original.reference,
+        original.receiptProof,
+        rotated.receiptProof,
+      ]);
+    });
 
     it('replays a generation-bound renewal at its reviewed local price after withdrawal', async () => {
       const offer = { ...offers.sampleA, premiumMinor: '12000001' };
