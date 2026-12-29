@@ -42,16 +42,22 @@ import { INSPECTION_RESULTS } from '@/lib/asset-fields';
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type {
+  ClaimOption,
   PolicyDocumentOption,
   PolicyHistoryCheck,
   RecordPolicyFormValues,
 } from '@/server/asset-records';
 
 import { IDLE_RECORD_FORM, type RecordFormState } from './record-form-state';
-import { preflightPolicy, submitRecordInspection, submitRecordPolicy } from './record-actions';
+import {
+  preflightPolicy,
+  submitClaimRecord,
+  submitRecordInspection,
+  submitRecordPolicy,
+} from './record-actions';
 
 /**
- * The two record commands on a machine's page, as plain `<form>`s around server
+ * The record commands on a machine's page, as plain `<form>`s around server
  * actions so each works before any bundle has loaded (docs/16 § ۱۶٫۲).
  *
  * Neither names its asset in a field: the action is bound to the page's asset
@@ -649,6 +655,178 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
             </>
           )}
         </div>
+      </form>
+    </Disclosure>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// File a claim or attach a dossier document to a specific claim
+// ---------------------------------------------------------------------------
+
+interface ClaimFormProps extends RecordIdentity {
+  claimAnchor: string | null;
+  options: readonly ClaimOption[];
+}
+
+export function RecordClaimForm({
+  refreshKey,
+  submitKey,
+  submissionId,
+  baseline,
+  ...props
+}: ClaimFormProps & { submitKey: string; refreshKey: string | undefined }): ReactNode {
+  // Reads and other forms can refresh the same page. Keep the original pair
+  // together until this particular form redirects after an acknowledged write.
+  const [issued, setIssued] = useState({ submitKey, submissionId, baseline });
+  if (refreshKey === issued.submitKey && issued.submitKey !== submitKey) {
+    setIssued({ submitKey, submissionId, baseline });
+  }
+  return (
+    <ClaimFields
+      key={issued.submitKey}
+      {...props}
+      submissionId={issued.submissionId}
+      baseline={issued.baseline}
+    />
+  );
+}
+
+function ClaimFields({ claimAnchor, options, ...identity }: ClaimFormProps): ReactNode {
+  const [state, action, pending] = useActionState<
+    Awaited<ReturnType<typeof submitClaimRecord>>,
+    FormData
+  >(submitClaimRecord.bind(null, identity.assetId, claimAnchor), IDLE_RECORD_FORM);
+
+  const filing = claimAnchor === null;
+  const title = filing ? 'ثبت درخواست خسارت' : 'افزودن مدرک به پروندهٔ خسارت';
+  const retry = state.kind === 'UNCONFIRMED';
+  const values = retry || state.kind === 'INVALID' ? state.values : undefined;
+  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+  const banner =
+    state.kind === 'NOT_FOUND' ? (
+      <Alert tone="danger">
+        دارایی، بیمه‌نامه، پرونده یا مدرک مورد نظر در دسترس نیست. کد پیگیری: {state.correlationId}
+      </Alert>
+    ) : (
+      <Banner state={state} forbidden="اجازهٔ ثبت یا تکمیل این پروندهٔ خسارت را ندارید." />
+    );
+  if (retry && (!state.submissionId || !values)) return banner;
+
+  return (
+    <Disclosure summary={title + '…'} open={state.kind !== 'IDLE'}>
+      <form action={action} aria-label={title} className="flex flex-col gap-4" dir="rtl">
+        <Hidden
+          csrfToken={identity.csrfToken}
+          baseline={values?.baseline ?? identity.baseline}
+          submissionId={
+            retry ? (state.submissionId ?? '') : submissionOf(state, identity.submissionId)
+          }
+        />
+        {banner}
+        {retry && values ? (
+          <>
+            <input type="hidden" name="selection" value={values.selection} />
+            {filing && (
+              <>
+                <input type="hidden" name="incidentAt" value={values.incidentAt} />
+                <input type="hidden" name="description" value={values.description} />
+                <input type="hidden" name="claimNumber" value={values.claimNumber} />
+                <input type="hidden" name="claimedAmountMinor" value={values.claimedAmountMinor} />
+              </>
+            )}
+            <input type="hidden" name="claimIntent" value="retry" />
+            <Button type="submit" disabled={pending}>
+              ارسال دوبارهٔ همین درخواست
+            </Button>
+          </>
+        ) : (
+          <>
+            <Field
+              label={filing ? 'بیمه‌نامهٔ زمان حادثه' : 'مدرک از پروندهٔ همین دارایی'}
+              required
+              error={errors.selection}
+            >
+              {(control) => (
+                <select
+                  {...control}
+                  name="selection"
+                  className={controlClassName}
+                  defaultValue={values?.selection ?? ''}
+                >
+                  <option value="">انتخاب کنید</option>
+                  {options.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            {filing && (
+              <>
+                <Field label="تاریخ و ساعت حادثه به وقت تهران" required error={errors.incidentAt}>
+                  {(control) => (
+                    <JalaliDateInput
+                      {...control}
+                      name="incidentAt"
+                      type="datetime-local"
+                      defaultValue={values?.incidentAt ?? ''}
+                      className={controlClassName}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label="شرح حادثه"
+                  required
+                  error={errors.description}
+                  hint="از ۱۰ تا ۲۰۰۰ نویسه."
+                >
+                  {(control) => (
+                    <textarea
+                      {...control}
+                      name="description"
+                      minLength={10}
+                      maxLength={2000}
+                      defaultValue={values?.description ?? ''}
+                      className={controlClassName}
+                    />
+                  )}
+                </Field>
+                <Field label="شمارهٔ پرونده" error={errors.claimNumber} hint="اختیاری.">
+                  {(control) => (
+                    <input
+                      {...control}
+                      name="claimNumber"
+                      maxLength={64}
+                      defaultValue={values?.claimNumber ?? ''}
+                      className={controlClassName}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label="مبلغ درخواستی (ریال)"
+                  error={errors.claimedAmountMinor}
+                  hint="اختیاری. ثبت این مبلغ به معنی تأیید خسارت یا پرداخت نیست."
+                >
+                  {(control) => (
+                    <input
+                      {...control}
+                      name="claimedAmountMinor"
+                      inputMode="numeric"
+                      dir="ltr"
+                      defaultValue={values?.claimedAmountMinor ?? ''}
+                      className={controlClassName}
+                    />
+                  )}
+                </Field>
+              </>
+            )}
+            <Button type="submit" disabled={pending}>
+              {title}
+            </Button>
+          </>
+        )}
       </form>
     </Disclosure>
   );

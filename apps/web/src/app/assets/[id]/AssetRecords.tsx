@@ -72,6 +72,8 @@ import {
  */
 
 export interface AssetRecordsProps {
+  readonly claimForm?: ReactNode;
+  readonly claimAttachment?: { readonly anchor: string; readonly form: ReactNode } | undefined;
   readonly claims?: InsuranceClaimRead | undefined;
   readonly policyRetryHref?: string | undefined;
   readonly claimRetryHref?: string | undefined;
@@ -1156,7 +1158,13 @@ function ClaimStages({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNod
   );
 }
 
-function ClaimList({ claims }: { claims: InsuranceClaimRead }): ReactNode {
+function ClaimList({
+  claims,
+  attachment,
+}: {
+  claims: InsuranceClaimRead;
+  attachment: AssetRecordsProps['claimAttachment'];
+}): ReactNode {
   if (claims.kind === 'NOT_FOUND') return <Alert tone="info">سوابق خسارت در دسترس نیست.</Alert>;
   if (claims.kind !== 'OK') {
     return (
@@ -1181,12 +1189,18 @@ function ClaimList({ claims }: { claims: InsuranceClaimRead }): ReactNode {
   return (
     <>
       <ClaimStages claims={claims.data} />
-      <ClaimRows claims={claims.data} />
+      <ClaimRows claims={claims.data} attachment={attachment} />
     </>
   );
 }
 
-function ClaimRows({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode {
+function ClaimRows({
+  claims,
+  attachment,
+}: {
+  claims: readonly ClaimFollowUp[];
+  attachment: AssetRecordsProps['claimAttachment'];
+}): ReactNode {
   return (
     <ul dir="rtl" className="flex flex-col gap-3">
       {claims.map((claim, index) => (
@@ -1213,6 +1227,9 @@ function ClaimRows({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode 
                 بیمه‌نامهٔ زمان حادثه <Identifier>{claim.policy.number}</Identifier>
               </a>
               <ClaimEvidence claim={claim} />
+              {claim.evidence?.kind === 'OK' &&
+                attachment?.anchor === claim.anchor &&
+                attachment.form}
             </>
           ) : (
             <Alert tone="warning">
@@ -1228,6 +1245,8 @@ function ClaimRows({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode 
 export function AssetRecords({
   policies,
   claims: claimRead,
+  claimForm,
+  claimAttachment,
   policyRetryHref,
   claimRetryHref,
   quotes,
@@ -1435,7 +1454,8 @@ export function AssetRecords({
           title="پیگیری پرونده‌های خسارت"
           description="زمان حادثه با دورهٔ بیمه‌نامهٔ ثبت‌شده سنجیده می‌شود. وضعیت پرونده در رستا به معنی پذیرش بیمه‌گر یا پرداخت واقعی نیست."
         >
-          <ClaimList claims={claims} />
+          <ClaimList claims={claims} attachment={claimAttachment} />
+          {claims.kind === 'OK' && claimForm}
         </Section>
       )}
 

@@ -1,10 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
 import { redirect } from 'next/navigation';
 
-import { BASELINE_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import {
+  CLAIM_FIELDS,
+  claimHistoryAnchor,
+  claimFormKey,
   openAssetRecordBaseline,
+  openClaimBaseline,
   policyHistoryAnchor,
   type AssetRecordKind,
   type ParsedRecordForm,
@@ -12,6 +16,7 @@ import {
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { flashHref } from '@/server/flash';
+import { pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { keepUnconfirmed } from '@/server/unconfirmed-retry';
@@ -20,7 +25,7 @@ import type { WriteResult } from '@/server/write';
 import type { RecordFormState } from './record-form-state';
 
 /**
- * The one path both record commands on `/assets/[id]` take.
+ * The shared path for record commands on `/assets/[id]`.
  *
  * Same order as every write in this portal (ADR-059 § 3, § 5): session, CSRF,
  * the submission id, which asset and form the post was drawn for, the form, and
@@ -29,7 +34,7 @@ import type { RecordFormState } from './record-form-state';
  * each command.
  *
  * Not a `'use server'` module: that directive turns every export into a
- * network-callable action, and this is a helper the two actions share.
+ * network-callable action, and this is a helper the actions share.
  *
  * ## Which asset
  *
@@ -47,13 +52,13 @@ import type { RecordFormState } from './record-form-state';
  * form sent again — a double click, a browser retry, a resubmitted POST, a send
  * after an unconfirmed one — is that answer replayed, and records nothing. The
  * id stays on the form across an attempt that came back with something to read,
- * so the retry is the same submission; a fresh page mints a fresh one.
+ * so the retry is the same submission; attachments are also unique by claim and document.
  */
 
-export interface RecordCommand<V, B, F extends string> {
-  /** Which of the two forms this is: a baseline minted for the other is refused. */
-  readonly record: AssetRecordKind;
-  readonly notice: RecordNotice;
+export type RecordCommand<V, B, F extends string> = (
+  | { readonly record: AssetRecordKind; readonly notice: RecordNotice }
+  | { readonly record: 'claim'; readonly claimAnchor: string | null }
+) & {
   readonly valuesOf: (form: FormData) => V;
   readonly parse: (values: V) => ParsedRecordForm<B, F>;
   readonly send: (
@@ -62,6 +67,21 @@ export interface RecordCommand<V, B, F extends string> {
     body: B,
     submissionId: string,
   ) => Promise<WriteResult<{ id: string }, F>>;
+};
+
+function isClaimPost(form: FormData, anchor: string | null, retry: boolean): boolean {
+  const fields = [
+    CSRF_FIELD,
+    SUBMISSION_FIELD,
+    BASELINE_FIELD,
+    ...(anchor === null ? CLAIM_FIELDS : ['selection']),
+  ];
+  if (retry) fields.push('claimIntent');
+  return (
+    (!retry || form.get('claimIntent') === 'retry') &&
+    Array.from(form.keys()).every((name) => fields.includes(name)) &&
+    fields.every((name) => form.getAll(name).length === 1 && typeof form.get(name) === 'string')
+  );
 }
 
 export async function runRecord<V, B, F extends string>(
@@ -80,11 +100,19 @@ export async function runRecord<V, B, F extends string>(
     attemptRecord(command, assetId, form, session, previous),
   );
   // The shared retry guard holds the first request even on a refused retry.
-  // Keep the warning, but never return policy details or a key to another login.
+  // Keep the warning, but never return details or a key to another login.
   if (
-    command.record === 'policy' &&
+    command.record !== 'inspection' &&
     state.kind === 'UNCONFIRMED' &&
-    (!session || !isBoundSubmissionId(state.submissionId, session))
+    (!session ||
+      !isBoundSubmissionId(state.submissionId, session) ||
+      (command.record === 'claim' &&
+        openClaimBaseline(
+          session,
+          form.get(BASELINE_FIELD),
+          state.submissionId,
+          command.claimAnchor,
+        )?.assetId !== assetId))
   ) {
     return { kind: 'UNCONFIRMED', correlationId: state.correlationId };
   }
@@ -114,14 +142,24 @@ async function attemptRecord<V, B, F extends string>(
   // the action is bound to: the post cannot be shown to be the page's own.
   // Another asset's genuine baseline is refused with the same answer as a forged
   // one, before anything is parsed or sent.
-  const baseline = openAssetRecordBaseline(session, form.get(BASELINE_FIELD), command.record);
+  const baseline =
+    command.record === 'claim'
+      ? openClaimBaseline(session, form.get(BASELINE_FIELD), submissionId, command.claimAnchor)
+      : openAssetRecordBaseline(session, form.get(BASELINE_FIELD), command.record);
   if (!baseline || baseline.assetId !== assetId) return { kind: 'REFUSED', reason: 'BASELINE' };
+
+  if (
+    command.record === 'claim' &&
+    !isClaimPost(form, command.claimAnchor, previous?.kind === 'UNCONFIRMED')
+  ) {
+    return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  }
 
   const values = command.valuesOf(form);
   // A retry can only replay the same fields. Still parse the posted form and
   // never use client-supplied action state as the source of a gateway request.
   if (
-    command.record === 'policy' &&
+    command.record !== 'inspection' &&
     previous?.kind === 'UNCONFIRMED' &&
     !isDeepStrictEqual(values, previous.values)
   ) {
@@ -144,6 +182,15 @@ async function attemptRecord<V, B, F extends string>(
     // Redirect, not state: a refreshed page must not resubmit, and the page the
     // person lands on reads the lists again, so it shows what was recorded.
     const { assetId } = baseline;
+    if (command.record === 'claim') {
+      const focus = claimHistoryAnchor(session, assetId, result.data.id);
+      redirect(
+        pageHref(session, `/assets/${encodeURIComponent(assetId)}#${focus}`, {
+          claimFocus: focus,
+          claimRetry: claimFormKey(session, assetId, command.claimAnchor, submissionId),
+        }),
+      );
+    }
     // Native redirects can target the fragment. App Router can discard it.
     const anchor =
       command.record === 'policy'
@@ -177,7 +224,7 @@ async function attemptRecord<V, B, F extends string>(
       return {
         kind: 'UNCONFIRMED',
         correlationId: result.correlationId,
-        ...(command.record === 'policy' ? { submissionId, values } : {}),
+        ...(command.record !== 'inspection' ? { submissionId, values } : {}),
       };
   }
 }
