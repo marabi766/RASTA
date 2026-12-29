@@ -948,6 +948,190 @@ async function compensatedPurchase(organizationId, points) {
 }
 
 /**
+ * Freeze a capped award, then revoke it in the next period. The local owner
+ * keeps the source evidence independently of the journal being restored.
+ * @param {string} organizationId
+ * @param {number} points
+ */
+async function compensatedIssuance(organizationId, points) {
+  const { IssuancePostingFixtureStore, IssuancePostingSimulation } =
+    await import('../services/economic-service/dist/reward/issuance-posting-simulation.js');
+  const { insuranceIssuanceEvidenceSchema } = await import('../packages/contracts/dist/index.js');
+  const { getContext, runWithContext } = await import('../packages/nest-common/dist/index.js');
+  const { correlationId, requestId, startedAt } = getContext();
+  const provinceId = 'test-restore';
+  const scope = { organizationId };
+  const issuanceId = 'test-restore-issuance';
+  const beneficiaryUserId = 'USR-TEST-OWNER';
+  const delivery = { organizationId, issuanceId };
+  const key = { ...delivery, beneficiaryUserId };
+  const asOf = new Date('2026-04-02T00:00:00.000Z');
+  const revokedAt = '2026-04-01T00:00:00.000Z';
+  let evidence = insuranceIssuanceEvidenceSchema.parse({
+    ...key,
+    kind: 'NEW_SALE',
+    issuedAt: '2026-03-31T23:59:59.000Z',
+    status: 'ISSUED',
+    verified: true,
+    simulated: false,
+    revokedAt: null,
+  });
+  let confirmations = 0;
+  const owner = {
+    profile: { provinceId, modules: ['insurance', 'rewards'] },
+    /** @param {string} tenantId @param {string} id */
+    async readIssuance(tenantId, id) {
+      const caller = getContext();
+      if (
+        caller.authType !== 'SERVICE' ||
+        caller.callerService !== 'economic-service' ||
+        !caller.roles.includes('SYSTEM') ||
+        caller.organizationId !== organizationId ||
+        tenantId !== organizationId ||
+        id !== issuanceId
+      )
+        return null;
+      confirmations++;
+      return { ...evidence };
+    },
+  };
+  const rule = {
+    organizationId,
+    ruleId: 'test-restore-rule',
+    source: 'FIXTURE',
+    status: 'ACTIVE',
+    kind: evidence.kind,
+    validFrom: evidence.issuedAt,
+    validTo: null,
+    points: 50,
+    periodType: 'MONTH',
+    periodCap: 100,
+  };
+  const usage = {
+    organizationId,
+    beneficiaryUserId,
+    ruleId: rule.ruleId,
+    periodKey: '2026-03',
+    usedPoints: rule.periodCap - points,
+  };
+  const store = new IssuancePostingFixtureStore(owner, () => ({ rule, usage }));
+  const original = new IssuancePostingSimulation(store);
+  const award = await original.deliverIssuance(delivery, asOf);
+  if (
+    !confirmations ||
+    !isDeepStrictEqual(award, { status: 'SIMULATED', addedPoints: points, frozenPoints: points })
+  )
+    throw new Error();
+  evidence = insuranceIssuanceEvidenceSchema.parse({ ...evidence, status: 'REVOKED', revokedAt });
+  const beforeRevocation = confirmations;
+  const revocation = await original.deliverRevocation(delivery, asOf);
+  if (
+    confirmations === beforeRevocation ||
+    !isDeepStrictEqual(revocation, { status: 'SIMULATED', addedPoints: -points })
+  )
+    throw new Error();
+  const checkpoint = original.checkpointTenant(scope, provinceId);
+  const offset = { issuanceId, ruleId: rule.ruleId, revokedAt, points: -points };
+  if (
+    !checkpoint ||
+    checkpoint.awards.length !== 1 ||
+    checkpoint.retained.length ||
+    !isDeepStrictEqual(checkpoint.awards[0].evidence.original, {
+      ...key,
+      issuedAt: evidence.issuedAt,
+      kind: evidence.kind,
+      source: rule.source,
+      ruleId: rule.ruleId,
+      frozenPoints: points,
+    }) ||
+    !isDeepStrictEqual(checkpoint.awards[0].evidence.offsets, [
+      { organizationId, beneficiaryUserId, ...offset },
+    ])
+  )
+    throw new Error();
+
+  /**
+   * @param {string} record
+   * @param {import('../packages/nest-common/dist/index.js').RequestContext} foreign
+   */
+  const verify = async (record, foreign) => {
+    const foreignId = foreign.organizationId;
+    if (!foreignId || foreignId === organizationId) throw new Error();
+    /** @param {unknown} snapshot */
+    const restore = (snapshot, tenant = scope) =>
+      IssuancePostingFixtureStore.restore(owner, tenant, snapshot, asOf);
+    /** @type {unknown} */
+    const saved = JSON.parse(record);
+    const restored = restore(saved);
+    if (!restored) throw new Error();
+    const simulation = new IssuancePostingSimulation(restored);
+    const beneficiary = /** @type {const} */ ({
+      correlationId,
+      requestId,
+      startedAt,
+      organizationId,
+      organizationIds: [organizationId],
+      authType: 'USER',
+      platformUserId: true,
+      userId: beneficiaryUserId,
+      roles: ['DRIVER'],
+    });
+    const expected = {
+      originalPoints: String(points),
+      compensationPoints: String(-points),
+      remainingPoints: '0',
+    };
+    const read = () => simulation.myStatement(issuanceId);
+    const checkBalance = () => {
+      const balance = simulation.reversal(key)?.balance(key);
+      const summary = simulation.summary({ organizationId, beneficiaryUserId });
+      if (
+        !isDeepStrictEqual(simulation.checkpointTenant(scope, provinceId), checkpoint) ||
+        !isDeepStrictEqual(balance, { netPoints: 0, offsets: [offset] }) ||
+        !isDeepStrictEqual(summary, {
+          originalPoints: BigInt(points),
+          compensationPoints: -BigInt(points),
+          remainingPoints: 0n,
+        }) ||
+        !isDeepStrictEqual(runWithContext(beneficiary, read), expected) ||
+        runWithContext({ ...beneficiary, userId: 'USR-TEST-OTHER' }, read) !== null ||
+        runWithContext(
+          { ...beneficiary, organizationId: foreignId, organizationIds: [foreignId] },
+          read,
+        ) !== null
+      )
+        throw new Error();
+    };
+
+    checkBalance();
+    const damaged = structuredClone(checkpoint);
+    damaged.awards[0].evidence.offsets[0].points = -points - 1;
+    const mixed = structuredClone(checkpoint);
+    mixed.awards[0].evidence.offsets[0].organizationId = foreignId;
+    if (
+      restore(damaged) !== null ||
+      restore(mixed) !== null ||
+      runWithContext(foreign, () => restore(saved)) !== null ||
+      runWithContext(foreign, () => restore(saved, { organizationId: foreignId })) !== null ||
+      !isDeepStrictEqual(
+        await runWithContext(foreign, () => simulation.deliverRevocation(delivery, asOf)),
+        { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' },
+      )
+    )
+      throw new Error();
+    const beforeReplay = confirmations;
+    const replay = await simulation.deliverRevocation(delivery, asOf);
+    if (
+      confirmations === beforeReplay ||
+      !isDeepStrictEqual(replay, { status: 'REPLAY', addedPoints: 0 })
+    )
+      throw new Error();
+    checkBalance();
+  };
+  return { record: JSON.stringify(checkpoint), verify };
+}
+
+/**
  * Separate, opt-in storage drill. Build economic-service first, then run
  * NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1 node scripts/province-restore-drill.mjs
  * All records and reversal evidence are synthetic. Only counts leave the drill.
@@ -976,7 +1160,9 @@ export async function restoreRewardJournalDrill() {
           purchases: await runWithContext(context, () =>
             compensatedPurchase(organizationId, points),
           ),
-          issuances: `issuance/${organizationId}/صدور`,
+          issuances: await runWithContext(context, () =>
+            compensatedIssuance(organizationId, index === 0 ? 13 : 17),
+          ),
         };
       }),
     );
@@ -989,7 +1175,7 @@ export async function restoreRewardJournalDrill() {
             !store.create(organizationId, completed) ||
             !store.savePostings(organizationId, completed, {
               purchases: { expected: null, record: purchases.record },
-              issuances: { expected: null, record: issuances },
+              issuances: { expected: null, record: issuances.record },
             }) ||
             !store.remove(organizationId, completed) ||
             (pending !== null && !store.create(organizationId, pending))
@@ -1004,10 +1190,11 @@ export async function restoreRewardJournalDrill() {
       for (const { context, organizationId, pending, purchases, issuances } of records) {
         await runWithContext(context, async () => {
           const saved = reopened.readPurchases(organizationId);
+          const savedIssuance = reopened.readIssuances(organizationId);
           if (
             reopened.read(organizationId) !== pending ||
             saved !== purchases.record ||
-            reopened.readIssuances(organizationId) !== issuances
+            savedIssuance !== issuances.record
           )
             throw new Error();
           // Even with the exact pending revision, a different tenant cannot
@@ -1025,6 +1212,7 @@ export async function restoreRewardJournalDrill() {
             )
               throw new Error();
             await purchases.verify(saved, other.context);
+            await issuances.verify(savedIssuance, other.context);
           }
           counts.tenants++;
           if (pending !== null) counts.pendingDeliveries++;
