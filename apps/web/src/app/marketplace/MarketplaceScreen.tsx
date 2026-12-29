@@ -25,8 +25,11 @@ import {
   type ReadResult,
 } from '@/server/marketplace';
 import { contextHref, type InContext } from '@/lib/page-context';
+import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
-import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
+import { offerLeaders, validOfferSnapshot, type OfferLeaders } from './offer-snapshot';
+import { catalogueChoice } from './[productId]/offer-sort-choice';
+import { CatalogueOfferButton } from './CatalogueOfferButton';
 
 export type CatalogueSelection = ProductSearchQuery & { readonly quantity?: string };
 export type CataloguePage = CatalogueSelection & Pick<ProductSearchRequest, 'cursor'>;
@@ -53,6 +56,7 @@ export const MAX_CATALOGUE_CATEGORY = 100;
 
 export interface MarketplaceScreenProps {
   readonly buyerOrganizationId: string | null;
+  readonly choiceBinding?: Binding;
   readonly result:
     | ReadResult<ProductPage>
     | { readonly kind: 'INVALID_QUANTITY' | 'INVALID_FILTERS' | 'INVALID_CURSOR' };
@@ -160,10 +164,11 @@ function Filters({
   );
 }
 
-type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId'>;
+type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId' | 'choiceBinding'>;
 
 // A missing or invalid snapshot (undefined) is distinct from a known lack of eligible offers (null).
-type Terms = { minimum: bigint; shortest: number; splitTerms: boolean } | null | undefined;
+type Terms =
+  { minimum: bigint; shortest: number; splitTerms: OfferLeaders | null } | null | undefined;
 
 function offerTerms(
   { id, kind, offers }: Product,
@@ -172,31 +177,13 @@ function offerTerms(
 ): Terms {
   if (!offers.length || !validOfferSnapshot(id, offers)) return undefined;
 
-  let cheapest: { price: bigint; leadTimeDays: number } | undefined;
-  let shortest: number | undefined;
-  for (const offer of offers) {
-    if (
-      kind !== 'GOOD' ||
-      offer.supplierQualification !== 'QUALIFIED' ||
-      !buyerOrganizationId ||
-      offer.supplierOrganizationId === buyerOrganizationId ||
-      !hasPermittedQuantity(offer) ||
-      (quantity !== undefined &&
-        (quantity < offer.minimumQuantity || quantity > maximumQuantity(offer)))
-    )
-      continue;
-    const price = BigInt(offer.unitPriceMinor);
-    if (
-      !cheapest ||
-      price < cheapest.price ||
-      (price === cheapest.price && offer.leadTimeDays < cheapest.leadTimeDays)
-    ) {
-      cheapest = { price, leadTimeDays: offer.leadTimeDays };
-    }
-    if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
-  }
-  if (!cheapest || shortest === undefined) return null;
-  return { minimum: cheapest.price, shortest, splitTerms: cheapest.leadTimeDays > shortest };
+  const leaders = kind === 'GOOD' ? offerLeaders(offers, buyerOrganizationId, quantity) : null;
+  if (!leaders) return null;
+  return {
+    minimum: BigInt(leaders.cheapest.unitPriceMinor),
+    shortest: leaders.fastest.leadTimeDays,
+    splitTerms: leaders.cheapest.id === leaders.fastest.id ? null : leaders,
+  };
 }
 
 function OfferSummary({ terms }: { terms: Terms }): ReactElement {
@@ -234,10 +221,57 @@ function comparisonHref(productId: string, query: CatalogueQuery): string {
   });
 }
 
+function OfferChoices({
+  product,
+  query,
+  leaders,
+  binding,
+}: {
+  product: Product;
+  query: CatalogueQuery;
+  leaders: OfferLeaders;
+  binding: Binding;
+}): ReactElement {
+  return (
+    <form
+      method="get"
+      action={`/marketplace/${encodeURIComponent(product.id)}`}
+      rel="noreferrer"
+      aria-label={`انتخاب پیشنهاد برای ${product.name}`}
+      dir="rtl"
+      className="mt-2 flex flex-wrap gap-2"
+    >
+      <ContextField context={query.context} />
+      {Object.entries({ ...catalogueParams(query), cursor: query.cursor }).map(([name, value]) =>
+        value === undefined ? null : <input key={name} type="hidden" name={name} value={value} />,
+      )}
+      {(['cheapest', 'fastest'] as const).map((pick) => {
+        const offer = leaders[pick];
+        return (
+          <CatalogueOfferButton
+            key={pick}
+            pick={pick}
+            choice={catalogueChoice(binding, query, product.unit, pick, offer)}
+          >
+            <span>
+              {pick === 'cheapest' ? 'انتخاب ارزان‌ترین پیشنهاد' : 'انتخاب سریع‌ترین پیشنهاد'}
+              <span className="block font-normal">
+                هر واحد {formatMoney(BigInt(offer.unitPriceMinor))}، تحویل در{' '}
+                {toPersianDigits(String(offer.leadTimeDays))} روز
+              </span>
+            </span>
+          </CatalogueOfferButton>
+        );
+      })}
+    </form>
+  );
+}
+
 function ProductRows({
   page,
   query,
   buyerOrganizationId,
+  choiceBinding,
 }: Buyer & { page: ProductPage; query: CatalogueQuery }): ReactElement {
   const quantity = query.quantity === undefined ? undefined : Number(query.quantity);
   const rows = page.items.map((product) => ({
@@ -316,9 +350,19 @@ function ProductRows({
                     <Identifier>{product.id}</Identifier>
                   </div>
                   {terms?.splitTerms ? (
-                    <p dir="rtl" className="mt-1 text-start text-sm text-content-muted">
-                      کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.
-                    </p>
+                    <>
+                      <p dir="rtl" className="mt-1 text-start text-sm text-content-muted">
+                        کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.
+                      </p>
+                      {choiceBinding && (
+                        <OfferChoices
+                          product={product}
+                          query={query}
+                          leaders={terms.splitTerms}
+                          binding={choiceBinding}
+                        />
+                      )}
+                    </>
                   ) : null}
                 </td>
                 <td className="p-3 text-content-muted">{product.category}</td>
@@ -342,6 +386,7 @@ export function MarketplaceScreen({
   retryContext,
   demoMode,
   buyerOrganizationId,
+  choiceBinding,
 }: MarketplaceScreenProps): ReactElement {
   const filtered = Boolean(query.q || query.category);
   const limit = query.limit ?? PRODUCT_SEARCH_LIMITS[0];
@@ -484,6 +529,7 @@ export function MarketplaceScreen({
               page={result.data}
               query={query}
               buyerOrganizationId={buyerOrganizationId}
+              choiceBinding={demoMode === 'SIMULATED' ? choiceBinding : undefined}
             />
           </>
         ) : null}

@@ -51,6 +51,45 @@ export function hasPermittedQuantity(offer: Offer): boolean {
   );
 }
 
+export interface OfferLeaders {
+  readonly cheapest: Offer;
+  readonly fastest: Offer;
+}
+
+// Break ties on the other term first so an offer winning both needs no choice.
+function ranksFirst(offer: Offer, current: Offer | undefined, by: keyof OfferLeaders): boolean {
+  if (!current) return true;
+  const price = BigInt(offer.unitPriceMinor) - BigInt(current.unitPriceMinor);
+  const days = offer.leadTimeDays - current.leadTimeDays;
+  const difference = by === 'cheapest' ? price || days : days || price;
+  return difference ? difference < 0 : offer.id < current.id;
+}
+
+/** Rank a validated snapshot independently of the order in which the rows arrived. */
+export function offerLeaders(
+  offers: readonly Offer[],
+  buyerOrganizationId: string | null,
+  quantity: number | undefined,
+): OfferLeaders | null {
+  if (!buyerOrganizationId) return null;
+  let cheapest: Offer | undefined;
+  let fastest: Offer | undefined;
+  for (const offer of offers) {
+    if (
+      offer.supplierQualification !== 'QUALIFIED' ||
+      offer.supplierOrganizationId === buyerOrganizationId ||
+      !hasPermittedQuantity(offer) ||
+      (quantity !== undefined &&
+        (quantity < offer.minimumQuantity || quantity > maximumQuantity(offer)))
+    )
+      continue;
+
+    if (ranksFirst(offer, cheapest, 'cheapest')) cheapest = offer;
+    if (ranksFirst(offer, fastest, 'fastest')) fastest = offer;
+  }
+  return cheapest && fastest ? { cheapest, fastest } : null;
+}
+
 /** A duplicate id could pair the first row's price with the last row's signed version. */
 export function validOfferSnapshot(productId: string, offers: readonly Offer[]): boolean {
   const ids = new Set<string>();

@@ -51,10 +51,12 @@ import {
 import {
   hasPermittedQuantity,
   minimumAmountIssue,
+  offerLeaders,
   offerRowId,
   validOfferSnapshot,
 } from '../offer-snapshot';
 import { catalogueParams, type CataloguePage } from '../MarketplaceScreen';
+import { catalogueChoice, type CataloguePick } from './offer-sort-choice';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -94,6 +96,7 @@ export interface OffersScreenProps {
   readonly sellerPreview?: typeof SELLER_PREVIEW & { readonly focus?: string };
   readonly sort?: CataloguePage['sort'];
   readonly catalogue?: CataloguePage;
+  readonly pick?: CataloguePick | null;
   /** The pilot only offers order placement on a confirmed simulated provider. */
   readonly demoMode: DemoMode;
   /**
@@ -382,6 +385,7 @@ export function OffersScreen({
   sellerPreview,
   sort,
   catalogue = {},
+  pick,
   ordering,
   demoMode,
 }: OffersScreenProps): React.JSX.Element {
@@ -489,6 +493,26 @@ export function OffersScreen({
             confirmedForOrder(offer, standing.state),
         )
       : [];
+  // Recheck the requested rank against the independently confirmed directory.
+  // The client must also match this exact version and supplier to the one it saw.
+  const leaders =
+    pick && ordering
+      ? offerLeaders(
+          orderable.map(({ offer }) => offer),
+          ordering.organizationId,
+          quantity === undefined ? undefined : Number(quantity),
+        )
+      : null;
+  const expectedChoice =
+    pick && leaders && ordering && product.kind === 'OK'
+      ? catalogueChoice(
+          ordering.binding,
+          { ...catalogue, context },
+          product.data.unit,
+          pick,
+          leaders[pick],
+        )
+      : null;
   // Only the offer sort and edited quantity may change on this GET.
   const sortScope =
     ordering && orderable.length && product.kind === 'OK'
@@ -517,7 +541,11 @@ export function OffersScreen({
         : 'مقایسهٔ پیشنهادها';
 
   return (
-    <OfferSelection scope={sortScope} sort={sort}>
+    <OfferSelection
+      scope={sortScope}
+      sort={sort}
+      catalogue={pick === undefined ? undefined : { expectedChoice, quantity }}
+    >
       <PageHeader
         className="wrap-anywhere"
         title={<IsolatedText>{title}</IsolatedText>}
@@ -586,6 +614,15 @@ export function OffersScreen({
             preservedQuantity={orderable.length === 0 ? quantity : undefined}
           />
           {orderable.length > 0 && <ComparisonQuantity />}
+          {pick !== undefined &&
+            ordering &&
+            demoMode === 'SIMULATED' &&
+            offers.kind === 'OK' &&
+            orderable.length === 0 && (
+              <Alert tone="warning">
+                پیشنهاد انتخاب‌شده دیگر برای سفارش در دسترس نیست. پیشنهادها را دوباره بررسی کنید.
+              </Alert>
+            )}
 
           {unknownStanding && (
             <Alert
