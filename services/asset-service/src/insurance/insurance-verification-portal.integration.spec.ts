@@ -17,6 +17,7 @@ import { fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
+import type { InsuranceCoverage } from './ownership';
 import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
 
 const session = portalSession('ORG-DEH-0001');
@@ -85,7 +86,7 @@ describe('portal policy verification through the asset service', () => {
   let renewalProvider: FixtureNewSaleProvider;
   let app: INestApplication;
   let generation: number;
-  let policies: (typeof selected)[];
+  let policies: (Omit<typeof selected, 'coverage'> & { coverage: InsuranceCoverage })[];
   let attempts: ReturnType<typeof attemptDelegate>;
 
   beforeEach(async () => {
@@ -176,7 +177,7 @@ describe('portal policy verification through the asset service', () => {
     await app?.close();
   });
 
-  async function historySelection(): Promise<z.infer<typeof target>> {
+  async function historySelections(): Promise<[z.infer<typeof target>, z.infer<typeof target>]> {
     const history = await portal.fetchInsurancePolicies(session, assetId);
     expectNotDisclosed([reads, history], ['private outage', selected.documentId]);
     expect(reads).toMatchObject([
@@ -192,8 +193,12 @@ describe('portal policy verification through the asset service', () => {
         verificationRefresh: { policyId: id, assetId, csrfToken: session.csrfToken },
       })),
     });
-    return z.object({ data: z.tuple([candidate, candidate]) }).parse(history).data[0]
-      .verificationRefresh;
+    const [first, second] = z.object({ data: z.tuple([candidate, candidate]) }).parse(history).data;
+    return [first.verificationRefresh, second.verificationRefresh];
+  }
+
+  async function historySelection(): Promise<z.infer<typeof target>> {
+    return (await historySelections())[0];
   }
 
   it('recovers only the signed policy after an unavailable lookup and a list reorder', async () => {
@@ -252,6 +257,73 @@ describe('portal policy verification through the asset service', () => {
       ],
     });
   });
+
+  it.each([
+    ['removal', 'verification', undefined],
+    ['coverage change', 'issuance', { coverage: 'COMPREHENSIVE' }],
+    ['later start', 'verification', { validFrom: new Date(selected.validFrom.getTime() + 1) }],
+    ['earlier end', 'issuance', { validTo: new Date(selected.validTo.getTime() - 1) }],
+    ['cancellation', 'verification', { status: 'CANCELLED' }],
+    ['generation change', 'issuance', { ownershipGeneration: owner.ownershipGeneration + 1 }],
+  ] as const)(
+    'keeps only the unchanged sibling’s evidence after %s during delayed %s',
+    async (_change, delayed, amendment) => {
+      const selections = await historySelections();
+      jest.setSystemTime(new Date(window.validFrom));
+      const changePolicy = async (): Promise<void> => {
+        await Promise.resolve();
+        policies = amendment ? [sibling, { ...selected, ...amendment }] : [sibling];
+      };
+      verification.lookup.mockImplementation(async (scope) => {
+        if (scope.id === sibling.id)
+          return {
+            ...scope,
+            ...window,
+            policyNumber: sibling.policyNumber,
+            insurerName: sibling.insurerName,
+          };
+        const evidence = fixtureVerification.lookup(scope);
+        if (delayed === 'verification') await changePolicy();
+        return evidence;
+      });
+      issuance.lookupPolicy.mockImplementation(async ({ policyId }) => {
+        if (policyId === sibling.id) return proof(policyId, 'RENEWAL', window.validFrom);
+        const evidence = proof(policyId, 'NEW_SALE');
+        if (delayed === 'issuance') await changePolicy();
+        return evidence;
+      });
+
+      const refreshed = await portal.refreshPolicyVerifications(session, assetId, selections);
+      const siblingMatch = { ...match, scope: 'IDENTITY_AND_PERIOD' };
+      expect(refreshed).toStrictEqual([
+        { policyId: sibling.id, verification: siblingMatch, issuance: 'REVOKED' },
+      ]);
+      const response = reads.at(-1);
+      expect(response).toMatchObject({
+        status: 200,
+        cache: 'private, no-store',
+        body: [
+          {
+            id: selected.id,
+            renewalEligible: false,
+            premiumMinor: selected.premiumMinor.toString(),
+          },
+          {
+            id: sibling.id,
+            verification: siblingMatch,
+            issuance: { policyId: sibling.id, status: 'REVOKED' },
+          },
+        ],
+      });
+      expect(response).not.toHaveProperty('body.0.verification');
+      expect(response).not.toHaveProperty('body.0.issuance');
+      expectNotDisclosed(
+        [reads, refreshed],
+        ['private-issuance', 'USR-BUYER', selected.documentId],
+      );
+      expect(attempts.createMany).not.toHaveBeenCalled();
+    },
+  );
 
   it('withholds delayed evidence after a transfer and return to the same tenant', async () => {
     const selection = await historySelection();
@@ -535,6 +607,24 @@ describe('portal policy verification through the asset service', () => {
       await expect(refresh()).resolves.toStrictEqual([
         { policyId: selected.id, verification: match, issuance: 'REVOKED' },
       ]);
+      issuance.lookupPolicy.mockImplementation(async ({ policyId }) => {
+        if (policyId !== selected.id) return null;
+        await Promise.resolve();
+        policies = policies.filter(({ id }) => id !== selected.id);
+        return linked;
+      });
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, renewalId, policyLookup),
+      ).resolves.toMatchObject({
+        kind: 'POLICIES',
+        policies: [
+          {
+            policyNumber: sibling.policyNumber,
+            issuance: 'UNAVAILABLE',
+            verificationRefresh: { policyId: sibling.id },
+          },
+        ],
+      });
       expectNotDisclosed([reads, result], ['private-issuance', 'USR-BUYER', selected.documentId]);
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
     },
