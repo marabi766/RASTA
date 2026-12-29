@@ -1,8 +1,9 @@
 'use client';
 
-import { useActionState, useEffect, useState, type ReactElement } from 'react';
+import { startTransition, useActionState, useEffect, useState, type ReactElement } from 'react';
 
 import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime } from '@/lib/format';
 import { QUANTITY_FIELD } from '@/lib/inventory-commands';
 import { formatQuantity } from '@/lib/inventory-fields';
 import { Alert, Button, Field, Identifier, controlClassName } from '@/ui';
@@ -15,6 +16,16 @@ import {
   type ReservationResult,
 } from './reservation-form-state';
 
+export interface ReservationPanelForms extends ReservationForms {
+  activeChoices: readonly {
+    stockItemId: string;
+    productId: string;
+    reservedQuantity: number;
+    token: string;
+  }[];
+}
+
+type Result = Awaited<ReturnType<typeof submitStockReservation>>;
 type Confirmed = Extract<ReservationResult, { kind: 'CONFIRMED' }>;
 type Unconfirmed = Extract<ReservationResult, { kind: 'UNCONFIRMED' }>;
 type Pending = {
@@ -27,7 +38,7 @@ type Pending = {
 type PanelState =
   | Pending
   | {
-      result: Exclude<ReservationResult, Unconfirmed>;
+      result: Exclude<Result, Unconfirmed>;
       retry?: never;
       lastId?: string;
       reconciled?: boolean;
@@ -63,13 +74,17 @@ async function send(
   csrfToken: string,
   lookup: string,
   previous: PanelState,
-  request: FormData | 'check' | 'retry',
+  request: FormData | 'check' | 'retry' | 'change-item',
 ): Promise<PanelState> {
   if (request === 'check')
     return previous?.retry ? reconcile(previous, csrfToken, lookup) : previous;
   if (previous?.retry && request !== 'retry') return previous;
+  if (request === 'change-item') return null;
   const packet = request === 'retry' ? previous?.retry : request;
   if (!packet) return previous;
+  // A second submit while the fieldset is disabled has no successful
+  // controls. Do not let that empty dispatch replace the first receipt.
+  if (packet.keys().next().done) return previous;
   const action = packet.get(RESERVATION_ACTION_FIELD);
   let target = previous?.retry ? previous.target : undefined;
   if (!previous?.retry && (action === 'issue' || action === 'release')) {
@@ -80,7 +95,7 @@ async function send(
     target = { id, stockItemId, quantity, expected: action === 'issue' ? 'CONSUMED' : 'RELEASED' };
   }
   const result = await submitStockReservation(packet).catch((): ReservationResult =>
-    action === 'lookup'
+    action === 'lookup' || action === 'list' || action === 'select'
       ? { kind: 'REFUSED', message: 'بررسی رزرو ممکن نشد. دوباره تلاش کنید.' }
       : { kind: 'UNCONFIRMED' },
   );
@@ -93,7 +108,7 @@ async function send(
 
 const STATUS = {
   ACTIVE:
-    'رزرو فعال است. شناسهٔ رزرو را برای پیگیری نگه دارید. خروج، کل تعداد رزروشده را از انبار کم می‌کند. آزادسازی آن را به موجودی آزاد برمی‌گرداند.',
+    'رزرو فعال است. خروج، کل تعداد رزروشده را از انبار کم می‌کند. آزادسازی آن را به موجودی آزاد برمی‌گرداند.',
   CONSUMED: 'خروج کالای رزروشده ثبت شده است.',
   RELEASED: 'رزرو آزاد شده است.',
   EXPIRED: 'رزرو منقضی شده است.',
@@ -148,12 +163,112 @@ function Retry({
   );
 }
 
+function ActiveReservations({
+  csrf,
+  choices,
+  page,
+  onChange,
+  submit,
+}: {
+  csrf: ReactElement;
+  choices: ReservationPanelForms['activeChoices'];
+  page: Extract<Result, { kind: 'ACTIVE_PAGE' }> | null;
+  onChange: () => void;
+  submit: (request: FormData) => void;
+}): ReactElement {
+  const [stockItemId, setStockItemId] = useState('');
+  const choice = choices.find((item) => item.stockItemId === stockItemId);
+  return (
+    <>
+      <form action={submit} className="flex flex-wrap items-end gap-3">
+        {csrf}
+        <input type="hidden" name={RESERVATION_ACTION_FIELD} value="list" />
+        <Field label="کالای دارای رزرو" className="min-w-0 flex-auto" required>
+          {(control) => (
+            <select
+              {...control}
+              name={REPLAY_FIELD}
+              required
+              value={choice?.token ?? ''}
+              onChange={({ currentTarget }) => {
+                const next = choices.find((item) => item.token === currentTarget.value);
+                setStockItemId(next?.stockItemId ?? '');
+                onChange();
+              }}
+              className={controlClassName}
+            >
+              <option value="">کالا را برگزینید</option>
+              {choices.map((item) => (
+                <option key={item.stockItemId} value={item.token}>
+                  {item.productId} — رزروشده {formatQuantity(item.reservedQuantity)}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+        <Button type="submit" tone="secondary">
+          نمایش رزروهای فعال
+        </Button>
+      </form>
+      {page && choice?.stockItemId === page.stockItemId ? (
+        <div className="flex flex-col items-start gap-2 wrap-anywhere">
+          <p role="status">
+            کالای <Identifier>{choice.productId}</Identifier>، ردیف موجودی{' '}
+            <Identifier>{page.stockItemId}</Identifier> —{' '}
+            {page.items.length ? 'رزروهای فعال این صفحه' : 'رزرو فعالی در این صفحه پیدا نشد.'}
+          </p>
+          <ul className="w-full divide-y divide-border">
+            {page.items.map((item) => (
+              <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <div id={`reservation-${item.id}`} className="min-w-0">
+                  <p>
+                    شناسهٔ رزرو <Identifier>{item.id}</Identifier>، تعداد{' '}
+                    {formatQuantity(item.quantity)}
+                  </p>
+                  <p className="text-content-muted">
+                    ثبت {formatJalaliDateTime(item.createdAt)}،{' '}
+                    {item.expiresAt
+                      ? `انقضا ${formatJalaliDateTime(item.expiresAt)}`
+                      : 'بدون انقضا'}
+                  </p>
+                </div>
+                <form action={submit}>
+                  {csrf}
+                  <input type="hidden" name={RESERVATION_ACTION_FIELD} value="select" />
+                  <input type="hidden" name={REPLAY_FIELD} value={item.token} />
+                  <Button
+                    type="submit"
+                    tone="secondary"
+                    aria-describedby={`reservation-${item.id}`}
+                  >
+                    بررسی این رزرو
+                  </Button>
+                </form>
+              </li>
+            ))}
+          </ul>
+          {page.next ? (
+            <form action={submit}>
+              {csrf}
+              <input type="hidden" name={RESERVATION_ACTION_FIELD} value="list" />
+              <input type="hidden" name={REPLAY_FIELD} value={page.next} />
+              <Button type="submit" tone="secondary">
+                صفحهٔ بعدی رزروها
+              </Button>
+            </form>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function ReservationPanel({
   csrfToken,
   forms,
 }: {
   csrfToken: string;
-  forms: ReservationForms;
+  forms: ReservationPanelForms;
 }): ReactElement {
   const [state, submit, pending] = useActionState(send.bind(null, csrfToken, forms.lookup), null);
   const result = state?.result;
@@ -173,6 +288,18 @@ export function ReservationPanel({
         <Retry state={state} submit={submit} />
       ) : (
         <>
+          {forms.activeChoices.length ? (
+            <ActiveReservations
+              csrf={csrf}
+              choices={forms.activeChoices}
+              page={result?.kind === 'ACTIVE_PAGE' ? result : null}
+              onChange={() => {
+                if (row?.ends || result?.kind === 'ACTIVE_PAGE')
+                  startTransition(() => submit('change-item'));
+              }}
+              submit={submit}
+            />
+          ) : null}
           {row ? (
             <div className="flex flex-col gap-2 wrap-anywhere" aria-live="polite">
               <p>

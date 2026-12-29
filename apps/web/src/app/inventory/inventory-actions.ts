@@ -29,7 +29,11 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import { mintFlash } from '@/server/flash';
 import { pageHref } from '@/server/page-context';
-import { verifyInventoryStamp, type VerifiedInventoryStamp } from '@/server/inventory-replay';
+import {
+  inventoryReplayWindowSeconds,
+  verifyInventoryStamp,
+  type VerifiedInventoryStamp,
+} from '@/server/inventory-replay';
 import {
   inventoryCallerOf,
   inventoryRequestOf,
@@ -38,6 +42,7 @@ import {
   type InventoryWriteResult,
 } from '@/server/inventory-commands';
 import {
+  fetchActiveReservations,
   fetchReservation,
   issueReservation,
   mintReservationSubmission,
@@ -46,7 +51,7 @@ import {
   type StockReservation,
 } from '@/server/inventory-reservations';
 import type { WebSession } from '@/server/session';
-import { verifyPayload } from '@/server/signed-payload';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 
 import { afterRetry, type InventoryFormState } from './inventory-form-state';
@@ -280,6 +285,26 @@ const reservationTarget = z.object({
     })
     .optional(),
 });
+// verifyPayload checks the exact shape. A list cursor cannot authorize a
+// selection, a free-form lookup or a stock command.
+const itemTarget = reservationTarget.pick({ warehouseId: true }).extend({
+  stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
+});
+const listTarget = itemTarget.extend({ cursor: z.string().min(1).optional() });
+const selectionTarget = itemTarget.extend({
+  id: z.string().min(1),
+  quantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
+  createdAt: z.string().min(1),
+  expiresAt: z.string().min(1).nullable(),
+});
+type ActiveReservationPage = {
+  kind: 'ACTIVE_PAGE';
+  stockItemId: string;
+  items: (Pick<StockReservation, 'id' | 'quantity' | 'createdAt' | 'expiresAt'> & {
+    token: string;
+  })[];
+  next: string | null;
+};
 const invalidReservationForm = {
   kind: 'REFUSED',
   message: 'دسترسی یا فرم رزرو معتبر نیست. صفحه را تازه کنید.',
@@ -336,9 +361,60 @@ function reservationView(
   };
 }
 
+async function activeReservations(
+  session: WebSession,
+  token: string,
+): Promise<ActiveReservationPage | typeof invalidReservationForm | typeof unavailableReservation> {
+  const target = verifyPayload(session, RESERVATION_TARGET, token, listTarget);
+  if (!target) return invalidReservationForm;
+  const { warehouseId, stockItemId, cursor } = target;
+  const page = await fetchActiveReservations(session, stockItemId, cursor);
+  if (page.kind !== 'OK' || page.data.items.some((row) => row.warehouseId !== warehouseId))
+    return unavailableReservation;
+
+  const { items, nextCursor } = page.data;
+  const ttl = inventoryReplayWindowSeconds();
+  const scope = { warehouseId, stockItemId };
+  return {
+    kind: 'ACTIVE_PAGE',
+    stockItemId,
+    items: items.map(({ id, quantity, createdAt, expiresAt }) => {
+      const summary = { id, quantity, createdAt, expiresAt };
+      return {
+        ...summary,
+        token: signPayload(session, RESERVATION_TARGET, { ...scope, ...summary }, ttl),
+      };
+    }),
+    next: nextCursor
+      ? signPayload(session, RESERVATION_TARGET, { ...scope, cursor: nextCursor }, ttl)
+      : null,
+  };
+}
+
+// Re-read the selected hold before offering commands. The list may have
+// changed or expired while the operator was paging through it.
+async function selectReservation(session: WebSession, token: string): Promise<ReservationResult> {
+  const target = verifyPayload(session, RESERVATION_TARGET, token, selectionTarget);
+  if (!target) return invalidReservationForm;
+  const row = await fetchReservation(session, target.id);
+  if (
+    row.kind !== 'OK' ||
+    row.data.warehouseId !== target.warehouseId ||
+    row.data.stockItemId !== target.stockItemId ||
+    row.data.quantity !== target.quantity ||
+    row.data.createdAt !== target.createdAt ||
+    row.data.expiresAt !== target.expiresAt
+  )
+    return unavailableReservation;
+  const view = reservationView(session, row.data);
+  return view.kind === 'CONFIRMED' && view.ends ? view : unavailableReservation;
+}
+
 /** End commands take the adapter's signed hold and version only. The service
  * checks expiry under lock and can replay a committed operation after expiry. */
-export async function submitStockReservation(form: FormData): Promise<ReservationResult> {
+export async function submitStockReservation(
+  form: FormData,
+): Promise<ReservationResult | ActiveReservationPage> {
   const session = await currentSession();
   if (
     !session ||
@@ -355,6 +431,8 @@ export async function submitStockReservation(form: FormData): Promise<Reservatio
   if (action === 'lookup') allowed.push(RESERVATION_ID_FIELD);
   if (!token || Array.from(form.keys()).some((field) => !allowed.includes(field)))
     return invalidReservationForm;
+  if (action === 'list') return activeReservations(session, token);
+  if (action === 'select') return selectReservation(session, token);
   if (action === 'issue' || action === 'release') {
     const end = action === 'issue' ? issueReservation : releaseReservation;
     const result = await end(session, token);
