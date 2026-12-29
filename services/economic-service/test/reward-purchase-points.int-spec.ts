@@ -485,12 +485,12 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
 
   function withEvidence(
     change: Seed,
-    check: (fixture: ReturnType<typeof preview>) => Promise<void>,
+    check: (fixture: ReturnType<typeof preview>, tx: Prisma.TransactionClient) => Promise<void>,
   ): Promise<void> {
     return asActor({ organizationId: buyer }, () =>
       db.$transaction(async (tx) => {
         await seed(tx, change);
-        await check(preview(tx));
+        await check(preview(tx), tx);
       }),
     );
   }
@@ -521,6 +521,63 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
       });
     },
   );
+
+  it.each<Seed>([
+    {},
+    { status: 'REVERSED', reversal: 'APPLIED' },
+    { status: 'PARTIALLY_REVERSED', reversal: 'APPLIED' },
+    { reversal: 'APPLIED' },
+    { reversal: 'OPEN' },
+    { journalReversalOwner: buyer },
+    { linkedTransaction: transactionId, journal: { transactionId }, journalReversalOwner: buyer },
+  ])('refuses a second posting even when only it passes the evidence checks %#', async (change) => {
+    const prior = { transaction: id('TXN'), settlement: id('STL'), ...change };
+    await withEvidence(prior, async ({ reader, decide, snapshot }, tx) => {
+      // The order owner and event both identify this second, fully posted settlement.
+      await insertEvidence(tx, {});
+      await expect(reader.settlement(buyer, orderId)).resolves.toBeNull();
+      await expect(decide()).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(snapshot).not.toHaveBeenCalled();
+    });
+  });
+
+  it('counts links only for the buyer and order on each replay', async () => {
+    await withEvidence({}, async ({ decide, snapshot }, tx) => {
+      const unrelated: Seed[] = [
+        {
+          transactionOwner: foreign,
+          settlementOwner: foreign,
+          payer: foreign,
+          journal: { organizationId: foreign },
+          status: 'REVERSED',
+        },
+        { transactionOwner: foreign },
+        { settlementOwner: foreign },
+        { reference: id('ORD') },
+        { sourceType: 'OTHER' },
+      ];
+      for (const other of unrelated) {
+        await insertEvidence(tx, { transaction: id('TXN'), settlement: id('STL'), ...other });
+      }
+      await expect(decide()).resolves.toMatchObject({
+        eligible: true,
+        candidates: [{ ruleId: 'rule', points: 15, periodKey: 'ALL' }],
+      });
+      await insertEvidence(tx, {
+        transaction: id('TXN'),
+        settlement: id('STL'),
+        status: 'REVERSED',
+      });
+      await expect(decide()).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(snapshot).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it.each<Seed>([
     ...invalidPostings,
