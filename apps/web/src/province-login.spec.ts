@@ -139,7 +139,7 @@ describe('post-login orders access', () => {
 describe('post-login returns search', () => {
   const ctx = contextTagFor(secret, organizationId);
   const orderId = 'ORD_01J0000000000000000000000D';
-  const filters = `status=REQUESTED&orderId=${orderId}&cursor=RET_NEXT-2`;
+  const filters = `status=REQUESTED&orderId=${orderId}&cursor=RET_01J0000000000000000000000D`;
   const target = `/returns?role=SUPPLIER&${filters}&ctx=${ctx}`;
 
   it.each(['GET', 'HEAD'])('keeps the parts gate ahead of %s login', async (method) => {
@@ -218,6 +218,8 @@ describe('post-login returns search', () => {
     `ctx=${ctx}&orderId=${orderId}&role=PLATFORM`,
     `ctx=${ctx}&orderId=${orderId}&status=REQUESTED&status=REQUESTED`,
     `ctx=${ctx}&orderId=${orderId}&status=CONFIRMED`,
+    `ctx=${ctx}&orderId=${orderId}&cursor=RET_NEXT-2`,
+    `ctx=${ctx}&orderId=${orderId}&cursor=ORD_01J0000000000000000000000D`,
     `ctx=${ctx}&orderId=${orderId}&cursor=next&cursor=next`,
     `ctx=${ctx}&orderId=${orderId}&cursor=next%26note%3Domit`,
     `ctx=${ctx}&orderId=${orderId}&cursor=${'x'.repeat(513)}`,

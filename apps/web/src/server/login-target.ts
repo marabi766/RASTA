@@ -3,7 +3,7 @@ import { cursorPaginationSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { RETURN_LIST_SIDES, RETURN_STATUSES } from '@/lib/return-fields';
-import { RETURN_ORDER_ID_PATTERN } from './returns';
+import { RETURN_ID_PATTERN, RETURN_ORDER_ID_PATTERN } from './returns';
 
 export const RETURNS_PATH = '/returns';
 export const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
@@ -14,7 +14,8 @@ const returnsSearch = z.object({
   role: z.enum(RETURN_LIST_SIDES).optional(),
   status: z.enum(RETURN_STATUSES).optional(),
   orderId: z.string().trim().regex(RETURN_ORDER_ID_PATTERN).optional(),
-  cursor: LIST_CURSOR.optional(),
+  // Match the returns page. Generic order cursors cannot resume this queue.
+  cursor: z.string().trim().regex(RETURN_ID_PATTERN).optional(),
 });
 
 /** Only the page can verify the tag against the organization selected at login. */
