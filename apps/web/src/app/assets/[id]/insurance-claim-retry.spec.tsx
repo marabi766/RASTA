@@ -1,6 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
+import { FILE_FIELD } from '@/lib/asset-document-fields';
+import { uploadDocument } from '@/server/asset-documents';
 import {
+  claimDocumentReturn,
   claimFormKey,
   claimHistoryAnchor,
   recordClaimFormValues,
@@ -22,6 +25,9 @@ import { pageContext } from '@/server/page-context';
 import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
 import { submitClaimReview } from './claim-review-actions';
+import { submitAttachDocument } from './document-actions';
+import { IDLE_DOCUMENT_FORM } from './document-form-state';
+import { CLAIM_RETURN_FIELD } from './insurance-form-fields';
 import { submitClaimRecord } from './record-actions';
 import { IDLE_RECORD_FORM } from './record-form-state';
 import { DossierScreen } from './DossierScreen';
@@ -34,6 +40,10 @@ jest.mock('next/navigation', () => ({
   }),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/asset-documents', () => ({
+  ...jest.requireActual<typeof import('@/server/asset-documents')>('@/server/asset-documents'),
+  uploadDocument: jest.fn(),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
@@ -712,6 +722,247 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     );
     return Object.fromEntries(target.searchParams);
   }
+
+  describe('returning from dossier document registration', () => {
+    const focused = { ctx: pageContext(manager), claimFocus: focus };
+    const registered = {
+      id: 'ADR_01J00000000000000000000001',
+      documentId: 'DOC_01J00000000000000000000002',
+      kind: 'OTHER',
+      title: 'تصویر صورت‌جلسه',
+      issuedAt: null,
+      expiresAt: null,
+    };
+    const updated = { dossier: [doc, registered], evidence: [] };
+    const linked = { ...attachment, documentId: registered.documentId };
+
+    function registrationForm(): FormData {
+      fireEvent.click(screen.getByText('پیوست مدرک…'));
+      const form = screen.getByRole<HTMLFormElement>('form', { name: 'پیوست مدرک' });
+      const data = new FormData(form);
+      data.set('kind', registered.kind);
+      data.set('title', registered.title);
+      data.set(FILE_FIELD, new File(['%PDF-1.7'], 'scan.pdf', { type: 'application/pdf' }));
+      return data;
+    }
+
+    async function register(form: FormData): Promise<URL> {
+      const previousWrites = sent.mock.calls.length;
+      jest.mocked(uploadDocument).mockResolvedValueOnce({
+        kind: 'REGISTERED',
+        documentId: registered.documentId,
+        fingerprint: { sizeBytes: 8, sha256: 'a'.repeat(64) },
+      });
+      sent.mockResolvedValueOnce({ data: registered, correlationId: 'registered' });
+      await expect(submitAttachDocument(assetId, IDLE_DOCUMENT_FORM, form)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent).toHaveBeenCalledTimes(previousWrites + 1);
+      expect(sent.mock.calls[previousWrites]?.[0]).toMatchObject({
+        method: 'POST',
+        path: `/v1/assets/${assetId}/documents`,
+        credential: { accessToken: manager.accessToken, organizationId },
+        idempotencyKey: form.get('submission'),
+        body: { documentId: registered.documentId, kind: registered.kind, title: registered.title },
+      });
+      const url = jest.mocked(redirect).mock.calls.at(-1)?.[0];
+      if (!url) throw new Error('Missing registration redirect');
+      const target = new URL(url, 'http://portal.test');
+      expect(target.pathname).toBe('/assets/' + assetId);
+      expect(target.searchParams.get('ctx')).toBe(focused.ctx);
+      expect(decodeURIComponent(url)).not.toMatch(/CLM-TWO|INS-OLD|DOC_|ADR_|صورت‌جلسه|scan\.pdf/);
+      return target;
+    }
+
+    it('preselects the new document, then requires an explicit attachment and reuses its key after a lost response', async () => {
+      const view = render(await dossier(focused));
+      expect(link('ثبت مدرک تازه در پروندهٔ دارایی').hash).toBe('#documents');
+      const registration = registrationForm();
+      expect(registration.get(CLAIM_RETURN_FIELD)).toBeTruthy();
+      const target = await register(registration);
+      expect(target.hash).toBe('#' + focus);
+      expect(target.searchParams.get('claimFocus')).toBe(focus);
+      expect(target.searchParams.has('claimRetry')).toBe(false);
+      answer(200, [selected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const form = screen.getByRole<HTMLFormElement>('form', { name: attachTitle });
+      expect(form).toBeVisible();
+      expect(within(form).getByRole('combobox')).toHaveDisplayValue(registered.title);
+      const data = new FormData(form);
+      expect(data.get('selection')).toBe(target.searchParams.get('claimDocument'));
+      expect(data.get('submission')).not.toBe(registration.get('submission'));
+      expect(sent).toHaveBeenCalledTimes(1);
+
+      sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      const held = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, data);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED', submissionId: data.get('submission') });
+      expect(redirect).toHaveBeenCalledTimes(1);
+      data.set('claimIntent', 'retry');
+      sent.mockResolvedValueOnce({ data: linked, correlationId: 'retried' });
+      await expect(submitClaimRecord(assetId, focus, held, data)).rejects.toThrow('test redirect');
+      expect(sent).toHaveBeenCalledTimes(3);
+      const request = sent.mock.calls[1]?.[0];
+      expect(request).toMatchObject({
+        method: 'POST',
+        path: claimsPath + '/' + selected.id + '/documents',
+        credential: { accessToken: manager.accessToken, organizationId },
+        idempotencyKey: data.get('submission'),
+      });
+      expect(request?.body).toEqual({ documentId: registered.documentId });
+      expect(sent.mock.calls[2]?.[0]).toEqual(request);
+      const refreshed = refresh();
+      expect(refreshed.claimDocument).toBeUndefined();
+      answer(200, [selected], [policy], 200, { ...updated, evidence: [linked] });
+      view.rerender(await dossier(refreshed));
+      expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeVisible();
+      const next = selectFirstOption(attachTitle);
+      expect(within(next).queryByRole('option', { name: registered.title })).toBeNull();
+      expect(within(next).getByRole('combobox')).toHaveDisplayValue(doc.title);
+    });
+
+    it('replaces a previously invalid choice on return from registration', async () => {
+      const view = render(await dossier(focused));
+      fireEvent.click(screen.getByText(attachTitle + '…'));
+      const form = screen.getByRole('form', { name: attachTitle });
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name: attachTitle }));
+      });
+      expect(within(form).getByRole('combobox')).toHaveAttribute('aria-invalid', 'true');
+      expect(sent).not.toHaveBeenCalled();
+      const target = await register(registrationForm());
+      answer(200, [selected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const choice = within(screen.getByRole('form', { name: attachTitle })).getByRole('combobox');
+      expect(choice).toHaveDisplayValue(registered.title);
+      expect(choice).not.toHaveAttribute('aria-invalid');
+    });
+
+    it('keeps an unconfirmed attachment locked to its original document across registration', async () => {
+      const view = render(await dossier(focused));
+      const form = selectFirstOption(attachTitle);
+      const original = new FormData(form);
+      sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name: attachTitle }));
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+      const target = await register(registrationForm());
+      answer(200, [selected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const held = screen.getByRole<HTMLFormElement>('form', { name: attachTitle });
+      expect(within(held).queryByRole('combobox')).toBeNull();
+      const retry = new FormData(held);
+      expect(retry.get('claimIntent')).toBe('retry');
+      expect(retry.get('submission')).toBe(original.get('submission'));
+      expect(retry.get('selection')).toBe(original.get('selection'));
+      expect(retry.get('selection')).not.toBe(target.searchParams.get('claimDocument'));
+      expect(sent).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['removed', [doc], 'NOT_FOUND'],
+      ['another tenant', [doc, { ...registered, organizationId: 'ORG_2' }], 'INVALID'],
+      ['another asset', [doc, { ...registered, assetId: 'AST-FOREIGN' }], 'INVALID'],
+    ] as const)('rejects a stale preselection before writing (%s)', async (_, documents, kind) => {
+      const view = render(await dossier(focused));
+      const target = await register(registrationForm());
+      answer(200, [selected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const form = new FormData(screen.getByRole<HTMLFormElement>('form', { name: attachTitle }));
+      answer(200, [selected], [policy], 200, { dossier: documents, evidence: [] });
+      expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, form)).toMatchObject({
+        kind,
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(redirect).toHaveBeenCalledTimes(1);
+    });
+
+    it('offers the first registration from an empty dossier and drops a removed selection on return', async () => {
+      answer(200, [selected], [policy], 200, { dossier: [], evidence: [] });
+      const view = render(await dossier(focused));
+      expect(screen.queryByText(attachTitle + '…')).toBeNull();
+      const target = await register(registrationForm());
+      expect(target.hash).toBe('#' + focus);
+      answer(200, [selected], [policy], 200, {
+        ...updated,
+        evidence: [{ ...removedReplay, documentId: registered.documentId }],
+      });
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      fireEvent.click(screen.getByText(attachTitle + '…'));
+      const form = screen.getByRole('form', { name: attachTitle });
+      expect(within(form).getByRole('combobox')).toHaveValue('');
+      expect(within(form).queryByRole('option', { name: registered.title })).toBeNull();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('only offers a return from registration for a readable claim that accepts evidence', async () => {
+      const view = render(await dossier({ ...focused, claimFocus: [focus, focus] }));
+      function expectOrdinaryRegistration(): void {
+        expect(screen.getByText('پیوست مدرک…')).toBeVisible();
+        expect(view.container.querySelector(`input[name="${CLAIM_RETURN_FIELD}"]`)).toBeNull();
+        expect(screen.queryByText('ثبت مدرک تازه در پروندهٔ دارایی')).toBeNull();
+      }
+      expectOrdinaryRegistration();
+      const elsewhere = claimHistoryAnchor(manager, 'AST-FOREIGN', selected.id);
+      view.rerender(await dossier({ ...focused, claimFocus: elsewhere }));
+      expectOrdinaryRegistration();
+      answer(200, [selected], [policy], 200, { ...files, detail: { organizationId: 'ORG_2' } });
+      view.rerender(await dossier(focused));
+      expectOrdinaryRegistration();
+      const closed = { ...selected, status: 'APPROVED' };
+      answer(200, [closed], [policy], 200, { ...files, detail: closed });
+      view.rerender(await dossier(focused));
+      expectOrdinaryRegistration();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('binds the return to the same login, role, organization and asset', async () => {
+      render(await dossier(focused));
+      const token = registrationForm().get(CLAIM_RETURN_FIELD);
+      const foreign = {
+        ...manager,
+        organizationId: 'ORG_2',
+        accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+      };
+      for (const identity of [foreign, session, { ...manager, csrfToken: 'rotated' }]) {
+        expect(
+          claimDocumentReturn(identity, assetId, token, registered.documentId),
+        ).toBeUndefined();
+      }
+      expect(
+        claimDocumentReturn(manager, 'AST-FOREIGN', token, registered.documentId),
+      ).toBeUndefined();
+    });
+
+    it('does not open the form for a raw or ambiguous document choice', async () => {
+      const view = render(await dossier(focused));
+      const target = await register(registrationForm());
+      const choice = String(target.searchParams.get('claimDocument'));
+      answer(200, [selected], [policy], 200, updated);
+      for (const claimDocument of [registered.documentId, [choice, choice]]) {
+        view.rerender(await dossier({ ...focused, claimDocument }));
+        const trigger = screen.getByText(attachTitle + '…');
+        expect(trigger.closest('details')).not.toHaveAttribute('open');
+        expect(trigger.closest('details')?.querySelector('select')).toHaveValue('');
+      }
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['tampered', 'duplicated'])(
+      'drops a %s return token without changing registration',
+      async (mode) => {
+        render(await dossier(focused));
+        const form = registrationForm();
+        const token = String(form.get(CLAIM_RETURN_FIELD));
+        if (mode === 'tampered') form.set(CLAIM_RETURN_FIELD, token + 'x');
+        else form.append(CLAIM_RETURN_FIELD, token);
+        const target = await register(form);
+        expect(target.hash).toBe('');
+        expect(target.searchParams.has('claimFocus')).toBe(false);
+        expect(target.searchParams.has('claimDocument')).toBe(false);
+      },
+    );
+  });
 
   describe('review of an existing claim', () => {
     const focused = { ctx: pageContext(manager), claimFocus: focus };

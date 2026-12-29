@@ -11,6 +11,7 @@ import {
   claimFormKey,
   claimPolicyOptions,
   sealClaimBaseline,
+  sealClaimDocumentReturn,
   type ClaimOption,
   fetchInspections,
   fetchInsuranceClaims,
@@ -331,6 +332,11 @@ export default async function AssetDossierPage({
         assetId={id}
         claimAnchor={claimAnchor}
         options={options}
+        initialSelection={
+          claimAnchor
+            ? options.find(({ value }) => value === query.claimDocument)?.value
+            : undefined
+        }
         csrfToken={session.csrfToken}
         submissionId={submissionId}
         baseline={sealClaimBaseline(session, { assetId: id, claimAnchor, submissionId })}
@@ -405,7 +411,19 @@ export default async function AssetDossierPage({
               focusedClaim?.attachmentOptions
                 ? {
                     anchor: focusedClaim.anchor,
-                    form: claimForm(focusedClaim.anchor, focusedClaim.attachmentOptions),
+                    form: (
+                      <>
+                        {claimForm(focusedClaim.anchor, focusedClaim.attachmentOptions)}
+                        {documentForm && (
+                          <a
+                            className="text-sm font-medium underline underline-offset-4"
+                            href="#documents"
+                          >
+                            ثبت مدرک تازه در پروندهٔ دارایی
+                          </a>
+                        )}
+                      </>
+                    ),
                   }
                 : undefined
             }
@@ -456,6 +474,11 @@ export default async function AssetDossierPage({
               documentForm ? (
                 <AttachDocumentForm
                   insuranceEnabled={insuranceEnabled}
+                  claimReturn={
+                    focusedClaim?.attachmentOptions
+                      ? sealClaimDocumentReturn(session, id, focusedClaim.anchor)
+                      : undefined
+                  }
                   assetId={id}
                   csrfToken={session.csrfToken}
                   submissionId={mintSubmissionId(session)}

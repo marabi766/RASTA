@@ -667,6 +667,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
 interface ClaimFormProps extends RecordIdentity {
   claimAnchor: string | null;
   options: readonly ClaimOption[];
+  initialSelection?: string | undefined;
 }
 
 export function RecordClaimForm({
@@ -692,12 +693,22 @@ export function RecordClaimForm({
   );
 }
 
-function ClaimFields({ claimAnchor, options, ...identity }: ClaimFormProps): ReactNode {
-  const [state, action, pending] = useActionState<
+function ClaimFields({
+  claimAnchor,
+  options,
+  initialSelection,
+  ...identity
+}: ClaimFormProps): ReactNode {
+  const [response, action, pending] = useActionState<
     Awaited<ReturnType<typeof submitClaimRecord>>,
     FormData
   >(submitClaimRecord.bind(null, identity.assetId, claimAnchor), IDLE_RECORD_FORM);
 
+  // A return to this same page can replace an invalid choice. Keep the action
+  // mounted so an unconfirmed request can only retry its original document.
+  const [submittedFrom, setSubmittedFrom] = useState(initialSelection);
+  const state =
+    response.kind === 'INVALID' && submittedFrom !== initialSelection ? IDLE_RECORD_FORM : response;
   const filing = claimAnchor === null;
   const title = filing ? 'ثبت درخواست خسارت' : 'افزودن مدرک به پروندهٔ خسارت';
   const retry = state.kind === 'UNCONFIRMED';
@@ -714,8 +725,14 @@ function ClaimFields({ claimAnchor, options, ...identity }: ClaimFormProps): Rea
   if (retry && (!state.submissionId || !values)) return banner;
 
   return (
-    <Disclosure summary={title + '…'} open={state.kind !== 'IDLE'}>
-      <form action={action} aria-label={title} className="flex flex-col gap-4" dir="rtl">
+    <Disclosure summary={title + '…'} open={state.kind !== 'IDLE' || !!initialSelection}>
+      <form
+        action={action}
+        onSubmit={() => setSubmittedFrom(initialSelection)}
+        aria-label={title}
+        className="flex flex-col gap-4"
+        dir="rtl"
+      >
         <Hidden
           csrfToken={identity.csrfToken}
           baseline={values?.baseline ?? identity.baseline}
@@ -749,10 +766,11 @@ function ClaimFields({ claimAnchor, options, ...identity }: ClaimFormProps): Rea
             >
               {(control) => (
                 <select
+                  key={initialSelection ?? ''}
                   {...control}
                   name="selection"
                   className={controlClassName}
-                  defaultValue={values?.selection ?? ''}
+                  defaultValue={values?.selection ?? initialSelection ?? ''}
                 >
                   <option value="">انتخاب کنید</option>
                   {options.map(({ value, label }) => (
