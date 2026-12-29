@@ -94,7 +94,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     RECONCILIATION_CHECK,
-    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each intent names a wallet in the same organization and currency. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Check DONE tasks for a resolution, actor and completion time. Each approved resolution must reference a DONE task. Never patch restored rows or regenerate fingerprints from them.',
+    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each intent names a wallet in the same organization and currency. Check the linked ledger account and the wallet’s ledger, pending and available balances against the snapshot. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Check DONE tasks for a resolution, actor and completion time. Each approved resolution must reference a DONE task. Never patch restored rows or regenerate fingerprints from them.',
   ],
   [
     INSURANCE_CHECK,
@@ -471,6 +471,8 @@ CROSS JOIN LATERAL (
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
+// Pin each referenced wallet once in the intent digest. Its account binding
+// and exact minor-unit balances never leave the database as separate fields.
 // Automatic closure needs no operator proposal. Only an approved proposal
 // requires its linked task to be DONE (ADR-064).
 /** @param {{purchaseRewards?: boolean, returnRefunds?: boolean}} [options] @returns {string} */
@@ -482,8 +484,18 @@ SET bytea_output = 'hex';
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.wallet w
+       JOIN public.ledger_account a ON a.organization_id = w.organization_id
+         AND a.id = w.ledger_account_id AND a.currency = w.currency
+         AND a.purpose = 'WALLET' AND a.account_type = 'LIABILITY'
        WHERE w.organization_id = t.organization_id AND w.id = t.wallet_id AND w.currency = t.currency
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text || (
+       SELECT jsonb_agg(jsonb_build_array(w.id, w.ledger_account_id, w.ledger_balance_minor::text,
+         w.pending_balance_minor::text, w.available_balance_minor::text) ORDER BY w.id COLLATE "C")::text
+       FROM public.wallet w
+       WHERE w.organization_id = tenant AND w.id IN (
+         SELECT p.wallet_id FROM public.payment_intent p WHERE p.organization_id = tenant
+       )
+     ), 'UTF8')), 'hex') END
      FROM public.payment_intent t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.payment_intent p
