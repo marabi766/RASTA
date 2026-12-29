@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { RastaError } from '@rasta/nest-common';
+import { Counter, registry } from '@rasta/observability';
 import { z } from 'zod';
 import {
   insuranceOfferSchema,
@@ -42,35 +43,76 @@ const responseSchema = z.strictObject({
   offer: insuranceOfferSchema,
 });
 
+const deadlineReached = Symbol('quote deadline');
+type QuoteOutcome =
+  | { reason: 'available'; offer: z.infer<typeof insuranceOfferSchema> }
+  | { reason: 'timeout' | 'rejected' | 'malformed' | 'window_mismatch' };
+
+function registerQuoteOutcomes(): Counter<'slot' | 'reason'> | undefined {
+  try {
+    return new Counter({
+      name: 'rasta_asset_insurance_quote_outcomes_total',
+      help: 'Insurance quote replies by comparison slot and outcome',
+      labelNames: ['slot', 'reason'] as const,
+      registers: [registry],
+    });
+  } catch {
+    // A registry failure must not block comparisons.
+    return undefined;
+  }
+}
+
+const quoteOutcomes = registerQuoteOutcomes();
+
+function observeOutcome(slot: Sample, reason: QuoteOutcome['reason']): void {
+  try {
+    quoteOutcomes?.inc({ slot, reason });
+  } catch {
+    // Each slot stays independent even if the counter fails.
+  }
+}
+
+function clientOffer(slot: Sample, outcome: QuoteOutcome): InsuranceComparison['offers'][Sample] {
+  observeOutcome(slot, outcome.reason);
+  return outcome.reason === 'available' ? outcome.offer : { status: 'UNAVAILABLE' };
+}
+
 async function readOffer(
   provider: InsuranceProvider,
   window: Readonly<InsuranceWindow>,
   timeoutMs: number,
-): Promise<InsuranceComparison['offers']['sampleA']> {
+): Promise<QuoteOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiresAt = performance.now() + timeoutMs;
+  let reply: unknown;
   try {
-    const expiresAt = performance.now() + timeoutMs;
-    const deadline = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    const deadline = new Promise<typeof deadlineReached>((resolve) => {
+      timer = setTimeout(() => resolve(deadlineReached), timeoutMs);
     });
-    const reply = await Promise.race([provider.quote(window), deadline]);
-    // Timer dispatch can lag behind a provider's promise on a busy event loop.
-    if (performance.now() >= expiresAt) return { status: 'UNAVAILABLE' };
-    const { data } = responseSchema.safeParse(reply);
-    if (
-      data &&
-      data.window.coverage === window.coverage &&
-      data.window.validFrom === window.validFrom &&
-      data.window.validTo === window.validTo
-    ) {
-      return data.offer;
-    }
+    reply = await Promise.race([provider.quote(window), deadline]);
   } catch {
-    // A provider exception can contain confidential material. Never forward it.
+    // Never forward the provider exception, even to internal telemetry.
+    return { reason: performance.now() >= expiresAt ? 'timeout' : 'rejected' };
   } finally {
     clearTimeout(timer);
   }
-  return { status: 'UNAVAILABLE' };
+  // Timer dispatch can lag behind a provider's promise on a busy event loop.
+  if (reply === deadlineReached || performance.now() >= expiresAt) return { reason: 'timeout' };
+  try {
+    const { data } = responseSchema.safeParse(reply);
+    if (!data) return { reason: 'malformed' };
+    if (
+      data.window.coverage !== window.coverage ||
+      data.window.validFrom !== window.validFrom ||
+      data.window.validTo !== window.validTo
+    ) {
+      return { reason: 'window_mismatch' };
+    }
+    return { reason: 'available', offer: data.offer };
+  } catch {
+    // Accessing an untrusted reply can itself throw during validation.
+    return { reason: 'malformed' };
+  }
 }
 
 type Providers = Readonly<Record<Sample, LocalQuoteAdapter>>;
@@ -137,6 +179,13 @@ export class InsuranceQuoteComparison {
       readOffer(this.providers.sampleA, window, this.timeoutMs),
       readOffer(this.providers.sampleB, window, this.timeoutMs),
     ]);
-    return { source: this.source, window, offers: { sampleA, sampleB } };
+    return {
+      source: this.source,
+      window,
+      offers: {
+        sampleA: clientOffer('sampleA', sampleA),
+        sampleB: clientOffer('sampleB', sampleB),
+      },
+    };
   }
 }
