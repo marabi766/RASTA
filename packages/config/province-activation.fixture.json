@@ -15,6 +15,10 @@
     "provinceId": "test-only-organization-setting",
     "modules": ["parts"]
   },
+  "partsWithInsurance": {
+    "provinceId": "test-only-organization-setting",
+    "modules": ["insurance", "parts"]
+  },
   "partsWithRewards": {
     "provinceId": "test-only-organization-setting",
     "modules": ["parts", "rewards"]
