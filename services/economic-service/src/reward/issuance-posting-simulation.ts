@@ -185,6 +185,10 @@ type CompensatedIssuance = PersonalIssuanceBreakdown & {
 export type PersonalIssuanceCompensationReceipt = CompensatedIssuance & {
   readonly receiptRef: string;
 };
+export interface PersonalIssuanceCompensationReceiptItem {
+  readonly issuanceId: string;
+  readonly receipt: PersonalIssuanceCompensationReceipt | null;
+}
 type RevokedIssuanceOutcome = CompensatedIssuance | PersonalIssuanceRevocation;
 export type PersonalIssuanceOutcome =
   | (PersonalIssuanceBreakdown & { readonly status: typeof issuanceAwardStatus.posted })
