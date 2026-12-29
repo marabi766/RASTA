@@ -115,6 +115,17 @@ function setup() {
   };
 }
 
+async function reviewedSale(insurance: ReturnType<typeof setup>['insurance']) {
+  const { saleBindings } = await runWithContext(actor, () =>
+    insurance.compareQuotes(overlappingSale.assetId, undefined, undefined, true),
+  );
+  if (!saleBindings) throw new Error('Missing fixture sale bindings');
+  return {
+    ...overlappingSale,
+    selection: { ...overlappingSale.selection, adapterBinding: saleBindings.sampleA },
+  };
+}
+
 describe('fixture renewal issuance', () => {
   beforeEach(() => {
     jest.useFakeTimers({ now });
@@ -238,10 +249,22 @@ describe('fixture renewal issuance', () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it('rejects an unbound new sale after transfer before reserving the key', async () => {
+    const { insurance, provider, store, simulate } = setup();
+    const sale = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const claim = jest.spyOn(store, 'claim');
+    await expect(runWithContext(actor, () => sale.issue(overlappingSale))).rejects.toMatchObject({
+      status: 422,
+    });
+    expect(claim).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
   it('separates the renewal key from the new-sale key', async () => {
     const { issue, insurance, provider, store } = setup();
     const sale = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
-    const first = await runWithContext(actor, () => sale.issue(overlappingSale));
+    const input = await reviewedSale(insurance);
+    const first = await runWithContext(actor, () => sale.issue(input));
     expect(first.status).toBe('SIMULATED');
     const renewal = await issue();
     expect(renewal.status).toBe('SIMULATED');
@@ -249,15 +272,16 @@ describe('fixture renewal issuance', () => {
   });
 
   const simulations = [
-    ['new sale', NewSaleIssuanceAdapter, overlappingSale],
-    ['renewal', RenewalIssuanceAdapter, command],
+    ['new sale', NewSaleIssuanceAdapter, reviewedSale],
+    ['renewal', RenewalIssuanceAdapter, () => command],
   ] as const;
 
   it.each(simulations)(
     'recovers a malformed %s reply only on bound lookup across concurrent retries',
-    async (_, Adapter, input) => {
+    async (_, Adapter, review) => {
       const { insurance, provider, store, dispatch, simulate, lookup, acknowledgements, record } =
         setup();
+      const input = await review(insurance);
       const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
       const first = new Adapter(insurance, provider, timeoutMs, store);
       const cold = new Adapter(insurance, provider, timeoutMs, store);
@@ -290,9 +314,10 @@ describe('fixture renewal issuance', () => {
 
   it.each(simulations)(
     'rejects late %s replies even when the timer has not run',
-    async (_, Adapter, input) => {
+    async (_, Adapter, review) => {
       const { insurance, provider, store, dispatch, simulate, lookup, acknowledgements, record } =
         setup();
+      const input = await review(insurance);
       const adapter = new Adapter(insurance, provider, timeoutMs, store);
       const issue = () => runWithContext(actor, () => adapter.issue(input));
       const status = () => runWithContext(actor, () => adapter.status(input));
