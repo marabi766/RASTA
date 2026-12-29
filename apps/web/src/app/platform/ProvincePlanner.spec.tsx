@@ -931,6 +931,7 @@ it('adds an RFQ directly when the draft already satisfies it and undoes only tha
 describe('staging changes from a verified comparison', () => {
   const originLabel = 'انتخاب نمایهٔ مبدأ طرح';
   const previewRemoval = /^پیش‌نمایش حذف «/;
+  const previewExtraRemovals = 'پیش‌نمایش حذف یکجای ماژول‌های اضافی';
   const removeDemands = 'پیش‌نمایش حذف «تجمیع تقاضاها» از پیش‌نویس';
   const removeParts = 'پیش‌نمایش حذف «سفارش مستقیم قطعات» از پیش‌نویس';
   const confirmAll = 'افزودن همهٔ موارد جاافتاده به پیش‌نویس';
@@ -1113,6 +1114,198 @@ describe('staging changes from a verified comparison', () => {
     return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
   }
 
+  async function reviewRemovals(contents = raw): Promise<HTMLElement> {
+    pick(file(contents));
+    await screen.findByLabelText(originLabel);
+    const live = within(staleDraft());
+    expect(live.queryByRole('button', { name: previewExtraRemovals })).toBeNull();
+    chooseOrigin(original);
+    fireEvent.click(await live.findByRole('button', { name: previewExtraRemovals }));
+    return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+  }
+
+  it('previews grouped demands and inventory together, then cancels or confirms the dependent RFQ removal locally', async () => {
+    const { container } = boot(['parts', 'procurement', 'inventory']);
+    toggle('بیمه');
+    toggle('استعلام محرمانهٔ قیمت');
+    const before = download();
+    const checked = checkedModules();
+    await expectLocalOnly(async () => {
+      const impact = await reviewRemovals();
+      const review = within(impact);
+      expect(impact).toHaveFocus();
+      expect(impact).toHaveTextContent('تنظیمات فعال استان تغییر نمی‌کند');
+      expect(
+        review.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling,
+      ).toHaveTextContent('تجمیع تقاضاها، مدیریت موجودی انبار');
+      expect(review.getByRole('listitem')).toHaveTextContent('استعلام محرمانهٔ قیمت');
+      expect(
+        review.getByText('ماژول‌هایی که در پیش‌نویس می‌مانند').nextElementSibling,
+      ).toHaveTextContent('سفارش مستقیم قطعات، بیمه');
+      expect(
+        review.getByText('سرویس‌هایی که دیگر لازم نیستند').nextElementSibling,
+      ).toHaveTextContent('تدارکات، انبار');
+      expect(checkedModules()).toEqual(checked);
+      expect(getPlan()).toBeNull();
+      expectReadOnlyFile();
+      expect(await axe(container)).toHaveNoViolations();
+      fireEvent.click(review.getByRole('button', { name: 'انصراف' }));
+      expect(staleDraft()).toHaveFocus();
+      expect(download()).toBe(before);
+      expect(undoRemoval()).toBeNull();
+      const live = within(staleDraft());
+      expect(live.getAllByRole('button', { name: previewRemoval })).toHaveLength(2);
+      fireEvent.click(live.getByRole('button', { name: previewExtraRemovals }));
+      fireEvent.click(confirmRemoval());
+      expect(JSON.parse(download())).toEqual({
+        ...JSON.parse(before),
+        modules: ['insurance', 'parts'],
+      });
+      expect(live.queryByRole('button', { name: previewExtraRemovals })).toBeNull();
+      expect(container.innerHTML).not.toContain(plan.source);
+      expect(container.innerHTML).not.toContain(provinceId);
+      restoreRemoval();
+      expect(download()).toBe(before);
+      expect(checkedModules()).toEqual(checked);
+      expect(undoRemoval()).toBeNull();
+    });
+  });
+
+  it('protects the current RFQ prerequisite and counts a draft dependent of both extras only once', async () => {
+    boot(['parts', 'procurement', 'rfq', 'inventory']);
+    toggle('حمل مرجوعی قطعات');
+    const before = download();
+    const impact = within(await reviewRemovals(incomplete));
+    expect(
+      impact.getByText('ماژول‌های اضافی برای حذف از پیش‌نویس').nextElementSibling,
+    ).toHaveTextContent('سفارش مستقیم قطعات، مدیریت موجودی انبار');
+    expect(impact.getByRole('listitem')).toHaveTextContent('حمل مرجوعی قطعات');
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download()).modules).toEqual(['procurement', 'rfq']);
+    restoreRemoval();
+    expect(download()).toBe(before);
+  });
+
+  it('blocks an empty result, cancels on draft edits and keeps missing parts separate from removal', async () => {
+    boot(['procurement', 'inventory']);
+    const impact = await reviewRemovals();
+    expect(impact).toHaveTextContent('با این حذف، پیش‌نویس خالی می‌شود');
+    expect(confirmRemoval()).toBeDisabled();
+    fireEvent.click(confirmRemoval());
+    expect(getPlan()).toBeNull();
+    toggle('بیمه');
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expect(screen.getByRole('button', { name: previewAll })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: previewExtraRemovals }));
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download()).modules).toEqual(['insurance']);
+    expect(screen.getByRole('button', { name: previewAll })).toBeEnabled();
+  });
+
+  it('requires a matching origin for bulk removal and drops confirmation when the file is discarded', async () => {
+    boot(['parts', 'procurement', 'inventory']);
+    toggle('بیمه');
+    const before = download();
+    pick(file(raw));
+    await screen.findByLabelText(originLabel);
+    const live = within(staleDraft());
+    chooseOrigin(JSON.stringify({ provinceId: 'other-test-province', modules: ['insurance'] }));
+    expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
+    expect(live.queryByRole('button', { name: previewExtraRemovals })).toBeNull();
+    expect(download()).toBe(before);
+    chooseOrigin(original);
+    fireEvent.click(await live.findByRole('button', { name: previewExtraRemovals }));
+    expect(confirmRemoval()).toBeEnabled();
+    fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expectNoStaleNavigation();
+    expect(download()).toBe(before);
+  });
+
+  it.each(['organization', 'province', 'modules'])(
+    'invalidates a combined removal when the %s changes',
+    async (boundary) => {
+      const scope = 'organization:ORG-TEST-A';
+      const modules: ProvinceModule[] = ['parts', 'procurement', 'inventory'];
+      jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
+      const { rerender } = render(<ProvinceConfiguration key={scope} />);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      toggle('استعلام محرمانهٔ قیمت');
+      await reviewRemovals();
+      const confirm = confirmRemoval();
+      expect(confirm).toBeEnabled();
+      jest.mocked(provinceProfile).mockReturnValue(
+        parseProvinceProfile({
+          provinceId: boundary === 'province' ? 'other-test-province' : provinceId,
+          modules: boundary === 'modules' ? [...modules, 'insurance'] : modules,
+        }),
+      );
+      rerender(
+        <ProvinceConfiguration
+          key={boundary === 'organization' ? 'organization:ORG-TEST-B' : scope}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      expect(confirm).not.toBeInTheDocument();
+      expectNoStaleNavigation();
+      expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+      expect(screen.queryByRole('button', { name: previewExtraRemovals })).toBeNull();
+      expect(checkedModules()).toEqual([
+        'سفارش مستقیم قطعات',
+        'تجمیع تقاضاها',
+        'مدیریت موجودی انبار',
+        ...(boundary === 'modules' ? ['بیمه'] : []),
+      ]);
+      expect(undoRemoval()).toBeNull();
+      expect(getPlan()).toBeNull();
+    },
+  );
+
+  it('discards a transitive removal preview on a catalog change even if the active IDs stay identical', async () => {
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, ['inventory', 'parts', 'procurement']]))
+      .digest('hex');
+    const planner = (requires: ProvinceModule[]) => (
+      <ProvincePlanner
+        source={source}
+        options={[
+          { id: 'parts', label: 'قطعات', selected: true, requires: [], services: [] },
+          { id: 'procurement', label: 'تقاضا', selected: true, requires: [], services: [] },
+          { id: 'inventory', label: 'انبار', selected: true, requires: [], services: [] },
+          { id: 'rfq', label: 'میانی', selected: false, requires, services: [] },
+          {
+            id: 'return-shipments',
+            label: 'وابسته',
+            selected: false,
+            requires: ['rfq'],
+            services: [],
+          },
+          { id: 'insurance', label: 'بیمه', selected: false, requires: [], services: [] },
+        ]}
+      >
+        وضعیت فعلی
+      </ProvincePlanner>
+    );
+    const { rerender } = render(planner(['procurement']));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    toggle('میانی');
+    toggle('وابسته');
+    const before = download();
+    const impact = within(await reviewRemovals());
+    expect(impact.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      'میانی',
+      'وابسته',
+    ]);
+    expect(confirmRemoval()).toBeEnabled();
+    rerender(planner(['parts']));
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expect(download()).toBe(before);
+    rerender(planner(['procurement']));
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expect(screen.getByRole('button', { name: previewExtraRemovals })).toBeEnabled();
+    expect(undoRemoval()).toBeNull();
+  });
+
   it('cancels a removal-only comparison, refreshes the RFQ impact and re-exports a valid local draft', async () => {
     const { container } = boot(['parts', 'procurement']);
     toggle('مدیریت موجودی انبار');
@@ -1126,6 +1319,7 @@ describe('staging changes from a verified comparison', () => {
       const action = await live.findByRole('button', { name: removeDemands });
       expect(action).toHaveFocus();
       expect(live.getAllByRole('button', { name: previewRemoval })).toEqual([action]);
+      expect(live.queryByRole('button', { name: previewExtraRemovals })).toBeNull();
       expect(live.queryByRole('button', { name: previewAll })).toBeNull();
       fireEvent.click(action);
       const impact = screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });

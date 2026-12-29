@@ -75,7 +75,7 @@ interface Draft extends DraftSelection {
 
 interface RemovalPreview {
   readonly kind: 'removal';
-  readonly id: ProvinceModule;
+  readonly targets: readonly ModuleOption[];
   readonly dependents: readonly ModuleOption[];
   readonly optional: readonly ModuleOption[];
   readonly remaining: ReadonlySet<ProvinceModule>;
@@ -84,7 +84,11 @@ interface RemovalPreview {
 type ModulePreview =
   | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
   | { readonly kind: 'bulkAddition' }
-  | { readonly kind: 'comparisonRemoval'; readonly id: ProvinceModule }
+  | {
+      readonly kind: 'comparisonRemoval';
+      readonly ids: readonly ProvinceModule[];
+      readonly configuration: string;
+    }
   | RemovalPreview;
 
 function count(value: number): string {
@@ -576,15 +580,16 @@ function modulesOnlyIn(
 function previewRemoval(
   options: readonly ModuleOption[],
   { selected, automatic }: DraftSelection,
-  id: ProvinceModule,
+  targets: readonly ModuleOption[],
 ): RemovalPreview {
+  const ids = new Set(targets.map((item) => item.id));
   const dependents = options.filter(
     (item) =>
-      item.id !== id &&
+      !ids.has(item.id) &&
       selected.has(item.id) &&
-      dependencyClosure(options, new Set([item.id])).has(id),
+      [...dependencyClosure(options, new Set([item.id]))].some((id) => ids.has(id)),
   );
-  const removed = new Set([id, ...dependents.map((item) => item.id)]);
+  const removed = new Set([...ids, ...dependents.map((item) => item.id)]);
   const remaining = new Set([...selected].filter((key) => !removed.has(key)));
 
   // Only reconsider automatic additions in the removed chains. Every other
@@ -595,7 +600,7 @@ function previewRemoval(
   );
   const retained = new Set([...remaining].filter((key) => !candidates.has(key)));
   const optional = modulesOnlyIn(options, candidates, dependencyClosure(options, retained));
-  return { kind: 'removal', id, dependents, optional, remaining };
+  return { kind: 'removal', targets, dependents, optional, remaining };
 }
 
 function selectionChanges(
@@ -1035,15 +1040,38 @@ export function ProvincePlanner({
       }))
     : [];
   const verified = comparison?.verified;
-  // A stale comparison only nominates an active module. Recompute the impact from the live draft.
+  // The source fingerprint covers the province and active IDs, but not the dependency catalog.
+  function removalConfiguration(): string {
+    return JSON.stringify([source, options]);
+  }
+
+  function requestRemoval(targets: readonly ModuleOption[]): void {
+    setPending({
+      kind: 'comparisonRemoval',
+      ids: targets.map((item) => item.id),
+      configuration: removalConfiguration(),
+    });
+  }
+
   const comparisonRemoval = request?.kind === 'comparisonRemoval';
+  const targets =
+    comparisonRemoval &&
+    staleComparison?.verified &&
+    request.configuration === removalConfiguration()
+      ? staleComparison.removable.filter((item) => request.ids.includes(item.id))
+      : [];
   const pending = comparisonRemoval
-    ? verified && staleComparison?.removable.some((item) => item.id === request.id)
-      ? previewRemoval(options, draft, request.id)
+    ? targets.length > 0 && targets.length === request.ids.length
+      ? previewRemoval(options, draft, targets)
       : null
     : request;
+  // A discarded confirmation must not reappear if the previous catalog returns.
+  if (comparisonRemoval && !pending) setPending(null);
+  const removal = pending?.kind === 'removal' ? pending : null;
+  const bulkRemoval = targets.length > 1;
   const bulkPending = pending?.kind === 'bulkAddition';
-  const pendingId = bulkPending ? undefined : pending?.id;
+  const pendingId =
+    pending?.kind === 'addition' ? pending.id : bulkRemoval ? undefined : removal?.targets[0]?.id;
   const fromComparison =
     comparisonRemoval || bulkPending || (pending?.kind === 'addition' && pending.fromComparison);
   const bulk = bulkPending && verified && comparison?.canAddAll ? comparison : null;
@@ -1051,7 +1079,6 @@ export function ProvincePlanner({
     pendingId && (!fromComparison || staleComparison?.completeCatalog)
       ? rows.find(({ item }) => item.id === pendingId)
       : undefined;
-  const removal = pending?.kind === 'removal' ? pending : null;
   const prerequisites = bulk
     ? bulk.outstanding
     : pending?.kind === 'addition'
@@ -1068,7 +1095,7 @@ export function ProvincePlanner({
   const { missing, nextServices, changed, valid } = plan;
   // An independent incomplete chain still blocks export, but not a complete local addition.
   const canConfirm = removal
-    ? Boolean(pendingRow) && valid
+    ? (bulkRemoval || Boolean(pendingRow)) && valid
     : Boolean(bulk || prerequisites?.length);
   // A known prerequisite can itself require a module absent from the catalog.
   const completion = missing.length > 0 ? compare(options, plan.closure) : null;
@@ -1092,8 +1119,8 @@ export function ProvincePlanner({
   const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
 
   useEffect(() => {
-    if (pendingId || bulkPending) preview.current?.focus();
-  }, [pendingId, bulkPending]);
+    if (pendingId || bulkPending || bulkRemoval) preview.current?.focus();
+  }, [pendingId, bulkPending, bulkRemoval]);
 
   useEffect(() => {
     // The verified action replaces the file picker. Respect focus moved during the read.
@@ -1229,7 +1256,7 @@ export function ProvincePlanner({
       return;
     }
 
-    const removal = previewRemoval(options, draft, item.id);
+    const removal = previewRemoval(options, draft, [item]);
     if (!removal.dependents.length && !removal.optional.length) {
       updateDraft(removal.remaining);
       return;
@@ -1305,13 +1332,23 @@ export function ProvincePlanner({
               پیش‌نمایش افزودن همهٔ موارد جاافتاده
             </Button>
           )}
+          {comparison.removable.length > 1 && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="min-h-11 max-w-full"
+              onClick={() => requestRemoval(comparison.removable)}
+            >
+              پیش‌نمایش حذف یکجای ماژول‌های اضافی
+            </Button>
+          )}
           {comparison.removable.map((item) => (
             <Button
               key={item.id}
               type="button"
               tone="secondary"
               className="min-h-11 max-w-full"
-              onClick={() => setPending({ kind: 'comparisonRemoval', id: item.id })}
+              onClick={() => requestRemoval([item])}
             >
               پیش‌نمایش حذف «{item.label}» از پیش‌نویس
             </Button>
@@ -1727,10 +1764,12 @@ export function ProvincePlanner({
                   title={
                     bulk
                       ? 'افزودن یکجای موارد جاافتاده به پیش‌نویس؟'
-                      : pendingRow &&
-                        (removal
-                          ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
-                          : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
+                      : bulkRemoval
+                        ? 'حذف یکجای ماژول‌های اضافی از پیش‌نویس؟'
+                        : pendingRow &&
+                          (removal
+                            ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
+                            : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
                   }
                   actions={
                     <>
@@ -1804,13 +1843,26 @@ export function ProvincePlanner({
                       {comparisonRemoval && (
                         <p>
                           تأیید فقط پیش‌نویس را تغییر می‌دهد. تنظیمات فعال استان تغییر نمی‌کند.
-                          {!removal.dependents.length &&
-                            ' ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست.'}
+                          {bulkRemoval
+                            ? ' ماژول‌های جاافتاده خودکار افزوده نمی‌شوند.'
+                            : !removal.dependents.length &&
+                              ' ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست.'}
                         </p>
+                      )}
+                      {bulkRemoval && (
+                        <dl>
+                          {changes('ماژول‌های اضافی برای حذف از پیش‌نویس', removal.targets)}
+                          {changes(
+                            'ماژول‌هایی که در پیش‌نویس می‌مانند',
+                            options.filter((item) => proposed.has(item.id)),
+                          )}
+                        </dl>
                       )}
                       {removal.dependents.length > 0 && (
                         <>
-                          با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
+                          {bulkRemoval
+                            ? 'ماژول‌های زیر هم به دلیل وابستگی از پیش‌نویس حذف می‌شوند.'
+                            : 'با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.'}
                           <ul className="mt-1 list-inside list-disc">
                             {removal.dependents.map((item) => (
                               <li key={item.id}>{item.label}</li>
