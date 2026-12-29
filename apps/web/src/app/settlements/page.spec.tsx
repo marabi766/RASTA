@@ -4,12 +4,12 @@ import { redirect } from 'next/navigation';
 import ReturnPage from '@/app/returns/[id]/page';
 import TransactionPage from '@/app/transactions/[id]/page';
 import { formatMoney } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
-import { settlementReturnPurpose } from '@/server/return-refund';
+import { readRefundTransactionOrigin, settlementReturnPurpose } from '@/server/return-refund';
 import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -690,10 +690,27 @@ it('opens only the applied refund’s exact return and rejects the same link aft
   expectBuyerReads(...returnEvidencePaths, transactionPath, path);
   const link = screen.getByRole('link', { name: refundTransactionLink });
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
-  expect(link).toHaveAttribute(
-    'href',
-    `/transactions/${transaction.id}?${CONTEXT_PARAM}=${pageContext(session())}`,
+  const href = new URL((link as HTMLAnchorElement).href);
+  expect(href.origin).toBe(window.location.origin);
+  expect(href.pathname).toBe(`/transactions/${transaction.id}`);
+  expect(href.hash).toBe('');
+  expect([...href.searchParams.keys()].sort()).toEqual([CONTEXT_PARAM, 'returnOrigin']);
+  expect(href.searchParams.get(CONTEXT_PARAM)).toBe(pageContext(session()));
+  const returnOrigin = href.searchParams.get('returnOrigin');
+  if (!returnOrigin) throw new Error('Missing return origin');
+  const origin = readRefundTransactionOrigin(session(), transaction.id, { returnOrigin });
+  expect(origin?.returnHrefFor({ ...credited, status: 'PARTIALLY_REVERSED' })).toBe(
+    contextHref(
+      pageContext(session()),
+      `/returns/${RETURN_ID}#return-summary`,
+      {},
+      { bindPath: true },
+    ),
   );
+  expect(
+    readRefundTransactionOrigin(session(SUPPLIER), transaction.id, { returnOrigin }),
+  ).toBeNull();
+  expect(readRefundTransactionOrigin(session(), 'TXN-2', { returnOrigin })).toBeNull();
   detail.unmount();
 
   jest.mocked(callGateway).mockClear();
