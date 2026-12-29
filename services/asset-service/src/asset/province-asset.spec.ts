@@ -380,20 +380,30 @@ describe('insurance-enabled asset HTTP surface', () => {
     async (compare) => {
       const where = { assetId: owner.id, organizationId: owner.organizationId, deletedAt: null };
       const { premiumMinor } = policyTerms;
-      findMany.mockResolvedValueOnce([
-        {
-          ...POLICY,
-          ...where,
-          id: CLAIM.policyId,
-          ownershipGeneration: owner.ownershipGeneration,
-          status: 'ACTIVE',
-          validFrom: new Date(POLICY.validFrom),
-          validTo: new Date(POLICY.validTo),
-          documentId: DOCUMENT.documentId,
-          premiumMinor: BigInt(premiumMinor),
-          insuredValueMinor: null,
-        },
-      ]);
+      const row = {
+        ...POLICY,
+        ...where,
+        id: CLAIM.policyId,
+        ownershipGeneration: owner.ownershipGeneration,
+        status: 'ACTIVE',
+        validFrom: new Date(POLICY.validFrom),
+        validTo: new Date(POLICY.validTo),
+        documentId: DOCUMENT.documentId,
+        premiumMinor: BigInt(premiumMinor),
+        insuredValueMinor: null,
+      };
+      // After verification, the service rechecks coverage with a smaller
+      // projection. Supply a stable second read without document or money data.
+      const coverage = {
+        ...where,
+        id: row.id,
+        ownershipGeneration: row.ownershipGeneration,
+        coverage: row.coverage,
+        status: row.status,
+        validFrom: row.validFrom,
+        validTo: row.validTo,
+      };
+      findMany.mockResolvedValueOnce([row]).mockResolvedValueOnce([coverage]);
       const bearer = 'synthetic-current';
       const checkId = 'c60497c9-57c5-45eb-8e38-b20496d66a36';
       const documentCheck = createHmac('sha256', bearer)
@@ -420,10 +430,15 @@ describe('insurance-enabled asset HTTP surface', () => {
       expect(response.body[0]).not.toHaveProperty('documentLink');
       expect(response.text).not.toContain(DOCUMENT.documentId);
       expect(response.text).not.toContain(documentCheck);
+      expect(findMany.mock.calls).toEqual([
+        [{ where, orderBy: { validTo: 'desc' } }],
+        [{ where, select: Object.fromEntries(Object.keys(coverage).map((key) => [key, true])) }],
+      ]);
+      expect(findRefs).toHaveBeenCalledTimes(compare ? 1 : 0);
       const denied = await read('org-b').expect(404);
       expect(denied.text).not.toContain(premiumMinor);
-      expect(findMany).toHaveBeenCalledTimes(1);
-      expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
+      // A foreign tenant must not perform either read or a document lookup.
+      expect(findMany).toHaveBeenCalledTimes(2);
       expect(findRefs).toHaveBeenCalledTimes(compare ? 1 : 0);
       if (compare) expect(findRefs).toHaveBeenCalledWith(expect.objectContaining({ where }));
       expect(execute).not.toHaveBeenCalled();
