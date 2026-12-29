@@ -3,7 +3,7 @@ import { ulid } from 'ulid';
 import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import { WalletService } from '../wallet/wallet.service';
+import { assertTransactionRefundHold, WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import {
   TransactionRepository,
@@ -635,7 +635,9 @@ export class TransactionService {
     try {
       const { detail, authority } = await this.prisma.transaction(async (tx) => {
         const transaction = await this.repository.lockForUpdate(tx, transactionId);
-        if (!transaction) throw RastaError.notFound('Transaction', transactionId);
+        if (!transaction || transaction.id !== transactionId) {
+          throw RastaError.notFound('Transaction', transactionId);
+        }
         const lockedRowAuthority = await this.authorizeAct(transaction, 'REFUND');
 
         const target = nextStatus(transactionId, transaction.status, 'REFUND');
@@ -647,8 +649,19 @@ export class TransactionService {
         );
         if (!wallet) throw RastaError.notFound('Wallet', transaction.organizationId);
 
-        const [locked] = await this.walletRepository.lock(tx, [wallet.id]);
-        if (!locked) throw RastaError.internal('Wallet vanished while locking it');
+        const [locked] = await this.walletRepository.lock(
+          tx,
+          [wallet.id],
+          transaction.organizationId,
+        );
+        if (
+          !locked ||
+          locked.id !== wallet.id ||
+          locked.organizationId !== transaction.organizationId ||
+          locked.currency !== transaction.currency
+        ) {
+          throw RastaError.internal('The locked wallet does not match the refund transaction');
+        }
 
         const hold = await this.walletRepository.findActiveHold(tx, {
           walletId: wallet.id,
@@ -663,6 +676,9 @@ export class TransactionService {
             transactionId,
             walletId: wallet.id,
           });
+        }
+        if (hold) {
+          assertTransactionRefundHold(hold, locked, transaction.id, transaction.grossAmountMinor);
         }
 
         // The wallet lock was the last lock this refund takes: ask the
@@ -679,7 +695,7 @@ export class TransactionService {
           // without this crossing any refund not asked for by the payer itself
           // was refused as an implicit cross-tenant write and surfaced as a 500.
           // The authority to make it was decided above, under the row lock.
-          await runUnscoped(
+          const returned = await runUnscoped(
             'a refund posts the payer journal on the authority of another party to the transaction',
             () =>
               this.wallets.refundHold(tx, {
@@ -687,10 +703,14 @@ export class TransactionService {
                 holdId: hold.id,
                 referenceType: 'TRANSACTION',
                 transactionId,
+                grossAmountMinor: transaction.grossAmountMinor,
                 note: reason,
                 resolvedBy: actor,
               }),
           );
+          if (!returned || returned.amountMinor !== transaction.grossAmountMinor) {
+            throw RastaError.internal('The transaction hold was not refunded in full');
+          }
         }
 
         const refundedAt = new Date();

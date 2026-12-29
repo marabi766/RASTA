@@ -406,13 +406,14 @@ describe('economic internals', () => {
     it('cannot be released twice, and a hold that does not exist is not found', async () => {
       const { walletId } = await fundWallet(wiring, org.c, 100_000n);
       const transactionId = await bareObligation(prisma, org.c);
+      const grossAmountMinor = 1n; // The gross recorded by bareObligation.
 
       const { holdId } = await asActor({ organizationId: org.c }, () =>
         wiring.prisma.transaction(async (tx) => {
           const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
           return wiring.wallets.placeHold(tx, {
             wallet: locked!,
-            amountMinor: 5_000n,
+            amountMinor: grossAmountMinor,
             reference: transactionId,
             referenceType: 'TRANSACTION',
             transactionId,
@@ -430,6 +431,7 @@ describe('economic internals', () => {
               holdId: id,
               referenceType: 'TRANSACTION',
               transactionId,
+              grossAmountMinor,
               note: 'released by the internals suite',
               resolvedBy: 'internals-itest',
             });
