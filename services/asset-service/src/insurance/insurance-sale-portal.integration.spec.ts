@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { Logger, type INestApplication } from '@nestjs/common';
 import { z } from 'zod';
-import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
+import type {
+  InsuranceComparison,
+  InsuranceWindow,
+} from '@rasta/contracts/dist/common/insurance-quotes';
 import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import {
@@ -39,6 +42,15 @@ const offer = fixtureOffers.sampleB;
 const highPremium = { ...offer, premiumMinor: '9007199254740993' };
 const terms = { sample: 'sampleB', window, offer };
 const simulated = { kind: 'SIMULATED', ...terms, policyLookup: expect.any(String) };
+const simulationAudit = expect.objectContaining({
+  operation: 'NEW_SALE_SIMULATION',
+  status: 'SIMULATED',
+  assetId,
+  organizationId: session.organizationId,
+  userId: session.subject,
+  correlationId: 'corr-sample',
+});
+
 function adapter(adapterId: string) {
   const provider = new FixtureNewSaleProvider();
   return {
@@ -62,6 +74,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let fixtureQuotes: boolean;
   let policies: (typeof overlappingPolicy)[];
   const transfers: { id: string }[] = [];
+  const firstBindings: string[] = [];
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
 
@@ -128,7 +141,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
 
   beforeEach(async () => {
     freezePortalTime(now);
-    transfers.length = bindings.length = posts.length = 0;
+    transfers.length = firstBindings.length = bindings.length = posts.length = 0;
     policies = [];
     corruptProof = false;
     replaceOnPost = undefined;
@@ -150,6 +163,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       onQuote: (response) => {
         const { saleBindings } = insuranceQuoteResponseSchema.parse(response.body);
         if (!saleBindings) throw new Error('Missing adapter bindings');
+        firstBindings.push(saleBindings.sampleA);
         bindings.push(saleBindings.sampleB);
       },
       onSimulation: (response, key, body) => {
@@ -167,31 +181,27 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     await app?.close();
   });
 
-  async function quote(selected = offer, disclosure: { coverageOverlap?: true } = {}) {
+  async function comparison(
+    offers: InsuranceComparison['offers'],
+    disclosure: { coverageOverlap?: true } = {},
+  ) {
     const result = await portal.fetchInsuranceQuotes(session, assetId);
     expect(result).toEqual({
       kind: 'OK',
-      data: {
-        source: 'FIXTURE',
-        window,
-        offers: {
-          sampleA: fixtureQuotes ? fixtureOffers.sampleA : { status: 'UNAVAILABLE' },
-          sampleB: selected,
-        },
-        ...disclosure,
-      },
+      data: { source: 'FIXTURE', window, offers, ...disclosure },
       review: {
         assetId,
         renewalPolicyId: null,
         csrfToken: session.csrfToken,
         recoveryKey: expect.any(String),
         tokens: {
-          ...(fixtureQuotes && { sampleA: expect.any(String) }),
-          sampleB: expect.any(String),
+          ...(offers.sampleA.status === 'AVAILABLE' && { sampleA: expect.any(String) }),
+          ...(offers.sampleB.status === 'AVAILABLE' && { sampleB: expect.any(String) }),
         },
       },
     });
     expectNotDisclosed(result, [
+      ...firstBindings,
       ...bindings,
       ...transfers.map(({ id }) => id),
       ...policies.map((policy) => policy.id),
@@ -201,21 +211,45 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     ]);
     return z
       .object({
-        review: z.object({ recoveryKey: z.string(), tokens: z.object({ sampleB: z.string() }) }),
+        review: z.object({
+          recoveryKey: z.string(),
+          tokens: z.record(z.string(), z.string().min(1)),
+        }),
       })
       .parse(result).review;
   }
 
-  async function reviewToken(token: string, selected: typeof offer) {
+  function quote(selected = offer, disclosure: { coverageOverlap?: true } = {}) {
+    return comparison(
+      {
+        sampleA: fixtureQuotes ? fixtureOffers.sampleA : { status: 'UNAVAILABLE' },
+        sampleB: selected,
+      },
+      disclosure,
+    );
+  }
+
+  async function reviewToken(
+    token: string,
+    selected: typeof offer,
+    sample: keyof InsuranceComparison['offers'] = 'sampleB',
+  ) {
     const result = await portal.reviewInsuranceQuote(session, assetId, null, token);
     expect(result).toEqual({
       kind: 'REVIEWED',
-      ...terms,
+      sample,
+      window,
       offer: selected,
       confirmation: expect.any(String),
       recoveryReference: expect.any(String),
     });
-    expectNotDisclosed(result, [...bindings, sampleB.adapterId, session.accessToken]);
+    expectNotDisclosed(result, [
+      ...firstBindings,
+      ...bindings,
+      sampleA.adapterId,
+      sampleB.adapterId,
+      session.accessToken,
+    ]);
     return z
       .object({ confirmation: z.string().min(1), recoveryReference: z.string().min(1) })
       .parse(result);
@@ -261,14 +295,17 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     confirmation: string,
     disclosure: { coverageOverlap?: true } = {},
     adapterBinding = bindings[0],
+    selected = offer,
   ): Promise<void> {
     noDispatch();
-    await expect(confirm(confirmation)).resolves.toEqual(simulated);
-    await expect(confirm(confirmation)).resolves.toEqual(simulated);
+    const receipt = { ...simulated, offer: selected };
+    await expect(confirm(confirmation)).resolves.toEqual(receipt);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    await expect(confirm(confirmation)).resolves.toEqual(receipt);
     expect(posts).toHaveLength(2);
     expect(posts[0]).toEqual({
       key: expect.any(String),
-      body: submission(offer, disclosure, adapterBinding),
+      body: submission(selected, disclosure, adapterBinding),
       status: 200,
     });
     expect(z.uuid().safeParse(posts[0]?.key).success).toBe(true);
@@ -284,16 +321,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(sampleA.quote).toHaveBeenCalled();
     expect(bindings).toHaveLength(2);
     await expectIdempotentSimulation(confirmation);
-    expect(audit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        operation: 'NEW_SALE_SIMULATION',
-        status: 'SIMULATED',
-        assetId,
-        organizationId: session.organizationId,
-        userId: session.subject,
-        correlationId: 'corr-sample',
-      }),
-    );
+    expect(audit).toHaveBeenCalledWith(simulationAudit);
     expectNotDisclosed(audit.mock.calls, [
       ...bindings,
       offer.premiumMinor,
@@ -301,6 +329,87 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       session.accessToken,
       confirmation,
     ]);
+  });
+
+  describe('two available local sale offers', () => {
+    const first = { ...fixtureOffers.sampleA, premiumMinor: '9007199254740992' };
+    const second = { ...highPremium, deductibleMinor: '1000001' };
+    const disclosure = { coverageOverlap: true } as const;
+
+    async function reviewSecond() {
+      policies.push(overlappingPolicy);
+      sampleA.quote.mockResolvedValue({ window, offer: first });
+      sampleB.quote.mockResolvedValue({ window, offer: second });
+      const { tokens } = await comparison({ sampleA: first, sampleB: second }, disclosure);
+      expect(sampleA.quote).toHaveBeenCalledWith(window);
+      expect(sampleB.quote).toHaveBeenCalledWith(window);
+      expect(firstBindings[0]).not.toBe(bindings[0]);
+      expect(tokens.sampleA).not.toBe(tokens.sampleB);
+      const reviewed = await reviewToken(tokens.sampleB, second);
+      return { tokens, ...reviewed };
+    }
+
+    it('binds the second premium and overlap disclosure to one simulated dispatch on replay', async () => {
+      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      const { tokens, confirmation, recoveryReference } = await reviewSecond();
+      await expectIdempotentSimulation(confirmation, disclosure, bindings[0], second);
+      expect(audit).toHaveBeenCalledWith(simulationAudit);
+      expectNotDisclosed(audit.mock.calls, [
+        ...firstBindings,
+        ...bindings,
+        sampleA.adapterId,
+        sampleB.adapterId,
+        first.premiumMinor,
+        first.deductibleMinor,
+        second.premiumMinor,
+        second.deductibleMinor,
+        overlappingPolicy.id,
+        session.accessToken,
+        tokens.sampleA,
+        tokens.sampleB,
+        confirmation,
+        recoveryReference,
+      ]);
+    });
+
+    it('requires a fresh review when the second offer is withdrawn before confirmation', async () => {
+      const { tokens, confirmation } = await reviewSecond();
+      sampleB.quote.mockRejectedValue(new Error('private outage'));
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+      await expect(
+        portal.reviewInsuranceQuote(session, assetId, null, tokens.sampleB),
+      ).resolves.toEqual({ kind: 'UNAVAILABLE' });
+
+      const fresh = await comparison(
+        { sampleA: first, sampleB: { status: 'UNAVAILABLE' } },
+        disclosure,
+      );
+      await expect(confirm(fresh.tokens.sampleA)).resolves.toBeUndefined();
+      await reviewToken(fresh.tokens.sampleA, first, 'sampleA');
+      expect(posts).toHaveLength(0);
+      noDispatch();
+    });
+
+    it('rejects withdrawal after the final portal read before claiming either offer', async () => {
+      const { confirmation } = await reviewSecond();
+      const diagnostics = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      sampleB.quote
+        .mockResolvedValueOnce({ window, offer: second })
+        .mockRejectedValue(new Error('private outage'));
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(posts).toEqual([
+        { key: expect.any(String), body: submission(second, disclosure), status: 422 },
+      ]);
+      expectNotDisclosed(diagnostics.mock.calls, [
+        'private outage',
+        ...firstBindings,
+        ...bindings,
+        second.premiumMinor,
+        session.accessToken,
+        confirmation,
+      ]);
+      noDispatch();
+    });
   });
 
   describe.each(['paired', 'default'])('%s sale quotes', (mode) => {
