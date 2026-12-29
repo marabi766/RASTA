@@ -42,7 +42,7 @@ const undoMessages = {
   },
   removal: {
     description:
-      'ماژول انتخابی و ماژول‌های وابسته فقط از پیش‌نویس حذف شدند. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید آن‌ها را بازگردانید.',
+      'حذف فقط در پیش‌نویس انجام شد. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید همهٔ ماژول‌های حذف‌شده را بازگردانید.',
     label: 'بازگرداندن ماژول‌های حذف‌شده',
   },
   reset: {
@@ -53,23 +53,25 @@ const undoMessages = {
 
 type DraftChange = keyof typeof undoMessages;
 
-interface Draft {
+interface DraftSelection {
   readonly selected: ReadonlySet<ProvinceModule>;
-  readonly prerequisitesDismissed?: boolean;
-  readonly previous?: {
-    readonly change: DraftChange;
-    readonly selected: ReadonlySet<ProvinceModule>;
-  };
+  readonly automatic: ReadonlySet<ProvinceModule>;
 }
 
-type ModulePreview =
-  | { readonly kind: 'addition'; readonly id: ProvinceModule }
-  | {
-      readonly kind: 'removal';
-      readonly id: ProvinceModule;
-      readonly dependents: readonly ModuleOption[];
-      readonly remaining: ReadonlySet<ProvinceModule>;
-    };
+interface Draft extends DraftSelection {
+  readonly prerequisitesDismissed?: boolean;
+  readonly previous?: DraftSelection & { readonly change: DraftChange };
+}
+
+interface RemovalPreview {
+  readonly kind: 'removal';
+  readonly id: ProvinceModule;
+  readonly dependents: readonly ModuleOption[];
+  readonly optional: readonly ModuleOption[];
+  readonly remaining: ReadonlySet<ProvinceModule>;
+}
+
+type ModulePreview = { readonly kind: 'addition'; readonly id: ProvinceModule } | RemovalPreview;
 
 function count(value: number): string {
   return toPersianDigits(String(value));
@@ -409,6 +411,31 @@ function modulesOnlyIn(
   return options.filter((x) => included.has(x.id) && !excluded.has(x.id));
 }
 
+function previewRemoval(
+  options: readonly ModuleOption[],
+  { selected, automatic }: DraftSelection,
+  id: ProvinceModule,
+): RemovalPreview {
+  const dependents = options.filter(
+    (item) =>
+      item.id !== id &&
+      selected.has(item.id) &&
+      dependencyClosure(options, new Set([item.id])).has(id),
+  );
+  const removed = new Set([id, ...dependents.map((item) => item.id)]);
+  const remaining = new Set([...selected].filter((key) => !removed.has(key)));
+
+  // Only reconsider automatic additions in the removed chains. Every other
+  // retained module protects its entire chain, even through a shared intermediate.
+  const related = dependencyClosure(options, removed);
+  const candidates = new Set(
+    [...remaining].filter((key) => automatic.has(key) && related.has(key)),
+  );
+  const retained = new Set([...remaining].filter((key) => !candidates.has(key)));
+  const optional = modulesOnlyIn(options, candidates, dependencyClosure(options, retained));
+  return { kind: 'removal', id, dependents, optional, remaining };
+}
+
 function selectionChanges(
   options: readonly ModuleOption[],
   before: ReadonlySet<ProvinceModule>,
@@ -715,6 +742,63 @@ function FileChoices({
   );
 }
 
+function CleanupChoices({
+  removal,
+  onChange,
+}: {
+  removal: RemovalPreview;
+  onChange: (preview: RemovalPreview) => void;
+}): ReactElement {
+  const { optional, remaining } = removal;
+  const group = useId();
+  return (
+    <fieldset className="mt-3 min-w-0">
+      <legend className="font-semibold">پیش‌نیازهای قابل حذف</legend>
+      <p className="mb-2">
+        این پیش‌نیازها خودکار افزوده شده‌اند و با این تغییر دیگر لازم نیستند. فقط مواردی را که
+        می‌خواهید از پیش‌نویس حذف شوند علامت بزنید.
+      </p>
+      {optional.map((item) => {
+        const requiredBy = optional.find(
+          (other) => remaining.has(other.id) && other.requires.includes(item.id),
+        );
+        const id = group + '-' + item.id;
+        return (
+          <label key={item.id} htmlFor={id} className="flex min-h-11 items-center gap-2">
+            <input
+              id={id}
+              type="checkbox"
+              className="size-5 shrink-0 accent-accent"
+              checked={!remaining.has(item.id)}
+              disabled={Boolean(requiredBy)}
+              aria-label={'حذف ' + item.label}
+              aria-describedby={requiredBy ? id + '-reason' : undefined}
+              onChange={(event) => {
+                const next = new Set(remaining);
+                if (event.currentTarget.checked) next.delete(item.id);
+                else {
+                  // Keeping an intermediate also keeps its previously checked prerequisites.
+                  const chain = dependencyClosure(optional, new Set([item.id]));
+                  for (const dep of optional) if (chain.has(dep.id)) next.add(dep.id);
+                }
+                onChange({ ...removal, remaining: next });
+              }}
+            />
+            <span>
+              حذف {item.label}
+              {requiredBy && (
+                <span id={id + '-reason'} className="block text-xs leading-6">
+                  پیش‌نیاز «{requiredBy.label}» است.
+                </span>
+              )}
+            </span>
+          </label>
+        );
+      })}
+    </fieldset>
+  );
+}
+
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
@@ -728,8 +812,8 @@ export function ProvincePlanner({
   const [open, setOpen] = useState(false);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
-  const [draft, setDraft] = useState<Draft>(() => ({ selected: active }));
-  const { selected, previous } = draft;
+  const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
+  const { selected, automatic, previous } = draft;
   const [pending, setPending] = useState<ModulePreview | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
@@ -781,7 +865,8 @@ export function ProvincePlanner({
         missingForRow: missingPrerequisitesFor(options, selected, item),
       }))
     : [];
-  const pendingRow = pending && rows.find(({ item }) => item.id === pending.id);
+  const pendingId = pending?.id;
+  const pendingRow = pending && rows.find(({ item }) => item.id === pendingId);
   const removal = pending?.kind === 'removal' ? pending : null;
   const prerequisites = pending?.kind === 'addition' ? pendingRow?.missingForRow : null;
   const proposed = removal
@@ -813,8 +898,8 @@ export function ProvincePlanner({
   const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
 
   useEffect(() => {
-    if (pending) preview.current?.focus();
-  }, [pending]);
+    if (pendingId) preview.current?.focus();
+  }, [pendingId]);
 
   useEffect(() => {
     if (candidate?.stage === 'corrected') fileSummary.current?.focus();
@@ -838,10 +923,22 @@ export function ProvincePlanner({
     picker.current?.focus();
   }
 
-  function updateDraft(next: ReadonlySet<ProvinceModule>, change?: DraftChange): void {
+  function updateDraft(
+    next: ReadonlySet<ProvinceModule>,
+    change?: DraftChange,
+    {
+      added = [],
+      retained = automatic,
+    }: { added?: readonly ModuleOption[]; retained?: ReadonlySet<ProvinceModule> } = {},
+  ): void {
     setPending(null);
+    const nextAutomatic = new Set([...retained].filter((id) => next.has(id)));
+    for (const item of added) {
+      if (!item.selected && !selected.has(item.id)) nextAutomatic.add(item.id);
+    }
+    const revised = { selected: next, automatic: nextAutomatic };
     // Keep only the selection before this action, never an older undo chain.
-    setDraft(change ? { selected: next, previous: { change, selected } } : { selected: next });
+    setDraft(change ? { ...revised, previous: { change, selected, automatic } } : revised);
   }
 
   function togglePrerequisitePreview(): void {
@@ -851,7 +948,9 @@ export function ProvincePlanner({
 
   function completePrerequisites(additions: readonly ModuleOption[]): void {
     clearReviewForDraftChange();
-    updateDraft(new Set([...selected, ...additions.map((item) => item.id)]), 'prerequisites');
+    updateDraft(new Set([...selected, ...additions.map((item) => item.id)]), 'prerequisites', {
+      added: additions,
+    });
     preview.current?.focus();
   }
 
@@ -877,36 +976,38 @@ export function ProvincePlanner({
       return;
     }
     const next = reviewed?.next ?? incoming.selected;
-    if ((reviewed?.diff ?? draftDiff).changed) {
-      updateDraft(next, 'import');
-    } else if (moduleUndo) {
-      // Reapplying the same file may retain import undo, but ends module edits.
-      updateDraft(next);
+    const changed = (reviewed?.diff ?? draftDiff).changed;
+    // Replacement makes listed and explicitly kept modules independent. Only
+    // prerequisites supplied by file correction can stay automatic.
+    const retained = adding
+      ? automatic
+      : new Set(incoming.missing.filter((item) => automatic.has(item.id)).map((item) => item.id));
+    if (changed || moduleUndo) {
+      updateDraft(next, changed ? 'import' : undefined, {
+        added: reviewed?.closure ? reviewed.required : incoming.missing,
+        retained,
+      });
+    } else {
+      // A matching file can change intent without replacing the last distinct undo.
+      setDraft({ ...draft, automatic: retained });
     }
     clearReview();
     preview.current?.focus();
   }
 
   function toggleModule(item: ModuleOption): void {
-    const next = new Set(selected);
     if (!selected.has(item.id)) {
-      next.add(item.id);
-      updateDraft(next);
+      updateDraft(new Set([...selected, item.id]));
       return;
     }
 
-    next.delete(item.id);
-    // Trace each selected module through the same prerequisites used for export validation.
-    const dependents = options.filter(
-      (other) => next.has(other.id) && dependencyClosure(options, new Set([other.id])).has(item.id),
-    );
-    if (!dependents.length) {
-      updateDraft(next);
+    const removal = previewRemoval(options, draft, item.id);
+    if (!removal.dependents.length && !removal.optional.length) {
+      updateDraft(removal.remaining);
       return;
     }
-    for (const dependent of dependents) next.delete(dependent.id);
     clearReviewForDraftChange();
-    setPending({ kind: 'removal', id: item.id, dependents, remaining: next });
+    setPending(removal);
   }
 
   async function readFile(file: File | undefined): Promise<void> {
@@ -1316,7 +1417,7 @@ export function ProvincePlanner({
                     tone="secondary"
                     onClick={() => {
                       clearReviewForDraftChange();
-                      updateDraft(previous.selected);
+                      updateDraft(previous.selected, undefined, { retained: previous.automatic });
                       preview.current?.focus();
                     }}
                   >
@@ -1360,7 +1461,9 @@ export function ProvincePlanner({
                         type="button"
                         disabled={!canConfirm}
                         onClick={() => {
-                          if (canConfirm) updateDraft(proposed, pending.kind);
+                          if (canConfirm) {
+                            updateDraft(proposed, pending.kind, { added: prerequisites ?? [] });
+                          }
                           preview.current?.focus();
                         }}
                       >
@@ -1373,12 +1476,19 @@ export function ProvincePlanner({
                 >
                   {removal ? (
                     <>
-                      با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
-                      <ul className="mt-1 list-inside list-disc">
-                        {removal.dependents.map((item) => (
-                          <li key={item.id}>{item.label}</li>
-                        ))}
-                      </ul>
+                      {removal.dependents.length > 0 && (
+                        <>
+                          با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
+                          <ul className="mt-1 list-inside list-disc">
+                            {removal.dependents.map((item) => (
+                              <li key={item.id}>{item.label}</li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
+                      {removal.optional.length > 0 && (
+                        <CleanupChoices removal={removal} onChange={setPending} />
+                      )}
                       {missing.length > 0 && (
                         <>
                           <p className="mt-2 font-medium">
