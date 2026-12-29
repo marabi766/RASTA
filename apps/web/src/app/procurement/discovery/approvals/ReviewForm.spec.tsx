@@ -331,6 +331,28 @@ describe('review scope', () => {
     expect(submitDecisionReceipt).not.toHaveBeenCalled();
   });
 
+  it('ignores a refused receipt returned after a reviewer switch', async () => {
+    let resolveReceipt!: (result: Awaited<ReturnType<typeof submitDecisionReceipt>>) => void;
+    jest.mocked(submitDecisionReceipt).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveReceipt = resolve;
+      }),
+    );
+    const { rerender } = render(await page());
+    await draftRejection();
+    jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getByRole('button', { name: 'ثبت تصمیم این گام' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'پیگیری رسید تصمیم' }));
+    expect(submitDecisionReceipt).toHaveBeenCalledTimes(1);
+    rerender(await page(other));
+    await act(async () => {
+      resolveReceipt({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    });
+    expectFreshStep();
+    expect(screen.queryByText('نتیجهٔ ثبت تصمیم مشخص نیست.')).toBeNull();
+    expect(submitDecision).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores a proof returned after a reviewer switch', async () => {
     let resolveReview!: (result: Awaited<ReturnType<typeof submitReview>>) => void;
     jest.mocked(submitReview).mockReturnValueOnce(
@@ -379,6 +401,46 @@ it('withholds the previous session’s step link when a decision is refused', as
   expect(submitDecisionReceipt).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['NO_SESSION', /نشست شما پایان یافته است/],
+  ['NO_ORGANIZATION', /هیچ سازمانی انتخاب نشده است/],
+  ['SESSION_UNAVAILABLE', /بررسی نشست شما موقتاً ممکن نیست/],
+] as const)(
+  'ends receipt recovery on %s without settling or replaying the lost decision',
+  async (reason, message) => {
+    jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
+    jest.mocked(submitDecisionReceipt).mockResolvedValueOnce({ kind: 'REFUSED', reason });
+    await submitRejection();
+    const retry = await screen.findByRole<HTMLButtonElement>('button', {
+      name: 'پیگیری رسید تصمیم',
+    });
+    const form = retry.form;
+    if (!form) throw new Error('Missing receipt form');
+    fireEvent.click(retry);
+    expect(retry.disabled).toBe(true);
+    fireEvent.submit(form);
+
+    await screen.findByText(message);
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('نتیجهٔ ثبت تصمیم مشخص نیست.');
+    expect(alert.textContent).toContain('تصمیم را دوباره ارسال نکنید');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(document.querySelector('form')).toBeNull();
+    expect(document.body.innerHTML).not.toMatch(
+      /fixture|sealed|recorded|opaque-step|opaque-scope|نیاز به بازبینی/,
+    );
+    expect(screen.queryByText(/سفارش خرید|ثبت شد|ارسال نشد|دوباره بفرستید/)).toBeNull();
+    expect(submitReview).toHaveBeenCalledTimes(1);
+    expect(submitDecision).toHaveBeenCalledTimes(1);
+    expect(submitDecisionReceipt).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(submitDecisionReceipt).mock.calls[0]?.[0]).toBe(
+      jest.mocked(submitDecision).mock.calls[0]?.[0],
+    );
+  },
+);
+
 it('requires a decision after review and only recovers the original rejection after a lost reply', async () => {
   jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
   jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
@@ -386,6 +448,7 @@ it('requires a decision after review and only recovers the original rejection af
     .mocked(submitDecisionReceipt)
     .mockRejectedValueOnce(new TypeError('interrupted receipt read'))
     .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' })
     .mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
   renderReview();
   expect(screen.queryByRole('radio')).toBeNull();
@@ -407,18 +470,24 @@ it('requires a decision after review and only recovers the original rejection af
   });
   fireEvent.click(button);
   const lookup = { name: 'پیگیری رسید تصمیم' };
-  for (const priorLookups of [0, 1, 2]) {
+  for (const priorLookups of [0, 1, 2, 3]) {
     const retry = await screen.findByRole('button', lookup);
+    expect(screen.getAllByRole('button')).toEqual([retry]);
+    expect(submitDecision).toHaveBeenCalledTimes(1);
     expect(submitDecisionReceipt).toHaveBeenCalledTimes(priorLookups);
     expect(screen.getByText('نتیجهٔ ثبت تصمیم مشخص نیست.')).toBeTruthy();
+    expect(screen.queryByText(/(تأیید|رد) این گام ثبت شد|سفارش خرید صادر شد/)).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryByText('نیاز به بازبینی')).toBeNull();
     fireEvent.click(retry);
   }
-  await screen.findByText('رد این گام ثبت شد.');
-  expect(screen.getByText(/صدور سفارش خرید را تأیید نمی‌کند/)).toBeTruthy();
+  const receipt = await screen.findByText('رد این گام ثبت شد.');
+  expect(receipt.closest('[role="status"]')?.textContent).toContain(
+    'این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.',
+  );
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
   expect(submitDecision).toHaveBeenCalledTimes(1);
   const original = jest.mocked(submitDecision).mock.calls[0]?.[0];
@@ -429,7 +498,7 @@ it('requires a decision after review and only recovers the original rejection af
     decision: 'REJECT',
     reason: 'نیاز به بازبینی',
   });
-  expect(submitDecisionReceipt).toHaveBeenCalledTimes(3);
+  expect(submitDecisionReceipt).toHaveBeenCalledTimes(4);
   for (const [form] of jest.mocked(submitDecisionReceipt).mock.calls) expect(form).toBe(original);
 });
 
