@@ -734,6 +734,7 @@ const recoveredReceipt = z.union([
   simulationReceipt.options[0].extend({
     status: z.literal('RECOVERED'),
     ownershipBinding: opaqueBinding,
+    saleAdapterProof: opaqueBinding.optional(),
     selection: storedOffer.extend({
       kind: z.literal('REVIEWED'),
       sample: reviewSelection.shape.sample,
@@ -1317,6 +1318,10 @@ async function recoverInsuranceReceipt(
   });
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+  // Only bound sales carry adapter evidence. Verify it in the receipt tuple
+  // without retrying the legacy tuple if verification fails.
+  const { saleAdapterProof } = result.data;
+  if (renewal && saleAdapterProof !== undefined) return { kind: 'UNAVAILABLE' };
   const { sample, window, offer } = result.data.selection;
   if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
     return { kind: 'UNAVAILABLE' };
@@ -1338,6 +1343,7 @@ async function recoverInsuranceReceipt(
         offer.currency,
         offer.premiumMinor,
         offer.deductibleMinor,
+        ...(saleAdapterProof ? [saleAdapterProof] : []),
       ]),
     )
     .digest('base64url');

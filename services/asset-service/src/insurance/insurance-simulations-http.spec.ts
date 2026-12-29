@@ -1662,19 +1662,73 @@ describe('POST insurance-simulations', () => {
       sampleA.quote.mockResolvedValue({ window, offer: offers.sampleA });
       await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
       const { bindings } = await compare();
-      await caller()
+      const issued = await caller()
         .send({ selection: { ...selection, adapterBinding: bindings.sampleA } })
         .expect(200);
       sampleA.quote.mockClear().mockRejectedValue(new Error('private outage'));
+      jest.setSystemTime(new Date(window.validFrom));
       const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
-      const result = await caller().send(recovery).expect(200);
+      const nonce = randomUUID();
+      const result = await caller().set('Idempotency-Key', nonce).send(recovery).expect(200);
       expect(result.body).toMatchObject({ status: 'RECOVERED', selection });
+      const receipt = simulationResponseSchema.parse(result.body);
+      if (receipt.status !== 'RECOVERED') throw new Error('Missing recovered sale');
+      const { reference, ownershipBinding } = receipt;
+      expect(issued.body).toEqual({ status: 'SIMULATED', reference });
+      const saleAdapterProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-new-sale-adapter:v1',
+            nonce,
+            reference,
+            bindings.sampleA,
+          ]),
+        )
+        .digest('base64url');
+      const receiptProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-new-sale-recovery:v1',
+            'org-a',
+            'user-sample',
+            assetId,
+            nonce,
+            reference,
+            ownershipBinding,
+            selection.sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            selection.offer.currency,
+            selection.offer.premiumMinor,
+            selection.offer.deductibleMinor,
+            saleAdapterProof,
+          ]),
+        )
+        .digest('base64url');
+      expect(receipt).toMatchObject({ saleAdapterProof, receiptProof });
+      await caller().set('Idempotency-Key', nonce).send(recovery).expect(200, result.body);
+      const again = await caller().set('Idempotency-Key', randomUUID()).send(recovery).expect(200);
+      expect(again.body).toEqual({
+        ...receipt,
+        saleAdapterProof: expect.not.stringMatching(saleAdapterProof),
+        receiptProof: expect.not.stringMatching(receiptProof),
+      });
       expectNotDisclosed(result.body, [bindings.sampleA, sampleA.adapterId, 'private outage']);
+      expectNotDisclosed(audit.mock.calls, [
+        bindings.sampleA,
+        saleAdapterProof,
+        receiptProof,
+        token,
+      ]);
       expect(sampleA.quote).not.toHaveBeenCalled();
+      expect(sampleA.lookup).not.toHaveBeenCalled();
 
       const replacement = offline('offline-c');
+      replacement.quote.mockResolvedValue({ window, offer: offers.sampleA });
       await restart(service(enabled, undefined, { quotes: { sampleA: replacement, sampleB } }));
       await caller().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      expect(replacement.quote).not.toHaveBeenCalled();
       expect(replacement.lookup).not.toHaveBeenCalled();
       expect(replacement.simulate).not.toHaveBeenCalled();
       expect(sampleA.simulate).toHaveBeenCalledTimes(1);

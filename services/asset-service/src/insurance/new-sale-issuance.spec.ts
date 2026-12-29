@@ -239,7 +239,7 @@ describe('isolated new-sale simulation', () => {
     await expect(runWithContext(actor, () => restarted.recover(input.assetId))).resolves.toEqual({
       status: 'RECOVERED',
       reference: receipt.reference,
-      selection,
+      selection: { ...selection, adapterBinding: input.selection.adapterBinding },
       ownershipBinding: expect.any(String),
     });
     expect(compare).toHaveBeenCalledTimes(2);

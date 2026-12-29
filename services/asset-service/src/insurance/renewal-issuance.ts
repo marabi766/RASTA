@@ -215,6 +215,9 @@ export const simulationResponseSchema = z.union([
     status: z.literal('RECOVERED'),
     selection: renewalBody.shape.selection,
     ownershipBinding: ownershipBindingSchema,
+    saleAdapterProof: receiptProofSchema
+      .optional()
+      .describe('Request-specific proof of the reviewed sale adapter, covered by receiptProof.'),
     receiptProof: receiptProofSchema,
   }),
 ]);
@@ -267,8 +270,25 @@ export class InsuranceSimulations {
             );
     if (result.status === 'RECOVERED') {
       if (!token || 'selection' in body) throw RastaError.forbidden();
-      const { sample, window, offer } = result.selection;
+      const { adapterBinding, ...reviewed } = result.selection;
+      const { sample, window, offer } = reviewed;
       const renewal = body.operation === 'RENEWAL_RECOVERY';
+      if (renewal && adapterBinding !== undefined) throw RastaError.forbidden();
+      // Only a request-specific proof of the matched sale adapter crosses HTTP.
+      // Renewals and legacy unbound fixtures keep their original receipt tuple.
+      const saleAdapterProof =
+        adapterBinding === undefined
+          ? undefined
+          : createHmac('sha256', token)
+              .update(
+                JSON.stringify([
+                  'rasta:insurance-new-sale-adapter:v1',
+                  idempotencyKey,
+                  result.reference,
+                  adapterBinding,
+                ]),
+              )
+              .digest('base64url');
       const receiptProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
@@ -289,10 +309,16 @@ export class InsuranceSimulations {
             offer.currency,
             offer.premiumMinor,
             offer.deductibleMinor,
+            ...(saleAdapterProof ? [saleAdapterProof] : []),
           ]),
         )
         .digest('base64url');
-      return { ...result, receiptProof };
+      return {
+        ...result,
+        selection: reviewed,
+        ...(saleAdapterProof && { saleAdapterProof }),
+        receiptProof,
+      };
     }
     if (!bound || !token || result.status !== 'SIMULATED' || !('selection' in body)) return result;
 

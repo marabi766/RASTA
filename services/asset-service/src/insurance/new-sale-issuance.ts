@@ -43,7 +43,7 @@ export const insuranceSimulationQuerySchema = z.strictObject({});
 export type Recovered = {
   status: 'RECOVERED';
   reference: Receipt['reference'];
-  selection: z.infer<typeof fixtureCommandSchema>['selection'];
+  selection: NewSaleSelection;
   ownershipBinding: string;
 };
 export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
@@ -352,11 +352,10 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const current = await match();
     if (current?.key !== key || current.requestHash !== candidate.requestHash) return unverified;
     await recheckAccess(prepared.request);
-    const { kind, sample, window, offer } = selection;
     return {
       status: 'RECOVERED',
       reference: result.reference,
-      selection: { kind, sample, window, offer },
+      selection,
       ownershipBinding,
     };
   }
