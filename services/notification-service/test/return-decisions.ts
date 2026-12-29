@@ -63,6 +63,10 @@ export const returnAuthorization = {
   ruleKey: 'return.authorized',
   makeEvent: returnAuthorized,
   title: 'تأمین‌کننده درخواست مرجوعی را پذیرفت',
+  supplierNotice: {
+    title: 'پذیرش درخواست مرجوعی ثبت شد',
+    body: 'برای پیگیری ارسال کالا از سوی خریدار، جزئیات مرجوعی را ببینید.',
+  },
 } as const;
 
 export const returnRejection = {
@@ -70,6 +74,10 @@ export const returnRejection = {
   ruleKey: 'return.rejected',
   makeEvent: returnRejected,
   title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+  supplierNotice: {
+    title: 'رد درخواست مرجوعی ثبت شد',
+    body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+  },
 } as const;
 
 export const returnDecisions = [returnAuthorization, returnRejection] as const;

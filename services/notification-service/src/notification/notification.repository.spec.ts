@@ -33,7 +33,7 @@ import {
   orderSettlementFailed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
-import { returnRejection } from '../../test/return-decisions';
+import { returnAuthorization, returnDecisions, returnRejection } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnInspected } from '../../test/return-inspected';
@@ -168,7 +168,7 @@ const orderNotifications = [
   },
   ...orderDisputes,
   ...disputeResolutions,
-  returnRejection,
+  ...returnDecisions,
   { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
   { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
@@ -708,6 +708,7 @@ describe('notification dedupe window', () => {
 
   const supplierReturns = [
     'RETURN_REQUESTED',
+    'RETURN_AUTHORIZED',
     'RETURN_REJECTED',
     'RETURN_IN_TRANSIT',
     'RETURN_RECEIVED',
@@ -716,6 +717,7 @@ describe('notification dedupe window', () => {
   ] as const;
   const returnRuleKeys = {
     RETURN_REQUESTED: 'return.requested',
+    RETURN_AUTHORIZED: returnAuthorization.ruleKey,
     RETURN_REJECTED: returnRejection.ruleKey,
     RETURN_CANCELLED: 'return.cancelled',
     RETURN_IN_TRANSIT: 'return.in-transit',
@@ -942,6 +944,7 @@ describe('notification dedupe window', () => {
     supplier: string,
   ): EventEnvelope {
     if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
+    if (name === 'RETURN_AUTHORIZED') return returnAuthorization.makeEvent(buyer, supplier);
     if (name === 'RETURN_REJECTED') return returnRejection.makeEvent(buyer, supplier);
     if (name === 'RETURN_CANCELLED') return returnReceipts(buyer, supplier, 'AUTHORIZED').cancelled;
     if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
@@ -2211,7 +2214,7 @@ describe('notification dispatch transaction', () => {
   });
 
   it.each([
-    { makeEvent: returnRejection.makeEvent, buyerRule: returnRejection.ruleKey },
+    ...returnDecisions.map(({ makeEvent, ruleKey }) => ({ makeEvent, buyerRule: ruleKey })),
     { makeEvent: returnReceived, buyerRule: 'return.received' },
     { makeEvent: returnInspected, buyerRule: 'return.inspected' },
     { makeEvent: returnResolved, buyerRule: 'return.resolved' },
@@ -2232,6 +2235,8 @@ describe('notification dispatch transaction', () => {
       h.recipients.push(
         { userId: 'seller', role: 'SUPPLIER', email: null },
         { userId: 'foreign-consent', role: 'SUPPLIER', email: null },
+        { userId: 'purchaser', role: 'PROCUREMENT_USER', email: null },
+        { userId: 'auditor', role: 'AUDITOR', email: null },
         { userId: 'mixed', role: 'SUPPLIER', email: null },
         { userId: 'mixed', role: 'AUDITOR', email: null },
       );
@@ -2250,6 +2255,8 @@ describe('notification dispatch transaction', () => {
         { ...consent, userId: 'seller' },
         { ...consent, userId: 'foreign-consent', organizationId: 'ORG-FOREIGN' },
         { ...consent, userId: 'former-member' },
+        { ...consent, userId: 'purchaser' },
+        { ...consent, userId: 'auditor' },
         { ...consent, userId: 'mixed' },
       ];
       h.findPreferences.mockImplementation(async ({ where }) =>
@@ -2980,6 +2987,7 @@ describe('provincial notification claims', () => {
         'return.requested',
         'return.requested-supplier',
         'return.authorized',
+        'return.authorized-supplier',
         'return.rejected',
         'return.rejected-supplier',
         'return.cancelled',
@@ -3036,6 +3044,7 @@ describe('provincial notification claims', () => {
         'return.requested',
         'return.requested-supplier',
         'return.authorized',
+        'return.authorized-supplier',
         'return.rejected',
         'return.rejected-supplier',
         'return.cancelled',
