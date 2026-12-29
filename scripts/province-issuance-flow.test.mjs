@@ -700,6 +700,61 @@ test('missing or mismatched asset evidence blocks production and stale delivery'
   assert.deepEqual(flow.history(), []);
 });
 
+test('a late insurance reply cannot award or reverse points without a fresh read', async (t) => {
+  let lookup = () => active;
+  const source = insuranceSource(() => lookup());
+  const issue = await signal(source, 'ISSUED');
+  const revoke = await signal(
+    insuranceSource(() => cancelled),
+    'REVOKED',
+  );
+  const flow = await rewards(t, source.readIssuance);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  async function delayed(event, late) {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    lookup = () => {
+      entered.resolve();
+      return response.promise;
+    };
+    const pending = flow.deliver(event);
+    await entered.promise;
+    // Advance the owner deadline before the delayed source becomes available.
+    t.mock.timers.tick(1001);
+    response.resolve(late);
+    assert.deepEqual(await pending, { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' });
+  }
+
+  await delayed(issue, active);
+  assert.deepEqual(flow.resolved, []);
+  assert.equal(flow.statement(), null);
+  assert.deepEqual(flow.history(), []);
+
+  lookup = () => active;
+  assert.deepEqual(await flow.deliver(issue), {
+    status: 'SIMULATED',
+    addedPoints: 30,
+    frozenPoints: 30,
+  });
+  assert.deepEqual(await flow.deliver(issue), {
+    status: 'REPLAY',
+    addedPoints: 0,
+    frozenPoints: 30,
+  });
+  assertOwnerAward(flow);
+
+  await delayed(revoke, cancelled);
+  assertOwnerAward(flow);
+  lookup = () => cancelled;
+  assert.deepEqual(await flow.deliver(revoke), { status: 'SIMULATED', addedPoints: -30 });
+  assert.deepEqual(await flow.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
+  assert.deepEqual(await flow.deliver(issue), unconfirmed);
+  assertOwnerAward(flow, -30);
+  assert.deepEqual(flow.resolved, [issued]);
+  assert.deepEqual(flow.reads, Array(7).fill(ownerRead()));
+});
+
 test('unconfirmed and unavailable owner reads fail closed before rule selection', async (t) => {
   const issue = await signal(
     insuranceSource(() => active),
