@@ -2285,10 +2285,12 @@ describe('reading', () => {
             const first = await read(candidate);
             const second = await read(candidate);
             const changed = await read({ ...candidate, policyNumber: 'NEW-08' });
+            const repriced = await read({ ...candidate, premiumMinor: '234561' });
             expect(first.token).not.toBe(second.token);
             expect(first.receiptSnapshot).toBeTruthy();
             expect(second.receiptSnapshot).toBe(first.receiptSnapshot);
             expect(changed.receiptSnapshot).not.toBe(first.receiptSnapshot);
+            expect(repriced.receiptSnapshot).not.toBe(first.receiptSnapshot);
           });
 
           it('binds a receipt match to a fresh read of the same owner, policy and session', async () => {
@@ -2332,10 +2334,12 @@ describe('reading', () => {
                 issuance: 'ISSUED',
               });
             });
-            expect(reply.urls).toEqual([endpoint + '/insurance-policies']);
+            expect(reply.urls).toHaveLength(1);
+            expectVerificationUrl(reply.urls[0]!, manager, [candidate]);
             for (const changed of [
               { ...candidate, verification: undefined },
               { ...candidate, policyNumber: 'CHANGED' },
+              { ...candidate, premiumMinor: '234561' },
               { ...candidate, organizationId: 'ORG_2' },
             ]) {
               expect(await withFetch(answering([changed]).impl, check)).toEqual(denied);
@@ -4949,6 +4953,41 @@ describe('reading', () => {
     });
   });
 
+  function expectVerificationUrl(
+    input: string,
+    manager: WebSession,
+    policies: readonly Omit<
+      typeof POLICY,
+      'assetId' | 'organizationId' | 'documentId' | 'daysUntilExpiry'
+    >[],
+  ): void {
+    const { searchParams } = new URL(input);
+    const checkId = searchParams.get('checkId');
+    expect(checkId).toMatch(/^[a-f0-9-]{36}$/);
+    const digest = (fields: readonly unknown[]): string =>
+      createHmac('sha256', manager.accessToken).update(JSON.stringify(fields)).digest('base64url');
+    const checks = policies.map((policy) => {
+      const snapshot = digest([
+        'rasta:insurance-policy:v1',
+        manager.organizationId,
+        ASSET,
+        policy.id,
+        policy.status,
+        policy.policyNumber,
+        policy.insurerName,
+        policy.coverage,
+        policy.validFrom,
+        policy.validTo,
+        policy.premiumMinor,
+        policy.insuredValueMinor,
+      ]);
+      return digest(['rasta:insurance-verification:v1', checkId, snapshot]);
+    });
+    expect(input).toBe(
+      `http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies?checkId=${checkId}&verificationChecks=${checks.join('.')}`,
+    );
+  }
+
   describe('fixture status refresh', () => {
     const manager = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']) };
     const outage = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
@@ -5004,7 +5043,7 @@ describe('reading', () => {
       );
       expect(get).toHaveBeenCalledTimes(1);
       const [url, init] = get.mock.calls[0]!;
-      expect(String(url)).toBe(`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`);
+      expectVerificationUrl(String(url), manager, [row, second, third]);
       expect(init?.method ?? 'GET').toBe('GET');
       expect(init?.body).toBeUndefined();
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
@@ -5232,9 +5271,7 @@ describe('reading', () => {
           }
         });
         for (const [url, init] of get.mock.calls) {
-          expect(String(url)).toBe(
-            `http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`,
-          );
+          expectVerificationUrl(String(url), manager, [row]);
           expect(init?.method ?? 'GET').toBe('GET');
           expect(init?.body).toBeUndefined();
           const headers = new Headers(init?.headers);
@@ -5242,6 +5279,9 @@ describe('reading', () => {
           expect(headers.has('Idempotency-Key')).toBe(false);
         }
         expect(urls).toHaveLength(2);
+        expect(
+          new Set(urls.map((url) => new URL(url).searchParams.get('verificationChecks'))).size,
+        ).toBe(2);
       },
     );
 
@@ -5308,6 +5348,13 @@ describe('reading', () => {
       });
       const expired = { ...match, status: 'EXPIRED', issuance: issued };
       expect(await withFetch(answering([expired]).impl, check)).toEqual({ kind: 'UNAVAILABLE' });
+      for (const terms of [{ premiumMinor: '120000001' }, { insuredValueMinor: '0' }]) {
+        expect(
+          await withFetch(answering([{ ...match, ...terms, issuance: issued }]).impl, check),
+        ).toEqual({
+          kind: 'UNAVAILABLE',
+        });
+      }
     });
 
     it('rejects stale targets, write fields, invalid CSRF and lost role or tenant before reading', async () => {

@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -823,6 +823,26 @@ describe('InsuranceService', () => {
           JSON.stringify(['rasta:insurance-document:v1', DEH1, ASSET_ID, checkId, ref.documentId]),
         )
         .digest('base64url');
+      const digest = (fields: readonly unknown[]): string =>
+        createHmac('sha256', BEARER).update(JSON.stringify(fields)).digest('base64url');
+      const verificationCheck = digest([
+        'rasta:insurance-verification:v1',
+        checkId,
+        digest([
+          'rasta:insurance-policy:v1',
+          DEH1,
+          ASSET_ID,
+          policy.id,
+          policy.status,
+          policy.policyNumber,
+          policy.insurerName,
+          policy.coverage,
+          policy.validFrom.toISOString(),
+          policy.validTo.toISOString(),
+          dto.premiumMinor,
+          null,
+        ]),
+      ]);
       let app: INestApplication;
 
       async function start(
@@ -1238,9 +1258,59 @@ describe('InsuranceService', () => {
         }
       });
 
+      it('rejects malformed or mixed verification checks without reading the dossier', async () => {
+        const { http, findMany, findById } = await start(enabled);
+        for (const query of [
+          { verificationChecks: verificationCheck },
+          { checkId: 'invalid', verificationChecks: verificationCheck },
+          { checkId, verificationChecks: '' },
+          { checkId, verificationChecks: 'invalid' },
+          { checkId, verificationChecks: verificationCheck + '.' },
+          { checkId, verificationChecks: [verificationCheck, documentCheck] },
+          { checkId, verificationChecks: [verificationCheck, verificationCheck].join('.') },
+          { checkId, verificationChecks: verificationCheck, documentCheck },
+          { checkId, verificationChecks: verificationCheck, policyId: policy.id },
+          {
+            checkId,
+            verificationChecks: Array.from({ length: 51 }, (_, index) =>
+              String(index).padStart(43, 'a'),
+            ).join('.'),
+          },
+        ]) {
+          await http
+            .get(path)
+            .set('Authorization', 'Bearer ' + BEARER)
+            .query(query)
+            .expect(400);
+        }
+        await http.get(path).query({ checkId, verificationChecks: verificationCheck }).expect(401);
+        expect(findById).not.toHaveBeenCalled();
+        expect(findMany).not.toHaveBeenCalled();
+      });
+
+      it('accepts a bounded batch and returns no history for unmatched or replayed selectors', async () => {
+        const { http, findRefs } = await start(enabled);
+        const checks = Array.from({ length: 49 }, (_, index) => digest([index]));
+        const query = { checkId, verificationChecks: [...checks, verificationCheck].join('.') };
+        const read = (token: string) => http.get(path).set('Authorization', 'Bearer ' + token);
+        const response = await read(BEARER).query(query).expect(200);
+        expect(response.body).toMatchObject([{ id: policy.id, premiumMinor: dto.premiumMinor }]);
+        await read('other-token').query(query).expect(200, []);
+        await read(BEARER)
+          .query({ ...query, checkId: randomUUID() })
+          .expect(200, []);
+        await read(BEARER).query({ checkId, verificationChecks: documentCheck }).expect(200, []);
+        expect(findRefs).not.toHaveBeenCalled();
+      });
+
       it('does not resolve dossier selections without comparison access', async () => {
-        const { check, findRefs } = await start(enabled, DEH1, ['DRIVER']);
+        const { check, findRefs, http } = await start(enabled, DEH1, ['DRIVER']);
         expect((await check().expect(200)).body[0]).not.toHaveProperty('documentLink');
+        await http
+          .get(path)
+          .set('Authorization', 'Bearer ' + BEARER)
+          .query({ checkId, verificationChecks: verificationCheck })
+          .expect(200, []);
         expect(findRefs).not.toHaveBeenCalled();
       });
 

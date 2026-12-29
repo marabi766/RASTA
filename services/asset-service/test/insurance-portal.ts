@@ -155,7 +155,13 @@ export function connectInsurancePortal(
     const quote =
       method === 'GET' &&
       (path === `${assetPath}/insurance-quotes?includeOverlap=true` || renewalQuotes.has(path));
-    const list = method === 'GET' && path === `${assetPath}/insurance-policies`;
+    const list =
+      method === 'GET' &&
+      url.pathname === `${assetPath}/insurance-policies` &&
+      (!url.search ||
+        /^\?checkId=[a-f0-9-]{36}&verificationChecks=[A-Za-z0-9_-]{43}(?:\.[A-Za-z0-9_-]{43}){0,49}$/.test(
+          url.search,
+        ));
     if (
       url.origin !== env.API_GATEWAY_URL ||
       headers.get('authorization') !== `Bearer ${session.accessToken}` ||

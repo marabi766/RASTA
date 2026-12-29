@@ -45,7 +45,11 @@ import {
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
-import { insurancePolicyListSchema, policyListQuerySchema } from '../insurance/policy-list';
+import {
+  insurancePolicyListSchema,
+  policyListQuerySchema,
+  type PolicyListQuery,
+} from '../insurance/policy-list';
 import { insuranceSimulationQuerySchema } from '../insurance/new-sale-issuance';
 import {
   InsuranceSimulations,
@@ -254,7 +258,8 @@ export class AssetController {
     summary: 'Insurance policies on this asset',
     description:
       'Comparison-authorized current-owner rows may include independent OFFLINE issuance evidence (ISSUED, REVOKED or UNAVAILABLE). A fixture comparison, policy status or simulation receipt cannot confirm issuance. No live insurer, coverage or payment check is made. ' +
-      'Optional checkId (fresh UUID) and documentCheck must be supplied together. documentCheck is base64url HMAC-SHA256 with the bearer token over JSON ["rasta:insurance-document:v1", organizationId, assetId, checkId, documentId]. Only a readable current dossier selection can yield documentLink on comparison-authorized current-owner rows. Missing evidence means unknown. This does not confirm a submission or issuance. ' +
+      'For a targeted check supply checkId (fresh UUID) and exactly one of documentCheck or verificationChecks. HMAC means base64url HMAC-SHA256 with the bearer token over a compact JSON array. documentCheck is HMAC(["rasta:insurance-document:v1", organizationId, assetId, checkId, documentId]). Only a readable current dossier selection can yield documentLink on comparison-authorized current-owner rows. Missing evidence means unknown. This does not confirm a submission or issuance. ' +
+      'verificationChecks is a dot-separated list of 1–50 distinct HMAC(["rasta:insurance-verification:v1", checkId, snapshot]) values. snapshot is HMAC(["rasta:insurance-policy:v1", organizationId, assetId, id, status, policyNumber, insurerName, coverage, validFrom, validTo, premiumMinor, insuredValueMinor]) using the listed UTC instants and nullable rial strings. Only matching comparable rows return, without renewal blocker IDs. The full dossier still governs ownership and renewal checks. ' +
       'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only MISMATCH includes mismatchedFields, a nonempty list of distinct field names (policyNumber, insurerName, coverage, validFrom, validTo). For MATCH and MISMATCH, scope IDENTITY_ONLY covers the number, insurer and coverage type. IDENTITY_AND_PERIOD also compares both UTC boundaries. Missing scope gives no assurance of a period match. Partial periods yield UNAVAILABLE without scope. Reference values are never returned. Recorded status is independent. renewalEligible gates the preview. Within comparison scope, renewalOpensAt is the UTC start of the warning period clipped to the policy start for unexpired active third-party coverage. Blocked previews include renewalUnavailableReason (NOT_STARTED, TOO_EARLY, EXPIRED, INACTIVE, UNSUPPORTED_COVERAGE or OVERLAP). On OVERLAP, optional renewalBlockingPolicyIds references active overlapping policies in this list only when both records belong to the current ownership generation. Transferred coverage can still block renewal without a reference.',
   })
   @ApiOkResponse({
@@ -262,11 +267,15 @@ export class AssetController {
   })
   policies(
     @Param('id') id: string,
-    @ValidatedQuery(policyListQuerySchema) query: { checkId?: string; documentCheck?: string } = {},
+    @ValidatedQuery(policyListQuerySchema) query: PolicyListQuery = {},
     @Headers('authorization') authorization?: string,
   ): ReturnType<InsuranceService['listPolicies']> {
     const bearer = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
-    const { checkId, documentCheck } = query;
+    const { checkId, documentCheck, verificationChecks } = query;
+    if (checkId && verificationChecks) {
+      if (!bearer) throw RastaError.unauthenticated('Missing bearer token');
+      return this.insurance.listPolicies(id, { checkId, verificationChecks, bearer });
+    }
     return this.insurance.listPolicies(
       id,
       checkId && documentCheck && bearer ? { checkId, documentCheck, bearer } : undefined,

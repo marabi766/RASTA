@@ -61,6 +61,7 @@ import {
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
+  POLICY_COMPARISON_FIELDS,
   verifyPolicy,
   type PolicyVerification,
   type PolicyVerificationAdapter,
@@ -114,6 +115,8 @@ interface ComparisonPolicy {
   status: string;
   validFrom: Date;
   validTo: Date;
+  premiumMinor?: bigint | null;
+  insuredValueMinor?: bigint | null;
 }
 
 const comparisonPolicySelect = {
@@ -134,6 +137,7 @@ const comparisonPolicySelect = {
 function coverageChanges(
   before: readonly ComparisonPolicy[],
   after: readonly ComparisonPolicy[],
+  compareAmounts: boolean,
 ): ComparisonPolicy[] {
   const previous = new Map(before.map((row) => [row.id, row]));
   const changes: ComparisonPolicy[] = [];
@@ -146,6 +150,9 @@ function coverageChanges(
       original.ownershipGeneration === row.ownershipGeneration &&
       original.coverage === row.coverage &&
       original.status === row.status &&
+      (!compareAmounts ||
+        (original.premiumMinor === row.premiumMinor &&
+          original.insuredValueMinor === row.insuredValueMinor)) &&
       original.validFrom.getTime() === row.validFrom.getTime() &&
       original.validTo.getTime() === row.validTo.getTime()
     ) {
@@ -177,6 +184,33 @@ type RenewalDecision =
   | { eligible: false; reason: 'OVERLAP'; opensAt: string; blockingPolicyIds: string[] };
 
 type DocumentCheck = { checkId: string; documentCheck: string; bearer: string };
+type VerificationCheck = { checkId: string; verificationChecks: string; bearer: string };
+
+// Match the wire representation signed by the portal. A digest only narrows
+// an already authorized dossier and cannot establish ownership or issuance.
+function verificationSelector(
+  organizationId: string,
+  assetId: string,
+  { checkId, verificationChecks, bearer }: VerificationCheck,
+): (policy: PolicyRow) => boolean {
+  const checks = new Set(verificationChecks.split('.'));
+  const digest = (fields: readonly (string | null)[]): string =>
+    createHmac('sha256', bearer).update(JSON.stringify(fields)).digest('base64url');
+  return (policy) => {
+    const row = toPolicyView(policy);
+    const snapshot = digest([
+      'rasta:insurance-policy:v1',
+      organizationId,
+      assetId,
+      row.id,
+      row.status,
+      ...POLICY_COMPARISON_FIELDS.map((field) => row[field]),
+      row.premiumMinor,
+      row.insuredValueMinor,
+    ]);
+    return checks.has(digest(['rasta:insurance-verification:v1', checkId, snapshot]));
+  };
+}
 const documentReference = referenceId()
   .min(1)
   .max(64)
@@ -821,7 +855,10 @@ export class InsuranceService {
     return uniquePolicyDocument(current) === documentId ? documentId : undefined;
   }
 
-  async listPolicies(assetId: string, check?: DocumentCheck): Promise<ListedPolicy[]> {
+  async listPolicies(
+    assetId: string,
+    check?: DocumentCheck | VerificationCheck,
+  ): Promise<ListedPolicy[]> {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
     if (!Number.isSafeInteger(ownershipGeneration) || ownershipGeneration < 0) {
@@ -836,45 +873,72 @@ export class InsuranceService {
 
     // Validate the whole dossier before projecting premiums. A transfer updates
     // the tenant but preserves the generation in which a policy was recorded (Q-66).
-    const assertScope = (
-      row: Pick<(typeof rows)[number], 'assetId' | 'organizationId' | 'deletedAt'>,
+    const assertDossier = (
+      policies: readonly Pick<
+        (typeof rows)[number],
+        'id' | 'assetId' | 'organizationId' | 'deletedAt'
+      >[],
     ): void => {
-      if (
-        !row ||
-        row.assetId !== assetId ||
-        row.organizationId !== organizationId ||
-        row.deletedAt !== null
-      ) {
-        throw RastaError.notFound('Asset', assetId);
+      const ids = new Set<string>();
+      for (const row of policies) {
+        if (
+          !row ||
+          row.assetId !== assetId ||
+          row.organizationId !== organizationId ||
+          row.deletedAt !== null ||
+          ids.has(row.id)
+        ) {
+          throw RastaError.notFound('Asset', assetId);
+        }
+        ids.add(row.id);
       }
     };
-    rows.forEach(assertScope);
+    assertDossier(rows);
     // History is broader than comparison access. Never consult evidence for a prior owner.
     const mayVerify = status !== 'DECOMMISSIONED' && this.canCompare();
-    const checks = await Promise.all(
-      rows.map((row) =>
-        mayVerify && row.ownershipGeneration === ownershipGeneration
-          ? Promise.all([
-              verifyPolicy(this.verification, row),
-              readPolicyIssuance(this.issuance, row),
-            ])
-          : undefined,
+    const matches =
+      check && 'verificationChecks' in check
+        ? verificationSelector(organizationId, assetId, check)
+        : undefined;
+    const candidates = mayVerify
+      ? rows.filter(
+          (row) => row.ownershipGeneration === ownershipGeneration && (!matches || matches(row)),
+        )
+      : [];
+    const checks = new Map(
+      await Promise.all(
+        candidates.map(
+          async (row) =>
+            [
+              row.id,
+              await Promise.all([
+                verifyPolicy(this.verification, row),
+                readPolicyIssuance(this.issuance, row),
+              ]),
+            ] as const,
+        ),
       ),
     );
 
-    const checked = checks.some(Boolean);
+    const checked = checks.size > 0;
     const selected =
-      check && checked ? await this.selectedDocument(organizationId, assetId, check) : undefined;
+      check && 'documentCheck' in check && checked
+        ? await this.selectedDocument(organizationId, assetId, check)
+        : undefined;
     // Recheck the source and any requested document association after all evidence lookups.
     let changes: ComparisonPolicy[] = [];
     let currentDocuments: ReadonlyMap<string, string | null> | undefined;
     if (checked) {
       const coverage = await this.repository.client.insurancePolicy.findMany({
         where,
-        select: { ...comparisonPolicySelect, ...(selected && { documentId: true }) },
+        select: {
+          ...comparisonPolicySelect,
+          ...(matches && { premiumMinor: true, insuredValueMinor: true }),
+          ...(selected && { documentId: true }),
+        },
       });
-      coverage.forEach(assertScope);
-      changes = coverageChanges(rows, coverage);
+      assertDossier(coverage);
+      changes = coverageChanges(rows, coverage, !!matches);
       if (selected) {
         currentDocuments = new Map(coverage.map(({ id, documentId }) => [id, documentId]));
       }
@@ -890,12 +954,16 @@ export class InsuranceService {
     const now = new Date();
     const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
     const changedIds = new Set(changes.map(({ id }) => id));
-    return rows.map((row, index) => {
+    // A targeted read must not return stale history or identify unselected blockers.
+    const visible = matches
+      ? candidates.filter((row) => canCompare && !changedIds.has(row.id))
+      : rows;
+    return visible.map((row) => {
       const history = toPolicyView(row, now.getTime());
       // Keep the history snapshot, but never attach evidence to removed or amended coverage.
       if (!canCompare || changedIds.has(row.id)) return { ...history, renewalEligible: false };
 
-      const [verification, issuance] = checks[index] ?? [];
+      const [verification, issuance] = checks.get(row.id) ?? [];
       // A changed attachment invalidates only this comparison, independently of coverage.
       const result =
         verification && selected && currentDocuments?.get(row.id) === row.documentId
@@ -911,7 +979,10 @@ export class InsuranceService {
         renewalEligible: decision?.eligible === true,
         ...(decision?.opensAt ? { renewalOpensAt: decision.opensAt } : {}),
         ...(decision && !decision.eligible ? { renewalUnavailableReason: decision.reason } : {}),
-        ...(decision && 'blockingPolicyIds' in decision && decision.blockingPolicyIds.length
+        ...(!matches &&
+        decision &&
+        'blockingPolicyIds' in decision &&
+        decision.blockingPolicyIds.length
           ? { renewalBlockingPolicyIds: decision.blockingPolicyIds }
           : {}),
       };
