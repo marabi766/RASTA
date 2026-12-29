@@ -11,6 +11,14 @@ import { submitReview, submitDecision, submitDecisionReceipt } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
 const REVIEW_UNKNOWN = 'نتیجهٔ ثبت بررسی مشخص نیست.';
+const DECISION_UNKNOWN = 'نتیجهٔ ثبت تصمیم مشخص نیست.';
+// Only the receipt lookup was refused. The usual write messages can suggest resending the decision.
+const RECEIPT_REFUSAL_MESSAGES: Readonly<Record<SessionRefusal, string>> = {
+  NO_SESSION: 'نشست شما پایان یافته است. دوباره وارد شوید.',
+  NO_ORGANIZATION:
+    'برای این ورود هیچ سازمانی انتخاب نشده است. با عضویت در همان سازمان دوباره وارد شوید.',
+  SESSION_UNAVAILABLE: 'بررسی نشست شما موقتاً ممکن نیست.',
+};
 const GRANT_LABEL = 'تأیید این گام';
 const REJECT_LABEL = 'رد این گام';
 const MAX_REASON_LENGTH = 500;
@@ -45,6 +53,15 @@ async function confirmReview(previous: ReviewState | null, form: FormData): Prom
 
 type StepControls = { csrf: string; refreshLink: React.ReactElement };
 type ReviewControls = StepControls & { review: string };
+type DecisionState =
+  | DecisionResult
+  | { kind: 'RECOVER'; original: FormData }
+  | { kind: 'RECEIPT_REFUSED'; reason: SessionRefusal };
+type DecisionControls = {
+  result: Exclude<DecisionState, { kind: 'REFUSED' | 'RECEIPT_REFUSED' }> | null;
+  action: (form: FormData) => void;
+  pending: boolean;
+};
 
 export function ReviewForm({
   scope,
@@ -55,7 +72,27 @@ export function ReviewForm({
   return <ScopedReview key={scope} {...props} />;
 }
 
-function ScopedReview({ csrf, review, refreshLink }: ReviewControls): React.JSX.Element {
+function ScopedReview(props: ReviewControls): React.JSX.Element {
+  const [result, action, pending] = useActionState(confirmDecision, null);
+  // Unmount the recorded proof and draft on refusal, keeping only the terminal result in this scope.
+  if (result?.kind === 'RECEIPT_REFUSED')
+    return (
+      <Alert tone="danger" title={DECISION_UNKNOWN}>
+        <p>{RECEIPT_REFUSAL_MESSAGES[result.reason]}</p>
+        <p>تصمیم را دوباره ارسال نکنید. پس از دسترسی به کارتابل، وضعیت این گام را بررسی کنید.</p>
+      </Alert>
+    );
+  if (result?.kind === 'REFUSED')
+    return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
+  return <ReviewStep {...props} decision={{ result, action, pending }} />;
+}
+
+function ReviewStep({
+  csrf,
+  review,
+  refreshLink,
+  decision,
+}: ReviewControls & { decision: DecisionControls }): React.JSX.Element {
   const [result, action, pending] = useActionState(confirmReview, null);
   const confirmationId = useId();
   if (result?.kind === 'RETRY_REFUSED')
@@ -74,7 +111,7 @@ function ScopedReview({ csrf, review, refreshLink }: ReviewControls): React.JSX.
           ثبت بررسی به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست.
         </Alert>
         {'proof' in result ? (
-          <DecisionForm csrf={csrf} proof={result.proof} refreshLink={refreshLink} />
+          <DecisionForm {...decision} csrf={csrf} proof={result.proof} refreshLink={refreshLink} />
         ) : (
           refreshLink
         )}
@@ -125,8 +162,6 @@ function ScopedReview({ csrf, review, refreshLink }: ReviewControls): React.JSX.
   );
 }
 
-type DecisionState = DecisionResult | { kind: 'RECOVER'; original: FormData };
-
 // Retain the original request locally even if the server action reply itself is lost.
 async function confirmDecision(
   previous: DecisionState | null,
@@ -135,11 +170,12 @@ async function confirmDecision(
   if (previous && previous.kind !== 'INVALID' && previous.kind !== 'RECOVER') return previous;
   const recovery = previous?.kind === 'RECOVER' ? previous : null;
   try {
-    const result = recovery
-      ? await submitDecisionReceipt(recovery.original)
-      : await submitDecision(form);
-    if (result.kind === 'CONFIRMED') return result;
-    if (recovery) return recovery;
+    if (recovery) {
+      const receipt = await submitDecisionReceipt(recovery.original);
+      if (receipt.kind === 'REFUSED') return { kind: 'RECEIPT_REFUSED', reason: receipt.reason };
+      return receipt.kind === 'CONFIRMED' ? receipt : recovery;
+    }
+    const result = await submitDecision(form);
     if (result.kind !== 'UNKNOWN_OUTCOME') return result;
   } catch {
     // Only a matching receipt can settle the attempt.
@@ -151,16 +187,16 @@ function DecisionForm({
   csrf,
   proof,
   refreshLink,
-}: StepControls & { proof: string }): React.JSX.Element {
+  result,
+  action,
+  pending,
+}: StepControls & DecisionControls & { proof: string }): React.JSX.Element {
   const grantId = useId();
   const rejectId = useId();
-  const [result, action, pending] = useActionState(confirmDecision, null);
   const [choice, setChoice] = useState<'GRANT' | 'REJECT'>();
   const [reason, setReason] = useState('');
   const reasonError = choice === 'REJECT' ? rejectionError(reason) : undefined;
   const invalidDecision = !choice || reasonError !== undefined;
-  if (result?.kind === 'REFUSED')
-    return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'UNAVAILABLE')
     return (
       <Alert className="mt-4" tone="warning" title="ثبت تصمیم تأیید نشد." actions={refreshLink}>
@@ -192,7 +228,7 @@ function DecisionForm({
     >
       {result?.kind === 'RECOVER' ? (
         <>
-          <Alert tone="warning" title="نتیجهٔ ثبت تصمیم مشخص نیست.">
+          <Alert tone="warning" title={DECISION_UNKNOWN}>
             فقط رسید همین تصمیم را پیگیری کنید. تصمیم دوباره ارسال نمی‌شود.
           </Alert>
           <Button type="submit" disabled={pending}>
