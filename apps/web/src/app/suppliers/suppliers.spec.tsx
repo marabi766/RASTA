@@ -3,9 +3,12 @@ import { parse as parseQuery } from 'node:querystring';
 import { render, screen, within, type BoundFunctions, type queries } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import { submitInventoryCommand } from '@/app/inventory/inventory-actions';
 import { GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
+import { seal } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import {
   fetchSupplier,
   fetchSuppliers,
@@ -53,6 +56,7 @@ const mockCallGateway = jest.fn();
 const mockCallGatewayWrite = jest.fn();
 const mockCurrentSession = jest.fn();
 const mockReadUnresolved = jest.fn();
+jest.mock('@/app/inventory/inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
 jest.mock('@/server/current-session', () => ({ currentSession: () => mockCurrentSession() }));
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
@@ -544,13 +548,15 @@ describe('a malformed timestamp, from the response to the page', () => {
  * currently valid", "no documents", no next page).
  */
 describe('supplier reads from the response to the page', () => {
+  const testSessionKey = 'a-secret-that-is-long-enough-to-be-a-key';
+
   beforeEach(() => {
     Object.assign(process.env, {
       API_GATEWAY_URL: 'http://gateway.test:3000',
       OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
       OIDC_CLIENT_ID: 'rasta-web',
       WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
-      WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+      WEB_SESSION_SECRET: testSessionKey,
     });
   });
 
@@ -648,6 +654,7 @@ describe('supplier reads from the response to the page', () => {
     const comparison = `fromProduct=PRD_1&${comparisonFilters}`;
     const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
     const orderLabel = 'بازگشت به سفارش خرید';
+    const stockLabel = 'بازگشت به موجودی محصول';
     const comparisonLabel = 'بازگشت به مقایسهٔ پیشنهادها';
 
     beforeEach(() => {
@@ -657,6 +664,7 @@ describe('supplier reads from the response to the page', () => {
 
     afterEach(() => {
       expect(mockCallGatewayWrite).not.toHaveBeenCalled();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
     });
 
     function queueDirectory(items: SupplierSummary[], nextCursor: string | null = null): void {
@@ -687,21 +695,25 @@ describe('supplier reads from the response to the page', () => {
     }
 
     function expectOwnerReads(...paths: string[]): void {
+      expectOrganizationReads(owner.organizationId, ...paths);
+    }
+
+    function expectOrganizationReads(organizationId: string, ...paths: string[]): void {
       expect(mockCallGateway).toHaveBeenCalledTimes(paths.length);
       paths.forEach((path, index) => {
         const [request] = mockCallGateway.mock.calls[index]!;
         expect(request).toMatchObject({
           path,
-          credential: { organizationId: owner.organizationId },
+          credential: { organizationId },
         });
         expect(request.method ?? 'GET').toBe('GET');
         expect(request.body).toBeUndefined();
       });
     }
 
-    function retryHref(link: HTMLAnchorElement, origin = ''): string {
+    function retryHref(link: HTMLAnchorElement, origin = '', viewer = owner): string {
       expect(link.pathname).toBe('/suppliers/SUP_1');
-      expect(parseQuery(link.search.slice(1))).toEqual(boundQuery(owner, parseQuery(origin)));
+      expect(parseQuery(link.search.slice(1))).toEqual(boundQuery(viewer, parseQuery(origin)));
       expect(link.hash).toBe('');
       expect(link.closest('form')).toBeNull();
       expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
@@ -710,6 +722,7 @@ describe('supplier reads from the response to the page', () => {
 
     function expectNoPrivateRecord(): void {
       expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
+      expect(screen.queryByRole('link', { name: stockLabel })).toBeNull();
       expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
       expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
@@ -933,6 +946,7 @@ describe('supplier reads from the response to the page', () => {
       expect(document.querySelector('form')).toBeNull();
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
       expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
+      expect(screen.queryByRole('link', { name: stockLabel })).toBeNull();
       if (parseQuery(origin).fromProduct) {
         expectComparisonReturn('');
       } else {
@@ -941,6 +955,7 @@ describe('supplier reads from the response to the page', () => {
       const href = retryHref(
         screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }),
         origin,
+        viewer,
       );
       view.unmount();
       return href;
@@ -949,18 +964,22 @@ describe('supplier reads from the response to the page', () => {
     async function expectRecoveredDetail(
       href: string,
       status: 'MEASURED' | 'UNAVAILABLE',
+      viewer = owner,
     ): Promise<ReturnType<typeof render>> {
+      const { organizationId } = viewer;
       const data =
         status === 'MEASURED'
-          ? measured
+          ? { ...measured, organizationId }
           : {
               supplierId: SUPPLIER.id,
-              organizationId: owner.organizationId,
+              organizationId,
               status,
               reason: 'INSUFFICIENT_DATA',
             };
-      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE }).mockResolvedValueOnce({ data });
-      const view = render(await readPage(href));
+      mockCallGateway
+        .mockResolvedValueOnce({ data: { ...DETAIL_WIRE, organizationId } })
+        .mockResolvedValueOnce({ data });
+      const view = render(await readPage(href, viewer));
 
       expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
       expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
@@ -1356,9 +1375,111 @@ describe('supplier reads from the response to the page', () => {
       const order = { ...COMPLETED_ORDER, buyerOrganizationId: platform.organizationId };
       const orderPath = `/v1/orders/${ORDER_ID}`;
 
-      function recordHref(origin: string): string {
-        return `/suppliers/SUP_1?${origin}&ctx=${pageContext(owner)}`;
+      function recordHref(origin: string, viewer = owner): string {
+        return `/suppliers/SUP_1?${origin}&ctx=${pageContext(viewer)}`;
       }
+
+      describe('inventory origin', () => {
+        const organizationId = 'ORG-SELLER';
+        const stockOwner = {
+          ...owner,
+          organizationId,
+          accessToken: actingAccessToken(organizationId, ['SUPPLIER', 'ORGANIZATION_ADMIN']),
+        };
+        const selection = {
+          warehouse: 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZZ',
+          productId: 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ',
+          stockItemId: 'SKI_17',
+        };
+
+        function stockOrigin(supplierId = SUPPLIER.id, ttlSeconds = 60): string {
+          const sealed = seal(selection, testSessionKey);
+          const purpose = `supplier-stock-review:${supplierId}`;
+          return `fromStock=${signPayload(stockOwner, purpose, { sealed }, ttlSeconds)}`;
+        }
+
+        function stockRetry(status = 503): Promise<string> {
+          const origin = stockOrigin();
+          return failedDetailRead(status, recordHref(origin, stockOwner), origin, stockOwner);
+        }
+
+        it.each([
+          [503, 'MEASURED'],
+          [429, 'UNAVAILABLE'],
+        ] as const)(
+          'restores the exact stock row after %i with %s standing',
+          async (status, standing) => {
+            const retry = await stockRetry(status);
+            await expectRecoveredDetail(retry, standing, stockOwner);
+            const back = screen.getByRole('link', { name: stockLabel });
+            expect(back).toHaveAttribute(
+              'href',
+              `/inventory?warehouse=${selection.warehouse}&productId=${selection.productId}&ctx=${pageContext(stockOwner)}#stock-row-${selection.stockItemId}`,
+            );
+            expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+            expect(document.body.innerHTML).not.toContain('fromStock');
+            expectOrganizationReads(organizationId, detailPath, detailPath, performancePath);
+          },
+        );
+
+        it('strips invalid, misdirected and ambiguous stock origins before retrying', async () => {
+          const origin = stockOrigin();
+          const invalid = [
+            `${origin}x`,
+            stockOrigin('SUP_2'),
+            stockOrigin(SUPPLIER.id, -1),
+            `${origin}&${origin}`,
+            `${origin}${junk}`,
+          ];
+          for (const query of invalid) {
+            await failedDetailRead(503, recordHref(query, stockOwner), '', stockOwner);
+          }
+          expectOrganizationReads(organizationId, ...invalid.map(() => detailPath));
+        });
+
+        it('drops the origin on a new login or loss of inventory access during an outage', async () => {
+          const origin = stockOrigin();
+          for (const viewer of [
+            { ...stockOwner, csrfToken: 'another-login' },
+            { ...stockOwner, accessToken: actingAccessToken(organizationId, ['SUPPLIER']) },
+          ]) {
+            await failedDetailRead(503, recordHref(origin, viewer), '', viewer);
+          }
+          expectOrganizationReads(organizationId, detailPath, detailPath);
+        });
+
+        it('revalidates the signed stock origin on the recovered page', async () => {
+          const retry = new URL(await stockRetry());
+          const token = retry.searchParams.get('fromStock')!;
+          retry.searchParams.set(
+            'fromStock',
+            token.replace(/\../, (pair) => (pair === '.A' ? '.B' : '.A')),
+          );
+          await expectRecoveredDetail(retry.href, 'UNAVAILABLE', stockOwner);
+          expect(screen.queryByRole('link', { name: stockLabel })).toBeNull();
+          expect(document.body.innerHTML).not.toMatch(/fromStock|stock-row-/);
+          expectOrganizationReads(organizationId, detailPath, detailPath, performancePath);
+        });
+
+        it('discards the stock return if the supplier now belongs to another organization', async () => {
+          const retry = await stockRetry();
+          mockCallGateway.mockResolvedValueOnce({
+            data: { ...DETAIL_WIRE, organizationId: 'ORG-OTHER' },
+          });
+          render(await readPage(retry, stockOwner));
+          expectNoPrivateRecord();
+          expect(document.body.innerHTML).not.toMatch(/fromStock|stock-row-/);
+          expectOrganizationReads(organizationId, detailPath, detailPath);
+        });
+
+        it('rejects the retry before a read after an organization switch', async () => {
+          const retry = await stockRetry();
+          render(await readPage(retry, switched));
+          expectNoPrivateRecord();
+          expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
+          expectOrganizationReads(organizationId, detailPath);
+        });
+      });
 
       async function buyerRetry(): Promise<string> {
         const origin = `fromOrder=${supplierOrderOrigin(platform, ORDER_ID, seller)}`;
