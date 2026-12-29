@@ -4,6 +4,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { runUnscoped, type JsonSchema } from '@rasta/nest-common';
 import { enrichOpenApiDocument } from '../src/openapi/document';
 import { schemaMismatches } from '../src/openapi/schema-mismatches';
+import { refuseUnfencedOrderHold } from '../src/transaction/recorded-sources';
 import { TransactionService } from '../src/transaction/transaction.service';
 import type { WalletView } from '../src/wallet/dto';
 import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
@@ -423,23 +424,46 @@ describe('an order hold without its deadline (HTTP, real database)', () => {
     });
   });
 
-  it('anything else holds without a deadline as ever: another source, or an order not held', async () => {
-    const freight = await request(http)
+  it('the deadline applies to ORDER only, and disabled freight cannot move funds', async () => {
+    const freight = {
+      transactionType: 'LOGISTICS',
+      counterpartyOrganizationId: payee,
+      grossAmountMinor: AMOUNT,
+      currency: 'IRR',
+      holdFunds: true,
+      sourceType: 'FREIGHT',
+      sourceReference: id('REF'),
+    };
+    expect(() => refuseUnfencedOrderHold(freight)).not.toThrow();
+    const key = id('fence-freight');
+    const before = (await wallet()).availableBalanceMinor;
+    const denied = await request(http)
       .post('/v1/transactions')
-      .set('authorization', `Bearer ${admin(payer)}`)
-      .set('idempotency-key', id('fence-freight'))
-      .send({
-        transactionType: 'LOGISTICS',
-        counterpartyOrganizationId: payee,
-        grossAmountMinor: AMOUNT,
-        currency: 'IRR',
-        holdFunds: true,
-        sourceType: 'FREIGHT',
-        sourceReference: id('REF'),
-      });
-    expect(freight.status).toBe(201);
-    expect(freight.body.status).toBe('HELD');
+      .set('authorization', 'Bearer ' + admin(payer))
+      .set('idempotency-key', key)
+      .send(freight)
+      .expect(403);
+    expect(denied.body.code).toBe('FORBIDDEN');
+    expect((await wallet()).availableBalanceMinor).toBe(before);
+    await runUnscoped(
+      'verify no obligation or retained receipt for the disabled service',
+      async () => {
+        expect(
+          await harness.prisma.client.transaction.count({
+            where: { organizationId: payer, sourceReference: freight.sourceReference },
+          }),
+        ).toBe(0);
+        expect(
+          await harness.prisma.client.idempotencyKey.count({
+            where: { organizationId: payer, endpoint: ENDPOINT, key },
+          }),
+        ).toBe(0);
+      },
+    );
+  });
 
+  it('an order without a hold needs no deadline or balance change', async () => {
+    const before = (await wallet()).availableBalanceMinor;
     const orderId = id('ORD');
     const unheld = await request(http)
       .post('/v1/transactions')
@@ -456,5 +480,7 @@ describe('an order hold without its deadline (HTTP, real database)', () => {
       });
     expect(unheld.status).toBe(201);
     expect(unheld.body.status).toBe('CREATED');
+    expect(await obligations(orderId)).toEqual([{ id: unheld.body.id, status: 'CREATED' }]);
+    expect((await wallet()).availableBalanceMinor).toBe(before);
   });
 });

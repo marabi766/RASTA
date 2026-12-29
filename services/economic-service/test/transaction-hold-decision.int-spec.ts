@@ -4,8 +4,10 @@ import { ulid } from 'ulid';
 import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
 import { PrismaClient } from '../src/generated/prisma';
 import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, coverByHand, id, ownerDatabaseUrl } from './helpers';
+import { cleanup, coverByHand, id, ORDER_HOLD_DEADLINE, ownerDatabaseUrl } from './helpers';
 import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { assertSettlementReady } from '../src/transaction/state-machine';
+import { TransactionRepository } from '../src/transaction/transaction.repository';
 import { TransactionService } from '../src/transaction/transaction.service';
 import { WalletRepository } from '../src/wallet/wallet.repository';
 import { HOLD_NOT_FUNDED, WalletService } from '../src/wallet/wallet.service';
@@ -90,40 +92,74 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         ),
     );
 
-  /** Escrowed through the service: HELD, with the payer's own hold. */
-  async function escrowed(): Promise<string> {
+  // The provincial profile accepts obligations from the order owner. Both fixtures
+  // use real order provenance. Only the funded variant may place an expiring hold.
+  async function order(holdFunds: boolean): Promise<string> {
+    const reference = id('ORD');
     const created = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
-      .set('idempotency-key', id('thd-hold'))
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
+      .set('idempotency-key', 'order:' + reference + ':hold')
       .send({
-        transactionType: 'LOGISTICS',
+        transactionType: 'MARKETPLACE_ORDER',
         counterpartyOrganizationId: payee,
         grossAmountMinor: AMOUNT.toString(),
         currency: 'IRR',
-        holdFunds: true,
-      })
-      .expect(201);
-    expect(created.body.status).toBe('HELD');
-    planted.push(created.body.id as string);
-    return created.body.id as string;
-  }
-
-  /** No hold of its own in any status, standing in `status`. */
-  async function bare(status: string): Promise<string> {
-    const created = await request(http)
-      .post('/v1/transactions')
-      .set('authorization', asPayer())
-      .set('idempotency-key', id('thd-bare'))
-      .send({
-        transactionType: 'LOGISTICS',
-        counterpartyOrganizationId: payee,
-        grossAmountMinor: AMOUNT.toString(),
-        currency: 'IRR',
+        sourceType: 'ORDER',
+        sourceReference: reference,
+        holdFunds,
+        ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
       })
       .expect(201);
     const transactionId = created.body.id as string;
     planted.push(transactionId);
+    expect(created.body.status).toBe(holdFunds ? 'HELD' : 'CREATED');
+    return transactionId;
+  }
+
+  /** Escrowed through the service: HELD, with the payer's own hold. */
+  const escrowed = () => order(true);
+
+  // Carry the dispute returned by the service into the order owner's decision.
+  // This is independent of the database hold decision exercised below.
+  const disputes = new Map<string, string>();
+  async function raiseDispute(transactionId: string) {
+    const opened = await request(http)
+      .post('/v1/transactions/' + transactionId + '/dispute')
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
+      .set('idempotency-key', id('thd-dispute'))
+      .send({ reason: 'The invoice names another supplier.' })
+      .expect(200);
+    expect(opened.body).toMatchObject({ status: 'DISPUTED', disputeId: expect.any(String) });
+    disputes.set(transactionId, opened.body.disputeId as string);
+    return opened;
+  }
+
+  async function resolveDispute(transactionId: string) {
+    const disputeId = disputes.get(transactionId);
+    expect(disputeId).toBeTruthy();
+    const result = await request(http)
+      .post('/v1/transactions/' + transactionId + '/resolve-dispute')
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
+      .set('idempotency-key', id('thd-resolve'))
+      .send({ resolution: 'The objection is unfounded.', disputeId })
+      .expect(200);
+    expect(result.body.resolvedDisputeId).toBe(disputeId);
+    return result;
+  }
+
+  /** No hold of its own in any status, standing in `status`. */
+  async function bare(status: string): Promise<string> {
+    const transactionId = await order(false);
     await owner.$executeRawUnsafe(
       `UPDATE "transaction" SET status = $2::"TransactionStatus" WHERE id = $1`,
       transactionId,
@@ -523,12 +559,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       const unproven = await legacyAuthorisedWithHold();
       await listed(unproven, 'AUTHORISED_UNRECORDED_UNPROVEN');
       for (const transactionId of [proven, unproven]) {
-        await request(http)
-          .post(`/v1/transactions/${transactionId}/dispute`)
-          .set('authorization', asPayer())
-          .set('idempotency-key', id('thd-dispute'))
-          .send({ reason: 'The invoice names another supplier.' })
-          .expect(200);
+        await raiseDispute(transactionId);
       }
       await expect(
         asRuntime((client) =>
@@ -539,15 +570,8 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         ),
       ).rejects.toThrow(/trg_transaction_dispute_resolution|where its settlement authority stands/);
 
-      const resolve = (transactionId: string) =>
-        request(http)
-          .post(`/v1/transactions/${transactionId}/resolve-dispute`)
-          .set('authorization', `Bearer ${admin(apiTenant('THD-PLATFORM'), ['SYSTEM_ADMIN'])}`)
-          .set('idempotency-key', id('thd-resolve'))
-          .send({ resolution: 'The objection is unfounded.' })
-          .expect(200);
-      expect((await resolve(proven)).body.status).toBe('PENDING_SETTLEMENT');
-      expect((await resolve(unproven)).body.status).toBe('HELD');
+      expect((await resolveDispute(proven)).body.status).toBe('PENDING_SETTLEMENT');
+      expect((await resolveDispute(unproven)).body.status).toBe('HELD');
     });
 
     it('nothing held and unresolved settles neither: the spendable balance is not the way round', async () => {
@@ -658,12 +682,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       async (decision) => {
         const transactionId = await bare('HELD');
         await listed(transactionId, 'DISPUTE_RESOLVED_UNPROVEN');
-        await request(http)
-          .post(`/v1/transactions/${transactionId}/dispute`)
-          .set('authorization', asPayer())
-          .set('idempotency-key', id('thd-void-dispute'))
-          .send({ reason: 'The invoice names another supplier.' })
-          .expect(200);
+        await raiseDispute(transactionId);
         if (decision === 'VOIDED') await decide(transactionId, decision);
         await expect(
           asRuntime((client) =>
@@ -675,12 +694,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         ).rejects.toThrow(
           /trg_transaction_dispute_resolution|where its settlement authority stands/,
         );
-        const resolved = await request(http)
-          .post(`/v1/transactions/${transactionId}/resolve-dispute`)
-          .set('authorization', `Bearer ${admin(apiTenant('THD-PLATFORM'), ['SYSTEM_ADMIN'])}`)
-          .set('idempotency-key', id('thd-void-resolve'))
-          .send({ resolution: 'The objection is unfounded.' })
-          .expect(200);
+        const resolved = await resolveDispute(transactionId);
         expect(resolved.body).toMatchObject({ status: 'HELD', heldProven: false });
         await authorise(transactionId);
         await expectPaysNothing(transactionId);
@@ -777,17 +791,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
             .expect(200),
         'PENDING_SETTLEMENT',
       ],
-      [
-        'disputed since',
-        (transactionId: string) =>
-          request(http)
-            .post(`/v1/transactions/${transactionId}/dispute`)
-            .set('authorization', asPayer())
-            .set('idempotency-key', id('thd-moved-dispute'))
-            .send({ reason: 'The invoice names another supplier.' })
-            .expect(200),
-        'DISPUTED',
-      ],
+      ['disputed since', (transactionId: string) => raiseDispute(transactionId), 'DISPUTED'],
     ])(
       'moving a row found HELD does not get CONFIRMED round its missing hold: %s',
       async (_case, move, status) => {
@@ -1345,12 +1349,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
 
       it('nor the way round through a dispute: it resolves to HELD, and still pays nothing', async () => {
         const transactionId = await bare('HELD');
-        await request(http)
-          .post(`/v1/transactions/${transactionId}/dispute`)
-          .set('authorization', asPayer())
-          .set('idempotency-key', id('thd-164-dispute'))
-          .send({ reason: 'The invoice names another supplier.' })
-          .expect(200);
+        await raiseDispute(transactionId);
         await expect(
           asRuntime((client) =>
             client.$executeRawUnsafe(
@@ -1359,12 +1358,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
             ),
           ),
         ).rejects.toThrow(/where its settlement authority stands/);
-        const resolved = await request(http)
-          .post(`/v1/transactions/${transactionId}/resolve-dispute`)
-          .set('authorization', `Bearer ${admin(apiTenant('THD-PLATFORM'), ['SYSTEM_ADMIN'])}`)
-          .set('idempotency-key', id('thd-164-resolve'))
-          .send({ resolution: 'The objection is unfounded.' })
-          .expect(200);
+        const resolved = await resolveDispute(transactionId);
         expect(resolved.body).toMatchObject({ status: 'HELD', heldProven: false });
         await authorise(transactionId);
         await expectPaysNothing(transactionId);
@@ -1467,47 +1461,98 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       it('disputed, it resolves to HELD, and the database agrees', async () => {
         const transactionId = await bare('PENDING_SETTLEMENT');
         await listed(transactionId, 'RESTORED_TO_PENDING_SETTLEMENT');
-        await request(http)
-          .post(`/v1/transactions/${transactionId}/dispute`)
-          .set('authorization', asPayer())
-          .set('idempotency-key', id('thd-restored-dispute'))
-          .send({ reason: 'The invoice names another supplier.' })
-          .expect(200);
-        const resolved = await request(http)
-          .post(`/v1/transactions/${transactionId}/resolve-dispute`)
-          .set('authorization', `Bearer ${admin(apiTenant('THD-PLATFORM'), ['SYSTEM_ADMIN'])}`)
-          .set('idempotency-key', id('thd-restored-resolve'))
-          .send({ resolution: 'The objection is unfounded.' })
-          .expect(200);
+        await raiseDispute(transactionId);
+        const resolved = await resolveDispute(transactionId);
         expect(resolved.body.status).toBe('HELD');
       });
     });
 
     describe('a statement’s obligation on the list (D-130.4)', () => {
+      it('rejects a new statement before it can enter this provincial ledger', async () => {
+        const reference = id('thd-statement');
+        await expect(
+          runWithContext(
+            createSystemContext({ correlationId: id('thd'), organizationId: payer }),
+            () =>
+              (harness.prisma.client as unknown as PrismaClient).$transaction((tx) =>
+                harness.app
+                  .get(TransactionService)
+                  .recordAuthorisedObligation(tx as unknown as ExtendedPrismaClient, {
+                    organizationId: payer,
+                    counterpartyOrganizationId: payee,
+                    transactionType: 'CONSTRUCTION_STATEMENT',
+                    businessLine: null,
+                    grossAmountMinor: AMOUNT,
+                    currency: 'IRR',
+                    occurredAt: new Date(),
+                    sourceType: 'STATEMENT',
+                    sourceReference: reference,
+                    causationId: reference,
+                  }),
+              ),
+          ),
+        ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        expect(
+          await owner.transaction.count({
+            where: { organizationId: payer, sourceReference: reference },
+          }),
+        ).toBe(0);
+      });
+
+      // A deployment can inherit earlier statements, but it cannot originate
+      // them. Insert the historical row with all database guards in place.
       const statementObligation = async () => {
         const reference = id('thd-statement');
-        const { id: transactionId } = await runWithContext(
-          createSystemContext({ correlationId: id('thd'), organizationId: payer }),
-          () =>
-            (harness.prisma.client as unknown as PrismaClient).$transaction((tx) =>
-              harness.app
-                .get(TransactionService)
-                .recordAuthorisedObligation(tx as unknown as ExtendedPrismaClient, {
-                  organizationId: payer,
-                  counterpartyOrganizationId: payee,
-                  transactionType: 'CONSTRUCTION_STATEMENT',
-                  businessLine: null,
-                  grossAmountMinor: AMOUNT,
-                  currency: 'IRR',
-                  occurredAt: new Date(),
-                  sourceType: 'STATEMENT',
-                  sourceReference: reference,
-                  causationId: reference,
-                }),
-            ),
-        );
+        const transactionId = id('TXN');
+        await owner.transaction.create({
+          data: {
+            id: transactionId,
+            organizationId: payer,
+            counterpartyOrganizationId: payee,
+            transactionType: 'CONSTRUCTION_STATEMENT',
+            businessLine: null,
+            status: 'PENDING_SETTLEMENT',
+            grossAmountMinor: AMOUNT,
+            currency: 'IRR',
+            occurredAt: new Date(),
+            sourceType: 'STATEMENT',
+            sourceReference: reference,
+            causationId: reference,
+            correlationId: id('thd'),
+            createdBy: 'economic-service',
+          },
+        });
         planted.push(transactionId);
         return transactionId;
+      };
+
+      // A provincial HTTP request is refused at module selection. Exercise
+      // the independent D-130 rule with the runtime repository's own row too.
+      const checkStatement = async (transactionId: string, blocked: boolean) => {
+        const row = await asRuntime((client) =>
+          client.$transaction((tx) =>
+            harness.app
+              .get(TransactionRepository)
+              .lockForUpdate(tx as unknown as ExtendedPrismaClient, transactionId),
+          ),
+        );
+        if (!row) throw new Error('Missing historical statement');
+        expect(row.sourceType).toBe('STATEMENT');
+        expect(row.settlementBarred).toBe(blocked);
+        const check = () => assertSettlementReady(transactionId, row, row.sourceType);
+        if (blocked) {
+          expect(check).toThrow(
+            expect.objectContaining({
+              code: 'INVALID_STATE_TRANSITION',
+              message: expect.stringContaining('until the product owner decides'),
+            }),
+          );
+        } else {
+          expect(check).not.toThrow();
+        }
+        const refusal = await settle(transactionId);
+        expect(refusal.status).toBe(403);
+        expect(refusal.body.code).toBe('FORBIDDEN');
       };
 
       it.each(['VOIDED', 'CONFIRMED'])(
@@ -1518,10 +1563,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
           await decide(transactionId, decision);
           const before = await money(transactionId);
 
-          const refused = await settle(transactionId);
-          expect(refused.status).toBe(409);
-          expect(refused.body.code).toBe('INVALID_STATE_TRANSITION');
-          expect(refused.body.message).toContain('until the product owner decides');
+          await checkStatement(transactionId, true);
           await expect(settledAsRuntime(transactionId)).rejects.toThrow(PAYMENT_REFUSED);
 
           const withdrawn = await refund(transactionId);
@@ -1534,13 +1576,17 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       it('RESTORED: the same, since a restored row pays only from a hold (D-130.2)', async () => {
         const transactionId = await statementObligation();
         await listed(transactionId, 'RESTORED_TO_PENDING_SETTLEMENT');
-        const refused = await settle(transactionId);
-        expect(refused.status).toBe(409);
-        expect(refused.body.message).toContain('until the product owner decides');
+        const before = await money(transactionId);
+        await checkStatement(transactionId, true);
+        await expect(settledAsRuntime(transactionId)).rejects.toThrow(PAYMENT_REFUSED);
+        expect(await money(transactionId)).toEqual(before);
       });
 
-      it('control: one on no list still pays from spendable', async () => {
+      it('the historical readiness rule permits an unlisted row but the disabled module still prevents payment', async () => {
         const transactionId = await statementObligation();
+        const before = await money(transactionId);
+        await checkStatement(transactionId, false);
+        expect(await money(transactionId)).toEqual(before);
         expect(await barred(transactionId)).toBe(false);
       });
     });

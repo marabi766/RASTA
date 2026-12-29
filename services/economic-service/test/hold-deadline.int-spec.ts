@@ -2,7 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped, tryGetContext } from '@rasta/nest-common';
 import { WalletService } from '../src/wallet/wallet.service';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, id } from './helpers';
 
 /**
@@ -53,26 +53,31 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
       .body as { id: string; availableBalanceMinor: string; pendingBalanceMinor: string };
   }
 
-  const hold = (
+  const hold = async (
     key: string,
     holdNotAfter: string | undefined,
     sourceReference: string,
-    token = asPayer(),
+    expectedStatus = 422,
+    user?: string,
   ) =>
     request(http)
       .post('/v1/transactions')
-      .set('authorization', token)
+      .set(
+        user === undefined ? 'x-internal-token' : 'authorization',
+        user ?? (await internalToken('marketplace-service', { organizationId: payer })),
+      )
       .set('idempotency-key', key)
       .send({
-        transactionType: 'LOGISTICS',
+        transactionType: 'MARKETPLACE_ORDER',
         counterpartyOrganizationId: payee,
         grossAmountMinor: '7000',
         currency: 'IRR',
         holdFunds: true,
-        sourceType: 'FREIGHT',
+        sourceType: 'ORDER',
         sourceReference,
         ...(holdNotAfter === undefined ? {} : { holdNotAfter }),
-      });
+      })
+      .expect(expectedStatus);
 
   const record = (key: string) =>
     runUnscoped('the suite reads the idempotency record', () =>
@@ -100,7 +105,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it('the stalled request of the review: refused at the claim, nothing recorded or held', async () => {
     const key = id('deadline-past');
-    const reference = id('REF');
+    const reference = id('ORD');
     const before = { available: (await wallet()).availableBalanceMinor };
 
     refusal(await hold(key, PAST, reference));
@@ -116,7 +121,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it('the same request again: the same answer, whichever retry hears it', async () => {
     const key = id('deadline-again');
-    const reference = id('REF');
+    const reference = id('ORD');
     const before = { available: (await wallet()).availableBalanceMinor };
     for (let attempt = 0; attempt < 3; attempt += 1) {
       refusal(await hold(key, PAST, reference));
@@ -126,11 +131,9 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it('concurrent, both orders of the claim: every one refused, nothing held', async () => {
     const key = id('deadline-race');
-    const reference = id('REF');
+    const reference = id('ORD');
     const before = { available: (await wallet()).availableBalanceMinor };
-    const answers = await Promise.all(
-      Array.from({ length: 8 }, () => hold(key, PAST, reference).then((r) => r)),
-    );
+    const answers = await Promise.all(Array.from({ length: 8 }, () => hold(key, PAST, reference)));
     for (const answer of answers) refusal(answer);
     await expectNothingHeld(reference, before);
   });
@@ -164,7 +167,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it.each(lapses)('a genuine refusal with its record %s is refused again', async (_name, lapse) => {
     const key = id('deadline-lapse');
-    const reference = id('REF');
+    const reference = id('ORD');
     const before = { available: (await wallet()).availableBalanceMinor };
     refusal(await hold(key, PAST, reference));
     await lapse(key);
@@ -176,14 +179,14 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
     'a successful hold with its record %s rules out a late refusal',
     async (_name, lapse) => {
       const key = id('deadline-held');
-      const reference = id('REF');
-      await hold(key, LATER, reference).expect(201);
+      const reference = id('ORD');
+      await hold(key, LATER, reference, 201);
       const held = await wallet();
       await lapse(key);
 
       // Even a changed deadline cannot turn a durable creation into a negative receipt.
       for (let attempt = 0; attempt < 2; attempt++) {
-        const response = await hold(key, PAST, reference).expect(500);
+        const response = await hold(key, PAST, reference, 500);
         expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
         expect(await record(key)).toBeNull();
       }
@@ -194,7 +197,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it('claimed in time, its work stalled past it: refused in the hold’s transaction, and the hold rolled back', async () => {
     const key = id('deadline-stall');
-    const reference = id('REF');
+    const reference = id('ORD');
     const before = { available: (await wallet()).availableBalanceMinor };
     const deadline = new Date(Date.now() + 1_500).toISOString();
     const place = WalletService.prototype.placeHold;
@@ -228,41 +231,62 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
 
   it('before it: held as ever; past it, the stored answer is replayed and not refused', async () => {
     const key = id('deadline-intime');
-    const reference = id('REF');
+    const reference = id('ORD');
     const deadline = new Date(Date.now() + 1_000).toISOString();
 
-    const first = await hold(key, deadline, reference).expect(201);
+    const first = await hold(key, deadline, reference, 201);
     expect((first.body as { status: string }).status).toBe('HELD');
     await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const again = await hold(key, deadline, reference).expect(201);
+    const again = await hold(key, deadline, reference, 201);
 
     expect((again.body as { id: string }).id).toBe((first.body as { id: string }).id);
     expect(await obligations(reference)).toBe(1);
   });
 
-  it('a caller with no deadline holds as ever', async () => {
-    const created = await hold(id('deadline-none'), undefined, id('REF')).expect(201);
-    expect((created.body as { status: string }).status).toBe('HELD');
+  it('an unfenced order leaves the balance and key untouched for a fenced retry', async () => {
+    const key = id('deadline-none');
+    const reference = id('ORD');
+    const before = { available: (await wallet()).availableBalanceMinor };
+    const denied = await hold(key, undefined, reference);
+    expect(denied.body).toMatchObject({ code: 'HOLD_DEADLINE_REQUIRED' });
+    await expectNothingHeld(reference, before);
+    expect(await record(key)).toBeNull();
+    const retry = await hold(key, LATER, reference, 201);
+    expect(retry.body).toMatchObject({ status: 'HELD' });
+    expect(await obligations(reference)).toBe(1);
+    expect(BigInt((await wallet()).availableBalanceMinor)).toBe(BigInt(before.available) - 7000n);
   });
 
   it('one key never answers two deadlines, and another spelling of one instant is the same request', async () => {
     const key = id('deadline-two');
-    const reference = id('REF');
+    const reference = id('ORD');
     const spelt = LATER.replace('.000Z', 'Z');
-    const first = await hold(key, LATER, reference).expect(201);
-    const same = await hold(key, spelt, reference).expect(201);
+    const first = await hold(key, LATER, reference, 201);
+    const same = await hold(key, spelt, reference, 201);
     expect((same.body as { id: string }).id).toBe((first.body as { id: string }).id);
-    const other = await hold(key, '2998-01-01T00:00:00.000Z', reference).expect(409);
+    const other = await hold(key, '2998-01-01T00:00:00.000Z', reference, 409);
     expect((other.body as { code: string }).code).toBe('IDEMPOTENCY_KEY_REUSED');
   });
 
   it('another actor under a refused key learns nothing of it', async () => {
     const key = id('deadline-actor');
-    const reference = id('REF');
+    const reference = id('ORD');
     refusal(await hold(key, PAST, reference));
     const other = `Bearer ${admin(payer, ['UNION_ADMIN'], 'other-person')}`;
-    const answer = await hold(key, PAST, reference, other).expect(409);
-    expect((answer.body as { code: string }).code).toBe('IDEMPOTENCY_KEY_REUSED');
+    // The order owner is checked before consulting the stored result.
+    // A user's answer must be the same whether a previous refusal exists or not.
+    const previous = await record(key);
+    expect(previous?.state).toBe('COMPLETED');
+    const fresh = id('deadline-unused');
+    for (const attempt of [key, fresh]) {
+      const answer = await hold(attempt, PAST, reference, 400, other);
+      expect(answer.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(JSON.stringify(answer.body)).not.toContain('HOLD_DEADLINE_PASSED');
+    }
+    expect(await record(fresh)).toBeNull();
+    expect(await record(key)).toEqual(previous);
+    expect(await obligations(reference)).toBe(0);
+    refusal(await hold(key, PAST, reference));
   });
 
   it.each([
@@ -271,17 +295,20 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
     ['on a request that holds nothing', { holdNotAfter: LATER, holdFunds: false }],
   ])('%s: 400, nothing claimed', async (_name, fields) => {
     const key = id('deadline-bad');
-    const reference = id('REF');
+    const reference = id('ORD');
     await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayer())
+      .set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      )
       .set('idempotency-key', key)
       .send({
-        transactionType: 'LOGISTICS',
+        transactionType: 'MARKETPLACE_ORDER',
         counterpartyOrganizationId: payee,
         grossAmountMinor: '7000',
         currency: 'IRR',
-        sourceType: 'FREIGHT',
+        sourceType: 'ORDER',
         sourceReference: reference,
         ...fields,
       })

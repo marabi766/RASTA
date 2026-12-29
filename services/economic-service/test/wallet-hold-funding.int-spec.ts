@@ -15,6 +15,7 @@ import {
   newPrisma,
   ownerDatabaseUrl,
   plantPaymentIntent,
+  readBalances,
   tenants,
   testEnv,
   wire,
@@ -937,16 +938,23 @@ describe('funding is money that is there, once, in the wallet’s currency (real
         made.intentId,
       );
       const before = await intentState(made.intentId);
+      const balance = await readBalances(prisma, walletId);
       const ask = spyOnRefund();
-      await expect(refund(made.intentId)).rejects.toThrow(HOLD_NOT_FUNDED);
-      expect(ask).not.toHaveBeenCalled();
-      expect(await intentState(made.intentId)).toEqual(before);
-
-      // `PaymentService.refund` asks the currency itself, and not only through the predicate.
-      jest.spyOn(wiring.walletRepository, 'isHoldFunded').mockResolvedValue(true);
-      await expect(refund(made.intentId)).rejects.toThrow(HOLD_NOT_FUNDED);
-      expect(ask).not.toHaveBeenCalled();
-      expect(await intentState(made.intentId)).toEqual(before);
+      // Terms accept IRR only. A malformed intent fails before either the
+      // wallet lock or a funding predicate could make it look legitimate.
+      const lock = jest.spyOn(wiring.walletRepository, 'lock');
+      const funded = jest.spyOn(wiring.walletRepository, 'isHoldFunded');
+      const assertRejected = async () => {
+        await expect(refund(made.intentId)).rejects.toThrow('Inconsistent refund target');
+        expect(lock).not.toHaveBeenCalled();
+        expect(funded).not.toHaveBeenCalled();
+        expect(ask).not.toHaveBeenCalled();
+        expect(await intentState(made.intentId)).toEqual(before);
+        expect(await readBalances(prisma, walletId)).toEqual(balance);
+      };
+      await assertRejected();
+      funded.mockResolvedValue(true);
+      await assertRejected();
     });
 
     it('nor does a refund whose hold the predicate does not call funded', async () => {

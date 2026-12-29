@@ -1,6 +1,8 @@
-import { runUnscoped } from '@rasta/nest-common';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
 import {
   asActor,
+  id,
+  ORDER_HOLD_DEADLINE,
   cleanup,
   fundWallet,
   newPrisma,
@@ -48,19 +50,34 @@ describe('wallet concurrency (real database)', () => {
     await prisma.stop();
   });
 
-  /** One hold attempt, reported as a settled outcome rather than a rejection. */
-  function attemptHold(organizationId: string, amountMinor: string, index: number) {
-    return asActor({ organizationId }, () =>
-      wiring.transactions.create({
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: org.b,
-        grossAmountMinor: amountMinor,
-        currency: 'IRR',
-        holdFunds: true,
-        sourceType: 'ITEST',
-        sourceReference: `parallel-${index}`,
+  // Exercise the authenticated order path for each independent debit. A
+  // rejected source must never count as a correctly refused overdraft.
+  function createOrder(organizationId: string, payee: string, amount: string, holdFunds: boolean) {
+    const reference = id('ORD');
+    return runWithContext(
+      createSystemContext({
+        organizationId,
+        callerService: 'marketplace-service',
+        correlationId: id('race'),
       }),
-    ).then(
+      () =>
+        wiring.transactions.create({
+          transactionType: 'MARKETPLACE_ORDER',
+          counterpartyOrganizationId: payee,
+          grossAmountMinor: amount,
+          currency: 'IRR',
+          holdFunds,
+          sourceType: 'ORDER',
+          sourceReference: reference,
+          idempotencyKey: 'order:' + reference + (holdFunds ? ':hold' : ':create'),
+          ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
+        }),
+    );
+  }
+
+  /** One hold attempt, reported as a settled outcome rather than a rejection. */
+  function attemptHold(organizationId: string, amountMinor: string) {
+    return createOrder(organizationId, org.b, amountMinor, true).then(
       () => 'ok' as const,
       (error: { code?: string }) => (error?.code ?? 'UNKNOWN') as string,
     );
@@ -76,9 +93,7 @@ describe('wallet concurrency (real database)', () => {
     await fundWallet(wiring, organizationId, unit * BigInt(affordable));
 
     const outcomes = await Promise.all(
-      Array.from({ length: 100 }, (_, index) =>
-        attemptHold(organizationId, unit.toString(), index),
-      ),
+      Array.from({ length: 100 }, () => attemptHold(organizationId, unit.toString())),
     );
 
     const succeeded = outcomes.filter((outcome) => outcome === 'ok').length;
@@ -102,9 +117,11 @@ describe('wallet concurrency (real database)', () => {
     const organizationId = `${org.a}-NEGATIVE`;
     await fundWallet(wiring, organizationId, 5n);
 
-    await Promise.all(
-      Array.from({ length: 40 }, (_, index) => attemptHold(organizationId, '1', index)),
+    const outcomes = await Promise.all(
+      Array.from({ length: 40 }, () => attemptHold(organizationId, '1')),
     );
+    expect(outcomes.filter((answer) => answer === 'ok')).toHaveLength(5);
+    expect(outcomes.filter((answer) => answer === 'INSUFFICIENT_BALANCE')).toHaveLength(35);
 
     const balances = await readBalances(prisma, await walletId(organizationId));
     expect(balances.available).toBeGreaterThanOrEqual(0n);
@@ -122,9 +139,11 @@ describe('wallet concurrency (real database)', () => {
     const organizationId = `${org.a}-LEDGER`;
     await fundWallet(wiring, organizationId, 7_000_000n);
 
-    await Promise.all(
-      Array.from({ length: 30 }, (_, index) => attemptHold(organizationId, '1000000', index)),
+    const outcomes = await Promise.all(
+      Array.from({ length: 30 }, () => attemptHold(organizationId, '1000000')),
     );
+    expect(outcomes.filter((answer) => answer === 'ok')).toHaveLength(7);
+    expect(outcomes.filter((answer) => answer === 'INSUFFICIENT_BALANCE')).toHaveLength(23);
 
     const id = await walletId(organizationId);
     const stored = await readBalances(prisma, id);
@@ -218,15 +237,7 @@ describe('wallet concurrency (real database)', () => {
     await fundWallet(wiring, right, 5_000_000n);
 
     async function settleOneWay(payer: string, payee: string, amount: string) {
-      const transaction = await asActor({ organizationId: payer }, () =>
-        wiring.transactions.create({
-          transactionType: 'MARKETPLACE_ORDER',
-          counterpartyOrganizationId: payee,
-          grossAmountMinor: amount,
-          currency: 'IRR',
-          holdFunds: true,
-        }),
-      );
+      const transaction = await createOrder(payer, payee, amount, true);
       await asActor({ organizationId: payer }, () =>
         wiring.transactions.authoriseSettlement(transaction.id),
       );
@@ -265,15 +276,7 @@ describe('wallet concurrency (real database)', () => {
     const organizationId = `${org.c}-RETRY`;
     await fundWallet(wiring, organizationId, 1_000_000n);
 
-    const transaction = await asActor({ organizationId }, () =>
-      wiring.transactions.create({
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: org.b,
-        grossAmountMinor: '400000',
-        currency: 'IRR',
-        holdFunds: false,
-      }),
-    );
+    const transaction = await createOrder(organizationId, org.b, '400000', false);
 
     const wallet = await walletId(organizationId);
 
