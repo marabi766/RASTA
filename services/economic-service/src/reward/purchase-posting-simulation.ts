@@ -567,6 +567,12 @@ export class PurchasePostingFixtureStore {
     return { items, ...continuation };
   }
 
+  myOutcome(orderId: string): PersonalPurchaseOutcome | null {
+    const { organizationId, userId } = personalBuyer();
+    if (!scopeSchema.shape.orderId.safeParse(orderId).success) throw RastaError.forbidden();
+    return this.ownedOutcome(organizationId, userId, orderId);
+  }
+
   /** One append-only buyer index. A later offset changes the totals, never the cursor.
    * Absence, a failed owner read or a preview is not a decision about eligibility. */
   myOutcomeHistory(input: unknown): PersonalPurchaseOutcomePage {
@@ -587,10 +593,11 @@ export class PurchasePostingFixtureStore {
         throw invalidCursor();
       start = anchor.outcomePosition + 1;
     }
-    const items = ids.slice(start, start + limit).map((orderId) => ({
-      orderId,
-      outcome: this.ownedOutcome(organizationId, userId, orderId),
-    }));
+    const items = ids.slice(start, start + limit).map((orderId) => {
+      const outcome = this.ownedOutcome(organizationId, userId, orderId);
+      if (!outcome) throw RastaError.forbidden();
+      return { orderId, outcome };
+    });
     return {
       items,
       ...(start + limit < ids.length && { nextCursor: ids[start + limit - 1] }),
@@ -601,9 +608,16 @@ export class PurchasePostingFixtureStore {
     organizationId: string,
     userId: string,
     orderId: string,
-  ): PersonalPurchaseOutcome {
+  ): PersonalPurchaseOutcome | null {
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-    if (!order || order.userId !== userId) throw RastaError.forbidden();
+    // A retained reversal can precede confirmation of its settlement claim.
+    if (
+      order?.userId !== userId ||
+      order.outcomePosition === undefined ||
+      this.outcomeIdsByBuyer.get(buyerKey(organizationId, userId))?.[order.outcomePosition] !==
+        orderId
+    )
+      return null;
     if (!order.posted) {
       // Only a verified NO_RULE evaluation can freeze an empty rule set.
       return order.rules.size === 0
@@ -611,7 +625,7 @@ export class PurchasePostingFixtureStore {
         : { eligible: true, status: 'REVERSED_BEFORE_AWARD', addedPoints: '0' };
     }
     const points = order.posting?.points();
-    if (!points) throw RastaError.forbidden();
+    if (!points) return null;
     return {
       eligible: true,
       status: points.status,
@@ -1250,6 +1264,10 @@ export class PurchasePostingSimulation {
 
   myOutcomeHistory(input: unknown): PersonalPurchaseOutcomePage {
     return this.store.myOutcomeHistory(input);
+  }
+
+  myOutcome(orderId: string): PersonalPurchaseOutcome | null {
+    return this.store.myOutcome(orderId);
   }
 
   reversal(scope: Purchase): Reversal | null {
