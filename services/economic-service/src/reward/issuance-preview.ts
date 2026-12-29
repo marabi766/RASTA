@@ -74,6 +74,16 @@ export async function previewIssuancePoints(
   dependencies: Dependencies,
   asOf: Date,
 ): Promise<Preview> {
+  const result = await evaluateIssuancePoints(input, dependencies, asOf);
+  return !result.eligible && result.reason === 'RULE_UNAVAILABLE' ? noRule : result;
+}
+
+/** Delivery cannot acknowledge malformed or foreign terms as a definitive exclusion. */
+export async function evaluateIssuancePoints(
+  input: unknown,
+  dependencies: Dependencies,
+  asOf: Date,
+): Promise<Preview | { eligible: false; reason: 'RULE_UNAVAILABLE' }> {
   const request = scope.safeParse(input).data;
   if (!request || !canAccessPurchaseReservation(request.organizationId)) return refused;
   const { organizationId, issuanceId, beneficiaryUserId } = request;
@@ -91,7 +101,7 @@ export async function previewIssuancePoints(
     prior.beneficiaryUserId !== beneficiaryUserId ||
     prior.ruleId !== rule.ruleId
   )
-    return noRule;
+    return { eligible: false, reason: 'RULE_UNAVAILABLE' };
 
   const cutoff = asOf.getTime();
   let evidence: z.infer<typeof issuance> | undefined;
@@ -111,11 +121,11 @@ export async function previewIssuancePoints(
 
   const at = new Date(evidence.issuedAt);
   const periodKey = periodKeyFor(rule.periodType, at);
+  if (prior.periodKey !== periodKey) return { eligible: false, reason: 'RULE_UNAVAILABLE' };
   if (
     rule.kind !== evidence.kind ||
     !(Date.parse(rule.validFrom) <= at.getTime()) ||
     !(rule.validTo === null || at.getTime() < Date.parse(rule.validTo)) ||
-    prior.periodKey !== periodKey ||
     prior.usedPoints >= rule.periodCap
   )
     return noRule;
