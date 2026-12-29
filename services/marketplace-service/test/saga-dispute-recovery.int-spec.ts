@@ -121,6 +121,8 @@ describe('a dispute resolution retried after economic-service let its answer exp
 
         switch (route) {
           case 'POST /v1/transactions':
+            if (body.sourceType !== 'ORDER') problems.push('wrong obligation source');
+            obligation.sourceType = body.sourceType;
             obligation.sourceReference = body.sourceReference;
             return answer(res, 201, view());
           case 'POST /v1/transactions/{id}/dispute':

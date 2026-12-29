@@ -260,13 +260,13 @@ describe('a union administrator decides a dispute only within its union (docs/24
         resolvedEvents: 1,
         completedKeys: 1,
       });
-      // Before the economic probe and again before deciding, both about B.
+      // Replay visibility, then the checks before and after the economic probe, all about B.
       const question = {
         scope: union,
         caller: 'marketplace-service',
         path: `/v1/organizations/${encodeURIComponent(buyerOrg)}`,
       };
-      expect(asked).toEqual([question, question]);
+      expect(asked).toEqual([question, question, question]);
       const records = log.mock.calls
         .map(([message]) => String(message))
         .filter((message) => message.startsWith('Dispute decision '));
@@ -329,8 +329,13 @@ describe('a union administrator decides a dispute only within its union (docs/24
     asked.length = 0;
     const replayed = await resolve(orderId, asUnionAdmin(), key, SETTLE).expect(200);
     expect(replayed.body).toEqual(first.body);
-    // The replay asked again; it was not waved through on the first answer.
-    expect(asked.map((question) => question.scope)).toEqual([union]);
+    // Visibility before the key lookup and a second check of the stored decision.
+    const question = {
+      scope: union,
+      caller: 'marketplace-service',
+      path: `/v1/organizations/${encodeURIComponent(buyerOrg)}`,
+    };
+    expect(asked).toEqual([question, question]);
 
     mode = 'down';
     const unavailable = await resolve(orderId, asUnionAdmin(), key, SETTLE).expect(503);
@@ -344,7 +349,7 @@ describe('a union administrator decides a dispute only within its union (docs/24
     expect(refused.body.status).toBeUndefined();
   });
 
-  it('is asked under the order row lock: a decision waiting on it has asked nothing, and is judged by the answer after the wait', async () => {
+  it('rechecks the buyer under the order lock when the hierarchy changes after the initial visibility check', async () => {
     const orderId = await disputedOrder();
     const key = apiKey('dda-row-lock');
     // Another transaction on the order — the saga, say — holds its row.
@@ -396,9 +401,15 @@ describe('a union administrator decides a dispute only within its union (docs/24
     const response = await decision;
 
     expect(waitedOnTheRow).toBe(true);
-    expect(askedWhileWaiting).toEqual([]);
+    const question = {
+      scope: union,
+      caller: 'marketplace-service',
+      path: `/v1/organizations/${encodeURIComponent(buyerOrg)}`,
+    };
+    // The preflight cannot authorize a later write after the lock wait.
+    expect(askedWhileWaiting).toEqual([question]);
     expect(response.status).toBe(403);
-    expect(asked.map((question) => question.scope)).toEqual([union]);
+    expect(asked).toEqual([question, question]);
     expect(await written(orderId, union, key)).toEqual(untouched);
   });
 

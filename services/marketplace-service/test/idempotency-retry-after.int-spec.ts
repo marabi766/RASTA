@@ -1,7 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { MARKETPLACE_EVENTS } from '../src/events/events';
-import { IdempotencyStore } from '../src/shared/idempotency';
+import { OrderService } from '../src/order/order.service';
 import { apiKey, apiTenant, buyer, startApi, supplier, type ApiHarness } from './api-helpers';
 import { asActor, cleanup } from './helpers';
 
@@ -18,7 +18,7 @@ import { asActor, cleanup } from './helpers';
 describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () => {
   let harness: ApiHarness;
   let http: Server;
-  let store: IdempotencyStore;
+  let orders: OrderService;
 
   const buyerOrg = apiTenant('INFLIGHT-BUY');
   const otherBuyerOrg = apiTenant('INFLIGHT-OTH');
@@ -32,7 +32,7 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
     // share one server rather than each asking supertest to start it.
     await harness.app.listen(0, '127.0.0.1');
     http = harness.app.getHttpServer() as Server;
-    store = harness.app.get(IdempotencyStore);
+    orders = harness.app.get(OrderService);
   });
 
   afterAll(async () => {
@@ -54,16 +54,13 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
     const claimed = new Promise<void>((resolve) => (signalClaimed = resolve));
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
-    const original = store.claim.bind(store);
-    let held = false;
-    const spy = jest.spyOn(store, 'claim').mockImplementation(async (endpoint, key, body) => {
-      const outcome = await original(endpoint, key, body);
-      if (!held && outcome.kind === 'PROCEED') {
-        held = true;
-        signalClaimed();
-        await released;
-      }
-      return outcome;
+    // The current HTTP path reserves the key before calling place. Pause
+    // only this first write, leaving the real reservation and retry path intact.
+    const original = orders.place.bind(orders);
+    const spy = jest.spyOn(orders, 'place').mockImplementationOnce(async (...args) => {
+      signalClaimed();
+      await released;
+      return original(...args);
     });
     return { claimed, release, restore: () => spy.mockRestore() };
   }
