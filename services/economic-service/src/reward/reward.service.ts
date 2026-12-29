@@ -972,6 +972,11 @@ export function assertVisibleRewardRules(
   }
 }
 
+export interface PersonalIssuanceStatementItem {
+  issuanceId: string;
+  statement: PersonalIssuanceStatement | null;
+}
+
 export interface PersonalIssuanceBreakdownItem {
   issuanceId: string;
   statement: PersonalIssuanceBreakdown | null;
@@ -1643,6 +1648,16 @@ export class RewardService {
 
   myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {
     return this.personalFixture('insurance').myStatement(issuanceId);
+  }
+
+  myIssuanceStatements(issuanceIds: readonly string[]): PersonalIssuanceStatementItem[] {
+    const ids = validatedIssuanceLookupIds(issuanceIds);
+    // A revocation arriving mid-batch belongs to the next refresh.
+    const issuances = this.personalFixture('insurance');
+    return ids.map((issuanceId) => ({
+      issuanceId,
+      statement: issuances.myStatement(issuanceId),
+    }));
   }
 
   myIssuanceBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {

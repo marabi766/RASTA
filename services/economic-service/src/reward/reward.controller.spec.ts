@@ -82,6 +82,7 @@ const purchaseReceipts = root + '/me/purchase/compensation-receipts';
 const purchaseOutcome = root + '/me/purchase/outcome';
 const purchaseOutcomes = root + '/me/purchase/outcomes';
 const purchaseOutcomeBatch = purchaseOutcomes + '/batch';
+const issuanceStatements = root + '/me/issuance/statements';
 const issuanceBreakdown = root + '/me/issuance/breakdown';
 const issuanceBreakdowns = root + '/me/issuance/breakdowns';
 const issuanceOutcome = root + '/me/issuance/outcome';
@@ -1229,7 +1230,81 @@ describe('personal statements from restored posting fixtures', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it('validates issuance breakdown and receipt batches before restoring the journal', async () => {
+  it('pins issuance statements across a late revocation and shows one offset on refresh and replay', async () => {
+    const worker = missedAwards();
+    const secondId = fixtureRows[1].award.issuanceId;
+    const deliver = (id: string, status: 'ISSUED' | 'REVOKED') =>
+      runWithContext(fixtureSystem, () =>
+        new RewardFixtureJournal(open(), fixtureEnv).dispatchIssuance(
+          { ...scope, issuanceId: id, status },
+          fixtureCutoff,
+          { owner: worker.issuanceStore.owner, resolveFixture: worker.resolveFixture },
+        ),
+      );
+    for (const id of [issuanceId, secondId]) {
+      await expect(deliver(id, 'ISSUED')).resolves.toMatchObject({
+        status: 'SIMULATED',
+        addedPoints: 5,
+      });
+    }
+    const snapshot = () => runWithContext(fixtureSystem, () => open().readIssuances(fixtureOrg));
+    const active = snapshot();
+    expect(active).toEqual(expect.any(String));
+    worker.readIssuance.mockRejectedValueOnce(new Error('private outage'));
+    await expect(deliver(secondId, 'REVOKED')).resolves.toStrictEqual({
+      status: 'REFUSED',
+      reason: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(snapshot()).toBe(active);
+    await startReader();
+    const store = open();
+    const reads = jest.spyOn(store, 'readIssuances');
+    const writes = (['saveIssuance', 'savePostings', 'saveRevocations'] as const).map((method) =>
+      jest.spyOn(store, method),
+    );
+    const { query, readIssuance } = restore(store);
+    const posted = { originalPoints: '5', compensationPoints: '0', remainingPoints: '5' };
+    const checkBatch = async (second: typeof issuance): Promise<void> => {
+      const before = snapshot();
+      reads.mockClear();
+      await harness
+        .api('fixture-owner')
+        .post(issuanceStatements)
+        .send({ issuanceIds: [issuanceId, secondId] })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          items: [
+            { issuanceId, statement: posted },
+            { issuanceId: secondId, statement: second },
+          ],
+        });
+      expect(reads.mock.calls).toStrictEqual([[fixtureOrg]]);
+      expect(snapshot()).toBe(before);
+    };
+    await expect(deliver(secondId, 'REVOKED')).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: -5,
+    });
+    // The first read captured the active journal. A second read would see the new offset.
+    reads.mockReturnValueOnce(active);
+    await checkBatch(posted);
+    await checkBatch(issuance);
+    await expect(deliver(secondId, 'REVOKED')).resolves.toStrictEqual({
+      status: 'REPLAY',
+      addedPoints: 0,
+    });
+    await checkBatch(issuance);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('validates issuance statement, breakdown and receipt batches before restoring the journal', async () => {
     await startReader();
     const store = open();
     const reads = jest.spyOn(store, 'readIssuances');
@@ -1241,6 +1316,9 @@ describe('personal statements from restored posting fixtures', () => {
       [issuanceId, 'bad/id'],
       ['a', 'b', 'c', 'd', 'e', 'f'],
     ]) {
+      expect(() => runWithContext(fixtureReader, () => service.myIssuanceStatements(ids))).toThrow(
+        expect.objectContaining({ code: 'VALIDATION_FAILED' }),
+      );
       expect(() => runWithContext(fixtureReader, () => service.myIssuanceBreakdowns(ids))).toThrow(
         expect.objectContaining({ code: 'VALIDATION_FAILED' }),
       );
@@ -1630,6 +1708,10 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ orderIds: [orderId], includeLineRefs: true })
       .expect(403);
     await foreign.post(issuancePath).send({ issuanceId }).expect(403);
+    await foreign
+      .post(issuanceStatements)
+      .send({ issuanceIds: [issuanceId] })
+      .expect(403);
     await foreign.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     await foreign
       .post(issuanceBreakdowns)
@@ -1716,6 +1798,10 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ orderIds: [orderId] })
       .expect(403);
     const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    const statements = await owner
+      .post(issuanceStatements)
+      .send({ issuanceIds: [issuanceId] })
+      .expect(403);
     const breakdown = await owner.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     const breakdowns = await owner
       .post(issuanceBreakdowns)
@@ -1740,6 +1826,7 @@ describe('personal statements from restored posting fixtures', () => {
       orderReceipt,
       orderReceipts,
       award,
+      statements,
       breakdown,
       breakdowns,
       outcome,
@@ -1812,6 +1899,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myPurchaseOutcomes([orderId])).toThrow(error);
         expect(() => service.myPurchaseOutcomeHistory({})).toThrow(error);
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
+        expect(() => service.myIssuanceStatements([issuanceId])).toThrow(error);
         expect(() => service.myIssuanceBreakdown(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceOutcome(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceCompensationReceipts([issuanceId])).toThrow(error);
@@ -3656,7 +3744,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     expect(readIssuance).not.toHaveBeenCalled();
   });
 
-  it('rechecks five mixed issuance outcomes, breakdowns and receipts in order without writes or source calls', async () => {
+  it('rechecks five mixed issuance statements, outcomes, breakdowns and receipts in order without writes or source calls', async () => {
     harness = await start(enabled, RewardService, provider);
     const simulation = harness.app.get(IssuancePostingSimulation);
     await award(scope);
@@ -3724,6 +3812,26 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await recheck();
     await recheck();
     expect(read.mock.calls).toStrictEqual([...issuanceIds, ...issuanceIds].map((id) => [id]));
+    await buyer
+      .post(issuanceStatements)
+      .send({ issuanceIds })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [
+          {
+            issuanceId: 'test-offset',
+            statement: { originalPoints: '30', compensationPoints: '-30', remainingPoints: '0' },
+          },
+          { issuanceId: 'test-peer', statement: null },
+          { issuanceId: 'test-before', statement: null },
+          { issuanceId: 'test-missing', statement: null },
+          {
+            issuanceId: scope.issuanceId,
+            statement: { originalPoints: '50', compensationPoints: '0', remainingPoints: '50' },
+          },
+        ],
+      });
     const items = [
       {
         issuanceId: 'test-offset',
@@ -3801,7 +3909,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
-  it('makes all unowned issuance outcomes and receipts indistinguishable from absent IDs in a batch', async () => {
+  it('makes unowned issuance statements, outcomes and receipts indistinguishable from absent IDs in a batch', async () => {
     harness = await start(enabled, RewardService, provider);
     await award(scope);
     await award({ ...owner, issuanceId: 'test-offset' });
@@ -3809,15 +3917,17 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await expect(revokeAward('test-before')).resolves.toMatchObject({ status: 'RETAINED' });
     const issuanceIds = [scope.issuanceId, 'test-offset', 'test-before', 'test-absent'];
     for (const actor of ['peer', 'admin', 'buyer-foreign']) {
-      await harness
-        .api(actor)
-        .post(issuanceBreakdowns)
-        .send({ issuanceIds })
-        .expect('Cache-Control', 'private, no-store')
-        .expect(200, {
-          source: 'FIXTURE',
-          items: issuanceIds.map((issuanceId) => ({ issuanceId, statement: null })),
-        });
+      for (const endpoint of [issuanceStatements, issuanceBreakdowns]) {
+        await harness
+          .api(actor)
+          .post(endpoint)
+          .send({ issuanceIds })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, {
+            source: 'FIXTURE',
+            items: issuanceIds.map((issuanceId) => ({ issuanceId, statement: null })),
+          });
+      }
       await harness
         .api(actor)
         .post(issuanceReceipts)
@@ -3840,12 +3950,13 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     expect(readIssuance).toHaveBeenCalledTimes(4);
   });
 
-  it.each([issuanceOutcomes, issuanceBreakdowns, issuanceReceipts])(
+  it.each([issuanceStatements, issuanceOutcomes, issuanceBreakdowns, issuanceReceipts])(
     'denies unauthorized or invalid batches before the first lookup on %s',
     async (endpoint) => {
       harness = await start(enabled, RewardService, provider);
       const simulation = harness.app.get(IssuancePostingSimulation);
       const read = jest.spyOn(simulation, 'myOutcome');
+      const readStatement = jest.spyOn(simulation, 'myStatement');
       const breakdown = jest.spyOn(simulation, 'myBreakdown');
       const receipt = jest.spyOn(simulation, 'myCompensationReceipt');
       await request(harness.app.getHttpServer()).post(endpoint).send(singleBatch).expect(401);
@@ -3873,6 +3984,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       }
       await buyer.post(endpoint).query({ limit: 1 }).send(singleBatch).expect(400);
       expect(read).not.toHaveBeenCalled();
+      expect(readStatement).not.toHaveBeenCalled();
       expect(breakdown).not.toHaveBeenCalled();
       expect(receipt).not.toHaveBeenCalled();
       expect(readIssuance).not.toHaveBeenCalled();
@@ -4610,6 +4722,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await harness.api('buyer').get(revokedOutcomes).expect(403);
     await harness.api('buyer').get(issuanceOutcomes).expect(403);
     await harness.api('buyer').post(issuanceOutcomes).send(singleBatch).expect(403);
+    await harness.api('buyer').post(issuanceStatements).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceBreakdowns).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceReceipts).send(singleBatch).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
@@ -4647,6 +4760,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await harness.api('buyer').get(revokedOutcomes).expect(403);
     await harness.api('buyer').get(issuanceOutcomes).expect(403);
     await harness.api('buyer').post(issuanceOutcomes).send(singleBatch).expect(403);
+    await harness.api('buyer').post(issuanceStatements).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceBreakdowns).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceReceipts).send(singleBatch).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
@@ -4671,6 +4785,48 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       .send({ issuanceId: scope.issuanceId })
       .expect(403);
     await harness.api('buyer').get(path).expect(403);
+  });
+
+  it('keeps disabled issuance delivery empty even when another tenant has the same ID', async () => {
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    expect(harness.app.get(RewardService).grantsAvailable).toBe(false);
+    await award({ ...scope, organizationId: tenantB });
+    readIssuance.mockClear();
+    const key = { organizationId: tenantA, issuanceId: scope.issuanceId };
+    await expect(
+      runWithContext(principal(tenantA), () => simulation.deliverIssuance(key, asOf)),
+    ).resolves.toStrictEqual({ status: 'REFUSED', reason: 'DISABLED' });
+    await harness
+      .api('buyer-foreign')
+      .post(issuanceStatements)
+      .send(singleBatch)
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [
+          {
+            issuanceId: scope.issuanceId,
+            statement: { originalPoints: '50', compensationPoints: '0', remainingPoints: '50' },
+          },
+        ],
+      });
+    await harness
+      .api('buyer')
+      .post(issuanceStatements)
+      .send(singleBatch)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [{ issuanceId: scope.issuanceId, statement: null }],
+      });
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
   });
 
   it('distinguishes an empty history from a disabled fixture', async () => {
@@ -4723,6 +4879,14 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
         .expect(200, missingReceipt);
       await harness
         .api(actor)
+        .post(issuanceStatements)
+        .send(singleBatch)
+        .expect(200, {
+          source: 'FIXTURE',
+          items: [{ issuanceId: scope.issuanceId, statement: null }],
+        });
+      await harness
+        .api(actor)
         .post(issuanceReceipts)
         .send(singleBatch)
         .expect(200, {
@@ -4751,6 +4915,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await harness.api('buyer').get(revokedOutcomes).expect(403);
     await harness.api('buyer').get(issuanceOutcomes).expect(403);
     await harness.api('buyer').post(issuanceOutcomes).send(singleBatch).expect(403);
+    await harness.api('buyer').post(issuanceStatements).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceBreakdowns).send(singleBatch).expect(403);
     await harness.api('buyer').post(issuanceReceipts).send(singleBatch).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
