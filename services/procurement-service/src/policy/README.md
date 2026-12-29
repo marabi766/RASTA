@@ -4,13 +4,20 @@
 and [PR 11–12](../../../../docs/adr/ADR-070-implementation-plan.md) separate policy activation
 from approval of a particular purchase. The eight policy routes remain in the
 [planned API](../../../../docs/api/procurement-service.planned.openapi.json).
-The internal command boundary has no HTTP handler or order issuer.
+Policy activation does not issue or approve a purchase order.
 
-## Read routes awaiting migration
+## Isolated HTTP execution
 
-`POLICY_STORAGE_READY` in `AppModule` keeps the three GET routes unregistered.
-The HTTP tests register them in isolation with synthetic rows. Keep the published
-API unchanged until the storage checks below pass.
+`IsolatedPolicyModule.register` composes the three GET routes with draft, submit,
+approve and reject commands. The caller supplies disposable storage, authentication,
+configuration, logging and a local transport for the signed organization lookup.
+The module starts no order approval flow or outbox relay. The HTTP tests use the
+same in-memory rows for commands, scoped reads, idempotency, audit and outbox.
+They cannot establish PostgreSQL locking, rollback or migration safety.
+
+Keep the isolated module out of `AppModule`. Its `POLICY_STORAGE_READY` flag remains
+false and no policy write controller is registered there. Keep the published API
+unchanged until the storage checks below pass.
 
 The organization list filters by workflow, permitted author or buyer and optional
 status before fetching one extra row. Even a platform administrator selects an

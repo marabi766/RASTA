@@ -1,41 +1,34 @@
 import 'reflect-metadata';
-import { VersioningType, type INestApplication } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { randomBytes } from 'node:crypto';
+import { VersioningType } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import {
-  AllExceptionsFilter,
-  AUTH_OPTIONS,
-  AuthGuard,
-  EXCEPTION_FILTER_LOGGER,
-  RequestContextMiddleware,
-  RolesGuard,
-} from '@rasta/nest-common';
+import { InternalTokenService } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
-import { ProcurementAccess } from '../access/access';
 import { AppModule } from '../app.module';
+import type { ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
-import { PrismaService } from '../prisma/prisma.service';
-import { DatabaseClock } from '../shared/clock';
-import { IdempotencyStore, type IdempotencyEnv } from '../shared/idempotency';
-import { ENV } from '../tokens';
-import { PolicyHierarchy } from './policy-hierarchy.client';
+import type { PrismaService } from '../prisma/prisma.service';
+import { useProcurementBodyParser } from '../shared/body-parser';
+import { IsolatedPolicyModule } from './isolated-policy.module';
+import { PolicyReadController } from './policy-read.controller';
 import { PolicyWriteController } from './policy-write.controller';
-import { PolicyCommands } from './policy.commands';
-import { PolicyQueries } from './policy.queries';
-import { PolicyRepository } from './policy.repository';
-import { PurchaseOrderPolicies } from './policy.service';
-import { PLATFORM, UNION } from './policy.state-machine';
+import { PLATFORM, UNION, WORKFLOW } from './policy.state-machine';
 
 const root = '/v1/purchase-order-policies';
 const author = 'ORG-UNION';
 const buyer = 'ORG-BUYER';
+const buyerAdmin = 'ORGANIZATION_ADMIN';
 const step = {
   authorityOrganizationId: buyer,
-  role: 'ORGANIZATION_ADMIN',
+  role: buyerAdmin,
   label: 'بررسی سفارش',
   minAmountMinor: '9007199254740993',
 };
 const draft = { organizationId: buyer, steps: [step] };
+// A policy threshold can share a substring with generated IDs.
+const threshold = new RegExp(`(?<![0-9A-Za-z])${step.minAmountMinor}(?![0-9A-Za-z])`);
 const submit = { expectedVersion: 1 };
 const draftKey = 'draft-key';
 const submitKey = 'submit-key';
@@ -81,7 +74,17 @@ describe('migration-gated policy writes over HTTP', () => {
   });
   const audit = table();
   const claims = table();
+  const outbox = table();
   const client = {
+    outboxMessage: outbox,
+    async $queryRawUnsafe(sql: string, topic?: string, key?: string): Promise<Row[]> {
+      if (sql.includes('clock_timestamp()')) return [{ now: new Date() }];
+      if (sql.includes('AS allocated') && topic && key) {
+        const stream = outbox.rows.filter((row) => row.topic === topic && row.partitionKey === key);
+        return [{ allocated: stream.length + 1 }];
+      }
+      throw new Error('Unsupported statement in disposable policy storage');
+    },
     purchaseOrderPolicy: {
       ...policies,
       findMany({ where: { OR, ...where } }: { where: Row & { OR?: Row[] } }) {
@@ -113,9 +116,48 @@ describe('migration-gated policy writes over HTTP', () => {
     transaction: <T>(run: (tx: typeof client) => Promise<T>) => run(client),
   };
   const profile = { provinceId: 'test', modules: ['procurement', 'rfq'] };
-  const enqueue = jest.fn();
+  let enqueue: jest.SpiedFunction<EventPublisher['enqueue']>;
   const withinVersion = jest.fn<Promise<number | null>, [string, string]>();
-  let app: INestApplication;
+  const tokens = new InternalTokenService(randomBytes(24).toString('hex'), 'rasta-internal', 300);
+  const hierarchyTransport: typeof fetch = async (url, init): Promise<Response> => {
+    const headers = new Headers(init?.headers);
+    const correlationId = headers.get('x-correlation-id');
+    const signed = await tokens.verify(
+      String(headers.get('x-internal-token')),
+      'organization-service',
+    );
+    const { pathname: path } = new URL(String(url));
+    const id = path.split('/')[3];
+    if (
+      !correlationId ||
+      !signed.organizationId ||
+      !id ||
+      path !== '/v1/organizations/' + id ||
+      signed.callerService !== 'procurement-service' ||
+      signed.purpose !== 'SERVICE'
+    )
+      throw new Error('Invalid hierarchy request');
+    const hierarchyVersion = await withinVersion(signed.organizationId, id);
+    const echo = { 'x-correlation-id': correlationId };
+    if (hierarchyVersion === null) {
+      return Response.json(
+        {
+          code: 'NOT_FOUND',
+          message: 'Organization not found',
+          correlationId,
+          traceId: 'test-trace',
+          path,
+        },
+        { status: 404, headers: echo },
+      );
+    }
+    return Response.json({ id, hierarchyVersion }, { headers: echo });
+  };
+  let app: NestExpressApplication;
+  const get = (path: string, token: string): request.Test =>
+    request(app.getHttpServer())
+      .get(path)
+      .set('Authorization', 'Bearer ' + token);
   const post = (path: string, key: string, token: string = UNION): request.Test =>
     request(app.getHttpServer())
       .post(path)
@@ -144,6 +186,7 @@ describe('migration-gated policy writes over HTTP', () => {
       policies: policies.rows,
       audit: audit.rows,
       claims: claims.rows,
+      outbox: outbox.rows,
       events: enqueue.mock.calls.map(([, event]) => event),
     });
   }
@@ -154,7 +197,8 @@ describe('migration-gated policy writes over HTTP', () => {
         const reviewer = [PLATFORM, 'second-reviewer', 'unlinked-reviewer', 'no-issuer'].includes(
           token,
         );
-        const organizationId = token === 'foreign' || reviewer ? reviewerOrg : author;
+        const organizationId =
+          token === buyerAdmin ? buyer : token === 'foreign' || reviewer ? reviewerOrg : author;
         const role = reviewer
           ? PLATFORM
           : ['foreign', 'colleague', 'unlinked'].includes(token)
@@ -174,55 +218,37 @@ describe('migration-gated policy writes over HTTP', () => {
       },
     };
     const module = await Test.createTestingModule({
-      controllers: [PolicyWriteController],
-      providers: [
-        PolicyCommands,
-        PolicyQueries,
-        PolicyRepository,
-        PurchaseOrderPolicies,
-        ProcurementAccess,
-        AllExceptionsFilter,
-        { provide: PrismaService, useValue: prisma },
-        { provide: DatabaseClock, useValue: { now: async () => new Date() } },
-        { provide: PolicyHierarchy, useValue: { withinVersion } },
-        { provide: EventPublisher, useValue: { enqueue } },
-        {
-          provide: IdempotencyStore,
-          inject: [PrismaService, ENV, DatabaseClock],
-          useFactory: (db: PrismaService, env: IdempotencyEnv, clock: DatabaseClock) =>
-            new IdempotencyStore(db, env, clock),
-        },
-        {
-          provide: ENV,
-          useValue: {
+      imports: [
+        IsolatedPolicyModule.register({
+          prisma: prisma as unknown as PrismaService,
+          env: {
+            SERVICE_VERSION: '0.1.0',
+            ORGANIZATION_SERVICE_URL: 'https://organization.test',
+            PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: 5000,
             RASTA_PROVINCE_PROFILE: profile,
             PROCUREMENT_DEMAND_ROLES: ['PROCUREMENT_USER'],
-            PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
+            PROCUREMENT_RFQ_ISSUER_ROLES: [buyerAdmin],
             PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
             PROCUREMENT_IDEMPOTENCY_TTL_HOURS: 24,
             PROCUREMENT_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
             PROCUREMENT_CLOCK_SKEW_SECONDS: 1,
-          },
-        },
-        { provide: AUTH_OPTIONS, useValue: { serviceName: 'procurement-service', tokenVerifier } },
-        { provide: APP_GUARD, useClass: AuthGuard },
-        { provide: APP_GUARD, useClass: RolesGuard },
-        {
-          provide: EXCEPTION_FILTER_LOGGER,
-          useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
-        },
+          } as unknown as ProcurementEnv,
+          tokens,
+          hierarchyTransport,
+          tokenVerifier,
+          logger: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        }),
       ],
     }).compile();
-    app = module.createNestApplication({ logger: false });
+    enqueue = jest.spyOn(module.get(EventPublisher), 'enqueue');
+    app = module.createNestApplication<NestExpressApplication>({ logger: false });
+    useProcurementBodyParser(app);
     app.enableVersioning({ type: VersioningType.URI });
-    app.useGlobalFilters(module.get(AllExceptionsFilter));
-    const context = new RequestContextMiddleware();
-    app.use(context.use.bind(context));
     await app.init();
   });
 
   beforeEach(() => {
-    for (const { rows } of [policies, audit, claims]) rows.length = 0;
+    for (const { rows } of [policies, audit, claims, outbox]) rows.length = 0;
     profile.modules = ['procurement', 'rfq'];
     jest.clearAllMocks();
     withinVersion
@@ -233,8 +259,86 @@ describe('migration-gated policy writes over HTTP', () => {
   });
   afterAll(async () => app.close());
 
-  it('keeps writes out of the production module', () => {
+  it('keeps the policy routes isolated from production and order approval', () => {
     expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(PolicyWriteController);
+    expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(PolicyReadController);
+    const imports: Array<{ module?: unknown }> = Reflect.getMetadata('imports', AppModule) ?? [];
+    expect(imports.map((item) => item.module ?? item)).not.toContain(IsolatedPolicyModule);
+    expect(Reflect.getMetadata('controllers', IsolatedPolicyModule)).toEqual([
+      PolicyReadController,
+      PolicyWriteController,
+    ]);
+  });
+
+  it('moves a scoped policy from review to the buyer’s active list after independent approval', async () => {
+    const id = await submitDraft();
+    const detail = root + '/' + id;
+    const queue = root + '/pending-platform-approval';
+    const active = root + '?status=ACTIVE';
+    const empty = { items: [], nextCursor: null };
+    await get(active, buyerAdmin).expect(200, empty);
+    await get(queue, UNION).expect(403);
+    const review = await get(queue, PLATFORM).expect(200);
+    expect(review.body.items).toMatchObject([
+      { id, organizationId: buyer, status: pending, version: 2 },
+    ]);
+    await post(detail + '/approve', decisionKey, PLATFORM)
+      .send(approval)
+      .expect(200, { id, version: 3 });
+    const committed = snapshot();
+    await get(queue, PLATFORM).expect(200, empty);
+    const policy = await get(detail, buyerAdmin)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
+    expect(policy.body).toEqual({
+      id,
+      organizationId: buyer,
+      authorOrganizationId: author,
+      workflowKey: WORKFLOW,
+      status: 'ACTIVE',
+      version: 3,
+      steps: [{ ...step, stepOrder: 1 }],
+      createdAt: expect.any(String),
+      submittedAt: expect.any(String),
+      decidedAt: expect.any(String),
+      rejectionReason: null,
+    });
+    await get(active, buyerAdmin).expect(200, { items: [policy.body], nextCursor: null });
+    await get(detail, UNION).expect(200, policy.body);
+    await get(active, 'foreign').expect(200, empty);
+    const hidden = await get(detail, 'foreign').expect(404);
+    const spoof = await get(detail, 'foreign').set('X-Organization-Id', buyer).expect(403);
+    expectNotDisclosed([hidden.body, spoof.body], [threshold, step.label], { input: draft });
+    expect(snapshot()).toEqual(committed);
+    expect(withinVersion.mock.calls).toEqual([
+      [author, buyer],
+      [author, buyer],
+      [author, buyer],
+    ]);
+    expect(outbox.rows).toMatchObject(
+      ['DRAFT', pending, 'ACTIVE'].map((status, index) => ({
+        aggregateId: id,
+        eventName: 'PURCHASE_ORDER_POLICY_CHANGED',
+        organizationId: buyer,
+        partitionKey: buyer,
+        streamSeq: index + 1,
+        correlationId: audit.rows[index]?.correlationId,
+        payload: { payload: { policyId: id, status, version: index + 1 } },
+      })),
+    );
+    expectNotDisclosed(outbox.rows, [threshold, step.label], { input: draft });
+  });
+
+  it('leaves no decision on a hierarchy outage and accepts a retry with the same key', async () => {
+    const id = await submitDraft();
+    const path = root + '/' + id + '/approve';
+    const before = snapshot();
+    withinVersion.mockRejectedValueOnce(new Error('Directory unavailable'));
+    const outage = await post(path, decisionKey, PLATFORM).send(approval).expect(503);
+    expect(outage.body.code).toBe('UPSTREAM_UNAVAILABLE');
+    expect(snapshot()).toEqual(before);
+    await post(path, decisionKey, PLATFORM).send(approval).expect(200, { id, version: 3 });
+    expect(outbox.rows).toHaveLength(3);
   });
 
   it('replays both receipts without repeating a transition or granting approval', async () => {
@@ -460,6 +564,16 @@ describe('migration-gated policy writes over HTTP', () => {
       [buyer, buyer],
       [buyer, buyer],
     ]);
+    await post(root + '/' + id + '/approve', decisionKey, 'second-reviewer')
+      .send(approval)
+      .expect(200, { id, version: 3 });
+    const approved = await get(root + '/' + id, buyerAdmin).expect(200);
+    expect(approved.body).toMatchObject({
+      id,
+      organizationId: buyer,
+      status: 'ACTIVE',
+      version: 3,
+    });
   });
 
   it('leaves the draft unchanged after the author loses hierarchy scope', async () => {
