@@ -15,6 +15,7 @@ import {
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import activation from '../packages/config/province-activation.fixture.json' with { type: 'json' };
 import { assertLauncherError } from './__tests__/province-start-errors.mjs';
 import {
   checkProvinceChange,
@@ -504,6 +505,37 @@ test('a module-only forward export preserves the local province ID and still req
   assert.deepEqual(await createForwardProfile(proposal, env), {
     profile: JSON.stringify({ ...current, modules }),
   });
+});
+
+test('enabling RFQ exports a new selection on the existing procurement bundle', async (t) => {
+  const { withoutRfq: current, source: enabled } = activation;
+  const databases = [...retained, required].sort();
+  const { env } = fixture(t, current, databases);
+  const proposal = JSON.stringify({
+    ...example,
+    source: profileDigest(current),
+    modules: enabled.modules,
+  });
+  const preview = await checkProvinceChange(proposal, env);
+  assert.ok(!('error' in preview));
+  assert.deepEqual(preview.enable, ['rfq']);
+  assert.deepEqual(preview.disable, []);
+  assert.deepEqual(preview.start, []);
+  assert.deepEqual(preview.retireCandidates, []);
+  assert.deepEqual(preview.databases, { retained: databases, newlyRequired: [], retiring: [] });
+  assert.equal(preview.rollbackBackup, 'verified');
+
+  // The gateway bootstrap test consumes this same profile after the operator switches it in.
+  const profile = offline([script], proposal, { ...env, ...forwardMode });
+  assert.equal(profile, JSON.stringify(enabled) + '\n');
+  const active = { RASTA_PROVINCE_PROFILE: profile };
+  const evidence = offline([script], proposal, { ...env, ...evidenceMode });
+  assert.deepEqual(await verifyChangeEvidence(evidence, env), { error: mismatch });
+  assert.deepEqual(await verifyChangeEvidence(evidence, active), { kind: 'active-profile-match' });
+  const before = await prepareBundle(env);
+  assert.ok(!('error' in before));
+  assert.deepEqual(preview.target, { ...before.plan, modules: enabled.modules });
+  assert.deepEqual(await provinceBundlePlan(active), preview.target);
 });
 
 test('forward export rejects stale or invalid proposals without emitting a profile', (t) => {

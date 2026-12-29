@@ -1,12 +1,26 @@
-import { NestApplication } from '@nestjs/core';
+import { NestApplication, NestFactory } from '@nestjs/core';
 import { loadProvinceProfile } from '@rasta/config';
-import { installGracefulShutdown } from '@rasta/nest-common';
+import { installGracefulShutdown, RastaError, TokenVerifier } from '@rasta/nest-common';
 import { initTelemetry, shutdownTelemetry } from '@rasta/observability';
-import type { GatewayEnv } from '../src/config/env';
+import request from 'supertest';
+import activation from '../../../packages/config/province-activation.fixture.json';
+import { AppModule } from '../src/app.module';
+import { loadGatewayEnv, type GatewayEnv } from '../src/config/env';
+import type { RateLimitRule } from '../src/proxy/rate-limiter';
 import { GATEWAY_ENV, PROVINCE_PROFILE } from '../src/tokens';
-import { testGatewaySource, testProfile } from './province';
+import { testGatewayBase, testGatewaySource, testProfile } from './province';
 
-jest.mock('../src/proxy/rate-limiter', () => ({ RateLimiter: jest.fn() }));
+jest.mock('../src/proxy/rate-limiter', () => ({
+  RateLimiter: jest.fn(() => ({
+    consume: async (_scope: string, _id: string, { limit }: RateLimitRule) => ({
+      allowed: true,
+      limit,
+      remaining: limit - 1,
+      resetAt: 0,
+      retryAfterSeconds: 0,
+    }),
+  })),
+}));
 jest.mock('@rasta/config', () => {
   const config = jest.requireActual<typeof import('@rasta/config')>('@rasta/config');
   return {
@@ -73,4 +87,138 @@ it('keeps the validated purchasing profile and upstreams through gateway startup
   } finally {
     await app.close();
   }
+});
+
+it('opens RFQ on the existing procurement upstream only after activating the export', async () => {
+  const current = loadGatewayEnv({
+    ...testGatewaySource(),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(activation.withoutRfq),
+  });
+  // The planner test pins this exact export. Only the current service URLs are available.
+  jest.replaceProperty(process, 'env', {
+    ...testGatewayBase,
+    ...current.upstreams,
+    RASTA_PROVINCE_PROFILE: JSON.stringify(activation.source) + '\n',
+  });
+  const buyer = {
+    authorization: 'Bearer test-buyer-a',
+    'x-organization-id': 'ORG_A',
+    // Caller-supplied identity and role headers must lose to verified claims.
+    'x-user-id': 'USR_B',
+    'x-user-roles': 'ORGANIZATION_ADMIN',
+  };
+  const foreign = { ...buyer, 'x-organization-id': 'ORG_B' };
+  jest.spyOn(TokenVerifier.prototype, 'verifyUserToken').mockImplementation(async (token) => {
+    if (token !== 'test-buyer-a') throw RastaError.unauthenticated('Unknown test token');
+    return {
+      sub: 'subject-a',
+      rastaUserId: 'USR_A',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A'],
+      organizationRoles: ['ORG_A:PROCUREMENT_USER'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    };
+  });
+  const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    if (init?.method === 'GET') return new Response(null, { status: 204 });
+    // Exercise forwarding and error propagation without simulating RFQ creation.
+    return Response.json(
+      {
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        message: 'Request refused',
+        correlationId: 'test-rfq-conflict',
+        timestamp: '2026-01-01T00:00:00Z',
+      },
+      { status: 409 },
+    );
+  });
+
+  function expectForwarded(
+    method: 'GET' | 'POST',
+    target: string,
+    key: string | null = null,
+  ): void {
+    expect(transport).toHaveBeenCalledTimes(1);
+    const [url, init] = transport.mock.calls[0]!;
+    expect(url).toBe(target);
+    expect(init?.method).toBe(method);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe(buyer.authorization);
+    expect(headers.get('x-organization-id')).toBe('ORG_A');
+    expect(headers.get('x-user-id')).toBe('USR_A');
+    expect(headers.get('x-user-roles')).toBe('PROCUREMENT_USER');
+    expect(headers.get('idempotency-key')).toBe(key);
+    transport.mockClear();
+  }
+
+  async function checkAccess(env: GatewayEnv, rfqEnabled: boolean): Promise<void> {
+    const app = await NestFactory.create(AppModule.forRoot(env), {
+      logger: false,
+      abortOnError: false,
+    });
+    try {
+      await app.init();
+      const api = request(app.getHttpServer());
+      const rfqs = ['/v1/rfqs', '/v1/rfqs/RFQ_1'];
+      for (const path of rfqs) {
+        await api.get(path).expect(401);
+        await api.get(path).set('authorization', 'Bearer test-invalid').expect(401);
+        await api
+          .get(path)
+          .set(foreign)
+          .expect(403)
+          .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+        if (!rfqEnabled) {
+          await api
+            .get(path)
+            .set(buyer)
+            .expect(403)
+            .expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+        }
+      }
+      const create = '/v1/aggregations/A1/rfq';
+      const key = 'test-rfq-from-aggregation';
+      await api.post(create).set('idempotency-key', key).expect(401);
+      await api
+        .post(create)
+        .set(foreign)
+        .set('idempotency-key', key)
+        .expect(403)
+        .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+      await api
+        .post(create)
+        .set(buyer)
+        .expect(400)
+        .expect(({ body }) => expect(body.code).toBe('VALIDATION_FAILED'));
+      expect(transport).not.toHaveBeenCalled();
+
+      await api.get('/v1/orders').set(buyer).expect(204);
+      expectForwarded('GET', 'http://marketplace:3000/v1/orders');
+      const procurement = 'http://procurement:3000';
+      await api.get('/v1/aggregations').set(buyer).expect(204);
+      expectForwarded('GET', procurement + '/v1/aggregations');
+      const keyed = api.post(create).set(buyer).set('idempotency-key', key);
+      if (!rfqEnabled) {
+        await keyed.expect(403).expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+        expect(transport).not.toHaveBeenCalled();
+        return;
+      }
+      await keyed
+        .expect(409)
+        .expect(({ body }) => expect(body.code).toBe('IDEMPOTENCY_KEY_REUSED'));
+      expectForwarded('POST', procurement + create, key);
+      for (const path of rfqs) {
+        await api.get(path).set(buyer).expect(204);
+        expectForwarded('GET', procurement + path);
+      }
+    } finally {
+      await app.close();
+    }
+  }
+
+  await checkAccess(current, false);
+  const active = loadGatewayEnv();
+  expect(active.upstreams).toStrictEqual(current.upstreams);
+  await checkAccess(active, true);
 });
