@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { EncryptJWT, jwtDecrypt } from 'jose';
+import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import {
   amountMinorSchema,
@@ -2894,7 +2895,7 @@ export async function recordInsuranceClaim(
       claimDocumentChoice(session, assetId, command.claimAnchor, documentId) === command.selection,
   );
   if (!doc) return missing;
-  return writeThroughGateway(session, {
+  const result = await writeThroughGateway(session, {
     path: `${path}/${encodeURIComponent(claim.id)}/documents`,
     body: { documentId: doc.documentId },
     submissionId,
@@ -2904,12 +2905,19 @@ export async function recordInsuranceClaim(
         attachedBy: referenceId().min(1),
         attachedAt: claimInstant,
       })
-      .transform(() => ({ id: claim.id })),
+      .transform(({ state }) => state),
     mapping: {
       paths: { documentId: 'selection' },
       fallback: 'پیوست پذیرفته نشد. وضعیت درخواست خسارت و اسناد دارایی را بررسی کنید.',
     },
   });
+  if (result.kind !== 'CREATED') return result;
+  // Q-128 preserves a removed reference on replay. Reread its claim without
+  // acknowledging a live attachment or retrying the write.
+  if (result.data === 'DOCUMENT_REMOVED') {
+    redirect(refreshClaimHref(session, assetId, command.claimAnchor));
+  }
+  return { ...result, data: { id: claim.id } };
 }
 
 // A replay carries the original countdown. Validate its shape without recalculating it.
