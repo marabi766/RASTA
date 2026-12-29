@@ -1130,6 +1130,47 @@ describe('InsuranceService', () => {
         },
       );
 
+      it.each([
+        { change: 'removal', refs: [] },
+        { change: 'replacement', refs: [{ ...ref, documentId: 'DOC_OTHER' }] },
+        { change: 'duplication', refs: [ref, ref] },
+        { change: 'reclassification', refs: [{ ...ref, kind: 'OTHER' }] },
+        { change: 'soft deletion', refs: [{ ...ref, deletedAt: new Date() }] },
+        { change: 'asset change', refs: [{ ...ref, assetId: 'AST_OTHER' }] },
+        { change: 'tenant change', refs: [{ ...ref, organizationId: 'ORG_OTHER' }] },
+      ])(
+        'withholds a dossier link after $change during document verification until restored',
+        async ({ refs }) => {
+          const { h, check, findMany, findRefs } = await start(enabled);
+          findMany.mockResolvedValue([{ ...policy, documentId: ref.documentId }]);
+          h.findDocument
+            .mockImplementationOnce(async () => {
+              findRefs.mockResolvedValueOnce(refs);
+              return registered;
+            })
+            .mockResolvedValue(registered);
+
+          const pending = await check().expect(200);
+          expect(pending.body[0]).not.toHaveProperty('documentLink');
+          expect(pending.text).not.toMatch(/DOC_POLICY|DOC_OTHER|documentId|ORG_OTHER|AST_OTHER/);
+          expect(findRefs).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              where: {
+                organizationId: DEH1,
+                assetId: ASSET_ID,
+                deletedAt: null,
+                documentId: ref.documentId,
+              },
+            }),
+          );
+          const fresh = await check().expect(200);
+          expect(fresh.body[0]).toEqual({
+            ...pending.body[0],
+            documentLink: { checkId, policyId: policy.id, result: 'LINKED' },
+          });
+        },
+      );
+
       it('withholds linkage for inaccessible, ambiguous or out-of-scope dossier selections', async () => {
         const { h, check, findRefs, http } = await start(enabled);
         for (const refs of [
