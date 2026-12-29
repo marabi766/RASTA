@@ -225,10 +225,12 @@ function CollectionUnavailable({
   collection,
   failure,
   query,
+  paymentContext,
 }: {
   collection: 'تراکنش‌ها' | 'وجوه در وثیقه';
   failure: Extract<ReadResult<unknown>, { kind: 'UNAVAILABLE' }>;
   query: InContext<WalletTransactionQuery>;
+  paymentContext?: PaymentContext;
 }): JSX.Element {
   return (
     <>
@@ -241,7 +243,7 @@ function CollectionUnavailable({
       {/* Omit the fragment so even identical retries make a fresh request. */}
       <form method="get" action="/wallet" className="flex justify-center">
         <ContextField context={query.context} />
-        {Object.entries(walletListFields(query)).map(([name, value]) =>
+        {Object.entries({ ...walletListFields(query), ...paymentContext }).map(([name, value]) =>
           value ? <input key={name} type="hidden" name={name} value={value} /> : null,
         )}
         <Button type="submit" tone="secondary">
@@ -582,7 +584,12 @@ export function WalletScreen({
 
         {transactions.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
         {transactions.kind === 'UNAVAILABLE' ? (
-          <CollectionUnavailable collection="تراکنش‌ها" failure={transactions} query={query} />
+          <CollectionUnavailable
+            collection="تراکنش‌ها"
+            failure={transactions}
+            query={query}
+            paymentContext={paymentContext}
+          />
         ) : null}
         {transactions.kind === 'MALFORMED' ? (
           <ErrorState correlationId={transactions.correlationId} code="CONTRACT_MISMATCH" />
