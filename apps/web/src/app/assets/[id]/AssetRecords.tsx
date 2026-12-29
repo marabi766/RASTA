@@ -1,5 +1,6 @@
 import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
+import Link from 'next/link';
 import type { ReactNode } from 'react';
 
 import {
@@ -74,6 +75,7 @@ import {
 
 export interface AssetRecordsProps {
   readonly claimForm?: ReactNode;
+  readonly claimPolicyLinks?: ReadonlyMap<string, string> | undefined;
   readonly claimAttachment?: { readonly anchor: string; readonly form: ReactNode } | undefined;
   readonly claims?: InsuranceClaimRead | undefined;
   readonly policyRetryHref?: string | undefined;
@@ -536,6 +538,7 @@ function PolicyList({
   policies,
   historyLinks,
   followUps,
+  claimPolicyLinks,
   now,
   quoteLinks,
   verificationAssetId,
@@ -546,6 +549,7 @@ function PolicyList({
   policies: readonly InsurancePolicySummary[];
   historyLinks: ReadonlyMap<string, string> | undefined;
   followUps: ReadonlyMap<string, ReactNode[]>;
+  claimPolicyLinks: AssetRecordsProps['claimPolicyLinks'];
   now: Date;
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
@@ -616,6 +620,7 @@ function PolicyList({
         ) : null);
       const historyAnchor = view === 'history' ? policy.historyAnchor : undefined;
       const incidents = historyAnchor && followUps.get(historyAnchor);
+      const claimHref = historyAnchor && claimPolicyLinks?.get(historyAnchor);
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
       const refresh = policyRefresh(policy, verificationAssetId);
       const item = (
@@ -716,6 +721,16 @@ function PolicyList({
               <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
             ) : null}
           </dl>
+          {claimHref && (
+            <Link
+              href={claimHref}
+              prefetch={false}
+              className="self-start text-sm font-medium underline underline-offset-4"
+              aria-label={`ثبت خسارت برای بیمه‌نامهٔ ${policy.policyNumber}`}
+            >
+              ثبت خسارت برای بیمه‌نامه
+            </Link>
+          )}
           {simulationLink}
           {recovery && policy.renewalRecoveryKey && <PolicyReceiptSlot />}
         </VerificationRow>
@@ -1294,6 +1309,7 @@ export function AssetRecords({
   policies,
   claims: claimRead,
   claimForm,
+  claimPolicyLinks,
   claimAttachment,
   policyRetryHref,
   claimRetryHref,
@@ -1471,6 +1487,7 @@ export function AssetRecords({
               policies={policies.data}
               historyLinks={historyLinks}
               followUps={followUps}
+              claimPolicyLinks={claims?.kind === 'OK' ? claimPolicyLinks : undefined}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               verificationAssetId={verificationAssetId}

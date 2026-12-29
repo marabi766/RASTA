@@ -667,7 +667,8 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
 interface ClaimFormProps extends RecordIdentity {
   claimAnchor: string | null;
   options: readonly ClaimOption[];
-  initialSelection?: string | undefined;
+  // A rejected policy link (null) must open a blank form, unlike an ordinary visit.
+  initialSelection?: string | null | undefined;
 }
 
 export function RecordClaimForm({
@@ -705,7 +706,7 @@ function ClaimFields({
   >(submitClaimRecord.bind(null, identity.assetId, claimAnchor), IDLE_RECORD_FORM);
 
   // A return to this same page can replace an invalid choice. Keep the action
-  // mounted so an unconfirmed request can only retry its original document.
+  // mounted so an unconfirmed request can only retry its original selection.
   const [submittedFrom, setSubmittedFrom] = useState(initialSelection);
   const state =
     response.kind === 'INVALID' && submittedFrom !== initialSelection ? IDLE_RECORD_FORM : response;
@@ -725,7 +726,11 @@ function ClaimFields({
   if (retry && (!state.submissionId || !values)) return banner;
 
   return (
-    <Disclosure summary={title + '…'} open={state.kind !== 'IDLE' || !!initialSelection}>
+    <Disclosure
+      key={filing ? initialSelection : undefined}
+      summary={title + '…'}
+      open={state.kind !== 'IDLE' || initialSelection !== undefined}
+    >
       <form
         action={action}
         onSubmit={() => setSubmittedFrom(initialSelection)}
@@ -741,8 +746,16 @@ function ClaimFields({
           }
         />
         {banner}
+        {filing && initialSelection === null && state.kind === 'IDLE' && (
+          <Alert tone="warning">
+            بیمه‌نامهٔ انتخاب‌شده در دسترس نیست. بیمه‌نامهٔ زمان حادثه را از فهرست انتخاب کنید.
+          </Alert>
+        )}
         {retry && values ? (
           <>
+            {filing && initialSelection !== undefined && initialSelection !== values.selection && (
+              <p>بیمه‌نامه تغییر نکرد. ارسال دوباره فقط برای بیمه‌نامهٔ درخواست قبلی است.</p>
+            )}
             <input type="hidden" name="selection" value={values.selection} />
             {filing && (
               <>

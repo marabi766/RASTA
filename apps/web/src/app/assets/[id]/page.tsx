@@ -61,6 +61,7 @@ import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
+import { contextHref } from '@/lib/page-context';
 import {
   actingOrganizationId,
   actingScope,
@@ -70,6 +71,7 @@ import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-cont
 
 // Only carry a canonical SHA-256 anchor. It is a selection hint, never a gateway ID.
 const ANCHOR_DIGEST = /^[A-Za-z0-9_-]{43}$/;
+const CLAIM_FORM_ID = 'insurance-claim-form';
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const RETRYABLE_READ_ERRORS = new Set([408, 429]);
 
@@ -184,6 +186,7 @@ export default async function AssetDossierPage({
     );
   }
   const query = page.params;
+  const context = pageContext(session);
   // What the forms are offered on: the token's roles in the pinned organization (`sessionWriteRoles`),
   // the set the service decides on — not `/v1/users/me`, which runs ahead of the
   // token until it is refreshed.
@@ -252,7 +255,7 @@ export default async function AssetDossierPage({
   const target = recordForms ? selection : undefined;
   const quoteLinks = target
     ? {
-        context: pageContext(session),
+        context,
         assetId: id,
         requireSelection: target.requireSelection,
         expiredPolicyId: target.expiredPolicyId,
@@ -314,6 +317,16 @@ export default async function AssetDossierPage({
 
   const focusedClaim =
     claims?.kind === 'OK' ? claims.data.find(({ anchor }) => anchor === claimFocus) : undefined;
+  const selectedDocument = focusedClaim?.attachmentOptions?.find(
+    ({ value }) => value === query.claimDocument,
+  )?.value;
+  const policyOptions =
+    recordForms && policies?.kind === 'OK' ? claimPolicyOptions(policies.data) : [];
+  const requestedPolicy = historyAnchor(query.claimPolicy, 'policy-');
+  const selectedPolicy =
+    query.claimPolicy === undefined
+      ? undefined
+      : (policyOptions.find(({ value }) => value === requestedPolicy)?.value ?? null);
   const claimForm = (
     claimAnchor: string | null,
     options: readonly ClaimOption[],
@@ -332,17 +345,26 @@ export default async function AssetDossierPage({
         assetId={id}
         claimAnchor={claimAnchor}
         options={options}
-        initialSelection={
-          claimAnchor
-            ? options.find(({ value }) => value === query.claimDocument)?.value
-            : undefined
-        }
+        initialSelection={claimAnchor ? selectedDocument : selectedPolicy}
         csrfToken={session.csrfToken}
         submissionId={submissionId}
         baseline={sealClaimBaseline(session, { assetId: id, claimAnchor, submissionId })}
       />
     );
   };
+  const filingForm = claimForm(null, policyOptions);
+  const claimPolicyLinks = filingForm
+    ? new Map(
+        policyOptions.map(({ value }) => [
+          value,
+          contextHref(context, `/assets/${encodeURIComponent(id)}#${CLAIM_FORM_ID}`, {
+            claimPolicy: value,
+            claimFocus: focusedClaim?.anchor,
+            claimDocument: selectedDocument,
+          }),
+        ]),
+      )
+    : undefined;
 
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
@@ -376,7 +398,7 @@ export default async function AssetDossierPage({
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >
       <DossierScreen
-        context={pageContext(session)}
+        context={context}
         result={result}
         assetId={id}
         dossierRetryHref={dossierRetryHref}
@@ -402,10 +424,13 @@ export default async function AssetDossierPage({
           <AssetRecords
             policies={policies}
             claims={claims}
+            claimPolicyLinks={claimPolicyLinks}
             claimForm={
-              recordForms && policies?.kind === 'OK'
-                ? claimForm(null, claimPolicyOptions(policies.data))
-                : undefined
+              filingForm && (
+                <div id={CLAIM_FORM_ID} tabIndex={-1} className="scroll-mt-24">
+                  {filingForm}
+                </div>
+              )
             }
             claimAttachment={
               focusedClaim?.attachmentOptions

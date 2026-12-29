@@ -643,6 +643,7 @@ it('does not echo malformed, ambiguous or differently scoped selections on failu
 
 describe('filing, attaching evidence and reviewing a claim on the dossier', () => {
   const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
+  const secondPolicy = { ...policy, id: 'INS-SECOND', policyNumber: 'POL-2' };
   const doc = { id: 'ADR-ONE', documentId: 'DOC-ONE', kind: 'OTHER', title: 'گزارش حادثه' };
   const attachment = {
     id: 'CLD-ONE',
@@ -700,8 +701,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     return form;
   }
 
-  function filing(): FormData {
-    const form = new FormData(selectFirstOption(title));
+  function filing(element = selectFirstOption(title)): FormData {
+    const form = new FormData(element);
     form.set('incidentAt', '2026-06-01T03:30');
     form.set('description', filingBody.description);
     form.set('claimNumber', filingBody.claimNumber);
@@ -1539,6 +1540,132 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     });
   });
 
+  describe('filing from policy history', () => {
+    const ctx = pageContext(manager);
+    const otherTenant = {
+      ...manager,
+      organizationId: 'ORG_2',
+      accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+    };
+    const firstChoice = policyHistoryAnchor(manager, assetId, policy.id);
+    const secondChoice = policyHistoryAnchor(manager, assetId, secondPolicy.id);
+    const form = (): HTMLFormElement => screen.getByRole<HTMLFormElement>('form', { name: title });
+
+    it('opens each policy, submits the second choice and refreshes one linked claim', async () => {
+      answer(200, [], [policy, secondPolicy], 200, files);
+      const view = render(await records());
+      const firstLink = link('ثبت خسارت برای بیمه‌نامهٔ POL-1');
+      const secondLink = link('ثبت خسارت برای بیمه‌نامهٔ POL-2');
+      for (const [target, choice] of [
+        [firstLink, firstChoice],
+        [secondLink, secondChoice],
+      ] as const) {
+        expect(target.pathname).toBe('/assets/' + assetId);
+        const query = Object.fromEntries(target.searchParams);
+        expect(query).toEqual({ ctx, claimPolicy: choice });
+        view.rerender(await records(query));
+        expect(document.getElementById(target.hash.slice(1))).toContainElement(form());
+        expect(form()).toBeVisible();
+        expect(within(form()).getByRole('combobox')).toHaveValue(choice);
+        if (choice === firstChoice) fireEvent.click(screen.getByText(title + '…'));
+      }
+      expect(sent).not.toHaveBeenCalled();
+      const data = filing(form());
+      const filed = { ...receipt, policyId: secondPolicy.id };
+      sent.mockResolvedValueOnce({ data: filed, correlationId: 'filed' });
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        method: 'POST',
+        path: claimsPath,
+        credential: { accessToken: manager.accessToken, organizationId },
+        idempotencyKey: data.get('submission'),
+      });
+      expect(sent.mock.calls[0]?.[0].body).toEqual({ ...filingBody, policyId: secondPolicy.id });
+      const refreshed = refresh();
+      expect(refreshed.claimPolicy).toBeUndefined();
+      answer(200, [{ ...selected, policyId: secondPolicy.id }], [policy, secondPolicy], 200, {
+        ...files,
+        detail: { ...filed, documentSetVersion: 'a'.repeat(43) },
+      });
+      view.rerender(await records(refreshed));
+      expect(claimReads()).toEqual([claimsPath, claimsPath + '/' + selected.id]);
+      expect(screen.getAllByRole('listitem', { name: /خسارت [۰-۹]/ })).toHaveLength(1);
+      expect(link('بیمه‌نامهٔ زمان حادثه POL-2').hash).toBe('#' + secondChoice);
+      expect(document.getElementById(secondChoice)).toContainElement(
+        screen.getByRole('link', { name: /پیگیری خسارت ۱/ }),
+      );
+      expect(screen.getByText(attachTitle + '…')).toBeVisible();
+      expect(screen.getByRole('form', { name: 'آغاز بررسی خسارت' })).toBeVisible();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the focused claim, document choice and review separate from a new filing', async () => {
+      answer(200, [selected], [policy, secondPolicy], 200, {
+        ...files,
+        detail: { ...receipt, documentSetVersion: 'a'.repeat(43) },
+      });
+      const view = render(await records({ ctx, claimFocus: focus }));
+      const original = new FormData(selectFirstOption(attachTitle));
+      const claimDocument = String(original.get('selection'));
+      view.rerender(await records({ ctx, claimFocus: focus, claimDocument }));
+
+      const target = link('ثبت خسارت برای بیمه‌نامهٔ POL-2');
+      const query = Object.fromEntries(target.searchParams);
+      expect(query).toEqual({ ctx, claimFocus: focus, claimDocument, claimPolicy: secondChoice });
+      view.rerender(await records(query));
+      expect(within(form()).getByRole('combobox')).toHaveValue(secondChoice);
+      const attachmentForm = screen.getByRole<HTMLFormElement>('form', { name: attachTitle });
+      expect(within(attachmentForm).getByRole('combobox')).toHaveValue(claimDocument);
+      expect(new FormData(attachmentForm).get('submission')).toBe(original.get('submission'));
+      expect(screen.getByRole('form', { name: 'آغاز بررسی خسارت' })).toBeVisible();
+      view.rerender(await records({ ...query, claimDocument: doc.documentId }));
+      expect(link('ثبت خسارت برای بیمه‌نامهٔ POL-1').searchParams.has('claimDocument')).toBe(false);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('leaves stale, foreign and ambiguous choices blank even with another eligible policy', async () => {
+      answer(200, [], [policy, secondPolicy], 200, files);
+      const view = render(await records({ ctx, claimPolicy: secondChoice }));
+      const data = filing(form());
+      answer(200, [], [policy, { ...secondPolicy, status: 'CANCELLED' }], 200, files);
+      for (const claimPolicy of [
+        secondChoice,
+        policyHistoryAnchor(otherTenant, assetId, policy.id),
+        policyHistoryAnchor(manager, 'AST-OTHER', policy.id),
+        policyHistoryAnchor({ ...manager, csrfToken: 'other-login' }, assetId, policy.id),
+        policy.id,
+        [firstChoice, firstChoice],
+      ]) {
+        view.rerender(await records({ ctx, claimPolicy }));
+        expect(screen.queryByRole('link', { name: 'ثبت خسارت برای بیمه‌نامهٔ POL-2' })).toBeNull();
+        const selection = within(form()).getByRole('combobox');
+        expect(selection).toHaveValue('');
+        expect(selection).toBeRequired();
+        expect(within(form()).getByText(/بیمه‌نامهٔ انتخاب‌شده در دسترس نیست/)).toBeVisible();
+      }
+      expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data)).toMatchObject({
+        kind: 'NOT_FOUND',
+      });
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('does not carry a policy link across an organization switch or read the other dossier', async () => {
+      const { rerender, container } = render(await records());
+      const target = link('ثبت خسارت برای بیمه‌نامهٔ POL-1');
+      jest.mocked(currentSession).mockResolvedValue(otherTenant);
+      gateway.mockClear();
+      rerender(await records(Object.fromEntries(target.searchParams)));
+      expect(gateway).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+      expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+      expect(container.innerHTML).not.toContain(firstChoice);
+      expect(screen.queryByText(title + '…')).toBeNull();
+    });
+  });
+
   it('refreshes one claim with one attachment after an ambiguous response and an exact retry', async () => {
     answer(200, [], [policy], 200, files);
     const view = render(await records());
@@ -1659,6 +1786,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       }),
     );
     expect(screen.queryByText(title + '…')).toBeNull();
+    expect(screen.queryByRole('link', { name: /ثبت خسارت برای بیمه‌نامه/ })).toBeNull();
     expect(screen.queryByText(attachTitle + '…')).toBeNull();
     expect(sent).not.toHaveBeenCalled();
   });
@@ -1920,6 +2048,18 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     view.rerender(await records());
     expect(screen.getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeVisible();
     const heldForm = new FormData(screen.getByRole<HTMLFormElement>('form', { name: title }));
+    answer(200, [selected], [policy, secondPolicy], 200, files);
+    view.rerender(
+      await records({
+        ctx: pageContext(manager),
+        claimPolicy: policyHistoryAnchor(manager, assetId, secondPolicy.id),
+      }),
+    );
+    const afterLink = new FormData(screen.getByRole<HTMLFormElement>('form', { name: title }));
+    expect(screen.getByText(/ارسال دوباره فقط برای بیمه‌نامهٔ درخواست قبلی است/)).toBeVisible();
+    expect(afterLink.get('selection')).toBe(policyHistoryAnchor(manager, assetId, policy.id));
+    expect(afterLink.get('submission')).toBe(heldForm.get('submission'));
+    expect(sent).toHaveBeenCalledTimes(1);
     view.rerender(
       await records({
         ctx: pageContext(manager),
