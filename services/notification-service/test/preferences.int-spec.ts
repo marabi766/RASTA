@@ -99,6 +99,7 @@ describe('preferences decide who is told', () => {
   const dualReceipts = [
     { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
     orderFundsHeld,
+    { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     {
       scenario: 'order cancellation',
@@ -154,7 +155,7 @@ describe('preferences decide who is told', () => {
       { userId: admin, role: 'ORGANIZATION_ADMIN' },
       { userId: mutedBuyer, role: 'PROCUREMENT_USER' },
     ]);
-    current.recipients.answers.set(supplier, [
+    const supplierMembers = [
       { userId: seller, role: 'SUPPLIER' },
       { userId: mutedSeller, role: 'SUPPLIER' },
       { userId: globalOnly, role: 'ORGANIZATION_ADMIN' },
@@ -162,7 +163,8 @@ describe('preferences decide who is told', () => {
       { userId: supplierAuditor, role: 'SUPPLIER' },
       { userId: supplierAuditor, role: 'AUDITOR' },
       { userId: otherTenantOnly, role: 'SUPPLIER' },
-    ]);
+    ];
+    current.recipients.answers.set(supplier, supplierMembers);
     current.recipients.answers.set(foreign, [{ userId: otherTenantOnly, role: 'SUPPLIER' }]);
     const orders = { organizationId: buyer, scope: 'CATEGORY', scopeKey: 'ORDERS' } as const;
     await storePreference({ ...orders, userId: mutedBuyer, enabled: false });
@@ -223,7 +225,13 @@ describe('preferences decide who is told', () => {
     for (const org of [buyer, supplier]) {
       expect(await rowsFor(w.prisma, org)).toMatchObject({ intents: [], inApp: [] });
     }
-    if (event.eventName === 'ORDER_FAILED' || isReturn) {
+    if (event.eventName === 'ORDER_CONFIRMED' || event.eventName === 'ORDER_FAILED' || isReturn) {
+      const revoked = newUserId();
+      await storePreference({ ...consent, organizationId: supplier, userId: revoked });
+      current.recipients.answers.set(supplier, [
+        ...supplierMembers,
+        { userId: revoked, role: 'SUPPLIER' },
+      ]);
       // Let the buyer commit and receive the notice before the failed supplier write is retried.
       const ingest = current.repository.ingest.bind(current.repository);
       const unavailable = new Error('Supplier write unavailable');
@@ -240,6 +248,8 @@ describe('preferences decide who is told', () => {
       expect((await rowsFor(w.prisma, buyer)).inApp).toHaveLength(2);
       expect(await rowsFor(w.prisma, supplier)).toMatchObject({ intents: [], inApp: [] });
       await expect(dispatch(event, topic + '.retry')).resolves.toBeUndefined();
+      // Revoke membership after intake but before resolution, leaving the opt-in intact.
+      current.recipients.answers.set(supplier, supplierMembers);
     } else {
       await expect(dispatch(event, topic)).resolves.toBeUndefined();
     }
@@ -378,11 +388,8 @@ describe('preferences decide who is told', () => {
     expect(await rowsFor(w.prisma, foreign)).toMatchObject({ intents: [], inApp: [] });
   });
 
-  const cases = [
-    orderHoldWhileCancelling,
-    { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
-  ];
-  it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
+  it('delivers a hold during cancellation once per opted-in buyer, in-app only', async () => {
+    const testCase = orderHoldWhileCancelling;
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
