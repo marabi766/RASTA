@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { ENV } from '../tokens';
 
+export const POLICY_HIERARCHY_TRANSPORT = 'POLICY_HIERARCHY_TRANSPORT';
 const DIRECTORY = 'organization-service';
 const MAX_RESPONSE_BYTES = 1024;
 const confirmation = z.strictObject({
@@ -36,7 +37,7 @@ export class PolicyHierarchy {
   constructor(
     @Inject(ENV) private readonly env: ProcurementEnv,
     private readonly tokens: InternalTokenService,
-    @Optional() @Inject('POLICY_HIERARCHY_TRANSPORT') private readonly transport?: typeof fetch,
+    @Optional() @Inject(POLICY_HIERARCHY_TRANSPORT) private readonly transport?: typeof fetch,
   ) {}
 
   /** Only the provider's own negative answer can suspend an existing policy (D-041). */
