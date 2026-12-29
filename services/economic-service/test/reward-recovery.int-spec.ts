@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { ulid } from 'ulid';
 import { runUnscoped, runWithContext, type EventConsumer } from '@rasta/nest-common';
@@ -45,6 +46,32 @@ import {
   system,
   userId,
 } from './reward-fixture-recovery.fixture';
+
+// Use the original posted lines as an independent expectation. The fixtures
+// already list grants in ID order. A reserved-only rule cannot enter the receipt.
+function expectedCompensationRef(
+  purchase: (typeof rows)[number]['purchase'],
+  grants: readonly { id: string; ruleId: string; points: number }[],
+): string {
+  const lines = grants.map(({ id, ruleId, points: amount }) => [
+    id,
+    ruleId,
+    String(amount),
+    String(-amount),
+  ]);
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'purchase-compensation-v1',
+        purchase.organizationId,
+        purchase.userId,
+        purchase.orderId,
+        purchase.settlementId,
+        lines,
+      ]),
+    )
+    .digest('hex');
+}
 
 function settledPurchases(
   fixture = missedAwards(),
@@ -240,6 +267,7 @@ describe('purchase checkpoint recovery', () => {
       const { fixture: fresh } = restarted;
       const before = restarted.records();
       expect(before.map((record) => record?.offsets.length)).toEqual([1, 1, 0]);
+      expect(before.map((record) => Boolean(record?.compensationRef))).toEqual([true, true, false]);
       const settled = fresh.batch.purchases[1].payload;
       expect(
         await fresh.purchases.deliver({
@@ -298,9 +326,14 @@ describe('purchase checkpoint recovery', () => {
         netPoints: '0',
       };
       for (const [index, { purchase }] of backlog.entries()) {
+        const prior = before[index];
+        if (!prior) throw new Error('Missing original purchase checkpoint');
+        const compensationRef = expectedCompensationRef(purchase, prior.grants);
+        if (prior.offsets.length) expect(prior.compensationRef).toBe(compensationRef);
         expect(final.checkpoint(purchase)).toStrictEqual({
-          ...before[index],
-          offsets: [{ grantId: before[index]?.grants[0].id, points: String(-points) }],
+          ...prior,
+          offsets: [{ grantId: prior.grants[0].id, points: String(-points) }],
+          compensationRef,
         });
         const statement = () => reader.purchases.myStatement(purchase.orderId);
         expect(runWithContext(owner, statement)).toStrictEqual(totals);
@@ -371,10 +404,15 @@ describe('purchase checkpoint recovery', () => {
         { grantId: grants[0].id, points: '-5' },
         { grantId: grants[1].id, points: '-11' },
       ];
+      const compensated = {
+        ...checkpoint,
+        offsets,
+        compensationRef: expectedCompensationRef(purchase, grants),
+      };
       if (timing === 'early') {
         // Lose the worker after delivery, before it can persist the offsets.
         expect(await initial.purchases.deliver(refund)).toEqual({ compensatedGrants: 2 });
-        expect(opening.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+        expect(opening.checkpoint(purchase)).toStrictEqual(compensated);
       }
       expect(journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase)).toStrictEqual(
         checkpoint,
@@ -425,7 +463,7 @@ describe('purchase checkpoint recovery', () => {
 
       const replay = worker();
       const store = replay.reopenPurchases(new RewardFixtureJournal(open(), fixtureEnv));
-      expect(store.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      expect(store.checkpoint(purchase)).toStrictEqual(compensated);
       // A stale clearance on a fresh worker must never complete the missing rule.
       expect(await replay.purchases.deliver(settled)).toEqual({ addedPoints: 0 });
       const duplicate = () => replay.purchases.deliver(refund);
@@ -433,7 +471,7 @@ describe('purchase checkpoint recovery', () => {
         { compensatedGrants: 0 },
         { compensatedGrants: 0 },
       ]);
-      expect(store.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      expect(store.checkpoint(purchase)).toStrictEqual(compensated);
       expect(details.map(({ ruleId }) => store.postedPoints(scope, ruleId))).toEqual([
         points,
         undefined,
