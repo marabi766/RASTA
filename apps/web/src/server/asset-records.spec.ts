@@ -2450,7 +2450,11 @@ describe('reading', () => {
             return key;
           }
 
-          function proof(headers: Headers, actor = manager.subject): string {
+          function proof(
+            headers: Headers,
+            actor = manager.subject,
+            saleAdapterProof?: string,
+          ): string {
             return createHmac('sha256', manager.accessToken)
               .update(
                 JSON.stringify([
@@ -2468,10 +2472,55 @@ describe('reading', () => {
                   selected.currency,
                   selected.premiumMinor,
                   selected.deductibleMinor,
+                  ...(saleAdapterProof ? [saleAdapterProof] : []),
                 ]),
               )
               .digest('base64url');
           }
+
+          it('authenticates the expired sale’s adapter evidence without exposing it or fetching prices', async () => {
+            const slot = await saleSlot();
+            jest.setSystemTime(new Date(both.window.validFrom));
+            const original = 'B'.repeat(43);
+            const replacement = 'C'.repeat(43);
+            const calls: string[] = [];
+            function read(
+              signed: string | undefined,
+              received: string | undefined,
+            ): ReturnType<typeof recoverInsuranceNewSale> {
+              return withFetch(
+                async (url, init) => {
+                  calls.push(String(url));
+                  const headers = new Headers(init?.headers);
+                  return answering({
+                    ...recovered,
+                    saleAdapterProof: received,
+                    receiptProof: proof(headers, manager.subject, signed),
+                  }).impl(url, init);
+                },
+                () => recoverInsuranceNewSale(manager, ASSET, slot),
+              );
+            }
+            expect(await read(original, original)).toEqual({
+              kind: 'SIMULATED',
+              policyLookup: expect.any(String),
+              sample: 'sampleB',
+              window: both.window,
+              offer: selected,
+            });
+            const mismatches = [
+              [original, replacement],
+              [original, undefined],
+              [undefined, original],
+              ['malformed', 'malformed'],
+            ] as const;
+            for (const [signed, received] of mismatches) {
+              expect(await read(signed, received)).toEqual({ kind: 'UNAVAILABLE' });
+            }
+            expect(calls).toEqual(
+              Array(mismatches.length + 1).fill(endpoint + '/insurance-simulations'),
+            );
+          });
 
           it('authenticates a status-only retry with a new proof key and discloses only verified terms', async () => {
             const slot = await saleSlot();
@@ -2565,6 +2614,7 @@ describe('reading', () => {
               (h: Headers) => ({ receiptProof: proof(h, 'USR_2') }),
               () => ({ receiptProof: proof(new Headers()) }),
               () => ({ ownershipBinding: 'B'.repeat(43) }),
+              () => ({ selection: { ...selection, adapterBinding: 'B'.repeat(43) } }),
               () => ({ selection: { ...selection, offer: { ...selected, ...fresh } } }),
               () => ({ policyNumber: renewal.policyNumber }),
               () => ({ status: 'UNVERIFIED' }),
@@ -2583,7 +2633,11 @@ describe('reading', () => {
         });
 
         describe('renewal receipt without browser state', () => {
-          function proof(headers: Headers, actor = manager.subject): string {
+          function proof(
+            headers: Headers,
+            actor = manager.subject,
+            saleAdapterProof?: string,
+          ): string {
             return createHmac('sha256', manager.accessToken)
               .update(
                 JSON.stringify([
@@ -2602,6 +2656,7 @@ describe('reading', () => {
                   selected.currency,
                   selected.premiumMinor,
                   selected.deductibleMinor,
+                  ...(saleAdapterProof ? [saleAdapterProof] : []),
                 ]),
               )
               .digest('base64url');
@@ -2694,9 +2749,15 @@ describe('reading', () => {
           });
 
           it('withholds terms for a different actor, stale proof, modified amount or unexpected data', async () => {
+            const saleAdapterProof = 'B'.repeat(43);
             for (const change of [
               (h: Headers) => ({ receiptProof: proof(h, 'USR_2') }),
               () => ({ receiptProof: proof(new Headers()) }),
+              () => ({ saleAdapterProof }),
+              (h: Headers) => ({
+                saleAdapterProof,
+                receiptProof: proof(h, manager.subject, saleAdapterProof),
+              }),
               () => ({ selection: { ...selection, offer: { ...selected, ...fresh } } }),
               () => ({ policyNumber: renewal.policyNumber }),
             ]) {

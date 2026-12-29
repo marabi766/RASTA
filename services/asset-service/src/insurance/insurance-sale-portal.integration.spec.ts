@@ -98,7 +98,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let attempts: ReturnType<typeof attemptDelegate>;
   let sampleA: Adapter;
   let sampleB: Adapter;
-  let corruptProof: boolean;
+  let corruptProof: false | 'receiptProof' | 'saleAdapterProof';
   let replaceOnPost: Adapter | undefined;
   const bindings: string[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
@@ -224,7 +224,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       }
       const text =
         post && corruptProof
-          ? JSON.stringify({ ...response.body, receiptProof: 'x'.repeat(43) })
+          ? JSON.stringify({ ...response.body, [corruptProof]: 'x'.repeat(43) })
           : response.text;
       return new Response(text, {
         status: response.status,
@@ -428,6 +428,31 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     noDispatch();
   });
 
+  it('recovers the expired sale only with the original adapter and intact evidence', async () => {
+    const { confirmation, recoveryKey } = await review();
+    await expect(confirm(confirmation)).resolves.toEqual(simulated);
+    const reads = bindings.length;
+    const recover = () => portal.recoverInsuranceNewSale(session, assetId, recoveryKey);
+    jest.setSystemTime(tomorrow);
+    corruptProof = 'saleAdapterProof';
+    await expect(recover()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    corruptProof = false;
+
+    const replacement = adapter('same-price-replacement');
+    await replace(replacement);
+    await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(replacement.quote).not.toHaveBeenCalled();
+    expect(replacement.lookup).not.toHaveBeenCalled();
+    expect(replacement.simulate).not.toHaveBeenCalled();
+
+    await replace(sampleB);
+    await expect(recover()).resolves.toEqual(simulated);
+    expect(bindings).toHaveLength(reads);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+  });
+
   // Only the encrypted reference carries nonstandard amounts. Key-only recovery
   // must reconstruct the exact fixture terms from the recorded attempt.
   it.each([
@@ -442,7 +467,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     async ({ selected, recovery }) => {
       sampleB.quote.mockImplementation(async (window) => ({ window, offer: selected }));
       const { confirmation, recoveryReference, recoveryKey } = await review(selected);
-      corruptProof = true;
+      corruptProof = 'receiptProof';
       await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
       const reads = bindings.length;
       corruptProof = false;
