@@ -26,10 +26,13 @@ type RefreshRow = Award & {
 };
 type BatchMode = 'outcomes' | 'statements';
 type BatchResult = IssuanceOutcomesActionResult | IssuanceStatementsActionResult;
+type RowStatement =
+  { kind: 'loading' | 'unavailable' } | { kind: 'statement'; value: Summary | null };
 type Batch = {
   keys: string[];
   mode?: BatchMode;
   result?: BatchResult | { kind: 'loading' };
+  rowStatements?: ReadonlyMap<number, RowStatement>;
 };
 type Snapshot = { summary: Summary; visible: ReadonlyMap<string, Award> };
 const RefreshAction = createContext<{
@@ -74,11 +77,17 @@ export function IssuanceBatchFeedback({
   result,
   targets,
   review = false,
+  statementAction,
 }: {
   mode: Batch['mode'];
   result: Batch['result'];
   targets: readonly { number: string; compensationPoints?: number }[];
   review?: boolean;
+  statementAction?: {
+    rows: Batch['rowStatements'];
+    disabled: boolean;
+    open: (index: number) => void;
+  };
 }): React.JSX.Element | null {
   if (!result) return null;
   const statements = mode === 'statements';
@@ -124,16 +133,22 @@ export function IssuanceBatchFeedback({
         className="divide-y divide-border"
       >
         {targets.map(({ number, compensationPoints }, index) => {
-          const outcome =
+          const row = result.kind === 'batch' ? statementAction?.rows?.get(index) : undefined;
+          const entry =
             result.kind === 'statements' ? result.statements[index] : result.outcomes[index];
+          const outcome = row?.kind === 'statement' ? row.value : entry;
+          const showingStatement = statements || row?.kind === 'statement';
           return (
             <li key={number} className="space-y-2 py-3">
               <h4 className="font-medium">
+                {row?.kind === 'statement' && 'صورت‌حساب '}
                 {review ? 'ردیف' : 'صدور'} {number}
               </h4>
-              {!outcome ? (
+              {row?.kind === 'unavailable' ? (
+                <p role="alert">دریافت صورت‌حساب این صدور ممکن نشد. دوباره تلاش کنید.</p>
+              ) : row?.kind === 'loading' ? null : !outcome ? (
                 <p>
-                  {statements
+                  {showingStatement
                     ? 'صورت‌حساب این صدور در سابقهٔ شما پیدا نشد.'
                     : 'نتیجه‌ای برای این صدور در سابقهٔ شما پیدا نشد.'}
                 </p>
@@ -145,8 +160,24 @@ export function IssuanceBatchFeedback({
                     outcome.compensationPoints !== String(compensationPoints) && (
                       <p>اصلاح بابت ابطال از زمان دریافت فهرست تغییر کرده است.</p>
                     )}
-                  <IssuancePoints values={outcome} statement={statements} />
+                  <IssuancePoints values={outcome} statement={showingStatement} />
                 </>
+              )}
+              {statementAction && outcome && 'grantPoints' in outcome && (
+                <Button
+                  type="button"
+                  tone="secondary"
+                  className="min-h-11"
+                  disabled={statementAction.disabled}
+                  onClick={() => statementAction.open(index)}
+                >
+                  {row?.kind === 'loading'
+                    ? 'در حال دریافت صورت‌حساب صدور '
+                    : row?.kind === 'unavailable'
+                      ? 'تلاش دوباره برای دریافت صورت‌حساب صدور '
+                      : 'مشاهدهٔ صورت‌حساب صدور '}
+                  {number}
+                </Button>
               )}
             </li>
           );
@@ -232,9 +263,11 @@ export function IssuanceRefresh({
     result?.kind === 'unavailable' ||
     (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE');
   const blocked =
-    pending || (!!result && result.kind !== 'batch' && result.kind !== 'statements' && !retry);
+    pending ||
+    targets.some((_, index) => batch.rowStatements?.get(index)?.kind === 'loading') ||
+    (!!result && result.kind !== 'batch' && result.kind !== 'statements' && !retry);
 
-  async function checkSelected(mode: BatchMode): Promise<void> {
+  async function checkSelected(mode: BatchMode, index?: number): Promise<void> {
     if (
       !selection ||
       blocked ||
@@ -243,11 +276,26 @@ export function IssuanceRefresh({
       targets.length !== batch.keys.length
     )
       return;
+    const outcome = index !== undefined && result?.kind === 'batch' ? result.outcomes[index] : null;
+    const selected = index === undefined ? targets : targets.slice(index, index + 1);
+    if (
+      index !== undefined &&
+      (mode !== 'statements' ||
+        !selected.length ||
+        !outcome ||
+        !('grantPoints' in outcome) ||
+        batch.rowStatements?.get(index)?.kind === 'statement')
+    )
+      return;
     const form = new FormData();
     form.set(CSRF_FIELD, selection.csrf);
     form.set(SUBMISSION_FIELD, selection.submission);
-    for (const target of targets) form.append('recheckRef', target.recheckRef);
-    const request: Batch = { keys: batch.keys, mode, result: { kind: 'loading' } };
+    // History references use the selection action even for a single statement.
+    for (const target of selected) form.append('recheckRef', target.recheckRef);
+    const request: Batch =
+      index === undefined
+        ? { keys: batch.keys, mode, result: { kind: 'loading' } }
+        : { ...batch, rowStatements: new Map(batch.rowStatements).set(index, { kind: 'loading' }) };
     setBatch(request);
     let response: BatchResult;
     try {
@@ -260,7 +308,24 @@ export function IssuanceRefresh({
       response = { kind: 'unavailable' };
     }
     // A refresh, navigation or session change invalidates an in-flight batch.
-    setBatch((current) => (current === request ? { ...request, result: response } : current));
+    setBatch((current) => {
+      if (current !== request) return current;
+      if (index === undefined) return { ...request, result: response };
+      // Discard the selection on lost authority. A retry must never widen to the whole batch.
+      if (response.kind !== 'statements' && response.kind !== 'unavailable')
+        return { keys: [], result: response };
+
+      const value = response.kind === 'statements' ? response.statements[0] : undefined;
+      // The outcome can prove a newer compensation than the signed history page.
+      const row: RowStatement =
+        value === undefined ||
+        (value &&
+          ('addedPoints' in value ||
+            (outcome?.status === 'COMPENSATED' && value.compensationPoints === '0')))
+          ? { kind: 'unavailable' }
+          : { kind: 'statement', value };
+      return { ...batch, rowStatements: new Map(batch.rowStatements).set(index, row) };
+    });
   }
 
   const selectionControls =
@@ -298,7 +363,16 @@ export function IssuanceRefresh({
           </Button>
           <span>{toPersianDigits(String(targets.length))} صدور انتخاب شده است.</span>
         </div>
-        <IssuanceBatchFeedback mode={batch.mode} result={result} targets={targets} />
+        <IssuanceBatchFeedback
+          mode={batch.mode}
+          result={result}
+          targets={targets}
+          statementAction={{
+            rows: batch.rowStatements,
+            disabled: blocked,
+            open: (index) => void checkSelected('statements', index),
+          }}
+        />
       </div>
     ) : null;
 
