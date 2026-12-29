@@ -10,6 +10,7 @@ import {
   InsuranceQuoteComparison,
   saleAdapterBinding,
   type LocalInsuranceQuoteAdapters,
+  type SaleAdapters,
 } from './insurance-quote-comparison';
 import {
   INSURANCE_QUOTE_ROLES,
@@ -201,6 +202,7 @@ function saleBindings(
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
   private readonly newSales: NewSaleIssuanceAdapter;
+  readonly renewalAdapters?: SaleAdapters;
 
   constructor(
     private readonly repository: AssetRepository,
@@ -220,6 +222,7 @@ export class InsuranceService {
     readonly renewalProvider?: RenewalIssuanceProvider,
     private readonly issuance?: OfflinePolicyIssuanceSource,
   ) {
+    this.renewalAdapters = quotes?.newSaleAdapters;
     // Keep overlapping requests on one adapter. Each caller still checks access.
     this.newSales = new NewSaleIssuanceAdapter(
       this,
@@ -608,6 +611,9 @@ export class InsuranceService {
     if (asset.transfers?.length !== asset.ownershipGeneration) {
       throw RastaError.notFound('Asset', assetId);
     }
+    // Both renewal offers share one opaque review binding. Pin the ordered
+    // pair before a sample is chosen, preserving the unpaired V1 input.
+    const pair = renewalPolicyId === undefined ? undefined : this.renewalAdapters;
     const ownershipBinding = createHash('sha256')
       .update(
         JSON.stringify([
@@ -617,6 +623,7 @@ export class InsuranceService {
           assetId,
           renewalPolicyId ?? null,
           asset.transfers.map(({ id }) => id),
+          ...(pair ? [pair.sampleA.adapterId, pair.sampleB.adapterId] : []),
         ]),
       )
       .digest('base64url');
