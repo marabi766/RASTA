@@ -700,6 +700,9 @@ describe('saga unresolved financial state (PostgreSQL)', () => {
       const refusing = createActivities({
         orders: wiring.orders,
         economic: {
+          // A lost refund is reconciled against the same obligation. It
+          // still shows HELD, so the outstanding call must remain open.
+          readObligation: readHeld,
           refund: async () => {
             throw lost();
           },

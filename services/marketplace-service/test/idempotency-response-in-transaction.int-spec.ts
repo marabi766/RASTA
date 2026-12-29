@@ -1,3 +1,4 @@
+import { expectStoredPlacement } from './placement-response';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -136,11 +137,9 @@ describe('the idempotent response is stored in the domain transaction (real data
       expect(retried.status).toBe(201);
       expect(await ordersUnder()).toBe(1);
       expect(await available(offerId)).toBe(18);
-      expect(await keyRow(buyerOrg, ENDPOINT, key)).toMatchObject({
-        state: 'COMPLETED',
-        responseStatus: 201,
-        responseBody: retried.body,
-      });
+      const stored = await keyRow(buyerOrg, ENDPOINT, key);
+      expect(stored).toMatchObject({ state: 'COMPLETED', responseStatus: 201 });
+      expectStoredPlacement(stored?.responseBody, retried.body);
 
       // Success: a replay answers with the stored response and places nothing.
       const replay = await place();

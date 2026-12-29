@@ -1,3 +1,4 @@
+import { expectStoredPlacement } from './placement-response';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { ulid } from 'ulid';
@@ -64,7 +65,8 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
 
   /** One person in the operator's organization, holding the roles given. */
   const operatorUser = `USR-RPL-OPERATOR-${ulid().slice(-8)}`;
-  const asOperator = (roles: string[] = ['SYSTEM_ADMIN']) =>
+  // Match platformAdmin(): global scope plus an active membership in the operator's organization.
+  const asOperator = (roles: string[] = ['SYSTEM_ADMIN', 'DRIVER']) =>
     `Bearer ${actor(operatorOrg, roles, operatorUser)}`;
 
   async function newProduct(organizationId: string): Promise<string> {
@@ -137,7 +139,9 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
       const key = apiKey('rpl-f1-supplier');
       const body = { availableQuantity: 4, expectedRevision: draft.revision };
 
-      // Platform scope lets the operator edit another organization's offer.
+      // A global role alone does not establish an active organization.
+      await patchOffer(asOperator(['SYSTEM_ADMIN']), draft.id, body, key).expect(403);
+      // Platform scope lets the active operator edit another organization's offer.
       const operator = await patchOffer(asOperator(), draft.id, body, key).expect(200);
       expect(operator.body).toMatchObject({
         id: draft.id,
@@ -384,7 +388,8 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
       const retried = await place().expect(201);
       expect(await ordersUnder()).toBe(1);
       const completed = await keyRow(key);
-      expect(completed).toMatchObject({ state: 'COMPLETED', responseBody: retried.body });
+      expect(completed).toMatchObject({ state: 'COMPLETED', responseStatus: 201 });
+      expectStoredPlacement(completed?.responseBody, retried.body);
       // A completed response lives the retention from now.
       expect(completed!.expiresAt.getTime()).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);
 
