@@ -29,7 +29,7 @@ import {
 } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { canRetrySupplierRead } from './supplier-read-retry';
-import { actingScope } from '@/server/session-organization';
+import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
 import { pageContext, pageParamsWithContext, type PageParams } from '@/server/page-context';
 
@@ -131,6 +131,13 @@ export default async function SupplierPage({
       ? supplierStockReturn(session, query, result.data)
       : undefined;
   const retryRecord = kind === 'valid' && scope !== undefined && canRetrySupplierRead(result);
+  // The pinned organization and route can validate the signed origin during an outage.
+  // Only a fresh owner read above may expose the inventory destination.
+  const retryOrganizationId =
+    retryRecord && query.fromStock !== undefined ? actingOrganizationId(session) : null;
+  const retryStockOrigin = retryOrganizationId
+    ? supplierStockReturn(session, query, { id, organizationId: retryOrganizationId })?.origin
+    : undefined;
   const offers =
     ownerReview || (retryRecord && query.fromOffers !== undefined)
       ? supplierOffersReturn(session, query, id)
@@ -220,7 +227,7 @@ export default async function SupplierPage({
           retry={{
             id,
             context,
-            origin: stock?.origin ?? offers?.origin ?? comparison ?? retryOrder,
+            origin: stock?.origin ?? retryStockOrigin ?? offers?.origin ?? comparison ?? retryOrder,
           }}
           performance={performance}
           offersHref={ownerReview ? offers?.href : undefined}
