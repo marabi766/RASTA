@@ -331,6 +331,31 @@ describe('Idempotency-Replay-Deadline', () => {
     expect(await warehousesOf(b)).toBe(0);
   });
 
+  it('authorizes a return before checking the deadline, without recording a key', async () => {
+    const a = org();
+    const as = client(api, orgAdmin(a));
+    const warehouseId = (await as.createWarehouse()).body.id as string;
+    const sent = await as.dispatchReturn(warehouseId, org());
+    expect(sent.status).toBe(201);
+    const other = org();
+    const outsider = client(api, orgAdmin(other));
+    const past = String(Date.now() - 1);
+    const before = (await keysOf(a)).map((row) => row.claimToken).sort();
+    for (const [caller, id] of [
+      [as, 'RSH_00000000000000000000000000'],
+      [outsider, sent.body.id as string],
+    ] as const) {
+      const result = await caller.inspectReturn(id, { expectedVersion: 1 }).set(DEADLINE, past);
+      expect({ status: result.status, code: result.body.code }).toEqual({
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    expect(await keysOf(other)).toEqual([]);
+    expect((await keysOf(a)).map((row) => row.claimToken).sort()).toEqual(before);
+    expect((await as.returnShipment(sent.body.id as string)).body.status).toBe('IN_TRANSIT');
+  });
+
   it('is enforced by every keyed command the API publishes, before its work', async () => {
     const a = org();
     const as = client(api, orgAdmin(a));
@@ -340,10 +365,15 @@ describe('Idempotency-Replay-Deadline', () => {
     const reserved = await as.reserve([{ stockItemId, quantity: 1 }]);
     expect(reserved.status).toBe(201);
     const reservationId = reserved.body.reservations[0].id as string;
+    // A missing or foreign return is refused by target authorization before the clock is read.
+    const orderLineId = newOrderLineId();
+    const sent = await as.dispatchReturn(warehouseId, org(), {
+      lines: [{ orderLineId, productId: newProductId(), quantity: 1 }],
+    });
+    expect(sent.status).toBe(201);
+    const returnId = sent.body.id as string;
     const before = (await keysOf(a)).map((row) => row.claimToken).sort();
     const past = String(Date.now() - 1);
-    const missing = '00000000000000000000000000';
-    const orderLineId = newOrderLineId();
     const version = { expectedVersion: 1 };
     const commands: Record<string, [string, object]> = {
       'POST /v1/warehouses': ['/v1/warehouses', BODY],
@@ -385,15 +415,15 @@ describe('Idempotency-Replay-Deadline', () => {
         },
       ],
       'POST /v1/return-shipments/{id}/receive': [
-        `/v1/return-shipments/RSH_${missing}/receive`,
+        `/v1/return-shipments/${returnId}/receive`,
         { ...version, lines: [{ orderLineId, receivedQuantity: 1 }] },
       ],
       'POST /v1/return-shipments/{id}/inspection': [
-        `/v1/return-shipments/RSH_${missing}/inspection`,
+        `/v1/return-shipments/${returnId}/inspection`,
         version,
       ],
       'POST /v1/return-shipments/{id}/resolution': [
-        `/v1/return-shipments/RSH_${missing}/resolution`,
+        `/v1/return-shipments/${returnId}/resolution`,
         { ...version, dispositions: [{ orderLineId, disposition: 'SCRAP', quantity: 1 }] },
       ],
     };
