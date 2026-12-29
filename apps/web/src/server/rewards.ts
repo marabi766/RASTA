@@ -419,6 +419,14 @@ const issuanceOutcome = z.strictObject({
   source: z.literal('FIXTURE'),
   outcome: listedIssuanceOutcome.nullable(),
 });
+const compensatedIssuance = issuanceBreakdown.safeExtend({ status: z.literal('COMPENSATED') });
+const compensationReceipt = compensatedIssuance.safeExtend({
+  receiptRef: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const issuanceReceipt = z.strictObject({
+  source: z.literal('FIXTURE'),
+  receipt: compensationReceipt.nullable(),
+});
 
 const originalPosting = z.strictObject({
   issuanceId: issuanceReference,
@@ -429,7 +437,7 @@ const issuanceLimit = 25;
 const issuanceReadLimit = 100; // Economic service's maximum history page size.
 const revokedIssuanceOutcome = z.discriminatedUnion('status', [
   preAwardRevocation,
-  issuanceBreakdown.safeExtend({ status: z.literal('COMPENSATED') }),
+  compensatedIssuance,
 ]);
 export type RevokedIssuanceOutcome = z.infer<typeof revokedIssuanceOutcome>;
 
@@ -806,10 +814,10 @@ export function isIssuanceVisible(
   return filter !== 'retained' || compensationPoints === 0;
 }
 
-// Only visible history rows carry a selection. A lookup or another read of
-// the same page must not be usable to extend a batch.
+// An offset may leave the retained list but still appear in the change summary.
+// Keep its posting proof for the receipt. Only visible rows get a batch page ID.
 const issuanceSelection = z.strictObject({
-  pageId: z.uuid(),
+  pageId: z.uuid().nullable(),
   posting: issuanceDigest,
   compensated: z.boolean(),
   cappedOnly: z.boolean(),
@@ -820,15 +828,27 @@ function issuancePosting(issuanceId: string, originalPoints: string): string {
   return issuanceHash(JSON.stringify([issuanceId, originalPoints]));
 }
 
+function compensationProof(issuanceId: string, points: IssuanceBreakdown): string {
+  // The validated grant and posting determine the cap, offset and remainder.
+  return issuanceHash(JSON.stringify([issuanceId, points.grantPoints, points.originalPoints]));
+}
+
 function issuanceRecheckRef(
   session: WebSession,
   actor: string,
   issuanceId: string,
-  selection?: IssuanceSelection,
+  evidence?: IssuanceSelection | ListedIssuanceOutcome | z.infer<typeof compensationReceipt>,
 ): string {
-  // The signed envelope is readable. Seal only the target, never cached points.
+  // Keep the target and comparison digests sealed. Never cache points in the reference.
+  const selection = evidence && 'pageId' in evidence ? evidence : undefined;
+  const compensation =
+    evidence && 'status' in evidence && evidence.status === 'COMPENSATED'
+      ? compensationProof(issuanceId, evidence)
+      : undefined;
+  const receipt =
+    evidence && 'receiptRef' in evidence ? issuanceHash(evidence.receiptRef) : undefined;
   const sealed = seal(
-    { actor, issuedAt: session.issuedAt, issuanceId, selection },
+    { actor, issuedAt: session.issuedAt, issuanceId, selection, compensation, receipt },
     webServerEnv().WEB_SESSION_SECRET,
   );
   return signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds);
@@ -838,7 +858,12 @@ function openIssuanceTarget(
   session: WebSession,
   actor: string,
   reference: unknown,
-): { issuanceId: string; selection?: IssuanceSelection | undefined } | null {
+): {
+  issuanceId: string;
+  selection?: IssuanceSelection | undefined;
+  compensation?: string | undefined;
+  receipt?: string | undefined;
+} | null {
   const link = verifyPayload(session, issuancePurpose, reference, comparisonReference);
   return (
     link &&
@@ -850,6 +875,8 @@ function openIssuanceTarget(
         issuedAt: z.literal(session.issuedAt),
         issuanceId: issuanceReference,
         selection: issuanceSelection.optional(),
+        compensation: issuanceDigest.optional(),
+        receipt: issuanceDigest.optional(),
       }),
     )
   );
@@ -871,7 +898,7 @@ export async function refreshIssuanceOutcomes(
   for (const reference of references) {
     const target = openIssuanceTarget(session, actor, reference);
     if (
-      !target?.selection ||
+      !target?.selection?.pageId ||
       (selections[0] && selections[0].pageId !== target.selection.pageId) ||
       issuanceIds.includes(target.issuanceId)
     )
@@ -1021,7 +1048,7 @@ export async function fetchMyIssuanceRevocations(
   return {
     kind: 'found',
     revocations: items.map(({ issuanceId, outcome }) => ({
-      recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId),
+      recheckRef: issuanceRecheckRef(session, owner.userId.value, issuanceId, outcome),
       ...(withOutcomes && { outcome }),
     })),
     ...(nextCursor && {
@@ -1088,10 +1115,60 @@ export async function lookupIssuance(
   }
   const { outcome } = result.data;
   if (outcome === null) return { kind: 'missing' };
-  const recheckRef = issuanceRecheckRef(session, actor, issuanceId);
+  const recheckRef = issuanceRecheckRef(session, actor, issuanceId, outcome);
   return outcome.status === 'REVOKED_BEFORE_AWARD'
     ? { kind: 'revokedBeforeAward', recheckRef }
     : { kind: 'found', points: outcome, recheckRef };
+}
+
+export type IssuanceReceiptResult =
+  | {
+      kind: 'receiptConfirmed';
+      points: z.infer<typeof compensatedIssuance>;
+      receiptRef: string;
+      recheckRef: string;
+    }
+  | { kind: 'receiptMissing' | 'receiptUnavailable' | 'forbidden' };
+
+export async function readIssuanceReceipt(
+  session: WebSession,
+  reference: unknown,
+): Promise<IssuanceReceiptResult> {
+  const actor = issuanceOwner(session)?.userId.value;
+  if (!actor) return { kind: 'forbidden' };
+  const target = openIssuanceTarget(session, actor, reference);
+  if (!target || (!target.selection?.compensated && !target.compensation))
+    return { kind: 'forbidden' };
+  const { issuanceId, selection, compensation } = target;
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/compensation-receipt',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { issuanceId },
+    mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز ممکن نشد.' },
+    schema: issuanceReceipt,
+  });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'receiptUnavailable' };
+  if (result.data.receipt === null) return { kind: 'receiptMissing' };
+  const { receiptRef, ...points } = result.data.receipt;
+  // A repeat read must identify the same offset, even when the totals match.
+  if (target.receipt && issuanceHash(receiptRef) !== target.receipt)
+    return { kind: 'receiptUnavailable' };
+  // History proves the posted amount only. Detail reads also prove the pre-cap grant.
+  if (
+    selection
+      ? issuancePosting(issuanceId, points.originalPoints) !== selection.posting ||
+        (selection.cappedOnly && points.capReductionPoints === '0')
+      : compensationProof(issuanceId, points) !== compensation
+  )
+    return { kind: 'receiptUnavailable' };
+  return {
+    kind: 'receiptConfirmed',
+    points,
+    receiptRef,
+    recheckRef: issuanceRecheckRef(session, actor, issuanceId, result.data.receipt),
+  };
 }
 
 function isIssuanceFilter(value: PageParams['issuance']): value is keyof typeof issuanceQueries {
@@ -1214,19 +1291,12 @@ export async function fetchMyIssuance(
       matchKey: createHmac('sha256', secret)
         .update(JSON.stringify(['rasta-web/issuance-match/v1', scope, issuanceId]))
         .digest('base64url'),
-      recheckRef: issuanceRecheckRef(
-        session,
-        actor,
-        issuanceId,
-        isIssuanceVisible(filter, compensationPoints)
-          ? {
-              pageId,
-              posting: issuancePosting(issuanceId, String(originalPoints)),
-              compensated: compensationPoints < 0,
-              cappedOnly: !!query?.cappedOnly,
-            }
-          : undefined,
-      ),
+      recheckRef: issuanceRecheckRef(session, actor, issuanceId, {
+        pageId: isIssuanceVisible(filter, compensationPoints) ? pageId : null,
+        posting: issuancePosting(issuanceId, String(originalPoints)),
+        compensated: compensationPoints < 0,
+        cappedOnly: !!query?.cappedOnly,
+      }),
     }),
   );
   return {

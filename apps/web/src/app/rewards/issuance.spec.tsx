@@ -12,7 +12,12 @@ import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
-import { submitIssuanceRevocations, submitIssuanceLookup, submitIssuanceOutcomes } from './actions';
+import {
+  submitIssuanceRevocations,
+  submitIssuanceLookup,
+  submitIssuanceOutcomes,
+  submitIssuanceReceipt,
+} from './actions';
 import {
   rewardsUrl,
   issuanceUrl,
@@ -859,6 +864,192 @@ async function awardReference(session = member()): Promise<string> {
   return result.recheckRef;
 }
 
+const receiptRef = 'ab'.repeat(32);
+const receipt = { ...reversedBreakdown, receiptRef };
+const confirmedReceipt = { source: 'FIXTURE', receipt };
+
+describe('owner issuance compensation receipt', () => {
+  async function compensatedReference(): Promise<string> {
+    jest.mocked(currentSession).mockResolvedValue(member());
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }));
+    const result = await submitIssuanceLookup(lookupForm(revoked.issuanceId));
+    if (result.kind !== 'found') throw new Error('Expected compensated issuance');
+    gateway.mockClear();
+    return result.recheckRef;
+  }
+
+  it('only reads the selected receipt, even on duplicate requests and after rotation', async () => {
+    const session = member();
+    const form = recheckForm(await compensatedReference());
+    gateway.mockImplementation(async () => Response.json(confirmedReceipt));
+    const first = await submitIssuanceReceipt(form);
+    if (first.kind !== 'receiptConfirmed') throw new Error('Expected receipt');
+    for (const result of [
+      first,
+      await submitIssuanceReceipt(form),
+      await submitIssuanceReceipt(recheckForm(first.recheckRef)),
+    ]) {
+      expect(result).toStrictEqual({
+        kind: 'receiptConfirmed',
+        points: reversedBreakdown,
+        receiptRef,
+        recheckRef: expect.any(String),
+      });
+    }
+    expect(gateway).toHaveBeenCalledTimes(3);
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe(issuanceUrl + '/compensation-receipt');
+      expect(init).toMatchObject({
+        method: 'POST',
+        cache: 'no-store',
+        body: JSON.stringify({ issuanceId: revoked.issuanceId }),
+      });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('rejects a changed receipt reference for identical points and permits a later retry', async () => {
+    const form = recheckForm(await compensatedReference());
+    gateway
+      .mockResolvedValueOnce(Response.json(confirmedReceipt))
+      .mockResolvedValueOnce(
+        Response.json({ source: 'FIXTURE', receipt: { ...receipt, receiptRef: 'cd'.repeat(32) } }),
+      )
+      .mockResolvedValueOnce(Response.json(confirmedReceipt));
+    const first = await submitIssuanceReceipt(form);
+    if (first.kind !== 'receiptConfirmed') throw new Error('Expected receipt');
+    const repeat = recheckForm(first.recheckRef);
+    expect(await submitIssuanceReceipt(repeat)).toStrictEqual({ kind: 'receiptUnavailable' });
+    expect(await submitIssuanceReceipt(repeat)).toMatchObject({
+      kind: 'receiptConfirmed',
+      receiptRef,
+    });
+  });
+
+  it.each([
+    { source: 'LIVE', receipt },
+    { source: 'FIXTURE' },
+    { ...confirmedReceipt, organizationId: 'ORG-B' },
+    ...[
+      { userId: 'USR-OTHER' },
+      { receiptRef: 'private-reference' },
+      { receiptRef: receiptRef.toUpperCase() },
+      { receiptRef: receiptRef.slice(1) },
+      { receiptRef: receiptRef + '0' },
+      { status: 'POSTED' },
+      { originalPoints: 2001 },
+      { grantPoints: '0' },
+      { grantPoints: '9007199254740993' },
+      { capReductionPoints: '02999' },
+      { compensationPoints: '-5000' },
+      { compensationPoints: '-2000', remainingPoints: '1' },
+      { remainingPoints: '1' },
+      { grantPoints: '5001', capReductionPoints: '3000' },
+      issuedAfterCompensation,
+    ].map((patch) => ({ source: 'FIXTURE', receipt: { ...receipt, ...patch } })),
+  ])('withholds invalid or inconsistent evidence (case %#)', async (body) => {
+    const form = recheckForm(await compensatedReference());
+    gateway.mockResolvedValueOnce(Response.json(body));
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptUnavailable' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps absent and foreign nulls opaque, allowing a late receipt after an outage', async () => {
+    const form = recheckForm(await compensatedReference());
+    gateway
+      .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', receipt: null }))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(confirmedReceipt));
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptMissing' });
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptUnavailable' });
+    expect(await submitIssuanceReceipt(form)).toMatchObject({
+      kind: 'receiptConfirmed',
+      receiptRef,
+    });
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [401, 'UNAUTHENTICATED'],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+  ] as const)('withholds receipt details on a %i denial', async (status, code) => {
+    const form = recheckForm(await compensatedReference());
+    gateway.mockResolvedValueOnce(Response.json({ code, message: 'denied' }, { status }));
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'forbidden' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trust an error code inconsistent with the HTTP status', async () => {
+    const form = recheckForm(await compensatedReference());
+    gateway.mockResolvedValueOnce(
+      Response.json({ code: 'FORBIDDEN', message: 'private-error' }, { status: 401 }),
+    );
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptUnavailable' });
+  });
+
+  it('rejects raw, tampered, non-compensated or ambiguous targets before the gateway', async () => {
+    const active = await awardReference();
+    gateway.mockResolvedValueOnce(Response.json(preAwardRevocation));
+    const preAward = await submitIssuanceLookup(lookupForm(revoked.issuanceId));
+    if (preAward.kind !== 'revokedBeforeAward') throw new Error('Expected pre-award revocation');
+    const ref = await compensatedReference();
+    for (const invalid of [
+      revoked.issuanceId,
+      receiptRef,
+      ref + 'x',
+      active,
+      preAward.recheckRef,
+    ]) {
+      expect(await submitIssuanceReceipt(recheckForm(invalid))).toEqual({ kind: 'forbidden' });
+    }
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD, 'recheckRef']) {
+      const form = recheckForm(ref);
+      form.append(field, String(form.get(field)));
+      expect(await submitIssuanceReceipt(form)).toEqual({ kind: 'forbidden' });
+      form.delete(field);
+      expect(await submitIssuanceReceipt(form)).toEqual({ kind: 'forbidden' });
+      form.set(field, 'wrong');
+      expect(await submitIssuanceReceipt(form)).toEqual({ kind: 'forbidden' });
+    }
+    for (const field of ['issuanceId', 'organizationId', 'userId', 'receiptRef', 'grantPoints']) {
+      const form = recheckForm(ref);
+      form.set(field, 'untrusted');
+      expect(await submitIssuanceReceipt(form)).toEqual({ kind: 'forbidden' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('binds the reference to the organization, current owner, grant and login', async () => {
+    const ref = await compensatedReference();
+    for (const session of [
+      member('ORG-B'),
+      member('ORG-A', ['DRIVER', 'AUDITOR']),
+      { ...member(), issuedAt: member().issuedAt + 1 },
+      {
+        ...member(),
+        accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+          sub: 'subject',
+          rasta_uid: 'USR-OTHER',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitIssuanceReceipt(recheckForm(ref, session))).toEqual({ kind: 'forbidden' });
+    }
+    jest.mocked(currentSession).mockResolvedValue(null);
+    jest.mocked(missingSessionReason).mockResolvedValue('SESSION_UNAVAILABLE');
+    expect(await submitIssuanceReceipt(recheckForm(ref))).toEqual({
+      kind: 'REFUSED',
+      reason: 'SESSION_UNAVAILABLE',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
+
 describe('owner issuance outcome batches', () => {
   const first = { issuanceId: issued.issuanceId, outcome: issuedBreakdown };
   const second = { issuanceId: revoked.issuanceId, outcome: reversedBreakdown };
@@ -879,6 +1070,32 @@ describe('owner issuance outcome batches', () => {
     for (const ref of refs) form.append('recheckRef', ref);
     return form;
   }
+
+  it('matches receipts only to a compensated history posting and respects the cap filter', async () => {
+    const [active, compensated] = await references('cappedOnly');
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(
+        Response.json({ source: 'FIXTURE', receipt: { ...issuedAfterCompensation, receiptRef } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          source: 'FIXTURE',
+          receipt: { ...receipt, grantPoints: receipt.originalPoints, capReductionPoints: '0' },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(confirmedReceipt));
+    expect(await submitIssuanceReceipt(recheckForm(active))).toStrictEqual({ kind: 'forbidden' });
+    const form = recheckForm(compensated);
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptUnavailable' });
+    expect(await submitIssuanceReceipt(form)).toStrictEqual({ kind: 'receiptUnavailable' });
+    expect(await submitIssuanceReceipt(form)).toMatchObject({
+      kind: 'receiptConfirmed',
+      receiptRef,
+      points: reversedBreakdown,
+    });
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
 
   it('only returns the ordered, validated outcomes, with no row or account identifiers', async () => {
     const form = selection(await references());
@@ -953,6 +1170,7 @@ describe('owner issuance outcome batches', () => {
       [active, active],
       [issued.issuanceId],
       ['x' + active],
+      [hidden],
       [active, hidden],
       [active, otherRead],
       [individual],

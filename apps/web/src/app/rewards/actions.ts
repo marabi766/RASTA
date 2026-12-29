@@ -8,6 +8,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
   fetchMyIssuanceRevocations,
+  readIssuanceReceipt,
   readPendingRefund,
   readPostedRefund,
   readPurchaseHistory,
@@ -19,6 +20,7 @@ import {
   type PurchaseHistoryResult,
   type IssuanceLookupResult,
   type IssuanceOutcomesResult,
+  type IssuanceReceiptResult,
   type IssuanceRevocationsResult,
   lookupHistoryPurchase,
   lookupIssuance,
@@ -261,17 +263,31 @@ export type IssuanceOutcomesActionResult =
 
 const outcomeFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'recheckRef']);
 
+function boundIssuanceRecheck(session: WebSession, form: FormData): boolean {
+  return (
+    boundLookupForm(session, form) &&
+    Array.from(form.keys()).every((field) => outcomeFields.has(field))
+  );
+}
+
 export async function submitIssuanceOutcomes(
   form: FormData,
 ): Promise<IssuanceOutcomesActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  if (
-    !boundLookupForm(session, form) ||
-    Array.from(form.keys()).some((field) => !outcomeFields.has(field))
-  )
-    return { kind: 'forbidden' };
+  if (!boundIssuanceRecheck(session, form)) return { kind: 'forbidden' };
   return refreshIssuanceOutcomes(session, form.getAll('recheckRef'));
+}
+
+export type IssuanceReceiptActionResult =
+  IssuanceReceiptResult | { kind: 'REFUSED'; reason: SessionRefusal };
+
+export async function submitIssuanceReceipt(form: FormData): Promise<IssuanceReceiptActionResult> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundIssuanceRecheck(session, form) || form.getAll('recheckRef').length !== 1)
+    return { kind: 'forbidden' };
+  return readIssuanceReceipt(session, form.get('recheckRef'));
 }
 
 export type IssuanceLookupActionResult =

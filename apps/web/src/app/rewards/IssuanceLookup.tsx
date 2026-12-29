@@ -9,7 +9,12 @@ import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-ref
 import type { IssuanceNavigation, ListedIssuanceOutcome } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
-import { type IssuanceLookupActionResult, submitIssuanceLookup } from './actions';
+import {
+  type IssuanceLookupActionResult,
+  type IssuanceReceiptActionResult,
+  submitIssuanceLookup,
+  submitIssuanceReceipt,
+} from './actions';
 import { IssuancePoints } from './IssuancePoints';
 import { IssuanceRefreshButton, useIssuanceRefreshPending } from './IssuanceRefresh';
 
@@ -18,13 +23,18 @@ const messages = {
   missing: 'این شناسه در سابقهٔ صدور شما پیدا نشد.',
   forbidden: 'دسترسی به سابقهٔ صدور تأیید نشد. صفحه را دوباره باز کنید.',
   unavailable: 'دریافت امتیاز صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
+  receiptMissing: 'برای این صدور در سابقهٔ شما رسید کسر امتیاز پیدا نشد.',
+  receiptUnavailable: 'رسید کسر امتیاز تأیید نشد. کمی بعد دوباره تلاش کنید.',
 };
 
-type Result = IssuanceLookupActionResult | { kind: 'unavailable'; retryHref?: never };
+type Result =
+  | IssuanceLookupActionResult
+  | IssuanceReceiptActionResult
+  | { kind: 'unavailable'; retryHref?: never };
 type RecheckTarget = { recheckRef: string; compensationPoints?: string };
 
 function recheckTarget(result: Result | undefined): RecheckTarget | null {
-  if (result?.kind === 'found') {
+  if (result?.kind === 'found' || result?.kind === 'receiptConfirmed') {
     return { recheckRef: result.recheckRef, compensationPoints: result.points.compensationPoints };
   }
   // A pre-award revocation has no posted points to compare on the next read.
@@ -62,6 +72,8 @@ function recoveryLinks(
 function canRetry(result: Result | null): boolean {
   return (
     result?.kind === 'unavailable' ||
+    result?.kind === 'receiptUnavailable' ||
+    result?.kind === 'receiptMissing' ||
     (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE')
   );
 }
@@ -94,18 +106,19 @@ export function IssuanceLookup({
   const [lastResult, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
     initialResult ?? null,
   );
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<'lookup' | 'receipt' | null>(null);
   const refreshing = useIssuanceRefreshPending();
   // The old tree stays mounted while a new session-scoped read is in flight.
   const result = refreshing ? null : lastResult;
-  const busy = pending || refreshing;
+  const busy = pending !== null || refreshing;
   // The protected reference rotates on success. Keep its baseline local across retries.
   const [target, setTarget] = useState<RecheckTarget | null>(
     () => row ?? recheckTarget(initialResult),
   );
 
-  async function lookup(form?: HTMLFormElement): Promise<void> {
+  async function lookup(request?: HTMLFormElement | 'receipt'): Promise<void> {
     if (busy) return;
+    const form = request === 'receipt' ? undefined : request;
     const data = new FormData(form);
     const previous = form ? null : target;
     if (form) setTarget(null);
@@ -114,41 +127,42 @@ export function IssuanceLookup({
     data.set(CSRF_FIELD, csrf);
     data.set(SUBMISSION_FIELD, submission);
     setResult(null);
-    setPending(true);
+    setPending(request === 'receipt' ? 'receipt' : 'lookup');
     try {
-      const response = await submitIssuanceLookup(data);
+      const response =
+        request === 'receipt'
+          ? await submitIssuanceReceipt(data)
+          : await submitIssuanceLookup(data);
       if (row?.listing) {
         const { outcome, onFailure } = row.listing;
         if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
         if (response.kind === 'REFUSED' && (outcome || !canRetry(response)))
           return onFailure(response);
         // An unconfirmed POST may be a bodyless denial. Hide all amounts until a fresh list read.
-        if (outcome && response.kind === 'unavailable') return onFailure({ kind: 'unavailable' });
+        if (outcome && (response.kind === 'unavailable' || response.kind === 'receiptUnavailable'))
+          return onFailure({ kind: 'unavailable' });
       }
       if (!canRetry(response)) setTarget(recheckTarget(response));
-      setResult(
-        response.kind === 'found' && previous?.compensationPoints !== undefined
-          ? {
-              ...response,
-              offsetChanged: previous.compensationPoints !== response.points.compensationPoints,
-            }
-          : response,
-      );
+      let offsetChanged: boolean | undefined;
+      if (response.kind === 'receiptConfirmed') offsetChanged = lastResult?.offsetChanged;
+      else if (response.kind === 'found' && previous?.compensationPoints !== undefined)
+        offsetChanged = previous.compensationPoints !== response.points.compensationPoints;
+      setResult(offsetChanged === undefined ? response : { ...response, offsetChanged });
       if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
         form?.reset();
       }
     } catch (error) {
       unstable_rethrow(error);
       if (row?.listing?.outcome) return row.listing.onFailure({ kind: 'unavailable' });
-      setResult({ kind: 'unavailable' });
+      setResult(request === 'receipt' ? { kind: 'receiptUnavailable' } : { kind: 'unavailable' });
     } finally {
-      setPending(false);
+      setPending(null);
     }
   }
 
   const links = recoveryLinks(result, navigation, historyRetry);
   const feedback =
-    result?.kind === 'found' ? (
+    result?.kind === 'found' || result?.kind === 'receiptConfirmed' ? (
       <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
         <p>
           {row?.listing && !row.listing.allIssuances
@@ -163,6 +177,17 @@ export function IssuanceLookup({
             : 'در این شبیه‌سازی، امتیاز صدور ثبت شده است.'}
         </p>
         <IssuancePoints values={result.points} />
+        {result.kind === 'receiptConfirmed' && (
+          <div className="space-y-1">
+            <p>رسید آزمایشی کسر امتیاز تأیید شد. این امتیازها اعتبار قابل خرج ایجاد نمی‌کنند.</p>
+            <p>
+              شناسهٔ رسید{' '}
+              <bdi dir="ltr" className="select-all break-all font-mono text-sm">
+                {result.receiptRef}
+              </bdi>
+            </p>
+          </div>
+        )}
         {result.offsetChanged !== undefined && (
           <p>
             {result.offsetChanged
@@ -205,22 +230,30 @@ export function IssuanceLookup({
       : 'بررسی دوبارهٔ امتیاز صدور';
   const recheck = target && (
     <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup()}>
-      {pending
+      {pending === 'lookup'
         ? 'در حال بررسی…'
         : row
           ? `${rowAction} ${row.number}`
           : 'بررسی دوبارهٔ امتیاز همین صدور'}
     </Button>
   );
-  const refreshHistory = result?.kind === 'found' && result.offsetChanged && (
-    <IssuanceRefreshButton />
+  const receipt = target?.compensationPoints?.startsWith('-') && (
+    <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup('receipt')}>
+      {pending === 'receipt'
+        ? 'در حال دریافت رسید…'
+        : result?.kind === 'receiptUnavailable' || result?.kind === 'receiptMissing'
+          ? 'تلاش دوباره برای دریافت رسید کسر امتیاز'
+          : 'مشاهدهٔ رسید کسر امتیاز'}
+      {row && ` ${row.number}`}
+    </Button>
   );
+  const refreshHistory = result?.offsetChanged && <IssuanceRefreshButton />;
   if (row) {
     const outcome = row.listing?.outcome;
     const label = row.listing?.allIssuances ? 'صدور' : 'ابطال';
     return (
       <div dir="rtl" className="space-y-2">
-        {row.listing && !outcome && result?.kind !== 'found' && (
+        {row.listing && !outcome && !result && !busy && (
           <p>ابطال {row.number} · امتیاز افزوده‌شده ۰</p>
         )}
         {outcome &&
@@ -243,6 +276,7 @@ export function IssuanceLookup({
             </>
           ))}
         {recheck}
+        {receipt}
         {feedback}
         {refreshHistory}
       </div>
@@ -296,6 +330,7 @@ export function IssuanceLookup({
       {feedback}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {recheck}
+        {receipt}
         {refreshHistory}
         {!busy && links.history && (
           <ButtonLink href={links.history} referrerPolicy="no-referrer">

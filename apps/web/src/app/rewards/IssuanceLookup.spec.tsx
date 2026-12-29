@@ -125,6 +125,119 @@ const match = (outcome: IssuanceBreakdown) => ({
 const changed = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.';
 const unchanged = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.';
 
+it('reconciles one simulated receipt after a late reversal and blocks repeat clicks while pending', async () => {
+  const session = member();
+  const receiptRef = 'ab'.repeat(32);
+  const reply = {
+    kind: 'CREATED' as const,
+    correlationId: 'test',
+    data: { source: 'FIXTURE', receipt: { ...reversedBreakdown, receiptRef } },
+  };
+  let finish!: (value: typeof reply) => void;
+  const late = new Promise<typeof reply>((resolve) => {
+    finish = resolve;
+  });
+  jest.mocked(currentSession).mockResolvedValue(session);
+  jest
+    .mocked(writeThroughGateway)
+    .mockResolvedValueOnce(match(beforeReversal))
+    .mockResolvedValueOnce(match(reversedBreakdown))
+    .mockReturnValueOnce(late)
+    .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
+  const view = render(
+    <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />,
+  );
+  const input = screen.getByRole('textbox');
+  const lookup = screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' });
+  const receipt = { name: 'مشاهدهٔ رسید کسر امتیاز' };
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(lookup);
+  const recheck = await screen.findByRole('button', { name: /بررسی دوبارهٔ امتیاز همین صدور/ });
+  expect(screen.queryByRole('button', receipt)).toBeNull();
+  fireEvent.click(recheck);
+  const button = await screen.findByRole('button', receipt);
+  expect(screen.getByRole('status')).toHaveTextContent(changed);
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  expect(lookup).toBeDisabled();
+  expect(recheck).toBeDisabled();
+  expect(screen.queryByRole('status')).toBeNull();
+  fireEvent.click(button);
+  finish(reply);
+  expect(await screen.findByText(receiptRef)).toHaveAttribute('dir', 'ltr');
+  const status = screen.getByRole('status');
+  expect(status.closest('form')).toHaveAttribute('dir', 'rtl');
+  expect(status).toHaveTextContent('رسید آزمایشی کسر امتیاز تأیید شد');
+  expect(status).toHaveTextContent('اعتبار قابل خرج ایجاد نمی‌کنند');
+  expect(status).toHaveTextContent(changed);
+  expect(
+    within(status)
+      .getAllByRole('definition')
+      .map((item) => item.textContent),
+  ).toEqual(['۵٬۰۰۰', '−۲٬۹۹۹', '۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
+  expect(view.container.innerHTML).not.toMatch(/private-|recheckRef|issuanceId|COMPENSATED/);
+  expect(window.location.href).not.toContain(receiptRef);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
+  expect(writeThroughGateway).toHaveBeenLastCalledWith(
+    session,
+    expect.objectContaining({
+      method: 'POST',
+      path: '/v1/rewards/me/issuance/compensation-receipt',
+      idempotency: 'NONE',
+      body: { issuanceId: revoked.issuanceId },
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', receipt));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دسترسی به سابقهٔ صدور تأیید نشد');
+  expect(view.container.innerHTML).not.toContain(receiptRef);
+  expect(view.container.innerHTML).not.toMatch(/۲٬۰۰۱|۵٬۰۰۰|۲٬۹۹۹/);
+  expect(screen.queryByRole('button', receipt)).toBeNull();
+});
+
+it('retries missing and unavailable receipts without replaying the lookup or exposing stale amounts', async () => {
+  const session = member();
+  const receiptRef = '01'.repeat(32);
+  jest.mocked(currentSession).mockResolvedValue(session);
+  jest
+    .mocked(writeThroughGateway)
+    .mockResolvedValueOnce(match(reversedBreakdown))
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', receipt: null },
+    })
+    .mockRejectedValueOnce(new Error('private-error'))
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', receipt: { ...reversedBreakdown, receiptRef } },
+    });
+  const view = render(
+    <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />,
+  );
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز' }));
+  for (const message of ['رسید کسر امتیاز پیدا نشد', 'رسید کسر امتیاز تأیید نشد']) {
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(view.container.innerHTML).not.toMatch(/private-|۲٬۰۰۱|۵٬۰۰۰|۲٬۹۹۹/);
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'تلاش دوباره برای دریافت رسید کسر امتیاز' }),
+    );
+  }
+  expect(await screen.findByText(receiptRef)).toBeVisible();
+  expect(screen.getByRole('status')).not.toHaveTextContent(unchanged);
+  expect(jest.mocked(writeThroughGateway).mock.calls.map(([, call]) => call.path)).toEqual([
+    '/v1/rewards/me/issuance/outcome',
+    ...Array<string>(3).fill('/v1/rewards/me/issuance/compensation-receipt'),
+  ]);
+  fireEvent.change(input, { target: { value: issued.issuanceId } });
+  expect(screen.queryByText(receiptRef)).toBeNull();
+  expect(screen.queryByRole('button', { name: /رسید کسر امتیاز/ })).toBeNull();
+});
+
 it('offers a manual history refresh only for a confirmed change and clears it on refusal', async () => {
   const session = member();
   jest.mocked(currentSession).mockResolvedValue(session);
