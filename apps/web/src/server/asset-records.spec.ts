@@ -1244,6 +1244,9 @@ describe('reading', () => {
         const base = `http://gateway.test:3000/v1/assets/${ASSET}`;
         const policies = base + '/insurance-policies';
         expect(missing.urls).toEqual([policies]);
+        const ambiguous = answering([renewal, renewal]);
+        expect(await withFetch(ambiguous.impl, refresh)).toEqual({ kind: 'UNAVAILABLE' });
+        expect(ambiguous.urls).toEqual([policies]);
         const urls: string[] = [];
         const result = await withFetch(async (url, init) => {
           urls.push(String(url));
