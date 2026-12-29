@@ -2025,7 +2025,8 @@ function OfferTerms({
 
 type SavedReceipt = Extract<InsuranceReviewState, { kind: 'SIMULATED' }>;
 type ReceiptPair = [string, string];
-type ReceiptSelection = [string] | ReceiptPair | 'RETRY_MISSING' | null;
+type SavedSelection = [string] | ReceiptPair;
+type ReceiptSelection = SavedSelection | 'RETRY_MISSING' | null;
 type ReceiptLookup =
   | { kind: 'SINGLE'; reference: string; result: LocalState }
   | { kind: 'PAIR_RETRY'; references: ReceiptPair }
@@ -2207,8 +2208,8 @@ const receiptPosition = z
 const saleChoiceSchema = z
   .object({
     href: z.string(),
-    references: z.array(z.string().refine(isReference)).min(2).max(RECEIPT_LIMIT),
-    positions: z.tuple([receiptPosition, receiptPosition]),
+    references: z.array(z.string().refine(isReference)).min(1).max(RECEIPT_LIMIT),
+    positions: z.union([z.tuple([receiptPosition]), z.tuple([receiptPosition, receiptPosition])]),
   })
   .strict();
 
@@ -2216,7 +2217,7 @@ type SaleChoice = {
   slot: string;
   raw: string;
   references: string[];
-  pair: ReceiptPair;
+  selection: SavedSelection;
 };
 
 function readSaleChoice({
@@ -2249,9 +2250,10 @@ function readSaleChoice({
     );
     if (href !== target || href !== location.pathname + location.search + location.hash) return;
     const first = references[positions[0]];
+    if (!first) return;
+    if (positions.length === 1) return { slot, raw, references, selection: [first] };
     const second = references[positions[1]];
-    if (first && second && first !== second)
-      return { slot, raw, references, pair: [first, second] };
+    if (second && first !== second) return { slot, raw, references, selection: [first, second] };
   } catch {
     // A disabled or corrupt tab store cannot supply a historical baseline.
   }
@@ -2259,7 +2261,7 @@ function readSaleChoice({
 }
 
 function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }): ReactElement {
-  const [lookup, finish] = useState<ReceiptLookup | null>();
+  const [lookup, finish] = useState<InsuranceReviewState | null>();
   const isActive = useReceiptScopeActive();
   const started = useRef(false);
   const stale = useRef(false);
@@ -2280,11 +2282,19 @@ function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }):
         finish(null);
         return;
       }
-      void compareReceipts(choice.pair, null, async (reference) => {
-        if (!current()) return null;
-        const status = await readReceiptStatus(props.review, reference);
-        return current() ? (status ?? null) : null;
-      }).then((result) => {
+      // The selected receipt comes first. A pair still needs both status checks.
+      async function recheck(): Promise<InsuranceReviewState | null> {
+        let selected: SavedReceipt | undefined;
+        for (const reference of choice.selection) {
+          if (!current()) return null;
+          const status = await readReceiptStatus(props.review, reference);
+          if (!current() || !status) return null;
+          if (status.kind !== 'SIMULATED') return status;
+          selected ??= status;
+        }
+        return selected ?? null;
+      }
+      void recheck().then((result) => {
         if (isActive()) finish(current() ? result : null);
       });
     }
@@ -2293,30 +2303,32 @@ function ReopenSale({ choice, ...props }: ReviewProps & { choice: SaleChoice }):
     });
   }, [choice, isActive, lookup, props.review]);
 
+  const single = choice.selection.length === 1;
   if (lookup === undefined)
     return (
       <p dir="rtl" role="status">
-        در حال بررسی دوبارهٔ دو رسید…
+        {single ? 'در حال بررسی دوبارهٔ رسید…' : 'در حال بررسی دوبارهٔ دو رسید…'}
       </p>
     );
-  if (lookup?.kind === 'SINGLE' && lookup.result.kind === 'REFUSED')
-    return <Alert tone="info">{STATUS_GUIDANCE[lookup.result.reason]}</Alert>;
-  if (lookup?.kind !== 'PAIR' || !props.reopenedSale)
+  if (lookup?.kind === 'REFUSED')
+    return <Alert tone="info">{STATUS_GUIDANCE[lookup.reason]}</Alert>;
+  if (lookup?.kind !== 'SIMULATED' || !props.reopenedSale)
     return (
       <>
         <Alert tone="info">
-          دو رسید دوباره تأیید نشدند. برای مقایسه، از فهرست رسیدها دوباره انتخاب کنید.
+          {single ? 'رسید دوباره تأیید نشد.' : 'دو رسید دوباره تأیید نشدند.'} برای مقایسه، از فهرست
+          رسیدها دوباره انتخاب کنید.
         </Alert>
         <OfferSession {...props} />
       </>
     );
-  const number = toPersianDigits(String(choice.references.indexOf(choice.pair[0]) + 1));
+  const number = toPersianDigits(String(choice.references.indexOf(choice.selection[0]) + 1));
   return (
     <OfferSession
       {...props}
       initial={{
         origin: 'REVIEW',
-        previous: displayedTerms(lookup.receipts[0]),
+        previous: displayedTerms(lookup),
         savedChoice: { references: choice.references, label: 'انتخاب رسید شمارهٔ ' + number },
         result: {
           kind: 'COMPARISON',
@@ -2337,7 +2349,7 @@ function FreshSaleComparison({
   href: string;
   recoveryKey: string;
   references: string[];
-  saved?: { pair: ReceiptPair; choices: ReceiptChoice[]; samples: Labels } | undefined;
+  saved?: { selection: SavedSelection; choices: ReceiptChoice[]; samples: Labels } | undefined;
 }): ReactElement {
   const [unavailable, setUnavailable] = useState(false);
   const slot = recoverySlot(recoveryKey);
@@ -2364,7 +2376,7 @@ function FreshSaleComparison({
         return;
       }
     } catch {
-      // Keep the verified pair visible if the tab cannot retain the choice.
+      // Keep verified receipts visible if the tab cannot retain the choice.
     }
     event.preventDefault();
     setUnavailable(true);
@@ -2376,7 +2388,7 @@ function FreshSaleComparison({
         رسیدهای قبلی تغییر نمی‌کنند.
       </p>
       {saved?.choices.map((choice, index) => {
-        const positions = saved.pair.map((ref) => references.indexOf(ref));
+        const positions = saved.selection.map((ref) => references.indexOf(ref));
         if (index === 1) positions.reverse();
         return (
           <a
@@ -2430,7 +2442,7 @@ function SaleComparisonActions({
         href={saleContext.comparisonHref}
         recoveryKey={saleContext.recoveryKey}
         references={references}
-        saved={pair ? { pair, choices, samples } : undefined}
+        saved={pair ? { selection: pair, choices, samples } : undefined}
       />
     );
   }
@@ -3704,7 +3716,12 @@ function ReceiptHistoryContent({
             setBatch({ historyKey, statuses: next, pending: false });
           }
         }
-        return { kind: 'SINGLE', reference, result, historyKey };
+        // A successful pending lookup just promoted this reference into saved history.
+        const verifiedHistory =
+          source === 'PENDING' && result.kind === 'SIMULATED'
+            ? JSON.stringify([null, receiptReferences(receiptSnapshot(slot))])
+            : historyKey;
+        return { kind: 'SINGLE', reference, result, historyKey: verifiedHistory };
       }
       const compared = await compareReceipts(selection, previous, async (reference) => {
         if (!references.includes(reference) || !current()) return null;
@@ -3756,18 +3773,16 @@ function ReceiptHistoryContent({
     }
     setBatch({ historyKey, statuses: next, pending: false });
   }
+  // Fresh-offer links identify a saved receipt by its position in this history.
+  const sameHistory = !saleComparisonHref || lookup?.historyKey === historyKey;
   const single = !pending && lookup?.kind === 'SINGLE' ? lookup : null;
   const opened =
-    single?.result.kind === 'SIMULATED' && references.includes(single.reference)
+    sameHistory && single?.result.kind === 'SIMULATED' && references.includes(single.reference)
       ? single.reference
       : null;
   const pair = !pending && lookup?.kind !== 'SINGLE' ? lookup : null;
-  // Fresh-offer links identify a saved receipt by its position in this history.
   const comparison =
-    pair?.references.every((ref) => references.includes(ref)) &&
-    (!saleComparisonHref || pair.historyKey === historyKey)
-      ? pair
-      : null;
+    sameHistory && pair?.references.every((ref) => references.includes(ref)) ? pair : null;
   const removed =
     (single?.result.kind === 'SIMULATED' && opened === null) ||
     (single?.result.kind === 'RENEWAL_CHANGED' && !references.includes(single.reference)) ||
@@ -3840,13 +3855,10 @@ function ReceiptHistoryContent({
     window.dispatchEvent(new Event(RECEIPT_CHANGE));
     return true;
   }
-  const freshSaleComparison = saleContext?.comparisonHref ? (
-    <FreshSaleComparison
-      href={saleContext.comparisonHref}
-      recoveryKey={recoveryKey}
-      references={references}
-    />
-  ) : null;
+  const saleNavigation = saleContext?.comparisonHref
+    ? { href: saleContext.comparisonHref, recoveryKey, references }
+    : null;
+  const freshSaleComparison = saleNavigation && <FreshSaleComparison {...saleNavigation} />;
   let manualLookup: ReactElement | null = null;
   if (canEnterReference && enterReference) {
     manualLookup = (
@@ -3945,7 +3957,7 @@ function ReceiptHistoryContent({
       {references.map((reference, index) => {
         const number = toPersianDigits(String(index + 1));
         const title = references.length > 1 ? label + ' شمارهٔ ' + number : label;
-        const result = single?.reference === reference ? single.result : undefined;
+        const result = !removed && single?.reference === reference ? single.result : undefined;
         const status = !result && batch?.opening !== reference && batch?.statuses.get(reference);
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
@@ -3977,7 +3989,16 @@ function ReceiptHistoryContent({
                   onChange={setLimits}
                   recordedPremium={source?.premiumMinor ?? null}
                 />
-                {freshSaleComparison}
+                {saleNavigation && (
+                  <FreshSaleComparison
+                    {...saleNavigation}
+                    saved={{
+                      selection: [reference],
+                      choices: [{ receipt: result, label: 'انتخاب رسید شمارهٔ ' + number }],
+                      samples,
+                    }}
+                  />
+                )}
               </>
             ) : (
               <>

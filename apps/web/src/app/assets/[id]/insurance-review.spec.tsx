@@ -12227,20 +12227,29 @@ describe('saved new-sale simulation in policy history', () => {
       expect(history().queryByRole('link', recentChoice)).toBeNull();
     });
 
-    async function choose(linkName = olderChoice): Promise<void> {
-      sessionStorage.setItem(saved, twoReferences);
+    function openHistory(
+      ...results: (typeof receipt | typeof olderReceipt)[]
+    ): ReturnType<typeof render> {
       action.mockImplementation(
         jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
       );
       check.mockReset();
       csrf.mockReset();
       jest.mocked(reviewInsuranceQuote).mockClear();
-      for (const result of [receipt, receipt, olderReceipt]) {
+      for (const result of results) {
         csrf.mockReturnValueOnce({ ok: true });
         check.mockResolvedValueOnce(result);
       }
-      const view = render(page());
-      await compareSaved();
+      return render(page());
+    }
+
+    async function followChoice(
+      view: ReturnType<typeof render>,
+      linkName: typeof recentChoice,
+      stored: string,
+      references: string[],
+      positions: number[],
+    ): Promise<void> {
       const link = await history().findByRole<HTMLAnchorElement>('link', linkName);
       const href = link.href;
       const url = new URL(href);
@@ -12263,11 +12272,11 @@ describe('saved new-sale simulation in policy history', () => {
       fireEvent.click(link);
       expect(follow).toHaveBeenCalledTimes(1);
       expect({ ...sessionStorage }).toEqual({
-        [saved]: twoReferences,
+        [saved]: stored,
         [slot + ':comparison']: JSON.stringify({
           href: url.pathname + url.search + url.hash,
-          references: [reference, older],
-          positions: linkName === recentChoice ? [0, 1] : [1, 0],
+          references,
+          positions,
         }),
       });
       expect(localStorage).toHaveLength(0);
@@ -12275,8 +12284,30 @@ describe('saved new-sale simulation in policy history', () => {
       window.history.replaceState(null, '', href);
     }
 
+    async function choose(linkName = olderChoice): Promise<void> {
+      sessionStorage.setItem(saved, twoReferences);
+      const view = openHistory(receipt, receipt, olderReceipt);
+      await compareSaved();
+      await followChoice(
+        view,
+        linkName,
+        twoReferences,
+        [reference, older],
+        linkName === recentChoice ? [0, 1] : [1, 0],
+      );
+    }
+
+    async function chooseSingle(): Promise<void> {
+      const view = openHistory(receipt);
+      fireEvent.click(history().getByRole('button', show));
+      await followChoice(view, recentChoice, reference, [reference], [0]);
+    }
+
     function expectStatusOnly(...rechecks: string[]): void {
-      const refs = [reference, reference, older, ...rechecks];
+      expectStatusReads(reference, reference, older, ...rechecks);
+    }
+
+    function expectStatusReads(...refs: string[]): void {
       expect(
         action.mock.calls.map(([asset, policy, previous, form]) => [
           asset,
@@ -12305,6 +12336,121 @@ describe('saved new-sale simulation in policy history', () => {
         /opaque-history-status|older-reference|verified-lookup/,
       );
     }
+
+    it('rechecks one saved sale after a quote outage and compares both amounts only once', async () => {
+      await chooseSingle();
+      csrf.mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce(receipt);
+      const view = render(refreshed(changedOffer));
+      const prior = await screen.findByRole('region', previousComparison);
+      expect(prior).toHaveFocus();
+      expect(prior).toHaveTextContent('انتخاب رسید شمارهٔ ۱');
+      for (const terms of [receipt.offer, changedOffer]) {
+        expect(prior).toHaveTextContent(formatMoney(terms.premiumMinor));
+        expect(prior).toHaveTextContent(formatMoney(terms.deductibleMinor));
+      }
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      expectStatusReads(reference, reference);
+      view.unmount();
+      render(refreshed(changedOffer));
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expectStatusReads(reference, reference);
+    });
+
+    it('rechecks only the opened sale in a longer history and retires it when the list changes', async () => {
+      sessionStorage.setItem(saved, twoReferences);
+      const view = openHistory(olderReceipt);
+      fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۲' }));
+      await followChoice(view, olderChoice, twoReferences, [reference, older], [1]);
+      csrf.mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce(olderReceipt);
+      render(refreshed(changedOffer));
+      const prior = await screen.findByRole('region', previousComparison);
+      expect(prior).toHaveTextContent('انتخاب رسید شمارهٔ ۲');
+      expect(prior).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      act(() => {
+        sessionStorage.setItem(saved, reference);
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(screen.queryByRole('region', previousComparison)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expectStatusReads(older, older);
+    });
+
+    it('discards an open sale if its saved number changes before choosing', async () => {
+      sessionStorage.setItem(saved, twoReferences);
+      openHistory(olderReceipt);
+      fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۲' }));
+      const link = await history().findByRole('link', olderChoice);
+      const reordered = JSON.stringify([older, reference]);
+      sessionStorage.setItem(saved, reordered);
+      expect(fireEvent.click(link)).toBe(false);
+      await act(async () => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(history().queryByRole('link', recentChoice)).toBeNull();
+      expect(history().queryByRole('link', olderChoice)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expect({ ...sessionStorage }).toEqual({ [saved]: reordered });
+      expectStatusReads(older);
+    });
+
+    it.each(['replaced', 'pending', 'another organization'])(
+      'does not read a single saved sale after its scope changes (%s)',
+      async (change) => {
+        await chooseSingle();
+        if (change === 'replaced') sessionStorage.setItem(saved, older);
+        if (change === 'pending') sessionStorage.setItem(slot, 'pending-sale');
+        render(
+          change === 'another organization'
+            ? page(
+                {
+                  kind: 'OK',
+                  data: currentOffers.quote,
+                  review: { ...scope, tokens: review.tokens, recoveryKey: 'other-org' },
+                },
+                'org-b',
+              )
+            : refreshed(changedOffer),
+        );
+        await waitFor(() => expect(screen.queryByText(/در حال بررسی دوبارهٔ/)).toBeNull());
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expectStatusReads(reference);
+      },
+    );
+
+    it.each(['changed terms', 'foreign reference'])(
+      'discards a single sale rejected by the scoped status action (%s)',
+      async (reason) => {
+        await chooseSingle();
+        const selected = reason === 'foreign reference' ? 'foreign-sale' : reference;
+        if (selected !== reference) {
+          sessionStorage.setItem(saved, selected);
+          sessionStorage.setItem(
+            slot + ':comparison',
+            JSON.stringify({
+              href: location.pathname + location.search + location.hash,
+              references: [selected],
+              positions: [0],
+            }),
+          );
+        }
+        csrf.mockReturnValueOnce({ ok: true });
+        check.mockResolvedValueOnce(
+          selected === reference
+            ? { kind: 'STATUS_TERMS_CHANGED', confirmation: selected }
+            : undefined,
+        );
+        render(refreshed(changedOffer));
+        expect(await screen.findByText(/رسید دوباره تأیید نشد/)).toBeVisible();
+        expect(screen.queryByRole('region', previousComparison)).toBeNull();
+        expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+        expect(document.body.innerHTML).not.toContain('foreign-sale');
+        expect({ ...sessionStorage }).toEqual({ [saved]: selected });
+        expectStatusReads(reference, selected);
+      },
+    );
 
     it.each([
       [recentChoice, '۱', reference, older, receipt, olderReceipt],
