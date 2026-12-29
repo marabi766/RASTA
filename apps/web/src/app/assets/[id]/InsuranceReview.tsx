@@ -257,7 +257,7 @@ type RefreshRequest =
       requestedAlternative?: AlternativeRequest;
     };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
-type SavedChoice = { references: string[]; label: string };
+type SavedChoice = { references: string[]; label: string; renewal?: Preview['current'] };
 type SaleContext = {
   recoveryKey: string;
   quote: Quote | undefined;
@@ -822,6 +822,16 @@ function OfferSession({
     (!fresh || matchesRenewalTerms(preview, fresh))
       ? props.renewalWindow
       : undefined;
+  // A receipt can outlive its policy's eligibility, even while a refresh is in flight.
+  if (
+    savedChoice?.renewal &&
+    (!renewalWindow ||
+      !sameRenewalSource(savedChoice.renewal, preview?.current) ||
+      !read?.previous ||
+      !sameCoverageWindow(read.previous.window, renewalWindow))
+  ) {
+    setRead({ origin: 'PARTIAL', result: { kind: 'UNAVAILABLE' } });
+  }
   // Losing access to policy history cancels this read without discarding a
   // recovered receipt or a review that is already in progress.
   if (
@@ -835,15 +845,15 @@ function OfferSession({
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading || (request.origin === 'RENEWAL' && !renewalWindow))
       return;
-    if (
-      request.origin === 'REVIEW' &&
-      request.savedChoice &&
-      !matchesReceiptList(recoverySlot(recoveryKey), request.savedChoice.references)
-    )
+    const slot = recoverySlot(recoveryKey);
+    const saved = request.origin === 'REVIEW' ? request.savedChoice : undefined;
+    if (saved && !matchesReceiptList(slot, saved.references)) {
+      if (saved.renewal) select(undefined);
       return;
+    }
     // Remount for a status check if a request appeared since the review opened.
     select(undefined);
-    const existing = restore(recoverySlot(recoveryKey));
+    const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
     setRead(request);
     const form = new FormData();
@@ -854,9 +864,13 @@ function OfferSession({
     } catch {
       result = { kind: 'UNAVAILABLE' };
     }
+    // Same-tab storage changes may not notify the mounted comparison while awaiting the read.
+    if (saved?.renewal && !matchesReceiptList(slot, saved.references))
+      result = { kind: 'UNAVAILABLE' };
     // Discard the whole response, including all tokens, when the policy or period changes.
+    const receiptSample = saved?.renewal ? request.previous?.sample : undefined;
     const expected =
-      request.origin === 'RENEWAL'
+      request.origin === 'RENEWAL' || saved?.renewal
         ? preview
         : request.origin === 'REVIEW' && request.requestedAlternative
           ? { current: request.requestedAlternative.current, window: request.previous.window }
@@ -865,7 +879,10 @@ function OfferSession({
       renewalPolicyId !== null &&
       expected &&
       result.kind === 'COMPARISON' &&
-      !matchesRenewalTerms(expected, result)
+      (!matchesRenewalTerms(expected, result) ||
+        (receiptSample &&
+          result.quote.offers[receiptSample].status === 'AVAILABLE' &&
+          !result.tokens[receiptSample]))
     )
       result = { kind: 'UNAVAILABLE' };
     const next =
@@ -4337,6 +4354,26 @@ function OfferReview({
   const choices = comparison.matches.filter((id) => review.tokens[id]);
   const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
+  const receiptRequest: RefreshRequest | undefined =
+    !pending &&
+    reopened &&
+    initial.kind === 'SAVED_RECEIPT' &&
+    initial.reference === state.recoveryReference &&
+    saved.length === 1 &&
+    renewalWindow &&
+    preview &&
+    review.tokens[state.sample] &&
+    matchesQuote(preview, state)
+      ? {
+          origin: 'REVIEW',
+          previous: displayedTerms(state),
+          savedChoice: {
+            references: saved,
+            label: 'رسید شبیه‌سازی تمدید',
+            renewal: preview.current,
+          },
+        }
+      : undefined;
   const selected = reopened
     ? state.sample
     : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
@@ -4826,6 +4863,11 @@ function OfferReview({
           />
         ) : null}
         {reviewed && refreshControl}
+        {receiptRequest && (
+          <Button type="button" tone="secondary" onClick={() => refreshOffers(receiptRequest)}>
+            مقایسهٔ رسید تمدید با پیشنهادهای تازه
+          </Button>
+        )}
         {!pending && reopened && (
           <ReceiptCeilings
             renewal={renewal}
