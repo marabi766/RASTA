@@ -23,6 +23,7 @@ import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.m
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
 import {
+  insuranceFingerprints,
   ledgerFingerprints,
   offlineRecovery,
   paymentFingerprints,
@@ -2575,6 +2576,7 @@ test('offline insurance binds active and removed claim documents to each tenant,
   for (const [i, [, claim, documents]] of [a, b].entries()) {
     assert.equal(documents.length, 2);
     for (const [index, document] of documents.entries()) {
+      assert.equal(document.id, 'attachment-' + i + '-' + index);
       assert.equal(document.organizationId, tenants[i]);
       assert.equal(document.claimId, claim.id);
       assert.equal(document.assetId, claim.assetId);
@@ -2583,6 +2585,43 @@ test('offline insurance binds active and removed claim documents to each tenant,
     }
   }
   const [active, removed] = a[2];
+  assert.deepEqual(insuranceFingerprints([a, b]), fingerprints([a, b]));
+  await restored.recheck('insurance');
+
+  await t.test(
+    'rejects duplicates before pinning and on recheck without disclosing claims',
+    async () => {
+      // Document references are unique per claim. Attachment primary keys span tenants.
+      const [otherActive, otherRemoved] = b[2];
+      const shared = [
+        a,
+        b.with(2, [{ ...otherActive, documentId: removed.documentId }, otherRemoved]),
+      ];
+      assert.deepEqual(insuranceFingerprints(shared), fingerprints(shared));
+      for (const damaged of [
+        [a.with(2, [{ ...removed }, removed]), b],
+        [a.with(2, [{ ...active, id: removed.id }, removed]), b],
+        [a.with(2, [{ ...active, documentId: removed.documentId }, removed]), b],
+        [a, b.with(2, [{ ...otherActive, id: removed.id }, otherRemoved])],
+      ]) {
+        // Reject malformed source evidence even without a trusted digest to compare against.
+        assert.throws(() => insuranceFingerprints(damaged), { message: '' });
+        writeFileSync(file, JSON.stringify({ rows, records: damaged }));
+        for (const scope of /** @type {const} */ (['insurance', undefined])) {
+          await assert.rejects(restored.recheck(scope), (error) => {
+            assert.ok(error instanceof Error && !('cause' in error));
+            assert.equal(error.message, insuranceFailure.message);
+            assert.deepEqual(JSON.parse(JSON.stringify(error)), {
+              provinceFailure: insuranceFailure.provinceFailure,
+            });
+            return true;
+          });
+        }
+      }
+      writeFileSync(file, intact);
+    },
+  );
+
   for (const damaged of [
     [a.slice(0, 2), b],
     [a, b.with(2, [])],
@@ -2603,6 +2642,7 @@ test('offline insurance binds active and removed claim documents to each tenant,
     await assert.rejects(restored.recheck(), insuranceFailure);
   }
   writeFileSync(file, intact);
+  await restored.recheck('insurance');
   await restored.recheck();
 });
 

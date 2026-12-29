@@ -478,8 +478,19 @@ function validPolicyPeriod(start, end) {
   return from < to && from.toISOString() === start && to.toISOString() === end;
 }
 
-/** @param {string} org @param {unknown[]} tables @returns {string[]} */
-function insuranceEvidence(org, [policy, claim, documents, asset, ...extra]) {
+/** @param {readonly unknown[][]} records @returns {string[][]} */
+export function insuranceFingerprints(records) {
+  // Attachment primary keys span all tenants, but only within this snapshot.
+  /** @type {Set<string>} */
+  const attachmentIds = new Set();
+  return records.map((tables, index) => {
+    const org = TENANTS[index];
+    return [org, ...insuranceEvidence(org, tables, attachmentIds)];
+  });
+}
+
+/** @param {string} org @param {unknown[]} tables @param {Set<string>} attachmentIds @returns {string[]} */
+function insuranceEvidence(org, [policy, claim, documents, asset, ...extra], attachmentIds) {
   if (
     extra.length ||
     !tenantRow(policy, org) ||
@@ -493,18 +504,28 @@ function insuranceEvidence(org, [policy, claim, documents, asset, ...extra]) {
     claim.policyId !== policy.id ||
     claim.assetId !== policy.assetId ||
     !Array.isArray(documents) ||
-    !documents.length ||
-    !documents.every(
-      (row) =>
-        tenantRow(row, org) &&
-        row.claimId === claim.id &&
-        row.assetId === claim.assetId &&
-        nonempty(row.documentId) &&
-        (row.documentRemovedAt === null ||
-          (nonempty(row.documentRemovedAt) && Number.isFinite(Date.parse(row.documentRemovedAt)))),
-    )
+    !documents.length
   )
     throw new Error();
+
+  // A removed document still occupies its unique link to this tenant's claim.
+  /** @type {Set<string>} */
+  const documentIds = new Set();
+  for (const row of documents) {
+    if (
+      !tenantRow(row, org) ||
+      row.claimId !== claim.id ||
+      row.assetId !== claim.assetId ||
+      !nonempty(row.documentId) ||
+      attachmentIds.has(row.id) ||
+      documentIds.has(row.documentId) ||
+      (row.documentRemovedAt !== null &&
+        (!nonempty(row.documentRemovedAt) || !Number.isFinite(Date.parse(row.documentRemovedAt))))
+    )
+      throw new Error();
+    attachmentIds.add(row.id);
+    documentIds.add(row.documentId);
+  }
   return [rowDigest(policy), rowDigest(claim), rowDigest(documents), rowDigest(asset)];
 }
 
@@ -786,6 +807,7 @@ function fingerprints(
   { purchaseRewards, returnRefunds, purchaseFulfilment },
   deliveries,
 ) {
+  if (database === ASSET) return insuranceFingerprints(records);
   const ledger =
     database === ECONOMIC
       ? ledgerFingerprints(records.map((tables) => tables?.[LEDGER_INDEX]))
@@ -818,7 +840,6 @@ function fingerprints(
       if (returnRefunds) evidence.push(refundReferences(organizationId, tables.at(-1)));
       return evidence;
     }
-    if (database === ASSET) return [organizationId, ...insuranceEvidence(organizationId, tables)];
     if (Array.isArray(tables[0])) throw new Error();
     return [tables[0].organizationId, ...tables.map(rowDigest)];
   });
