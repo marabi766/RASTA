@@ -51,7 +51,7 @@ const fixtureSchema = z.strictObject({
 // Keep the cap inputs independent of the reversal evidence. Remaining capacity
 // and both cursor indexes are derived in posting order, never deserialized.
 const fields = createRewardRuleSchema.shape;
-const frozenGrant = issuanceReversalScope.extend({
+export const frozenIssuanceGrantSchema = issuanceReversalScope.extend({
   ruleId: issuanceReversalScope.shape.issuanceId,
   kind: insuranceIssuedEvidenceSchema.shape.kind,
   issuedAt: insuranceIssuedEvidenceSchema.shape.issuedAt,
@@ -63,11 +63,11 @@ const frozenGrant = issuanceReversalScope.extend({
   validFrom: fields.validFrom.unwrap(),
   validTo: fields.validTo.unwrap().nullable(),
 });
-type FrozenGrant = z.infer<typeof frozenGrant>;
+type FrozenGrant = z.infer<typeof frozenIssuanceGrantSchema>;
 type ReversalEvidence = NonNullable<ReturnType<IssuanceReversalSimulation['checkpoint']>>;
 const tenantScope = issuanceReversalScope.pick({ organizationId: true });
 const storeCheckpoint = tenantScope.extend({
-  awards: z.array(z.strictObject({ grant: frozenGrant, evidence: z.unknown() })),
+  awards: z.array(z.strictObject({ grant: frozenIssuanceGrantSchema, evidence: z.unknown() })),
   retained: z.array(insuranceIssuanceEvidenceSchema),
 });
 interface StoreCheckpoint {
@@ -871,7 +871,7 @@ export class IssuancePostingFixtureStore {
   ): SimulationResult {
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
     const { validFrom, validTo, points, periodType, periodCap } = terms.rule;
-    const grant = frozenGrant.safeParse({
+    const grant = frozenIssuanceGrantSchema.safeParse({
       ...preview.replayIdentity,
       ruleId,
       beneficiaryUserId,
