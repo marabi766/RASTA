@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { ulid } from 'ulid';
 import { runUnscoped, runWithContext, type EventConsumer } from '@rasta/nest-common';
 import type { EventEnvelope } from '@rasta/contracts';
@@ -16,6 +16,7 @@ import {
   openPendingFixtureStore,
 } from '../src/reward/fixture-store';
 import { LocalIssuanceDispatcher } from '../src/reward/issuance-dispatcher';
+import { recoverPostedIssuanceRevocation } from '../src/reward/issuance-fixture-recovery';
 import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
@@ -862,88 +863,133 @@ describe('issuance checkpoint recovery', () => {
     return result;
   }
 
+  const [row] = rows;
+  const { purchase, reversalId } = row;
+  const { orderId } = purchase;
+  // Different frozen amounts make a cross-source debit visible even in the total.
+  const issuanceOpening = 2;
+  const earned = points - issuanceOpening;
+
+  async function postMixedAwards(): Promise<{
+    delivery: Pick<
+      ReturnType<typeof missedAwards>['batch'],
+      'organizationId' | 'purchases' | 'issuances'
+    >;
+    posted: NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>;
+    issued: string;
+    beforeRefund: Date;
+  }> {
+    const initial = missedAwards(new Set(), [row], undefined, issuanceOpening);
+    initial.readIssuance.mockResolvedValue(active);
+    const { purchases, issuances } = initial.batch;
+    const settled = purchases[0].payload;
+    const delivery = { organizationId, purchases, issuances };
+    const beforeRefund = new Date(settled.payload.settledAt);
+    const journal = new RewardFixtureJournal(open(), fixtureEnv);
+    expect(journal.stage(delivery, beforeRefund)).toBe(true);
+    expect(await journal.resume(tenant, initial.recovery)).toMatchObject({
+      acknowledged: true,
+      retry: false,
+      purchases: [{ addedPoints: points }],
+      issuances: [{ addedPoints: earned }],
+    });
+    expect(initial.resolveSettlement).toHaveBeenCalledWith(organizationId, purchase.settlementId);
+    expect(initial.readIssuance).toHaveBeenCalledWith(organizationId, issuanceId);
+    expect(open().read(organizationId)).toBeNull();
+    const issued = open().readIssuances(organizationId);
+    expect(issued).toEqual(expect.any(String));
+    const posted = journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase);
+    if (!posted) throw new Error('Missing posted purchase');
+    expect(posted.grants).toHaveLength(1);
+    expect(posted.offsets).toStrictEqual([]);
+    if (!issued) throw new Error('Missing posted issuance');
+    return { delivery, posted, issued, beforeRefund };
+  }
+
+  function statementModule(recovery: RewardFixtureRecovery): Promise<TestingModule> {
+    return Test.createTestingModule({
+      providers: [
+        RewardService,
+        { provide: ENV, useValue: fixtureEnv },
+        { provide: PrismaService, useValue: {} },
+        { provide: LedgerService, useValue: {} },
+        { provide: WalletService, useValue: {} },
+        { provide: RewardFixtureRecovery, useValue: recovery },
+      ],
+    }).compile();
+  }
+
+  function checkStatements(
+    service: RewardService,
+    compensation?: { source: 'purchase' | 'issuance'; receiptRef: string },
+  ): void {
+    const refunded = compensation?.source === 'purchase';
+    const cancelled = compensation?.source === 'issuance';
+    const order = () => service.myPurchaseStatement(orderId);
+    const receipt = () => service.myPurchaseCompensationReceipt(orderId);
+    const issuance = () => service.myIssuanceStatement(issuanceId);
+    const cancellation = () => service.myIssuanceCompensationReceipt(issuanceId);
+    runWithContext(owner, () => {
+      const totals = {
+        originalPoints: String(points),
+        compensationPoints: refunded ? String(-points) : '0',
+        netPoints: refunded ? '0' : String(points),
+      };
+      const parts = order();
+      const insurance = issuance();
+      expect(parts).toStrictEqual(totals);
+      const issuanceTotals = {
+        originalPoints: String(earned),
+        compensationPoints: cancelled ? String(-earned) : '0',
+        remainingPoints: cancelled ? '0' : String(earned),
+      };
+      expect(insurance).toStrictEqual(issuanceTotals);
+      if (!parts || !insurance) throw new Error('Missing owner statement');
+      expect(BigInt(parts.netPoints) + BigInt(insurance.remainingPoints)).toBe(
+        (cancelled ? 0n : BigInt(earned)) + (refunded ? 0n : BigInt(points)),
+      );
+      expect(receipt()).toStrictEqual(
+        refunded
+          ? {
+              ...totals,
+              status: 'COMPENSATED',
+              receiptRef: compensation.receiptRef,
+              lines: [{ ...totals, lineRef: expect.any(String) }],
+            }
+          : null,
+      );
+      expect(cancellation()).toStrictEqual(
+        cancelled
+          ? {
+              ...issuanceTotals,
+              status: 'COMPENSATED',
+              grantPoints: String(points),
+              capReductionPoints: String(issuanceOpening),
+              receiptRef: compensation.receiptRef,
+            }
+          : null,
+      );
+    });
+    const reads = [order, receipt, issuance, cancellation];
+    runWithContext({ ...owner, userId: 'USR-OTHER' }, () => {
+      for (const read of reads) expect(read()).toBeNull();
+    });
+    runWithContext({ ...owner, organizationId: other }, () => {
+      for (const read of reads)
+        expect(read).toThrow(expect.objectContaining({ code: 'FORBIDDEN' }));
+    });
+  }
+
   it('retains the same owner’s issuance while a split purchase refund completes across restarts', () =>
     runWithContext(system, async () => {
-      const [row] = rows;
-      const { purchase, reversalId } = row;
-      const { orderId } = purchase;
-      // Different frozen amounts make a cross-source debit visible even in the total.
-      const issuanceOpening = 2;
-      const earned = points - issuanceOpening;
-      const initial = missedAwards(new Set(), [row], undefined, issuanceOpening);
-      initial.readIssuance.mockResolvedValue(active);
-      const { purchases, issuances } = initial.batch;
-      const settled = purchases[0].payload;
-      const delivery = { organizationId, purchases, issuances };
-      const beforeRefund = new Date(settled.payload.settledAt);
-      const journal = new RewardFixtureJournal(open(), fixtureEnv);
-      expect(journal.stage(delivery, beforeRefund)).toBe(true);
-      expect(await journal.resume(tenant, initial.recovery)).toMatchObject({
-        acknowledged: true,
-        retry: false,
-        purchases: [{ addedPoints: points }],
-        issuances: [{ addedPoints: earned }],
-      });
-      expect(initial.resolveSettlement).toHaveBeenCalledWith(organizationId, purchase.settlementId);
-      expect(initial.readIssuance).toHaveBeenCalledWith(organizationId, issuanceId);
-      expect(open().read(organizationId)).toBeNull();
-      const issued = open().readIssuances(organizationId);
-      expect(issued).toEqual(expect.any(String));
-      const posted = journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase);
-      if (!posted) throw new Error('Missing posted purchase');
-      expect(posted.grants).toHaveLength(1);
-      expect(posted.offsets).toStrictEqual([]);
+      const { delivery, posted, issued, beforeRefund } = await postMixedAwards();
+      const settled = delivery.purchases[0].payload;
       const receiptRef = expectedCompensationRef(purchase, posted.grants);
       const compensated = {
         ...posted,
         offsets: [{ grantId: posted.grants[0].id, points: String(-points) }],
         compensationRef: receiptRef,
       };
-
-      function checkStatements(service: RewardService, refunded: boolean): void {
-        const order = () => service.myPurchaseStatement(orderId);
-        const receipt = () => service.myPurchaseCompensationReceipt(orderId);
-        const issuance = () => service.myIssuanceStatement(issuanceId);
-        const cancellation = () => service.myIssuanceCompensationReceipt(issuanceId);
-        runWithContext(owner, () => {
-          const totals = {
-            originalPoints: String(points),
-            compensationPoints: refunded ? String(-points) : '0',
-            netPoints: refunded ? '0' : String(points),
-          };
-          const parts = order();
-          const insurance = issuance();
-          expect(parts).toStrictEqual(totals);
-          expect(insurance).toStrictEqual({
-            originalPoints: String(earned),
-            compensationPoints: '0',
-            remainingPoints: String(earned),
-          });
-          if (!parts || !insurance) throw new Error('Missing owner statement');
-          expect(BigInt(parts.netPoints) + BigInt(insurance.remainingPoints)).toBe(
-            BigInt(earned) + (refunded ? 0n : BigInt(points)),
-          );
-          expect(receipt()).toStrictEqual(
-            refunded
-              ? {
-                  ...totals,
-                  status: 'COMPENSATED',
-                  receiptRef,
-                  lines: [{ ...totals, lineRef: expect.any(String) }],
-                }
-              : null,
-          );
-          expect(cancellation()).toBeNull();
-        });
-        const reads = [order, receipt, issuance, cancellation];
-        runWithContext({ ...owner, userId: 'USR-OTHER' }, () => {
-          for (const read of reads) expect(read()).toBeNull();
-        });
-        runWithContext({ ...owner, organizationId: other }, () => {
-          for (const read of reads)
-            expect(read).toThrow(expect.objectContaining({ code: 'FORBIDDEN' }));
-        });
-      }
 
       for (const phase of ['partial', 'unavailable', 'foreign', 'confirmed', 'replay']) {
         // Discovery always returns the original 40 of 100. Only the aggregate
@@ -974,16 +1020,7 @@ describe('issuance checkpoint recovery', () => {
           fresh.purchases,
           new IssuancePostingSimulation(saved),
         );
-        const module = await Test.createTestingModule({
-          providers: [
-            RewardService,
-            { provide: ENV, useValue: fixtureEnv },
-            { provide: PrismaService, useValue: {} },
-            { provide: LedgerService, useValue: {} },
-            { provide: WalletService, useValue: {} },
-            { provide: RewardFixtureRecovery, useValue: recovery },
-          ],
-        }).compile();
+        const module = await statementModule(recovery);
         try {
           const service = module.get(RewardService);
           expect(service.grantsEnabled).toBe(false);
@@ -1046,12 +1083,153 @@ describe('issuance checkpoint recovery', () => {
           expect(store.checkpoint(purchase)).toStrictEqual(refunded ? compensated : posted);
           if (phase !== 'confirmed') expect(open().readPurchases(organizationId)).toBe(previous);
           expect(open().readIssuances(organizationId)).toBe(issued);
-          checkStatements(service, refunded);
+          checkStatements(service, refunded ? { source: 'purchase', receiptRef } : undefined);
         } finally {
           await module.close();
         }
       }
     }));
+
+  it.each(['before commit', 'after commit'] as const)(
+    'keeps the purchase credit when issuance revocation is interrupted %s and redelivered',
+    (phase) =>
+      runWithContext(system, async () => {
+        const untouched = await seed(other);
+        const { posted, issued } = await postMixedAwards();
+        const purchases = open().readPurchases(organizationId);
+        const read = jest.fn<ReturnType<Reader>, Parameters<Reader>>().mockResolvedValue(revoked);
+        const reader = source(read);
+        const retry = (store = open(), scope = award) =>
+          recoverPostedIssuanceRevocation(
+            new RewardFixtureJournal(store, fixtureEnv),
+            reader,
+            scope,
+            asOf,
+          );
+
+        // A recovery request must identify a posted award in this worker's tenant.
+        expect(await runWithContext(owner, () => retry())).toBeNull();
+        expect(await retry(open(), { ...award, organizationId: other })).toBeNull();
+        expect(await retry(open(), { ...award, beneficiaryUserId: 'USR-OTHER' })).toBeNull();
+        expect(await retry(open(), rows[1].award)).toBeNull();
+        expect(read).not.toHaveBeenCalled();
+
+        const checkOwnerReads = (count: number): void => {
+          expect(read.mock.calls).toStrictEqual(Array(count).fill([organizationId, issuanceId]));
+          read.mockClear();
+        };
+        const durable = open();
+        const saveIssuance = jest.fn(
+          (...args: Parameters<NonNullable<typeof durable.saveIssuance>>) => {
+            if (phase === 'after commit' && !durable.saveIssuance?.(...args)) return false;
+            throw new Error('Interrupted before acknowledgment');
+          },
+        );
+        expect(await retry({ ...durable, saveIssuance })).toBeNull();
+        expect(saveIssuance).toHaveBeenCalledTimes(1);
+        expect(saveIssuance.mock.results[0].type).toBe('throw');
+        checkOwnerReads(1);
+        const interrupted = open().readIssuances(organizationId);
+        if (phase === 'before commit') expect(interrupted).toBe(issued);
+        else expect(interrupted).not.toBe(issued);
+        expect(open().readPurchases(organizationId)).toBe(purchases);
+
+        // Derive the owner's receipt independently from the original capped award.
+        const compensation = {
+          source: 'issuance',
+          receiptRef: createHash('sha256')
+            .update(
+              JSON.stringify([
+                'issuance-compensation-v1',
+                organizationId,
+                userId,
+                issuanceId,
+                detail.ruleId,
+                active.kind,
+                Date.parse(active.issuedAt),
+                earned,
+                Date.parse(revoked.revokedAt),
+              ]),
+            )
+            .digest('hex'),
+        } as const;
+        const fresh = missedAwards();
+        const module = await statementModule(fresh.recovery);
+        try {
+          const service = module.get(RewardService);
+          expect(service.grantsEnabled).toBe(false);
+          expect(
+            await service.startLocalFixtures(open(), 1, {
+              purchases: fresh.db,
+              issuances: { owner: reader, asOf },
+            }),
+          ).toStrictEqual({ scopes: [], unavailable: 0 });
+          checkStatements(service, phase === 'after commit' ? compensation : undefined);
+          expect(read).not.toHaveBeenCalled();
+
+          // A lost acknowledgment does not exempt a replay from fresh owner confirmation.
+          read.mockRejectedValueOnce(new Error('Unavailable'));
+          expect(await retry()).toStrictEqual({
+            status: 'REFUSED',
+            reason: 'UPSTREAM_UNAVAILABLE',
+          });
+          checkOwnerReads(1);
+          const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+          for (const evidence of [
+            { ...revoked, organizationId: other },
+            { ...revoked, beneficiaryUserId: 'USR-OTHER' },
+            { ...revoked, revokedAt: '2026-04-03T00:00:00Z' },
+            active,
+          ]) {
+            read.mockResolvedValueOnce(evidence);
+            expect(await retry()).toStrictEqual(refused);
+            checkOwnerReads(1);
+          }
+          expect(open().readIssuances(organizationId)).toBe(interrupted);
+          expect(open().readPurchases(organizationId)).toBe(purchases);
+
+          // Both workers reopen the interrupted head. Only a winning write can
+          // acknowledge the debit. A stale writer must retry against that commit.
+          const replay = { status: 'REPLAY', addedPoints: 0 };
+          const deliveries = await Promise.all([retry(), retry()]);
+          checkOwnerReads(2);
+          if (phase === 'before commit') {
+            expect(deliveries).toContainEqual({ status: 'SIMULATED', addedPoints: -earned });
+            expect(deliveries).toContain(null);
+          } else expect(deliveries).toStrictEqual([replay, replay]);
+          const committed = open().readIssuances(organizationId);
+          if (phase === 'after commit') expect(committed).toBe(interrupted);
+          expect(await Promise.all([retry(), retry()])).toStrictEqual([replay, replay]);
+          checkOwnerReads(2);
+          const resolveFixture = jest.fn();
+          const journal = new RewardFixtureJournal(open(), fixtureEnv);
+          expect(
+            await journal.dispatchIssuance(signal, asOf, { owner: reader, resolveFixture }),
+          ).toStrictEqual(refused);
+          expect(resolveFixture).not.toHaveBeenCalled();
+          checkOwnerReads(1);
+          expect(open().readIssuances(organizationId)).toBe(committed);
+          expect(open().readPurchases(organizationId)).toBe(purchases);
+          expect(journal.restorePurchases(tenant, fresh.db)?.checkpoint(purchase)).toStrictEqual(
+            posted,
+          );
+          const restored = journal.restoreIssuances(tenant, reader, asOf);
+          expect(restored?.reversal(award)?.balance(award)).toStrictEqual({
+            netPoints: 0,
+            offsets: [
+              { issuanceId, ruleId: detail.ruleId, points: -earned, revokedAt: revoked.revokedAt },
+            ],
+          });
+          checkStatements(service, compensation);
+          expect(read).not.toHaveBeenCalled();
+          runWithContext({ ...system, organizationId: other }, () => {
+            expect(open().readIssuances(other)).toBe(untouched);
+          });
+        } finally {
+          await module.close();
+        }
+      }),
+  );
 
   it('uses the committed purchase offsets when binding a revocation to a mixed page', () =>
     runWithContext(system, async () => {

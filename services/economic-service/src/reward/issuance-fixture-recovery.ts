@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
+import type { RewardFixtureJournal } from './fixture-journal';
+import type { IssuanceDelivery } from './issuance-dispatcher';
 import {
   frozenIssuanceGrantSchema,
   IssuancePostingFixtureStore,
@@ -31,6 +33,33 @@ type Checkpoint = NonNullable<ReturnType<IssuancePostingFixtureStore['checkpoint
 type Offset = Checkpoint['awards'][number]['evidence']['offsets'][number];
 type Append = (offset: Readonly<Offset>) => Promise<void>;
 type Result = Awaited<ReturnType<IssuanceReversalSimulation['reconcile']>>;
+
+/** Retry only a posted beneficiary's revocation. The journal rechecks owner
+ * evidence and both posting histories before acknowledging a write or replay.
+ * A lost acknowledgment (null) requires reopening the journal and retrying. */
+export async function recoverPostedIssuanceRevocation(
+  journal: RewardFixtureJournal,
+  owner: IssuancePostingFixtureStore['owner'],
+  input: unknown,
+  asOf: Date,
+): Promise<IssuanceDelivery | null> {
+  const scope = issuanceReversalScope.safeParse(input).data;
+  const cutoff = z.date().safeParse(asOf).data;
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    !scope ||
+    !cutoff ||
+    issuanceDeliveryRefusal(scope.organizationId)
+  )
+    return null;
+  const { organizationId, issuanceId } = scope;
+  const posted = journal.restoreIssuances({ organizationId }, owner, cutoff);
+  if (!posted?.reversal(scope)) return null;
+  return journal.dispatchIssuance({ organizationId, issuanceId, status: 'REVOKED' }, cutoff, {
+    owner,
+    resolveFixture: () => null,
+  });
+}
 
 /** Lock the tenant's grant before reading its offsets. Keep that lock through
  * the visit and commit any append in the same transaction before returning. */
