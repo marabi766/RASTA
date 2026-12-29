@@ -250,6 +250,7 @@ export interface WalletRefundReview {
     readonly href: string;
     /** A pending reversal never carries an estimated amount. */
     readonly postedMinor: string | null;
+    readonly transactionHref: string | null;
   }[];
 }
 
@@ -297,6 +298,7 @@ export async function readWalletRefundReview(
       returnId,
       href,
       postedMinor: outcome.status === 'APPLIED' ? outcome.grossMinor : null,
+      transactionHref: outcome.status === 'APPLIED' ? (outcome.transactionHref ?? null) : null,
     });
   }
   return rows.length ? { orderId, transactionId: payment.id, rows } : null;
