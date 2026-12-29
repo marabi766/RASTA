@@ -253,6 +253,8 @@ export interface PlaceOrderFormProps {
   readonly submissionId: string;
   /** The page's opaque organization tag. Without it there is no safe orders shortcut. */
   readonly context?: string;
+  /** Applied comparison and catalogue fields from the page, never the raw search query. */
+  readonly reviewParams?: Readonly<Record<string, string | undefined>>;
   /** This page's own address: following it is a full navigation that mints a new submission id. */
   readonly newOrderHref: string;
   /** The product this form orders for: an unresolved order is remembered per product. */
@@ -329,6 +331,8 @@ function pendingFrom(form: FormData): Omit<UnresolvedOrder, 'savedAt'> | null {
   };
 }
 
+type OrderFormView = PlaceOrderFormState & { readonly reviewQuantity?: string };
+
 function OrderForm({
   initialQuantity = '',
   offers,
@@ -338,6 +342,7 @@ function OrderForm({
   csrfToken,
   submissionId,
   context,
+  reviewParams,
   newOrderHref,
   productId,
   binding,
@@ -345,7 +350,7 @@ function OrderForm({
   initial,
 }: PlaceOrderFormProps & { initial: PlaceOrderFormState }) {
   const send = useCallback(
-    (previous: PlaceOrderFormState, form: FormData): Promise<PlaceOrderFormState> => {
+    async (previous: PlaceOrderFormState, form: FormData): Promise<OrderFormView> => {
       const retrying = previous.kind === 'UNCONFIRMED' ? previous : null;
       // Remembered BEFORE it is sent (F1): from here until an answer, a reload or
       // a lost response must find the same key, not mint another.
@@ -353,7 +358,7 @@ function OrderForm({
       const submissionId = retrying
         ? retrying.submissionId
         : String(form.get(SUBMISSION_FIELD) ?? '');
-      return submitThroughSlot<PlaceOrderFormState>({
+      const result = await submitThroughSlot<PlaceOrderFormState>({
         submissionId,
         retrying,
         stored: () => {
@@ -394,10 +399,14 @@ function OrderForm({
         held: { kind: 'HELD' },
         unavailable: { kind: 'STORAGE_UNAVAILABLE' },
       });
+      // Only a definite refusal can start a fresh review. Carry just the submitted count.
+      return result.kind === 'OFFER_CHANGED' && unsent
+        ? { ...result, reviewQuantity: unsent.values.quantity }
+        : result;
     },
     [productId, binding, sessionMaxAgeSeconds],
   );
-  const [state, action, pending] = useSlotActionState(send, initial);
+  const [state, action, pending] = useSlotActionState<OrderFormView>(send, initial);
   // Keep missing offers across refusals, only for this page's snapshot.
   const [missing, setMissing] = useState<ReadonlySet<string>>(() => new Set());
   if (state.kind === 'NOT_FOUND' && !missing.has(state.values.offerId)) {
@@ -431,7 +440,17 @@ function OrderForm({
   }
 
   if (state.kind === 'OFFER_CHANGED') {
-    return <OfferChanged state={state} newOrderHref={newOrderHref} />;
+    const reviewHref = context?.trim()
+      ? contextHref(
+          context,
+          newOrderHref,
+          { ...reviewParams, quantity: state.reviewQuantity },
+          {
+            bindPath: true,
+          },
+        )
+      : null;
+    return <OfferChanged state={state} reviewHref={reviewHref} />;
   }
 
   // An empty catalogue rules out a fresh order, never a replay of a prior send.
@@ -830,11 +849,11 @@ function FormBanner({ state }: { state: PlaceOrderFormState }) {
  */
 function OfferChanged({
   state,
-  newOrderHref,
+  reviewHref,
 }: {
   state: Extract<PlaceOrderFormState, { kind: 'OFFER_CHANGED' }>;
-  newOrderHref: string;
-}) {
+  reviewHref: string | null;
+}): React.JSX.Element {
   return (
     <section aria-labelledby="place-order-heading" className="flex flex-col gap-4">
       <h3 id="place-order-heading" className="text-base font-medium">
@@ -843,9 +862,11 @@ function OfferChanged({
       <Alert tone="warning">
         {OFFER_CHANGED_MESSAGE} کد پیگیری: {state.correlationId}
       </Alert>
-      <a href={newOrderHref} className="underline self-start text-sm">
-        دیدن دوبارهٔ پیشنهادها
-      </a>
+      {reviewHref && (
+        <a href={reviewHref} referrerPolicy="no-referrer" className="underline self-start text-sm">
+          دیدن دوبارهٔ پیشنهادها
+        </a>
+      )}
     </section>
   );
 }

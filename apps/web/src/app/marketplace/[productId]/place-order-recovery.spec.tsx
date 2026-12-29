@@ -319,23 +319,25 @@ it.each([
     expect(container).toHaveTextContent('قیمت یا زمان تحویل این پیشنهاد تغییر کرده است');
     expect(container).toHaveTextContent('COR_STALE');
     expect(container.querySelector('form')).toBeNull();
-    expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
-      'href',
-      '/marketplace/PRD_1',
-    );
+    const refresh = screen.getByRole<HTMLAnchorElement>('link', { name: 'دیدن دوبارهٔ پیشنهادها' });
+    expect(refresh).toHaveAttribute('href', `/marketplace/PRD_1?quantity=3&ctx=${TEST_CONTEXT}`);
+    expect(refresh).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const quantity = new URL(refresh.href).searchParams.get('quantity');
     expect(stored()).toBeNull();
     unmount();
 
     const refreshed = loadPage({
+      initialQuantity: quantity ?? '',
       submissionId: KEY,
       offers: [{ ...OFFER, version: 2, ...patch }],
       offerStamps: { [OFFER.id]: 'stamp-new' },
     });
     const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+    expect(screen.getByRole('textbox')).toHaveValue('3');
+    expect(screen.getByRole('combobox')).toHaveValue('');
     expect(button).toBeDisabled();
     expect(submit).toHaveBeenCalledTimes(1);
     fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
     expect(refreshed.container).toHaveTextContent(`زمان تحویل: ${days} روز`);
     expect(refreshed.container).toHaveTextContent(`جمع برآوردی: ${formatMoney(total)}`);
     expect(button).toBeEnabled();
@@ -346,9 +348,20 @@ it.each([
     expect(submit).toHaveBeenCalledTimes(2);
     const sent = submit.mock.calls[1]![1];
     expect(sent.get('submission')).toBe(KEY);
+    expect(sent.get('quantity')).toBe('3');
     expect(sent.get('offerStamp:OFR_1')).toBe('stamp-new');
   },
 );
+
+it('withholds the repricing link without an organization context', async () => {
+  submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+  const { container } = loadPage({ context: undefined });
+  await fillAndSend(container);
+  expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
+  expect(screen.queryByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toBeNull();
+  expect(container.querySelector('form')).toBeNull();
+  expect(stored()).toBeNull();
+});
 
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
   it('storage that refuses the PENDING entry: the action is never called, a fixed text is shown', async () => {
@@ -496,6 +509,7 @@ describe('an unresolved order survives a navigation (F1)', () => {
     expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
     submit.mockResolvedValueOnce({ ...UNCONFIRMED, submissionId: PAGE_KEY, retryRefused: true });
     await retry(first.container);
+    expect(screen.queryByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toBeNull();
     expect(submit).toHaveBeenCalledTimes(2);
     const form = submit.mock.calls[1]![1];
     expect(form.get('submission')).toBe(PAGE_KEY);
