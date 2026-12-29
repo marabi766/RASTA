@@ -148,7 +148,9 @@ function frozenSelection(session: WebSession, form: FormData) {
 export async function lookupRfqApprovalReceipt(
   session: WebSession,
   form: FormData,
+  transport: typeof fetch | null,
 ): Promise<ApprovalReceiptState> {
+  if (!transport) return unavailable;
   const selection = frozenSelection(session, form);
   if (!selection) return unavailable;
   const { rfqId, proof, body } = selection;
@@ -158,6 +160,7 @@ export async function lookupRfqApprovalReceipt(
     body,
     mapping: { paths: {} },
     schema: receipt,
+    fetchImpl: transport,
   });
   // Absence never proves that the original command failed. A receipt says
   // nothing about the current approval status or purchase order issuance.

@@ -1,11 +1,10 @@
 'use server';
 
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import {
-  lookupRfqApprovalReceipt,
-  type ApprovalReceiptState,
-  type ApprovalRequestState,
-  type ApprovalReview,
+import type {
+  ApprovalReceiptState,
+  ApprovalRequestState,
+  ApprovalReview,
 } from '@/server/rfq-approval-request';
 import { buyerApproval } from '@/server/rfq-buyer-transport';
 
@@ -28,5 +27,5 @@ export async function submitRfqApprovalReceiptLookup(
 ): Promise<ApprovalReceiptState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  return lookupRfqApprovalReceipt(session, form);
+  return buyerApproval().lookupReceipt(session, form);
 }
