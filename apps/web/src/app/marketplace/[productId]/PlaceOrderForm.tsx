@@ -55,6 +55,7 @@ import {
   maximumQuantity,
   hasPermittedQuantity,
   minimumAmountIssue,
+  offerLeaders,
   validOfferPrice,
 } from '../offer-snapshot';
 import {
@@ -69,6 +70,7 @@ import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
 // stale snapshot must never let a comparison row replace the original choice.
 interface Choice {
   offer: Offer;
+  supplierName: string | undefined;
   issue: string | null;
   total: bigint | null;
 }
@@ -215,16 +217,50 @@ export function SupplierComparisonLink({
   );
 }
 
+function rankedButton(checkout: Checkout, offer: Offer, label: string): React.JSX.Element | null {
+  const choice = checkout.choices.get(offer.id);
+  if (!choice || choice.total === null) return null;
+  const selected = checkout.selected === offer.id;
+  return (
+    <Button
+      type="button"
+      tone={selected ? 'primary' : 'secondary'}
+      aria-pressed={selected}
+      onClick={() => checkout.choose(offer.id)}
+    >
+      <span className="min-w-0 wrap-anywhere">
+        {label}
+        <span className="block font-normal">
+          {choice.supplierName ? (
+            <IsolatedText>{choice.supplierName}</IsolatedText>
+          ) : (
+            <Identifier>{offer.supplierOrganizationId}</Identifier>
+          )}
+          {' — '}جمع برآوردی: {formatMoney(choice.total)}، تحویل در{' '}
+          {toPersianDigits(String(offer.leadTimeDays))} روز
+        </span>
+      </span>
+    </Button>
+  );
+}
+
 // An unnamed editor outside both forms. Keep the buyer's original digits here.
 export function ComparisonQuantity(): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
   if (!checkout?.choices.size) return null;
   const invalid = checkout.quantity !== '' && checkout.count === null;
-  const matches =
-    checkout.count === null
-      ? null
-      : Array.from(checkout.choices.values()).filter((choice) => choice.total !== null).length;
-  return (
+  const matches = Array.from(checkout.choices.values()).filter((choice) => choice.total !== null);
+  // OffersScreen excludes the buyer's own offers before signing. Only the opaque
+  // buyer-bound comparison scope and the remaining signed choices reach this client.
+  const leaders =
+    checkout.count !== null && checkout.scope
+      ? offerLeaders(
+          matches.map(({ offer }) => offer),
+          checkout.scope,
+          Number(checkout.count),
+        )
+      : null;
+  const field = (
     <Field
       className="my-4 max-w-sm"
       label="تعداد برای مقایسه"
@@ -236,8 +272,8 @@ export function ComparisonQuantity(): React.JSX.Element | null {
             aria-label="نتیجهٔ مقایسهٔ تعداد"
             className="block text-sm font-medium text-content"
           >
-            {matches !== null &&
-              `از ${toPersianDigits(String(checkout.choices.size))} پیشنهاد قابل مقایسه در این صفحه، ${toPersianDigits(String(matches))} مورد با این تعداد سازگار است.`}
+            {checkout.count !== null &&
+              `از ${toPersianDigits(String(checkout.choices.size))} پیشنهاد قابل مقایسه در این صفحه، ${toPersianDigits(String(matches.length))} مورد با این تعداد سازگار است.`}
           </span>
         </>
       }
@@ -258,6 +294,28 @@ export function ComparisonQuantity(): React.JSX.Element | null {
         />
       )}
     </Field>
+  );
+  return (
+    <>
+      {field}
+      {leaders && (
+        <div
+          role="group"
+          aria-label="انتخاب از پیشنهادهای سازگار با این تعداد در این صفحه"
+          dir="rtl"
+          className="mb-4 flex flex-wrap gap-2"
+        >
+          {leaders.cheapest.id === leaders.fastest.id ? (
+            rankedButton(checkout, leaders.cheapest, 'انتخاب ارزان‌ترین و سریع‌ترین پیشنهاد')
+          ) : (
+            <>
+              {rankedButton(checkout, leaders.cheapest, 'انتخاب ارزان‌ترین پیشنهاد')}
+              {rankedButton(checkout, leaders.fastest, 'انتخاب سریع‌ترین پیشنهاد')}
+            </>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -651,7 +709,12 @@ function OrderEntry({
       ) {
         const issue = count === null ? null : quantityIssue(item, count);
         const total = count !== null && !issue ? BigInt(item.unitPriceMinor) * BigInt(count) : null;
-        choices.set(item.id, { offer: item, issue, total });
+        choices.set(item.id, {
+          offer: item,
+          supplierName: ownText(supplierNames, item.supplierOrganizationId),
+          issue,
+          total,
+        });
       }
     }
     register({
@@ -681,6 +744,7 @@ function OrderEntry({
     needsRefresh,
     offers,
     offerStamps,
+    supplierNames,
     missing,
     offerId,
     quantity,
