@@ -46,6 +46,9 @@ import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
 
 const unitPriceMinor = '9007199254740993';
 const answer = 'پاسخ محرمانه';
+// The actors are distinct people from the same issuer. Different issuers cannot
+// establish the separation required to review a pending purchase order.
+const testIssuer = 'http://apitest.invalid/realms/rasta';
 const role = 'UNION_ADMIN';
 const path = '/v1/purchase-order-approvals';
 const label = 'بررسی سفارش';
@@ -61,7 +64,7 @@ function selector(organizationId: string) {
     startedAt: 0,
     userId: 'USR_SELECTOR',
     platformUserId: true,
-    issuer: 'issuer',
+    issuer: testIssuer,
     subject: 'selector',
   };
 }
@@ -275,6 +278,7 @@ it('guards the isolated inbox and fails closed if refusal audit cannot commit', 
 
 it('binds one PostgreSQL observation to the authorized HTTP review and rejects foreign or stale reviews', async () => {
   const h = await startRfqApi({
+    OIDC_ISSUER_URL: testIssuer,
     AUDIT_SERVICE_URL: 'http://audit.test',
     PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
     PROCUREMENT_COI_RULES: 'EVALUATOR_NOT_RFQ_ISSUER',
@@ -330,7 +334,11 @@ it('binds one PostgreSQL observation to the authorized HTTP review and rejects f
     const refusals = new Map<string, object[]>();
     async function refused(call: request.Test, tenant: string, actorId: string): Promise<void> {
       const result = await call.expect(404);
-      expectNotDisclosed(result.body, [
+      // The platform error envelope returns only the caller's own path. Verify
+      // it exactly, then check every other field for private values.
+      const { path: echoedPath, ...refusal } = result.body;
+      expect(echoedPath).toBe(new URL(call.url, 'http://apitest.invalid').pathname);
+      expectNotDisclosed(refusal, [
         organizationId,
         rfqId,
         approvalId,
