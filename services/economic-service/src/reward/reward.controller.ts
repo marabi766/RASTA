@@ -74,6 +74,7 @@ import {
   type OutstandingSummary,
   type PersonalIssuanceBreakdownItem,
   type PersonalIssuanceOutcomeItem,
+  type PersonalIssuanceStatementItem,
   type PersonalPurchaseBreakdownItem,
   type PersonalPurchaseCompensationReceiptItem,
   type PersonalPurchaseStatementItem,
@@ -987,6 +988,29 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalIssuanceStatement | null } {
     return { source: 'FIXTURE', statement: this.rewards.myIssuanceStatement(body.issuanceId) };
+  }
+
+  @Post('me/issuance/statements')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated points for a batch of insurance issuances',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in input order from one snapshot. Missing, unowned and pre-award revoked issuances return a null statement. Points and signed revocation offsets are decimal strings with no spendable credit.',
+  })
+  @ApiBody(issuanceBatchBody)
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range issuance list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceBatchResponse('statement', issuancePointFields))
+  myIssuanceStatements(
+    @Body(zodPipe(issuanceBatchRequest)) body: z.infer<typeof issuanceBatchRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalIssuanceStatementItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myIssuanceStatements(body.issuanceIds) };
   }
 
   @Post('me/issuance/breakdown')
