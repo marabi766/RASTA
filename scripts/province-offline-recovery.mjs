@@ -1,6 +1,7 @@
 // @ts-check
 // Private, synthetic input for the rollback CLI. No paths or backup bytes from
 // the operator. The transport interprets only the fixture adapter's operations.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -464,10 +465,17 @@ function insuranceEvidence(org, [policy, claim, documents, asset, ...extra]) {
   return [rowDigest(policy), rowDigest(claim), rowDigest(documents), rowDigest(asset)];
 }
 
+/** @typedef {Map<string, unknown>} Deliveries */
+
+// The verified plan reads inventory before marketplace. Keep observed times
+// private to that pass, separate from source pins and any concurrent recheck.
+/** @type {AsyncLocalStorage<Deliveries>} */
+const readbackDeliveries = new AsyncLocalStorage();
+
 // Hash the buyer's confirmation with the supplier's fulfilment. The final
 // digest uses only the purchase fields independently available to both owners.
-/** @param {string} org @param {unknown[]} tables @returns {(string | null)[]} */
-function receiptEvidence(org, [order, line, , , , fulfilment, ...extra]) {
+/** @param {string} org @param {unknown[]} tables @param {Deliveries} [deliveries] @returns {(string | null)[]} */
+function receiptEvidence(org, [order, line, , , , fulfilment, ...extra], deliveries) {
   if (
     extra.length ||
     !tenantRow(order, org) ||
@@ -482,14 +490,20 @@ function receiptEvidence(org, [order, line, , , , fulfilment, ...extra]) {
     !inSequence(order.receiptConfirmedAt, order.completedAt)
   )
     return [null, null];
-  return [
-    rowDigest([fulfilment, order.receiptConfirmedAt, order.receiptConfirmedBy]),
-    rowDigest([org, order.supplierOrganizationId, order.id, line.productId, line.quantity]),
-  ];
+  const purchase = rowDigest([
+    org,
+    order.supplierOrganizationId,
+    order.id,
+    line.productId,
+    line.quantity,
+  ]);
+  if (deliveries && !inSequence(deliveries.get(purchase), order.receiptConfirmedAt))
+    return [null, null];
+  return [rowDigest([fulfilment, order.receiptConfirmedAt, order.receiptConfirmedBy]), purchase];
 }
 
-/** @param {string} org @param {unknown[]} tables @returns {(string | null)[]} */
-function inventoryEvidence(org, [item, reservation, shipment, ...extra]) {
+/** @param {string} org @param {unknown[]} tables @param {Deliveries} [deliveries] @returns {(string | null)[]} */
+function inventoryEvidence(org, [item, reservation, shipment, ...extra], deliveries) {
   if (
     !tenantRow(item, org) ||
     !tenantRow(reservation, org) ||
@@ -519,17 +533,15 @@ function inventoryEvidence(org, [item, reservation, shipment, ...extra]) {
     !inSequence(shipment.dispatchedAt, shipment.deliveredAt)
   )
     return [...stock, null, null];
-  return [
-    ...stock,
-    rowDigest(shipment),
-    rowDigest([
-      shipment.consigneeOrganizationId,
-      org,
-      reservation.orderReference,
-      item.productId,
-      reservation.quantity,
-    ]),
-  ];
+  const purchase = rowDigest([
+    shipment.consigneeOrganizationId,
+    org,
+    reservation.orderReference,
+    item.productId,
+    reservation.quantity,
+  ]);
+  deliveries?.set(purchase, shipment.deliveredAt);
+  return [...stock, rowDigest(shipment), purchase];
 }
 
 // Derive the common digest from each owner's restored records independently.
@@ -662,16 +674,25 @@ export function paymentFingerprints(organizationId, [intent, task, resolution]) 
  * @param {string} database
  * @param {FixtureTable[][]} records
  * @param {EvidenceOptions} options
+ * @param {Deliveries} [deliveries]
  * @returns {(string | null)[][]}
  */
-function fingerprints(database, records, { purchaseRewards, returnRefunds, purchaseFulfilment }) {
+function fingerprints(
+  database,
+  records,
+  { purchaseRewards, returnRefunds, purchaseFulfilment },
+  deliveries,
+) {
   return records.map((tables, index) => {
     const organizationId = TENANTS[index];
     if (database === INVENTORY)
-      return [organizationId, ...inventoryEvidence(organizationId, tables)];
+      return [organizationId, ...inventoryEvidence(organizationId, tables, deliveries)];
     if (database === MARKETPLACE) {
       const evidence = purchaseFulfilment
-        ? [...tables.slice(0, 5).map(rowDigest), ...receiptEvidence(organizationId, tables)]
+        ? [
+            ...tables.slice(0, 5).map(rowDigest),
+            ...receiptEvidence(organizationId, tables, deliveries),
+          ]
         : tables.map(rowDigest);
       return [organizationId, ...evidence, returnReferences(organizationId, tables)];
     }
@@ -770,7 +791,11 @@ export async function offlineRecovery(root, profile, revision) {
     if (input === MARKERS_SQL) return JSON.stringify([database, rows]);
     const check = checks.get(database);
     if (check && input === check.sql) {
-      const evidence = Array.isArray(records) ? fingerprints(database, records, check) : null;
+      const observed = readbackDeliveries.getStore();
+      if (!observed) throw new Error();
+      const evidence = Array.isArray(records)
+        ? fingerprints(database, records, check, observed)
+        : null;
       return JSON.stringify([database, evidence]);
     }
     throw new Error();
@@ -795,12 +820,18 @@ export async function offlineRecovery(root, profile, revision) {
       // an overlay to a destination that may already contain restored rows.
       if (attempted) throw new Error('Offline restore already attempted.');
       attempted = true;
-      const restored = await restoreProvinceFixtures(bundle, drill, plan);
+      const restored = await readbackDeliveries.run(
+        new Map(),
+        restoreProvinceFixtures,
+        bundle,
+        drill,
+        plan,
+      );
       await checkArchives();
       return {
         ...restored,
         async recheck(scope) {
-          await restored.recheck(scope);
+          await readbackDeliveries.run(new Map(), restored.recheck, scope);
           await checkArchives();
         },
       };

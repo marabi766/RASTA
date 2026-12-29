@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
@@ -1375,6 +1375,137 @@ function checkBackupChange(field, planned) {
 for (const field of BACKUP_FIELDS) {
   checkBackupChange(field, false);
   checkBackupChange(field, true);
+}
+
+// The public CLI profile omits inventory. Select a stocked previous build in
+// this test only, and optionally vary one shipment before any pins are made.
+/** @param {import('node:test').TestContext} t @param {boolean} [lateDelivery] */
+async function stockedRollback(t, lateDelivery = false) {
+  const root = mkdtempSync(join(import.meta.dirname, '.province-offline-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const modules = [...PREVIOUS, 'inventory'];
+  const fixture = new URL('./province-rollback-drill.mjs?stocked', import.meta.url);
+  const delayed = new URL('./province-offline-recovery.mjs?late-delivery', import.meta.url);
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url === delayed.href) {
+        const source = readFileSync(delayed, 'utf8').replace(
+          "deliveredAt: '2026-11-30T11:00:00.000Z'",
+          "deliveredAt: buyer === 0 ? '2026-11-30T12:00:00.001Z' : '2026-11-30T11:00:00.000Z'",
+        );
+        return { format: 'module', shortCircuit: true, source };
+      }
+      if (url !== fixture.href) return next(url, context);
+      const source = readFileSync(fixture, 'utf8').replace(
+        "const PREVIOUS = ['parts', 'procurement', 'rfq'];",
+        'const PREVIOUS = ' + JSON.stringify(modules) + ';',
+      );
+      return { format: 'module', shortCircuit: true, source };
+    },
+  });
+  try {
+    /** @type {typeof rollbackProvinceDrill} */
+    const rollback = (await import(fixture.href)).rollbackProvinceDrill;
+    /** @type {typeof offlineRecovery} */
+    const recovery = lateDelivery ? (await import(delayed.href)).offlineRecovery : offlineRecovery;
+    const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+    const adapter = await recovery(root, profile, checkoutRevision());
+    const marketplace = join(root, 'restored', 'rasta_marketplace', 'rows.json');
+    const inventory = join(root, 'restored', 'rasta_inventory', 'rows.json');
+    return { rollback, adapter, marketplace, inventory };
+  } finally {
+    hooks.deregister();
+  }
+}
+
+test('guided rollback rejects a pinned delivery after receipt before any launch', async (t) => {
+  const { rollback, adapter, marketplace, inventory } = await stockedRollback(t, true);
+  const runs = watchGateway(t);
+  let selections = 0;
+  await assert.rejects(
+    rollback(
+      () => {
+        selections++;
+      },
+      'planned-rollback',
+      {
+        ...adapter,
+        unhealthyRestoredRoute: true,
+        async confirmHealthRecheck() {
+          return true;
+        },
+      },
+    ),
+    { message: 'Province rollback drill failed during restore.' },
+  );
+  const order = JSON.parse(readFileSync(marketplace, 'utf8')).records[0][0];
+  const shipment = JSON.parse(readFileSync(inventory, 'utf8')).records[1][2];
+  assert.equal(shipment.orderReference, order.id);
+  assert.equal(shipment.consigneeOrganizationId, order.organizationId);
+  assert.equal(Date.parse(shipment.deliveredAt) - Date.parse(order.receiptConfirmedAt), 1);
+  assert.equal(selections, 0);
+  assert.deepEqual(runs, []);
+});
+
+for (const early of [false, true]) {
+  const timing = early ? 'before' : 'after';
+  test('guided rollback checks buyer receipt ' + timing + ' inventory delivery', async (t) => {
+    const { rollback, adapter, marketplace, inventory } = await stockedRollback(t);
+    const runs = watchGateway(t);
+    let selections = 0;
+    let beforeProbe = '';
+    const result = rollback(
+      () => {
+        selections++;
+      },
+      'planned-rollback',
+      {
+        ...adapter,
+        unhealthyRestoredRoute: true,
+        async confirmHealthRecheck(route) {
+          assert.equal(route, ENABLED.at(-1));
+          const purchases = JSON.parse(readFileSync(marketplace, 'utf8'));
+          const order = purchases.records[0][0];
+          const shipment = JSON.parse(readFileSync(inventory, 'utf8')).records[1][2];
+          assert.equal(shipment.orderReference, order.id);
+          assert.equal(shipment.consigneeOrganizationId, order.organizationId);
+          const delivered = Date.parse(shipment.deliveredAt);
+          if (early) {
+            order.receiptConfirmedAt = new Date(delivered - 1).toISOString();
+            writeFileSync(marketplace, JSON.stringify(purchases));
+          }
+          const confirmed = Date.parse(order.receiptConfirmedAt);
+          assert.ok(Date.parse(shipment.dispatchedAt) <= delivered);
+          assert.ok(
+            Date.parse(order.fulfilledAt) <= confirmed &&
+              confirmed <= Date.parse(order.completedAt),
+          );
+          assert.equal(confirmed < delivered, early);
+          beforeProbe = JSON.stringify(purchases);
+          return true;
+        },
+      },
+    );
+    const steps = ['previous', 'candidate', 'previous --check', 'previous'];
+    if (early) {
+      await assert.rejects(result, {
+        stopped: true,
+        message: 'Province rollback drill failed during health recheck.',
+        action: EXPECTED_ACTION['health recheck'],
+      });
+    } else {
+      const report = await result;
+      assert.deepEqual(report.healthRecheck, { route: ENABLED.at(-1), status: 200 });
+      assert.ok(report.recovery?.databases.includes('rasta_inventory'));
+      steps.push('previous --check', 'previous');
+    }
+    assert.equal(selections, 3);
+    assert.equal(readFileSync(marketplace, 'utf8'), beforeProbe);
+    assert.deepEqual(
+      runs.map(({ step }) => step),
+      steps,
+    );
+  });
 }
 
 for (const field of /** @type {const} */ ([
