@@ -15,23 +15,80 @@ import {
   type ReservationResult,
 } from './reservation-form-state';
 
-type PanelState = { result: ReservationResult; retry?: FormData; lastId?: string } | null;
+type Confirmed = Extract<ReservationResult, { kind: 'CONFIRMED' }>;
+type Unconfirmed = Extract<ReservationResult, { kind: 'UNCONFIRMED' }>;
+type Pending = {
+  result: Unconfirmed;
+  retry: FormData;
+  target?: Pick<Confirmed, 'id' | 'stockItemId' | 'quantity'> & {
+    expected: 'CONSUMED' | 'RELEASED';
+  };
+};
+type PanelState =
+  | Pending
+  | {
+      result: Exclude<ReservationResult, Unconfirmed>;
+      retry?: never;
+      lastId?: string;
+      reconciled?: boolean;
+    }
+  | null;
 const MS_PER_SECOND = 1000;
+
+// A read has its own warehouse signature. Never replace the saved write with
+// the lookup or with fresh command tokens returned for a still-active hold.
+async function reconcile(pending: Pending, csrfToken: string, lookup: string): Promise<PanelState> {
+  const { target } = pending;
+  if (!target) return pending;
+  const form = new FormData();
+  form.set(CSRF_FIELD, csrfToken);
+  form.set(RESERVATION_ACTION_FIELD, 'lookup');
+  form.set(REPLAY_FIELD, lookup);
+  form.set(RESERVATION_ID_FIELD, target.id);
+  const row = await submitStockReservation(form).catch(() => null);
+  if (
+    row?.kind !== 'CONFIRMED' ||
+    row.id !== target.id ||
+    row.stockItemId !== target.stockItemId ||
+    row.quantity !== target.quantity ||
+    row.status !== target.expected
+  )
+    return pending;
+  return { result: row, lastId: row.id, reconciled: true };
+}
 
 // Keep exactly the same signed submission and inputs across transport failures.
 // A later refusal cannot establish what happened to the first write.
-async function send(previous: PanelState, form: FormData): Promise<PanelState> {
-  const packet = previous?.retry ?? form;
+async function send(
+  csrfToken: string,
+  lookup: string,
+  previous: PanelState,
+  request: FormData | 'check' | 'retry',
+): Promise<PanelState> {
+  if (request === 'check')
+    return previous?.retry ? reconcile(previous, csrfToken, lookup) : previous;
+  if (previous?.retry && request !== 'retry') return previous;
+  const packet = request === 'retry' ? previous?.retry : request;
+  if (!packet) return previous;
+  const action = packet.get(RESERVATION_ACTION_FIELD);
+  let target = previous?.retry ? previous.target : undefined;
+  if (!previous?.retry && (action === 'issue' || action === 'release')) {
+    const row = previous?.result;
+    if (row?.kind !== 'CONFIRMED' || row.ends?.[action] !== packet.get(REPLAY_FIELD))
+      return previous;
+    const { id, stockItemId, quantity } = row;
+    target = { id, stockItemId, quantity, expected: action === 'issue' ? 'CONSUMED' : 'RELEASED' };
+  }
   const result = await submitStockReservation(packet).catch((): ReservationResult =>
-    packet.get(RESERVATION_ACTION_FIELD) === 'lookup'
+    action === 'lookup'
       ? { kind: 'REFUSED', message: 'بررسی رزرو ممکن نشد. دوباره تلاش کنید.' }
       : { kind: 'UNCONFIRMED' },
   );
   if (result.kind === 'CONFIRMED') return { result, lastId: result.id };
-  const lastId = packet.get(RESERVATION_ACTION_FIELD) === 'reserve' ? undefined : previous?.lastId;
-  if (result.kind === 'UNCONFIRMED') return { result, retry: packet, lastId };
-  if (previous?.retry) return { result: { kind: 'UNCONFIRMED' }, retry: packet, lastId };
-  return { result, lastId };
+  if (result.kind === 'UNCONFIRMED')
+    return reconcile({ result, retry: packet, target }, csrfToken, lookup);
+  if (previous?.retry) return previous;
+  return { result, lastId: action === 'reserve' ? undefined : previous?.lastId };
 }
 
 const STATUS = {
@@ -44,11 +101,13 @@ const STATUS = {
 };
 
 function Retry({
-  result,
+  state: { result, target },
+  submit,
 }: {
-  result: Extract<ReservationResult, { kind: 'UNCONFIRMED' }>;
+  state: Pending;
+  submit: (request: 'check' | 'retry') => void;
 }): ReactElement {
-  const [elapsed, setElapsed] = useState<ReservationResult | null>(null);
+  const [elapsed, setElapsed] = useState<Unconfirmed | null>(null);
   useEffect(() => {
     if (!result.retryAfterSeconds) return;
     const timer = setTimeout(() => setElapsed(result), result.retryAfterSeconds * MS_PER_SECOND);
@@ -56,15 +115,36 @@ function Retry({
   }, [result]);
   const waiting = Boolean(result.retryAfterSeconds && elapsed !== result);
   return (
-    <>
+    <div className="flex flex-col items-start gap-3">
+      {target ? (
+        <p className="wrap-anywhere">
+          شناسهٔ رزرو <Identifier>{target.id}</Identifier>
+        </p>
+      ) : null}
       <Alert tone="warning">
         نتیجهٔ درخواست هنوز مشخص نیست. درخواست تازه نفرستید. تا روشن شدن نتیجه، این صفحه را باز نگه
         دارید.
+        {target
+          ? ' بررسی وضعیت تغییری در رزرو نمی‌دهد. با پیگیری، همان درخواست قبلی دوباره فرستاده می‌شود.'
+          : null}
       </Alert>
-      <Button type="submit" disabled={waiting}>
-        {waiting ? 'در حال پردازش…' : 'پیگیری همان درخواست'}
-      </Button>
-    </>
+      {target ? (
+        <form action={() => submit('check')}>
+          <Button type="submit" tone="secondary">
+            بررسی وضعیت رزرو
+          </Button>
+        </form>
+      ) : null}
+      <form
+        action={() => {
+          if (!waiting) submit('retry');
+        }}
+      >
+        <Button type="submit" disabled={waiting}>
+          {waiting ? 'در حال پردازش…' : 'پیگیری همان درخواست'}
+        </Button>
+      </form>
+    </div>
   );
 }
 
@@ -75,7 +155,7 @@ export function ReservationPanel({
   csrfToken: string;
   forms: ReservationForms;
 }): ReactElement {
-  const [state, submit, pending] = useActionState(send, null);
+  const [state, submit, pending] = useActionState(send.bind(null, csrfToken, forms.lookup), null);
   const result = state?.result;
   const csrf = <input type="hidden" name={CSRF_FIELD} value={csrfToken} />;
   const row = result?.kind === 'CONFIRMED' ? result : null;
@@ -89,15 +169,8 @@ export function ReservationPanel({
       <legend className="px-1 text-base font-medium">رزرو موجودی انبار</legend>
       {pending ? <p role="status">در حال بررسی درخواست…</p> : null}
       {result?.kind === 'REFUSED' ? <Alert tone="danger">{result.message}</Alert> : null}
-      {result?.kind === 'UNCONFIRMED' ? (
-        <form action={submit} className="flex flex-col items-start gap-3">
-          {state?.lastId ? (
-            <p className="wrap-anywhere">
-              شناسهٔ رزرو <Identifier>{state.lastId}</Identifier>
-            </p>
-          ) : null}
-          <Retry result={result} />
-        </form>
+      {state?.retry ? (
+        <Retry state={state} submit={submit} />
       ) : (
         <>
           {row ? (
@@ -111,6 +184,9 @@ export function ReservationPanel({
                   ? 'مهلت یا مجوز تغییر این رزرو معتبر نیست.'
                   : STATUS[row.status]}
               </p>
+              {state?.reconciled ? (
+                <p>وضعیت رزرو از انبار خوانده شد. برای دیدن موجودی به‌روز، صفحه را تازه کنید.</p>
+              ) : null}
               {row.ends ? (
                 <div className="flex flex-wrap gap-2">
                   {(['issue', 'release'] as const).map((action) => (
