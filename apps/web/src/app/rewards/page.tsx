@@ -1602,6 +1602,7 @@ export default async function RewardsPage({
         csrf={session.csrfToken}
         submission={detailSubmission}
         purchaseReturn={purchaseReturn ?? signPurchaseReturn(session, backHref)}
+        statements={purchaseStatementsEnabled(session)}
       >
         {rule && (
           <p className="mb-2 text-sm text-content-muted">

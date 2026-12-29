@@ -253,6 +253,8 @@ export function PurchaseLookup({
 
   async function readStatement(form: FormData, intent: PurchaseLookupIntent): Promise<void> {
     if (busy) return;
+    // Only the redirecting lookup accepts a history return. Keep it on the live form.
+    form.delete('purchaseReturn');
     const prior = statement?.intent === intent ? statement : null;
     const previous = prior?.result.kind === 'found' ? prior.result : (prior?.previous ?? null);
     const request: Statement = { intent, result: { kind: 'loading' }, previous };
@@ -293,7 +295,7 @@ export function PurchaseLookup({
           aria-labelledby="order-label"
           aria-describedby="order-hint"
           className={`${controlClassName} col-span-full`}
-          readOnly={busy}
+          readOnly={pending}
           onChange={() => {
             setStatement(null);
             setEdited(true);
@@ -329,11 +331,13 @@ export function PurchaseDetailLookup({
   csrf,
   submission,
   purchaseReturn,
+  statements,
   children,
 }: {
   csrf: string;
   submission: string;
   purchaseReturn: string;
+  statements: boolean;
   children: ReactNode;
 }): React.JSX.Element {
   const [edited, setEdited] = useState(false);
@@ -352,7 +356,7 @@ export function PurchaseDetailLookup({
         <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
         <input type="hidden" name="purchaseReturn" value={purchaseReturn} />
         <p className="font-bold">بررسی خرید دیگر</p>
-        <PurchaseLookup statements={false} />
+        <PurchaseLookup statements={statements} />
       </form>
       {!edited && children}
     </>
