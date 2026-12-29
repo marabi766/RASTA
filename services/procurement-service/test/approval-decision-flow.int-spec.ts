@@ -3,8 +3,7 @@ import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { VersioningType, type INestApplication } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { VersioningType, type INestApplication, type InjectionToken } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import {
@@ -14,21 +13,18 @@ import {
   quotationSubmittedPayloadSchema,
 } from '@rasta/contracts';
 import {
-  AllExceptionsFilter,
   AUTH_OPTIONS,
-  AuthGuard,
   type AuthGuardOptions,
   EXCEPTION_FILTER_LOGGER,
-  RequestContextMiddleware,
-  RolesGuard,
   TokenVerifier,
   runWithContext,
 } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import { ProcurementAccess } from '../src/access/access';
 import { AppModule } from '../src/app.module';
-import type { ProcurementEnv } from '../src/config/env';
+import { SERVICE_NAME, type ProcurementEnv } from '../src/config/env';
 import { aggregationViewSchema, demandViewSchema } from '../src/demand/dto';
 import { demandAggregatedPayload, demandIdsDigest } from '../src/events/events';
 import { PolicyHierarchy } from '../src/policy/policy-hierarchy.client';
@@ -44,25 +40,19 @@ import {
   APPROVAL_DECISION_TARGET,
   type ResolveApprovalDecisionTarget,
 } from '../src/purchase-order/approval-decision.controller';
-import { approvalDecisionProviders } from '../src/purchase-order/approval-decision.providers';
 import {
   APPROVAL_OBSERVATIONS,
   type ApprovalObservationRepository,
 } from '../src/purchase-order/approval-observation';
 import { approvalDetailSchema, type ApprovalDetail } from '../src/purchase-order/approver-inbox';
-import {
-  ApproverInboxReadController,
-  ApprovalObservationController,
-} from '../src/purchase-order/approver-inbox.controller';
-import { approverInboxProvider } from '../src/purchase-order/approver-inbox.providers';
-import { BuyerApprovalStatusController } from '../src/purchase-order/approval-status.controller';
-import { approvalStatusProvider } from '../src/purchase-order/approval-status.providers';
-import { buyerApprovalProvider } from '../src/purchase-order/buyer-approval.providers';
+import { ApprovalObservationController } from '../src/purchase-order/approver-inbox.controller';
+import { IsolatedApprovalModule } from '../src/purchase-order/isolated-approval.module';
 import { PurchaseOrderController } from '../src/purchase-order/purchase-order.controller';
 import { rfqViewSchema } from '../src/rfq/dto';
 import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
+import { DatabaseClock } from '../src/shared/clock';
 import { ENV, SUPPLIER_STANDING } from '../src/tokens';
 import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
 import { idempotentRequest } from '../src/shared/idempotency';
@@ -132,47 +122,35 @@ async function signedUsers(issuer: string, audience: string) {
   };
 }
 
-async function isolated(
-  source: INestApplication,
-  signed?: { verifier: TokenVerifier; lostKey?: string },
-): Promise<INestApplication> {
-  const auth = source.get<AuthGuardOptions>(AUTH_OPTIONS);
+async function buildApprovalApp(
+  auth: AuthGuardOptions,
+  resolve: (token: InjectionToken) => unknown,
+): Promise<NestExpressApplication> {
   const module = await Test.createTestingModule({
-    controllers: [
-      BuyerApprovalStatusController,
-      PurchaseOrderController,
-      ApproverInboxReadController,
-      ApprovalObservationController,
-      ApprovalDecisionController,
-    ],
-    providers: [
-      AllExceptionsFilter,
-      ...buyerApprovalProvider.inject.map((provide) => ({
-        provide,
-        useValue: source.get<unknown>(provide),
-      })),
-      {
-        provide: AUTH_OPTIONS,
-        useValue: { ...auth, tokenVerifier: signed?.verifier ?? auth.tokenVerifier },
-      },
-      approvalStatusProvider,
-      buyerApprovalProvider,
-      approverInboxProvider,
-      ...approvalDecisionProviders,
-      { provide: APP_GUARD, useClass: AuthGuard },
-      { provide: APP_GUARD, useClass: RolesGuard },
-      {
-        provide: EXCEPTION_FILTER_LOGGER,
-        useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
-      },
+    imports: [
+      IsolatedApprovalModule.register((token) => {
+        if (token === AUTH_OPTIONS) return auth;
+        if (token === EXCEPTION_FILTER_LOGGER)
+          return { debug: jest.fn(), warn: jest.fn(), error: jest.fn() };
+        return resolve(token);
+      }),
     ],
   }).compile();
   const app = module.createNestApplication<NestExpressApplication>({ logger: false });
   useProcurementBodyParser(app);
   app.enableVersioning({ type: VersioningType.URI });
-  app.useGlobalFilters(module.get(AllExceptionsFilter));
-  const context = new RequestContextMiddleware();
-  app.use(context.use.bind(context));
+  return app;
+}
+
+async function isolated(
+  source: INestApplication,
+  signed?: { verifier: TokenVerifier; lostKey?: string },
+): Promise<INestApplication> {
+  const auth = source.get<AuthGuardOptions>(AUTH_OPTIONS);
+  const app = await buildApprovalApp(
+    { ...auth, tokenVerifier: signed?.verifier ?? auth.tokenVerifier },
+    (token) => source.get<unknown>(token),
+  );
   if (!signed || signed.lostKey !== undefined) dropFirstDecisionReply(app, signed?.lostKey);
   await app.init();
   return app;
@@ -325,15 +303,21 @@ function observation(id: string, authorityOrganizationId: string, issuer: string
   return { scope, caller };
 }
 
-it('isolated wiring resolves only the signed observation and keeps production commands closed', async () => {
-  for (const controller of [
-    PurchaseOrderController,
-    ApprovalObservationController,
-    ApprovalDecisionController,
-  ])
-    expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(controller);
+function isolatedCommandPaths(rfqId: string, approvalId: string): string[] {
+  const buyer = '/v1/rfqs/' + rfqId + '/purchase-order';
+  const review = '/v1/purchase-order-approvals/' + approvalId;
+  return [
+    buyer,
+    buyer + '/receipt',
+    review + '/observation',
+    review + '/decision',
+    review + '/decision/receipt',
+  ];
+}
+
+function observedStep(issuer: string) {
   const authority = newOrganizationId();
-  const { scope, caller } = observation('POA_' + ulid(), authority, 'issuer');
+  const { scope, caller } = observation('POA_' + ulid(), authority, issuer);
   const organizationId = newOrganizationId();
   const rfqId = 'RFQ_' + ulid();
   const terms = {
@@ -362,19 +346,51 @@ it('isolated wiring resolves only the signed observation and keeps production co
     actor: scope.actor,
     roles: scope.roles,
   };
+  return { scope, caller, row, authority, organizationId, rfqId };
+}
+
+it('isolated wiring resolves only the signed observation and keeps production commands closed', async () => {
+  expect(Reflect.getMetadata('imports', AppModule) ?? []).not.toContain(IsolatedApprovalModule);
+  for (const controller of [
+    PurchaseOrderController,
+    ApprovalObservationController,
+    ApprovalDecisionController,
+  ])
+    expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(controller);
+  const { scope, caller, row, authority, organizationId, rfqId } = observedStep('issuer');
   const query = jest.fn().mockResolvedValue([row]);
-  const module = await Test.createTestingModule({
-    controllers: [ApprovalDecisionController],
-    providers: [
-      ...approvalDecisionProviders,
-      ...buyerApprovalProvider.inject.map((provide) => ({
-        provide,
-        useValue: provide === PrismaService ? { client: { $queryRaw: query } } : {},
-      })),
-    ],
-  }).compile();
+  const users = await signedUsers('http://apitest.invalid/realms/rasta', 'rasta-api');
+  let app: INestApplication | undefined;
   try {
-    const resolve = module.get<ResolveApprovalDecisionTarget>(APPROVAL_DECISION_TARGET);
+    app = await buildApprovalApp(
+      { serviceName: SERVICE_NAME, tokenVerifier: users.verifier },
+      (token) => (token === PrismaService ? { client: { $queryRaw: query } } : {}),
+    );
+    await app.init();
+    const http = request(app.getHttpServer());
+    const review = '/v1/purchase-order-approvals/' + scope.id;
+    for (const path of isolatedCommandPaths(rfqId, scope.id)) {
+      const refused = await http.post(path).send({}).expect(401);
+      expect(refused.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+    }
+    const bearer = 'Bearer ' + users.token(authority, scope.actor.userId, reviewerRole);
+    const foreign = await http
+      .post(review + '/decision')
+      .set('authorization', bearer)
+      .set('x-organization-id', organizationId)
+      .send({})
+      .expect(403);
+    expect(foreign.body).toMatchObject({ code: 'TENANT_MISMATCH' });
+    // No RFQ-enabled profile was supplied. Even a verified reviewer must be denied.
+    const disabled = await http
+      .post(review + '/decision')
+      .set('authorization', bearer)
+      .send({})
+      .expect(403);
+    expect(disabled.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(query).not.toHaveBeenCalled();
+
+    const resolve = app.get<ResolveApprovalDecisionTarget>(APPROVAL_DECISION_TARGET);
     await expect(runWithContext(caller, () => resolve(scope))).resolves.toStrictEqual({
       id: scope.id,
       organizationId,
@@ -386,7 +402,66 @@ it('isolated wiring resolves only the signed observation and keeps production co
     ).resolves.toBeNull();
     expect(query).toHaveBeenCalledTimes(1);
   } finally {
-    await module.close();
+    await app?.close();
+    await users.close();
+  }
+});
+
+it('isolated wiring audits a revoked signed reviewer without recording a decision or issuing a PO', async () => {
+  const issuer = 'http://apitest.invalid/realms/rasta';
+  const { scope, row, authority, organizationId, rfqId } = observedStep(issuer);
+  const { userId } = scope.actor;
+  const env = {
+    SERVICE_VERSION: '1.0.0',
+    RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
+  } as ProcurementEnv;
+  const read = jest.fn().mockResolvedValue({ memberships: [] });
+  const query = jest.fn().mockResolvedValue([{ ...row, actor: { ...row.actor, subject: userId } }]);
+  // Only the signed observation read and the authority's refusal outbox are available.
+  const audits: ApprovalEvents = [];
+  const auditTx = {
+    $queryRawUnsafe: async () => [{ allocated: 1n }],
+    outboxMessage: {
+      create: async ({ data }: { data: ApprovalEvents[number] }) => {
+        audits.push(data);
+      },
+    },
+  };
+  const prisma = {
+    client: { $queryRaw: query },
+    transaction: (work: (tx: typeof auditTx) => Promise<void>) => work(auditTx),
+  };
+  const infrastructure = new Map<InjectionToken, unknown>([
+    [ENV, env],
+    [PrismaService, prisma],
+    [DatabaseClock, { now: async () => new Date('2031-02-02T12:00:00Z') }],
+    [ProcurementAccess, new ProcurementAccess(env)],
+    [OpeningMemberships, { read }],
+  ]);
+  const users = await signedUsers(issuer, 'rasta-api');
+  let app: INestApplication | undefined;
+  try {
+    app = await buildApprovalApp(
+      { serviceName: SERVICE_NAME, tokenVerifier: users.verifier },
+      (token) => infrastructure.get(token) ?? {},
+    );
+    await app.init();
+    const deps = app.get<ApprovalDependencies>(APPROVAL_DEPENDENCIES);
+    const record = jest.spyOn(deps, 'record');
+    const issue = jest.spyOn(deps, 'issue');
+    const reviewer = signedReviewer({ app }, users.token, issuer, scope.id);
+    const denied = await reviewer(authority, userId, 1, scope.key, grant).decide().expect(404);
+    expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(userId);
+    expect(record).not.toHaveBeenCalled();
+    expect(issue).not.toHaveBeenCalled();
+    expectDenials(audits, authority, scope.id, userId, ['NOT_FOUND']);
+    expectNotDisclosed([audits, denied.body], [organizationId, rfqId, scope.key, unitPriceMinor]);
+  } finally {
+    jest.restoreAllMocks();
+    await app?.close();
+    await users.close();
   }
 });
 
@@ -425,7 +500,7 @@ async function checkOrder(
   organizationId: string,
   rfqId: string,
   approvalId: string,
-  issued: boolean,
+  terms: ApprovalDetail['terms'] | null,
   amountMinor: string,
 ): Promise<{ rows: { id: string; issuedAt: Date }[]; events: unknown[] }> {
   const rows = await db.$queryRaw<
@@ -452,10 +527,18 @@ async function checkOrder(
     where: { organizationId, eventName: 'PURCHASE_ORDER_ISSUED' },
     select: { payload: true, partitionKey: true },
   });
+  const issued = terms !== null;
   expect(rows).toHaveLength(Number(issued));
   expect(events).toHaveLength(Number(issued));
   if (issued) {
     const po = rows[0]!;
+    expect(po).toMatchObject({
+      quotationId: terms.quotationId,
+      supplierOrganizationId: terms.supplierOrganizationId,
+      quantity: terms.quantity,
+      price: terms.unitPriceMinor,
+      amount: terms.amountMinor,
+    });
     expect(po).toMatchObject({
       approvalId,
       status: 'ISSUED',
@@ -1046,6 +1129,9 @@ async function groupedRound(
     const detail = await approve.readDetail();
     const { terms } = detail;
     expectGroupedTerms(terms, evaluated);
+    const deps = app.get<ApprovalDependencies>(APPROVAL_DEPENDENCIES);
+    const record = jest.spyOn(deps, 'record');
+    const issue = jest.spyOn(deps, 'issue');
 
     const requested = await approvalEvents(db, organizationId);
     expect(requested).toHaveLength(1);
@@ -1166,9 +1252,11 @@ async function groupedRound(
       expectNotDisclosed(refusal(denied, 'decision'), [...privateValues, authority, userId]);
       expectNotDisclosed(refusals, privateValues);
     }
+    expect(record).not.toHaveBeenCalled();
+    expect(issue).not.toHaveBeenCalled();
     await checkHistory('PENDING', 1);
     expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual([]);
-    await checkOrder(db, organizationId, id, approvalId, false, amountMinor);
+    await checkOrder(db, organizationId, id, approvalId, null, amountMinor);
     expect(await approvalEvents(db, organizationId)).toStrictEqual(requested);
     expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
       ...group?.rfqFields,
@@ -1185,15 +1273,11 @@ async function groupedRound(
     }
 
     const snapshot = async () => {
-      const stored = await checkOrder(db, organizationId, id, approvalId, true, amountMinor);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(issue).toHaveBeenCalledTimes(1);
+      expect(issue.mock.calls[0]![0]).toBe(record.mock.calls[0]![0]);
+      const stored = await checkOrder(db, organizationId, id, approvalId, terms, amountMinor);
       const order = stored.rows[0]!;
-      expect(order).toMatchObject({
-        quotationId: terms.quotationId,
-        supplierOrganizationId: terms.supplierOrganizationId,
-        quantity: terms.quantity,
-        price: terms.unitPriceMinor,
-        amount: terms.amountMinor,
-      });
       await checkHistory('APPROVED', null, order);
       const actions = await checkDecisions(db, organizationId, id, approvalId, [approve]);
       expect(
@@ -1347,7 +1431,9 @@ async function signedRound(
       .get(path)
       .expect('Cache-Control', 'private, no-store')
       .expect(200);
-    await production.post(path + '/observation', {}).expect(404);
+    for (const command of isolatedCommandPaths(id, approvalId)) {
+      await production.post(command, {}).expect(404);
+    }
     const changedReason = 'دلیل متفاوت';
     const reviewer = signedReviewer(http, token, issuer, approvalId);
     const first = reviewer(authorities[0], 'USR_FIRST', 1, key(), grant);
@@ -1362,14 +1448,14 @@ async function signedRound(
     expect(pending.body).toStrictEqual({ approvalId, currentStepOrder: 1, terms });
     expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
     if (competitive) expectGroupedTerms(terms, competitive);
-    const checkState = async (status: 'PENDING' | typeof outcome): Promise<ApprovalEvents> => {
+    const checkState = async (status: 'PENDING' | typeof outcome) => {
       const cursor = status === 'PENDING' ? 2 : null;
       const stored = await checkOrder(
         db,
         organizationId,
         id,
         approvalId,
-        status === 'APPROVED',
+        status === 'APPROVED' ? terms : null,
         amountMinor,
       );
       await checkHistory(status, cursor, stored.rows[0]);
@@ -1388,12 +1474,13 @@ async function signedRound(
       });
       await group?.checkUnchanged();
       const reviewers = status === 'PENDING' ? [first] : [first, final];
-      return checkDecisions(db, organizationId, id, approvalId, reviewers);
+      const actions = await checkDecisions(db, organizationId, id, approvalId, reviewers);
+      return { ...stored, actions };
     };
 
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     const intermediate = await checkState('PENDING');
-    expectRequested(intermediate[0]!, organizationId, id, approvalId);
+    expectRequested(intermediate.actions[0]!, organizationId, id, approvalId);
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     expect(await checkState('PENDING')).toStrictEqual(intermediate);
 
@@ -1401,15 +1488,18 @@ async function signedRound(
     await expect(final.decide()).rejects.toMatchObject({ code: 'ECONNRESET' });
     // The final decision must exist before any recovery request reaches the server.
     const committed = await checkState(outcome);
-    expect(committed.slice(0, 2)).toStrictEqual(intermediate);
-    expectNotDisclosed(committed, [
-      first.decisionKey,
-      lostKey,
-      reject.reason,
-      ...confidential,
-      ...(group?.privateValues ?? []),
-      amountMinor,
-    ]);
+    expect(committed.actions.slice(0, 2)).toStrictEqual(intermediate.actions);
+    expectNotDisclosed(
+      [committed.actions, committed.events],
+      [
+        first.decisionKey,
+        lostKey,
+        reject.reason,
+        ...confidential,
+        ...(group?.privateValues ?? []),
+        amountMinor,
+      ],
+    );
     const checkUnchanged = async (): Promise<void> => {
       expect(await checkState(outcome)).toStrictEqual(committed);
     };
@@ -1602,7 +1692,7 @@ it.each(['GRANT', 'REJECT'] as const)(
           organizationId,
           id,
           approvalId,
-          leading === 'GRANT',
+          leading === 'GRANT' ? terms : null,
           amountMinor,
         );
         await checkHistory(winner.receipt.decision, null, stored.rows[0]);
@@ -1803,7 +1893,7 @@ it('leaves no decision or order for suspended, unavailable, self or stale final 
       await db.$queryRaw`SELECT step_order FROM purchase_order_approval_decision
         WHERE organization_id=${organizationId} AND rfq_id=${id} AND approval_id=${approvalId}`,
     ).toHaveLength(0);
-    await checkOrder(db, organizationId, id, approvalId, false, amountMinor);
+    await checkOrder(db, organizationId, id, approvalId, null, amountMinor);
     expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
       status: 'EVALUATED',
       version: selection.expectedVersion,
