@@ -48,6 +48,14 @@ function lookupLabel(result: LookupState): string {
   }
 }
 
+function receiptLabel(result: LookupState): string {
+  if (result?.kind === 'loading' && result.byReceipt) return 'در حال بررسی رسید…';
+  if (result?.kind !== 'receipt') return 'بررسی رسید کسر امتیاز با شناسهٔ برگشت';
+  return result.result.kind === 'more'
+    ? 'ادامهٔ بررسی رسید کسر امتیاز'
+    : 'بررسی دوبارهٔ رسید کسر امتیاز';
+}
+
 export function AppliedReversal({
   reversal,
 }: {
@@ -379,11 +387,7 @@ export function PurchaseReversalLookup({
               if (form?.reportValidity()) void lookup(form, true);
             }}
           >
-            {result?.kind === 'receipt'
-              ? 'بررسی دوبارهٔ رسید کسر امتیاز'
-              : busy && result.byReceipt
-                ? 'در حال بررسی رسید…'
-                : 'بررسی رسید کسر امتیاز با شناسهٔ برگشت'}
+            {receiptLabel(result)}
           </Button>
         )}
         <Button type="reset" tone="quiet">

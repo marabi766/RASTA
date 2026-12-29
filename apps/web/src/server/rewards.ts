@@ -1478,7 +1478,9 @@ type PurchaseOutcomeRow =
 type PurchaseOutcomeResult = PurchaseOutcomeRow | PurchaseReadFailure;
 export type PurchaseLookupResult = PurchaseStatementResult | PurchaseOutcomeResult;
 export type PurchaseReceiptResult =
-  { kind: 'confirmed'; receiptRef: string; recheckRef: string } | HistoryReadFailure;
+  | { kind: 'confirmed'; receiptRef: string; recheckRef: string }
+  | { kind: 'more'; recheckRef: string }
+  | HistoryReadFailure;
 
 function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   const owner = rewardOwner(session);
@@ -1567,14 +1569,25 @@ const purchaseDetailTarget = z.strictObject({
 const purchaseDetailLinks = refundLinks('reward-personal-purchase-details', purchaseDetailTarget);
 const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
 const receiptByReversal = z.strictObject({ reversalId: reversalReference });
+const receiptPosition = z.strictObject({
+  cursor: purchaseOrderId,
+  orderId: purchaseOrderId.optional(),
+});
 const purchaseReceiptLinks = refundLinks(
   'reward-personal-purchase-compensation-receipt',
-  z.strictObject({
-    orderId: purchaseOrderId,
-    reversalId: reversalReference.optional(),
-    lineDigest: purchaseEvidenceRef,
-    receiptRef: purchaseEvidenceRef.optional(),
-  }),
+  z.union([
+    z.strictObject({
+      orderId: purchaseOrderId,
+      reversalId: reversalReference.optional(),
+      lineDigest: purchaseEvidenceRef,
+      receiptRef: purchaseEvidenceRef.optional(),
+    }),
+    receiptPosition.extend({
+      reversalId: reversalReference,
+      lineDigest: purchaseEvidenceRef,
+      receiptRef: purchaseEvidenceRef,
+    }),
+  ]),
 );
 
 const evaluationItem = z.union([
@@ -2301,7 +2314,7 @@ const receiptRead = {
   mapping: { paths: {}, fallback: 'دریافت رسید کسر امتیاز انجام نشد.' },
 } as const;
 const receiptPageSize = 100;
-const receiptPageLimit = 10;
+const receiptPagesPerRequest = 10;
 const receiptHistory = z.strictObject({
   source: z.literal('FIXTURE'),
   items: z
@@ -2315,11 +2328,15 @@ const receiptHistory = z.strictObject({
 async function findReceiptOrder(
   session: WebSession,
   expected: z.infer<typeof confirmedOutcome>,
-): Promise<{ orderId: string } | HistoryReadFailure> {
+  position?: z.infer<typeof receiptPosition>,
+): Promise<{ orderId: string } | z.infer<typeof receiptPosition> | HistoryReadFailure> {
   const seen = new Set<string>();
-  let match: string | undefined;
-  let cursor: string | undefined;
-  for (let page = 0; page < receiptPageLimit; page++) {
+  let match = position?.orderId;
+  let cursor = position?.cursor;
+  if (match) seen.add(match);
+  if (cursor) seen.add(cursor);
+  let remaining = receiptPagesPerRequest;
+  do {
     const reply = await writeThroughGateway(session, {
       ...receiptRead,
       path: '/v1/rewards/me/purchase/outcomes',
@@ -2329,6 +2346,7 @@ async function findReceiptOrder(
     if (personalReadDenied(reply)) return { kind: 'forbidden' };
     if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
     const { items, nextCursor } = reply.data;
+    if (cursor && !items.length) return { kind: 'unavailable' };
     for (const { orderId, outcome } of items) {
       if (seen.has(orderId)) return { kind: 'unavailable' };
       seen.add(orderId);
@@ -2339,8 +2357,9 @@ async function findReceiptOrder(
     if (!nextCursor) return match ? { orderId: match } : { kind: 'unavailable' };
     if (items.at(-1)?.orderId !== nextCursor) return { kind: 'unavailable' };
     cursor = nextCursor;
-  }
-  return { kind: 'unavailable' };
+  } while (--remaining > 0);
+  // Never publish an early match. Resume with only a sealed cursor and candidate.
+  return { cursor, orderId: match };
 }
 
 export async function readPurchaseReceipt(
@@ -2378,8 +2397,21 @@ export async function readPurchaseReceipt(
     return { kind: 'unavailable' };
 
   const expected = { ...receipt, eligible: true, grantCount: lines.length } as const;
-  const match = target ?? (await findReceiptOrder(session, expected));
+  const match =
+    target && !('cursor' in target) ? target : await findReceiptOrder(session, expected, target);
   if ('kind' in match) return match;
+  if ('cursor' in match) {
+    if (!reversalId) return { kind: 'invalid' };
+    return {
+      kind: 'more',
+      recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
+        ...match,
+        reversalId,
+        lineDigest,
+        receiptRef: receipt.receiptRef,
+      }),
+    };
+  }
   const { orderId } = match;
   if (reversalId) {
     // Re-read the order's lines even on a pinned recheck. Neither a receipt

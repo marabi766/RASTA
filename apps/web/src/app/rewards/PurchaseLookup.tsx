@@ -20,7 +20,11 @@ import {
   submitPurchaseReceipt,
   type PurchaseReceiptActionResult,
 } from './actions';
-import { PurchaseCompensationReceipt, ReceiptConfirmation } from './PurchaseGrantDetails';
+import {
+  PurchaseCompensationReceipt,
+  ReceiptConfirmation,
+  receiptSearchMessage,
+} from './PurchaseGrantDetails';
 
 const messages = {
   invalid: 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
@@ -64,7 +68,7 @@ export async function readReversalReceipt(
     unstable_rethrow(error);
     result = { kind: 'unavailable' };
   }
-  if (result.kind === 'confirmed') return { kind: 'receipt', result, handle: result.recheckRef };
+  if ('recheckRef' in result) return { kind: 'receipt', result, handle: result.recheckRef };
   // A transient failure must never downgrade a pinned recheck to a new search.
   const retry =
     result.kind === 'missing' ||
@@ -74,6 +78,7 @@ export async function readReversalReceipt(
 }
 
 const reversalReceiptMessages = {
+  more: receiptSearchMessage,
   missing: 'برای این برگشت در خریدهای شما رسید تأییدشده‌ای پیدا نشد. کمی بعد دوباره بررسی کنید.',
   unavailable: 'تطبیق رسید با سفارش و ریز پاداش‌ها ممکن نشد. دوباره تلاش کنید.',
   invalid: 'شناسهٔ کامل برگشت تسویه را بررسی کنید. اگر مهلت بررسی تمام شده، صفحه را تازه کنید.',
@@ -89,7 +94,7 @@ export function ReversalReceiptResult({ result }: ReversalReceipt): React.JSX.El
       </ReceiptConfirmation>
     );
   return (
-    <p role={result.kind === 'missing' ? 'status' : 'alert'}>
+    <p role={result.kind === 'missing' || result.kind === 'more' ? 'status' : 'alert'}>
       {result.kind === 'REFUSED'
         ? SESSION_REFUSAL_MESSAGES[result.reason]
         : reversalReceiptMessages[result.kind]}

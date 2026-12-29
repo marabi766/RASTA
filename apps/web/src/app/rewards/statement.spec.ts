@@ -666,6 +666,12 @@ describe('personal purchase compensation receipts', () => {
   const outcome = { ...evidence, eligible: true, grantCount: 2 };
   const history = { items: [{ orderId, outcome }] };
   const statement = { ...settled, lines: [firstLine, large] };
+  const pageSize = 100;
+  const windowSize = 10 * pageSize;
+  const otherOrders = Array.from({ length: windowSize + 1 }, (_, index) => ({
+    orderId: 'ORD_' + String(index).padStart(26, '0'),
+    outcome: { status: 'NO_ELIGIBLE_RULE', eligible: false, addedPoints: '0' },
+  }));
 
   async function openReceipt(): Promise<string> {
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement }));
@@ -699,10 +705,7 @@ describe('personal purchase compensation receipts', () => {
     const form = reversalForm();
     respond({ receipt: null });
     await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'missing' });
-    const items = Array.from({ length: 100 }, (_, index) => ({
-      orderId: 'ORD_' + String(index).padStart(26, '0'),
-      outcome: { status: 'NO_ELIGIBLE_RULE', eligible: false, addedPoints: '0' },
-    }));
+    const items = otherOrders.slice(0, pageSize);
     const cursor = items.at(-1)!.orderId;
     respond({ receipt });
     respond({ items, nextCursor: cursor });
@@ -766,6 +769,69 @@ describe('personal purchase compensation receipts', () => {
       lines,
       order,
     ]);
+  });
+
+  async function continueSearch(earlyMatch: boolean): Promise<string> {
+    respond({ receipt });
+    const orders = earlyMatch ? [...history.items, ...otherOrders.slice(1)] : otherOrders;
+    for (let start = 0; start < windowSize; start += pageSize) {
+      const items = orders.slice(start, start + pageSize);
+      respond({ items, nextCursor: items.at(-1)!.orderId });
+    }
+    const result = await submitPurchaseReceipt(reversalForm());
+    expect(result).toEqual({ kind: 'more', recheckRef: expect.any(String) });
+    if (result.kind !== 'more') throw new Error('Expected private continuation');
+    expect(gateway).toHaveBeenCalledTimes(1 + windowSize / pageSize);
+    for (const value of [receiptRef, orderId, reversalId, otherOrders[windowSize - 1]!.orderId])
+      expect(result.recheckRef).not.toContain(value);
+    return result.recheckRef;
+  }
+
+  it('resumes a long history at the sealed position for the same owner and settlement only', async () => {
+    const handle = await continueSearch(false);
+    const foreign = member('ORG-B');
+    jest.mocked(currentSession).mockResolvedValueOnce(foreign);
+    await expect(submitPurchaseReceipt(formFor(handle, foreign))).resolves.toEqual({
+      kind: 'invalid',
+    });
+    await expect(submitPurchaseReceipt(formFor(handle + 'x'))).resolves.toEqual({
+      kind: 'invalid',
+    });
+    expect(gateway).toHaveBeenCalledTimes(1 + windowSize / pageSize);
+    respond({ receipt: { ...receipt, receiptRef: foreignRef } });
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind: 'unavailable' });
+    [{ receipt }, history, { statement }, { outcome }].forEach(respond);
+    await expect(submitPurchaseReceipt(formFor(handle))).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
+    expect(gateway.mock.calls.slice(-4).map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { reversalId },
+      { limit: pageSize, cursor: otherOrders[windowSize - 1]!.orderId },
+      { orderId, includeLineRefs: true },
+      { orderId },
+    ]);
+  });
+
+  it('withholds an early candidate until a complete, unambiguous history and fresh checks', async () => {
+    const form = formFor(await continueSearch(true));
+    for (const items of [
+      [],
+      [otherOrders[windowSize - 1]],
+      history.items,
+      [{ orderId: otherOrders[windowSize]!.orderId, outcome }],
+    ]) {
+      respond({ receipt });
+      respond({ items });
+      await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'unavailable' });
+    }
+    [{ receipt }, { items: otherOrders.slice(windowSize) }, { statement }, { outcome }].forEach(
+      respond,
+    );
+    await expect(submitPurchaseReceipt(form)).resolves.toMatchObject({
+      kind: 'confirmed',
+      receiptRef,
+    });
   });
 
   it.each([

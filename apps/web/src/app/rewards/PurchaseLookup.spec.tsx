@@ -232,6 +232,32 @@ describe('compensation receipt for a reversed purchase', () => {
       expect(lookup).not.toHaveBeenCalled();
     });
 
+    it('continues a partial search privately and retries the same position after session unavailability', async () => {
+      const position = 'private-position';
+      readReceipt
+        .mockResolvedValueOnce({ kind: 'more', recheckRef: position })
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+        .mockResolvedValueOnce(confirmed);
+      inspectReversal();
+      const next = await screen.findByRole('button', { name: 'ادامهٔ بررسی رسید کسر امتیاز' });
+      expect(screen.getByRole('status')).toHaveTextContent('هنوز همهٔ خریدهای شما بررسی نشده‌اند');
+      expect(screen.queryByText(confirmed.receiptRef)).toBeNull();
+      expect(document.body.innerHTML).not.toContain(position);
+      fireEvent.click(next);
+      await screen.findByRole('alert');
+      fireEvent.click(screen.getByRole('button', { name: retryLabel }));
+      await screen.findByText(confirmed.receiptRef);
+      const resume = {
+        [CSRF_FIELD]: csrf,
+        [SUBMISSION_FIELD]: submission,
+        receiptHandle: position,
+      };
+      expect(readReceipt.mock.calls.slice(1).map(([form]) => Object.fromEntries(form))).toEqual([
+        resume,
+        resume,
+      ]);
+    });
+
     it.each(['edit', 'reset'])(
       'blocks duplicate reads and discards a late result after %s',
       async (change) => {

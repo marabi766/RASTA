@@ -46,8 +46,11 @@ type ReceiptView = {
   result?: PurchaseReceiptActionResult | { kind: 'loading' };
 };
 
+export const receiptSearchMessage =
+  'هنوز همهٔ خریدهای شما بررسی نشده‌اند. برای تطبیق رسید، بررسی را ادامه دهید.';
 const receiptMessages = {
   loading: 'در حال بررسی رسید کسر امتیاز…',
+  more: receiptSearchMessage,
   missing: 'برای این خرید رسید تأییدشده‌ای پیدا نشد. کمی بعد دوباره بررسی کنید.',
   unavailable: 'تطبیق رسید با ریز پاداش‌های این خرید ممکن نشد. دوباره تلاش کنید.',
   invalid: 'مهلت بررسی یا اعتبار درخواست پایان یافته است. ریز پاداش‌ها را دوباره بگیرید.',
@@ -105,7 +108,7 @@ export function PurchaseCompensationReceipt({
     }
     setView((current) =>
       current === request
-        ? { handle: response.kind === 'confirmed' ? response.recheckRef : handle, result: response }
+        ? { handle: 'recheckRef' in response ? response.recheckRef : handle, result: response }
         : current,
     );
   }
@@ -118,7 +121,9 @@ export function PurchaseCompensationReceipt({
           <p>جمع امتیازهای کسرشده و همهٔ ردیف‌های بالا با رسید این خرید تطبیق دارند.</p>
         </ReceiptConfirmation>
       ) : result ? (
-        <p role={loading || result.kind === 'missing' ? 'status' : 'alert'}>
+        <p
+          role={loading || result.kind === 'missing' || result.kind === 'more' ? 'status' : 'alert'}
+        >
           {result.kind === 'REFUSED'
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : receiptMessages[result.kind]}
