@@ -27,6 +27,7 @@ import {
   ledgerFingerprints,
   offlineRecovery,
   paymentFingerprints,
+  quotationReceiptDigest,
   returnJourney,
 } from './province-offline-recovery.mjs';
 import {
@@ -54,6 +55,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
         'quotation',
         'purchase_order',
         'purchase_order_line',
+        'quotation_receipt',
       ],
     ],
     [
@@ -81,11 +83,21 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       [...sql.matchAll(/jsonb_agg\(to_jsonb\(t\) ORDER BY t\.(\w+) COLLATE "C"\)/g)].map(
         (match) => match[1],
       ),
-      scoped.map(([, table]) => (table === 'purchase_order_line' ? 'purchase_order_id' : 'id')),
+      scoped
+        .filter(([, table]) => table !== 'quotation_receipt')
+        .map(([, table]) => (table === 'purchase_order_line' ? 'purchase_order_id' : 'id')),
     );
   }
   const procurement = TRANSACTION_CHECKS.get('rasta_procurement');
   assert.ok(procurement);
+  assert.doesNotMatch(
+    procurement.sql,
+    /\b(?:insert|update|delete|merge|truncate|alter|drop|call|decrypt|pgp_sym_decrypt|wrapped_content_key|nonce|ciphertext)\b/i,
+  );
+  assert.match(
+    procurement.sql,
+    /jsonb_agg\(to_jsonb\(t\.original\) ORDER BY t\.rfq_id COLLATE "C", t\.seq\)/,
+  );
   assert.match(
     procurement.sql,
     /q\.organization_id = t\.organization_id AND q\.id = t\.quotation_id AND q\.rfq_id = t\.rfq_id/,
@@ -197,6 +209,7 @@ const records = {
       quantity: i + 2,
       unitPriceMinor: (firstQuoteRial + BigInt(i)).toString(),
     },
+    { organizationId, rfqId: 'rfq-' + i, quotationId: 'quote-' + i, seq: 1, revision: 1 },
   ]),
   rasta_economic: tenants.map((organizationId, i) => [
     {
@@ -561,6 +574,7 @@ test('a stopped quotation route recovers from the same disposable restore after 
 /** @param {string} output */
 function assertNoPurchaseOrderDetails(output) {
   assert.doesNotMatch(output, /po-[01]|supplier-[01]|purchaseOrderId|unitPriceMinor|amountMinor/);
+  assert.doesNotMatch(output, /contentCommitment|ciphertextSha256|previousReceipt|eligibleAsOf/);
   for (const [i, [, ...hashes]] of transactions.rasta_procurement.entries()) {
     const price = firstQuoteRial + BigInt(i);
     assert.ok(!output.includes(price.toString()));
@@ -609,9 +623,14 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][2]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[0][5]), 'null'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][6]), 'null'),
+    raw.replace(JSON.stringify(transactions.rasta_procurement[0][7]), 'null'),
     raw.replace(
       JSON.stringify(transactions.rasta_procurement),
       JSON.stringify(transactions.rasta_procurement.map((row) => row.slice(0, 5))),
+    ),
+    raw.replace(
+      JSON.stringify(transactions.rasta_procurement),
+      JSON.stringify(transactions.rasta_procurement.map((row) => row.slice(0, 7))),
     ),
   ]) {
     await assert.rejects(
@@ -653,7 +672,7 @@ test('quotation evidence follows the procurement service selected by the profile
   }
 });
 
-/** @param {string} sql @param {'demand_request' | 'quotation' | 'payment_intent' | 'payment_reconciliation_task' | 'payment_reconciliation_resolution' | 'ledger_entry' | 'return_line'} table @returns {string} */
+/** @param {string} sql @param {'demand_request' | 'quotation' | 'quotation_receipt' | 'payment_intent' | 'payment_reconciliation_task' | 'payment_reconciliation_resolution' | 'ledger_entry' | 'return_line'} table @returns {string} */
 function fixtureAggregate(sql, table) {
   const column = sql
     .split(/,\s*(?=\(SELECT |refund\.records)|\n\) ORDER BY tenant /)
@@ -662,6 +681,19 @@ function fixtureAggregate(sql, table) {
   // SQLite MIN over EXISTS (0 or 1) is bool_and. Exercise the ledger digest
   // with SQLite JSON equivalents, keeping the large amounts inside SQL.
   const check = column.replaceAll('public.', '').replace('bool_and(', 'min(');
+  if (table === 'quotation_receipt') {
+    // Keep the windows, joins, byte framing and both hash computations.
+    // SQLite receives UTC ISO text and only needs the count of accepted rows.
+    return check
+      .replace('SELECT t AS original, t.*', 'SELECT t.*')
+      .replace(
+        `encode(sha256(convert_to(jsonb_agg(to_jsonb(t.original) ORDER BY t.rfq_id COLLATE "C", t.seq)::text, 'UTF8')), 'hex')`,
+        'count(*)',
+      )
+      .replaceAll(" AT TIME ZONE 'UTC'", '')
+      .replaceAll('t.revision::text', 'CAST(t.revision AS TEXT)')
+      .replaceAll(' ~ ', ' REGEXP ');
+  }
   if (table === 'ledger_entry') {
     return check
       .replace('encode(sha256(convert_to(', 'sha256(')
@@ -719,7 +751,10 @@ test('every unselected quotation needs its own tenant’s RFQ even without a pur
   const readback = db.prepare(`
     WITH tenants(tenant) AS (VALUES ($a), ($b)),
          rfq(organization_id, id) AS (VALUES ($a, 'awarded'), ($a, 'open-a'), ($b, 'open-b')),
-         quotation(organization_id, rfq_id) AS (VALUES ($a, 'awarded'), ($a, $link), ($b, 'open-b'))
+         bids(organization_id, rfq_id) AS (VALUES ($a, 'awarded'), ($a, $link), ($b, 'open-b')),
+         quotation AS (SELECT *, rfq_id AS id, 1 AS revision, 'time' AS received_at,
+           'hash' AS ciphertext_sha256, 'commitment' AS content_commitment FROM bids),
+         quotation_receipt AS (SELECT *, id AS quotation_id FROM quotation)
     SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
   /** @param {string} link */
   const evidence = (link) =>
@@ -729,18 +764,215 @@ test('every unselected quotation needs its own tenant’s RFQ even without a pur
   assert.deepEqual(evidence('open-b'), [null, 1]);
 });
 
+// Exercise the read-only PostgreSQL checks on public receipt fields only.
+// SQLite concatenates text, so carry bytea as hex until the SHA-256 boundary.
+/** @param {import('node:test').TestContext} t */
+function receiptReadback(t) {
+  const check = TRANSACTION_CHECKS.get('rasta_procurement');
+  assert.ok(check);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.function('convert_to', (value, encoding) => {
+    assert.equal(encoding, 'UTF8');
+    return value === null ? null : Buffer.from(String(value)).toString('hex');
+  });
+  db.function('octet_length', (bytes) => String(bytes).length / 2);
+  db.function('int4send', (length) => Number(length).toString(16).padStart(8, '0'));
+  db.function('sha256', (bytes) =>
+    bytes === null ? null : createHash('sha256').update(String(bytes), 'hex').digest('hex'),
+  );
+  db.function('encode', (bytes, encoding) => {
+    assert.equal(encoding, 'hex');
+    return bytes;
+  });
+  db.function('to_char', (instant, format) => {
+    assert.equal(format, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+    return instant;
+  });
+  db.function('regexp', (pattern, value) =>
+    Number(new RegExp(String(pattern)).test(String(value))),
+  );
+  return db.prepare(`
+    WITH tenants(tenant) AS (VALUES ($a), ($b)),
+         rfq AS (
+           SELECT value->>'organization_id' AS organization_id, value->>'id' AS id,
+                  value->>'issued_at' AS issued_at, value->>'quotation_closing_at' AS quotation_closing_at
+           FROM json_each($rfqs)
+         ),
+         quotation AS (
+           SELECT value->>'organization_id' AS organization_id, value->>'rfq_id' AS rfq_id,
+                  value->>'id' AS id, value->>'revision' AS revision,
+                  value->>'submitted_at' AS submitted_at, value->>'received_at' AS received_at,
+                  value->>'ciphertext_sha256' AS ciphertext_sha256, value->>'content_commitment' AS content_commitment
+           FROM json_each($quotes)
+         ),
+         quotation_receipt AS (
+           SELECT value->>'organization_id' AS organization_id, value->>'rfq_id' AS rfq_id,
+                  value->>'quotation_id' AS quotation_id, value->>'seq' AS seq, value->>'revision' AS revision,
+                  value->>'received_at' AS received_at, value->>'eligible_as_of' AS eligible_as_of,
+                  value->>'ciphertext_sha256' AS ciphertext_sha256, value->>'content_commitment' AS content_commitment,
+                  value->>'previous_receipt' AS previous_receipt, value->>'receipt' AS receipt
+           FROM json_each($receipts)
+         )
+    SELECT ${fixtureAggregate(check.sql, 'quotation')} AS quotes,
+           ${fixtureAggregate(check.sql, 'quotation_receipt')} AS links
+    FROM tenants ORDER BY tenant`);
+}
+
+test('receipt SQL follows RFQ sequence across suppliers, per-quotation revisions and tenant ownership', (t) => {
+  const query = receiptReadback(t);
+  const [a, b] = tenants;
+  const rfq = {
+    organization_id: a,
+    id: 'rfq-0',
+    issued_at: '2026-01-02T09:00:00.001Z',
+    quotation_closing_at: '2026-01-02T10:00:00.000Z',
+  };
+  // These links come from @rasta/sealing, independently of both drill implementations.
+  /** @param {string} value */
+  const sha = (value) => createHash('sha256').update(value).digest('hex');
+  const first = {
+    organization_id: a,
+    rfq_id: rfq.id,
+    quotation_id: 'quote-0',
+    seq: 1,
+    revision: 1,
+    received_at: rfq.issued_at,
+    eligible_as_of: rfq.issued_at,
+    ciphertext_sha256: sha('sealed/quote-0/1'),
+    content_commitment: sha('commitment/quote-0/1'),
+    previous_receipt: '116dd0d38d966794cec0ca136371fb142acb889248545e89952f590c79d1895e',
+    receipt: '0290ffa78d76574715cd7d87e6a3b161465a56fa7b082f5cbc8dde208ad4e45c',
+  };
+  const other = {
+    ...first,
+    quotation_id: 'quote-2',
+    seq: 2,
+    received_at: '2026-01-02T09:05:00.020Z',
+    ciphertext_sha256: sha('sealed/quote-2/1'),
+    content_commitment: sha('commitment/quote-2/1'),
+    previous_receipt: first.receipt,
+    receipt: 'c4f2f17b09ccd0170eb6f5731988bc31b565ffd569d0e59d4895991541350484',
+  };
+  const latest = {
+    ...first,
+    seq: 3,
+    revision: 2,
+    received_at: '2026-01-02T09:10:00.300Z',
+    ciphertext_sha256: sha('sealed/quote-0/2'),
+    content_commitment: sha('commitment/quote-0/2'),
+    previous_receipt: other.receipt,
+    receipt: 'a7ec8c3135732a219a2289b75987d4e02cfcea95176f4014ac50809b1f00bcb0',
+  };
+  const separate = {
+    ...first,
+    rfq_id: 'rfq-1',
+    quotation_id: 'quote-1',
+    ciphertext_sha256: sha('sealed/quote-1/1'),
+    content_commitment: sha('commitment/quote-1/1'),
+    previous_receipt: 'd5c9df12f121ef9e7b88680936d0b506db7ee3f810f7c6a6d29c0561aa2762d2',
+    receipt: '65c117253ff7e344e457a9fb38f74868cd974324b60586fbb9aa19b0937b6bda',
+  };
+  const rfqs = [rfq, { ...rfq, id: separate.rfq_id }];
+  const receipts = [first, other, latest, separate];
+  const quotes = [
+    { ...latest, id: first.quotation_id, submitted_at: first.received_at },
+    { ...other, id: other.quotation_id, submitted_at: other.received_at },
+    { ...separate, id: separate.quotation_id, submitted_at: separate.received_at },
+  ];
+  // The other tenant has exactly the same identifiers and hashes. Its rows
+  // cannot make up for a missing quotation, RFQ or receipt in this tenant.
+  /** @param {object[]} local @param {object[]} original */
+  const both = (local, original) =>
+    JSON.stringify([...local, ...original.map((row) => ({ ...row, organization_id: b }))]);
+  /** @param {object[]} links @param {object[]} [bids] @param {object[]} [requests] */
+  function evidence(links, bids = quotes, requests = rfqs) {
+    const [buyer, foreign] = query.all({
+      a,
+      b,
+      rfqs: both(requests, rfqs),
+      quotes: both(bids, quotes),
+      receipts: both(links, receipts),
+    });
+    assert.deepEqual([foreign.quotes, foreign.links], [3, 4]);
+    return [buyer.quotes, buyer.links];
+  }
+  assert.deepEqual(evidence(receipts), [3, 4]);
+  assert.deepEqual(evidence([]), [null, null]);
+  assert.deepEqual(evidence([first, other, separate]), [null, 3]);
+  assert.deepEqual(evidence([first, latest, separate]), [null, null]);
+  assert.deepEqual(evidence(receipts, quotes.slice(1)), [2, null]);
+  assert.deepEqual(evidence(receipts, quotes, rfqs.slice(1)), [null, null]);
+  assert.deepEqual(evidence(receipts, quotes.with(1, { ...quotes[1], rfq_id: separate.rfq_id })), [
+    null,
+    null,
+  ]);
+  for (const damaged of [
+    receipts.with(2, { ...latest, seq: 4 }),
+    receipts.with(1, { ...other, seq: 3 }).with(2, { ...latest, seq: 2 }),
+    receipts.with(0, { ...first, previous_receipt: separate.previous_receipt }),
+    receipts.with(0, { ...first, content_commitment: latest.content_commitment }),
+    receipts.with(0, { ...first, ciphertext_sha256: latest.ciphertext_sha256 }),
+    receipts.with(2, { ...latest, previous_receipt: first.receipt }),
+    receipts.with(2, { ...latest, receipt: first.receipt }),
+    // Authentic link hashes for a splice and for a different RFQ's genesis.
+    receipts.with(2, {
+      ...latest,
+      previous_receipt: first.receipt,
+      receipt: 'c5083a321c2eac660b36f29e11d2efbc1f46cec94c7bf39565e2922b18123c17',
+    }),
+    receipts.with(3, {
+      ...separate,
+      previous_receipt: first.previous_receipt,
+      receipt: '9a989237752222ce333ca6b344c7e88fee72240cfbaaae4048bbfd169ec9f094',
+    }),
+    [first, other, { ...latest, receipt: null }, separate],
+    [{ ...first, eligible_as_of: null }, other, latest, separate],
+  ])
+    assert.deepEqual(evidence(damaged), [3, null]);
+  // A valid hash for revision three still cannot skip revision two.
+  const skipped = {
+    ...latest,
+    revision: 3,
+    ciphertext_sha256: sha('sealed/quote-0/3'),
+    content_commitment: sha('commitment/quote-0/3'),
+    receipt: '5a55fc9729a13c8f69463401f057fc87c511116a2eb08280b6d5b1d967ff1ce9',
+  };
+  assert.deepEqual(
+    evidence(receipts.with(2, skipped), quotes.with(0, { ...quotes[0], ...skipped })),
+    [3, null],
+  );
+  for (const change of [
+    { ciphertext_sha256: first.ciphertext_sha256 },
+    { content_commitment: first.content_commitment },
+    { received_at: first.received_at },
+  ])
+    assert.deepEqual(evidence(receipts, quotes.with(0, { ...quotes[0], ...change })), [null, 4]);
+  assert.deepEqual(evidence(receipts, quotes.with(0, { ...quotes[0], ...first })), [3, null]);
+  assert.deepEqual(
+    evidence(receipts, quotes.with(0, { ...quotes[0], submitted_at: other.received_at })),
+    [3, null],
+  );
+  assert.deepEqual(
+    evidence(receipts, quotes, rfqs.with(0, { ...rfq, quotation_closing_at: latest.received_at })),
+    [3, null],
+  );
+});
+
 test('a rejected demand digest stops restore without disclosing demand or bid details', (t) =>
   assertRejectedProcurementDigest(t, 'demand'));
 test('a rejected quotation digest stops restore without disclosing sealed terms', (t) =>
   assertRejectedProcurementDigest(t, 'quotation'));
+test('a rejected receipt digest stops restore without disclosing receipt details', (t) =>
+  assertRejectedProcurementDigest(t, 'receipt'));
 
-/** @param {import('node:test').TestContext} t @param {'demand' | 'quotation'} table */
+/** @param {import('node:test').TestContext} t @param {'demand' | 'quotation' | 'receipt'} table */
 async function assertRejectedProcurementDigest(t, table) {
   const source = fixture(t, 'clean', profile, true);
   const database = 'rasta_procurement';
   const { run } = source.drill;
   const [a, b] = transactions.rasta_procurement;
-  const column = { demand: 1, quotation: 4 }[table];
+  const column = { demand: 1, quotation: 4, receipt: 7 }[table];
   let privateReadback = false;
   source.drill.run = async (command, args, options) => {
     if (options.database !== database || options.input !== TRANSACTION_CHECKS.get(database)?.sql)
@@ -2431,7 +2663,7 @@ test('purchase reward damage blocks recheck despite intact payments and ledger, 
   assertNoPaymentDetails(JSON.stringify(fresh.restored));
 });
 
-test('intact offline rollback preserves each buyer’s issued order and exact original line terms', async (t) => {
+test('intact offline rollback preserves each buyer’s receipt history, issued order and exact original line terms', async (t) => {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const adapter = await offlineRecovery(root, profile, revision);
@@ -2444,7 +2676,7 @@ test('intact offline rollback preserves each buyer’s issued order and exact or
       const { records: restored } = JSON.parse(readFileSync(file, 'utf8'));
       assert.equal(restored.length, tenants.length);
       for (const [i, organizationId] of tenants.entries()) {
-        const [, , rfq, quotation, order, line] = restored[i];
+        const [, , rfq, quotation, order, line, receipts] = restored[i];
         const unitPriceMinor = (firstQuoteRial + BigInt(i)).toString();
         const quantity = i + 2;
         assert.equal(rfq.organizationId, organizationId);
@@ -2453,6 +2685,28 @@ test('intact offline rollback preserves each buyer’s issued order and exact or
         assert.equal(quotation.organizationId, organizationId);
         assert.equal(quotation.rfqId, rfq.id);
         assert.equal(quotation.amountMinor, unitPriceMinor);
+        assert.equal(quotation.revision, 3);
+        assert.equal(receipts.length, quotation.revision);
+        assert.equal(receipts[0].receivedAt, quotation.submittedAt);
+        assert.equal(receipts.at(-1).receivedAt, quotation.receivedAt);
+        assert.equal(receipts.at(-1).ciphertextSha256, quotation.ciphertextSha256);
+        assert.equal(receipts.at(-1).contentCommitment, quotation.contentCommitment);
+        for (const [index, receipt] of receipts.entries()) {
+          assert.equal(receipt.organizationId, organizationId);
+          assert.equal(receipt.rfqId, rfq.id);
+          assert.equal(receipt.quotationId, quotation.id);
+          assert.equal(receipt.seq, index + 1);
+          assert.equal(receipt.revision, index + 1);
+          if (index) assert.equal(receipt.previousReceipt, receipts[index - 1].receipt);
+        }
+        // Independent heads from @rasta/sealing with the ADR-070 labels.
+        assert.equal(
+          receipts.at(-1).receipt,
+          [
+            '00e3f6d4bcd07a74e4fe0b3d5a91b4392ce8134b8694c1fe311dad6d22d9014e',
+            '69d2bfeb0ef61f2264f25c1c6837e6785a7746da08493fcfad540102adc5b39f',
+          ][i],
+        );
         assert.equal(order.organizationId, organizationId);
         assert.equal(order.status, 'ISSUED');
         assert.equal(order.rfqId, rfq.id);
@@ -2476,12 +2730,122 @@ test('intact offline rollback preserves each buyer’s issued order and exact or
   assertNoPurchaseOrderDetails(JSON.stringify(report));
 });
 
+test('offline receipt checks reject broken or foreign revisions without repairing or disclosing them', async (t) => {
+  const { restored, procurementFile } = await offlineRestore(t, profile);
+  const original = readFileSync(procurementFile, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(original);
+  const [, , rfq, quotation, , , receipts] = a;
+  const [first, middle, last] = receipts;
+  const [tenant, foreign] = tenants;
+  const expected = quotationReceiptDigest(tenant, rfq, quotation, receipts);
+  assert.ok(expected);
+  await restored.recheck();
+  assert.equal(readFileSync(procurementFile, 'utf8'), original);
+
+  // Exercise link validation independently of the pinned backup digest.
+  for (const [request, bid] of [
+    [{ ...rfq, organizationId: foreign }, quotation],
+    [rfq, { ...quotation, organizationId: foreign }],
+    [rfq, { ...quotation, rfqId: b[2].id }],
+    [rfq, { ...quotation, revision: 2 }],
+    [rfq, { ...quotation, submittedAt: middle.receivedAt }],
+    [rfq, { ...quotation, receivedAt: middle.receivedAt }],
+    [rfq, { ...quotation, contentCommitment: middle.contentCommitment }],
+    [rfq, { ...quotation, ciphertextSha256: middle.ciphertextSha256 }],
+    [{ ...rfq, issuedAt: middle.receivedAt }, quotation],
+    [{ ...rfq, quotationClosingAt: last.receivedAt }, quotation],
+    [{ ...rfq, issuedAt: null }, quotation],
+    [{ ...rfq, quotationClosingAt: 'invalid' }, quotation],
+  ])
+    assert.equal(quotationReceiptDigest(tenant, request, bid, receipts), null);
+
+  // Rehashed with @rasta/sealing for revisions 1, 1, 3. Only revision order is wrong.
+  const duplicate = {
+    ...middle,
+    revision: 1,
+    receipt: '4d260a1c85932f357f37e25288a7bf753952e14d10bdb0c7f0c3fbb2ae9fcb0b',
+  };
+  const broken = [
+    [],
+    [first, last],
+    [first, middle],
+    [middle, first, last],
+    [first, null, last],
+    [
+      first,
+      duplicate,
+      {
+        ...last,
+        previousReceipt: duplicate.receipt,
+        receipt: '1f31f57edddd36267745348056337e82467bc1d7db01502a18f6becfd9a1b898',
+      },
+    ],
+    b[6],
+    receipts.with(0, { ...first, previousReceipt: b[6][0].previousReceipt }),
+    // @rasta/sealing hash with the middle revision bypassed.
+    receipts.with(2, {
+      ...last,
+      previousReceipt: first.receipt,
+      receipt: 'acca4804b88bfaee48c7694db0b2d3ebad60e5791e3473084407befc46b1d77d',
+    }),
+    ...[
+      { organizationId: foreign },
+      { rfqId: b[2].id },
+      { quotationId: b[3].id },
+      { seq: 3 },
+      { revision: 1 },
+      { previousReceipt: first.previousReceipt },
+      { receipt: first.receipt },
+      { contentCommitment: first.contentCommitment },
+      { ciphertextSha256: first.ciphertextSha256 },
+      { receivedAt: first.receivedAt },
+      { eligibleAsOf: null },
+    ].map((change) => receipts.with(1, { ...middle, ...change })),
+  ];
+  for (const history of broken)
+    assert.equal(quotationReceiptDigest(tenant, rfq, quotation, history), null);
+
+  // The backup fingerprint also binds eligibility evidence outside the link hash.
+  const changed = receipts.with(1, { ...middle, eligibleAsOf: first.eligibleAsOf });
+  const otherDigest = quotationReceiptDigest(tenant, rfq, quotation, changed);
+  assert.ok(otherDigest);
+  assert.notEqual(otherDigest, expected);
+  for (const records of [
+    [a.slice(0, 6), b],
+    [a, b.with(6, receipts)],
+    ...[...broken, changed].map((history) => [a.with(6, history), b]),
+  ]) {
+    const damaged = JSON.stringify({ rows, records });
+    writeFileSync(procurementFile, damaged);
+    await assert.rejects(restored.recheck(), (error) => {
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, 'Province restore drill failed during transaction check.');
+      assert.deepEqual(
+        error.provinceFailure,
+        provinceRestoreFailure({
+          phase: 'transaction check',
+          database: 'rasta_procurement',
+        }),
+      );
+      const output = error.message + JSON.stringify(error);
+      assertNoPurchaseOrderDetails(output);
+      assert.doesNotMatch(output, /quote-[01]|ORG-DRILL-|rfq-[01]|[0-9a-f]{64}/);
+      return true;
+    });
+    assert.equal(readFileSync(procurementFile, 'utf8'), damaged);
+  }
+});
+
 test('unchanged quotations cannot mask missing, swapped or rewritten purchase orders on recheck', async (t) => {
   const { restored, procurementFile } = await offlineRestore(t, profile);
   const {
     rows,
-    records: [a, b],
+    records: [first, second],
   } = JSON.parse(readFileSync(procurementFile, 'utf8'));
+  const [a, b] = [first.slice(0, 6), second.slice(0, 6)];
   const [beforeA, beforeB] = [a.slice(0, 4), b.slice(0, 4)];
   const unitPriceMinor = (firstQuoteRial - 1n).toString();
   for (const damaged of [
@@ -2511,7 +2875,12 @@ test('unchanged quotations cannot mask missing, swapped or rewritten purchase or
       b,
     ],
   ]) {
-    writeFileSync(procurementFile, JSON.stringify({ rows, records: damaged }));
+    // Keep both receipt histories intact so only the PO changes are under test.
+    const records = [
+      [...damaged[0], first[6]],
+      [...damaged[1], second[6]],
+    ];
+    writeFileSync(procurementFile, JSON.stringify({ rows, records }));
     await assert.rejects(restored.recheck(), {
       message: 'Province restore drill failed during transaction check.',
       provinceFailure: provinceRestoreFailure({

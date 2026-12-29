@@ -11,6 +11,7 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 import {
   EMPTY_SQL,
   MARKERS_SQL,
+  QUOTATION_RECEIPTS,
   SNAPSHOT_FORMAT,
   TENANTS,
   pinDump,
@@ -34,6 +35,7 @@ const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const MARKETPLACE = 'rasta_marketplace';
 const INVENTORY = 'rasta_inventory';
+const PROCUREMENT = 'rasta_procurement';
 const ASSET = 'rasta_asset';
 const ECONOMIC = 'rasta_economic';
 const LEDGER_INDEX = 3;
@@ -83,6 +85,65 @@ export async function confirmHealthRecheck(route, guided) {
 /** @param {string | Buffer} value @returns {string} */
 function digest(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+// The offline bundle uses only Node built-ins. Match @rasta/sealing's
+// length-prefixed public receipt fields without handling any bid envelope.
+/** @param {...string} fields @returns {string} */
+function receiptHash(...fields) {
+  const hash = createHash('sha256');
+  for (const field of fields) {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(Buffer.byteLength(field));
+    hash.update(length).update(field);
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * @typedef {{rfqId: string, previousReceipt: string, quotationId: string, revision: number,
+ *   receivedAt: string, ciphertextSha256: string, contentCommitment: string}} QuotationLink
+ * @param {QuotationLink} link @returns {string}
+ */
+function linkedReceipt(link) {
+  return receiptHash(
+    QUOTATION_RECEIPTS.link,
+    link.rfqId,
+    link.previousReceipt,
+    link.quotationId,
+    String(link.revision),
+    link.receivedAt,
+    link.ciphertextSha256,
+    link.contentCommitment,
+  );
+}
+
+/**
+ * @param {string} organizationId @param {string} rfqId @param {string} quotationId
+ * @returns {(QuotationLink & {organizationId: string, seq: number, eligibleAsOf: string, receipt: string})[]}
+ */
+function quotationHistory(organizationId, rfqId, quotationId) {
+  let previousReceipt = receiptHash(QUOTATION_RECEIPTS.genesis, rfqId);
+  return ['2026-01-02T09:00:00.001Z', '2026-01-02T09:05:00.020Z', '2026-01-02T09:10:00.300Z'].map(
+    (receivedAt, index) => {
+      const revision = index + 1;
+      const link = {
+        organizationId,
+        rfqId,
+        seq: revision,
+        quotationId,
+        revision,
+        receivedAt,
+        eligibleAsOf: receivedAt,
+        ciphertextSha256: digest(`sealed/${quotationId}/${revision}`),
+        contentCommitment: digest(`commitment/${quotationId}/${revision}`),
+        previousReceipt,
+      };
+      const receipt = linkedReceipt(link);
+      previousReceipt = receipt;
+      return { ...link, receipt };
+    },
+  );
 }
 
 // Physical resolution and a request for a refund are distinct. The synthetic
@@ -255,12 +316,14 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
           },
         ];
       }
-      case 'rasta_procurement': {
+      case PROCUREMENT: {
         const quantity = i + 2;
         const rfqId = 'rfq-' + i;
         const quotationId = 'quote-' + i;
         const supplierOrganizationId = 'supplier-' + i;
         const purchaseOrderId = 'po-' + i;
+        const receipts = quotationHistory(organizationId, rfqId, quotationId);
+        const latest = receipts[receipts.length - 1];
         // The synthetic quotation is per unit. Preserve every rial in the
         // original snapshot even above JavaScript's safe integer range.
         const unitPriceMinor = amountMinor;
@@ -272,6 +335,8 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
             id: rfqId,
             groupId: 'group-' + i,
             status: 'AWARDED',
+            issuedAt: '2026-01-02T08:00:00.000Z',
+            quotationClosingAt: '2026-01-02T10:00:00.000Z',
             totalQuantity: quantity,
           },
           {
@@ -281,6 +346,11 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
             supplierOrganizationId,
             status: 'SUBMITTED',
             withdrawnAt: null,
+            submittedAt: receipts[0].receivedAt,
+            revision: latest.revision,
+            receivedAt: latest.receivedAt,
+            ciphertextSha256: latest.ciphertextSha256,
+            contentCommitment: latest.contentCommitment,
             amountMinor,
           },
           {
@@ -293,6 +363,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
             amountMinor: (BigInt(quantity) * BigInt(unitPriceMinor)).toString(),
           },
           { organizationId, purchaseOrderId, quantity, unitPriceMinor },
+          receipts,
         ];
       }
       case ECONOMIC: {
@@ -462,6 +533,65 @@ function tenantRow(row, organizationId) {
 /** @param {unknown} value @returns {value is string} */
 function nonempty(value) {
   return typeof value === 'string' && value.trim() !== '';
+}
+
+/** @param {unknown} value @returns {number} */
+function utcMillis(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+}
+
+// Each synthetic tenant has one RFQ and one quotation. Preserve the archived
+// order, including all superseded revisions. Never sort or repair a broken link.
+/**
+ * @param {string} organizationId @param {unknown} rfq @param {unknown} quotation
+ * @param {unknown} receipts @returns {string | null}
+ */
+export function quotationReceiptDigest(organizationId, rfq, quotation, receipts) {
+  if (
+    !tenantRow(rfq, organizationId) ||
+    !tenantRow(quotation, organizationId) ||
+    quotation.rfqId !== rfq.id ||
+    !Array.isArray(receipts) ||
+    !receipts.length ||
+    receipts.length > QUOTATION_RECEIPTS.maxRevision ||
+    receipts.length !== quotation.revision
+  )
+    return null;
+  const hex = /^[0-9a-f]{64}$/;
+  let previous = receiptHash(QUOTATION_RECEIPTS.genesis, rfq.id);
+  const closesAt = utcMillis(rfq.quotationClosingAt);
+  let earliest = utcMillis(rfq.issuedAt);
+  for (const [index, row] of receipts.entries()) {
+    const receivedAt = utcMillis(row?.receivedAt);
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.rfqId !== rfq.id ||
+      row.quotationId !== quotation.id ||
+      row.seq !== index + 1 ||
+      row.revision !== index + 1 ||
+      !(receivedAt >= earliest && receivedAt < closesAt) ||
+      !Number.isFinite(utcMillis(row.eligibleAsOf)) ||
+      (index === 0 && row.receivedAt !== quotation.submittedAt) ||
+      !nonempty(row.ciphertextSha256) ||
+      !hex.test(row.ciphertextSha256) ||
+      !nonempty(row.contentCommitment) ||
+      !hex.test(row.contentCommitment) ||
+      row.previousReceipt !== previous ||
+      row.receipt === previous ||
+      row.receipt !== linkedReceipt(row)
+    )
+      return null;
+    previous = row.receipt;
+    earliest = receivedAt;
+  }
+  const latest = receipts[receipts.length - 1];
+  return latest.receivedAt === quotation.receivedAt &&
+    latest.ciphertextSha256 === quotation.ciphertextSha256 &&
+    latest.contentCommitment === quotation.contentCommitment
+    ? rowDigest(receipts)
+    : null;
 }
 
 /** @param {unknown} start @param {unknown} end @returns {boolean} */
@@ -841,6 +971,15 @@ function fingerprints(
       return evidence;
     }
     if (Array.isArray(tables[0])) throw new Error();
+    if (database === PROCUREMENT) {
+      const [, , rfq, quotation, , , receipts, ...extra] = tables;
+      if (extra.length) throw new Error();
+      return [
+        tables[0].organizationId,
+        ...tables.slice(0, 6).map(rowDigest),
+        quotationReceiptDigest(organizationId, rfq, quotation, receipts),
+      ];
+    }
     return [tables[0].organizationId, ...tables.map(rowDigest)];
   });
 }

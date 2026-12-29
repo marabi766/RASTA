@@ -300,9 +300,41 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 }
+// ADR-070 §4. Keep the stand-alone drill compatible with the quotation
+// sealing scheme and the receipt table's bounds without loading bid keys.
+export const QUOTATION_RECEIPTS = Object.freeze({
+  genesis: 'rasta.quotation.receipt.genesis.v1',
+  link: 'rasta.quotation.receipt.v1',
+  maxSequence: 10_000,
+  maxRevision: 20,
+});
+
+// Only fixed SQL expressions below. Each UTF-8 field is prefixed by its
+// byte length as a big-endian uint32, as in @rasta/sealing.
+/** @param {...string} fields @returns {string} */
+function quotationHashSql(...fields) {
+  const bytes = fields.map((field) => `convert_to(${field}, 'UTF8')`);
+  const framed = bytes.map((value) => `int4send(octet_length(${value})) || ${value}`);
+  return `encode(sha256(${framed.join(' || ')}), 'hex')`;
+}
+
+const GENESIS_SQL = quotationHashSql(`'${QUOTATION_RECEIPTS.genesis}'`, 't.rfq_id');
+const LINK_SQL = quotationHashSql(
+  `'${QUOTATION_RECEIPTS.link}'`,
+  't.rfq_id',
+  't.previous_receipt',
+  't.quotation_id',
+  't.revision::text',
+  `to_char(t.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+  't.ciphertext_sha256',
+  't.content_commitment',
+);
+
 // Hash ungrouped demands too. Every linked demand must match its tenant's
 // aggregation for the same product before we accept the demand digest.
-// Check every quotation against its buyer's RFQ, including bids with no PO.
+// Check every quotation against its buyer's RFQ and its latest receipt,
+// including bids with no PO. Rank all receipts before looking up their owners:
+// an orphan must invalidate the digest, never disappear through an inner join.
 // Each issued PO also needs its winning bid and one immutable line with the
 // exact terms. A broken link invalidates the tenant without opening sealed bids.
 const PROCUREMENT_SQL = `
@@ -323,6 +355,12 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.rfq r
        WHERE r.organization_id = t.organization_id AND r.id = t.rfq_id
+     ) AND EXISTS (
+       SELECT 1 FROM public.quotation_receipt h
+       WHERE h.organization_id = t.organization_id AND h.rfq_id = t.rfq_id
+         AND h.quotation_id = t.id AND h.revision = t.revision
+         AND h.received_at = t.received_at AND h.ciphertext_sha256 = t.ciphertext_sha256
+         AND h.content_commitment = t.content_commitment
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.quotation t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
@@ -341,7 +379,29 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        SELECT 1 FROM public.purchase_order p
        WHERE p.organization_id = t.organization_id AND p.id = t.purchase_order_id
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.purchase_order_id COLLATE "C")::text, 'UTF8')), 'hex') END
-     FROM public.purchase_order_line t WHERE t.organization_id = tenant)
+     FROM public.purchase_order_line t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and((
+       t.seq = t.expected_seq AND t.seq BETWEEN 1 AND ${QUOTATION_RECEIPTS.maxSequence}
+       AND t.revision = t.expected_revision AND t.revision BETWEEN 1 AND ${QUOTATION_RECEIPTS.maxRevision}
+       AND t.revision <= q.revision AND t.eligible_as_of IS NOT NULL
+       AND t.received_at >= r.issued_at AND t.received_at < r.quotation_closing_at
+       AND t.received_at >= COALESCE(t.prior_received_at, q.submitted_at)
+       AND (t.revision > 1 OR t.received_at = q.submitted_at)
+       AND t.ciphertext_sha256 ~ '^[0-9a-f]{64}$' AND t.content_commitment ~ '^[0-9a-f]{64}$'
+       AND t.previous_receipt = CASE WHEN t.seq = 1 THEN ${GENESIS_SQL} ELSE t.prior_receipt END
+       AND t.receipt <> t.previous_receipt AND t.receipt = ${LINK_SQL}
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t.original) ORDER BY t.rfq_id COLLATE "C", t.seq)::text, 'UTF8')), 'hex') END
+     FROM (
+       SELECT t AS original, t.*, row_number() OVER chain AS expected_seq,
+              lag(t.receipt) OVER chain AS prior_receipt,
+              row_number() OVER revisions AS expected_revision,
+              lag(t.received_at) OVER revisions AS prior_received_at
+       FROM public.quotation_receipt t WHERE t.organization_id = tenant
+       WINDOW chain AS (PARTITION BY t.organization_id, t.rfq_id ORDER BY t.seq),
+              revisions AS (PARTITION BY t.organization_id, t.rfq_id, t.quotation_id ORDER BY t.seq)
+     ) t
+     LEFT JOIN public.quotation q ON q.organization_id = t.organization_id AND q.rfq_id = t.rfq_id AND q.id = t.quotation_id
+     LEFT JOIN public.rfq r ON r.organization_id = t.organization_id AND r.id = t.rfq_id)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // Check both directions. Each reserved rule needs exactly one detail, and
@@ -525,7 +585,7 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 /** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean, returnRefunds?: boolean, purchaseFulfilment?: boolean}>} */
 export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 6, sql: marketplaceSql() }],
-  [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
+  [PROCUREMENT, { columns: 7, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: economicSql() }],
   [ASSET, { columns: 4, sql: INSURANCE_SQL }],
 ]);
