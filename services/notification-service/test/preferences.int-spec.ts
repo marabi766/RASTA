@@ -120,6 +120,11 @@ describe('preferences decide who is told', () => {
         returnReceipts(buyer, supplier, 'REQUESTED').requested,
     },
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
+    {
+      scenario: 'physical return resolution',
+      ruleKey: 'return.resolved',
+      makeEvent: returnResolved,
+    },
   ];
   it.each(dualReceipts)('delivers $scenario once to each authorized inbox', async (receipt) => {
     const { ruleKey, makeEvent } = receipt;
@@ -303,6 +308,7 @@ describe('preferences decide who is told', () => {
         String(event.payload.requestedBy ?? event.payload.returnShipmentId),
         'PRIVATE-PRODUCT',
         event.eventName === 'RETURN_REQUESTED' ? 'PRIVATE-LINE' : 'PRIVATE-RETURN-LINE',
+        ...(event.eventName === 'RETURN_RESOLVED' ? ['RESTOCK'] : []),
       ];
       expectNotDisclosed(buyerRows.inApp, [supplier, ...privateFacts], { input: event.payload });
       expectNotDisclosed(supplierRows.inApp, [buyer, ...privateFacts], { input: event.payload });
@@ -359,11 +365,6 @@ describe('preferences decide who is told', () => {
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     ...returnDecisions,
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
-    {
-      scenario: 'physical return resolution',
-      ruleKey: 'return.resolved',
-      makeEvent: returnResolved,
-    },
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();

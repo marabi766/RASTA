@@ -37,6 +37,7 @@ import { returnInTransit } from '../../test/return-in-transit';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
+import { returnResolved } from '../../test/return-resolved';
 import { refundEvents } from '../../test/refund-events';
 import {
   supplierDecisions,
@@ -169,6 +170,7 @@ const orderNotifications = [
   { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
   { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
+  { scenario: 'physical return resolution', ruleKey: 'return.resolved', makeEvent: returnResolved },
 ];
 
 const rewardRules = rulesForProfile(
@@ -676,7 +678,7 @@ describe('notification dedupe window', () => {
     );
   }
 
-  const supplierReturns = ['RETURN_REQUESTED', 'RETURN_IN_TRANSIT'] as const;
+  const supplierReturns = ['RETURN_REQUESTED', 'RETURN_IN_TRANSIT', 'RETURN_RESOLVED'] as const;
   const recoveryEvents = [
     ...supplierReturns,
     'ORDER_COMPLETED',
@@ -752,14 +754,15 @@ describe('notification dedupe window', () => {
         }
         expect(getOrganizationId()).toBe(buyer);
       });
-      if (name === 'RETURN_CANCELLED') {
+      if (name === 'RETURN_CANCELLED' || name === 'RETURN_RESOLVED') {
         expect(intents).toHaveLength(2);
         const { fixture, sellerFixture } = dispatchFixtures();
         const purchaser = fixture();
         purchaser.recipients[0]!.role = 'PROCUREMENT_USER';
-        const supplierRule = 'return.cancelled-supplier';
+        const buyerRule = name === 'RETURN_CANCELLED' ? 'return.cancelled' : 'return.resolved';
+        const supplierRule = buyerRule + '-supplier';
         for (const [h, intent, organizationId, ruleKey] of [
-          [purchaser, intents[0], buyer, 'return.cancelled'],
+          [purchaser, intents[0], buyer, buyerRule],
           [sellerFixture(supplierRule), intents[1], supplier, supplierRule],
         ] as const) {
           Object.assign(h.intent, intent);
@@ -892,6 +895,7 @@ describe('notification dedupe window', () => {
     if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
     if (name === 'RETURN_CANCELLED') return returnReceipts(buyer, supplier, 'AUTHORIZED').cancelled;
     if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
+    if (name === 'RETURN_RESOLVED') return returnResolved(buyer, supplier);
     if (name === 'ORDER_RECEIPT_CONFIRMED')
       return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_COMPLETED') return orderCompleted(orderFulfilled(buyer, supplier));
@@ -956,7 +960,10 @@ describe('notification dedupe window', () => {
     try {
       await consumer.start();
       const isReturn =
-        name === 'RETURN_REQUESTED' || name === 'RETURN_CANCELLED' || name === 'RETURN_IN_TRANSIT';
+        name === 'RETURN_REQUESTED' ||
+        name === 'RETURN_CANCELLED' ||
+        name === 'RETURN_IN_TRANSIT' ||
+        name === 'RETURN_RESOLVED';
       const dualReceipt =
         isReturn ||
         name === 'ORDER_CREATED' ||
@@ -998,6 +1005,7 @@ describe('notification dedupe window', () => {
           RETURN_REQUESTED: 'return.requested',
           RETURN_CANCELLED: 'return.cancelled',
           RETURN_IN_TRANSIT: 'return.in-transit',
+          RETURN_RESOLVED: 'return.resolved',
           ORDER_CREATED: 'order.created',
           ORDER_FUNDS_HELD: 'order.funds-held',
           ORDER_CANCELLED: 'order.cancelled',
@@ -2149,6 +2157,43 @@ describe('notification dispatch transaction', () => {
     });
   });
 
+  it('requires supplier-side consent for return resolution even with global or buyer opt-in', async () => {
+    const organizationId = 'ORG_' + ulid();
+    const event = returnResolved('ORG-BUYER', organizationId);
+    const decision = decideIntake(event, marketplaceSource, financeRules);
+    if (decision.kind !== 'INTENT' || !decision.additional) {
+      throw new Error('Expected a supplier resolution receipt');
+    }
+    const h = fixture();
+    Object.assign(h.intent, decision.additional.intent);
+    h.recipients[0]!.role = 'SUPPLIER';
+    h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
+    h.recipients[2]!.role = 'SUPPLIER';
+    const consent = { scope: 'RULE', channel: 'IN_APP', enabled: true };
+    const ruleKey = 'return.resolved-supplier';
+    h.preferences.length = 0;
+    h.preferences.push(
+      { ...consent, userId: 'one', scope: 'GLOBAL', scopeKey: null },
+      { ...consent, userId: 'two', scopeKey: ruleKey },
+      { ...consent, userId: 'three', scopeKey: 'return.resolved' },
+    );
+    await h.run();
+    expect(h.inbox).toHaveBeenCalledTimes(1);
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organizationId,
+          userId: 'two',
+          ruleKey,
+          subjectId: event.aggregateId,
+        }),
+      ],
+    });
+    expect(h.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+    );
+  });
+
   it.each(supplierDecisions)('applies scoped opt-in and rule opt-out to %s', async (name) => {
     const h = fixture();
     const event = supplierTransition(name);
@@ -2844,6 +2889,7 @@ describe('provincial notification claims', () => {
         'return.received',
         'return.inspected',
         'return.resolved',
+        'return.resolved-supplier',
         ...supplierKeys,
       ],
     },
@@ -2895,6 +2941,7 @@ describe('provincial notification claims', () => {
         'return.received',
         'return.inspected',
         'return.resolved',
+        'return.resolved-supplier',
         ...supplierKeys,
       ],
     },
