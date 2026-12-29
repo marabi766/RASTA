@@ -872,13 +872,13 @@ function issuanceRecheckRef(
         ? previous.receipt
         : undefined;
   const reviewPage = previous?.reviewPage;
-  // Only a reviewed revocation can supply a statement target. A pre-award
-  // revocation has no posting, and a receipt also needs its full grant proof.
+  // An individual detail proves its posting. On a review page only a
+  // revocation qualifies. A pre-award revocation has no posting.
   let reviewPosting: string | null | undefined;
-  if (reviewPage && evidence && 'status' in evidence) {
-    if (evidence.status === 'COMPENSATED')
-      reviewPosting = issuancePosting(issuanceId, evidence.originalPoints);
+  if (evidence && 'status' in evidence) {
     if (evidence.status === 'REVOKED_BEFORE_AWARD') reviewPosting = null;
+    else if (!reviewPage || evidence.status === 'COMPENSATED')
+      reviewPosting = issuancePosting(issuanceId, evidence.originalPoints);
   }
   const sealed = seal(
     {
@@ -971,6 +971,45 @@ function reviewedIssuances(
     selections.push(selection);
   }
   return { issuanceIds, selections, fromReview };
+}
+
+export type IssuanceStatementResult =
+  | { kind: 'statement'; statement: z.infer<typeof issuanceStatement> }
+  | { kind: 'forbidden' | 'statementMissing' | 'statementUnavailable' };
+
+export async function readIssuanceStatement(
+  session: WebSession,
+  reference: unknown,
+): Promise<IssuanceStatementResult> {
+  const actor = issuanceOwner(session)?.userId.value;
+  if (!actor) return { kind: 'forbidden' };
+  const target = openIssuanceTarget(session, actor, reference);
+  if (!target?.reviewPosting || target.reviewPage || target.selection) return { kind: 'forbidden' };
+  const { issuanceId, reviewPosting, compensation } = target;
+  // Keep the identifier in the private POST body. An offset may have occurred
+  // since the detail read, but a confirmed offset cannot disappear.
+  const result = await writeThroughGateway(session, {
+    path: issuancePath + '/statement',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { issuanceId },
+    mapping: { paths: {}, fallback: 'دریافت صورت‌حساب صدور ممکن نشد.' },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      statement: issuanceStatement
+        .nullable()
+        .refine(
+          (statement) =>
+            !statement ||
+            (issuancePosting(issuanceId, statement.originalPoints) === reviewPosting &&
+              (!compensation || statement.compensationPoints !== '0')),
+        ),
+    }),
+  });
+  if (personalReadDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'statementUnavailable' };
+  const { statement } = result.data;
+  return statement ? { kind: 'statement', statement } : { kind: 'statementMissing' };
 }
 
 type StatementEvidence =

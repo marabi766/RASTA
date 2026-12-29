@@ -874,6 +874,78 @@ async function awardReference(session = member()): Promise<string> {
   return result.recheckRef;
 }
 
+describe('owner statement for one reviewed issuance', () => {
+  it('sends only the reviewed identifier in a private authenticated read', async () => {
+    const form = recheckForm(await awardReference());
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: issuedStatement }));
+    expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({
+      kind: 'statement',
+      statement: issuedStatement,
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [url, init] = gateway.mock.calls[0]!;
+    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: issued.issuanceId }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(member().organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+
+  it('rejects mismatched postings, inconsistent balances and lost offsets without losing retry', async () => {
+    jest.mocked(currentSession).mockResolvedValue(member());
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', outcome: reversedBreakdown }));
+    const result = await submitIssuanceLookup(lookupForm(revoked.issuanceId));
+    if (result.kind !== 'found') throw new Error('Expected compensated issuance');
+    const form = recheckForm(result.recheckRef);
+    const valid = { source: 'FIXTURE', statement: reversedStatement };
+    for (const data of [
+      { ...valid, source: 'LIVE' },
+      { ...valid, userId: 'private-other' },
+      { ...valid, statement: issuedStatement },
+      {
+        ...valid,
+        statement: { ...reversedStatement, originalPoints: '1999', compensationPoints: '-1999' },
+      },
+      { ...valid, statement: { ...reversedStatement, remainingPoints: '1' } },
+      {
+        ...valid,
+        statement: { ...reversedStatement, compensationPoints: '0', remainingPoints: '2001' },
+      },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(data));
+      expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({
+        kind: 'statementUnavailable',
+      });
+    }
+    gateway.mockResolvedValueOnce(Response.json({ ...valid, statement: null }));
+    expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({
+      kind: 'statementMissing',
+    });
+    gateway.mockResolvedValueOnce(Response.json(valid));
+    expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({
+      kind: 'statement',
+      statement: reversedStatement,
+    });
+  });
+
+  it('does not turn a pre-award cancellation into a statement request', async () => {
+    jest.mocked(currentSession).mockResolvedValue(member());
+    gateway.mockResolvedValueOnce(Response.json(preAwardRevocation));
+    const result = await submitIssuanceLookup(lookupForm(revoked.issuanceId));
+    if (result.kind !== 'revokedBeforeAward') throw new Error('Expected pre-award revocation');
+    expect(await submitIssuanceStatements(recheckForm(result.recheckRef), 'single')).toStrictEqual({
+      kind: 'forbidden',
+    });
+    expectOutcomes(member(), [revoked.issuanceId]);
+  });
+});
+
 const receiptRef = 'ab'.repeat(32);
 const receipt = { ...reversedBreakdown, receiptRef };
 const confirmedReceipt = { source: 'FIXTURE', receipt };
@@ -1575,6 +1647,9 @@ describe('personal issuance revocation pages', () => {
 
     it('requires explicit reviewed mode for a selection and rejects unknown modes before transport', async () => {
       const refs = await reviewedRefs();
+      expect(await submitIssuanceStatements(selection([refs[1]!]), 'single')).toStrictEqual({
+        kind: 'forbidden',
+      });
       expect(await submitIssuanceReceipt(selection([refs[1]!, refs[3]!]))).toStrictEqual({
         kind: 'forbidden',
       });
@@ -2318,6 +2393,10 @@ it('rechecks the personal outcome once on a private page retry after an outage',
   expectNotDisclosed(retry.retryHref, [id, 'ORG-A', 'USR-TEST']);
   const query = Object.fromEntries(new URL(retry.retryHref, 'https://portal.test').searchParams);
   gateway.mockClear();
+  expect(await submitIssuanceStatements(recheckForm(query.issuanceRef!), 'single')).toStrictEqual({
+    kind: 'forbidden',
+  });
+  expect(gateway).not.toHaveBeenCalled();
   const html = await render(session, empty, 200, query, {
     outcome: Response.json(preAwardRevocation),
   });
@@ -2401,6 +2480,11 @@ it('rejects a recheck with fresh form proofs for another actor, tenant, login or
   if (history?.kind !== 'OK') throw new Error('Expected issuance history');
   expect(gateway.mock.calls).toHaveLength(2);
   gateway.mockClear();
+  expect(
+    await submitIssuanceStatements(recheckForm(history.data.history[1]!.recheckRef), 'single'),
+  ).toStrictEqual({
+    kind: 'forbidden',
+  });
   for (const session of [
     {
       ...member(),
@@ -2419,6 +2503,9 @@ it('rejects a recheck with fresh form proofs for another actor, tenant, login or
       expect(await submitIssuanceLookup(recheckForm(target, session))).toStrictEqual({
         kind: 'forbidden',
       });
+      expect(await submitIssuanceStatements(recheckForm(target, session), 'single')).toStrictEqual({
+        kind: 'forbidden',
+      });
     }
   }
   expect(gateway).not.toHaveBeenCalled();
@@ -2430,19 +2517,27 @@ it('refuses ambiguous, tampered, expired or unbound rechecks before sending cred
     const form = recheckForm(ref);
     form.append(field, field === 'recheckRef' ? ref : revoked.issuanceId);
     expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'invalid' });
+    expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({ kind: 'forbidden' });
   }
   for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
     const form = recheckForm(ref);
     form.set(field, 'invalid');
     expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'forbidden' });
+    expect(await submitIssuanceStatements(form, 'single')).toStrictEqual({ kind: 'forbidden' });
   }
   for (const invalid of [issued.issuanceId, 'x' + ref]) {
     expect(await submitIssuanceLookup(recheckForm(invalid))).toStrictEqual({ kind: 'forbidden' });
+    expect(await submitIssuanceStatements(recheckForm(invalid), 'single')).toStrictEqual({
+      kind: 'forbidden',
+    });
   }
   const later = Date.now() + 61 * 60 * 1000;
   const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
   try {
     expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({ kind: 'forbidden' });
+    expect(await submitIssuanceStatements(recheckForm(ref), 'single')).toStrictEqual({
+      kind: 'forbidden',
+    });
   } finally {
     clock.mockRestore();
   }

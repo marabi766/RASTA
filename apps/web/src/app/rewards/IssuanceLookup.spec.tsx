@@ -1,13 +1,20 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import type { IssuanceBreakdown } from '@/server/rewards';
+import { lookupIssuance, type IssuanceBreakdown } from '@/server/rewards';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
-import { issued, member, revoked } from '@/test/reward-issuance';
+import {
+  issued,
+  issuedStatement,
+  member,
+  reversedStatement,
+  revoked,
+} from '@/test/reward-issuance';
 import {
   absentOutcome,
   beforeReversal,
   issuedBreakdown,
+  preAwardRevocation,
   reversedBreakdown,
 } from './__tests__/issuance-history.fixture';
 import { IssuanceLookup } from './IssuanceLookup';
@@ -124,6 +131,177 @@ const match = (outcome: IssuanceBreakdown) => ({
 });
 const changed = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.';
 const unchanged = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.';
+
+describe('one reviewed issuance statement', () => {
+  const session = member();
+  const statementButton = { name: 'مشاهدهٔ صورت‌حساب صدور' };
+  const reply = (statement: typeof issuedStatement | null) => ({
+    kind: 'CREATED' as const,
+    correlationId: 'test',
+    data: { source: 'FIXTURE', statement },
+  });
+
+  function search(issuanceId: string): ReturnType<typeof render> {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const view = render(
+      <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: issuanceId } });
+    expect(screen.queryByRole('button', statementButton)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+    return view;
+  }
+
+  it.each([
+    {
+      ...issued,
+      detail: issuedBreakdown,
+      statement: issuedStatement,
+      values: ['۱۲٬۳۴۵', '۰', '۱۲٬۳۴۵'],
+    },
+    {
+      ...revoked,
+      detail: reversedBreakdown,
+      statement: reversedStatement,
+      values: ['۲٬۰۰۱', '−۲٬۰۰۱', '۰'],
+    },
+  ])(
+    'shows the $detail.status statement only until the input changes',
+    async ({ issuanceId, detail, statement, values }) => {
+      jest
+        .mocked(writeThroughGateway)
+        .mockResolvedValueOnce(match(detail))
+        .mockResolvedValueOnce(reply(statement));
+      const view = search(issuanceId);
+      fireEvent.click(await screen.findByRole('button', statementButton));
+      const status = await screen.findByRole('status');
+      expect(status.closest('form')).toHaveAttribute('dir', 'rtl');
+      expect(status).toHaveTextContent('صورت‌حساب آزمایشی این صدور');
+      expect(status).toHaveTextContent(
+        detail.status === 'POSTED' ? 'باقی مانده است' : 'به‌طور کامل کسر شده است',
+      );
+      expect(status).toHaveTextContent('اعتبار قابل خرج ایجاد نمی‌کنند');
+      expect(
+        within(status)
+          .getAllByRole('definition')
+          .map((item) => item.textContent),
+      ).toEqual(values);
+      expect(writeThroughGateway).toHaveBeenNthCalledWith(
+        2,
+        session,
+        expect.objectContaining({
+          path: '/v1/rewards/me/issuance/statement',
+          method: 'POST',
+          idempotency: 'NONE',
+          body: { issuanceId },
+        }),
+      );
+      expect(view.container.innerHTML).not.toMatch(
+        /private-|recheckRef|issuanceId|POSTED|COMPENSATED/,
+      );
+      expect(window.location.href).not.toContain(issuanceId);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'another-issuance' } });
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.queryByRole('button', statementButton)).toBeNull();
+    },
+  );
+
+  it('distinguishes a pre-award cancellation from a posted zero balance', async () => {
+    jest.mocked(writeThroughGateway).mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: preAwardRevocation,
+    });
+    search(revoked.issuanceId);
+    expect(await screen.findByRole('status')).toHaveTextContent('پیش از ثبت امتیاز صدور');
+    expect(screen.queryByRole('definition')).toBeNull();
+    expect(screen.queryByRole('button', statementButton)).toBeNull();
+    expect(writeThroughGateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries the same private read, hides stale amounts and retires the proof on denial', async () => {
+    jest
+      .mocked(writeThroughGateway)
+      .mockResolvedValueOnce(match(beforeReversal))
+      .mockResolvedValueOnce(reply(null))
+      .mockRejectedValueOnce(new Error('private-error'))
+      .mockResolvedValueOnce(reply(reversedStatement))
+      .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
+    const view = search(revoked.issuanceId);
+    fireEvent.click(await screen.findByRole('button', statementButton));
+    for (const message of ['صورت‌حساب پیدا نشد', 'دریافت صورت‌حساب صدور ممکن نشد']) {
+      expect(await screen.findByRole('alert')).toHaveTextContent(message);
+      expect(view.container.innerHTML).not.toMatch(/private-|۲٬۰۰۱|۵٬۰۰۰|۲٬۹۹۹/);
+      expect(screen.queryByRole('status')).toBeNull();
+      fireEvent.click(
+        screen.getByRole('button', { name: 'تلاش دوباره برای دریافت صورت‌حساب صدور' }),
+      );
+    }
+    expect(await screen.findByRole('status')).toHaveTextContent('−۲٬۰۰۱');
+    expect(screen.queryByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', statementButton));
+    expect(await screen.findByRole('alert')).toHaveTextContent('دسترسی به سابقهٔ صدور تأیید نشد');
+    expect(screen.queryByRole('definition')).toBeNull();
+    expect(screen.queryByRole('button', statementButton)).toBeNull();
+    expect(jest.mocked(writeThroughGateway).mock.calls.map(([, request]) => request.path)).toEqual([
+      '/v1/rewards/me/issuance/outcome',
+      ...Array<string>(4).fill('/v1/rewards/me/issuance/statement'),
+    ]);
+  });
+
+  it('retires a displayed statement when a different reviewed issuance arrives in the same login', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    jest
+      .mocked(writeThroughGateway)
+      .mockResolvedValueOnce(match(issuedBreakdown))
+      .mockResolvedValueOnce(match(reversedBreakdown))
+      .mockResolvedValueOnce(reply(issuedStatement))
+      .mockResolvedValueOnce(reply(reversedStatement));
+    const first = await lookupIssuance(session, { reference: issued.issuanceId });
+    const next = await lookupIssuance(session, { reference: revoked.issuanceId });
+    const props = { csrf: session.csrfToken, submission: mintSubmissionId(session) };
+    const view = render(<IssuanceLookup {...props} initialResult={first} />);
+    fireEvent.click(screen.getByRole('button', statementButton));
+    expect(await screen.findByRole('status')).toHaveTextContent('۱۲٬۳۴۵');
+    view.rerender(<IssuanceLookup {...props} initialResult={next} />);
+    expect(screen.getByRole('status')).not.toHaveTextContent(/صورت‌حساب|۱۲٬۳۴۵/);
+    fireEvent.click(screen.getByRole('button', statementButton));
+    expect(await screen.findByRole('status')).toHaveTextContent('−۲٬۰۰۱');
+    expect(writeThroughGateway).toHaveBeenLastCalledWith(
+      session,
+      expect.objectContaining({
+        body: { issuanceId: revoked.issuanceId },
+      }),
+    );
+  });
+
+  it('discards a late response after a tenant switch and blocks duplicate reads', async () => {
+    const response = reply(issuedStatement);
+    let finish!: (value: typeof response) => void;
+    const late = new Promise<typeof response>((resolve) => {
+      finish = resolve;
+    });
+    jest
+      .mocked(writeThroughGateway)
+      .mockResolvedValueOnce(match(issuedBreakdown))
+      .mockReturnValueOnce(late);
+    const view = search(issued.issuanceId);
+    const button = await screen.findByRole('button', statementButton);
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(screen.queryByRole('status')).toBeNull();
+    fireEvent.click(button);
+    await waitFor(() => expect(writeThroughGateway).toHaveBeenCalledTimes(2));
+    const other = member('ORG-B');
+    jest.mocked(currentSession).mockResolvedValue(other);
+    view.rerender(<IssuanceLookup csrf={other.csrfToken} submission={mintSubmissionId(other)} />);
+    await act(async () => finish(response));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('button', statementButton)).toBeNull();
+    expect(screen.getByRole('textbox')).not.toHaveAttribute('readonly');
+    expect(writeThroughGateway).toHaveBeenCalledTimes(2);
+  });
+});
 
 it('reconciles one simulated receipt after a late reversal and blocks repeat clicks while pending', async () => {
   const session = member();
