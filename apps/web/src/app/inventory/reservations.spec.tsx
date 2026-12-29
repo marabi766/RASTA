@@ -12,7 +12,7 @@ import {
   type GatewayResponse,
 } from '@/server/gateway';
 import { fetchStock } from '@/server/inventory';
-import type { StockReservation } from '@/server/inventory-reservations';
+import { RESERVATIONS_PER_PAGE, type StockReservation } from '@/server/inventory-reservations';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -92,6 +92,7 @@ async function view(
   onHandQuantity = 9,
   reservedQuantity = 0,
   canOperate = true,
+  other?: StockReservation,
 ): Promise<ReactElement> {
   const item = {
     id: held.stockItemId,
@@ -104,7 +105,17 @@ async function view(
     updatedAt: createdAt,
   };
   const page = { hasMore: false, nextCursor: null };
-  read.mockResolvedValueOnce(answer({ ...page, items: [item] }));
+  const items = [item];
+  if (other)
+    items.push({
+      ...item,
+      id: other.stockItemId,
+      productId: `PRD_${'1'.repeat(26)}`,
+      onHandQuantity: other.quantity,
+      reservedQuantity: other.quantity,
+      availableQuantity: 0,
+    });
+  read.mockResolvedValueOnce(answer({ ...page, items }));
   const stock = await fetchStock(session, warehouse.id);
   return inventoryView(
     {
@@ -131,6 +142,16 @@ function reservationForm(): HTMLFormElement {
   fireEvent.change(screen.getByLabelText(/تعداد رزرو/), { target: { value: '۳' } });
   return screen.getByRole<HTMLButtonElement>('button', { name: 'رزرو کالا' }).form!;
 }
+
+function activeListForm(option = 1): HTMLFormElement {
+  const select = screen.getByRole<HTMLSelectElement>('combobox', { name: /کالای دارای رزرو/ });
+  fireEvent.change(select, { target: { value: select.options[option]?.value } });
+  return screen.getByRole<HTMLButtonElement>('button', { name: 'نمایش رزروهای فعال' }).form!;
+}
+
+const activePath = `/v1/stock/reservations?status=ACTIVE&stockItemId=${held.stockItemId}&limit=${RESERVATIONS_PER_PAGE}`;
+const lastPage = (...items: StockReservation[]): GatewayResponse<unknown> =>
+  answer({ items, hasMore: false, nextCursor: null });
 
 function lookup(): void {
   fireEvent.change(screen.getByLabelText(/شناسهٔ رزرو این انبار/), { target: { value: held.id } });
@@ -193,6 +214,237 @@ it.each([
     expect(screen.queryByRole('button', { name: label })).toBeNull();
   },
 );
+
+it.each([
+  ['issue', 'ثبت خروج کالای رزروشده', 'CONSUMED', 'خروج کالای رزروشده ثبت شده است.'],
+  ['release', 'آزادسازی رزرو', 'RELEASED', 'رزرو آزاد شده است.'],
+] as const)(
+  'recovers fully reserved stock after reload and submits %s once',
+  async (action, label, status, message) => {
+    const first = render(await view(3));
+    write.mockResolvedValueOnce(answer({ reservations: [held] }));
+    read.mockResolvedValueOnce(answer(held));
+    fireEvent.submit(reservationForm());
+    await screen.findByText(held.id);
+    first.unmount();
+
+    render(await view(3, 3));
+    expectBalance(['۳', '۳', '۰']);
+    expect(screen.queryByText('رزرو کالا')).toBeNull();
+    expect(screen.getByLabelText(/شناسهٔ رزرو این انبار/)).toHaveValue('');
+    read.mockClear();
+    read.mockResolvedValueOnce(lastPage(held)).mockResolvedValueOnce(answer(held));
+    fireEvent.submit(activeListForm());
+    const select = await screen.findByRole('button', { name: 'بررسی این رزرو' });
+    expect(select).toHaveAccessibleDescription(expect.stringContaining(held.id));
+    expect(screen.getByText(held.id)).toBeInTheDocument();
+    expect(screen.queryByText(label)).toBeNull();
+    expect(read.mock.calls[0]?.[0]).toMatchObject({
+      path: activePath,
+      credential: { organizationId: OWNER },
+    });
+    fireEvent.click(select);
+    const end = await screen.findByRole<HTMLButtonElement>('button', { name: label });
+    expect(read.mock.calls[1]?.[0]).toMatchObject({
+      path: `/v1/stock/reservations/${held.id}`,
+      credential: { organizationId: OWNER },
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockResolvedValueOnce(answer({ ...held, version: 2, status, endedAt }));
+    fireEvent.submit(end.form!);
+    expect(end).toBeDisabled();
+    fireEvent.submit(end.form!);
+    await screen.findByText(message);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write.mock.calls[1]?.[0]).toMatchObject({
+      method: 'POST',
+      path: `/v1/stock/reservations/${held.id}/${action}`,
+      body: { expectedVersion: held.version },
+      credential: { organizationId: OWNER },
+      idempotencyKey: expect.any(String),
+    });
+    expect(revalidatePath).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/ثبت خروج کالای رزروشده|آزادسازی رزرو/)).toBeNull();
+  },
+);
+
+it('clears stale holds and commands when changing the selected stock item', async () => {
+  const other = { ...held, stockItemId: `SKI_${'1'.repeat(26)}`, id: `SRV_${'1'.repeat(26)}` };
+  render(await view(9, 3, true, other));
+  read.mockClear();
+  read
+    .mockResolvedValueOnce(lastPage(held))
+    .mockResolvedValueOnce(lastPage(other))
+    .mockResolvedValueOnce(answer(other));
+  fireEvent.submit(activeListForm());
+  await screen.findByText(held.id);
+  const list = activeListForm(2);
+  await waitFor(() => expect(screen.queryByText(held.id)).toBeNull());
+  await waitFor(() => expect(screen.getByText('نمایش رزروهای فعال')).toBeEnabled());
+  fireEvent.submit(list);
+  await screen.findByText(other.id);
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی این رزرو' }));
+  await screen.findByText('آزادسازی رزرو');
+  activeListForm(1);
+  await waitFor(() => expect(screen.queryByText('آزادسازی رزرو')).toBeNull());
+  expect(screen.queryByText(/ثبت خروج کالای رزروشده|SRV_/)).toBeNull();
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual([
+    activePath,
+    activePath.replace(held.stockItemId, other.stockItemId),
+    `/v1/stock/reservations/${other.id}`,
+  ]);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(['list', 'select'])(
+  'keeps a failed %s read out of the write retry flow',
+  async (action) => {
+    render(await view(3, 3));
+    if (action === 'select') read.mockResolvedValueOnce(lastPage(held));
+    read.mockRejectedValueOnce(new Error('private upstream detail'));
+    fireEvent.submit(activeListForm());
+    if (action === 'select')
+      fireEvent.click(await screen.findByRole('button', { name: 'بررسی این رزرو' }));
+    await screen.findByText('بررسی رزرو ممکن نشد. دوباره تلاش کنید.');
+    expect(
+      screen.queryByText(/private upstream detail|پیگیری همان درخواست|آزادسازی رزرو/),
+    ).toBeNull();
+    expect(screen.getByText('نمایش رزروهای فعال')).toBeEnabled();
+    expect(write).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
+  },
+);
+
+it('pages through a partially reserved item using the signed cursor, then starts over', async () => {
+  const items = Array.from({ length: RESERVATIONS_PER_PAGE }, (_, index) => ({
+    ...held,
+    id: `SRV_${String(RESERVATIONS_PER_PAGE - index).padStart(ULID.length, '0')}`,
+  }));
+  const nextCursor = items.at(-1)!.id;
+  const reserved = (items.length + 1) * held.quantity;
+  render(await view(reserved + 1, reserved));
+  expect(screen.getByText('رزرو کالا')).toBeInTheDocument();
+  read.mockClear();
+  read
+    .mockResolvedValueOnce(answer({ items, hasMore: true, nextCursor }))
+    .mockResolvedValueOnce(lastPage(held))
+    .mockResolvedValueOnce(lastPage());
+  fireEvent.submit(activeListForm());
+  const next = await screen.findByRole<HTMLButtonElement>('button', { name: 'صفحهٔ بعدی رزروها' });
+  expect(screen.getAllByText('بررسی این رزرو')).toHaveLength(RESERVATIONS_PER_PAGE);
+  const injected = new FormData(next.form!);
+  injected.set('cursor', held.id);
+  expect(await submitStockReservation(injected)).toMatchObject({ kind: 'REFUSED' });
+  fireEvent.click(next);
+  await screen.findByText(held.id);
+  expect(screen.queryByText(nextCursor)).toBeNull();
+  expect(screen.queryByText('صفحهٔ بعدی رزروها')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'نمایش رزروهای فعال' }));
+  await screen.findByText(/رزرو فعالی در این صفحه پیدا نشد/);
+  expect(screen.queryByText(held.id)).toBeNull();
+  expect(read.mock.calls.map(([call]) => call.path)).toEqual([
+    activePath,
+    `${activePath}&cursor=${nextCursor}`,
+    activePath,
+  ]);
+  expect(write).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['due', { ...held, expiresAt: endedAt }],
+  ['expired', { ...held, expiresAt: endedAt, status: 'EXPIRED', version: 2, endedAt }],
+  ['foreign tenant', foreign],
+  ['foreign holder', { ...held, holderOrganizationId: OTHER }],
+  ['foreign warehouse', { ...held, warehouseId: `WHS_${'1'.repeat(26)}` }],
+  ['another stock item', { ...held, stockItemId: `SKI_${'1'.repeat(26)}` }],
+] as const)('rejects the entire active page containing a %s hold', async (_reason, row) => {
+  render(await view(6, 6));
+  const first = { ...held, warehouseId: row.warehouseId, id: `SRV_${'1'.repeat(26)}` };
+  read.mockResolvedValueOnce(lastPage(first, row));
+  fireEvent.submit(activeListForm());
+  await screen.findByText(/بررسی این رزرو در انبار/);
+  expect(
+    screen.queryByText(/SRV_|بررسی این رزرو$|ثبت خروج کالای رزروشده|آزادسازی رزرو/),
+  ).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['due', held],
+  ['consumed', consumed],
+  ['foreign', foreign],
+  ['wrong warehouse', { ...held, warehouseId: `WHS_${'1'.repeat(26)}` }],
+  ['wrong item', { ...held, stockItemId: `SKI_${'1'.repeat(26)}` }],
+  ['changed quantity', { ...held, quantity: held.quantity + 1 }],
+] as const)('withholds commands when a listed hold is now %s', async (reason, row) => {
+  jest.mocked(Date.now).mockReturnValue(Date.parse(createdAt));
+  render(await view(3, 3));
+  read
+    .mockResolvedValueOnce(lastPage({ ...held, expiresAt: endedAt }))
+    .mockResolvedValueOnce(answer({ ...row, expiresAt: endedAt }));
+  fireEvent.submit(activeListForm());
+  const select = await screen.findByRole('button', { name: 'بررسی این رزرو' });
+  if (reason === 'due') jest.mocked(Date.now).mockReturnValue(Date.parse(endedAt));
+  fireEvent.click(select);
+  await screen.findByText(/بررسی این رزرو در انبار/);
+  expect(screen.queryByText(/SRV_|ثبت خروج کالای رزروشده|آزادسازی رزرو/)).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('rechecks CSRF, authority and signed scope for both listing and selecting, before any read', async () => {
+  render(await view(3, 3));
+  const list = activeListForm();
+  read.mockResolvedValueOnce(lastPage(held));
+  const page = await submitStockReservation(new FormData(list));
+  if (page.kind !== 'ACTIVE_PAGE') throw new Error('Expected an active page');
+  expect(page.items).toEqual([
+    { id: held.id, quantity: held.quantity, createdAt, expiresAt: null, token: expect.any(String) },
+  ]);
+  read.mockClear();
+  for (const [action, token] of [
+    ['list', new FormData(list).get(REPLAY_FIELD)!],
+    ['select', page.items[0]!.token],
+  ] as const) {
+    const packet = new FormData(list);
+    packet.set(RESERVATION_ACTION_FIELD, action);
+    packet.set(REPLAY_FIELD, token);
+    packet.append(REPLAY_FIELD, token);
+    expect(await submitStockReservation(packet)).toMatchObject({ kind: 'REFUSED' });
+    packet.set(REPLAY_FIELD, token);
+    for (const caller of [
+      null,
+      { ...session, accessToken: actingAccessToken(OWNER, ['AUDITOR', 'OPERATOR']) },
+      { ...session, organizationId: OTHER, accessToken: actingAccessToken(OTHER) },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(caller);
+      expect(await submitStockReservation(packet)).toMatchObject({ kind: 'REFUSED' });
+    }
+    for (const [field, value] of [
+      [CSRF_FIELD, 'bad'],
+      [REPLAY_FIELD, 'bad'],
+      [RESERVATION_ACTION_FIELD, action === 'select' ? 'list' : 'select'],
+      [RESERVATION_ACTION_FIELD, 'issue'],
+      [RESERVATION_ID_FIELD, held.id],
+    ] as const) {
+      const changed = new FormData(list);
+      changed.set(RESERVATION_ACTION_FIELD, action);
+      changed.set(REPLAY_FIELD, token);
+      changed.set(field, value);
+      expect(await submitStockReservation(changed)).toMatchObject({ kind: 'REFUSED' });
+    }
+  }
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('keeps fully reserved stock out of the recovery controls for a reader', async () => {
+  render(await view(3, 3, false));
+  expectBalance(['۳', '۳', '۰']);
+  expect(screen.queryByText('نمایش رزروهای فعال')).toBeNull();
+  expect(screen.queryByRole('combobox', { name: /کالای دارای رزرو/ })).toBeNull();
+});
 
 it('replays a lost receipt with the exact key and body, making a single movement', async () => {
   const { rerender } = render(await view());

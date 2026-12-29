@@ -62,8 +62,8 @@ import type {
 
 import type { AdjustableItem } from './InventoryCommandForm';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
-import { ReservationPanel } from './ReservationPanel';
-import { RESERVATION_TARGET, type ReservationForms } from './reservation-form-state';
+import { ReservationPanel, type ReservationPanelForms } from './ReservationPanel';
+import { RESERVATION_TARGET } from './reservation-form-state';
 import { shipmentNavigation, shipmentPosition } from './shipment-navigation';
 
 /**
@@ -525,21 +525,29 @@ function reservationForms(
   session: WebSession,
   warehouseId: string,
   page: StockPage,
-): ReservationForms | null {
+): ReservationPanelForms | null {
   const submission = mintReservationSubmission(session, { action: 'reserve' });
   if (!submission || !isWarehouseId(warehouseId)) return null;
   const ttl = inventoryReplayWindowSeconds();
+  const items = page.items.filter(
+    (item) =>
+      item.warehouseId === warehouseId &&
+      STOCK_ITEM_ID_PATTERN.test(item.id) &&
+      PRODUCT_ID_PATTERN.test(item.productId) &&
+      item.reservedQuantity + item.availableQuantity === item.onHandQuantity,
+  );
   return {
     lookup: signPayload(session, RESERVATION_TARGET, { warehouseId }, ttl),
-    choices: page.items
-      .filter(
-        (item) =>
-          item.warehouseId === warehouseId &&
-          STOCK_ITEM_ID_PATTERN.test(item.id) &&
-          PRODUCT_ID_PATTERN.test(item.productId) &&
-          item.availableQuantity > 0 &&
-          item.reservedQuantity + item.availableQuantity === item.onHandQuantity,
-      )
+    activeChoices: items
+      .filter((item) => item.reservedQuantity > 0)
+      .map(({ id: stockItemId, productId, reservedQuantity }) => ({
+        stockItemId,
+        productId,
+        reservedQuantity,
+        token: signPayload(session, RESERVATION_TARGET, { warehouseId, stockItemId }, ttl),
+      })),
+    choices: items
+      .filter((item) => item.availableQuantity > 0)
       .map(({ id: stockItemId, productId, availableQuantity }) => ({
         stockItemId,
         productId,
@@ -842,7 +850,7 @@ function StockSection({
   supplierPerformance,
 }: {
   selection: InventorySelection;
-  reservations: ReservationForms | null;
+  reservations: ReservationPanelForms | null;
   stockTargets: StockTargets;
   query: InContext<InventoryQuery>;
   write?: InventoryWriteView;
