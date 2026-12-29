@@ -2317,23 +2317,17 @@ test('both restored purchases retain consumed stock, outbound delivery and buyer
 
 // Vary only the synthetic input before the adapter generates its independent
 // archive and transaction pins. Editing rows.json alone also breaks a pin.
-/** @param {string} secondReceipt @returns {Promise<typeof offlineRecovery>} */
-async function timedPurchases(secondReceipt) {
+/**
+ * @param {string} scenario @param {(source: string) => string} customize
+ * @returns {Promise<typeof offlineRecovery>}
+ */
+async function offlineFixture(scenario, customize) {
   const fixture = new URL('./province-offline-recovery.mjs', import.meta.url);
-  fixture.search = secondReceipt === simultaneous ? '?simultaneous' : '?premature';
+  fixture.search = scenario;
   const hooks = registerHooks({
     load(url, context, next) {
       if (url !== fixture.href) return next(url, context);
-      const firstDelivery = "'2026-11-30T10:00:00.000Z'";
-      const source = readFileSync(fixture, 'utf8')
-        .replace(
-          "deliveredAt: '2026-11-30T11:00:00.000Z'",
-          'deliveredAt: buyer === 0 ? ' + firstDelivery + " : '2026-11-30T11:00:00.000Z'",
-        )
-        .replace(
-          "receiptConfirmedAt: '2026-11-30T12:00:00.000Z'",
-          'receiptConfirmedAt: i === 0 ? ' + firstDelivery + ' : ' + JSON.stringify(secondReceipt),
-        );
+      const source = customize(readFileSync(fixture, 'utf8'));
       return { format: 'module', shortCircuit: true, source };
     },
   });
@@ -2342,6 +2336,22 @@ async function timedPurchases(secondReceipt) {
   } finally {
     hooks.deregister();
   }
+}
+
+/** @param {string} secondReceipt @returns {Promise<typeof offlineRecovery>} */
+function timedPurchases(secondReceipt) {
+  const firstDelivery = "'2026-11-30T10:00:00.000Z'";
+  return offlineFixture(secondReceipt === simultaneous ? 'simultaneous' : 'premature', (source) =>
+    source
+      .replace(
+        "deliveredAt: '2026-11-30T11:00:00.000Z'",
+        'deliveredAt: buyer === 0 ? ' + firstDelivery + " : '2026-11-30T11:00:00.000Z'",
+      )
+      .replace(
+        "receiptConfirmedAt: '2026-11-30T12:00:00.000Z'",
+        'receiptConfirmedAt: i === 0 ? ' + firstDelivery + ' : ' + JSON.stringify(secondReceipt),
+      ),
+  );
 }
 
 /** @param {unknown} error */
@@ -2908,6 +2918,9 @@ test('intact offline rollback preserves each buyer’s receipt history, issued o
         assert.equal(rfq.totalQuantity, quantity);
         assert.equal(quotation.organizationId, organizationId);
         assert.equal(quotation.rfqId, rfq.id);
+        assert.equal(quotation.status, 'SUBMITTED');
+        assert.equal(quotation.withdrawnAt, null);
+        assert.equal(quotation.supplierOrganizationId, 'supplier-' + i);
         assert.equal(quotation.amountMinor, unitPriceMinor);
         assert.equal(quotation.revision, 3);
         assert.equal(receipts.length, quotation.revision);
@@ -2953,6 +2966,83 @@ test('intact offline rollback preserves each buyer’s receipt history, issued o
   assert.equal(report.restartRecommendation?.slot, 'previous');
   assertNoPurchaseOrderDetails(JSON.stringify(report));
 });
+
+/** @param {unknown} error @returns {boolean} */
+function privateProcurementFailure(error) {
+  assert.ok(error instanceof Error && 'provinceFailure' in error);
+  assert.equal(error.message, 'Province restore drill failed during transaction check.');
+  assert.deepEqual(
+    error.provinceFailure,
+    provinceRestoreFailure({ phase: 'transaction check', database: 'rasta_procurement' }),
+  );
+  const output = error.message + JSON.stringify(error);
+  assertNoPurchaseOrderDetails(output);
+  assert.doesNotMatch(output, /quote-[01]|ORG-DRILL-|rfq-[01]|[0-9a-f]{64}|\d{16,}/);
+  return true;
+}
+
+// These prices differ by one rial but round to the same JavaScript Number.
+const loweredPrice = firstQuoteRial - 1n;
+for (const { fault, buyer = 0, ...changes } of [
+  { fault: 'a substituted supplier', buyer: 1, order: { supplierOrganizationId: 'supplier-0' } },
+  {
+    fault: 'a missing supplier on both records',
+    quotation: { supplierOrganizationId: '' },
+    order: { supplierOrganizationId: '' },
+  },
+  {
+    fault: 'a consistently repriced order and line',
+    order: { amountMinor: (2n * loweredPrice).toString() },
+    line: { unitPriceMinor: loweredPrice.toString() },
+  },
+  { fault: 'a foreign order', order: { organizationId: tenants[1] } },
+  { fault: 'a foreign line', line: { organizationId: tenants[1] } },
+  { fault: 'a different RFQ', order: { rfqId: 'rfq-1' } },
+  { fault: 'a different quotation', order: { quotationId: 'quote-1' } },
+  { fault: 'a detached line', line: { purchaseOrderId: 'po-1' } },
+  { fault: 'an unawarded RFQ', rfq: { status: 'OPEN' } },
+  { fault: 'an unsubmitted quotation', quotation: { status: 'DRAFT' } },
+  { fault: 'a withdrawn quotation', quotation: { withdrawnAt: '2026-01-02T09:30:00.000Z' } },
+  { fault: 'a void order', order: { status: 'VOID' } },
+  {
+    fault: 'a quantity exceeding the RFQ',
+    order: { amountMinor: (3n * firstQuoteRial).toString() },
+    line: { quantity: 3 },
+  },
+  { fault: 'an incorrect total', order: { amountMinor: (2n * firstQuoteRial + 1n).toString() } },
+  {
+    fault: 'a noncanonical unit price',
+    quotation: { amountMinor: '0' + firstQuoteRial },
+    line: { unitPriceMinor: '0' + firstQuoteRial },
+  },
+  {
+    fault: 'a zero bid',
+    quotation: { amountMinor: '0' },
+    order: { amountMinor: '0' },
+    line: { unitPriceMinor: '0' },
+  },
+]) {
+  test(`offline restore rejects ${fault} even with recomputed manifests`, async (t) => {
+    const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const createRecovery = await offlineFixture(fault, (source) =>
+      source.replace(
+        'const records = check && transactions(database, check);',
+        `$&
+        if (database === PROCUREMENT) {
+          const [, , rfq, quotation, order, line] = records[${buyer}];
+          const changes = ${JSON.stringify(changes)};
+          Object.assign(rfq, changes.rfq);
+          Object.assign(quotation, changes.quotation);
+          Object.assign(order, changes.order);
+          Object.assign(line, changes.line);
+        }`,
+      ),
+    );
+    const adapter = await createRecovery(root, profile, revision);
+    await assert.rejects(adapter.restore(recoveryPlan(profile)), privateProcurementFailure);
+  });
+}
 
 test('offline receipt checks reject broken or foreign revisions without repairing or disclosing them', async (t) => {
   const { restored, procurementFile } = await offlineRestore(t, profile);
@@ -3044,21 +3134,7 @@ test('offline receipt checks reject broken or foreign revisions without repairin
   ]) {
     const damaged = JSON.stringify({ rows, records });
     writeFileSync(procurementFile, damaged);
-    await assert.rejects(restored.recheck(), (error) => {
-      assert.ok(error instanceof Error && 'provinceFailure' in error);
-      assert.equal(error.message, 'Province restore drill failed during transaction check.');
-      assert.deepEqual(
-        error.provinceFailure,
-        provinceRestoreFailure({
-          phase: 'transaction check',
-          database: 'rasta_procurement',
-        }),
-      );
-      const output = error.message + JSON.stringify(error);
-      assertNoPurchaseOrderDetails(output);
-      assert.doesNotMatch(output, /quote-[01]|ORG-DRILL-|rfq-[01]|[0-9a-f]{64}/);
-      return true;
-    });
+    await assert.rejects(restored.recheck(), privateProcurementFailure);
     assert.equal(readFileSync(procurementFile, 'utf8'), damaged);
   }
 });

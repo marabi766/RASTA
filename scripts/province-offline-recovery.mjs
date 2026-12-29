@@ -594,6 +594,48 @@ export function quotationReceiptDigest(organizationId, rfq, quotation, receipts)
     : null;
 }
 
+// Each synthetic buyer has one winning quotation and one issued line. Check
+// their relationship on readback even if the source pinned inconsistent rows.
+/** @param {unknown} records @returns {void} */
+function checkIssuedPurchaseOrders(records) {
+  if (!Array.isArray(records) || records.length !== TENANTS.length) throw new Error();
+  for (const [index, org] of TENANTS.entries()) {
+    const tables = records[index];
+    if (!Array.isArray(tables)) throw new Error();
+    const [, , rfq, quotation, order, line] = tables;
+    if (
+      !tenantRow(rfq, org) ||
+      rfq.status !== 'AWARDED' ||
+      !tenantRow(quotation, org) ||
+      quotation.rfqId !== rfq.id ||
+      quotation.status !== 'SUBMITTED' ||
+      quotation.withdrawnAt !== null ||
+      !nonempty(quotation.supplierOrganizationId) ||
+      !tenantRow(order, org) ||
+      order.status !== 'ISSUED' ||
+      order.rfqId !== rfq.id ||
+      order.quotationId !== quotation.id ||
+      order.supplierOrganizationId !== quotation.supplierOrganizationId
+    )
+      throw new Error();
+
+    const unitPriceMinor = quotation.amountMinor;
+    if (
+      !line ||
+      line.organizationId !== org ||
+      line.purchaseOrderId !== order.id ||
+      !Number.isSafeInteger(line.quantity) ||
+      line.quantity <= 0 ||
+      line.quantity !== rfq.totalQuantity ||
+      typeof unitPriceMinor !== 'string' ||
+      !/^[1-9]\d*$/.test(unitPriceMinor) ||
+      line.unitPriceMinor !== unitPriceMinor ||
+      order.amountMinor !== (BigInt(line.quantity) * BigInt(unitPriceMinor)).toString()
+    )
+      throw new Error();
+  }
+}
+
 /** @param {unknown} start @param {unknown} end @returns {boolean} */
 function inSequence(start, end) {
   return nonempty(start) && nonempty(end) && Date.parse(start) <= Date.parse(end);
@@ -1067,6 +1109,7 @@ export async function offlineRecovery(root, profile, revision) {
     if (check && input === check.sql) {
       const observed = readbackDeliveries.getStore();
       if (!observed) throw new Error();
+      if (database === PROCUREMENT) checkIssuedPurchaseOrders(records);
       const evidence = Array.isArray(records)
         ? fingerprints(database, records, check, observed)
         : null;
