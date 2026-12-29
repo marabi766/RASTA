@@ -486,6 +486,32 @@ describe('ClaimService', () => {
   });
 
   describe('review', () => {
+    it('offers decisions only during review to the current configured user, without disclosing the ceiling', async () => {
+      const h = harness({
+        authority: { decisionRoles: ['FLEET_MANAGER'], approvalCeilingMinor: 12345n },
+      });
+      const detail = (roles: string[], authType: RequestContext['authType'] = 'USER') =>
+        run(() => h.service.getClaim(ASSET_ID, CLAIM_ID), { roles, authType });
+
+      expect((await detail(['FLEET_MANAGER'])).canDecide).toBeUndefined();
+      await run(() => h.service.startReview(ASSET_ID, CLAIM_ID, {}));
+      const authorized = await detail(['FLEET_MANAGER']);
+      expect(authorized.canDecide).toBe(true);
+      expect(authorized).not.toHaveProperty('approvalCeilingMinor');
+      expect(authorized).not.toHaveProperty('decisionRoles');
+      expect((await detail(['ORGANIZATION_ADMIN'])).canDecide).toBeUndefined();
+      expect((await detail(['SYSTEM_ADMIN'], 'SERVICE')).canDecide).toBeUndefined();
+      expect((await detail(['SYSTEM_ADMIN'])).canDecide).toBe(true);
+
+      await run(
+        () => h.service.decide(ASSET_ID, CLAIM_ID, { decision: 'REJECTED', notes: 'تکراری' }),
+        {
+          roles: ['FLEET_MANAGER'],
+        },
+      );
+      expect((await detail(['FLEET_MANAGER'])).canDecide).toBeUndefined();
+    });
+
     it('moves SUBMITTED to UNDER_REVIEW and names the reviewer on the event', async () => {
       const h = harness();
       const claim = await run(() => h.service.startReview(ASSET_ID, CLAIM_ID, {}));

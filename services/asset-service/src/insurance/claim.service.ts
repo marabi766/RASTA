@@ -37,6 +37,7 @@ import { negativeAmountRefusal, storedAmountRefusal } from './negative-amount';
 import {
   assertMayDecideClaim,
   assertWithinApprovalCeiling,
+  mayDecideClaim,
   type ClaimAuthority,
 } from './claim-access';
 
@@ -50,6 +51,7 @@ export type ClaimReceipt = z.infer<typeof claimReceiptSchema>;
 
 type ClaimDetail = InsuranceClaimDetailView & {
   coveragePeriod: Pick<InsurancePolicyView, 'validFrom' | 'validTo'>;
+  canDecide?: true;
 };
 
 function withinTerm(incident: Date, policy: { validFrom: Date; validTo: Date }): boolean {
@@ -169,6 +171,9 @@ export class ClaimService {
 
     return {
       ...toClaimView(claim),
+      ...(claim.status === 'UNDER_REVIEW' && mayDecideClaim(this.authority)
+        ? { canDecide: true as const }
+        : {}),
       coveragePeriod: {
         validFrom: policy.validFrom.toISOString(),
         validTo: policy.validTo.toISOString(),
