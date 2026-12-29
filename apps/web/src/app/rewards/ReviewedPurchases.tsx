@@ -140,7 +140,12 @@ function ReversalResult({
 
 type Batch = Extract<PurchaseReversalsActionResult, { kind: 'batch' }>;
 type DetailItem = Extract<Details, { kind: 'batch' }>['items'][number];
-type DetailRead = { source: Lookup | Batch; result: Details | { kind: 'loading' } };
+type SelectionRead = {
+  source: Lookup | Batch;
+  receiptHandle: string | undefined;
+  result?: Details | { kind: 'loading' };
+  receipts?: PurchaseReceiptsActionResult | { kind: 'loading' };
+};
 
 function AwardDetails({
   item,
@@ -193,8 +198,15 @@ export function ReversalResults({
   numbers?: number[];
   onDenied: (failure: { kind: 'forbidden' } | Extract<Details, { kind: 'REFUSED' }>) => void;
 }): React.JSX.Element {
-  const [read, setRead] = useState<DetailRead>();
-  const result = read?.source === source ? read.result : undefined;
+  const [read, setRead] = useState<SelectionRead>();
+  const active = read?.source === source ? read : undefined;
+  const result = active?.result;
+  const receipts = active?.receipts;
+  const receiptHandle = active
+    ? active.receiptHandle
+    : source.kind === 'batch' || source.kind === 'found'
+      ? source.receiptHandle
+      : undefined;
   const rows = source.kind === 'batch' ? source.items : [source];
   // Only settled rows have a detail reference. Preserve their original input numbers across gaps.
   const selected = rows.flatMap((row, index) =>
@@ -202,7 +214,12 @@ export function ReversalResults({
       ? [{ index, reference: row.detailRef, number: numbers?.[index] ?? 1 }]
       : [],
   );
-  const busy = result?.kind === 'loading';
+  const receiptRows = rows.flatMap((row, index) =>
+    row.kind === 'found' && row.reversal.status === 'APPLIED' && !row.reversal.hasPendingCase
+      ? [index]
+      : [],
+  );
+  const busy = result?.kind === 'loading' || receipts?.kind === 'loading';
 
   async function load(): Promise<void> {
     if (busy || !selected.length) return;
@@ -210,7 +227,7 @@ export function ReversalResults({
     form.set(CSRF_FIELD, csrf);
     form.set(SUBMISSION_FIELD, submission);
     for (const row of selected) form.append('reversalDetailRef', row.reference);
-    const request: DetailRead = { source, result: { kind: 'loading' } };
+    const request: SelectionRead = { source, receiptHandle, result: { kind: 'loading' } };
     setRead(request);
     let response: Details;
     try {
@@ -224,11 +241,56 @@ export function ReversalResults({
       return onDenied(response);
     if (response.kind === 'batch' && response.items.length !== selected.length)
       response = { kind: 'unavailable' };
-    setRead((current) => (current === request ? { source, result: response } : current));
+    setRead((current) => (current === request ? { ...request, result: response } : current));
+  }
+
+  async function checkReceipts(): Promise<void> {
+    if (busy || !receiptHandle || !receiptRows.length) return;
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(SUBMISSION_FIELD, submission);
+    form.set('receiptHandle', receiptHandle);
+    const request: SelectionRead = { source, receiptHandle, receipts: { kind: 'loading' } };
+    setRead(request);
+    let response: PurchaseReceiptsActionResult;
+    try {
+      response = await submitPurchaseReceipts(form, 'reversals');
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    if (response.kind === 'forbidden') return onDenied({ kind: 'forbidden' });
+    if (response.kind === 'REFUSED' && response.reason !== 'SESSION_UNAVAILABLE')
+      return onDenied(response);
+    if (response.kind === 'batch' && response.receipts.length !== receiptRows.length)
+      response = { kind: 'unavailable' };
+    const nextHandle =
+      response.kind === 'batch' || response.kind === 'more'
+        ? response.recheckRef
+        : response.kind === 'invalid'
+          ? undefined
+          : receiptHandle;
+    setRead((current) =>
+      current === request ? { source, receiptHandle: nextHandle, receipts: response } : current,
+    );
   }
 
   function renderRow(row: Lookup, index: number): React.JSX.Element | null {
     const heading = numbers ? 'h4' : 'h3';
+    const slot = receiptRows.indexOf(index);
+    if (receipts && slot >= 0) {
+      if (receipts.kind !== 'batch') return null;
+      const receipt = receipts.receipts[slot];
+      return receipt ? (
+        <ReceiptConfirmation receiptRef={receipt}>
+          <p className="text-sm">
+            کسر کامل امتیازهای این خرید با ریز پاداش‌ها و نتیجهٔ خرید تطبیق داده شد.
+          </p>
+        </ReceiptConfirmation>
+      ) : (
+        <p role="status">برای این برگشت رسید کسر کامل امتیاز تأیید نشد.</p>
+      );
+    }
     if (row.kind !== 'found' || !result)
       return <ReversalResult result={row} totalsHeading={heading} />;
     // A detail read replaces the earlier snapshot, including on an unknown result or outage.
@@ -247,7 +309,7 @@ export function ReversalResults({
     <div className="space-y-3" aria-busy={busy}>
       {selected.length > 0 && result?.kind !== 'invalid' && (
         <Button type="button" disabled={busy} onClick={() => void load()}>
-          {busy
+          {result?.kind === 'loading'
             ? 'در حال دریافت جزئیات پاداش…'
             : result?.kind === 'batch'
               ? 'بررسی دوبارهٔ جزئیات پاداش خرید'
@@ -255,6 +317,32 @@ export function ReversalResults({
                 ? 'تلاش دوباره برای دریافت جزئیات پاداش خرید'
                 : 'نمایش جزئیات پاداش خرید'}
         </Button>
+      )}
+      {receiptHandle && receiptRows.length > 0 && (
+        <div className="space-y-1">
+          <Button type="button" disabled={busy} onClick={() => void checkReceipts()}>
+            {receipts?.kind === 'loading'
+              ? 'در حال بررسی رسید برگشت‌ها…'
+              : receipts?.kind === 'more'
+                ? 'ادامهٔ بررسی رسید برگشت‌ها'
+                : receipts
+                  ? 'بررسی دوبارهٔ رسید برگشت‌ها'
+                  : 'بررسی رسید کسر امتیاز برگشت‌ها'}
+          </Button>
+          <p className="text-sm text-content-muted">
+            فقط رسید آزمایشی برگشت‌های کامل و بدون پروندهٔ باز بررسی می‌شود. این بررسی امتیازی را
+            تغییر نمی‌دهد.
+          </p>
+        </div>
+      )}
+      {receipts && receipts.kind !== 'batch' && receipts.kind !== 'loading' && (
+        <p role={receipts.kind === 'more' ? 'status' : 'alert'}>
+          {receipts.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[receipts.reason]
+            : receipts.kind === 'invalid'
+              ? 'این انتخاب دیگر معتبر نیست. برگشت را دوباره بررسی کنید.'
+              : receiptMessages[receipts.kind]}
+        </p>
       )}
       {result?.kind === 'batch' && result.balance !== undefined && (
         <div role="status" className="space-y-1">
@@ -380,19 +468,22 @@ export function PurchaseReversalLookup({
         <Button type="submit" disabled={busy}>
           {lookupLabel(result)}
         </Button>
-        {receipts && !denied && !invalidReceipt && (
-          <Button
-            type="button"
-            tone="secondary"
-            disabled={busy}
-            onClick={(event) => {
-              const form = event.currentTarget.form;
-              if (form?.reportValidity()) void lookup(form, true);
-            }}
-          >
-            {receiptLabel(result)}
-          </Button>
-        )}
+        {receipts &&
+          !denied &&
+          !invalidReceipt &&
+          !(result?.kind === 'found' && result.receiptHandle) && (
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={busy}
+              onClick={(event) => {
+                const form = event.currentTarget.form;
+                if (form?.reportValidity()) void lookup(form, true);
+              }}
+            >
+              {receiptLabel(result)}
+            </Button>
+          )}
         <Button type="reset" tone="quiet">
           پاک کردن شناسه و نتیجه
         </Button>
@@ -424,6 +515,7 @@ export type ReviewedReceiptsRequest = {
 const ReviewedReceipts = createContext<readonly (string | null)[]>([]);
 const receiptMessages = {
   loading: 'در حال تطبیق رسیدهای کسر امتیاز…',
+  more: 'برای تطبیق رسیدها، بررسی سابقهٔ خرید را ادامه دهید.',
   invalid: 'اعتبار این درخواست پایان یافته است. خریدها را دوباره بررسی کنید.',
   forbidden: 'دسترسی به رسیدهای این خریدها تأیید نشد. صفحه را دوباره باز کنید.',
   unavailable: 'تطبیق رسیدهای این نوبت ممکن نشد. دوباره تلاش کنید.',
