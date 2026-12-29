@@ -94,7 +94,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     RECONCILIATION_CHECK,
-    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Never patch restored rows or regenerate fingerprints from them.',
+    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each intent names a wallet in the same organization and currency. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Never patch restored rows or regenerate fingerprints from them.',
   ],
   [
     INSURANCE_CHECK,
@@ -395,7 +395,10 @@ SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET bytea_output = 'hex';
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.wallet w
+       WHERE w.organization_id = t.organization_id AND w.id = t.wallet_id AND w.currency = t.currency
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_intent t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.payment_intent p

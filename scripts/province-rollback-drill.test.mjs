@@ -171,7 +171,7 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
   assert.doesNotMatch(
     stdout,
-    /(?:intent|task|resolution|journal|entry|account|return|reversal|transaction|settlement)-[01]|journalId|accountId|paymentIntentId|taskId|sourceReference|transactionId|settlementId|debitMinor|creditMinor/i,
+    /(?:intent|wallet|task|resolution|journal|entry|account|return|reversal|transaction|settlement)-[01]|journalId|accountId|walletId|paymentIntentId|taskId|sourceReference|transactionId|settlementId|debitMinor|creditMinor/i,
   );
   assert.doesNotMatch(
     stdout,
@@ -561,6 +561,17 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
   }
 });
 
+const ECONOMIC_LINK_FAULTS = [
+  'missing journal',
+  'detached account',
+  'foreign account',
+  'wrong currency',
+  'missing wallet',
+  'detached wallet',
+  'foreign wallet',
+  'wallet currency',
+];
+
 // Intercept only the CLI process. Track real gateway starts on a separate pipe
 // so every failure must leave stdout empty and stderr free of fixture values.
 /** @param {string} flag @param {string} fault @param {string} phase @param {string} [input] */
@@ -586,8 +597,8 @@ function traceCLI(flag, fault, phase, input) {
           : schedule(fn, delay, ...args);
     }
     const assetFault = fault === 'missing asset' || fault === 'swapped asset owners';
-    const ledgerFault = ['missing journal', 'detached account', 'foreign account', 'wrong currency'].includes(fault);
-    const owner = assetFault ? 'asset' : ledgerFault ? 'economic' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
+    const economicFault = ${ECONOMIC_LINK_FAULTS.includes(fault)};
+    const owner = assetFault ? 'asset' : economicFault ? 'economic' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
       { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset', tombstone: 'asset' }[fault] ?? 'procurement';
     function damageLinks(data) {
       const [a, b] = data.records;
@@ -595,6 +606,10 @@ function traceCLI(flag, fault, phase, input) {
       else if (fault === 'detached account') a[3].account.id = 'detached';
       else if (fault === 'foreign account') a[3].account.organizationId = b[3].account.organizationId;
       else if (fault === 'wrong currency') a[3].account.currency = 'USD';
+      else if (fault === 'missing wallet') delete a[0].wallet;
+      else if (fault === 'detached wallet') a[0].wallet.id = 'detached';
+      else if (fault === 'foreign wallet') a[0].wallet.organizationId = b[0].organizationId;
+      else if (fault === 'wallet currency') a[0].wallet.currency = 'USD';
       else if (fault === 'missing asset') a.splice(3, 1);
       else [a[3].organizationId, b[3].organizationId] = [b[3].organizationId, a[3].organizationId];
     }
@@ -604,7 +619,7 @@ function traceCLI(flag, fault, phase, input) {
       renameSync(from, to);
       if (basename(to) !== 'active.json') return;
       trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
-      if ((assetFault || ledgerFault) && phase === 'baseline') {
+      if ((assetFault || economicFault) && phase === 'baseline') {
         const rows = JSON.parse(fs.readFileSync(restored, 'utf8'));
         damageLinks(rows);
         writeFileSync(restored, JSON.stringify(rows));
@@ -623,7 +638,7 @@ function traceCLI(flag, fault, phase, input) {
         restored = file;
         trace('restore');
         if (fault === 'restore') throw new Error('private fixture failure');
-        if ((assetFault || ledgerFault) && phase === 'restore') {
+        if ((assetFault || economicFault) && phase === 'restore') {
           const rows = JSON.parse(data.toString());
           damageLinks(rows);
           data = JSON.stringify(rows);
@@ -654,7 +669,7 @@ function traceCLI(flag, fault, phase, input) {
       if (payment && !check && !['misrouted', '503'].includes(fault)) {
         const rows = JSON.parse(result.stdout);
         const links = rows.slice(-2);
-        if (/ORG-DRILL|intent-|task-|resolution-|amountMinor|90071992547|transaction-|settlement-|reversal-|journal-|account-|entry-/.test(options.input))
+        if (/ORG-DRILL|intent-|wallet-|walletId|task-|resolution-|amountMinor|90071992547|transaction-|settlement-|reversal-|journal-|account-|entry-/.test(options.input))
           trace('unsafe projection');
         if (originalInput && originalInput !== options.input) trace('changed gateway input');
         if (slot === 'candidate') {
@@ -718,14 +733,14 @@ function traceCLI(flag, fault, phase, input) {
         : phase === 'first check' ? checks === 1 && check
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && (assetFault || ledgerFault || ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault))) {
+      if (damage && restored && (assetFault || economicFault || ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'tombstone', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault))) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
           writeFileSync(archive, bytes);
         } else {
           const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
-          if (assetFault || ledgerFault) damageLinks(data);
+          if (assetFault || economicFault) damageLinks(data);
           if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
           if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
           if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
@@ -772,12 +787,10 @@ function traceCLI(flag, fault, phase, input) {
 for (const [flag, fault, phase] of [
   [OFFLINE, 'archive', 'restore'],
   [OFFLINE, 'restore', 'restore'],
-  ...['missing journal', 'detached account', 'foreign account', 'wrong currency'].flatMap(
-    (fault) => [
-      [ROLLBACK, fault, 'restore'],
-      [ROLLBACK, fault, 'baseline'],
-    ],
-  ),
+  ...ECONOMIC_LINK_FAULTS.flatMap((fault) => [
+    [ROLLBACK, fault, 'restore'],
+    [ROLLBACK, fault, 'baseline'],
+  ]),
   [GUIDED_INSURANCE, 'missing asset', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'baseline'],

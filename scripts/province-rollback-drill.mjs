@@ -166,10 +166,10 @@ function readPaymentLinks(root, tenants) {
 /** Reuse the restore verifier's intent → task → resolution checks.
  * @param {PaymentLinks} links @returns {Promise<string[][]>} */
 async function paymentChecks(links) {
-  const { paymentFingerprints } = await import('./province-offline-recovery.mjs');
+  const { reconciliationFingerprints } = await import('./province-offline-recovery.mjs');
   return links.map((rows, index) => [
     PAYMENT_FAULT,
-    ...paymentFingerprints(String(index), rows).map((digest) => digest ?? ''),
+    ...reconciliationFingerprints(String(index), rows).map((digest) => digest ?? ''),
   ]);
 }
 

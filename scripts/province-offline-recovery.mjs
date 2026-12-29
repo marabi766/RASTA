@@ -297,8 +297,16 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
       }
       case ECONOMIC: {
         const account = { organizationId, id: 'account-' + i, currency: 'IRR' };
+        const wallet = { organizationId, id: 'wallet-' + i, currency: 'IRR' };
         const payments = [
-          { organizationId, id: 'intent-' + i, amountMinor, currency: 'IRR' },
+          {
+            organizationId,
+            id: 'intent-' + i,
+            walletId: wallet.id,
+            amountMinor,
+            currency: wallet.currency,
+            wallet,
+          },
           { organizationId, id: 'task-' + i, paymentIntentId: 'intent-' + i },
           {
             organizationId,
@@ -668,10 +676,25 @@ function refundReferences(org, refund) {
   ]);
 }
 
-// Like the SQL, invalidate the digest of a broken link even if the supplied
-// rows would otherwise hash to the expected bytes.
+// The wallet is a separate lookup in SQL. Only the intent itself is hashed.
 /** @param {string} organizationId @param {readonly unknown[]} tables @returns {(string | null)[]} */
 export function paymentFingerprints(organizationId, [intent, task, resolution]) {
+  if (!tenantRow(intent, organizationId)) return [null, null, null];
+  const { wallet, ...row } = intent;
+  if (
+    !tenantRow(wallet, organizationId) ||
+    wallet.id !== row.walletId ||
+    !nonempty(row.currency) ||
+    wallet.currency !== row.currency
+  )
+    return [null, null, null];
+  return reconciliationFingerprints(organizationId, [row, task, resolution]);
+}
+
+// The rollback gateway checks only opaque references between these three rows.
+// Wallet identity and currency stay in the private restore.
+/** @param {string} organizationId @param {readonly unknown[]} tables @returns {(string | null)[]} */
+export function reconciliationFingerprints(organizationId, [intent, task, resolution]) {
   const validIntent = tenantRow(intent, organizationId);
   const validTask =
     validIntent && tenantRow(task, organizationId) && task.paymentIntentId === intent.id;
