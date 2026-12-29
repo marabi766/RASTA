@@ -987,6 +987,11 @@ export interface PersonalPurchaseStatementItem {
   statement: PersonalPurchaseStatement | null;
 }
 
+export interface PersonalPurchaseCompensationReceiptItem {
+  orderId: string;
+  receipt: PersonalPurchaseCompensationReceipt | null;
+}
+
 export interface PersonalPurchaseBreakdownItem {
   orderId: string;
   statement: PersonalPurchaseBreakdown | null;
@@ -1593,6 +1598,14 @@ export class RewardService {
     reversalId: string,
   ): Promise<PersonalPurchaseCompensationReceipt | null> {
     return this.personalFixture('parts').myCompensationReceiptByReversal(reversalId);
+  }
+
+  myPurchaseCompensationReceipts(
+    orderIds: readonly string[],
+  ): PersonalPurchaseCompensationReceiptItem[] {
+    const ids = validatedPurchaseLookupIds(orderIds);
+    const purchases = this.personalFixture('parts');
+    return ids.map((orderId) => ({ orderId, receipt: purchases.myCompensationReceipt(orderId) }));
   }
 
   myPurchaseBreakdowns(
