@@ -11,7 +11,12 @@ import {
 } from '@rasta/nest-common';
 import { PurchaseRewardConsumer } from '../src/consumers/purchase-reward.consumer';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
-import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
+import {
+  type JournalType,
+  Prisma,
+  PrismaClient,
+  type SettlementReversalStatus,
+} from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
@@ -34,6 +39,7 @@ const { a: buyer, b: supplier, c: foreign } = tenants();
 const orderId = id('ORD');
 const transactionId = id('TXN');
 const settlementId = id('STL');
+const purchaseJournalId = id('JRN');
 const at = new Date('2026-03-01T00:00:00.000Z');
 const completedAt = at.toISOString();
 const gross = 9007199254740993n;
@@ -137,20 +143,32 @@ interface Seed {
   linkedTransaction?: string;
   settlement?: string;
   transactionGross?: bigint;
+  transactionSettledAt?: Date;
   settlementGross?: bigint;
   commission?: bigint;
+  journal?: {
+    id?: string;
+    organizationId?: string;
+    transactionId?: string;
+    journalType?: JournalType;
+    reversesId?: string;
+    postedAt?: Date | null;
+    postedBy?: string;
+  } | null;
+  journalReversalOwner?: string;
   reversal?: SettlementReversalStatus;
   quarantine?: { table: 'settlement' | 'commission'; rowId: string; reason: string };
 }
 
 // Clone only column types in the test session. This permits inconsistent evidence
-// without writing posted records, creating journals or disabling a single trigger.
+// without writing to the ledger or disabling a single trigger.
 async function seed(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
   change: Seed,
 ): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_creation_quarantine ON COMMIT DROP AS TABLE public.settlement_creation_quarantine WITH NO DATA`;
   await insertEvidence(tx, change);
@@ -162,29 +180,47 @@ async function insertEvidence(
 ): Promise<void> {
   const transactionId = change.transaction ?? ownerOrder.economicTransactionId;
   const settlementId = change.settlement ?? ownerOrder.economicSettlementId;
+  const journalId =
+    settlementId === ownerOrder.economicSettlementId ? purchaseJournalId : id('JRN');
   const transactionGross = change.transactionGross ?? gross;
   const settlementGross = change.settlementGross ?? gross;
   const commission = change.commission ?? 1n;
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id,
       source_type, source_reference, transaction_type, business_line, status,
-      gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+      gross_amount_minor, commission_amount_minor, net_amount_minor, currency, settled_at)
     VALUES (${transactionId}, ${change.transactionOwner ?? buyer}, ${supplier},
       ${change.sourceType ?? 'ORDER'}, ${change.reference ?? orderId},
       ${change.transactionType ?? 'MARKETPLACE_ORDER'}::"TransactionType",
       ${change.businessLine ?? 'PARTS'}::"BusinessLine",
       ${change.status ?? 'SETTLED'}::"TransactionStatus",
-      ${transactionGross}, 1, ${transactionGross - 1n}, 'IRR')
+      ${transactionGross}, 1, ${transactionGross - 1n}, 'IRR', ${change.transactionSettledAt ?? at})
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id,
       payer_organization_id, payee_organization_id,
-      gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+      gross_amount_minor, commission_amount_minor, net_amount_minor, currency, journal_id, settled_by, settled_at)
     VALUES (${settlementId}, ${change.settlementOwner ?? buyer},
       ${change.linkedTransaction ?? transactionId}, ${change.payer ?? buyer},
       ${change.payee ?? supplier}, ${settlementGross}, ${commission},
-      ${settlementGross - commission}, 'IRR')
+      ${settlementGross - commission}, 'IRR', ${journalId}, ${ITEST_ACTOR}, ${at})
   `;
+  if (change.journal !== null) {
+    const journal = { postedAt: at, ...change.journal };
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type,
+        reverses_id, posted_by, posted_at)
+      VALUES (${journal.id ?? journalId}, ${journal.organizationId ?? buyer},
+        ${journal.transactionId ?? transactionId}, ${journal.journalType ?? 'SETTLEMENT'}::"JournalType",
+        ${journal.reversesId ?? null}, ${journal.postedBy ?? ITEST_ACTOR}, ${journal.postedAt})
+    `;
+  }
+  if (change.journalReversalOwner) {
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, reverses_id)
+      VALUES (${id('JRN')}, ${change.journalReversalOwner}, ${transactionId}, 'REVERSAL', ${journalId})
+    `;
+  }
   // By default only an unrelated transaction is quarantined.
   const { table, rowId, reason } = change.quarantine ?? {
     table: 'settlement',
@@ -406,27 +442,45 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
     );
   }
 
-  it.each<Seed>([{}, { reversal: 'REJECTED' }])('previews exact points with %j', async (change) => {
-    await withEvidence(change, async ({ reader, decide }) => {
-      const expected = {
-        eligible: true,
-        source: { organizationId: buyer, triggerEvent: event.eventName, sourceReference: orderId },
-        userId: ITEST_ACTOR,
-        candidates: [{ ruleId: 'rule', points: 15, periodKey: 'ALL' }],
-      };
-      await expect(decide()).resolves.toStrictEqual(expected);
-      await expect(decide()).resolves.toStrictEqual(expected);
-      await asActor({ organizationId: foreign }, async () => {
-        await expect(reader.settlement(buyer, orderId)).resolves.toBeNull();
-        await expect(decide()).resolves.toStrictEqual({
-          eligible: false,
-          reason: 'SOURCE_UNCONFIRMED',
+  it.each<Seed>([{}, { reversal: 'REJECTED' }, { journalReversalOwner: foreign }])(
+    'previews exact points with %j',
+    async (change) => {
+      await withEvidence(change, async ({ reader, decide }) => {
+        const expected = {
+          eligible: true,
+          source: {
+            organizationId: buyer,
+            triggerEvent: event.eventName,
+            sourceReference: orderId,
+          },
+          userId: ITEST_ACTOR,
+          candidates: [{ ruleId: 'rule', points: 15, periodKey: 'ALL' }],
+        };
+        await expect(decide()).resolves.toStrictEqual(expected);
+        await expect(decide()).resolves.toStrictEqual(expected);
+        await asActor({ organizationId: foreign }, async () => {
+          await expect(reader.settlement(buyer, orderId)).resolves.toBeNull();
+          await expect(decide()).resolves.toStrictEqual({
+            eligible: false,
+            reason: 'SOURCE_UNCONFIRMED',
+          });
         });
       });
-    });
-  });
+    },
+  );
 
   it.each<Seed>([
+    { journal: null },
+    { journal: { id: id('JRN') } },
+    { journal: { organizationId: foreign } },
+    { journal: { transactionId: id('TXN') } },
+    { journal: { journalType: 'SETTLEMENT_REVERSAL' } },
+    { journal: { reversesId: id('JRN') } },
+    { journal: { postedAt: null } },
+    { journal: { postedAt: new Date(at.getTime() + 1) } },
+    { journal: { postedBy: 'USR-TEST-OTHER' } },
+    { transactionSettledAt: new Date(at.getTime() + 1) },
+    { journalReversalOwner: buyer },
     { quarantine: { table: 'settlement', rowId: settlementId, reason: 'JOURNAL_MISSING' } },
     { quarantine: { table: 'commission', rowId: id('COM'), reason: 'SETTLEMENT_DISAGREES' } },
     { transactionOwner: foreign },
@@ -659,7 +713,6 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             candidates: [{ ruleId, points: 15, periodKey: '2026-03' }],
           });
 
-          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
           const inspect = (claim = event, fact = ownerOrder) =>
             inspectPurchaseReservationInTransaction(
               tx,
@@ -973,7 +1026,6 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
           }
           await expectOriginalCredit();
 
-          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
           await tx.$executeRaw`
             UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
              WHERE organization_id = ${buyer} AND id = ${transactionId}
@@ -1519,6 +1571,35 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
     }
   });
 
+  it('requires fresh journal evidence on late delivery and every duplicate', async () => {
+    const deliver = (change: Seed): Promise<PurchasePointsDecision> =>
+      reserve(orderId, { change, eventId: event.eventId });
+    const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' };
+    await expect(deliver({ journal: null })).resolves.toStrictEqual(unconfirmed);
+    expect(await reservations()).toEqual([]);
+    expect(await balances()).toEqual([]);
+
+    await expect(deliver({})).resolves.toMatchObject({
+      eligible: true,
+      userId: ITEST_ACTOR,
+      candidates: [{ ruleId: 'monthly', points: 15 }],
+    });
+    await expect(deliver({ journal: { transactionId: id('TXN') } })).resolves.toStrictEqual(
+      unconfirmed,
+    );
+    await expect(deliver({})).resolves.toStrictEqual({
+      eligible: false,
+      reason: 'ALREADY_EVALUATED',
+    });
+    expect(await reservations()).toMatchObject([
+      { source_reference: orderId, event_id: event.eventId },
+    ]);
+    expect(await details(orderId)).toEqual([
+      { ruleId: 'monthly', points: 15, periodKey: '2026-03' },
+    ]);
+    expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
+  });
+
   it('freezes the verified buyer and source across concurrent duplicates and a changed envelope', async () => {
     const duplicate = (): Promise<PurchasePointsDecision> =>
       reserve(orderId, { eventId: event.eventId });
@@ -1626,6 +1707,10 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
   });
 
   it.each<Seed>([
+    { payer: foreign },
+    { journal: { organizationId: foreign } },
+    { journal: { transactionId: id('TXN') } },
+    { journalReversalOwner: buyer },
     { quarantine: { table: 'settlement', rowId: settlementId, reason: 'JOURNAL_MISSING' } },
     { reversal: 'OPEN' },
     { reversal: 'PROPOSED' },

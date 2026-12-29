@@ -47,11 +47,23 @@ export function purchaseSettlementReader(
          AND s.commission_amount_minor = t.commission_amount_minor
          AND s.net_amount_minor = t.net_amount_minor
          AND s.currency = t.currency
+         AND s.settled_at = t.settled_at
+        -- Settlement creation proves the legs at commit. Match the original posting
+        -- here without reading ledger entries belonging to other organizations.
+        JOIN journal j ON j.id = s.journal_id AND j.organization_id = ${organizationId}
+         AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT'
+         AND j.reverses_id IS NULL AND j.id <> ''
+         AND j.posted_by = s.settled_by AND j.posted_by <> ''
+         AND j.posted_at = s.settled_at
        WHERE t.organization_id = ${organizationId}
          AND t.source_type = ${ORDER_SOURCE_TYPE}
          AND t.source_reference = ${orderId}
          AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
          AND t.business_line = 'PARTS' AND t.status = 'SETTLED' AND t.currency = 'IRR'
+         AND NOT EXISTS (
+           SELECT 1 FROM journal reversal
+            WHERE reversal.organization_id = ${organizationId} AND reversal.reverses_id = j.id
+         )
          -- Legacy settlements can remain SETTLED with unproven settlement or commission rows.
          AND NOT EXISTS (
            SELECT 1 FROM settlement_creation_quarantine q

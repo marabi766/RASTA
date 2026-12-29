@@ -105,16 +105,20 @@ async function seedPurchase(tx: ExtendedPrismaClient): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id,
       source_type, source_reference, transaction_type, business_line, status,
-      gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+      gross_amount_minor, commission_amount_minor, net_amount_minor, currency, settled_at)
     VALUES (${transactionId}, ${buyer}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER',
-      'PARTS', 'SETTLED', ${gross}, ${commission}, ${net}, 'IRR')
+      'PARTS', 'SETTLED', ${gross}, ${commission}, ${net}, 'IRR', ${at})
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id,
       payer_organization_id, payee_organization_id, gross_amount_minor, commission_amount_minor,
-      net_amount_minor, currency)
+      net_amount_minor, currency, journal_id, settled_by, settled_at)
     VALUES (${settlementId}, ${buyer}, ${transactionId}, ${buyer}, ${supplier},
-      ${gross}, ${commission}, ${net}, 'IRR')
+      ${gross}, ${commission}, ${net}, 'IRR', ${settlement.payload.journalId}, ${ITEST_ACTOR}, ${at})
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+    VALUES (${settlement.payload.journalId}, ${buyer}, ${transactionId}, 'SETTLEMENT', ${ITEST_ACTOR}, ${at})
   `;
   await seedRule(tx, ruleId);
 }

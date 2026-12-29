@@ -882,14 +882,34 @@ describe('purchase settlement reader and composed preview', () => {
     expectReadsOnly(0);
   });
 
-  it('requests quarantine exclusion and stops before caps on a filtered settlement', async () => {
+  it('requires a scoped original posting and excludes quarantined settlements before caps', async () => {
     const { preview, query, expectReadsOnly } = previewFixture();
     query.mockResolvedValueOnce([]);
     await expect(preview()).resolves.toStrictEqual(unconfirmed);
-    expect(query.mock.calls[0]?.[0].join(' ')).toMatch(
+    const sql = query.mock.calls[0]?.[0].join('?');
+    expect(sql).toContain('JOIN journal j ON j.id = s.journal_id AND j.organization_id = ?');
+    expect(sql).toContain("j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT'");
+    expect(sql).toContain('j.posted_at = s.settled_at');
+    expect(sql).toContain('reversal.organization_id = ? AND reversal.reverses_id = j.id');
+    expect(sql).toMatch(
       /NOT EXISTS\s*\(\s*SELECT 1 FROM settlement_creation_quarantine q\s+WHERE q.transaction_id = t.id\s*\)/i,
     );
     expectReadsOnly(1);
+  });
+
+  it('rechecks the posting on replay and refuses missing or unavailable evidence before caps', async () => {
+    const { preview, query, marketplace, snapshot, expectReadsOnly } = previewFixture();
+    query
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([snapshot])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('private journal failure'));
+
+    await expect(preview()).resolves.toMatchObject({ eligible: true });
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    await expect(preview()).resolves.toStrictEqual(unavailable);
+    expect(marketplace.order).toHaveBeenCalledTimes(3);
+    expectReadsOnly(4);
   });
 
   it('checks the order again under a new event ID and refuses a prior evaluation', async () => {
