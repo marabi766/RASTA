@@ -388,14 +388,18 @@ type ActivePolicy = {
   renewalReviewHref?: string | undefined;
 };
 
-type ReviewProps = {
+type RenewalLinks = {
+  renewalHref?: string | undefined;
+  renewalComparisonHref?: string | undefined;
+};
+
+type ReviewProps = RenewalLinks & {
   canRecoverWithoutQuotes?: boolean;
   canRefreshSale?: boolean;
   comparisonRetryHref?: string | undefined;
   refresh?: ReceiptRefresh | undefined;
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
-  renewalHref?: string | undefined;
   newSale: Quote | undefined;
   reopenedSale?:
     | {
@@ -2132,7 +2136,6 @@ function SavedReceiptComparison({
   );
 }
 
-type RenewalLinks = Pick<HistoryProps, 'renewalHref' | 'renewalComparisonHref'>;
 type ReceiptViewProps = RenewalLinks & Pick<HistoryProps, 'review' | 'samples' | 'refresh'>;
 
 function ReadOnlyReceipt({
@@ -3123,11 +3126,11 @@ function ReadOnlyReceiptList({
   );
 }
 
-type LostReceiptProps = {
+type LostReceiptProps = RenewalLinks & {
   review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
   samples: Labels;
   refresh: ReviewProps['refresh'];
-  renewalHref: string | undefined;
+  isCurrent: () => boolean;
   overlapCandidates: ReviewProps['overlapCandidates'];
   pageContext?: string | undefined;
   freshSaleComparison?: ReactElement | null;
@@ -3138,22 +3141,32 @@ type LostReceiptProps = {
 };
 
 function LostReceipt(props: LostReceiptProps): ReactElement {
-  const { renewalHref } = validatedRenewalLinks(props);
+  const { renewalHref, renewalComparisonHref } = validatedRenewalLinks(props);
   const dossier = useVerificationDossier();
   const pageContext = dossier?.context ?? props.pageContext;
   const sale = props.review.renewalPolicyId === null;
+  const matchesScope = matchesReceiptScope(props.review, props.refresh);
+  const comparisonHref =
+    matchesScope &&
+    (!dossier ||
+      (renewalHref &&
+        dossier.assetId === props.review.assetId &&
+        policyRecordContext(dossier.assetId, renewalHref) === dossier.context))
+      ? renewalComparisonHref
+      : undefined;
   const scopedSale =
     sale &&
     !props.renewalHref &&
-    matchesReceiptScope(props.review, props.refresh) &&
+    matchesScope &&
     (!dossier || dossier.assetId === props.review.assetId) &&
     (!props.pageContext || props.pageContext === pageContext);
   // A completed or in-flight lookup belongs to its original policy and context.
   return (
     <LostReceiptLookup
-      key={sale ? JSON.stringify([dossier?.assetId, pageContext]) : renewalHref}
+      key={JSON.stringify(sale ? [dossier?.assetId, pageContext] : [renewalHref, !!comparisonHref])}
       {...props}
       renewalHref={renewalHref}
+      renewalComparisonHref={comparisonHref}
       pageContext={pageContext}
       overlapCandidates={scopedSale ? props.overlapCandidates : undefined}
     />
@@ -3165,6 +3178,8 @@ function LostReceiptLookup({
   samples,
   refresh,
   renewalHref,
+  renewalComparisonHref,
+  isCurrent,
   pageContext,
   overlapCandidates,
   freshSaleComparison,
@@ -3237,7 +3252,11 @@ function LostReceiptLookup({
             )}
             saleHistoryLinks={saleHistoryLinks}
           />
-          {freshSaleComparison}
+          {renewal ? (
+            <RenewalComparisonLink href={renewalComparisonHref} isCurrent={isCurrent} />
+          ) : (
+            freshSaleComparison
+          )}
         </>
       ) : !pending && result ? (
         <Alert tone="info">
@@ -3441,7 +3460,7 @@ function KnownReceipt({
   );
 }
 
-type HistoryProps = {
+type HistoryProps = RenewalLinks & {
   allowPending: boolean;
   emptyMessage?: string;
   refresh?: ReceiptRefresh | undefined;
@@ -3449,8 +3468,6 @@ type HistoryProps = {
   recoveryKey: string;
   policyNumber?: string;
   source?: RenewalSource;
-  renewalHref?: string | undefined;
-  renewalComparisonHref?: string | undefined;
   samples: Labels;
   newSale?: Quote | undefined;
   saleComparisonHref?: string | undefined;
@@ -3812,13 +3829,11 @@ function ReceiptHistoryContent({
       references={references}
     />
   ) : null;
+  const isCurrent = (): boolean => isActive() && matchesReceiptList(slot, references);
   const changedStatusComparison = renewal
     ? !pending &&
       matchesReceiptScope(review, refresh) && (
-        <RenewalComparisonLink
-          href={renewalComparisonHref}
-          isCurrent={() => isActive() && matchesReceiptList(slot, references)}
-        />
+        <RenewalComparisonLink href={renewalComparisonHref} isCurrent={isCurrent} />
       )
     : freshSaleComparison;
   return (
@@ -3837,6 +3852,8 @@ function ReceiptHistoryContent({
           samples={samples}
           refresh={refresh}
           renewalHref={renewalHref}
+          renewalComparisonHref={renewalComparisonHref}
+          isCurrent={isCurrent}
           overlapCandidates={overlapCandidates}
           freshSaleComparison={freshSaleComparison}
           policyLabel={policyLabel}
@@ -4124,6 +4141,7 @@ function OfferReview({
   comparisonRetryHref,
   refresh,
   renewalHref,
+  renewalComparisonHref,
   source,
   newSale,
   reopenedSale,
@@ -4315,6 +4333,8 @@ function OfferReview({
         samples={samples}
         refresh={refresh}
         renewalHref={renewalHref}
+        renewalComparisonHref={renewalComparisonHref}
+        isCurrent={() => isActive() && matchesReceiptList(slot, saved)}
         overlapCandidates={overlapCandidates}
         pageContext={reopenedSale?.context}
         compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
