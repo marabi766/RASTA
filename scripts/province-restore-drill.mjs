@@ -229,6 +229,8 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // In the synthetic parts snapshot each resolved return has a refund case.
 // The owners independently hash the same ordered references in their last
 // column. No customer fields or individual references leave either database.
+// Match RETURN_STATUSES_HOLDING_UNITS in marketplace: resolved units still
+// count. Rejected and cancelled lines remain subject to validation and hashing.
 /** @param {boolean} [purchaseFulfilment] @returns {string} */
 function marketplaceSql(purchaseFulfilment = false) {
   return `
@@ -268,7 +270,15 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        WHERE r.organization_id = t.organization_id AND r.id = t.return_request_id
          AND l.id = t.order_line_id AND l.product_id = t.product_id
          AND t.quantity > 0 AND t.quantity <= l.quantity
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     )) AND NOT EXISTS (
+       SELECT 1 FROM public.return_request r
+       JOIN public.return_line x ON x.organization_id = r.organization_id AND x.return_request_id = r.id
+       JOIN public.order_line l ON l.organization_id = r.organization_id AND l.order_id = r.order_id
+         AND l.id = x.order_line_id
+       WHERE r.organization_id = tenant AND r.status NOT IN ('REJECTED', 'CANCELLED')
+       GROUP BY r.organization_id, r.order_id, x.order_line_id, l.quantity
+       HAVING sum(x.quantity) > l.quantity
+     ) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.return_line t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.return_request r
