@@ -213,6 +213,10 @@ function RefundNotice({
           <ButtonLink href={detailHref} tone="secondary" referrerPolicy="no-referrer">
             بررسی دوبارهٔ وضعیت بازپرداخت
           </ButtonLink>
+        ) : refund.status === 'APPLIED' && refund.belowReceivedValue ? (
+          <ButtonLink href={refund.settlementHref} tone="quiet" referrerPolicy="no-referrer">
+            بررسی بازپرداخت در تسویه
+          </ButtonLink>
         ) : null
       }
     >
@@ -220,6 +224,9 @@ function RefundNotice({
         <>
           در تسویهٔ نمایشی، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> به کیف پول خریدار
           برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+          {refund.belowReceivedValue && (
+            <p className="mt-2">مبلغ بازپرداخت از ارزش اقلام دریافت‌شده به قیمت خرید کمتر است.</p>
+          )}
         </>
       ) : (
         messages[refund.status]
@@ -436,7 +443,7 @@ function ReturnsBody({
               exclusive={exclusive}
             />
           )}
-          {followUpCount === 0 && rows.some(({ refund }) => refund) && (
+          {followUpCount === 0 && !showBelow && rows.some(({ refund }) => refund) && (
             <p className="text-sm text-content-muted">
               در میان بازپرداخت‌های بررسی‌شدهٔ این صفحه موردی برای پیگیری نیست.
             </p>

@@ -134,7 +134,12 @@ describe('buyer refund follow-up on the current page', () => {
     resolvedAt: '2026-10-07T08:00:00.000Z',
   });
   const applied = { status: 'APPLIED', grossMinor: '200', belowReceivedValue: false } as const;
-  const below = { status: 'APPLIED', grossMinor: '150', belowReceivedValue: true } as const;
+  const below = {
+    status: 'APPLIED',
+    grossMinor: '150',
+    belowReceivedValue: true,
+    settlementHref: `/settlements/STL_test?returnId=${resolved(1).id}&lookup=test#return-refund`,
+  } as const;
   const pending = { status: 'PENDING' } as const;
   const recheckName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
   const recheckPageName = 'بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه';
@@ -168,6 +173,10 @@ describe('buyer refund follow-up on the current page', () => {
     const rows = screen.getAllByRole('listitem');
     expect(all).toBeChecked();
     expect(rows[1]).toHaveTextContent(formatMoney('200'));
+    expect(screen.getByRole('link', { name: 'بررسی بازپرداخت در تسویه' })).toHaveAttribute(
+      'href',
+      below.settlementHref,
+    );
     fireEvent.click(filter);
     expect(screen.getAllByRole('listitem')).toEqual([rows[0]]);
     expect(rows[0]).toHaveTextContent(formatMoney('150'));
@@ -229,6 +238,7 @@ describe('buyer refund follow-up on the current page', () => {
       ]),
     };
     const { container, rerender } = render(<ReturnsScreen {...props} query={query} />);
+    expect(screen.queryByText(/این صفحه موردی برای پیگیری نیست/)).toBeNull();
     const filter = screen.getByRole('checkbox', { name: /اعتبار کمتر از ارزش.*۱/ });
     await applyFilterStyles(container, filter);
     fireEvent.click(filter);
@@ -372,6 +382,7 @@ describe('buyer refund follow-up on the current page', () => {
       expect(screen.queryByRole('radio')).not.toBeInTheDocument();
       expect(container).not.toHaveTextContent(/بازپرداخت|پیگیری|کیف پول|ریال|اعتبار/);
       expectNotDisclosed(container.innerHTML, [below.grossMinor, formatMoney(below.grossMinor)]);
+      expect(container.querySelector('a[href^="/settlements/"]')).toBeNull();
       expect(container.querySelector('[data-follow-up]')).toBeNull();
       expect(container.querySelector('[data-below-received]')).toBeNull();
       expect(container.querySelector('[data-unverified]')).toBeNull();

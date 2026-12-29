@@ -516,6 +516,7 @@ describe('resolved return to payer settlement', () => {
   };
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
+  const reviewName = 'بررسی بازپرداخت در تسویه';
   const transactionName = 'مشاهدهٔ تراکنش بازپرداخت';
   const returnName = 'بازگشت به درخواست مرجوعی';
   const lookupName = 'پیگیری امتیاز خرید با شناسهٔ برگشت';
@@ -550,6 +551,29 @@ describe('resolved return to payer settlement', () => {
       });
     }
     expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  function reviewLink(row: HTMLElement, returnId: string, pageLinks = 1): URL {
+    const anchor = within(row).getByRole<HTMLAnchorElement>('link', { name: reviewName });
+    expect(document.querySelectorAll('a[href^="/settlements/"]')).toHaveLength(pageLinks);
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe(`/settlements/${settlement.id}`);
+    expect(url.hash).toBe('#return-refund');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(payer),
+      returnId,
+      lookup: expect.any(String),
+    });
+    const body = url.searchParams.get('lookup')?.split('.')[0] ?? '';
+    expect(JSON.parse(Buffer.from(body, 'base64url').toString())).toEqual({
+      exp: expect.any(Number),
+      returnId,
+    });
+    expect(document.body).not.toHaveTextContent(settlement.id);
+    expectNotDisclosed(document.body.innerHTML, [settlement.transactionId, reversalId]);
+    return url;
   }
 
   it('retries the supplier list without adding filters or reading payer evidence', async () => {
@@ -774,7 +798,7 @@ describe('resolved return to payer settlement', () => {
       expect(row).toHaveTextContent(RETURN_ID);
       expect(row).toHaveTextContent(credit);
       expect(row).toHaveTextContent('هیچ انتقال بانکی واقعی');
-      expectNotDisclosed(document.body.innerHTML, [settlement.id, settlement.transactionId]);
+      reviewLink(row, RETURN_ID);
       const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
       const url = new URL(anchor.href);
       expect(url.origin).toBe(window.location.origin);
@@ -883,6 +907,7 @@ describe('resolved return to payer settlement', () => {
       await visit(payer, filters);
       expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
       expect(screen.getAllByRole('listitem')[2]).toHaveTextContent(credit);
+      reviewLink(screen.getAllByRole('listitem')[2], items[2].id);
 
       const params = submitFilteredPage(refreshListName);
       const confirmed = { ...reversal, returnRequestId: items[0].id };
@@ -902,11 +927,8 @@ describe('resolved return to payer settlement', () => {
         screen.getByRole('radio', { name: /وضعیت بازپرداخت.*قابل تأیید نیست.*۱/ }),
       ).toBeVisible();
       expect(link('صفحهٔ بعد')).toEqual({ ...filters, cursor: nextCursor });
-      expectNotDisclosed(document.body.innerHTML, [
-        settlement.id,
-        settlement.transactionId,
-        'refund-unavailable',
-      ]);
+      reviewLink(rows[0], items[0].id);
+      expectNotDisclosed(document.body.innerHTML, ['refund-unavailable']);
 
       const retry = submitFilteredPage(refreshListName);
       respond(page, order, ...items.map(shipmentsFor), confirmed, pending, {
@@ -924,11 +946,67 @@ describe('resolved return to payer settlement', () => {
       respond({ items: [request] }, order, shipments);
       gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'refund-unavailable'));
       await visit(payer, filters);
+      expectNotDisclosed(document.body.innerHTML, [settlement.id, credit, reversalId]);
+      expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
       const params = submitFilteredPage(refreshListName);
       expectScopedReads(payer, [listPath, ...evidence.slice(1)]);
       gateway.mockClear();
       return params;
     }
+
+    it('reviews a recovered credit and retries the same signed settlement using only GETs', async () => {
+      const params = await recheckAfterUnavailableRefund();
+      respond({ items: [request] }, order, shipments, reversal);
+      await visit(payer, params);
+      expect(screen.getAllByText(credit)).toHaveLength(1);
+      const url = reviewLink(screen.getByRole('listitem'), RETURN_ID);
+
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'settlement-unavailable'));
+      show(await follow(url));
+      expect(screen.queryByText(credit)).toBeNull();
+      const retry = screen.getByRole<HTMLAnchorElement>('link', {
+        name: 'تلاش دوباره برای خواندن تسویه',
+      });
+      const retryUrl = new URL(retry.href);
+      expect(retryUrl.origin).toBe(url.origin);
+      expect(retryUrl.pathname).toBe(url.pathname);
+      expect(Object.fromEntries(retryUrl.searchParams)).toEqual(
+        Object.fromEntries(url.searchParams),
+      );
+
+      respond(settlement, null, request, order, shipments, reversal);
+      show(await follow(retryUrl));
+      expect(screen.getByText(RETURN_ID)).toBeVisible();
+      expect(screen.getByText(credit)).toBeVisible();
+      expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
+      expectScopedReads(payer, [
+        listPath,
+        ...evidence.slice(1),
+        settlementPath,
+        settlementPath,
+        transactionPath,
+        ...evidence,
+      ]);
+    });
+
+    it('rejects substitution of the return, settlement or organization before a review read', async () => {
+      respond({ items: [request] }, order, shipments, reversal);
+      await visit(payer, filters);
+      const url = reviewLink(screen.getByRole('listitem'), RETURN_ID);
+      expectScopedReads(payer, [listPath, ...evidence.slice(1)]);
+      gateway.mockClear();
+
+      const changedReturn = new URL(url.href);
+      changedReturn.searchParams.set('returnId', second.id);
+      await expect(follow(changedReturn)).rejects.toThrow('NEXT_REDIRECT');
+      const changedSettlement = new URL(url.href);
+      changedSettlement.pathname = `/settlements/STL_${'A'.repeat(26)}`;
+      await expect(follow(changedSettlement)).rejects.toThrow('NEXT_REDIRECT');
+      jest.mocked(currentSession).mockResolvedValue(payee);
+      url.searchParams.set('ctx', pageContext(payee));
+      await expect(follow(url)).rejects.toThrow('NEXT_REDIRECT');
+      expectScopedReads(payee, []);
+    });
 
     it('rejects a refund recheck after switching organization before making any reads', async () => {
       const params = await recheckAfterUnavailableRefund();
@@ -960,16 +1038,9 @@ describe('resolved return to payer settlement', () => {
       expectScopedReads(payer, [listPath, `/v1/orders/${ORDER_ID}`]);
     });
 
-    it('binds each outcome to its own row and discloses only verified simulated credit', async () => {
-      const evidence = [
-        reversal,
-        { ...reversal, outcome: { status: 'PENDING' } },
-        { ...reversal, outcome: { status: 'REJECTED' } },
-        { ...reversal, outcome: { status: 'UNLINKED' } },
-        { ...reversal, transactionId: 'other-transaction' },
-        { ...reversal, payerOrganizationId: STRANGER },
-        { ...reversal, outcome: { status: 'APPLIED', grossMinor: '8900001' } },
-      ];
+    async function visitResolvedRows(
+      evidence: readonly Record<string, unknown>[],
+    ): Promise<(typeof request)[]> {
       const items = evidence.map((_, index) => resolvedRow(index));
       const responses = new Map<string, unknown>([
         ['/v1/returns?role=BUYER&limit=20', { items: [...items, REQUESTED] }],
@@ -988,6 +1059,49 @@ describe('resolved return to payer settlement', () => {
       }));
 
       await visit(payer, { ctx: pageContext(payer), role: 'BUYER' });
+      expect(gateway.mock.calls.map(([call]) => call.path).sort()).toEqual(
+        [...responses.keys()].sort(),
+      );
+      for (const [{ method, credential }] of gateway.mock.calls) {
+        expect(method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
+      }
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      return items;
+    }
+
+    it('keeps distinct credits and signed return lookups on one settlement', async () => {
+      const siblingId = 'SRV_' + 'D'.repeat(26);
+      const sibling = { status: 'APPLIED', grossMinor: '2210000', reversalId: siblingId };
+      const items = await visitResolvedRows([reversal, { ...reversal, outcome: sibling }]);
+      const [first, second] = screen.getAllByRole('listitem');
+      expect(first).toHaveTextContent(credit);
+      expect(second).toHaveTextContent(formatMoney(sibling.grossMinor));
+      const original = reviewLink(first, items[0].id, 2);
+      const other = reviewLink(second, items[1].id, 2);
+      expect(other.searchParams.get('lookup')).not.toBe(original.searchParams.get('lookup'));
+      expect(document.body.innerHTML).not.toContain(siblingId);
+    });
+
+    it('withholds both credits and links when distinct returns reuse a reversal across batches', async () => {
+      const pending = { ...reversal, outcome: { status: 'PENDING' } };
+      await visitResolvedRows([reversal, pending, pending, pending, reversal]);
+      expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
+      expect(screen.getAllByText(/بازپرداخت در انتظار تصمیم/)).toHaveLength(3);
+      expectNotDisclosed(document.body.innerHTML, [credit, settlement.id, reversalId]);
+      expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
+    });
+
+    it('binds each outcome to its own row and discloses only verified simulated credit', async () => {
+      const items = await visitResolvedRows([
+        reversal,
+        { ...reversal, outcome: { status: 'PENDING' } },
+        { ...reversal, outcome: { status: 'REJECTED' } },
+        { ...reversal, outcome: { status: 'UNLINKED' } },
+        { ...reversal, transactionId: 'other-transaction' },
+        { ...reversal, payerOrganizationId: STRANGER },
+        { ...reversal, outcome: { status: 'APPLIED', grossMinor: '8900001' } },
+      ]);
       const rows = screen.getAllByRole('listitem');
       expect(rows).toHaveLength(items.length + 1);
       expect(rows[0]).toHaveTextContent(credit);
@@ -1005,15 +1119,8 @@ describe('resolved return to payer settlement', () => {
       expect(rows.at(-1)).not.toHaveTextContent(/بازپرداخت/);
       for (const row of rows.slice(1)) expect(row).not.toHaveTextContent(/کیف پول|ریال|اعتبار/);
       expect(document.body).not.toHaveTextContent(formatMoney('8900000'));
-      expect(document.body.innerHTML).not.toContain(settlement.id);
-      expect(document.body.innerHTML).not.toContain(settlement.transactionId);
-      expect(gateway.mock.calls.map(([call]) => call.path).sort()).toEqual(
-        [...responses.keys()].sort(),
-      );
-      for (const [{ credential }] of gateway.mock.calls) {
-        expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
-      }
-      expect(callGatewayWrite).not.toHaveBeenCalled();
+      reviewLink(rows[0], items[0].id);
+      for (const row of rows.slice(1)) expect(row.innerHTML).not.toContain(settlement.id);
     });
 
     it.each([
@@ -2568,11 +2675,17 @@ describe('resolved return to payer settlement', () => {
         if (below) {
           expect(filter).toBeVisible();
           expect(row).toHaveAttribute('data-below-received');
+          reviewLink(row, RETURN_ID);
+          expect(row).toHaveTextContent(
+            'مبلغ بازپرداخت از ارزش اقلام دریافت‌شده به قیمت خرید کمتر است',
+          );
           expect(document.body.innerHTML).not.toContain(formatMoney('200'));
           expect(screen.getAllByText(/ریال/)).toEqual([screen.getByText(formatMoney(grossMinor))]);
         } else {
           expect(filter).toBeNull();
           expect(row).not.toHaveAttribute('data-below-received');
+          expect(screen.queryByRole('link', { name: reviewName })).toBeNull();
+          expect(row.innerHTML).not.toContain(settlement.id);
         }
         if (grossMinor === '201') {
           expect(row).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
