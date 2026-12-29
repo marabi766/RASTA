@@ -298,7 +298,7 @@ export class AssetController {
   @ApiOperation({
     summary: 'One claim with its history, coverage and document references',
     description:
-      'Optional canDecide is present and true only during review for a user with decision authority. The decision endpoint rechecks authority and the configured approval ceiling.',
+      'Return documentSetVersion unchanged when starting review or deciding. It is specific to the reader, claim state and references including removals. Optional canDecide is present and true only during review for a user with decision authority. The decision endpoint rechecks authority and the configured approval ceiling.',
   })
   claim(@Param('id') id: string, @Param('claimId') claimId: string) {
     return this.claims.getClaim(id, claimId);
@@ -579,7 +579,11 @@ export class AssetController {
   @Post(':id/insurance-claims/:claimId/review')
   @HttpCode(200)
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
-  @ApiOperation({ summary: 'Take the claim under review' })
+  @ApiOperation({
+    summary: 'Take the claim under review',
+    description:
+      'Send documentSetVersion from the claim detail. Omission asserts zero references. A mismatch returns 409 and requires another review.',
+  })
   reviewClaim(
     @Param('id') id: string,
     @Param('claimId') claimId: string,
@@ -592,6 +596,8 @@ export class AssetController {
   @HttpCode(200)
   @ApiOperation({
     summary: 'Approve or reject the claim — the configured deciding roles only (Q-59)',
+    description:
+      'Send documentSetVersion from the under-review claim detail. Omission asserts zero references. A mismatch returns 409 and requires another review.',
   })
   decideClaim(
     @Param('id') id: string,

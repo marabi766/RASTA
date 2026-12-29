@@ -705,6 +705,7 @@ export interface ClaimReviewFormData {
 // read-only evidence view, but it cannot authorize a transition.
 const reviewFacts = z.object({
   canDecide: z.boolean().optional(),
+  documentSetVersion: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   documents: z.array(
     z
       .object({ attachedAt: claimInstant, documentRemovedAt: claimInstant.nullable() })
@@ -2731,7 +2732,7 @@ export async function reviewInsuranceClaim(
 
   const result = await writeThroughGateway(session, {
     path: `${root}/insurance-claims/${encodeURIComponent(target.id)}/${command.operation}`,
-    body: command.body,
+    body: { ...command.body, documentSetVersion: target.facts.documentSetVersion },
     idempotency: 'NONE',
     schema: reviewReceipt(session, organizationId, assetId, target, command),
     mapping: {
@@ -2740,7 +2741,7 @@ export async function reviewInsuranceClaim(
         'The approved amount is above the ceiling configured for the deciding roles; no higher approval authority is configured for this claim':
           ABOVE_CEILING,
       },
-      byCode: { INVALID_STATE_TRANSITION: REVIEW_STALE },
+      byCode: { INVALID_STATE_TRANSITION: REVIEW_STALE, OPTIMISTIC_LOCK_FAILED: REVIEW_STALE },
       fallback: 'درخواست بررسی خسارت پذیرفته نشد. پرونده را دوباره بخوانید.',
     },
   });

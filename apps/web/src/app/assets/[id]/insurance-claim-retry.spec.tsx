@@ -718,6 +718,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const start = 'آغاز بررسی خسارت';
     const decide = 'ثبت تصمیم دربارهٔ خسارت';
     const readAgain = 'بازخوانی وضعیت پرونده و مدارک';
+    const filedVersion = 'a'.repeat(43);
+    const reviewedVersion = 'b'.repeat(43);
     const review = { ...receipt, status: 'UNDER_REVIEW' };
     const authorized = { ...review, canDecide: true };
     const approved = {
@@ -739,7 +741,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       answer(200, [other, { ...selected, status: detail.status }], [policy], 200, {
         ...files,
         evidence,
-        detail,
+        detail: {
+          documentSetVersion: detail.status === 'SUBMITTED' ? filedVersion : reviewedVersion,
+          ...detail,
+        },
       });
     }
 
@@ -775,7 +780,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
           credential,
           method: 'POST',
         });
-        expect(sent.mock.calls[0]?.[0].body).toEqual({ notes: 'بررسی اولیه' });
+        expect(sent.mock.calls[0]?.[0].body).toEqual({
+          notes: 'بررسی اولیه',
+          documentSetVersion: filedVersion,
+        });
         const first = refresh();
         serve(authorized);
         view.rerender(await records(first));
@@ -784,6 +792,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         expect(view.container.innerHTML).not.toMatch(
           /CLM-TWO|DOC-ONE|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
         );
+        expect(view.container.innerHTML).not.toContain(reviewedVersion);
         const data = approval();
         const isApproval = decision === 'APPROVED';
         const notes = isApproval ? approved.decisionNotes : 'مدارک کافی نیست';
@@ -806,6 +815,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         expect(sent.mock.calls[1]?.[0].body).toEqual({
           decision,
           notes,
+          documentSetVersion: reviewedVersion,
           ...(isApproval ? { approvedAmountMinor: approved.approvedAmountMinor } : {}),
         });
         const last = refresh();
@@ -923,6 +933,35 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).not.toHaveBeenCalled();
     });
 
+    it('keeps the evidence read-only if the owner omitted or malformed the document version', async () => {
+      serve({ ...receipt, documentSetVersion: undefined });
+      const view = render(await records(focused));
+      expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeInTheDocument();
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      serve({ ...authorized, documentSetVersion: 'invalid' });
+      view.rerender(await records(focused));
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('requests a fresh read without retrying when the locked evidence changed after preflight', async () => {
+      serve(authorized);
+      render(await records(focused));
+      sent.mockRejectedValueOnce(
+        new GatewayRequestError(409, 'changed', {
+          code: 'OPTIMISTIC_LOCK_FAILED',
+          message: 'private value',
+        }),
+      );
+      await expect(submitClaimReview(null, approval())).resolves.toEqual({
+        kind: 'REFUSED',
+        message: 'وضعیت پرونده، مدارک یا دسترسی شما قابل تأیید نیست. پرونده را دوباره بخوانید.',
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0].body).toMatchObject({ documentSetVersion: reviewedVersion });
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
     it('rechecks scope, state and the actual evidence before submitting', async () => {
       serve(authorized);
       render(await records(focused));
@@ -934,6 +973,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         { policyId: 'INS-OTHER' },
         { canDecide: false },
         { status: 'REJECTED' },
+        { documentSetVersion: filedVersion },
+        { documentSetVersion: undefined },
         { updatedAt: approved.updatedAt },
         { claimedAmountMinor: '123' },
       ]) {
@@ -998,6 +1039,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       view.rerender(await records(focused));
       for (const [field, value] of [
         ['claimId', 'CLM-ONE'],
+        ['documentSetVersion', reviewedVersion],
         ['decision', 'SETTLED'],
         ['notes', '\u202eمتن'],
         ['notes', 'ن'.repeat(1001)],

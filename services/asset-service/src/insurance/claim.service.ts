@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
@@ -168,6 +169,7 @@ export class ClaimService {
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     for (const document of documents) assertDocument(document, scope);
+    const references = documents.map(toDocumentView);
 
     return {
       ...toClaimView(claim),
@@ -179,7 +181,8 @@ export class ClaimService {
         validTo: policy.validTo.toISOString(),
       },
       history: lines.map(toHistoryEntry),
-      documents: documents.map(toDocumentView),
+      documents: references,
+      documentSetVersion: documentSetVersion(claim, this.actor(), references),
     };
   }
 
@@ -427,15 +430,7 @@ export class ClaimService {
     const refId = `CLD_${ulid()}`;
 
     return this.repository.transaction(async (tx) => {
-      // Ordered against a concurrent transfer, as the claim's own writes are.
-      const locked = await this.repository.lockAsset(tx, assetId, asset.organizationId, 'SHARE');
-      if (!locked) throw RastaError.notFound('Asset', assetId);
-
-      // Serialises attaches (and a decision) on this claim, so the status and
-      // the count below are the ones the insert commits against.
-      await tx.$queryRaw`SELECT id FROM insurance_claim WHERE id = ${claimId}
-        AND asset_id = ${assetId} AND organization_id = ${asset.organizationId} FOR UPDATE`;
-      const claim = await this.findClaim(assetId, claimId, tx);
+      const claim = await this.lockClaim(tx, assetId, claimId);
 
       const existing = await tx.insuranceClaimDocument.findFirst({ where });
       if (existing) {
@@ -505,9 +500,14 @@ export class ClaimService {
     const actor = this.actor();
 
     const updated = await this.repository.transaction(async (tx) => {
-      const row = await this.transition(tx, assetId, claimId, 'UNDER_REVIEW', {
-        updatedBy: actor,
-      });
+      const row = await this.transition(
+        tx,
+        assetId,
+        claimId,
+        'UNDER_REVIEW',
+        { updatedBy: actor },
+        dto.documentSetVersion,
+      );
 
       await this.enqueue(
         tx,
@@ -559,13 +559,20 @@ export class ClaimService {
     }
 
     const updated = await this.repository.transaction(async (tx) => {
-      const row = await this.transition(tx, assetId, claimId, dto.decision, {
-        decidedAt,
-        decidedBy: actor,
-        decisionNotes: dto.notes ?? null,
-        approvedAmountMinor,
-        updatedBy: actor,
-      });
+      const row = await this.transition(
+        tx,
+        assetId,
+        claimId,
+        dto.decision,
+        {
+          decidedAt,
+          decidedBy: actor,
+          decisionNotes: dto.notes ?? null,
+          approvedAmountMinor,
+          updatedBy: actor,
+        },
+        dto.documentSetVersion,
+      );
 
       await this.enqueue(
         tx,
@@ -665,6 +672,51 @@ export class ClaimService {
 
   // =========================================================================
 
+  // All attachments and reviews take the same locks in the same order. The
+  // claim lock also serialises an insertion into a previously empty set.
+  private async lockClaim(
+    tx: ExtendedPrismaClient,
+    assetId: string,
+    claimId: string,
+  ): Promise<ClaimRow> {
+    const organizationId = getOrganizationId();
+    const asset = await this.repository.lockAsset(tx, assetId, organizationId, 'SHARE');
+    if (!asset) throw RastaError.notFound('Asset', assetId);
+    const [locked] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM insurance_claim WHERE id = ${claimId}
+        AND asset_id = ${assetId} AND organization_id = ${organizationId} FOR UPDATE`;
+    if (locked?.id !== claimId) throw RastaError.notFound('InsuranceClaim', claimId);
+    return this.findClaim(assetId, claimId, tx);
+  }
+
+  private async assertReviewedDocuments(
+    tx: ExtendedPrismaClient,
+    claim: ClaimRow,
+    expected: string | undefined,
+  ): Promise<void> {
+    const { organizationId, assetId, id: claimId } = claim;
+    // The removal consumer updates the references directly. Lock them after
+    // the claim, in the same order as getClaim, until the transition commits.
+    const rows = await tx.$queryRaw<ClaimDocumentRow[]>`
+      SELECT id, organization_id AS "organizationId", asset_id AS "assetId",
+             claim_id AS "claimId", document_id AS "documentId", created_by AS "createdBy",
+             created_at AS "createdAt", document_removed_at AS "documentRemovedAt"
+      FROM insurance_claim_document
+      WHERE organization_id = ${organizationId} AND asset_id = ${assetId} AND claim_id = ${claimId}
+      ORDER BY created_at ASC, id ASC FOR SHARE`;
+    for (const row of rows) assertDocument(row, { organizationId, assetId, claimId });
+
+    // An omitted legacy precondition means exactly zero references, including
+    // tombstones. A supplied version must match even when the last row is gone.
+    if (
+      expected === undefined
+        ? rows.length !== 0
+        : expected !== documentSetVersion(claim, this.actor(), rows.map(toDocumentView))
+    ) {
+      throw RastaError.optimisticLockFailed('InsuranceClaim', claimId);
+    }
+  }
+
   /**
    * Moves the claim to `to` only if it is still in a state that allows it.
    *
@@ -680,10 +732,15 @@ export class ClaimService {
     claimId: string,
     to: ClaimStatus,
     data: ClaimTransitionData,
+    reviewedVersion?: string,
   ): Promise<ClaimRow> {
-    const current = await this.findClaim(assetId, claimId, tx);
+    const current =
+      to === 'SETTLED'
+        ? await this.findClaim(assetId, claimId, tx)
+        : await this.lockClaim(tx, assetId, claimId);
 
     assertClaimTransition(current.status, to);
+    if (to !== 'SETTLED') await this.assertReviewedDocuments(tx, current, reviewedVersion);
     const expected = { ...current, ...data, status: to };
 
     let result;
@@ -987,13 +1044,36 @@ function toClaimView(claim: ClaimRow): InsuranceClaimView {
   };
 }
 
-function toDocumentView(row: {
+function documentSetVersion(
+  claim: ClaimRow,
+  actor: string,
+  references: readonly ClaimDocumentView[],
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'claim-documents-v1',
+        claim.organizationId,
+        claim.assetId,
+        claim.id,
+        claim.status,
+        claim.updatedAt.toISOString(),
+        actor,
+        references,
+      ]),
+    )
+    .digest('base64url');
+}
+
+interface ClaimDocumentRow extends DocumentScope {
   id: string;
   documentId: string;
   createdBy: string;
   createdAt: Date;
   documentRemovedAt: Date | null;
-}): ClaimDocumentView {
+}
+
+function toDocumentView(row: ClaimDocumentRow): ClaimDocumentView {
   return {
     id: row.id,
     documentId: row.documentId,
