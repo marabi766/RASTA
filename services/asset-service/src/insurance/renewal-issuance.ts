@@ -42,13 +42,22 @@ const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
 
-function renewalHash(scope: string, userId: string, review: Review): string {
-  return hashRequest({ scope, userId, ...review });
+function renewalHash(scope: string, userId: string, review: Review, adapterId?: string): string {
+  // Generation-only callers have no opaque review binding to pin the provider.
+  return hashRequest({
+    scope,
+    userId,
+    ...review,
+    ...('ownershipGeneration' in review && adapterId && { adapterId }),
+  });
 }
 
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
 export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
-  Pick<InsuranceService, 'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext'>
+  Pick<
+    InsuranceService,
+    'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext' | 'renewalAdapters'
+  >
 > {
   async recover(assetId: string, renewalPolicyId: string): Promise<Recovery> {
     const { organizationId, userId, authType } = getContext();
@@ -109,7 +118,8 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     operation: Operation,
   ): Promise<PreparedSimulation> {
     const { assetId, renewalPolicyId, selection } = review;
-    const requestHash = renewalHash(scope, userId, review);
+    const provider = this.insurance.renewalAdapters?.[selection.sample];
+    const requestHash = renewalHash(scope, userId, review, provider?.adapterId);
 
     const ownership =
       'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration;
@@ -132,6 +142,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const recheck = boundLookup ? checkPolicy : validateTerms;
     await recheckReceipt();
     return {
+      ...(provider && { provider }),
       request: {
         key: scope,
         requestHash,

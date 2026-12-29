@@ -35,6 +35,7 @@ import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
+  type FixtureDispatchScenario,
   type NewSaleProvider,
 } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
@@ -506,7 +507,7 @@ describe('POST insurance-simulations', () => {
     const recovery = { operation: 'RENEWAL_RECOVERY', receipt: 'BOUND_V1', renewalPolicyId };
     const recover = (nonce = randomUUID()) => submit().set('Idempotency-Key', nonce);
 
-    async function review() {
+    async function review(sample: keyof typeof offers = 'sampleA') {
       findFirst.mockImplementation(({ where }) =>
         where.organizationId === asset.organizationId &&
         where.id === assetId &&
@@ -520,11 +521,13 @@ describe('POST insurance-simulations', () => {
         .query({ renewalPolicyId, bindOwnership: 'true' })
         .expect(200);
       const quote = insuranceQuoteResponseSchema.parse(response.body);
-      if (!quote.ownershipBinding || quote.offers.sampleA.status !== 'AVAILABLE') {
+      const offer = quote.offers[sample];
+      if (!quote.ownershipBinding || offer.status !== 'AVAILABLE') {
         throw new Error('Missing bound renewal offer');
       }
       expect(quote.ownershipBinding).toMatch(/^[\w-]{43}$/);
       expect(response.body).not.toHaveProperty('ownershipGeneration');
+      expect(response.body).not.toHaveProperty('saleBindings');
       expect(response.text).not.toContain('private-transfer');
       expect(findFirst).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -542,7 +545,7 @@ describe('POST insurance-simulations', () => {
         receipt: 'BOUND_V1',
         renewalPolicyId,
         ownershipBinding: quote.ownershipBinding,
-        selection: { ...selection, window: quote.window, offer: quote.offers.sampleA },
+        selection: { ...selection, sample, window: quote.window, offer },
       } as const;
     }
 
@@ -927,6 +930,228 @@ describe('POST insurance-simulations', () => {
         expect(attempts.createMany).toHaveBeenCalledTimes(1);
       },
     );
+
+    describe('paired local renewal providers', () => {
+      function offline(
+        sample: keyof typeof offers,
+        adapterId = `renewal-${sample}`,
+        scenario: FixtureDispatchScenario = 'LOSE_REPLY_AFTER_ACCEPTANCE',
+      ) {
+        const evidence = new InMemoryFixtureAcknowledgements();
+        const reference = randomUUID();
+        return {
+          adapterId,
+          reference,
+          quote: jest.fn(async (terms: typeof window) => ({
+            window: terms,
+            offer: offers[sample],
+          })),
+          simulate: jest.fn(async (binding: string) => {
+            const reply = await evidence.recordIfAbsent({ source: 'FIXTURE', binding, reference });
+            if (scenario === 'LOSE_REPLY_AFTER_ACCEPTANCE') throw new Error('Lost local response');
+            return reply;
+          }),
+          lookup: jest.fn((binding: string) => evidence.lookup(binding)),
+        };
+      }
+
+      const pair = () => ({ sampleA: offline('sampleA'), sampleB: offline('sampleB') });
+
+      it('keeps an acknowledged receipt readable after expiry with the same provider IDs', async () => {
+        const sampleA = offline('sampleA', 'renewal-sampleA', 'ACKNOWLEDGE');
+        const sampleB = offline('sampleB');
+        await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
+        const body = await review('sampleA');
+        const reference = `SIM-${sampleA.reference}`;
+        const receipt = {
+          status: 'SIMULATED',
+          reference,
+          receiptProof: expectedProof(token, reference, body),
+        };
+        await submit().send(body).expect(200, receipt);
+        expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+        expect(sampleB.simulate).not.toHaveBeenCalled();
+
+        const fresh = pair();
+        await restart(service(enabled, undefined, { quotes: fresh }));
+        findFirst.mockResolvedValue({ ...asset, policies: expiredPolicies });
+        await submit().send(body).expect(422);
+        await submit()
+          .send({ ...body, operation: 'RENEWAL_STATUS' })
+          .expect(200, receipt);
+        const recovered = await recover().send(recovery).expect(200);
+        expect(recovered.body).toMatchObject({
+          status: 'RECOVERED',
+          reference,
+          selection: body.selection,
+          ownershipBinding: body.ownershipBinding,
+        });
+        for (const adapter of Object.values(fresh)) {
+          expect(adapter.simulate).not.toHaveBeenCalled();
+          expect(adapter.lookup).not.toHaveBeenCalled();
+          expect(adapter.quote).not.toHaveBeenCalled();
+        }
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['sampleA', 'sampleB'] as const)(
+        'reconciles %s only through its reviewed provider and replays without requoting',
+        async (sample) => {
+          const quotes = pair();
+          const selected = quotes[sample];
+          const other = quotes[sample === 'sampleA' ? 'sampleB' : 'sampleA'];
+          const renewal = { simulate: jest.fn(), lookup: jest.fn() };
+          await restart(service(enabled, undefined, { quotes, renewal }));
+          const body = await review(sample);
+          const status = { ...body, operation: 'RENEWAL_STATUS' };
+          const uncertain = { status: 'UNVERIFIED' };
+          await submit().send(status).expect(200, uncertain);
+          await submit().send(body).expect(200, uncertain);
+          await submit().send(body).expect(200, uncertain);
+          expect(selected.simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
+          expect(selected.lookup).not.toHaveBeenCalled();
+          const [binding] = selected.simulate.mock.calls[0]!;
+
+          await restart(service(enabled, undefined, { quotes, renewal }));
+          selected.quote.mockClear().mockRejectedValue(new Error('private quote outage'));
+          selected.lookup.mockRejectedValueOnce(new Error('private lookup outage'));
+          await submit().send(status).expect(200, uncertain);
+          const reference = `SIM-${selected.reference}`;
+          const receipt = {
+            status: 'SIMULATED',
+            reference,
+            receiptProof: expectedProof(token, reference, body),
+          };
+          await submit()
+            .send(status)
+            .expect('Cache-Control', 'private, no-store')
+            .expect(200, receipt);
+          await submit().send(body).expect(200, receipt);
+          await submit().send(status).expect(200, receipt);
+          expect(selected.quote).not.toHaveBeenCalled();
+          expect(selected.lookup.mock.calls).toEqual([[binding], [binding]]);
+          expect(selected.simulate).toHaveBeenCalledTimes(1);
+          expect(other.simulate).not.toHaveBeenCalled();
+          expect(other.lookup).not.toHaveBeenCalled();
+          expect(renewal.simulate).not.toHaveBeenCalled();
+          expect(renewal.lookup).not.toHaveBeenCalled();
+          expect(attempts.createMany).toHaveBeenCalledTimes(1);
+          expectNotDisclosed(audit.mock.calls, [
+            token,
+            reference,
+            binding,
+            selected.adapterId,
+            body.ownershipBinding,
+            body.selection.offer.premiumMinor,
+            'private lookup outage',
+          ]);
+        },
+      );
+
+      it('refuses another policy, owner, sample or same-price replacement before lookup', async () => {
+        const quotes = pair();
+        const replaced = { ...quotes, sampleB: offline('sampleB', 'replacement-b') };
+        await restart(service(enabled, undefined, { quotes }));
+        const body = await review('sampleB');
+        const status = { ...body, operation: 'RENEWAL_STATUS' };
+        await restart(service(enabled, undefined, { quotes: replaced }));
+        await submit().send(body).expect(404);
+        expect(attempts.createMany).not.toHaveBeenCalled();
+
+        await restart(service(enabled, undefined, { quotes }));
+        await submit().send(body).expect(200, { status: 'UNVERIFIED' });
+        await submit().set('test-role', 'DRIVER').send(status).expect(403);
+        await submit().set('test-org', 'org-b').send(status).expect(404);
+        await submit().set('test-user', 'another').send(status).expect(404);
+        const other = 'INS_01J0000000000000000000000B';
+        findFirst.mockResolvedValueOnce({
+          ...asset,
+          policies: [{ ...asset.policies[0], id: other }],
+        });
+        await submit()
+          .send({ ...status, renewalPolicyId: other })
+          .expect(404);
+        findFirst.mockResolvedValueOnce(returned);
+        await submit().send(status).expect(404);
+        await submit()
+          .send({ ...status, selection: (await review('sampleA')).selection })
+          .expect(409);
+        expect(quotes.sampleB.lookup).not.toHaveBeenCalled();
+
+        await restart(service(enabled, undefined, { quotes: replaced }));
+        await submit().send(status).expect(404);
+        await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
+        await submit()
+          .send(await review('sampleB'))
+          .expect(409);
+        expect(replaced.sampleB.simulate).not.toHaveBeenCalled();
+        expect(replaced.sampleB.lookup).not.toHaveBeenCalled();
+        expect(quotes.sampleA.simulate).not.toHaveBeenCalled();
+        expect(quotes.sampleA.lookup).not.toHaveBeenCalled();
+
+        await restart(service(enabled, undefined, { quotes }));
+        const recovered = await recover().send(recovery).expect(200);
+        expect(recovered.body).toMatchObject({
+          status: 'RECOVERED',
+          selection: body.selection,
+          ownershipBinding: body.ownershipBinding,
+          reference: `SIM-${quotes.sampleB.reference}`,
+        });
+        expect(quotes.sampleB.simulate).toHaveBeenCalledTimes(1);
+        expect(quotes.sampleB.lookup.mock.calls).toEqual(quotes.sampleB.simulate.mock.calls);
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      });
+
+      it('refuses an unavailable or repriced selected offer before claiming', async () => {
+        const quotes = pair();
+        await restart(service(enabled, undefined, { quotes }));
+        const body = await review('sampleB');
+        quotes.sampleB.quote.mockRejectedValueOnce(new Error('private quote outage'));
+        const unavailable = await submit().send(body).expect(422);
+        expectNotDisclosed(unavailable.body, ['private quote outage', quotes.sampleB.adapterId]);
+        quotes.sampleB.quote.mockImplementationOnce(async (terms) => ({
+          window: terms,
+          offer: { ...offers.sampleB, premiumMinor: '14000001' },
+        }));
+        await submit().send(body).expect(422);
+        expect(attempts.createMany).not.toHaveBeenCalled();
+        expect(quotes.sampleB.simulate).not.toHaveBeenCalled();
+        expect(quotes.sampleA.simulate).not.toHaveBeenCalled();
+      });
+
+      it('pins generation-only attempts to the provider that received the first dispatch', async () => {
+        const quotes = pair();
+        await restart(service(enabled, undefined, { quotes }));
+        const { operation, selection } = await review('sampleB');
+        const body = {
+          operation,
+          selection,
+          renewalPolicyId,
+          ownershipGeneration: asset.ownershipGeneration,
+        };
+        const status = { ...body, operation: 'RENEWAL_STATUS' };
+        await submit().send(body).expect(200, { status: 'UNVERIFIED' });
+        const replacement = offline('sampleB', 'replacement-b');
+        await restart(service(enabled, undefined, { quotes: { ...quotes, sampleB: replacement } }));
+        await submit().send(status).expect(409);
+        await submit().send(body).expect(409);
+        expect(replacement.lookup).not.toHaveBeenCalled();
+        expect(replacement.simulate).not.toHaveBeenCalled();
+        await restart(service(enabled));
+        await submit().send(status).expect(409);
+        expect(lookup).not.toHaveBeenCalled();
+        await restart(service(enabled, undefined, { quotes }));
+        await submit()
+          .send(status)
+          .expect(200, {
+            status: 'SIMULATED',
+            reference: `SIM-${quotes.sampleB.reference}`,
+          });
+        expect(quotes.sampleB.simulate).toHaveBeenCalledTimes(1);
+        expect(quotes.sampleB.lookup.mock.calls).toEqual(quotes.sampleB.simulate.mock.calls);
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      });
+    });
 
     it('uses only the opted-in renewal provider and replays its bound receipt', async () => {
       const body = await review();
