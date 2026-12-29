@@ -45,6 +45,11 @@ const undoMessages = {
       'موارد جاافتاده و پیش‌نیازهایشان فقط به پیش‌نویس افزوده شدند. تا ویرایش یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
     label: 'لغو افزودن یکجای ماژول‌ها',
   },
+  combined: {
+    description:
+      'افزودن و حذف فقط در پیش‌نویس انجام شد. تا ویرایش یا بازنشانی می‌توانید هر دو تغییر را یک‌جا لغو کنید.',
+    label: 'لغو افزودن و حذف هم‌زمان',
+  },
   singleAddition: {
     description:
       'فقط ماژول انتخاب‌شده به پیش‌نویس افزوده شد. تا ویرایش، اعمال طرح فایل یا بازنشانی می‌توانید به انتخاب‌های قبلی برگردید.',
@@ -84,11 +89,8 @@ interface RemovalPreview {
 type ModulePreview =
   | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
   | { readonly kind: 'bulkAddition' }
-  | {
-      readonly kind: 'comparisonRemoval';
-      readonly ids: readonly ProvinceModule[];
-      readonly configuration: string;
-    }
+  | { readonly kind: 'comparisonRemoval'; readonly ids: readonly ProvinceModule[] }
+  | { readonly kind: 'combined'; readonly ids: readonly ProvinceModule[] }
   | RemovalPreview;
 
 function count(value: number): string {
@@ -189,6 +191,11 @@ async function profileDigest(
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// The source fingerprint covers the province and active IDs, but not the dependency catalog.
+function comparisonConfiguration(source: string, options: readonly ModuleOption[]): string {
+  return JSON.stringify([source, options]);
+}
+
 // A different fingerprint alone cannot distinguish another province from a module change.
 // Check both fingerprints locally. Never keep the profile or its province ID in planner state.
 async function checkProfile(
@@ -224,7 +231,7 @@ async function checkProfile(
       profileDigest(provinceId, active),
     ]);
     return claimed === comparison.fingerprint && current === source
-      ? { verifiedFor: source }
+      ? { verifiedFor: comparisonConfiguration(source, options) }
       : 'invalid';
   } catch {
     return 'unavailable';
@@ -369,7 +376,8 @@ function compareFileModules(
   const verified =
     canNavigate &&
     ((evidence && digestMatches) ||
-      (typeof profile === 'object' && profile.verifiedFor === source));
+      (typeof profile === 'object' &&
+        profile.verifiedFor === comparisonConfiguration(source, options)));
   const ids = new Set(options.map((item) => item.id));
   const completeCatalog = plan.valid || compare(options, plan.closure).valid;
   const remaining = modulesOnlyIn(options, fileModules, draft);
@@ -448,7 +456,7 @@ function ProfilePicker({
       <p className="text-sm leading-6 text-content-muted" id={id + '-help'}>
         {target
           ? 'برای پیش‌نمایش افزودن ماژول‌های جاافتاده، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
-          : 'برای پیش‌نمایش افزودن یکجای موارد جاافتاده یا حذف یک ماژول فعال از پیش‌نویس، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید'}{' '}
+          : 'برای پیش‌نمایش افزودن یا حذف ماژول‌ها، جداگانه یا هم‌زمان، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید'}{' '}
         (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق استان فقط در همین مرورگر انجام می‌شود. فایل
         ارسال یا ذخیره نمی‌شود.
       </p>
@@ -469,6 +477,9 @@ function ProfilePicker({
       </label>
       {status === 'checking' && (
         <p role="status">{target ? 'در حال تطبیق نمایهٔ مقصد…' : 'در حال تطبیق نمایهٔ مبدأ…'}</p>
+      )}
+      {typeof status === 'object' && (
+        <p role="alert">پیکربندی استان تغییر کرده است. نمایه را دوباره انتخاب کنید.</p>
       )}
       {status === 'invalid' && (
         <p role="alert">
@@ -1040,41 +1051,36 @@ export function ProvincePlanner({
       }))
     : [];
   const verified = comparison?.verified;
-  // The source fingerprint covers the province and active IDs, but not the dependency catalog.
-  function removalConfiguration(): string {
-    return JSON.stringify([source, options]);
+  function requestRemoval(
+    targets: readonly ModuleOption[],
+    kind: 'comparisonRemoval' | 'combined' = 'comparisonRemoval',
+  ): void {
+    setPending({ kind, ids: targets.map((item) => item.id) });
   }
 
-  function requestRemoval(targets: readonly ModuleOption[]): void {
-    setPending({
-      kind: 'comparisonRemoval',
-      ids: targets.map((item) => item.id),
-      configuration: removalConfiguration(),
-    });
-  }
-
-  const comparisonRemoval = request?.kind === 'comparisonRemoval';
+  const combined = request?.kind === 'combined';
+  const comparisonRemoval = request?.kind === 'comparisonRemoval' || combined;
+  const bulkPending = request?.kind === 'bulkAddition';
+  const bulk = (bulkPending || combined) && verified && comparison?.canAddAll ? comparison : null;
   const targets =
-    comparisonRemoval &&
-    staleComparison?.verified &&
-    request.configuration === removalConfiguration()
+    comparisonRemoval && staleComparison?.verified && (!combined || bulk)
       ? staleComparison.removable.filter((item) => request.ids.includes(item.id))
       : [];
   const pending = comparisonRemoval
     ? targets.length > 0 && targets.length === request.ids.length
       ? previewRemoval(options, draft, targets)
       : null
-    : request;
+    : bulkPending && !bulk
+      ? null
+      : request;
   // A discarded confirmation must not reappear if the previous catalog returns.
-  if (comparisonRemoval && !pending) setPending(null);
+  if (request && !pending) setPending(null);
   const removal = pending?.kind === 'removal' ? pending : null;
-  const bulkRemoval = targets.length > 1;
-  const bulkPending = pending?.kind === 'bulkAddition';
+  const bulkRemoval = combined || targets.length > 1;
   const pendingId =
     pending?.kind === 'addition' ? pending.id : bulkRemoval ? undefined : removal?.targets[0]?.id;
   const fromComparison =
     comparisonRemoval || bulkPending || (pending?.kind === 'addition' && pending.fromComparison);
-  const bulk = bulkPending && verified && comparison?.canAddAll ? comparison : null;
   const pendingRow =
     pendingId && (!fromComparison || staleComparison?.completeCatalog)
       ? rows.find(({ item }) => item.id === pendingId)
@@ -1084,8 +1090,9 @@ export function ProvincePlanner({
     : pending?.kind === 'addition'
       ? pendingRow?.missingForRow
       : null;
+  // Validate and commit the final selection once, even when removing the only active module.
   const proposed = bulk
-    ? new Set([...selected, ...bulk.closure])
+    ? new Set([...(removal?.remaining ?? selected), ...bulk.closure])
     : removal
       ? removal.remaining
       : pendingRow && prerequisites?.length
@@ -1112,6 +1119,7 @@ export function ProvincePlanner({
     previous?.change === 'removal' ||
     previous?.change === 'addition' ||
     previous?.change === 'bulkAddition' ||
+    previous?.change === 'combined' ||
     previous?.change === 'singleAddition' ||
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
@@ -1330,6 +1338,16 @@ export function ProvincePlanner({
               onClick={() => setPending({ kind: 'bulkAddition' })}
             >
               پیش‌نمایش افزودن همهٔ موارد جاافتاده
+            </Button>
+          )}
+          {comparison.canAddAll && comparison.removable.length > 0 && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="min-h-11 max-w-full"
+              onClick={() => requestRemoval(comparison.removable, 'combined')}
+            >
+              پیش‌نمایش افزودن و حذف هم‌زمان
             </Button>
           )}
           {comparison.removable.length > 1 && (
@@ -1762,14 +1780,16 @@ export function ProvincePlanner({
                   className="mb-3"
                   tone={removal ? 'warning' : 'info'}
                   title={
-                    bulk
-                      ? 'افزودن یکجای موارد جاافتاده به پیش‌نویس؟'
-                      : bulkRemoval
-                        ? 'حذف یکجای ماژول‌های اضافی از پیش‌نویس؟'
-                        : pendingRow &&
-                          (removal
-                            ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
-                            : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
+                    combined
+                      ? 'افزودن و حذف هم‌زمان در پیش‌نویس؟'
+                      : bulk
+                        ? 'افزودن یکجای موارد جاافتاده به پیش‌نویس؟'
+                        : bulkRemoval
+                          ? 'حذف یکجای ماژول‌های اضافی از پیش‌نویس؟'
+                          : pendingRow &&
+                            (removal
+                              ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
+                              : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
                   }
                   actions={
                     <>
@@ -1803,29 +1823,35 @@ export function ProvincePlanner({
                         disabled={!canConfirm}
                         onClick={() => {
                           if (canConfirm) {
-                            updateDraft(proposed, pending.kind, { added: prerequisites ?? [] });
+                            updateDraft(proposed, combined ? 'combined' : pending.kind, {
+                              added: prerequisites ?? [],
+                            });
                           }
                           preview.current?.focus();
                         }}
                       >
-                        {bulk
-                          ? 'افزودن همهٔ موارد جاافتاده به پیش‌نویس'
-                          : removal
-                            ? 'تأیید حذف از پیش‌نویس'
-                            : 'افزودن ماژول و پیش‌نیازها به پیش‌نویس'}
+                        {combined
+                          ? 'تأیید افزودن و حذف در پیش‌نویس'
+                          : bulk
+                            ? 'افزودن همهٔ موارد جاافتاده به پیش‌نویس'
+                            : removal
+                              ? 'تأیید حذف از پیش‌نویس'
+                              : 'افزودن ماژول و پیش‌نیازها به پیش‌نویس'}
                       </Button>
                     </>
                   }
                 >
-                  {bulk ? (
+                  {bulk && (
                     <>
-                      <p>
-                        انتخاب‌های شما حفظ می‌شوند. تأیید فقط پیش‌نویس را تغییر می‌دهد و هیچ ماژولی
-                        فعال نمی‌شود.
-                      </p>
+                      {!combined && (
+                        <p>
+                          انتخاب‌های شما حفظ می‌شوند. تأیید فقط پیش‌نویس را تغییر می‌دهد و هیچ
+                          ماژولی فعال نمی‌شود.
+                        </p>
+                      )}
                       <dl>
                         {changes('ماژول‌های جاافتاده', bulk.remaining)}
-                        {changes('انتخاب‌های خارج از طرح که حفظ می‌شوند', bulk.extra)}
+                        {!combined && changes('انتخاب‌های خارج از طرح که حفظ می‌شوند', bulk.extra)}
                       </dl>
                       {bulk.outstanding.length > 0 && (
                         <>
@@ -1838,22 +1864,27 @@ export function ProvincePlanner({
                         </>
                       )}
                     </>
-                  ) : removal ? (
+                  )}
+                  {removal && (
                     <>
                       {comparisonRemoval && (
                         <p>
                           تأیید فقط پیش‌نویس را تغییر می‌دهد. تنظیمات فعال استان تغییر نمی‌کند.
-                          {bulkRemoval
-                            ? ' ماژول‌های جاافتاده خودکار افزوده نمی‌شوند.'
-                            : !removal.dependents.length &&
-                              ' ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست.'}
+                          {combined
+                            ? ' فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است.'
+                            : bulkRemoval
+                              ? ' ماژول‌های جاافتاده خودکار افزوده نمی‌شوند.'
+                              : !removal.dependents.length &&
+                                ' ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست.'}
                         </p>
                       )}
                       {bulkRemoval && (
                         <dl>
                           {changes('ماژول‌های اضافی برای حذف از پیش‌نویس', removal.targets)}
                           {changes(
-                            'ماژول‌هایی که در پیش‌نویس می‌مانند',
+                            combined
+                              ? 'ماژول‌های پیش‌نویس پس از تغییر'
+                              : 'ماژول‌هایی که در پیش‌نویس می‌مانند',
                             options.filter((item) => proposed.has(item.id)),
                           )}
                         </dl>
@@ -1901,18 +1932,20 @@ export function ProvincePlanner({
                         </p>
                       )}
                     </>
-                  ) : prerequisites?.length ? (
-                    <>
-                      با تأیید شما، این ماژول و پیش‌نیازهای زیر فقط به پیش‌نویس افزوده می‌شوند.
-                      <PrerequisiteList
-                        options={options}
-                        selected={proposed}
-                        missing={prerequisites}
-                      />
-                    </>
-                  ) : (
-                    'ماژول یا پیش‌نیازهای آن در فهرست موجود نیست.'
                   )}
+                  {pending.kind === 'addition' &&
+                    (prerequisites?.length ? (
+                      <>
+                        با تأیید شما، این ماژول و پیش‌نیازهای زیر فقط به پیش‌نویس افزوده می‌شوند.
+                        <PrerequisiteList
+                          options={options}
+                          selected={proposed}
+                          missing={prerequisites}
+                        />
+                      </>
+                    ) : (
+                      'ماژول یا پیش‌نیازهای آن در فهرست موجود نیست.'
+                    ))}
                 </Alert>
               )}
               <p role="status" className="mb-3 text-sm leading-7 text-content">
