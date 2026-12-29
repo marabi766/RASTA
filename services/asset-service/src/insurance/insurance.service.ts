@@ -119,6 +119,10 @@ interface ComparisonPolicy {
   insuredValueMinor?: bigint | null;
 }
 
+function hasRenewalIdentity(policy: ComparisonPolicy | undefined): boolean {
+  return Boolean(policy?.insurerName?.trim() && policy.policyNumber?.trim());
+}
+
 const comparisonPolicySelect = {
   id: true,
   insurerName: true,
@@ -647,10 +651,7 @@ export class InsuranceService {
       renewalPolicyId === undefined
         ? undefined
         : policies.find((row) => row.id === renewalPolicyId);
-    if (
-      renewalPolicyId !== undefined &&
-      (!policy?.insurerName?.trim() || !policy.policyNumber?.trim())
-    ) {
+    if (renewalPolicyId !== undefined && !hasRenewalIdentity(policy)) {
       throw RastaError.notFound('Asset', assetId);
     }
     const ownershipBinding = needsBinding
@@ -747,7 +748,8 @@ export class InsuranceService {
     now: Date,
     changes: readonly ComparisonPolicy[] = [],
   ): RenewalDecision | undefined {
-    if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
+    if (!this.assets.policyCountsForCurrentOwner(generation, policy) || !hasRenewalIdentity(policy))
+      return undefined;
     if (policy.status === 'EXPIRED' || now >= policy.validTo) {
       return { eligible: false, reason: 'EXPIRED' };
     }

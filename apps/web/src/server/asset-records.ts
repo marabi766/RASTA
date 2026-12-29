@@ -348,10 +348,16 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
+// Keep incomplete rows in history, but never use them to identify a renewal or a receipt match.
+function hasPolicyIdentity(policy: InsurancePolicySummary): boolean {
+  return Boolean(policy.insurerName.trim() && policy.policyNumber.trim());
+}
+
 // Older policy lists carry no decision. Recheck dates in case the policy expired in transit.
 export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
   return (
     policy.renewalEligible === true &&
+    hasPolicyIdentity(policy) &&
     policy.renewalUnavailableReason === undefined &&
     policy.renewalBlockingPolicyIds === undefined &&
     (policy.renewalOpensAt === undefined || Date.parse(policy.renewalOpensAt) <= now.getTime()) &&
@@ -1104,6 +1110,7 @@ function uniquePolicy(
 export function canCompareAfterExpiry(policy: InsurancePolicySummary, now: Date): boolean {
   return (
     policy.coverage === 'THIRD_PARTY' &&
+    hasPolicyIdentity(policy) &&
     policy.renewalEligible === false &&
     policy.renewalUnavailableReason === 'EXPIRED' &&
     policyId.safeParse(policy.id).success &&
@@ -1120,6 +1127,7 @@ export function canRecoverRenewal(policy: InsurancePolicySummary, now: Date): bo
     canPreviewRenewal(policy, now) ||
     canCompareAfterExpiry(policy, now) ||
     (policy.renewalEligible === false &&
+      hasPolicyIdentity(policy) &&
       (policy.renewalUnavailableReason === 'OVERLAP' ||
         policy.renewalUnavailableReason === 'TOO_EARLY') &&
       policyId.safeParse(policy.id).success &&
@@ -1971,6 +1979,7 @@ export async function fetchReceiptPolicies(
       if (
         !row.verification ||
         row.id === renewalPolicyId ||
+        !hasPolicyIdentity(row) ||
         !policyId.safeParse(row.id).success ||
         row.coverage !== coverage ||
         !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo }).success

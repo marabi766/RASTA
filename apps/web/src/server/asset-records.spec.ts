@@ -1152,6 +1152,57 @@ describe('reading', () => {
       };
       const otherPolicy = 'INS_01J00000000000000000000001';
       const repricedRenewal = { ...renewing, offers: repriced.offers };
+
+      it.each([{ insurerName: ' \t ' }, { policyNumber: ' \t ' }])(
+        'keeps %j in history but opens a comparison only for its complete peer',
+        async (missing) => {
+          const peer = { ...renewal, id: otherPolicy, policyNumber: 'POL-PEER' };
+          const list = answering([{ ...renewal, ...missing }, peer]);
+          const history = await withFetch(list.impl, () => fetchInsurancePolicies(manager, ASSET));
+          if (history?.kind !== 'OK') throw new Error('Missing policy history');
+          expect(history.data).toMatchObject([
+            { id: renewal.id, ...missing },
+            { id: peer.id, renewalRecoveryKey: expect.any(String) },
+          ]);
+          const [incomplete, complete] = history.data;
+          if (!incomplete || !complete) throw new Error('Missing policy');
+          expect(incomplete).not.toHaveProperty('renewalRecoveryKey');
+
+          const { impl, urls } = answering({ ...renewing, ownershipBinding: binding });
+          await withFetch(impl, async () => {
+            expect(await fetchInsuranceQuotes(manager, ASSET, incomplete)).toEqual({
+              kind: 'NOT_FOUND',
+            });
+            expect(urls).toEqual([]);
+            expect(await fetchInsuranceQuotes(manager, ASSET, complete)).toMatchObject({
+              kind: 'OK',
+              data: renewing,
+              review: { renewalPolicyId: peer.id, recoveryKey: complete.renewalRecoveryKey },
+            });
+          });
+          expect(urls).toEqual([
+            `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?renewalPolicyId=${peer.id}&bindOwnership=true`,
+          ]);
+        },
+      );
+
+      it.each([
+        { renewalUnavailableReason: 'OVERLAP', insurerName: ' ' },
+        { renewalUnavailableReason: 'TOO_EARLY', policyNumber: '\t' },
+      ])('withholds receipt recovery for an incomplete blocked renewal %j', async (blocked) => {
+        const row = {
+          ...renewal,
+          renewalEligible: false,
+          renewalOpensAt: '2027-01-11T00:00:00Z',
+          ...blocked,
+        };
+        const list = answering([row]);
+        const history = await withFetch(list.impl, () => fetchInsurancePolicies(manager, ASSET));
+        if (history?.kind !== 'OK') throw new Error('Missing policy history');
+        expect(history.data).toMatchObject([row]);
+        expect(history.data[0]).not.toHaveProperty('renewalRecoveryKey');
+      });
+
       const submit = (form: FormData, id = ASSET, renewalPolicyId: string | null = null) =>
         submitInsuranceReview(id, renewalPolicyId, { kind: 'IDLE' }, form);
 
@@ -2095,6 +2146,8 @@ describe('reading', () => {
               const token = await lookupFor(source);
               const row = { ...candidate, ...(source ? renewing.window : both.window) };
               const revokedId = 'INS_01J00000000000000000000002';
+              const missingInsurerId = 'INS_01J00000000000000000000006';
+              const missingNumberId = 'INS_01J00000000000000000000007';
               const records = [
                 ...(source ? [renewal] : []),
                 {
@@ -2116,6 +2169,18 @@ describe('reading', () => {
                   ...row,
                   id: 'INS_01J00000000000000000000005',
                   validTo: row.validTo.replace('Z', '.000001Z'),
+                },
+                {
+                  ...row,
+                  id: missingInsurerId,
+                  insurerName: ' ',
+                  issuance: { ...issuance, policyId: missingInsurerId },
+                },
+                {
+                  ...row,
+                  id: missingNumberId,
+                  policyNumber: '\t',
+                  issuance: { ...issuance, policyId: missingNumberId },
                 },
               ];
               const get = jest.fn(answering(records).impl);
@@ -3084,6 +3149,8 @@ describe('reading', () => {
             for (const changed of [
               { ...policy, renewalUnavailableReason: undefined },
               { ...policy, renewalRecoveryKey: 'foreign-scope' },
+              { ...policy, insurerName: ' ' },
+              { ...policy, policyNumber: '\t' },
             ]) {
               expect(await fetchInsuranceQuotes(manager, ASSET, changed)).toEqual({
                 kind: 'NOT_FOUND',

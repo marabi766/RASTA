@@ -1460,6 +1460,39 @@ describe('GET insurance-quotes', () => {
       validTo: new Date('2030-01-01T00:00:00Z'),
     };
     const listPath = `/v1/assets/${assetId}/insurance-policies`;
+    it.each([{ insurerName: ' \t ' }, { policyNumber: ' \t ' }])(
+      'keeps incomplete history %j but compares only the eligible peer',
+      async (missing) => {
+        const peer = { ...policy, id: 'INS_01J00000000000000000000001', policyNumber: 'SAMPLE-2' };
+        withPolicies({ ...policy, ...missing }, peer);
+        const history = await request(app.getHttpServer()).get(listPath).expect(200);
+        expect(history.body).toMatchObject([
+          { id: policy.id, ...missing, renewalEligible: false },
+          { id: peer.id, renewalEligible: true },
+        ]);
+        expect(history.body[0]).not.toHaveProperty('renewalOpensAt');
+        expect(history.body[0]).not.toHaveProperty('renewalUnavailableReason');
+        const denied = await request(app.getHttpServer()).get(renewal).expect(404);
+        expect(denied.text).not.toMatch(/INS_|SAMPLE-|premiumMinor|offers/);
+        expect(compare).not.toHaveBeenCalled();
+
+        const response = await request(app.getHttpServer())
+          .get(`${path}?renewalPolicyId=${peer.id}`)
+          .expect(200);
+        expect(insuranceComparisonSchema.parse(response.body).window.validFrom).toBe(
+          peer.validTo.toISOString(),
+        );
+        expect(compare).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('still counts incomplete active coverage when checking for overlap', async () => {
+      withPolicies(policy, { ...next, policyNumber: ' ' });
+      await expectEligibility(false, 'OVERLAP');
+      await request(app.getHttpServer()).get(renewal).expect(422);
+      expect(compare).not.toHaveBeenCalled();
+    });
+
     it('identifies only current-generation blockers in the authorized dossier', async () => {
       insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
       const end = new Date('2029-03-01T00:00:00Z');
