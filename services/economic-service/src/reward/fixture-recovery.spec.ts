@@ -4,8 +4,11 @@ import { rmSync } from 'node:fs';
 import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
+  detail,
   fixtureEnv as env,
+  missedAwards,
   organizationId,
+  owner,
   points,
   rows,
   setup,
@@ -24,10 +27,13 @@ import {
   IssuancePostingSimulation,
   issuanceHistoryMaxLimit,
 } from './issuance-posting-simulation';
+import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
 import {
+  type PurchaseFixture,
   PurchasePostingFixtureStore,
   PurchasePostingSimulation,
   purchaseHistoryMaxLimit,
+  purchasePostingFixtureProvider,
 } from './purchase-posting-simulation';
 
 describe('local reward fixture recovery', () => {
@@ -211,7 +217,10 @@ describe('local reward fixture recovery', () => {
 
 const settledAt = '2026-03-31T23:59:59.000Z';
 
-function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purchase']) {
+function retainedRecord(
+  { orderId, settlementId }: (typeof rows)[number]['purchase'],
+  at = settledAt,
+) {
   const journalId = orderId.replace('ORD_', 'JRN_');
   const transactionId = orderId.replace('ORD_', 'TXN_');
   const event = {
@@ -224,7 +233,7 @@ function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purcha
     aggregateId: settlementId,
     tenantId: organizationId,
     correlationId: system.correlationId,
-    occurredAt: settledAt,
+    occurredAt: at,
     streamKey: transactionId,
     streamSeq: 1,
     payload: {
@@ -232,7 +241,7 @@ function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purcha
       settlementId,
       transactionId,
       journalId,
-      settledAt,
+      settledAt: at,
       payerOrganizationId: organizationId,
       payeeOrganizationId: 'ORG-TEST-SUPPLIER',
       grossAmountMinor: '100',
@@ -253,7 +262,7 @@ function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purcha
     headers: envelopeHeaders(event),
     organizationId,
     correlationId: event.correlationId,
-    createdAt: new Date(settledAt),
+    createdAt: new Date(at),
     streamSeq: 1,
   };
 }
@@ -272,6 +281,157 @@ function excludedPurchase({ orderId, settlementId }: (typeof rows)[number]['purc
       ruleIds: [],
     },
     details: [],
+  };
+}
+
+const retiredAt = new Date('2026-04-01T00:00:00.000Z');
+const frozenDetails = [detail, { ...detail, ruleId: 'RWR_00000000000000000000000002', points: 7 }];
+
+// The owner confirms each order and settlement independently of the delivery.
+// Only the status changes at retirement. Neither rule expires or reaches its cap.
+function confirmedPurchases(evaluatedAt: Date): PurchaseFixture {
+  const { purchaseFixture } = missedAwards();
+  const validFrom = new Date('2026-03-01T00:00:00.000Z');
+  const active = { id: 1n, effectiveAt: validFrom, status: 'ACTIVE' } as const;
+  const inactive = { id: 2n, effectiveAt: retiredAt, status: 'INACTIVE' } as const;
+  const statusHistory = evaluatedAt < retiredAt ? [active] : [inactive, active];
+  const completions = new Map([
+    [rows[0].purchase.orderId, settledAt],
+    [rows[1].purchase.orderId, retiredAt.toISOString()],
+  ]);
+  return {
+    ...purchaseFixture,
+    async resolveSettlement(tenant, id) {
+      const source = await purchaseFixture.resolveSettlement(tenant, id);
+      const at = source && completions.get(source.orderId);
+      if (!source || !at) return null;
+      return { ...source, settledAt: at, claim: { ...source.claim, settledAt: at } };
+    },
+    async readFixture(scope, claim) {
+      const { orderId } = scope;
+      const purchase = rows.find((row) => row.purchase.orderId === orderId)?.purchase;
+      const completedAt = completions.get(orderId);
+      if (
+        !purchase ||
+        !completedAt ||
+        scope.organizationId !== organizationId ||
+        scope.userId !== userId ||
+        claim?.settlementId !== purchase.settlementId
+      )
+        return null;
+      const { settlementId } = purchase;
+      const eventId = 'completion-' + orderId;
+      const supplier = 'ORG-TEST-SUPPLIER';
+      const transactionId = orderId.replace('ORD_', 'TXN_');
+      const payload = {
+        orderId,
+        settlementId,
+        completedAt,
+        buyerOrganizationId: organizationId,
+        supplierOrganizationId: supplier,
+        totalAmountMinor: '100',
+        commissionAmountMinor: '1',
+        netAmountMinor: '99',
+        currency: 'IRR',
+      };
+      const event = {
+        eventId,
+        eventName: 'ORDER_COMPLETED',
+        eventVersion: 1,
+        producer: 'marketplace-service',
+        aggregateType: 'Order',
+        aggregateId: orderId,
+        tenantId: organizationId,
+        correlationId: system.correlationId,
+        occurredAt: completedAt,
+        payload,
+      };
+      const amounts = {
+        organizationId,
+        currency: 'IRR',
+        grossAmountMinor: 100n,
+        commissionAmountMinor: 1n,
+        netAmountMinor: 99n,
+      };
+      const reader: PurchasePointsReader = {
+        order: async () => ({
+          ...payload,
+          id: orderId,
+          placedBy: userId,
+          economicSettlementId: settlementId,
+          economicTransactionId: transactionId,
+          status: 'COMPLETED',
+          confirmedAt: completedAt,
+          receiptConfirmedAt: completedAt,
+          cancelledAt: null,
+          openDisputeId: null,
+          returnClear: true,
+        }),
+        settlement: async () => ({
+          ...amounts,
+          id: settlementId,
+          transactionId,
+          payerOrganizationId: organizationId,
+          payeeOrganizationId: supplier,
+          reversalClear: true,
+          transaction: {
+            ...amounts,
+            id: transactionId,
+            counterpartyOrganizationId: supplier,
+            sourceType: 'ORDER',
+            sourceReference: orderId,
+            transactionType: 'MARKETPLACE_ORDER',
+            businessLine: 'PARTS',
+            status: 'SETTLED',
+          },
+        }),
+        snapshot: async () => ({
+          cutoverAt: validFrom,
+          evaluated: false,
+          pointsInPeriod: () => 0,
+          rules: frozenDetails.map(({ ruleId, points }) => ({
+            id: ruleId,
+            organizationId,
+            triggerEvent: 'ORDER_COMPLETED',
+            rewardType: 'POINTS',
+            points,
+            creditPerPointMinor: null,
+            periodType: 'MONTH',
+            periodCap: 20,
+            condition: null,
+            validFrom,
+            validTo: null,
+            status: statusHistory[0].status,
+            statusHistory,
+          })),
+        }),
+      };
+      const decision = await decidePurchasePoints(
+        event,
+        env.RASTA_PROVINCE_PROFILE,
+        reader,
+        evaluatedAt,
+      );
+      const orderOrigin = { eventId, completedAt };
+      if (!decision.eligible)
+        return decision.reason === 'NO_ELIGIBLE_RULE'
+          ? { ...excludedPurchase(purchase), orderOrigin, decision }
+          : null;
+      // The preview must match the independently frozen evaluation and details.
+      return {
+        settlementId,
+        orderOrigin,
+        decision,
+        evaluation: {
+          ...decision.source,
+          origin: 'EVENT',
+          outcome: 'EVALUATED',
+          subjectUserId: userId,
+          ruleIds: frozenDetails.map(({ ruleId }) => ruleId),
+        },
+        details: frozenDetails,
+      };
+    },
   };
 }
 
@@ -627,6 +787,179 @@ describe('pending local reward deliveries', () => {
   function openStore(): PendingFixtureStore {
     return openPendingFixtureStore(directory);
   }
+
+  it.each([
+    { delivery: 'before retirement', evaluatedAt: new Date(settledAt) },
+    { delivery: 'after retirement', evaluatedAt: asOf },
+  ])(
+    'offsets frozen grants delivered $delivery exactly once on a settled refund after restart',
+    ({ evaluatedAt }) =>
+      runWithContext(system, async () => {
+        const { purchase, reversalId } = rows[0];
+        const { orderId } = purchase;
+        const later = rows[1].purchase;
+        const record = retainedRecord(purchase);
+        const journal = () => new RewardFixtureJournal(openStore(), env);
+        const fixture = confirmedPurchases(evaluatedAt);
+        expect(await journal().dispatchPurchase(record, fixture)).toStrictEqual({
+          addedPoints: 12,
+        });
+        const before = journal().restorePurchases(scope, fixture.reversalDb);
+        const frozen = before?.checkpoint(purchase);
+        if (!before || !frozen) throw new Error('Missing purchase checkpoint');
+        expect(frozen.details).toStrictEqual(frozenDetails);
+        expect(frozen.grants).toHaveLength(2);
+        expect(frozen.offsets).toStrictEqual([]);
+        runWithContext(owner, () => {
+          expect(before.myCompensationReceipt(orderId)).toBeNull();
+          expect(before.myStatement(orderId)).toStrictEqual({
+            originalPoints: '12',
+            compensationPoints: '0',
+            netPoints: '12',
+          });
+        });
+
+        const retired = confirmedPurchases(asOf);
+        const next = retainedRecord(later, retiredAt.toISOString());
+        const noRule = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+        expect(await journal().dispatchPurchase(next, retired)).toStrictEqual(noRule);
+
+        // Reopen from disk with only the refund owner and the original frozen rows.
+        const refund = missedAwards(new Set(), [rows[0]], frozen);
+        const readFixture = jest.fn();
+        const after = { ...refund.purchaseFixture, readFixture };
+        const restored = () => refund.reopenPurchases(journal());
+        const checkpoint = () => restored().checkpointTenant(scope);
+        const reversal = {
+          ...record.payload,
+          eventId: 'test-reversal',
+          eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+          aggregateType: 'SettlementReversal',
+          aggregateId: reversalId,
+          occurredAt: asOf.toISOString(),
+          payload: { reversalId, status: 'APPLIED' },
+        };
+        const pending = checkpoint();
+        expect(pending?.postings).toStrictEqual([frozen]);
+        const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+        expect(
+          await journal().dispatchPurchase({ ...reversal, tenantId: 'ORG-TEST-OTHER' }, after),
+        ).toStrictEqual(unconfirmed);
+        expect(refund.query).not.toHaveBeenCalled();
+        expect(checkpoint()).toStrictEqual(pending);
+        refund.query.mockRejectedValueOnce(new Error('private owner failure'));
+        expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
+          status: 'REFUSED',
+          reason: 'UPSTREAM_UNAVAILABLE',
+        });
+        expect(checkpoint()).toStrictEqual(pending);
+        refund.query.mockResolvedValueOnce([
+          { reversalId, orderId, settlementId: later.settlementId, status: 'APPLIED' },
+        ]);
+        expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual(unconfirmed);
+        expect(checkpoint()).toStrictEqual(pending);
+
+        expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
+          compensatedGrants: 2,
+        });
+        const saved = checkpoint();
+        expect(await journal().dispatchPurchase(reversal, after)).toStrictEqual({
+          compensatedGrants: 0,
+        });
+        expect(await journal().dispatchPurchase(record, after)).toStrictEqual({ addedPoints: 0 });
+        expect(readFixture).not.toHaveBeenCalled();
+        expect(await journal().dispatchPurchase(next, retired)).toStrictEqual(noRule);
+        expect(checkpoint()).toStrictEqual(saved);
+
+        const store = restored();
+        const result = store.checkpoint(purchase);
+        expect(result?.grants).toStrictEqual(frozen.grants);
+        expect(result?.offsets).toStrictEqual(
+          frozen.grants.map(({ id, points }) => ({
+            grantId: id,
+            points: String(-points),
+          })),
+        );
+        for (const { ruleId, periodKey, points } of frozenDetails)
+          expect(store.usedPoints({ organizationId, userId, ruleId, periodKey })).toBe(
+            BigInt(points),
+          );
+        runWithContext(owner, () => {
+          const totals = { originalPoints: '12', compensationPoints: '-12', netPoints: '0' };
+          expect(store.myStatement(orderId)).toStrictEqual(totals);
+          expect(store.myCompensationReceipt(orderId)).toMatchObject({
+            status: 'COMPENSATED',
+            receiptRef: result?.compensationRef,
+            ...totals,
+          });
+          expect(store.myHistory({}).items).toStrictEqual([{ orderId, ...totals }]);
+          expect(store.myBreakdown(orderId)).toStrictEqual({
+            ...totals,
+            lines: [
+              { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+              { originalPoints: '7', compensationPoints: '-7', netPoints: '0' },
+            ],
+          });
+          expect(store.myStatement(later.orderId)).toBeNull();
+          expect(store.myOutcome(later.orderId)).toStrictEqual({
+            eligible: false,
+            status: 'NO_ELIGIBLE_RULE',
+            addedPoints: '0',
+          });
+        });
+        for (const foreign of [{ organizationId: 'ORG-TEST-OTHER' }, { userId: 'USR-TEST-OTHER' }])
+          runWithContext({ ...owner, ...foreign }, () => {
+            expect(store.myStatement(orderId)).toBeNull();
+            expect(store.myCompensationReceipt(orderId)).toBeNull();
+            expect(store.myOutcome(later.orderId)).toBeNull();
+            expect(store.myHistory({}).items).toStrictEqual([]);
+          });
+      }),
+  );
+
+  it.each(['parts', 'rewards'] as const)(
+    'cannot reopen or offset retained grants with only %s selected',
+    (selected) =>
+      runWithContext(system, async () => {
+        const { purchase, reversalId } = rows[0];
+        const { orderId } = purchase;
+        const { purchaseFixture, db, query, reopenPurchases } = missedAwards();
+        const journal = new RewardFixtureJournal(openStore(), env);
+        const record = retainedRecord(purchase);
+        expect(await journal.dispatchPurchase(record, purchaseFixture)).toEqual({
+          addedPoints: points,
+        });
+        const store = reopenPurchases(journal);
+        const saved = store.checkpointTenant(scope);
+        const readDelivery = jest.fn();
+        const disabled = await purchasePostingFixtureProvider(() => ({
+          store,
+          reservation: {
+            profile: { provinceId: 'test', modules: [selected] },
+            db: { transaction: jest.fn() },
+            marketplace: { order: jest.fn() },
+          },
+          readDelivery,
+          readFrozen: jest.fn(),
+          readReversal: purchaseFixture.readReversal,
+          resolveSettlement: purchaseFixture.resolveSettlement,
+          reversalDb: db,
+        })).useFactory();
+        expect(await disabled.deliver(record.payload)).toBeNull();
+        expect(await disabled.simulate({ organizationId, orderId, userId })).toBeNull();
+        expect(await disabled.compensate(organizationId, reversalId)).toBeNull();
+        expect(await disabled.reconcileTenant({ organizationId, limit: 1 })).toBeNull();
+        expect(disabled.restoreForEvidence(scope, saved)).toBeNull();
+        runWithContext(owner, () => {
+          expect(disabled.myStatement(orderId)).toBeNull();
+          expect(disabled.myHistory({}).items).toEqual([]);
+          expect(store.myStatement(orderId)?.netPoints).toBe(String(points));
+        });
+        expect(readDelivery).not.toHaveBeenCalled();
+        expect(query).not.toHaveBeenCalled();
+        expect(store.checkpointTenant(scope)).toStrictEqual(saved);
+      }),
+  );
 
   function nextBatch(): ReturnType<typeof retainedFixture>['batch'] {
     const { purchase, award } = rows[1];

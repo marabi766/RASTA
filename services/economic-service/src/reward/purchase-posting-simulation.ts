@@ -1602,14 +1602,19 @@ export function purchasePostingFixtureProvider(
     useFactory: () => {
       const fixture = createAdapters();
       const { profile } = fixture.reservation;
+      // A reopened store also exposes statements and compensation without delivery.
+      // Leave both the store and its owner readers detached for disabled profiles.
+      if (!moduleSelected(profile, 'parts') || !moduleSelected(profile, 'rewards'))
+        return new PurchasePostingSimulation(
+          async () => null,
+          () => null,
+        );
       const store = fixture.store ?? new PurchasePostingFixtureStore(fixture.reversalDb);
       return new PurchasePostingSimulation(
         reservationReader(fixture, store),
         fixture.readReversal,
         store,
-        moduleSelected(profile, 'parts') && moduleSelected(profile, 'rewards')
-          ? fixture.resolveSettlement?.bind(fixture)
-          : undefined,
+        fixture.resolveSettlement?.bind(fixture),
       );
     },
   };
