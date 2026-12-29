@@ -1,8 +1,12 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
+import { ECONOMIC_EVENTS } from '../src/events/events';
+import { LedgerService } from '../src/ledger/ledger.service';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
 import { WalletService } from '../src/wallet/wallet.service';
-import { MockPaymentProvider } from '../src/payment/mock.provider';
+import { MockPaymentProvider, MockPaymentProviderFixtureStore } from '../src/payment/mock.provider';
+import { PaymentService, type TopUpResult } from '../src/payment/payment.service';
 import type { ResolutionView } from '../src/payment/payment-reconciliation.operator';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
@@ -698,5 +702,300 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       .set('idempotency-key', id('recon-op-iso-rq'))
       .send({ ...(await reviewed(intentId)), reason: 'Across tenants' })
       .expect(404);
+  });
+});
+
+describe('delayed SYSTEM callback during owner top-up recovery', () => {
+  const provider = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
+  const organizations: string[] = [];
+  const amountMinor = '5000000';
+  const unresolved = {
+    code: 'BUSINESS_RULE_VIOLATION',
+    details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED' }],
+  };
+  let harness: ApiHarness;
+  let http: Server;
+
+  beforeAll(async () => {
+    harness = await startApi({ paymentProvider: provider });
+    http = harness.app.getHttpServer() as Server;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await cleanup(harness.prisma, organizations);
+    await harness.close();
+  });
+
+  async function interrupt() {
+    const organizationId = apiTenant('DELAY');
+    const other = apiTenant('FOREIGN');
+    organizations.push(organizationId, other);
+    const owner = `Bearer ${admin(organizationId)}`;
+    const outsider = `Bearer ${admin(other)}`;
+    const wallet = () =>
+      request(http).get('/v1/wallets/me').set('authorization', owner).expect(200);
+    const initial = (await wallet()).body;
+    const path = `/v1/wallets/${initial.id}/top-up`;
+    const key = id('delayed');
+    const submit = (token = owner) =>
+      request(http)
+        .post(path)
+        .set('authorization', token)
+        .set('idempotency-key', key)
+        .send({ amountMinor });
+    const reference = (token = owner) =>
+      request(http)
+        .get(`${path}/reference`)
+        .set('authorization', token)
+        .set('x-top-up-submission', key);
+    jest.spyOn(provider, 'authorize');
+    jest.spyOn(provider, 'refund');
+    const capture = provider.capture.bind(provider);
+    jest.spyOn(provider, 'capture').mockImplementationOnce(async (input) => {
+      await capture(input);
+      throw new Error('lost fixture reply');
+    });
+    const lost = await submit().expect(422);
+    expect(lost.body).toMatchObject(unresolved);
+    expect(lost.text).not.toContain('lost fixture reply');
+    expect(lost.text).not.toContain(key);
+    const paymentIntentId = (await reference().expect(200)).body.paymentIntentId as string;
+    const status = (token = owner) =>
+      request(http).get(`/v1/payment-intents/${paymentIntentId}`).set('authorization', token);
+    const list = (token = owner) =>
+      request(http).get('/v1/payment-intents').set('authorization', token).expect(200);
+    const pending = (await status().expect(200)).body;
+    expect(pending).toMatchObject({
+      id: paymentIntentId,
+      organizationId,
+      status: 'AUTHORIZED',
+      amountMinor,
+      currency: 'IRR',
+      simulated: true,
+      transactionId: null,
+      capturedAt: null,
+      failureReason: null,
+    });
+    const providerReference = pending.providerReference as string;
+    const payments = harness.app.get(PaymentService);
+    const callback = (
+      tenant = organizationId,
+      routeTenant = organizationId,
+    ): Promise<TopUpResult> =>
+      runWithContext(
+        createSystemContext({ organizationId: tenant, correlationId: id('callback') }),
+        () =>
+          payments.reconcileFixtureTopUp({
+            organizationId: routeTenant,
+            paymentIntentId,
+            providerReference,
+          }),
+      );
+    return {
+      organizationId,
+      paymentIntentId,
+      providerReference,
+      other,
+      outsider,
+      key,
+      pending,
+      before: BigInt(initial.ledgerBalanceMinor),
+      callback,
+      wallet,
+      list,
+      status,
+      reference,
+      submit,
+    };
+  }
+
+  type Attempt = Awaited<ReturnType<typeof interrupt>>;
+
+  async function raceRecovery(attempt: Attempt): Promise<{
+    response: request.Response;
+    late: Promise<TopUpResult>;
+  }> {
+    const getStatus = provider.getStatus.bind(provider);
+    const lookup = jest.spyOn(provider, 'getStatus');
+    await expect(attempt.callback(attempt.other)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(attempt.callback(attempt.other, attempt.other)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(lookup).not.toHaveBeenCalled();
+
+    // Hold the real CAPTURED observation outside the transaction until HTTP recovery finishes.
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let observed!: (status: string) => void;
+    const ready = new Promise<string>((resolve) => {
+      observed = resolve;
+    });
+    lookup.mockImplementationOnce(async (reference) => {
+      const snapshot = await getStatus(reference);
+      observed(snapshot);
+      await wait;
+      return snapshot;
+    });
+
+    const late = attempt.callback();
+    try {
+      expect(await Promise.race([ready, late])).toBe('CAPTURED');
+      return { response: await attempt.submit(), late };
+    } finally {
+      release();
+    }
+  }
+
+  async function verifyOutcome(
+    attempt: Attempt,
+    posted: { transactionId: string; journalId: string } | null,
+  ): Promise<void> {
+    const { organizationId, paymentIntentId, key, outsider } = attempt;
+    expect(provider.authorize).toHaveBeenCalledTimes(1);
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect(provider.refund).toHaveBeenCalledTimes(posted ? 0 : 1);
+    const balance = attempt.before + (posted ? BigInt(amountMinor) : 0n);
+    expect((await attempt.wallet()).body.ledgerBalanceMinor).toBe(balance.toString());
+    const payment = {
+      id: paymentIntentId,
+      organizationId,
+      amountMinor,
+      simulated: true,
+      status: posted ? 'CAPTURED' : 'AUTHORIZED',
+      transactionId: posted?.transactionId ?? null,
+      capturedAt: posted ? expect.any(String) : null,
+      failureReason: null,
+    };
+    expect((await attempt.status().expect(200)).body).toMatchObject(payment);
+    expect((await attempt.list()).body.items).toEqual([expect.objectContaining(payment)]);
+    expect((await attempt.list().query({ unresolved: true })).body.items).toEqual(
+      posted ? [] : [expect.objectContaining(payment)],
+    );
+    expect((await attempt.list(outsider)).body.items).toEqual([]);
+    for (const requestAs of [attempt.status, attempt.reference, attempt.submit]) {
+      const denied = await requestAs(outsider).expect(404);
+      expect(denied.text).not.toContain(attempt.providerReference);
+      expect(denied.text).not.toContain(key);
+      expect(denied.text).not.toContain('"amountMinor"');
+      expect(denied.text).not.toContain('"receiptProof"');
+    }
+
+    const db = harness.prisma.client;
+    const clearing = harness.app.get(LedgerService).ownerOf('PAYMENT_CLEARING', organizationId);
+    await runUnscoped('inspect both owners of the synthetic top-up journal', async () => {
+      const transactions = await db.transaction.findMany({
+        where: { organizationId, sourceReference: paymentIntentId },
+        select: { id: true, status: true, grossAmountMinor: true },
+      });
+      expect(transactions).toEqual(
+        posted
+          ? [{ id: posted.transactionId, status: 'SETTLED', grossAmountMinor: BigInt(amountMinor) }]
+          : [],
+      );
+      const journals = await db.journal.findMany({
+        where: { organizationId, journalType: 'WALLET_TOP_UP' },
+        select: { id: true, transactionId: true },
+      });
+      expect(journals).toEqual(
+        posted ? [{ id: posted.journalId, transactionId: posted.transactionId }] : [],
+      );
+      const receipts = await db.idempotencyKey.findMany({
+        where: { organizationId, key },
+        select: { state: true, responseStatus: true },
+      });
+      expect(receipts).toEqual(posted ? [{ state: 'COMPLETED', responseStatus: 201 }] : []);
+      expect(
+        await db.outboxMessage.count({
+          where: {
+            organizationId,
+            eventName: ECONOMIC_EVENTS.PAYMENT_COMPLETED,
+            aggregateId: paymentIntentId,
+          },
+        }),
+      ).toBe(posted ? 1 : 0);
+      expect(await db.ledgerEntry.count({ where: { organizationId } })).toBe(posted ? 1 : 0);
+      if (!posted) return;
+      const entries = await db.ledgerEntry.findMany({
+        where: { organizationId: { in: [organizationId, clearing] }, journalId: posted.journalId },
+        select: { organizationId: true, direction: true, amountMinor: true, currency: true },
+      });
+      const terms = { amountMinor: BigInt(amountMinor), currency: 'IRR' };
+      expect(entries).toHaveLength(2);
+      expect(entries).toEqual(
+        expect.arrayContaining([
+          { ...terms, organizationId: clearing, direction: 'DEBIT' },
+          { ...terms, organizationId, direction: 'CREDIT' },
+        ]),
+      );
+    });
+  }
+
+  it('returns the same payment and posts one balanced credit across both replays', async () => {
+    const attempt = await interrupt();
+    const { response, late } = await raceRecovery(attempt);
+    const completed = await late;
+    const { transactionId, journalId } = completed;
+    if (!transactionId || !journalId) throw new Error('Missing capture evidence');
+    expect(completed).toMatchObject({
+      paymentIntentId: attempt.paymentIntentId,
+      status: 'CAPTURED',
+      amountMinor: BigInt(amountMinor),
+      simulated: true,
+    });
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({
+      paymentIntentId: attempt.paymentIntentId,
+      status: 'CAPTURED',
+      amountMinor,
+      currency: 'IRR',
+      simulated: true,
+      transactionId,
+      journalId,
+      receiptProof: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(await attempt.callback()).toEqual(completed);
+    expect((await attempt.submit().expect(201)).body).toEqual(response.body);
+    await verifyOutcome(attempt, { transactionId, journalId });
+  });
+
+  it('leaves conflicting evidence unresolved even when the callback saw CAPTURED', async () => {
+    const attempt = await interrupt();
+    const { paymentIntentId, providerReference, key } = attempt;
+    const ledger = harness.app.get(LedgerService);
+    const enqueue = ledger.enqueue.bind(ledger);
+    // Refund after the actual posting and outbox write, before the owner transaction commits.
+    jest.spyOn(ledger, 'enqueue').mockImplementation(async (tx, event) => {
+      await enqueue(tx, event);
+      if (
+        event.eventName === ECONOMIC_EVENTS.PAYMENT_COMPLETED &&
+        event.aggregateId === paymentIntentId
+      ) {
+        await provider.refund({
+          paymentIntentId,
+          providerReference,
+          idempotencyKey: key + ':uncredited',
+          amountMinor: BigInt(amountMinor),
+          currency: 'IRR',
+          reason: 'fixture refund',
+        });
+      }
+    });
+    const { response, late } = await raceRecovery(attempt);
+    await expect(late).rejects.toMatchObject(unresolved);
+    expect(await provider.getStatus(providerReference)).toBe('REFUNDED');
+    expect(response.status).toBe(422);
+    expect(response.body).toMatchObject(unresolved);
+    expect(response.text).not.toContain(providerReference);
+    expect(response.text).not.toContain(key);
+    await expect(attempt.callback()).rejects.toMatchObject(unresolved);
+    expect((await attempt.submit().expect(422)).body).toMatchObject(unresolved);
+    expect((await attempt.status().expect(200)).body).toEqual(attempt.pending);
+    await verifyOutcome(attempt, null);
   });
 });
