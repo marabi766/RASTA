@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
 import { InventoryScreen, type InventoryScreenProps } from '@/app/inventory/InventoryScreen';
 import InventoryPage from '@/app/inventory/page';
+import SupplierPage from '@/app/suppliers/[id]/page';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { mintFlash } from '@/server/flash';
@@ -24,9 +25,15 @@ import ProductOffersPage from '../[productId]/page';
 import ContinueOfferPage from './continue/page';
 import SellerOffersPage from './page';
 import { sellerForm } from './SellerOffersView';
-import { readReviewFocus } from './stock-focus';
+import { mintReviewFocus, readReviewFocus } from './stock-focus';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/unresolved-request', () => ({
+  ...jest.requireActual<typeof import('@/server/unresolved-request')>(
+    '@/server/unresolved-request',
+  ),
+  readUnresolved: jest.fn().mockResolvedValue({ kind: 'NONE' }),
+}));
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return { ...actual, provincePageEnabled: jest.fn(actual.provincePageEnabled) };
@@ -1722,6 +1729,188 @@ function expectSealedReviewToken(token: string): void {
   const body = Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8');
   expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
 }
+
+describe('managed offers and supplier performance', () => {
+  const organizationId = 'ORG-SELLER';
+  const other = 'ORG-OTHER';
+  const owner: WebSession = {
+    ...session,
+    organizationId,
+    accessToken: actingAccessToken(other, [], {
+      org_ids: [organizationId, other],
+      org_roles: [`${organizationId}:SUPPLIER`, `${other}:SUPPLIER`],
+    }),
+  };
+  const managed = { ...draft, supplierOrganizationId: organizationId };
+  const supplier = {
+    id: 'SUP_1',
+    organizationId,
+    displayName: 'تأمین‌کنندهٔ نمونه',
+    status: 'ACTIVE',
+    capabilities: [],
+    qualifiedFor: [],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+  };
+  const label = /مشاهدهٔ عملکرد تأمین‌کننده/;
+  const unavailable = 'گزارش عملکرد تأمین‌کننده در دسترس نیست.';
+
+  function offerReads(items: SellerOffer[] = [managed]): void {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items, nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+
+  function directory(items: (typeof supplier)[], status = 200): void {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items, nextCursor: null, hasMore: false }, status));
+  }
+
+  function expectOwnerReads(): void {
+    for (const [, init] of jest.mocked(fetch).mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+      expect(init?.body).toBeUndefined();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${owner.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe(organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  }
+
+  async function follow(active: WebSession, query: Record<string, string>): Promise<string> {
+    jest.mocked(currentSession).mockResolvedValueOnce(active);
+    const page = await SupplierPage({
+      params: Promise.resolve({ id: supplier.id }),
+      searchParams: Promise.resolve(query),
+    });
+    return renderToStaticMarkup(page.props.children);
+  }
+
+  it('links all managed offers once to the owner’s measured panel and rejects a tenant switch', async () => {
+    offerReads([managed, { ...published, supplierOrganizationId: organizationId }]);
+    directory([supplier]);
+    const { html } = await renderPage(owner);
+    const query = linkParams(html, label, '/suppliers/SUP_1', '#supplier-performance');
+    expect(query).toEqual(boundQuery(owner));
+    expect(html.match(/#supplier-performance/g)).toHaveLength(1);
+    expect(html).not.toContain('امتیاز');
+    const anchor = html.match(/<a [^>]*#supplier-performance"[^>]*>/)?.[0];
+    expect(anchor).toContain('target="_blank"');
+    expect(anchor).toContain('rel="noopener noreferrer"');
+    expect(anchor).toMatch(/referrerPolicy="no-referrer"/i);
+    expect(jest.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+      'http://gateway.test/v1/offers',
+      'http://gateway.test/v1/wallets/provider/disclosure',
+      'http://gateway.test/v1/suppliers?limit=200&organizationId=ORG-SELLER',
+    ]);
+
+    const switched = await follow({ ...owner, organizationId: other }, query);
+    expect(switched).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه/);
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...supplier, qualifications: [], suspensions: [] }))
+      .mockResolvedValueOnce(
+        response({
+          supplierId: supplier.id,
+          organizationId,
+          status: 'MEASURED',
+          score: '92.40',
+          formulaVersion: 2,
+          windowStart: '2026-08-01T00:00:00.000Z',
+          windowEnd: '2026-09-01T00:00:00.000Z',
+          calculatedAt: '2026-09-01T00:00:00.000Z',
+          eligibleSampleCount: 12,
+          coverageBp: 10000,
+          components: [
+            {
+              component: 'ON_TIME',
+              configuredWeightBp: 10000,
+              effectiveWeightBp: 10000,
+              componentScoreCentis: 9240,
+              sampleCount: 12,
+            },
+          ],
+        }),
+      );
+    const detail = await follow(owner, query);
+    expect(detail).toContain('id="supplier-performance"');
+    expect(detail).toContain('۹۲٫۴۰');
+    expect(
+      jest
+        .mocked(fetch)
+        .mock.calls.slice(3)
+        .map(([url]) => String(url)),
+    ).toEqual([
+      'http://gateway.test/v1/suppliers/SUP_1',
+      'http://gateway.test/v1/suppliers/SUP_1/performance',
+    ]);
+    expectOwnerReads();
+  });
+
+  it('keeps the same scoped link on a single reviewed offer', async () => {
+    offerReads();
+    directory([supplier]);
+    const focus = mintReviewFocus(owner, managed, {});
+    const { html } = await renderPage(owner, boundQuery(owner, { focus }));
+    expect(linkParams(html, label, '/suppliers/SUP_1', '#supplier-performance')).toEqual(
+      boundQuery(owner),
+    );
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expectOwnerReads();
+  });
+
+  it.each([
+    ['missing', [], 200],
+    ['foreign', [{ ...supplier, organizationId: other }], 200],
+    ['malformed', [{ ...supplier, id: 'SUP_1/other' }], 200],
+    ['unavailable', [supplier], 503],
+  ] as const)(
+    'leaves offers intact for a %s record without inventing performance',
+    async (_, items, status) => {
+      offerReads();
+      directory([...items], status);
+      const { html } = await renderPage(owner);
+      expect(html).toContain(unavailable);
+      expect(html).not.toMatch(/supplier-performance|SUP_1|تأمین‌کنندهٔ نمونه|امتیاز/);
+      expect(html).toContain(managed.id);
+      expect(html).toContain('name="baseline"');
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expectOwnerReads();
+    },
+  );
+
+  it.each(['SYSTEM_ADMIN', 'UNION_ADMIN'])(
+    'does not request private performance links for %s without an owner role',
+    async (role) => {
+      offerReads();
+      const accessToken =
+        role === 'SYSTEM_ADMIN'
+          ? actingAccessToken(organizationId, ['OPERATOR'], { realm_access: { roles: [role] } })
+          : actingAccessToken(organizationId, [role]);
+      const { html } = await renderPage({ ...owner, accessToken });
+      expect(html).toContain(managed.id);
+      expect(html).not.toMatch(/supplier-performance|عملکرد تأمین‌کننده/);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('skips the directory when the supplier route is disabled', async () => {
+    offerReads();
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/suppliers',
+      async () => {
+        const { html } = await renderPage(owner);
+        expect(html).toContain(managed.id);
+        expect(html).not.toMatch(/supplier-performance|عملکرد تأمین‌کننده/);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expectOwnerReads();
+      },
+    );
+  });
+});
 
 describe('seller links to the buyer comparison', () => {
   const label = /مقایسهٔ پیشنهادهای منتشرشده/;
