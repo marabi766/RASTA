@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -614,6 +615,80 @@ function recoveryPlan(source) {
     requiredRestores,
   };
 }
+
+test('quotation evidence follows the procurement service selected by the profile', async () => {
+  for (const enabled of [['parts'], ['parts', 'procurement'], modules]) {
+    const plan = await provinceBundlePlan({
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules: enabled }),
+    });
+    assert.ok(!('error' in plan));
+    assert.deepEqual(
+      transactionChecksFor(plan).get('rasta_procurement'),
+      enabled.includes('procurement') ? TRANSACTION_CHECKS.get('rasta_procurement') : undefined,
+    );
+  }
+});
+
+test('every unselected quotation needs its own tenant’s RFQ even without a purchase order', (t) => {
+  const check = TRANSACTION_CHECKS.get('rasta_procurement');
+  assert.ok(check);
+  const column = check.sql
+    .split(/,\s*(?=\(SELECT )/)
+    .find((part) => part.includes('FROM public.quotation t WHERE'));
+  assert.ok(column);
+  // Run the actual correlated check on synthetic IDs only. SQLite MIN over
+  // EXISTS (0 or 1) is bool_and. Count rows in place of the PostgreSQL digest.
+  const digest = `encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')`;
+  const expression = column
+    .replaceAll('public.', '')
+    .replace('bool_and(', 'min(')
+    .replace(digest, 'count(*)');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const readback = db.prepare(`
+    WITH tenants(tenant) AS (VALUES ($a), ($b)),
+         rfq(organization_id, id) AS (VALUES ($a, 'awarded'), ($a, 'open-a'), ($b, 'open-b')),
+         quotation(organization_id, rfq_id) AS (VALUES ($a, 'awarded'), ($a, $link), ($b, 'open-b'))
+    SELECT ${expression} AS evidence FROM tenants ORDER BY tenant`);
+  /** @param {string} link */
+  const evidence = (link) =>
+    readback.all({ a: tenants[0], b: tenants[1], link }).map((row) => row.evidence);
+  assert.deepEqual(evidence('open-a'), [2, 1]);
+  assert.deepEqual(evidence('missing'), [null, 1]);
+  assert.deepEqual(evidence('open-b'), [null, 1]);
+});
+
+test('a rejected quotation digest stops restore without disclosing sealed terms', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const database = 'rasta_procurement';
+  const { run } = source.drill;
+  const [a, b] = transactions.rasta_procurement;
+  const quotationColumn = 4;
+  let privateReadback = false;
+  source.drill.run = async (command, args, options) => {
+    if (options.database !== database || options.input !== TRANSACTION_CHECKS.get(database)?.sql)
+      return run(command, args, options);
+    privateReadback = options.privateOutput === true;
+    return JSON.stringify([
+      database,
+      [a, b.map((hash, i) => (i === quotationColumn ? null : hash))],
+    ]);
+  };
+  await assert.rejects(disposable(source).restore(recoveryPlan(profile)), (error) => {
+    assert.ok(error instanceof Error && 'provinceFailure' in error);
+    assert.equal(error.message, 'Province restore drill failed during transaction check.');
+    assert.deepEqual(
+      error.provinceFailure,
+      provinceRestoreFailure({ phase: 'transaction check', database }),
+    );
+    const output = error.message + JSON.stringify(error);
+    assertNoPurchaseOrderDetails(output);
+    assert.doesNotMatch(output, /ORG-DRILL-|rfq-[01]|quote-[01]|amountRial|[0-9a-f]{64}/);
+    return true;
+  });
+  assert.ok(privateReadback);
+  assert.deepEqual(source.state.restores, databases.slice(0, databases.indexOf(database) + 1));
+});
 
 /** @param {string} source */
 async function economicCheck(source) {
