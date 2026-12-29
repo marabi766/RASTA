@@ -5,6 +5,7 @@ import { axe } from 'jest-axe';
 
 import { GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
+import { provincePageEnabled } from '@/server/province';
 import {
   fetchSupplier,
   fetchSuppliers,
@@ -18,7 +19,7 @@ import {
 import { SuppliersScreen } from './SuppliersScreen';
 import SuppliersPage from './page';
 import { supplierOrderOrigin } from './supplier-order-link';
-import { supplierRecordScope } from './supplier-record-link';
+import { reviewedOfferTarget, supplierRecordScope } from './supplier-record-link';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import SupplierDetailPage from './[id]/page';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
@@ -53,6 +54,10 @@ const mockCallGatewayWrite = jest.fn();
 const mockCurrentSession = jest.fn();
 const mockReadUnresolved = jest.fn();
 jest.mock('@/server/current-session', () => ({ currentSession: () => mockCurrentSession() }));
+jest.mock('@/server/province', () => {
+  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...actual, provincePageEnabled: jest.fn(actual.provincePageEnabled) };
+});
 jest.mock('@/server/unresolved-request', () => ({
   readUnresolved: (...args: unknown[]) => mockReadUnresolved(...args),
 }));
@@ -639,7 +644,8 @@ describe('supplier reads from the response to the page', () => {
     const detailPath = '/v1/suppliers/SUP_1';
     const performancePath = `${detailPath}/performance`;
     const catalogueCursor = `PRD_50.${'c'.repeat(64)}`;
-    const comparison = `fromProduct=PRD_1&q=filter&category=parts&limit=50&sort=PRICE_ASC&cursor=${catalogueCursor}&offerSort=LEAD_TIME_ASC&quantity=4`;
+    const comparisonFilters = `q=filter&category=parts&limit=50&sort=PRICE_ASC&cursor=${catalogueCursor}&offerSort=LEAD_TIME_ASC&quantity=4`;
+    const comparison = `fromProduct=PRD_1&${comparisonFilters}`;
     const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
     const orderLabel = 'بازگشت به سفارش خرید';
     const comparisonLabel = 'بازگشت به مقایسهٔ پیشنهادها';
@@ -903,6 +909,17 @@ describe('supplier reads from the response to the page', () => {
       expectNoPrivateRecord();
     });
 
+    function expectComparisonReturn(hash: string): void {
+      const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
+      expect(back.origin).toBe(window.location.origin);
+      expect(back.pathname).toBe('/marketplace/PRD_1');
+      expect(back.hash).toBe(hash);
+      expect(parseQuery(back.search.slice(1))).toEqual(
+        boundQuery(owner, parseQuery(comparisonFilters)),
+      );
+      expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+    }
+
     async function failedDetailRead(
       status = 503,
       source = initialHref,
@@ -917,13 +934,7 @@ describe('supplier reads from the response to the page', () => {
       expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
       expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
       if (parseQuery(origin).fromProduct) {
-        const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
-        expect(back.pathname).toBe('/marketplace/PRD_1');
-        expect(back.hash).toBe('');
-        expect(parseQuery(back.search.slice(1))).toEqual(
-          boundQuery(owner, parseQuery(comparison.replace('fromProduct=PRD_1&', ''))),
-        );
-        expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+        expectComparisonReturn('');
       } else {
         expect(screen.queryByRole('link', { name: comparisonLabel })).toBeNull();
       }
@@ -1362,33 +1373,35 @@ describe('supplier reads from the response to the page', () => {
       }
 
       it('drops the comparison from both links when the marketplace is disabled', async () => {
-        const previous = process.env.RASTA_PROVINCE_PROFILE;
-        try {
-          process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-            provinceId: 'sample',
-            modules: ['inventory'],
-          });
+        const enabled = jest.fn((path: string) => path !== '/marketplace');
+        await jest.mocked(provincePageEnabled).withImplementation(enabled, async () => {
           await failedDetailRead(503, recordHref(`${comparison}&fromOffer=OFR_1`));
+          expect(enabled).toHaveBeenCalledWith('/marketplace');
           expectOwnerReads(detailPath);
-        } finally {
-          if (previous === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
-          else process.env.RASTA_PROVINCE_PROFILE = previous;
-        }
+        });
       });
 
-      it('returns to filtered results without an anchor until retry verifies the supplier', async () => {
+      it('restores the buyer’s offer target only after retry verifies the seller', async () => {
+        const origin = `${comparison}&fromOffer=OFR_1`;
+        const href = await failedDetailRead(429, recordHref(origin), origin, platform);
+        mockCallGateway.mockResolvedValueOnce({ data: seller });
+        render(await readPage(href, platform));
+        expectOwnerReads(detailPath, detailPath);
+        expectComparisonReturn(
+          `#${reviewedOfferTarget(pageContext(platform), seller, 'PRD_1', 'OFR_1')}`,
+        );
+        expectNoMetrics();
+      });
+
+      it('preserves the comparison through record and performance retries', async () => {
         const origin = `${comparison}&fromOffer=OFR_1`;
         const record = await failedDetailRead(503, recordHref(origin), origin);
         const performance = await failedPerformanceRead(429, record, origin);
         await expectRecoveredDetail(performance, 'UNAVAILABLE');
         expectOwnerReads(detailPath, detailPath, performancePath, detailPath, performancePath);
-        const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
-        expect(back.pathname).toBe('/marketplace/PRD_1');
-        expect(back.hash).toMatch(/^#reviewed-offer-[A-Za-z0-9_-]+$/);
-        expect(parseQuery(back.search.slice(1))).toEqual(
-          boundQuery(owner, parseQuery(comparison.replace('fromProduct=PRD_1&', ''))),
+        expectComparisonReturn(
+          `#${reviewedOfferTarget(pageContext(owner), SUPPLIER, 'PRD_1', 'OFR_1')}`,
         );
-        expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
         expect(screen.queryByRole('link', { name: orderLabel })).toBeNull();
       });
 
