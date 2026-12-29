@@ -642,33 +642,50 @@ describe('receipt review on the revocation page', () => {
     expect(mockReplace).not.toHaveBeenCalled();
   });
 
-  it('withholds duplicate evidence across individual and batch reads until the page is refreshed', async () => {
-    render(await page(empty));
-    const region = screen.getByRole('region', allRevocations);
-    const list = within(region);
-    const mixed = { source: 'FIXTURE', items: [offset, later] };
-    const repeated = { ...second.receipt, receiptRef: first.receipt.receiptRef };
-    gateway
-      .mockClear()
-      .mockResolvedValueOnce(json(mixed))
-      .mockResolvedValueOnce(json({ source: 'FIXTURE', receipt: first.receipt }))
-      .mockResolvedValueOnce(
-        json({ source: 'FIXTURE', items: [{ issuanceId: later.issuanceId, receipt: repeated }] }),
-      )
-      .mockResolvedValueOnce(json(mixed));
-    fireEvent.click(list.getByRole('button', openAll));
-    fireEvent.click(await list.findByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز ۱' }));
-    expect(await list.findByText(first.receipt.receiptRef)).toBeVisible();
-    fireEvent.click(list.getByRole('checkbox', { name: 'انتخاب رسید کسر امتیاز ردیف ۲' }));
-    fireEvent.click(list.getByRole('button', checkReceipts));
-    expect(await list.findByRole('alert')).toHaveTextContent('یک رسید برای چند ردیف دریافت شد');
-    expect(region).not.toHaveTextContent(first.receipt.receiptRef);
-    expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱|تأیید شد/);
-    fireEvent.click(list.getByRole('button', { name: 'به‌روزرسانی فهرست ابطال‌ها' }));
-    expect(await list.findAllByRole('listitem')).toHaveLength(2);
-    expect(list.queryByRole('alert')).toBeNull();
-    expect(region).not.toHaveTextContent(first.receipt.receiptRef);
-  });
+  it.each([false, true])(
+    'withholds duplicate evidence across individual and batch reads until refresh (intervening missing receipt %s)',
+    async (missing) => {
+      render(await page(empty));
+      const region = screen.getByRole('region', allRevocations);
+      const list = within(region);
+      const mixed = { source: 'FIXTURE', items: [offset, later] };
+      const repeated = { ...second.receipt, receiptRef: first.receipt.receiptRef };
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(json(mixed))
+        .mockResolvedValueOnce(json({ source: 'FIXTURE', receipt: first.receipt }));
+      if (missing) {
+        gateway.mockResolvedValueOnce(
+          json({ source: 'FIXTURE', items: [{ ...first, receipt: null }] }),
+        );
+      }
+      gateway
+        .mockResolvedValueOnce(
+          json({ source: 'FIXTURE', items: [{ issuanceId: later.issuanceId, receipt: repeated }] }),
+        )
+        .mockResolvedValueOnce(json(mixed));
+      fireEvent.click(list.getByRole('button', openAll));
+      fireEvent.click(await list.findByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز ۱' }));
+      expect(await list.findByText(first.receipt.receiptRef)).toBeVisible();
+      if (missing) {
+        const firstRow = { name: 'انتخاب رسید کسر امتیاز ردیف ۱' };
+        fireEvent.click(list.getByRole('checkbox', firstRow));
+        fireEvent.click(list.getByRole('button', checkReceipts));
+        expect(await list.findByText(/رسید کسر امتیاز پیدا نشد/)).toBeVisible();
+        expect(region).not.toHaveTextContent(first.receipt.receiptRef);
+        fireEvent.click(list.getByRole('checkbox', firstRow));
+      }
+      fireEvent.click(list.getByRole('checkbox', { name: 'انتخاب رسید کسر امتیاز ردیف ۲' }));
+      fireEvent.click(list.getByRole('button', checkReceipts));
+      expect(await list.findByRole('alert')).toHaveTextContent('یک رسید برای چند ردیف دریافت شد');
+      expect(region).not.toHaveTextContent(first.receipt.receiptRef);
+      expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱|تأیید شد/);
+      fireEvent.click(list.getByRole('button', { name: 'به‌روزرسانی فهرست ابطال‌ها' }));
+      expect(await list.findAllByRole('listitem')).toHaveLength(2);
+      expect(list.queryByRole('alert')).toBeNull();
+      expect(region).not.toHaveTextContent(first.receipt.receiptRef);
+    },
+  );
 
   it('limits each request to five reviewed offsets and releases a slot on deselection', async () => {
     render(await page(empty));

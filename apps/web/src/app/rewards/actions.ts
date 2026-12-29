@@ -319,24 +319,25 @@ export async function submitIssuanceOutcomes(
 export type IssuanceReceiptActionResult =
   IssuanceReceiptResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
-export async function submitIssuanceReceipt(form: FormData): Promise<IssuanceReceiptActionResult> {
-  const session = await currentSession();
-  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  if (!boundIssuanceRecheck(session, form) || form.getAll('recheckRef').length !== 1)
-    return { kind: 'forbidden' };
-  return readIssuanceReceipt(session, form.get('recheckRef'));
-}
-
 export type IssuanceReceiptsActionResult =
   IssuanceReceiptsResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
-export async function submitIssuanceReceipts(
+export async function submitIssuanceReceipt(form: FormData): Promise<IssuanceReceiptActionResult>;
+export async function submitIssuanceReceipt(
   form: FormData,
-): Promise<IssuanceReceiptsActionResult> {
+  mode: 'reviewed',
+): Promise<IssuanceReceiptsActionResult>;
+export async function submitIssuanceReceipt(
+  form: FormData,
+  mode?: 'reviewed',
+): Promise<IssuanceReceiptActionResult | IssuanceReceiptsActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!boundIssuanceRecheck(session, form)) return { kind: 'forbidden' };
-  return readIssuanceReceipts(session, form.getAll('recheckRef'));
+  const references = form.getAll('recheckRef');
+  if (mode === 'reviewed') return readIssuanceReceipts(session, references);
+  if (mode !== undefined || references.length !== 1) return { kind: 'forbidden' };
+  return readIssuanceReceipt(session, references[0]);
 }
 
 export type IssuanceLookupActionResult =

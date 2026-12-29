@@ -8,7 +8,7 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
 import {
   type IssuanceRevocationsActionResult,
-  submitIssuanceReceipts,
+  submitIssuanceReceipt,
   submitIssuanceRevocations,
 } from './actions';
 import { IssuanceLookup, type IssuanceReview } from './IssuanceLookup';
@@ -53,6 +53,7 @@ type ReviewedRow = ListedRow & {
   selected?: boolean;
   pending?: boolean;
   review?: IssuanceReview;
+  pinnedReceipt?: string;
 };
 type PageFailure = Exclude<IssuanceRevocationsActionResult, { kind: 'found' }>;
 
@@ -77,6 +78,7 @@ function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): Rev
         ? { ...review, offsetChanged: row.review.offsetChanged }
         : review,
     ...('recheckRef' in review && { recheckRef: review.recheckRef }),
+    ...(review.kind === 'receiptConfirmed' && { pinnedReceipt: review.receiptRef }),
     ...((review.kind === 'found' || review.kind === 'receiptConfirmed') && {
       outcome: review.points,
     }),
@@ -120,7 +122,7 @@ function ReviewedRows({
     for (const row of selected) form.append('recheckRef', row.recheckRef);
     setStatus('loading');
     try {
-      const response = await submitIssuanceReceipts(form);
+      const response = await submitIssuanceReceipt(form, 'reviewed');
       if (response.kind === 'REFUSED') return onFailure(response);
       if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
       if (response.kind === 'invalid') return onFailure({ kind: 'stale' });
@@ -149,10 +151,8 @@ function ReviewedRows({
         </Button>
       </>
     );
-  // Separate reads must not present one receipt as evidence for two different rows.
-  const receiptRefs = rows.flatMap(({ review }) =>
-    review?.kind === 'receiptConfirmed' ? [review.receiptRef] : [],
-  );
+  // A later missing receipt does not free its identity for use on another row.
+  const receiptRefs = rows.flatMap(({ pinnedReceipt }) => (pinnedReceipt ? [pinnedReceipt] : []));
   if (new Set(receiptRefs).size !== receiptRefs.length)
     return (
       <p role="alert">

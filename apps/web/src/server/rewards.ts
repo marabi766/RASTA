@@ -1244,13 +1244,18 @@ export async function readIssuanceReceipts(
   for (const [index, { issuanceId, receipt }] of result.data.items.entries()) {
     const target = targets[index];
     if (!target || target.issuanceId !== issuanceId) return { kind: 'unavailable' };
+    // Missing evidence on retry cannot release a pinned receipt to a different issuance.
+    const identity = receipt ? issuanceHash(receipt.receiptRef) : target.receipt;
+    if (identity) {
+      if (seen.has(identity)) return { kind: 'unavailable' };
+      seen.add(identity);
+    }
     if (receipt === null) {
       receipts.push({ kind: 'receiptMissing' });
       continue;
     }
     const confirmed = confirmIssuanceReceipt(session, actor, target, receipt);
-    if (!confirmed || seen.has(receipt.receiptRef)) return { kind: 'unavailable' };
-    seen.add(receipt.receiptRef);
+    if (!confirmed) return { kind: 'unavailable' };
     receipts.push(confirmed);
   }
   return { kind: 'batch', receipts };
