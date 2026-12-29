@@ -26,7 +26,7 @@ import {
   readPurchaseReversalRuleReport,
   readPurchaseReversalSummary,
 } from '../src/reward/purchase-reversal-impact';
-import { asActor, id, ownerDatabaseUrl, tenants } from './helpers';
+import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants } from './helpers';
 
 type Tx = Prisma.TransactionClient;
 const { a: buyer, b: supplier, c: foreign } = tenants();
@@ -35,6 +35,7 @@ const transaction = id('TXN');
 const settlement = id('STL');
 const gross = 9007199254740993n;
 const defaultCommission = 1n;
+const settledAt = '2026-03-01T00:00:00.000Z';
 const rewardIds = [id('RWD'), id('RWD')].sort();
 
 describe('purchase reversal review boundary', () => {
@@ -239,18 +240,26 @@ async function seedPurchase(
   settlementId: string,
   purchaseGross = gross,
   commission = defaultCommission,
+  journalId = id('JRN'),
 ): Promise<void> {
+  const postedAt = new Date(settledAt);
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
       source_reference, transaction_type, business_line, status, gross_amount_minor,
-      commission_amount_minor, net_amount_minor, currency)
+      commission_amount_minor, net_amount_minor, currency, settled_at)
     VALUES (${transactionId}, ${owner}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
-            ${status}::"TransactionStatus", ${purchaseGross}, ${commission}, ${purchaseGross - commission}, 'IRR')
+            ${status}::"TransactionStatus", ${purchaseGross}, ${commission}, ${purchaseGross - commission}, 'IRR', ${postedAt})
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
-      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${purchaseGross}, ${commission}, ${purchaseGross - commission}, 'IRR')
+      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency,
+      journal_id, settled_by, settled_at)
+    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${purchaseGross}, ${commission},
+            ${purchaseGross - commission}, 'IRR', ${journalId}, ${ITEST_ACTOR}, ${postedAt})
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+    VALUES (${journalId}, ${owner}, ${transactionId}, 'SETTLEMENT', ${ITEST_ACTOR}, ${postedAt})
   `;
 }
 
@@ -493,7 +502,6 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     const otherOrderCase = id('SRV');
     const ruleId = id('RWR');
     const userId = 'USR-TEST-BUYER';
-    const settledAt = '2026-03-01T00:00:00.000Z';
     const purchase = { organizationId: buyer, userId, orderId, settlementId };
     const source = {
       organizationId: buyer,
@@ -550,7 +558,17 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       tx: Tx,
       status: TransactionStatus,
     ): Promise<PurchaseReservationRepository> {
-      await seedPurchase(tx, status, buyer, orderId, transactionId, settlementId);
+      await seedPurchase(
+        tx,
+        status,
+        buyer,
+        orderId,
+        transactionId,
+        settlementId,
+        gross,
+        defaultCommission,
+        journalId,
+      );
       await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
         (organization_id, trigger_event, source_reference)`;
       const repo = new PurchaseReservationRepository(tx);
