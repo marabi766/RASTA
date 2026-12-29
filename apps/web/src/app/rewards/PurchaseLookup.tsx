@@ -44,7 +44,7 @@ const outcomeDescriptions = {
   NO_ELIGIBLE_RULE: 'هیچ قاعدهٔ امتیازدهی شامل این خرید نشد. امتیازی ثبت نشد.',
   REVERSED_BEFORE_AWARD: 'تسویهٔ این سفارش پیش از ثبت پاداش برگشت خورد. امتیازی ثبت نشد.',
 };
-const fixtureNotice =
+export const fixtureNotice =
   'این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.';
 
 export type ReversalReceipt = {

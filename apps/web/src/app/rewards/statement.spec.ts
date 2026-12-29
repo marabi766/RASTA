@@ -22,6 +22,7 @@ import {
   submitPostedRefund,
   submitPurchaseDetails,
   submitPurchaseEvaluations,
+  submitPurchaseStatementRefresh,
   submitPurchaseReceipt,
   submitPurchaseReceipts,
   submitPurchaseReversalDetails,
@@ -2500,6 +2501,329 @@ describe('selected unposted purchase evaluations', () => {
       return row.lookupRef;
     });
   }
+
+  describe('owner statements after recheck', () => {
+    const reward = {
+      ...owner,
+      id: posted.grantId,
+      sourceReference: orderId,
+      points: 5,
+      triggerEvent: 'ORDER_COMPLETED',
+      grantedAt: '2026-04-04T10:00:00.000Z',
+    };
+    const history = {
+      balance: { ...owner, totalPoints: 5 },
+      purchaseSummary: { ...owner, triggerEvent: 'ORDER_COMPLETED' },
+      rewards: [reward],
+    };
+    const initial = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
+    const otherId = 'RWD_' + '4'.repeat(26);
+    const otherOrder = 'ORD_' + '2'.repeat(26);
+
+    function open(evaluation: string, statement: string, session = member()): FormData {
+      const form = evaluationForm([evaluation], session);
+      form.set('statementHandle', statement);
+      return form;
+    }
+
+    function selected(items: unknown[]): void {
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, items }));
+    }
+
+    async function recheck(handle: string): Promise<string> {
+      selected([posted]);
+      gateway.mockResolvedValueOnce(Response.json(history));
+      respond({ items: [{ orderId, statement: initial }] });
+      const result = await submitPurchaseEvaluations(evaluationForm([handle]));
+      const row = result.kind === 'batch' && result.items[0];
+      if (!row || row.kind !== 'posted' || !row.statementHandle) throw new Error(result.kind);
+      gateway.mockClear();
+      return row.statementHandle;
+    }
+
+    it('matches tied rows by grant, sums sibling awards and opens only the selected private order', async () => {
+      const refs = await choices();
+      selected([{ ...posted, reversal }, missing, { grantId: otherId }, reserved]);
+      gateway.mockResolvedValueOnce(
+        Response.json({
+          ...history,
+          rewards: [
+            { ...reward, id: otherId, sourceReference: otherOrder },
+            reward,
+            { ...reward, id: 'RWD_' + '5'.repeat(26), points: 11 },
+          ],
+        }),
+      );
+      respond({
+        items: [
+          { orderId: otherOrder, statement: initial },
+          { orderId, statement: breakdownTotals },
+        ],
+      });
+      const result = await submitPurchaseEvaluations(evaluationForm(refs.slice(0, 4)));
+      expect(result).toStrictEqual({
+        kind: 'batch',
+        items: [
+          { kind: 'posted', reversal, statementHandle: expect.any(String) },
+          { kind: 'missing' },
+          { kind: 'posted', statementHandle: expect.any(String) },
+          {
+            kind: 'evaluated',
+            notice: {
+              evaluation: 'EVALUATED',
+              outstandingRuleCount: 2,
+              outstandingPoints: 17,
+              reversal: undefined,
+            },
+          },
+        ],
+      });
+      expect(JSON.parse(String(gateway.mock.calls[2]?.[1]?.body))).toStrictEqual({
+        orderIds: [otherOrder, orderId],
+      });
+      if (result.kind !== 'batch') throw new Error(result.kind);
+      const [a, , b] = result.items;
+      if (a?.kind !== 'posted' || !a.statementHandle || b?.kind !== 'posted' || !b.statementHandle)
+        throw new Error('Missing statement reference');
+      expect(a.statementHandle).toHaveLength(b.statementHandle.length);
+      for (const handle of [a.statementHandle, b.statementHandle]) {
+        const payload = Buffer.from(handle.split('.')[0]!, 'base64url').toString('utf8');
+        expect(JSON.parse(payload)).toEqual({
+          sealed: expect.any(String),
+          exp: expect.any(Number),
+        });
+      }
+      gateway.mockClear();
+      await expect(
+        submitPurchaseStatementRefresh(open(refs[0]!, b.statementHandle)),
+      ).resolves.toStrictEqual({ kind: 'invalid' });
+      expect(gateway).not.toHaveBeenCalled();
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, ...posted, reversal }));
+      respond({ statement: breakdownTotals });
+      await expect(
+        submitPurchaseStatementRefresh(open(refs[0]!, a.statementHandle)),
+      ).resolves.toStrictEqual({
+        kind: 'found',
+        totals: breakdownTotals,
+      });
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: otherId }));
+      respond({ statement: totals });
+      await expect(
+        submitPurchaseStatementRefresh(open(refs[2]!, b.statementHandle)),
+      ).resolves.toStrictEqual({
+        kind: 'found',
+        totals,
+      });
+      expect(
+        gateway.mock.calls.map(([url, init]) => [
+          new URL(String(url)).pathname,
+          init?.method,
+          JSON.parse(String(init?.body)),
+        ]),
+      ).toStrictEqual([
+        ['/v1/rewards/me/purchase/lookup', 'POST', evaluations[0]],
+        ['/v1/rewards/me/purchase/statement', 'POST', { orderId }],
+        ['/v1/rewards/me/purchase/lookup', 'POST', evaluations[2]],
+        ['/v1/rewards/me/purchase/statement', 'POST', { orderId: otherOrder }],
+      ]);
+    });
+
+    it('follows the owner cursor before requesting a statement for an older award', async () => {
+      const refs = await choices();
+      selected([posted]);
+      const newer = Array.from({ length: 100 }, (_, index) => {
+        const key = String(index + 1).padStart(26, '0');
+        return { ...reward, id: 'RWD_' + key, sourceReference: 'ORD_' + key };
+      });
+      const nextCursor = newer.at(-1)!.id;
+      gateway
+        .mockResolvedValueOnce(Response.json({ ...history, rewards: newer, nextCursor }))
+        .mockResolvedValueOnce(Response.json(history));
+      respond({ items: [{ orderId, statement: initial }] });
+      await expect(submitPurchaseEvaluations(evaluationForm([refs[0]!]))).resolves.toStrictEqual({
+        kind: 'batch',
+        items: [{ kind: 'posted', statementHandle: expect.any(String) }],
+      });
+      expect(new URL(String(gateway.mock.calls[2]?.[0])).searchParams.get('cursor')).toBe(
+        nextCursor,
+      );
+      expect(JSON.parse(String(gateway.mock.calls[3]?.[1]?.body))).toStrictEqual({
+        orderIds: [orderId],
+      });
+    });
+
+    it('keeps the posted result but offers no statement for ineligible or unposted purchases', async () => {
+      const refs = await choices();
+      selected([missing, posted, { grantId: null, evaluation: 'NO_RULE' }]);
+      gateway.mockResolvedValueOnce(Response.json(history));
+      respond({ items: [{ orderId, statement: null }] });
+      await expect(submitPurchaseEvaluations(evaluationForm(refs.slice(0, 3)))).resolves.toEqual({
+        kind: 'batch',
+        items: [
+          { kind: 'missing' },
+          { kind: 'posted' },
+          { kind: 'evaluated', notice: { evaluation: 'NO_RULE' } },
+        ],
+      });
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+
+    it('withholds actions for duplicate, foreign, missing or inconsistent source evidence', async () => {
+      const refs = await choices();
+      selected([posted, posted]);
+      await expect(submitPurchaseEvaluations(evaluationForm(refs.slice(0, 2)))).resolves.toEqual({
+        kind: 'unavailable',
+      });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const form = evaluationForm([refs[0]!]);
+      const unavailable = {
+        kind: 'batch',
+        items: [{ kind: 'posted', statementUnavailable: true }],
+      };
+      for (const rewards of [
+        [],
+        [reward, reward],
+        [{ ...reward, organizationId: 'ORG-B' }],
+        [{ ...reward, userId: 'USR-B' }],
+        [{ ...reward, id: otherId }],
+      ]) {
+        selected([posted]);
+        gateway.mockResolvedValueOnce(Response.json({ ...history, rewards }));
+        await expect(submitPurchaseEvaluations(form)).resolves.toStrictEqual(unavailable);
+      }
+      for (const item of [
+        { orderId: otherOrder, statement: totals },
+        { orderId, statement: partial },
+        { orderId, statement: { ...totals, netPoints: '5' } },
+      ]) {
+        selected([posted]);
+        gateway.mockResolvedValueOnce(Response.json(history));
+        respond({ items: [item] });
+        await expect(submitPurchaseEvaluations(form)).resolves.toStrictEqual(unavailable);
+      }
+      selected([posted]);
+      gateway.mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      await expect(submitPurchaseEvaluations(form)).resolves.toStrictEqual({ kind: 'forbidden' });
+    });
+
+    it('rejects mixed pages, tampering, duplicate fields and changed logins locally', async () => {
+      const refs = await choices();
+      const handle = await recheck(refs[0]!);
+      const again = await choices();
+      for (const form of [
+        open(again[0]!, handle),
+        open(refs[1]!, handle),
+        open(handle, refs[0]!),
+        open(refs[0]!, handle + 'x'),
+        open(refs[0]!, refs[0]!),
+      ])
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'invalid' });
+      for (const field of ['evaluationHandle', 'statementHandle', CSRF_FIELD, SUBMISSION_FIELD]) {
+        for (const operation of ['delete', 'append'] as const) {
+          const form = open(refs[0]!, handle);
+          if (operation === 'delete') form.delete(field);
+          else form.append(field, String(form.get(field)));
+          await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({
+            kind: field === CSRF_FIELD || field === SUBMISSION_FIELD ? 'forbidden' : 'invalid',
+          });
+        }
+      }
+      for (const field of ['orderId', 'grantId', 'userId', 'evaluationRef', 'refreshRef']) {
+        const form = open(refs[0]!, handle);
+        form.set(field, orderId);
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'invalid' });
+      }
+      for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+        const form = open(refs[0]!, handle);
+        form.set(field, 'forged');
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      for (const session of [
+        member('ORG-B'),
+        { ...member(), issuedAt: member().issuedAt + 1 },
+        {
+          ...member(),
+          accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+            sub: 'subject',
+            rasta_uid: 'USR-B',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        await expect(
+          submitPurchaseStatementRefresh(open(refs[0]!, handle, session)),
+        ).resolves.toEqual({
+          kind: 'invalid',
+        });
+      }
+      const form = open(refs[0]!, handle);
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+      await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({
+        kind: 'REFUSED',
+        reason: 'NO_SESSION',
+      });
+      jest.mocked(currentSession).mockResolvedValueOnce(member('ORG-A', ['AUDITOR', 'DRIVER']));
+      await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'forbidden' });
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'forbidden' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('never extends an expiring selection through a fresh statement reference', async () => {
+      const [ref] = await choices();
+      const start = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(start + 59 * 60 * 1000);
+      try {
+        const handle = await recheck(ref!);
+        for (const minutes of [61, 121]) {
+          clock.mockReturnValue(start + minutes * 60 * 1000);
+          await expect(submitPurchaseStatementRefresh(open(ref!, handle))).resolves.toEqual({
+            kind: 'invalid',
+          });
+        }
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('rechecks the same grant on every read and never replays old totals after a failure', async () => {
+      const [ref] = await choices();
+      const form = open(ref!, await recheck(ref!));
+      for (const evidence of [missing, reserved, { grantId: otherId }]) {
+        gateway.mockResolvedValueOnce(Response.json({ ...owner, ...evidence }));
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind: 'missing' });
+      }
+      for (const foreign of [{ organizationId: 'ORG-B' }, { userId: 'USR-B' }]) {
+        gateway.mockResolvedValueOnce(Response.json({ ...owner, ...posted, ...foreign }));
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({
+          kind: 'unavailable',
+        });
+      }
+      expect(gateway).toHaveBeenCalledTimes(5);
+      for (const statement of [initial, partial, null, totals]) {
+        gateway.mockResolvedValueOnce(Response.json({ ...owner, ...posted }));
+        respond({ statement });
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toStrictEqual(
+          !statement
+            ? { kind: 'missing' }
+            : statement === partial
+              ? { kind: 'unavailable' }
+              : { kind: 'found', totals: statement },
+        );
+      }
+      for (const [status, error, kind] of [
+        [403, { code: 'FORBIDDEN', message: orderId }, 'forbidden'],
+        [403, {}, 'unavailable'],
+        [503, {}, 'unavailable'],
+      ] as const) {
+        gateway.mockResolvedValueOnce(Response.json({ ...owner, ...posted }));
+        gateway.mockResolvedValueOnce(Response.json(error, { status }));
+        await expect(submitPurchaseStatementRefresh(form)).resolves.toEqual({ kind });
+      }
+    });
+  });
 
   it('keeps positions and discloses only verified results for a mixed snapshot', async () => {
     delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
