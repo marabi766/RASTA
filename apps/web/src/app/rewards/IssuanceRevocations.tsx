@@ -8,11 +8,13 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui/action/Button';
 import {
   type IssuanceRevocationsActionResult,
+  type IssuanceStatementsActionResult,
   submitIssuanceReceipt,
   submitIssuanceRevocations,
+  submitIssuanceStatements,
 } from './actions';
 import { IssuanceLookup, type IssuanceReview } from './IssuanceLookup';
-import { useIssuanceRefreshPending } from './IssuanceRefresh';
+import { IssuanceBatchFeedback, useIssuanceRefreshPending } from './IssuanceRefresh';
 import { points } from './PurchasePointsOverview';
 
 const lists = [
@@ -56,8 +58,13 @@ type ReviewedRow = ListedRow & {
   pinnedReceipt?: string;
 };
 type PageFailure = Exclude<IssuanceRevocationsActionResult, { kind: 'found' }>;
+type CheckMode = 'receipts' | 'statements';
+type Check =
+  | { kind: 'idle' }
+  | { kind: 'loading' | 'unavailable'; mode: CheckMode }
+  | Extract<IssuanceStatementsActionResult, { kind: 'statements' }>;
 
-function canSelect({ outcome, review }: ReviewedRow): boolean {
+function canCheckReceipt({ outcome, review }: ReviewedRow): boolean {
   return (
     outcome?.status === 'COMPENSATED' &&
     (!review ||
@@ -65,6 +72,17 @@ function canSelect({ outcome, review }: ReviewedRow): boolean {
       review.kind === 'receiptConfirmed' ||
       review.kind === 'receiptMissing')
   );
+}
+
+function beforeAward({ outcome, review }: ReviewedRow): boolean {
+  return (
+    !!outcome &&
+    (review ? review.kind === 'revokedBeforeAward' : outcome.status === 'REVOKED_BEFORE_AWARD')
+  );
+}
+
+function canSelect(row: ReviewedRow): boolean {
+  return canCheckReceipt(row) || beforeAward(row);
 }
 
 function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): ReviewedRow {
@@ -83,7 +101,9 @@ function updateReview(row: ReviewedRow, review: IssuanceReview | 'pending'): Rev
       outcome: review.points,
     }),
   };
-  return canSelect(updated) ? updated : { ...updated, selected: false };
+  return canSelect(updated) && beforeAward(updated) === beforeAward(row)
+    ? updated
+    : { ...updated, selected: false };
 }
 
 function ReviewedRows({
@@ -105,48 +125,74 @@ function ReviewedRows({
 }): React.JSX.Element {
   // Navigation unmounts the whole review, including the selection and any in-flight results.
   const [rows, setRows] = useState<ReviewedRow[]>(revocations);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'unavailable'>('idle');
+  const [check, setCheck] = useState<Check>({ kind: 'idle' });
   const selected = rows.filter((row) => row.selected && canSelect(row));
+  const receipts = selected.filter(canCheckReceipt);
   const pending = rows.some((row) => row.pending);
 
   function updateRow(index: number, update: (row: ReviewedRow) => ReviewedRow): void {
     setRows((current) => current.map((row, i) => (i === index ? update(row) : row)));
   }
 
-  async function checkReceipts(): Promise<void> {
-    if (pending || status === 'loading' || !selected.length || selected.length > receiptLimit)
+  async function checkSelected(mode: CheckMode): Promise<void> {
+    const targets = mode === 'statements' ? selected : receipts;
+    if (pending || check.kind === 'loading' || !targets.length || selected.length > receiptLimit)
       return;
     const form = new FormData();
     form.set(CSRF_FIELD, csrf);
     form.set(SUBMISSION_FIELD, submission);
-    for (const row of selected) form.append('recheckRef', row.recheckRef);
-    setStatus('loading');
+    for (const row of targets) form.append('recheckRef', row.recheckRef);
+    setCheck({ kind: 'loading', mode });
     try {
-      const response = await submitIssuanceReceipt(form, 'reviewed');
+      const response =
+        mode === 'statements'
+          ? await submitIssuanceStatements(form)
+          : await submitIssuanceReceipt(form, 'reviewed');
       if (response.kind === 'REFUSED') return onFailure(response);
       if (response.kind === 'forbidden') return onFailure({ kind: 'forbidden' });
       if (response.kind === 'invalid') return onFailure({ kind: 'stale' });
-      if (response.kind !== 'batch' || response.receipts.length !== selected.length)
-        return setStatus('unavailable');
+      if (response.kind === 'statements' && response.statements.length === targets.length)
+        return setCheck(response);
+      if (response.kind !== 'batch' || response.receipts.length !== targets.length)
+        return setCheck({ kind: 'unavailable', mode });
       const updated = rows.map((row) => {
-        const index = selected.indexOf(row);
+        const index = targets.indexOf(row);
         const receipt = response.receipts[index];
         return receipt ? updateReview(row, receipt) : row;
       });
       setRows(updated);
-      setStatus('idle');
+      setCheck({ kind: 'idle' });
     } catch (error) {
       unstable_rethrow(error);
-      setStatus('unavailable');
+      setCheck({ kind: 'unavailable', mode });
     }
   }
 
-  if (status === 'loading') return <p role="status">در حال بررسی رسیدهای کسر امتیاز…</p>;
-  if (status === 'unavailable')
+  // Never leave previous amounts or receipt identities beside a new owner read.
+  if (check.kind === 'statements' || ('mode' in check && check.mode === 'statements'))
+    return (
+      <>
+        <IssuanceBatchFeedback
+          review
+          mode="statements"
+          result={check}
+          targets={selected.map((row) => ({ number: points(offset + rows.indexOf(row) + 1) }))}
+        />
+        {check.kind !== 'loading' && (
+          <Button type="button" tone="secondary" onClick={() => void checkSelected('statements')}>
+            {check.kind === 'unavailable'
+              ? 'تلاش دوباره برای دریافت صورت‌حساب‌ها'
+              : 'به‌روزرسانی صورت‌حساب‌ها'}
+          </Button>
+        )}
+      </>
+    );
+  if (check.kind === 'loading') return <p role="status">در حال بررسی رسیدهای کسر امتیاز…</p>;
+  if (check.kind === 'unavailable')
     return (
       <>
         <p role="alert">بررسی رسیدهای کسر امتیاز ممکن نشد. کمی بعد دوباره تلاش کنید.</p>
-        <Button type="button" tone="secondary" onClick={() => void checkReceipts()}>
+        <Button type="button" tone="secondary" onClick={() => void checkSelected('receipts')}>
           تلاش دوباره برای بررسی رسیدها
         </Button>
       </>
@@ -164,16 +210,29 @@ function ReviewedRows({
       {rows.some(canSelect) && (
         <div className="space-y-2">
           <p className="text-sm text-content-muted">
-            برای بررسی رسید کسر امتیاز آزمایشی، حداکثر {points(receiptLimit)} ردیف را انتخاب کنید.
+            برای مشاهدهٔ صورت‌حساب، حداکثر {points(receiptLimit)} ردیف را انتخاب کنید. بررسی رسید
+            فقط برای ردیف‌های دارای کسر امتیاز آزمایشی انجام می‌شود.
           </p>
-          <Button
-            type="button"
-            tone="secondary"
-            disabled={pending || !selected.length}
-            onClick={() => void checkReceipts()}
-          >
-            بررسی رسیدهای انتخاب‌شده
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {rows.some(canCheckReceipt) && (
+              <Button
+                type="button"
+                tone="secondary"
+                disabled={pending || !receipts.length}
+                onClick={() => void checkSelected('receipts')}
+              >
+                بررسی رسیدهای انتخاب‌شده
+              </Button>
+            )}
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={pending || !selected.length}
+              onClick={() => void checkSelected('statements')}
+            >
+              مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده
+            </Button>
+          </div>
         </div>
       )}
       <ol className="space-y-2">
@@ -181,22 +240,34 @@ function ReviewedRows({
           const { recheckRef, outcome } = row;
           const number = points(offset + index + 1);
           const selectionLabel = `انتخاب رسید کسر امتیاز ردیف ${number}`;
+          const disabled = pending || (!row.selected && selected.length >= receiptLimit);
+          const toggle = (): void =>
+            updateRow(index, (current) => ({ ...current, selected: !current.selected }));
           return (
             <li
               key={revocations[index]?.recheckRef}
               className="space-y-2 rounded-lg bg-surface-base p-3"
             >
-              {canSelect(row) && (
+              {beforeAward(row) && (
+                <Button
+                  type="button"
+                  tone="quiet"
+                  aria-pressed={!!row.selected}
+                  disabled={disabled}
+                  onClick={toggle}
+                >
+                  {row.selected ? 'لغو انتخاب' : 'انتخاب'} ردیف {number} برای صورت‌حساب
+                </Button>
+              )}
+              {canCheckReceipt(row) && (
                 <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2 text-sm">
                   <input
                     type="checkbox"
                     aria-label={selectionLabel}
                     className="size-5 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                     checked={!!row.selected}
-                    disabled={pending || (!row.selected && selected.length >= receiptLimit)}
-                    onChange={() =>
-                      updateRow(index, (current) => ({ ...current, selected: !current.selected }))
-                    }
+                    disabled={disabled}
+                    onChange={toggle}
                   />
                   {selectionLabel}
                 </Label>

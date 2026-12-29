@@ -640,6 +640,135 @@ describe('receipt review on the revocation page', () => {
     receipt: { ...issuedAfterCompensation, receiptRef: 'cd'.repeat(32) },
   };
   const complete = { source: 'FIXTURE', items: [first, second] };
+  const statements = { name: 'مشاهدهٔ صورت‌حساب صدورهای انتخاب‌شده' };
+  const statementList = { name: 'صورت‌حساب صدورهای انتخاب‌شده' };
+  const refreshStatements = { name: 'به‌روزرسانی صورت‌حساب‌ها' };
+  const reviewedStatement = { issuanceId: offset.issuanceId, statement: reversedStatement };
+
+  it('reads current statements in page order and distinguishes confirmed pre-award from a private miss', async () => {
+    const view = render(await page(empty));
+    const region = screen.getByRole('region', allRevocations);
+    const list = within(region);
+    const reply = {
+      source: 'FIXTURE',
+      items: [
+        { issuanceId: before.issuanceId, statement: null },
+        reviewedStatement,
+        { issuanceId: later.issuanceId, statement: null },
+      ],
+    };
+    const evidence = {
+      source: 'FIXTURE',
+      items: [before, { issuanceId: later.issuanceId, outcome: null }],
+    };
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [before, offset, later] }))
+      .mockResolvedValueOnce(json(complete))
+      .mockResolvedValueOnce(json(reply))
+      .mockResolvedValueOnce(json(evidence))
+      .mockResolvedValueOnce(json({}, { status: 503 }))
+      .mockResolvedValueOnce(json(reply))
+      .mockResolvedValueOnce(json(evidence))
+      .mockResolvedValueOnce(json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }));
+    fireEvent.click(list.getByRole('button', openAll));
+    const boxes = await list.findAllByRole('checkbox');
+    expect(list.getByRole('button', statements)).toBeDisabled();
+    fireEvent.click(boxes[1]!);
+    fireEvent.click(boxes[0]!);
+    fireEvent.click(list.getByRole('button', { name: 'انتخاب ردیف ۱ برای صورت‌حساب' }));
+    fireEvent.click(list.getByRole('button', checkReceipts));
+    expect(await list.findByText(first.receipt.receiptRef)).toBeVisible();
+    fireEvent.click(list.getByRole('button', statements));
+    const result = await list.findByRole('list', statementList);
+    expect(result.closest('[dir="rtl"]')).not.toBeNull();
+    const rows = within(result).getAllByRole('listitem');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent(/ردیف ۱.*پیش از ثبت امتیاز باطل شد و امتیازی اضافه نشد/);
+    expect(rows[1]).toHaveTextContent(
+      /ردیف ۲.*۲٬۰۰۱.*اصلاح بابت ابطال.*−۲٬۰۰۱.*امتیاز باقی‌مانده.*۰/,
+    );
+    expect(rows[2]).toHaveTextContent(/ردیف ۳.*صورت‌حساب این صدور در سابقهٔ شما پیدا نشد/);
+    expect(rows[2]).not.toHaveTextContent(/باطل|واجد شرایط/);
+    expect(result.querySelectorAll('dl')).toHaveLength(1);
+    expect(region).toHaveTextContent(/شبیه‌سازی.*قابل خرج یا تبدیل به اعتبار نیستند/);
+    expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۵٬۰۰۰|۲٬۹۹۹/);
+    expect(nonStandardSpelling(region.innerHTML)).toBeNull();
+    for (const secret of [
+      'private-revoked',
+      'recheckRef',
+      first.receipt.receiptRef,
+      second.receipt.receiptRef,
+    ])
+      expect(view.container.innerHTML + window.location.href).not.toContain(secret);
+    expect(gateway.mock.calls.slice(1).map(([url]) => String(url))).toEqual([
+      issuanceUrl + '/compensation-receipts',
+      issuanceUrl + '/statements',
+      issuanceUrl + '/outcomes',
+    ]);
+    for (const [index, issuanceIds] of [
+      [1, [offset.issuanceId, later.issuanceId]],
+      [2, [before.issuanceId, offset.issuanceId, later.issuanceId]],
+      [3, [before.issuanceId, later.issuanceId]],
+    ] as const)
+      expect(gateway.mock.calls[index]![1]).toMatchObject({
+        method: 'POST',
+        cache: 'no-store',
+        body: JSON.stringify({ issuanceIds }),
+      });
+
+    fireEvent.click(list.getByRole('button', refreshStatements));
+    expect(result).not.toBeInTheDocument();
+    const retry = await list.findByRole('button', { name: 'تلاش دوباره برای دریافت صورت‌حساب‌ها' });
+    expect(region).not.toHaveTextContent(/۲٬۰۰۱|۱۲٬۳۴۵|امتیازی اضافه نشد/);
+    fireEvent.click(retry);
+    expect(await list.findByRole('list', statementList)).toHaveTextContent('−۲٬۰۰۱');
+    fireEvent.click(list.getByRole('button', refreshStatements));
+    expect(await list.findByRole('alert')).toHaveTextContent('تأیید نشد');
+    expect(region).not.toHaveTextContent(/۲٬۰۰۱|۱۲٬۳۴۵|امتیازی اضافه نشد/);
+    expect(list.queryByRole('button')).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(8);
+  });
+
+  it.each([
+    ['organization', member('ORG-B')],
+    ['role', member('ORG-A', ['OPERATOR'])],
+  ] as const)(
+    'discards reviewed statements and a late read after a change of %s',
+    async (_, next) => {
+      const view = render(await page(empty));
+      const list = within(screen.getByRole('region', allRevocations));
+      const reply = { source: 'FIXTURE', items: [reviewedStatement] };
+      let finish!: (response: Response) => void;
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce(json({ source: 'FIXTURE', items: [offset] }))
+        .mockResolvedValueOnce(json(reply))
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              finish = resolve;
+            }),
+        );
+      fireEvent.click(list.getByRole('button', openAll));
+      fireEvent.click(await list.findByRole('checkbox'));
+      fireEvent.click(list.getByRole('button', statements));
+      expect(await list.findByRole('list', statementList)).toHaveTextContent('−۲٬۰۰۱');
+      await act(async () => {
+        fireEvent.click(list.getByRole('button', refreshStatements));
+      });
+      expect(list.queryByRole('list', statementList)).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(3);
+      view.rerender(await page(empty, next));
+      await act(async () => {
+        finish(json(reply));
+      });
+      const updated = within(screen.getByRole('region', allRevocations));
+      expect(updated.getByRole('button', openAll)).toBeEnabled();
+      expect(updated.queryByRole('list', statementList)).toBeNull();
+      expect(view.container).not.toHaveTextContent('۲٬۰۰۱');
+    },
+  );
 
   it('keeps pre-award rows separate and retries missing or unavailable receipts in place', async () => {
     const view = render(await page(empty));
@@ -757,7 +886,15 @@ describe('receipt review on the revocation page', () => {
     const boxes = await list.findAllByRole('checkbox');
     for (const box of boxes.slice(0, 5)) fireEvent.click(box);
     expect(boxes[5]).toBeDisabled();
+    const beforeAward = list.getByRole('button', { name: 'انتخاب ردیف ۱ برای صورت‌حساب' });
+    expect(beforeAward).toBeDisabled();
     fireEvent.click(boxes[0]!);
+    expect(boxes[5]).toBeEnabled();
+    fireEvent.click(beforeAward);
+    expect(beforeAward).toHaveAttribute('aria-pressed', 'true');
+    expect(boxes[5]).toBeDisabled();
+    expect(list.getByRole('button', statements)).toBeEnabled();
+    fireEvent.click(beforeAward);
     expect(boxes[5]).toBeEnabled();
     expect(gateway).toHaveBeenCalledTimes(1);
   });
