@@ -6,7 +6,7 @@ import {
   stubReads as stubRewardReads,
 } from '@/test/reward-issuance';
 
-export { revocationsUrl } from '@/test/reward-issuance';
+export { issuanceOutcomesUrl, revocationsUrl, revokedOutcomesUrl } from '@/test/reward-issuance';
 
 export const issuedBreakdown = {
   ...issuedStatement,
@@ -50,7 +50,6 @@ export const lastRevocations = {
   revocations: [{ issuanceId: 'private-pre-award-26', ...preAwardRevocation.outcome }],
 };
 
-export const revokedOutcomesUrl = issuanceUrl + '/revoked-outcomes?limit=25';
 export const firstRevokedOutcomes = {
   source: 'FIXTURE',
   items: Array.from({ length: 25 }, (_, index) => ({
@@ -64,7 +63,6 @@ export const lastRevokedOutcomes = {
   items: [{ issuanceId: 'private-revoked-26', outcome: issuedAfterCompensation }],
 };
 
-export const issuanceOutcomesUrl = issuanceUrl + '/outcomes?limit=25';
 export const firstIssuanceOutcomes = {
   ...firstRevokedOutcomes,
   items: [
