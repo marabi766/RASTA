@@ -1,9 +1,12 @@
 import { redirect } from 'next/navigation';
 
 import { AppShell, PageHeader, TopBar } from '@/ui';
-import { isSettlementView } from '@/lib/settlement-fields';
 import { currentSession } from '@/server/current-session';
-import { fetchSettlements, type SettlementListQuery } from '@/server/settlements';
+import {
+  fetchSettlements,
+  settlementListQuerySchema,
+  type SettlementListQuery,
+} from '@/server/settlements';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
@@ -20,34 +23,28 @@ import { pageContext, pageParams } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-function one(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 export default async function SettlementsPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/settlements');
 
   const params = await pageParams(session, searchParams);
-  const view = one(params.view);
-  const query: SettlementListQuery = {
-    view: isSettlementView(view) ? view : 'PAID',
-    cursor: one(params.cursor),
+  const query: SettlementListQuery = settlementListQuerySchema.safeParse(params).data ?? {
+    view: 'PAID',
   };
-
   const result = await fetchSettlements(session, query);
 
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/settlements" />}
     >

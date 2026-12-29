@@ -162,6 +162,9 @@ const reversal = {
 };
 const credit = formatMoney(reversal.outcome.grossMinor);
 const path = `/v1/settlements/${settlement.id}`;
+const listCursor = 'STL_' + 'A'.repeat(26);
+const backToList = 'بازگشت به فهرست تسویه‌ها';
+const listRetryName = 'تلاش دوباره برای خواندن فهرست تسویه‌ها';
 const returnEvidencePaths = [
   `/v1/returns/${RETURN_ID}`,
   `/v1/orders/${order.id}`,
@@ -193,15 +196,15 @@ function expectBuyerReads(...paths: string[]): void {
 }
 
 function page(
-  query: Record<string, string | string[]> = {},
+  query: Record<string, string | string[] | undefined> = {},
   id = settlement.id,
 ): Promise<React.JSX.Element> {
   return SettlementPage({ params: Promise.resolve({ id }), searchParams: Promise.resolve(query) });
 }
 
-async function submittedForm(): Promise<Record<string, string>> {
+async function submittedForm(origin: Record<string, string> = {}): Promise<Record<string, string>> {
   respond(settlement, transaction);
-  const view = render(await page());
+  const view = render(await page(origin));
   const form = screen.getByRole<HTMLFormElement>('form', { name: formName });
   expectNoReturnLink();
   expect(form).toHaveAttribute('method', 'get');
@@ -249,7 +252,8 @@ function orderLookup(): Record<string, string> {
 }
 
 async function unavailableSettlement(
-  query: Record<string, string | string[]> = {},
+  query: Record<string, string | string[] | undefined> = {},
+  backHref = '/settlements',
 ): Promise<Record<string, string>> {
   jest.mocked(signPayload).mockClear();
   jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'C-503'));
@@ -262,6 +266,9 @@ async function unavailableSettlement(
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
   expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
   expectNoReturnLink();
+  const back = screen.getByRole('link', { name: backToList });
+  expect(back).toHaveAttribute('href', backHref);
+  expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
   const retry = screen.getByRole<HTMLAnchorElement>('link', { name: settlementRetryName });
   expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
   const url = new URL(retry.href);
@@ -274,23 +281,79 @@ async function unavailableSettlement(
 it.each(['manual', 'order'])(
   'recovers the verified %s return lookup after a settlement 503 using only authenticated reads',
   async (source) => {
-    const query = source === 'manual' ? await submittedForm() : orderLookup();
-    const retry = await unavailableSettlement({
-      ...query,
-      returnTo: '/payments',
-      flash: 'private',
-    });
+    const ctx = pageContext(session());
+    const origin = { ctx, from: 'settlements', view: 'PAID', cursor: listCursor };
+    const query = source === 'manual' ? await submittedForm(origin) : orderLookup();
+    if (source === 'manual') expect(query).toMatchObject(origin);
+    const backHref =
+      source === 'manual'
+        ? `/settlements?view=PAID&cursor=${listCursor}&ctx=${ctx}`
+        : '/settlements';
+    const retry = await unavailableSettlement(
+      {
+        ...query,
+        returnTo: '/payments',
+        flash: 'private',
+      },
+      backHref,
+    );
     expect(retry).toEqual(query);
     respond(settlement, credited, request, order, shipments, reversal);
     render(await page(retry));
     expect(screen.getByText(settlement.journalId)).toBeVisible();
     expect(screen.getByText(credit)).toBeVisible();
     expect(screen.getByText(/هیچ انتقال بانکی واقعی انجام نشده است/)).toBeVisible();
-    expect(screen.getByRole('link', { name: returnLink })).toBeVisible();
+    expect(screen.getByRole('link', { name: backToList })).toHaveAttribute('href', backHref);
+    expect(screen.getByRole('link', { name: returnLink })).toHaveAttribute(
+      'href',
+      `/returns/${RETURN_ID}?from=settlement&ctx=${ctx}`,
+    );
+    expect(screen.getByRole('link', { name: transactionLink })).toHaveAttribute(
+      'href',
+      `/transactions/${transaction.id}?from=settlement&ctx=${ctx}`,
+    );
     expect(screen.queryByRole('link', { name: settlementRetryName })).toBeNull();
     expectBuyerReads(path, path, transactionPath, ...returnEvidencePaths);
   },
 );
+
+it('retains the page on a plain detail retry and checks the reader role again', async () => {
+  const ctx = pageContext(session());
+  const origin = { ctx, from: 'settlements', view: 'PAID', cursor: listCursor };
+  const backHref = `/settlements?view=PAID&cursor=${listCursor}&ctx=${ctx}`;
+  const retry = await unavailableSettlement({ ...origin, returnTo: '/payments' }, backHref);
+  expect(retry).toEqual(origin);
+  jest.mocked(currentSession).mockResolvedValue(session(BUYER, ['PROCUREMENT_USER']));
+  render(await page(retry));
+  expect(screen.getByText('این تسویه در اختیار شما نیست.')).toBeVisible();
+  expect(screen.getByRole('link', { name: backToList })).toHaveAttribute('href', backHref);
+  expect(screen.queryByRole('link', { name: settlementRetryName })).toBeNull();
+  expect(document.body).not.toHaveTextContent(formatMoney(settlement.netAmountMinor));
+  expectBuyerReads(path);
+});
+
+it.each([
+  { from: undefined },
+  { from: 'transaction' },
+  { from: ['settlements', 'settlements'] },
+  { view: undefined },
+  { view: 'SETTLED' },
+  { view: ['PAID', 'RECEIVED'] },
+  { cursor: [listCursor, listCursor] },
+  { cursor: 'https://other.invalid/private' },
+  { cursor: `${listCursor}&flash=private` },
+  { ctx: undefined },
+])('discards invalid settlement list context %# on back and retry', async (invalid) => {
+  const ctx = pageContext(session());
+  const retry = await unavailableSettlement({
+    ctx,
+    from: 'settlements',
+    view: 'PAID',
+    cursor: listCursor,
+    ...invalid,
+  });
+  expect(retry).toEqual({ ctx });
+});
 
 it.each([{ returnId: 'private-input' }, { returnId: [RETURN_ID, RETURN_ID] }])(
   'drops a malformed or repeated manual return ID and its stamp from the retry URL',
@@ -552,6 +615,7 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
     const counterparty = session(source === 'RECEIVED' ? BUYER : SUPPLIER);
     jest.mocked(currentSession).mockResolvedValue(issuer);
     const context = pageContext(issuer);
+    const cursor = source === 'RECEIVED' ? listCursor : undefined;
     if (source === 'transaction') respond(transaction, settlement);
     else respond({ items: [settlement] });
     const origin = render(
@@ -561,7 +625,7 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
             searchParams: Promise.resolve({}),
           })
         : await SettlementsPage({
-            searchParams: Promise.resolve({ view: source, [CONTEXT_PARAM]: context }),
+            searchParams: Promise.resolve({ view: source, cursor, [CONTEXT_PARAM]: context }),
           }),
     );
     const target = new URL(
@@ -570,6 +634,8 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
     expect(target.pathname).toBe(`/settlements/${settlement.id}`);
     expect([...target.searchParams.entries()]).toEqual([
       ['from', source === 'transaction' ? 'transaction' : 'settlements'],
+      ...(source === 'transaction' ? [] : [['view', source]]),
+      ...(cursor ? [['cursor', cursor]] : []),
       [CONTEXT_PARAM, context],
     ]);
     origin.unmount();
@@ -584,7 +650,43 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
       transactionPath,
     ]);
     expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: transactionLink })).toHaveAttribute(
+      'href',
+      `/transactions/${transaction.id}?from=settlement&ctx=${context}`,
+    );
+    const back = screen.getByRole<HTMLAnchorElement>('link', { name: backToList });
+    expect(back).toHaveAttribute(
+      'href',
+      source === 'transaction'
+        ? '/settlements'
+        : contextHref(context, '/settlements', { view: source, cursor }),
+    );
+    const backParams = Object.fromEntries(new URL(back.href).searchParams);
     detail.unmount();
+
+    if (source !== 'transaction') {
+      jest.mocked(callGateway).mockClear();
+      respond({ items: [settlement] });
+      const restored = render(
+        await SettlementsPage({
+          searchParams: Promise.resolve(backParams),
+        }),
+      );
+      const received = source === 'RECEIVED';
+      expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+        `/v1/settlements?limit=21&incoming=${received}${cursor ? '&cursor=' + cursor : ''}`,
+      ]);
+      expect(
+        screen.getByRole('link', { name: received ? 'دریافت‌شده' : 'پرداخت‌شده' }),
+      ).toHaveAttribute('aria-current', 'page');
+      expect(
+        screen.getByRole('link', { name: received ? 'پرداخت‌شده' : 'دریافت‌شده' }),
+      ).toHaveAttribute(
+        'href',
+        `/settlements?view=${received ? 'PAID' : 'RECEIVED'}&ctx=${context}`,
+      );
+      restored.unmount();
+    }
 
     // Both parties have read access, but the original link belongs to just one.
     jest.mocked(callGateway).mockClear();
@@ -593,6 +695,57 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
     expect(callGateway).not.toHaveBeenCalled();
   },
 );
+
+it('retries the same settlement page without forwarding unrelated query fields', async () => {
+  const ctx = pageContext(session());
+  const filters = { view: 'PAID', cursor: listCursor, ctx };
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'C-503'));
+  const failed = render(
+    await SettlementsPage({
+      searchParams: Promise.resolve({ ...filters, returnTo: '/payments', flash: 'private' }),
+    }),
+  );
+  const retry = screen.getByRole<HTMLAnchorElement>('link', { name: listRetryName });
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(retry).toHaveAttribute('href', `/settlements?view=PAID&cursor=${listCursor}&ctx=${ctx}`);
+  expect(document.body).not.toHaveTextContent(formatMoney(settlement.netAmountMinor));
+  const query = Object.fromEntries(new URL(retry.href).searchParams);
+  failed.unmount();
+  respond({ items: [settlement] });
+  render(await SettlementsPage({ searchParams: Promise.resolve(query) }));
+  expect(screen.getByRole('link', { name: new RegExp(settlement.id) })).toHaveAttribute(
+    'href',
+    `/settlements/${settlement.id}?from=settlements&view=PAID&cursor=${listCursor}&ctx=${ctx}`,
+  );
+  const listPath = `/v1/settlements?limit=21&incoming=false&cursor=${listCursor}`;
+  expectBuyerReads(listPath, listPath);
+});
+
+it.each([
+  { view: 'RECEIVED', cursor: 'private' },
+  { view: ['PAID', 'RECEIVED'], cursor: listCursor },
+  { view: 'RECEIVED', cursor: listCursor, ctx: pageContext(session(SUPPLIER)) },
+])('starts from the default list for an invalid position %#', async (invalid) => {
+  const ctx = pageContext(session());
+  respond({ items: [settlement] });
+  render(await SettlementsPage({ searchParams: Promise.resolve({ ctx, ...invalid }) }));
+  expectBuyerReads('/v1/settlements?limit=21&incoming=false');
+  expect(screen.getByRole('link', { name: new RegExp(settlement.id) })).toHaveAttribute(
+    'href',
+    `/settlements/${settlement.id}?from=settlements&view=PAID&ctx=${ctx}`,
+  );
+});
+
+it('offers no list retry or amounts for a row from the wrong side', async () => {
+  const filters = { view: 'RECEIVED', cursor: listCursor, ctx: pageContext(session()) };
+  respond({ items: [settlement] });
+  render(await SettlementsPage({ searchParams: Promise.resolve(filters) }));
+  expect(screen.getByText(/فهرست تسویه‌ها خوانده نشد/)).toBeVisible();
+  expect(screen.queryByRole('link', { name: listRetryName })).toBeNull();
+  expect(document.body).not.toHaveTextContent(settlement.id);
+  expect(document.body).not.toHaveTextContent(formatMoney(settlement.netAmountMinor));
+  expectBuyerReads(`/v1/settlements?limit=21&incoming=true&cursor=${listCursor}`);
+});
 
 it.each(['bare', 'submitted'])(
   'omits refund lookup on the %s settlement URL in a procurement + RFQ profile',

@@ -24,19 +24,23 @@ import {
 import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { matchesPosting } from '@/server/settlement-evidence';
-import { fetchSettlement, type Settlement } from '@/server/settlements';
+import { fetchSettlement, settlementListQuerySchema, type Settlement } from '@/server/settlements';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { fetchTransaction } from '@/server/transactions';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { RETURN_ID_PATTERN, SettlementDetailScreen } from '../SettlementDetailScreen';
+import { SETTLEMENT_LIST_ORIGIN, settlementListHref } from '../settlement-href';
 
 export const dynamic = 'force-dynamic';
 
 const returnIdSchema = z.string().regex(RETURN_ID_PATTERN);
 // The manual form signs an empty payload. An order link pins the exact selection.
 const lookupSchema = z.object({ returnId: returnIdSchema.optional() });
+const listOriginSchema = settlementListQuerySchema.extend({
+  from: z.literal(SETTLEMENT_LIST_ORIGIN),
+});
 const unavailable = { status: 'UNVERIFIED' } as const;
 
 async function verifiedTransactionContext(
@@ -109,6 +113,7 @@ export default async function SettlementPage({
 
   const result = await fetchSettlement(session, id);
   const context = pageContext(session);
+  const list = listOriginSchema.safeParse(query).data;
   const caller = returnCallerOf(session);
   const payer = result.kind === 'OK' && caller.organizationId === result.data.payerOrganizationId;
   const parsed = returnIdSchema.safeParse(query.returnId);
@@ -120,8 +125,8 @@ export default async function SettlementPage({
           context,
           `/settlements/${encodeURIComponent(id)}`,
           canReadRefunds && parsed.success && typeof query.lookup === 'string'
-            ? { returnId: parsed.data, lookup: query.lookup }
-            : {},
+            ? { ...list, returnId: parsed.data, lookup: query.lookup }
+            : list,
           { bindPath: true },
         )
       : undefined;
@@ -133,6 +138,7 @@ export default async function SettlementPage({
   const lookup = canLookup
     ? {
         context,
+        list,
         stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
         invalid: submitted && !parsed.success,
         evidence: parsed.success && refund ? { returnId: parsed.data, refund } : undefined,
@@ -152,7 +158,11 @@ export default async function SettlementPage({
     >
       <PageHeader title="جزئیات تسویه" description="مبلغ‌ها و طرف‌های این تسویه؛ فقط خواندنی." />
       <div className="mt-2">
-        <ButtonLink href="/settlements" tone="quiet">
+        <ButtonLink
+          href={settlementListHref(context, list)}
+          tone="quiet"
+          referrerPolicy="no-referrer"
+        >
           بازگشت به فهرست تسویه‌ها
         </ButtonLink>
       </div>

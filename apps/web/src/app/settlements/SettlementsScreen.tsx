@@ -14,7 +14,6 @@ import {
   SETTLEMENT_SIMULATION_NOTICE,
   SETTLEMENT_VIEWS,
   SETTLEMENT_VIEW_LABELS,
-  type SettlementView,
 } from '@/lib/settlement-fields';
 import { formatOrderAmount } from '@/app/orders/OrdersScreen';
 import type {
@@ -23,9 +22,9 @@ import type {
   SettlementListQuery,
   SettlementPage,
 } from '@/server/settlements';
-import { withContext, type InContext } from '@/lib/page-context';
+import type { InContext } from '@/lib/page-context';
 
-import { settlementHref } from './settlement-href';
+import { settlementHref, settlementListHref } from './settlement-href';
 
 /**
  * The settlement list (docs/16 § ۱۶٫۶, `/settlements`).
@@ -47,19 +46,13 @@ export interface SettlementsScreenProps {
   readonly query: InContext<SettlementListQuery>;
 }
 
-function hrefWith(context: string, view: SettlementView, cursor?: string): string {
-  const params = new URLSearchParams({ view });
-  if (cursor) params.set('cursor', cursor);
-  return withContext(context, `/settlements?${params.toString()}`);
-}
-
-function ViewTabs({ query }: { query: InContext<SettlementListQuery> }) {
+function ViewTabs({ query }: { query: InContext<SettlementListQuery> }): React.JSX.Element {
   return (
     <nav aria-label="سمت تسویه" className="flex flex-wrap gap-2">
       {SETTLEMENT_VIEWS.map((view) => (
         <Link
           key={view}
-          href={hrefWith(query.context, view)}
+          href={settlementListHref(query.context, { view })}
           aria-current={view === query.view ? 'page' : undefined}
           className={
             view === query.view
@@ -76,18 +69,19 @@ function ViewTabs({ query }: { query: InContext<SettlementListQuery> }) {
 
 function SettlementRow({
   settlement,
-  query: { context, view },
+  query,
 }: {
   settlement: Settlement;
   query: InContext<SettlementListQuery>;
 }): React.JSX.Element {
+  const { context, view } = query;
   const counterparty =
     view === 'PAID' ? settlement.payeeOrganizationId : settlement.payerOrganizationId;
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <Link
-          href={settlementHref(context, settlement.id, 'settlements')}
+          href={settlementHref(context, settlement.id, query)}
           className="font-medium underline"
         >
           تسویهٔ <Identifier>{settlement.id}</Identifier>
@@ -109,7 +103,7 @@ function SettlementRow({
   );
 }
 
-export function SettlementsScreen({ result, query }: SettlementsScreenProps) {
+export function SettlementsScreen({ result, query }: SettlementsScreenProps): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       <Alert tone="info" title="حالت نمایشی">
@@ -121,7 +115,7 @@ export function SettlementsScreen({ result, query }: SettlementsScreenProps) {
   );
 }
 
-function SettlementsBody({ result, query }: SettlementsScreenProps) {
+function SettlementsBody({ result, query }: SettlementsScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست تسویه‌های این سازمان در اختیار شما نیست." />;
   }
@@ -132,10 +126,18 @@ function SettlementsBody({ result, query }: SettlementsScreenProps) {
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="فهرست تسویه‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="فهرست تسویه‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' ? (
+          <ButtonLink href={settlementListHref(query.context, query)} referrerPolicy="no-referrer">
+            تلاش دوباره برای خواندن فهرست تسویه‌ها
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 
@@ -162,7 +164,10 @@ function SettlementsBody({ result, query }: SettlementsScreenProps) {
 
       {page.nextCursor ? (
         <div className="mt-4">
-          <ButtonLink href={hrefWith(query.context, query.view, page.nextCursor)} tone="secondary">
+          <ButtonLink
+            href={settlementListHref(query.context, { view: query.view, cursor: page.nextCursor })}
+            tone="secondary"
+          >
             صفحهٔ بعد
           </ButtonLink>
         </div>
