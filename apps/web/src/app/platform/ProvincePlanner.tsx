@@ -84,6 +84,7 @@ interface RemovalPreview {
 type ModulePreview =
   | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
   | { readonly kind: 'bulkAddition' }
+  | { readonly kind: 'comparisonRemoval'; readonly id: ProvinceModule }
   | RemovalPreview;
 
 function count(value: number): string {
@@ -369,17 +370,22 @@ function compareStalePlan(
   const completeCatalog = plan.valid || compare(options, plan.closure).valid;
   const remaining = modulesOnlyIn(options, fileModules, draft);
   const outstanding = plan.missing.filter((item) => !draft.has(item.id));
+  const consistentCatalog =
+    completeCatalog &&
+    ids.size === options.length &&
+    options.every((item) => item.requires.every((id) => ids.has(id)));
+  const canAddAll = consistentCatalog && remaining.length + outstanding.length > 0;
+  // Protect current prerequisites omitted by the old file and independent draft additions.
+  const extra = modulesOnlyIn(options, draft, plan.closure);
+  const removable = consistentCatalog ? extra.filter((item) => item.selected) : [];
   return {
     ...plan,
     completeCatalog,
-    canAddAll:
-      completeCatalog &&
-      remaining.length + outstanding.length > 0 &&
-      ids.size === options.length &&
-      options.every((item) => item.requires.every((id) => ids.has(id))),
+    canAddAll,
+    canVerifyOrigin: canAddAll || removable.length > 0,
+    removable,
     remaining,
-    // An extra prerequisite satisfies the current catalog even if the old file omitted it.
-    extra: modulesOnlyIn(options, draft, plan.closure),
+    extra,
     outstanding,
   };
 }
@@ -428,9 +434,9 @@ function OriginPicker({
   return (
     <div className="mt-3 space-y-2 border-t border-border pt-3">
       <p className="text-sm leading-6 text-content-muted" id={id + '-help'}>
-        برای پیش‌نمایش یکجای موارد جاافتاده، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید
-        (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق استان فقط در همین مرورگر انجام می‌شود. فایل
-        ارسال یا ذخیره نمی‌شود.
+        برای پیش‌نمایش افزودن یکجای موارد جاافتاده یا حذف یک ماژول فعال از پیش‌نویس، فایل JSON
+        نمایهٔ استان در زمان ساخت طرح را انتخاب کنید (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق
+        استان فقط در همین مرورگر انجام می‌شود. فایل ارسال یا ذخیره نمی‌شود.
       </p>
       <label className={fileLabelClass} htmlFor={id}>
         <FileSearch size={17} aria-hidden />
@@ -952,7 +958,7 @@ export function ProvincePlanner({
   // ProvinceConfiguration keys this draft by province and active modules.
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
   const { selected, automatic, previous } = draft;
-  const [pending, setPending] = useState<ModulePreview | null>(null);
+  const [request, setPending] = useState<ModulePreview | null>(null);
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
@@ -980,6 +986,7 @@ export function ProvincePlanner({
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
   const fileSummary = useRef<HTMLParagraphElement>(null);
+  const verifiedActions = useRef<HTMLDivElement>(null);
   const confirmationSummary = useRef<HTMLElement>(null);
   const preview = useRef<HTMLElement>(null);
   const panelId = useId();
@@ -1003,10 +1010,18 @@ export function ProvincePlanner({
         missingForRow: missingPrerequisitesFor(options, selected, item),
       }))
     : [];
+  const verified = typeof stale?.origin === 'object' && stale.origin.verifiedFor === source;
+  // A stale comparison only nominates an active module. Recompute the impact from the live draft.
+  const comparisonRemoval = request?.kind === 'comparisonRemoval';
+  const pending = comparisonRemoval
+    ? verified && staleComparison?.removable.some((item) => item.id === request.id)
+      ? previewRemoval(options, draft, request.id)
+      : null
+    : request;
   const bulkPending = pending?.kind === 'bulkAddition';
   const pendingId = bulkPending ? undefined : pending?.id;
-  const fromComparison = bulkPending || (pending?.kind === 'addition' && pending.fromComparison);
-  const verified = typeof stale?.origin === 'object' && stale.origin.verifiedFor === source;
+  const fromComparison =
+    comparisonRemoval || bulkPending || (pending?.kind === 'addition' && pending.fromComparison);
   const bulk = bulkPending && verified && staleComparison?.canAddAll ? staleComparison : null;
   const pendingRow =
     pendingId && (!fromComparison || staleComparison?.completeCatalog)
@@ -1059,9 +1074,9 @@ export function ProvincePlanner({
   useEffect(() => {
     // The verified action replaces the file picker. Respect focus moved during the read.
     if (verified && document.activeElement === document.body) {
-      document.getElementById(panelId + '-preview-all')?.focus();
+      verifiedActions.current?.querySelector('button')?.focus();
     }
-  }, [verified, panelId]);
+  }, [verified]);
 
   useEffect(() => {
     if (candidate?.stage === 'corrected') fileSummary.current?.focus();
@@ -1220,7 +1235,7 @@ export function ProvincePlanner({
   }
 
   async function selectOrigin(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    if (!stale || !staleComparison?.canAddAll || pending) return;
+    if (!stale || !staleComparison?.canVerifyOrigin || pending) return;
     const { files } = event.currentTarget;
     const file = files?.length === 1 ? files[0] : undefined;
     event.currentTarget.value = '';
@@ -1492,19 +1507,34 @@ export function ProvincePlanner({
                 }
               >
                 {!pending &&
-                  staleComparison.canAddAll &&
+                  staleComparison.canVerifyOrigin &&
                   (verified ? (
                     <div className="mt-3 space-y-2 border-t border-border pt-3">
                       <p>نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.</p>
-                      <Button
-                        id={panelId + '-preview-all'}
-                        type="button"
-                        tone="secondary"
-                        className="min-h-11 max-w-full"
-                        onClick={() => setPending({ kind: 'bulkAddition' })}
-                      >
-                        پیش‌نمایش افزودن همهٔ موارد جاافتاده
-                      </Button>
+                      <div ref={verifiedActions} className="flex flex-wrap gap-2">
+                        {staleComparison.canAddAll && (
+                          <Button
+                            id={panelId + '-preview-all'}
+                            type="button"
+                            tone="secondary"
+                            className="min-h-11 max-w-full"
+                            onClick={() => setPending({ kind: 'bulkAddition' })}
+                          >
+                            پیش‌نمایش افزودن همهٔ موارد جاافتاده
+                          </Button>
+                        )}
+                        {staleComparison.removable.map((item) => (
+                          <Button
+                            key={item.id}
+                            type="button"
+                            tone="secondary"
+                            className="min-h-11 max-w-full"
+                            onClick={() => setPending({ kind: 'comparisonRemoval', id: item.id })}
+                          >
+                            پیش‌نمایش حذف «{item.label}» از پیش‌نویس
+                          </Button>
+                        ))}
+                      </div>
                     </div>
                   ) : (
                     <OriginPicker
@@ -1735,6 +1765,13 @@ export function ProvincePlanner({
                     </>
                   ) : removal ? (
                     <>
+                      {comparisonRemoval && (
+                        <p>
+                          تأیید فقط پیش‌نویس را تغییر می‌دهد. تنظیمات فعال استان تغییر نمی‌کند.
+                          {!removal.dependents.length &&
+                            ' ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست.'}
+                        </p>
+                      )}
                       {removal.dependents.length > 0 && (
                         <>
                           با حذف این پیش‌نیاز، ماژول‌های وابستهٔ زیر هم از پیش‌نویس حذف می‌شوند.
@@ -1745,7 +1782,7 @@ export function ProvincePlanner({
                           </ul>
                         </>
                       )}
-                      {removal.optional.length > 0 && (
+                      {!comparisonRemoval && removal.optional.length > 0 && (
                         <CleanupChoices removal={removal} onChange={setPending} />
                       )}
                       {missing.length > 0 && (

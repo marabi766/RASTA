@@ -926,9 +926,12 @@ it('adds an RFQ directly when the draft already satisfies it and undoes only tha
   expect(live.getByRole('button', { name: addRfq })).toBeEnabled();
 });
 
-describe('staging all missing modules from a stale plan', () => {
+describe('staging changes from a verified stale comparison', () => {
   const originLabel = 'انتخاب نمایهٔ مبدأ طرح';
   const previewAll = 'پیش‌نمایش افزودن همهٔ موارد جاافتاده';
+  const previewRemoval = /^پیش‌نمایش حذف «/;
+  const removeDemands = 'پیش‌نمایش حذف «تجمیع تقاضاها» از پیش‌نویس';
+  const removeParts = 'پیش‌نمایش حذف «سفارش مستقیم قطعات» از پیش‌نویس';
   const confirmAll = 'افزودن همهٔ موارد جاافتاده به پیش‌نویس';
   const undoAll = 'لغو افزودن یکجای ماژول‌ها';
   const original = JSON.stringify({ provinceId, modules: ['insurance'] });
@@ -955,6 +958,119 @@ describe('staging all missing modules from a stale plan', () => {
     fireEvent.click(await screen.findByRole('button', { name: previewAll }));
     return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
   }
+
+  it('cancels a removal-only comparison, refreshes the RFQ impact and re-exports a valid local draft', async () => {
+    const { container } = boot(['parts', 'procurement']);
+    toggle('مدیریت موجودی انبار');
+    const before = download();
+    await expectLocalOnly(async () => {
+      pick(file(raw));
+      const live = within(await screen.findByRole('region', { name: staleDraftTitle }));
+      expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
+      live.getByLabelText(originLabel).focus();
+      chooseOrigin(original);
+      const action = await live.findByRole('button', { name: removeDemands });
+      expect(action).toHaveFocus();
+      expect(live.getAllByRole('button', { name: previewRemoval })).toEqual([action]);
+      expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+      fireEvent.click(action);
+      const impact = screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
+      expect(impact).toHaveFocus();
+      expect(impact).toHaveTextContent('ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست');
+      expect(confirmRemoval()).toBeEnabled();
+      expect(getPlan()).toBeNull();
+      fireEvent.click(within(impact).getByRole('button', { name: 'انصراف' }));
+      expect(staleDraft()).toHaveFocus();
+      expect(download()).toBe(before);
+      expect(undoRemoval()).toBeNull();
+
+      toggle('استعلام محرمانهٔ قیمت');
+      const edited = download();
+      const checked = checkedModules();
+      fireEvent.click(live.getByRole('button', { name: removeDemands }));
+      expect(within(impact).getByRole('listitem')).toHaveTextContent('استعلام محرمانهٔ قیمت');
+      expect(checkedModules()).toEqual(checked);
+      expect(getPlan()).toBeNull();
+      expectReadOnlyFile();
+      expect(await axe(container)).toHaveNoViolations();
+      fireEvent.click(confirmRemoval());
+      const exported = download();
+      expect(JSON.parse(exported)).toEqual({
+        ...JSON.parse(before),
+        modules: ['inventory', 'parts'],
+      });
+      expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
+      restoreRemoval();
+      expect(download()).toBe(edited);
+      expect(live.getByRole('button', { name: removeDemands })).toBeEnabled();
+      reset();
+      await applyFile(exported);
+      expect(download()).toBe(exported);
+    });
+  });
+
+  it('stages only the chosen current module and refreshes the other choices after confirmation', async () => {
+    boot(['parts', 'procurement', 'rfq', 'inventory']);
+    toggle('بیمه');
+    pick(file(raw));
+    await screen.findByLabelText(originLabel);
+    chooseOrigin(original);
+    const live = within(staleDraft());
+    const removeRfq = 'پیش‌نمایش حذف «استعلام محرمانهٔ قیمت» از پیش‌نویس';
+    const action = await live.findByRole('button', { name: removeRfq });
+    expect(live.getAllByRole('button', { name: previewRemoval })).toHaveLength(3);
+    fireEvent.click(action);
+    fireEvent.click(confirmRemoval());
+    const first = download();
+    expect(JSON.parse(first).modules).toEqual(['insurance', 'inventory', 'parts', 'procurement']);
+    expect(live.queryByRole('button', { name: removeRfq })).toBeNull();
+    expect(live.getAllByRole('button', { name: previewRemoval })).toHaveLength(2);
+    fireEvent.click(live.getByRole('button', { name: removeDemands }));
+    expect(screen.getByText(/ماژول دیگری در پیش‌نویس به این ماژول وابسته نیست/)).toBeVisible();
+    fireEvent.click(confirmRemoval());
+    expect(JSON.parse(download()).modules).toEqual(['insurance', 'inventory', 'parts']);
+    restoreRemoval();
+    expect(download()).toBe(first);
+  });
+
+  it('protects prerequisites omitted by the old file and cancels its preview on discard', async () => {
+    boot(['parts', 'procurement', 'rfq']);
+    toggle('بیمه');
+    const before = download();
+    pick(file(incomplete));
+    await screen.findByLabelText(originLabel);
+    chooseOrigin(original);
+    const action = await screen.findByRole('button', { name: removeParts });
+    expect(within(staleDraft()).getAllByRole('button', { name: previewRemoval })).toEqual([action]);
+    fireEvent.click(action);
+    expect(confirmRemoval()).toBeEnabled();
+    fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expect(download()).toBe(before);
+    expectNoStaleNavigation();
+  });
+
+  it('blocks an empty draft and invalidates removal on a draft edit or a new file', async () => {
+    boot(['inventory']);
+    pick(file(raw));
+    await screen.findByLabelText(originLabel);
+    const finish = holdFileRead(() => chooseOrigin(original));
+    expect(screen.queryByRole('button', { name: previewRemoval })).toBeNull();
+    await act(finish);
+    fireEvent.click(await screen.findByRole('button', { name: previewRemoval }));
+    expect(confirmRemoval()).toBeDisabled();
+    expect(getPlan()).toBeNull();
+    toggle('بیمه');
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    const before = download();
+    fireEvent.click(screen.getByRole('button', { name: previewRemoval }));
+    expect(confirmRemoval()).toBeEnabled();
+    pick(file(incomplete));
+    await screen.findByLabelText(originLabel);
+    expect(screen.queryByRole('button', { name: previewRemoval })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+    expect(download()).toBe(before);
+  });
 
   it('previews direct parts and confidential RFQ, adds grouped demands once and undoes the entire edit', async () => {
     const { container } = boot(['inventory']);
@@ -1049,6 +1165,8 @@ describe('staging all missing modules from a stale plan', () => {
         chooseOrigin(profile);
         expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
         expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+        expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
         expect(screen.queryByRole('button', { name: confirmAll })).toBeNull();
         expect(download()).toBe(before);
         expectReadOnlyFile();
@@ -1074,6 +1192,7 @@ describe('staging all missing modules from a stale plan', () => {
       chooseOrigin(profile);
       expect(await live.findByRole('alert')).toHaveTextContent('مطابقت ندارد');
       expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+      expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
       expect(download()).toBe(before);
       expect(container.innerHTML).not.toContain('private-value');
       expect(container.innerHTML).not.toContain(provinceId);
@@ -1089,6 +1208,7 @@ describe('staging all missing modules from a stale plan', () => {
     expect(await live.findByRole('alert')).toHaveTextContent('تطبیق امن نمایه');
     expect(screen.queryByText(/private-error/)).toBeNull();
     expect(live.queryByRole('button', { name: previewAll })).toBeNull();
+    expect(live.queryByRole('button', { name: previewRemoval })).toBeNull();
     expect(getPlan()).toBeNull();
     live.getByLabelText(originLabel).focus();
     chooseOrigin(original);
@@ -1125,6 +1245,7 @@ describe('staging all missing modules from a stale plan', () => {
     await screen.findByLabelText(originLabel);
     await act(finish);
     expect(screen.queryByRole('button', { name: previewAll })).toBeNull();
+    expect(screen.queryByRole('button', { name: previewRemoval })).toBeNull();
     chooseOrigin(original);
     fireEvent.click(await screen.findByRole('button', { name: previewAll }));
     expect(screen.getByRole('button', { name: confirmAll })).toBeEnabled();
