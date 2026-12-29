@@ -1,4 +1,4 @@
-import { offerPublished } from '../../test/offer-published';
+import { offerPublished, offerUpdated } from '../../test/offer-published';
 import {
   orderCompleted,
   orderCreated,
@@ -307,6 +307,7 @@ describe('supplier notice recipients', () => {
 
   const receiptEvents = {
     OFFER_PUBLISHED: offerPublished,
+    OFFER_UPDATED: offerUpdated,
     REVIEW_SUBMITTED: reviewSubmitted,
     ORDER_CREATED: (supplier: string) => orderCreated('ORG-BUYER', supplier),
     ORDER_FUNDS_HELD: (supplier: string) => orderFundsHeld.makeEvent('ORG-BUYER', supplier),
@@ -326,7 +327,10 @@ describe('supplier notice recipients', () => {
       name === 'ORDER_RECEIPT_CONFIRMED' ||
       name === 'ORDER_COMPLETED';
     const decision =
-      name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED' || isOrder
+      name === 'OFFER_PUBLISHED' ||
+      name === 'OFFER_UPDATED' ||
+      name === 'REVIEW_SUBMITTED' ||
+      isOrder
         ? decideIntake(
             receiptEvents[name](affected),
             { topic: 'rasta.marketplace.v1', partition: 0 },
@@ -369,6 +373,7 @@ describe('supplier notice recipients', () => {
 
   const sellerEvents = [
     'OFFER_PUBLISHED',
+    'OFFER_UPDATED',
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_FUNDS_HELD',
@@ -398,7 +403,7 @@ describe('supplier notice recipients', () => {
         emailTemplate: null,
         rendered: {
           actionPath:
-            name === 'OFFER_PUBLISHED'
+            name === 'OFFER_PUBLISHED' || name === 'OFFER_UPDATED'
               ? '/marketplace/offers'
               : '/orders/' + row.sourcePartitionKey,
         },

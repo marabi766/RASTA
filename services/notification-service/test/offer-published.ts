@@ -29,3 +29,22 @@ export function offerPublished(organizationId: string): EventEnvelope<Record<str
     },
   };
 }
+
+export function offerUpdated(organizationId: string): EventEnvelope<Record<string, unknown>> {
+  const published = offerPublished(organizationId);
+  const { publishedAt, ...terms } = published.payload;
+  return {
+    ...published,
+    eventName: 'OFFER_UPDATED',
+    streamSeq: 2,
+    payload: {
+      ...terms,
+      minimumQuantity: 1,
+      previousStatus: 'PUBLISHED',
+      status: 'DRAFT',
+      changedFields: ['status'],
+      updatedBy: 'USR_' + ulid(),
+      updatedAt: publishedAt,
+    },
+  };
+}

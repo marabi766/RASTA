@@ -23,6 +23,7 @@ import {
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   OFFER_PUBLISHED_RULE,
+  OFFER_UPDATED_RULE,
   ORDER_CANCELLED_RULE,
   ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
@@ -135,6 +136,7 @@ const RULES = [
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   OFFER_PUBLISHED_RULE,
+  OFFER_UPDATED_RULE,
   ORDER_CANCELLED_RULE,
   ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
@@ -543,6 +545,7 @@ describe('rule catalogue', () => {
       'INSURANCE_RECORDED',
       'MAINTENANCE_DUE',
       'OFFER_PUBLISHED',
+      'OFFER_UPDATED',
       'ORDER_CANCELLED',
       'ORDER_COMPLETED',
       'ORDER_CONFIRMED',
@@ -597,6 +600,7 @@ describe('rule catalogue', () => {
       events: [
         ...financeEvents,
         'OFFER_PUBLISHED',
+        'OFFER_UPDATED',
         'ORDER_CREATED',
         'ORDER_FUNDS_HELD',
         'ORDER_CONFIRMED',
@@ -1162,11 +1166,14 @@ describe('the producers still declare the fields the catalogue reads', () => {
       ),
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
-    const fields = (block[2] as string).replace('...orderParties,', () => {
-      const parties = source.match(/const orderParties = \{([\s\S]*?)\};/);
-      if (!parties) throw new Error('orderParties not found in producer source');
-      return parties[1] as string;
-    });
+    const fields = (block[2] as string).replace(
+      /\.\.\.(orderParties|offerTerms),/,
+      (_, name: string) => {
+        const shared = source.match(new RegExp('const ' + name + ' = \\{([\\s\\S]*?)\\};'));
+        if (!shared) throw new Error(name + ' not found in producer source');
+        return shared[1] as string;
+      },
+    );
     const field = new RegExp(`^${block[1]}  (\\w+)[:,]`, 'gm');
     return [...fields.matchAll(field)].map((match) => match[1] as string);
   }
@@ -1282,6 +1289,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   it.each([
     ['offerPublishedPayload', OFFER_PUBLISHED_RULE],
+    ['offerUpdatedPayload', OFFER_UPDATED_RULE],
     ['orderCancelledPayload', ORDER_CANCELLED_RULE],
     ['orderCompletedPayload', ORDER_COMPLETED_RULE],
     ['reviewSubmittedPayload', REVIEW_SUBMITTED_RULE],
