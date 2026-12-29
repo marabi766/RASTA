@@ -20,7 +20,11 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { supplierDirectoryHref } from '../supplier-directory';
 import { verifiedBuyerOrderHref } from '../supplier-order-link';
-import { supplierComparison, supplierRecordScope } from '../supplier-record-link';
+import {
+  reviewedOfferTarget,
+  supplierComparison,
+  supplierRecordScope,
+} from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { canRetrySupplierRead } from './supplier-read-retry';
 import { actingScope } from '@/server/session-organization';
@@ -131,11 +135,18 @@ export default async function SupplierPage({
     retryRecord && scope.kind === 'PLATFORM' && query.fromOrder !== undefined
       ? pendingOrderOrigin(query)
       : undefined;
-  const { fromProduct, ...selection } = (canReturn ? comparison : undefined) ?? {};
+  const { fromProduct, fromOffer, ...selection } = (canReturn ? comparison : undefined) ?? {};
+  const target =
+    canReturn && fromProduct && fromOffer
+      ? reviewedOfferTarget(context, result.data, fromProduct, fromOffer)
+      : undefined;
   const comparisonHref = fromProduct
-    ? contextHref(context, `/marketplace/${encodeURIComponent(fromProduct)}`, selection, {
-        bindPath: true,
-      })
+    ? contextHref(
+        context,
+        `/marketplace/${encodeURIComponent(fromProduct)}${target ? `#${target}` : ''}`,
+        selection,
+        { bindPath: true },
+      )
     : undefined;
   // Never reuse order or catalogue selections as supplier directory cursors.
   const directoryLink =

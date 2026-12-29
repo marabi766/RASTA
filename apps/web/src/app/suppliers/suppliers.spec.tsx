@@ -752,6 +752,10 @@ describe('supplier reads from the response to the page', () => {
       `fromProduct=PRD_1&cursor=${catalogueCursor}&offerSort=UNKNOWN`,
       `${comparison}&offerSort=PRICE_ASC`,
       `${comparison}&offerId=OFR_1`,
+      `${comparison}&fromOffer=`,
+      `${comparison}&fromOffer=OFR_1%23bad`,
+      `${comparison}&fromOffer=${'a'.repeat(65)}`,
+      `${comparison}&fromOffer=OFR_1&fromOffer=OFR_2`,
       `${comparison}&returnTo=//invalid.test`,
       'fromProduct=PRD_1&sort=UNKNOWN',
       'fromProduct=PRD_1&sort=PRICE_ASC&sort=PRICE_ASC',
@@ -794,7 +798,7 @@ describe('supplier reads from the response to the page', () => {
     });
 
     it('rejects a comparison from another organization before reading a record or pending write', async () => {
-      const href = `/suppliers/SUP_1?${comparison}&ctx=${pageContext(platform)}`;
+      const href = `/suppliers/SUP_1?${comparison}&fromOffer=OFR_1&ctx=${pageContext(platform)}`;
       render(await readPage(href, switched));
       expectNoPrivateRecord();
       expectOwnerReads();
@@ -1348,12 +1352,14 @@ describe('supplier reads from the response to the page', () => {
       }
 
       it('restores a comparison across a record outage and a throttled performance read', async () => {
-        const record = await failedDetailRead(503, recordHref(comparison), comparison);
-        const performance = await failedPerformanceRead(429, record, comparison);
+        const origin = `${comparison}&fromOffer=OFR_1`;
+        const record = await failedDetailRead(503, recordHref(origin), origin);
+        const performance = await failedPerformanceRead(429, record, origin);
         await expectRecoveredDetail(performance, 'UNAVAILABLE');
         expectOwnerReads(detailPath, detailPath, performancePath, detailPath, performancePath);
         const back = screen.getByRole<HTMLAnchorElement>('link', { name: comparisonLabel });
         expect(back.pathname).toBe('/marketplace/PRD_1');
+        expect(back.hash).toMatch(/^#reviewed-offer-[A-Za-z0-9_-]+$/);
         expect(parseQuery(back.search.slice(1))).toEqual(
           boundQuery(owner, parseQuery(comparison.replace('fromProduct=PRD_1&', ''))),
         );

@@ -1,6 +1,7 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import { SELLER_OFFERS } from '@/app/nav';
 import {
+  reviewedOfferTarget,
   supplierComparison,
   supplierRecordHref,
   type SupplierComparison,
@@ -228,18 +229,27 @@ function OfferRows({
             // requests the private detail only on navigation, under the current session.
             const supplierHref =
               standing.name && supplier ? supplierRecordHref(supplierScope, supplier) : null;
+            const rowId = offerRowId(offer.id);
+            const reviewTarget =
+              supplierHref && supplier && comparison && rowId
+                ? reviewedOfferTarget(context, supplier, comparison.fromProduct, offer.id)
+                : undefined;
             // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
             const state =
               productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
             return (
               <tr
                 key={offer.id}
-                id={offerRowId(offer.id)}
+                id={rowId}
                 tabIndex={-1}
-                className="group/offer scroll-mt-24 border-b border-border target:outline-2 target:-outline-offset-2 target:outline-focus"
+                className="group/offer scroll-mt-24 border-b border-border -outline-offset-2 outline-focus target:outline-2 has-target:outline-2"
               >
-                <td className="p-3">
-                  <span className="hidden text-xs font-medium text-accent-on-surface group-target/offer:block">
+                <td
+                  id={reviewTarget}
+                  tabIndex={reviewTarget ? -1 : undefined}
+                  className="scroll-mt-24 p-3"
+                >
+                  <span className="hidden text-xs font-medium text-accent-on-surface group-target/offer:block group-has-target/offer:block">
                     پیشنهاد مورد نظر
                   </span>
                   <IsolatedText className="wrap-anywhere">
@@ -247,7 +257,11 @@ function OfferRows({
                       <SupplierComparisonLink
                         href={supplierHref}
                         context={context}
-                        comparison={comparison}
+                        comparison={
+                          comparison && reviewTarget
+                            ? { ...comparison, fromOffer: offer.id }
+                            : comparison
+                        }
                       >
                         {standing.name}
                       </SupplierComparisonLink>

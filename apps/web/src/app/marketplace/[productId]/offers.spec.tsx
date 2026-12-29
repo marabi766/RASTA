@@ -225,6 +225,13 @@ const SELLER: SupplierSummary = {
   registeredAt: '2026-08-01T08:00:00.000Z',
 };
 
+const RIVAL: SupplierSummary = {
+  ...SELLER,
+  id: 'SUP_10',
+  organizationId: 'ORG-RIVAL',
+  displayName: 'بازرگانی زاگرس',
+};
+
 const CATALOGUE_OFFER: Offer = {
   ...OFFER,
   supplierOrganizationId: SELLER.organizationId,
@@ -313,7 +320,7 @@ async function readSupplier(viewer: WebSession, url: URL): Promise<ReturnType<ty
 }
 
 function navigationLink(
-  view: ReturnType<typeof render>,
+  view: Pick<ReturnType<typeof render>, 'getByRole'>,
   name: string | RegExp,
   hash = '',
 ): HTMLAnchorElement {
@@ -325,6 +332,32 @@ function navigationLink(
   expect(url.hash).toBe(hash);
   expect([...url.searchParams]).toHaveLength(new Set(url.searchParams.keys()).size);
   return link;
+}
+
+function reviewHash(supplier: HTMLAnchorElement): string {
+  const target = supplier.closest('td')?.id;
+  expect(target).toMatch(/^reviewed-offer-[A-Za-z0-9_-]+$/);
+  return `#${target}`;
+}
+
+function expectReviewedOffer(
+  view: ReturnType<typeof render>,
+  url: URL,
+  offerId: string | null,
+): void {
+  const original = window.location.href;
+  try {
+    window.history.replaceState(null, '', url.href);
+    const target = view.container.querySelector(':target');
+    if (offerId === null) {
+      expect(target).toBeNull();
+    } else {
+      expect(target).toHaveAttribute('tabindex', '-1');
+      expect(target?.closest('tr')).toHaveAttribute('id', `offer-${offerId}`);
+    }
+  } finally {
+    window.history.replaceState(null, '', original);
+  }
 }
 
 function retryUrl(view: ReturnType<typeof render>): URL {
@@ -393,18 +426,12 @@ describe('reading the offers page', () => {
     'targets only the exact public row when the previewed offer is %s',
     async (_, liveId) => {
       const buyer = buyerSession();
-      const rival = {
-        ...SELLER,
-        id: 'SUP_10',
-        organizationId: 'ORG-RIVAL',
-        displayName: 'بازرگانی زاگرس',
-      };
       mockReads(undefined, {
         offers: [
-          { ...CATALOGUE_OFFER, id: 'OFR_10', supplierOrganizationId: rival.organizationId },
+          { ...CATALOGUE_OFFER, id: 'OFR_10', supplierOrganizationId: RIVAL.organizationId },
           { ...CATALOGUE_OFFER, id: liveId },
         ],
-        suppliers: [rival, SELLER],
+        suppliers: [RIVAL, SELLER],
       });
       const original = window.location.href;
       try {
@@ -412,7 +439,7 @@ describe('reading the offers page', () => {
         const view = await readPage(buyer, PRODUCT.id, boundQuery(buyer));
         const rows = view.container.querySelectorAll('tbody tr');
         expect(rows).toHaveLength(2);
-        expect(rows[0]).toHaveTextContent(rival.displayName);
+        expect(rows[0]).toHaveTextContent(RIVAL.displayName);
         expect(rows[1]).toHaveTextContent(SELLER.displayName);
         const target = view.container.querySelector(':target');
         if (liveId === CATALOGUE_OFFER.id) {
@@ -720,7 +747,7 @@ describe('reading the offers page', () => {
     },
   );
 
-  it('returns through fresh offers to the same catalogue page with independent sorts and live quantity', async () => {
+  it('returns to the exact offer after a reorder with independent sorts and live quantity', async () => {
     const buyer = {
       ...buyerSession(),
       accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'UNION_ADMIN']),
@@ -754,25 +781,34 @@ describe('reading the offers page', () => {
     expect(sorted).toEqual({ ...initial, offerSort: sort });
     offers.unmount();
 
-    mockReads();
+    const other = { ...CATALOGUE_OFFER, id: 'OFR_2', unitPriceMinor: '250000' };
+    mockReads(undefined, { offers: [other, CATALOGUE_OFFER] });
     const view = await readPage(buyer, PRODUCT.id, sorted);
     const quantity = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
-    const supplier = navigationLink(view, SELLER.displayName);
+    const rows = view.getAllByRole('row', { name: new RegExp(SELLER.displayName) });
+    expect(rows).toHaveLength(2);
+    const supplier = navigationLink(within(rows[1]!), SELLER.displayName);
+    const target = reviewHash(supplier);
+    expect(reviewHash(navigationLink(within(rows[0]!), SELLER.displayName))).not.toBe(target);
     expect(supplier.closest('form')).toBeNull();
     for (const value of ['', '۰', '۱۰۰۰۰۰۱']) {
       fireEvent.change(quantity, { target: { value } });
       expect(new URL(supplier.href).searchParams.has('quantity')).toBe(false);
     }
     fireEvent.change(quantity, { target: { value: '۰۰۴' } });
-    fireEvent.click(view.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    fireEvent.click(within(rows[0]!).getByRole('button', { name: /انتخاب پیشنهاد/ }));
     expect(within(view.getByRole('form', { name: 'ثبت سفارش' })).getByRole('combobox')).toHaveValue(
-      OFFER.id,
+      other.id,
     );
-    const detailUrl = new URL(navigationLink(view, SELLER.displayName).href);
+    const detailUrl = new URL(supplier.href);
     expect(detailUrl.pathname).toBe(`/suppliers/${SELLER.id}`);
     const params = Object.fromEntries(detailUrl.searchParams);
     const comparison = { ...sorted, quantity: '4' };
-    expect(params).toEqual({ fromProduct: PRODUCT.id, ...comparison });
+    expect(params).toEqual({
+      fromProduct: PRODUCT.id,
+      fromOffer: CATALOGUE_OFFER.id,
+      ...comparison,
+    });
     view.unmount();
 
     const beforeSupplier = jest.mocked(callGateway).mock.calls.length;
@@ -787,7 +823,7 @@ describe('reading the offers page', () => {
         .mock.calls.slice(beforeSupplier)
         .map(([request]) => request.path),
     ).toEqual([`/v1/suppliers/${SELLER.id}`]);
-    const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها');
+    const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها', target);
     expect(back.closest('form')).toBeNull();
     const returnUrl = new URL(back.href);
     expect(returnUrl.pathname).toBe(`/marketplace/${PRODUCT.id}`);
@@ -797,8 +833,9 @@ describe('reading the offers page', () => {
 
     const reads = jest.mocked(callGateway).mock.calls.length;
     const freshOffer = { ...CATALOGUE_OFFER, unitPriceMinor: '400000', version: 2 };
-    mockReads(undefined, { offers: [freshOffer] });
+    mockReads(undefined, { offers: [freshOffer, other] });
     const returned = await readPage(buyer, returnUrl.pathname.slice('/marketplace/'.length), query);
+    expectReviewedOffer(returned, returnUrl, freshOffer.id);
     expect(
       jest
         .mocked(callGateway)
@@ -834,6 +871,65 @@ describe('reading the offers page', () => {
   });
 
   it.each([
+    { reason: 'withdrawn offer', offers: [], suppliers: [SELLER] },
+    {
+      reason: 'offer reassigned to another organization',
+      offers: [{ ...CATALOGUE_OFFER, supplierOrganizationId: RIVAL.organizationId }],
+      suppliers: [RIVAL, SELLER],
+    },
+    {
+      reason: 'same record id under a different organization',
+      offers: [{ ...CATALOGUE_OFFER, supplierOrganizationId: RIVAL.organizationId }],
+      suppliers: [
+        { ...RIVAL, id: SELLER.id },
+        { ...SELLER, id: 'SUP_NEW' },
+      ],
+    },
+    {
+      reason: 'different record for the same organization',
+      offers: [CATALOGUE_OFFER],
+      suppliers: [{ ...SELLER, id: 'SUP_NEW' }],
+    },
+  ])(
+    'keeps the comparison without targeting a replacement ($reason)',
+    async ({ offers, suppliers }) => {
+      const buyer = {
+        ...buyerSession(),
+        accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'UNION_ADMIN']),
+      };
+      const query = boundQuery(buyer, { ...FILTERS, quantity: '3', sort: 'PRICE_ASC' });
+      mockReads();
+      const initial = await readPage(buyer, PRODUCT.id, query);
+      const supplier = navigationLink(initial, SELLER.displayName);
+      const target = reviewHash(supplier);
+      const destination = new URL(supplier.href);
+      initial.unmount();
+
+      jest.mocked(callGateway).mockResolvedValueOnce(SELLER_RECORD);
+      const detail = await readSupplier(buyer, destination);
+      const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها', target);
+      const url = new URL(back.href);
+      const returned = Object.fromEntries(url.searchParams);
+      expect(returned).toEqual(query);
+      detail.unmount();
+
+      const replacement = { ...CATALOGUE_OFFER, id: 'OFR_2' };
+      mockReads(undefined, { offers: [replacement, ...offers], suppliers });
+      const view = await readPage(buyer, url.pathname.slice('/marketplace/'.length), returned);
+      expectReviewedOffer(view, url, null);
+      expect(view.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('3');
+      expect(view.getAllByRole('button', { name: /انتخاب پیشنهاد/, pressed: false })).toHaveLength(
+        offers.length + 1,
+      );
+      const checkout = within(comparisonForm(view, 'ثبت سفارش'));
+      expect(checkout.getByRole('combobox')).toHaveValue('');
+      expect(checkout.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     { reason: 'insufficient data', message: /تعداد سفارش‌های واجد شرایط.*کافی نیست/ },
     { reason: '503', message: /دریافت امتیاز ممکن نشد/ },
   ])(
@@ -849,9 +945,11 @@ describe('reading the offers page', () => {
       const offers = await readPage(owner, PRODUCT.id, query);
       expect(offers.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
       const link = navigationLink(offers, SELLER.displayName);
+      const target = reviewHash(link);
       const destination = new URL(link.href);
       expect(Object.fromEntries(destination.searchParams)).toEqual({
         fromProduct: PRODUCT.id,
+        fromOffer: CATALOGUE_OFFER.id,
         ...query,
       });
       offers.unmount();
@@ -878,7 +976,7 @@ describe('reading the offers page', () => {
       const panel = detail.getByRole('region', { name: 'عملکرد تأمین‌کننده' });
       expect(panel).toHaveTextContent(message);
       expect(within(panel).queryByRole('progressbar')).toBeNull();
-      const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها');
+      const back = navigationLink(detail, 'بازگشت به مقایسهٔ پیشنهادها', target);
       const returnUrl = new URL(back.href);
       const returned = Object.fromEntries(returnUrl.searchParams);
       expect(returned).toEqual(query);
@@ -890,6 +988,7 @@ describe('reading the offers page', () => {
         returnUrl.pathname.slice('/marketplace/'.length),
         returned,
       );
+      expectReviewedOffer(comparison, returnUrl, CATALOGUE_OFFER.id);
       expect(comparison.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(query.offerSort);
       expect(resultsQuery(comparison)).toEqual(results);
       expect(submitPlaceOrder).not.toHaveBeenCalled();
