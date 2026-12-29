@@ -248,7 +248,7 @@ type AlternativeRequest = { sample: keyof Labels; current: Preview['current'] | 
 // Pre-review reads and a changed receipt both lack a reviewed selection,
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
-  | { origin: 'SALE' | 'PARTIAL' | 'RECEIPT'; previous?: never }
+  | { origin: 'SALE' | 'RENEWAL' | 'PARTIAL' | 'RECEIPT'; previous?: never }
   | {
       origin: 'REVIEW';
       previous: ComparisonSnapshot;
@@ -396,6 +396,7 @@ type RenewalLinks = {
 type ReviewProps = RenewalLinks & {
   canRecoverWithoutQuotes?: boolean;
   canRefreshSale?: boolean;
+  renewalWindow?: Quote['window'] | undefined;
   comparisonRetryHref?: string | undefined;
   refresh?: ReceiptRefresh | undefined;
   review: InsuranceReviewForm;
@@ -809,15 +810,30 @@ function OfferSession({
       returnedFromReceipt: false,
     },
   );
+  // Keep the original, signed comparison as the anchor even after a failed read.
+  const { preview } = props.review;
+  const fresh = refreshed?.result.kind === 'COMPARISON' ? refreshed.result : undefined;
+  const renewalWindow =
+    props.renewalWindow &&
+    preview &&
+    matchesRenewalComparison(props, props.renewalComparisonHref) &&
+    sameCoverageWindow(props.renewalWindow, preview.window) &&
+    (!fresh || matchesRenewalTerms(preview, fresh))
+      ? props.renewalWindow
+      : undefined;
   // Losing access to policy history cancels this read without discarding a
   // recovered receipt or a review that is already in progress.
-  if (loading?.origin === 'SALE' && !props.canRefreshSale) {
-    setRead({ origin: 'SALE', result: { kind: 'UNAVAILABLE' } });
+  if (
+    (loading?.origin === 'SALE' && !props.canRefreshSale) ||
+    (loading?.origin === 'RENEWAL' && !renewalWindow)
+  ) {
+    setRead({ ...loading, result: { kind: 'UNAVAILABLE' } });
     select(EMPTY_LIMITS);
   }
   async function refreshOffers(request: RefreshRequest): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
-    if (!isReference(recoveryKey) || loading) return;
+    if (!isReference(recoveryKey) || loading || (request.origin === 'RENEWAL' && !renewalWindow))
+      return;
     if (
       request.origin === 'REVIEW' &&
       request.savedChoice &&
@@ -837,16 +853,18 @@ function OfferSession({
     } catch {
       result = { kind: 'UNAVAILABLE' };
     }
-    // Keep retries bound to the policy and period that were repriced. Discard
-    // the whole response, including its tokens, if that comparison no longer applies.
+    // Discard the whole response, including all tokens, when the policy or period changes.
+    const expected =
+      request.origin === 'RENEWAL'
+        ? preview
+        : request.origin === 'REVIEW' && request.requestedAlternative
+          ? { current: request.requestedAlternative.current, window: request.previous.window }
+          : undefined;
     if (
       renewalPolicyId !== null &&
-      request.origin === 'REVIEW' &&
-      request.requestedAlternative &&
+      expected &&
       result.kind === 'COMPARISON' &&
-      (!sameRenewalSource(request.requestedAlternative.current, result.current) ||
-        result.quote.coverageOverlap ||
-        !sameCoverageWindow(request.previous.window, result.quote.window))
+      !matchesRenewalTerms(expected, result)
     )
       result = { kind: 'UNAVAILABLE' };
     const next =
@@ -856,7 +874,6 @@ function OfferSession({
     setRead((current) => (current === request ? { ...next, result } : current));
   }
 
-  const fresh = refreshed?.result.kind === 'COMPARISON' ? refreshed.result : undefined;
   if (savedChoice && refreshed?.result.kind === 'REFUSED') {
     return (
       <div dir="rtl" role="status">
@@ -911,6 +928,7 @@ function OfferSession({
       }
       recordedPremium={recordedPremium}
       {...props}
+      renewalWindow={renewalWindow}
       review={review}
       source={source}
       newSale={refreshed ? (fresh?.current ? undefined : fresh?.quote) : props.newSale}
@@ -1326,6 +1344,17 @@ function sameRenewalSource(
   );
 }
 
+function matchesRenewalTerms(
+  expected: { current: Preview['current'] | undefined; window: CoverageWindow },
+  result: Extract<ComparisonState, { kind: 'COMPARISON' }>,
+): boolean {
+  return (
+    sameRenewalSource(expected.current, result.current) &&
+    !result.quote.coverageOverlap &&
+    sameCoverageWindow(expected.window, result.quote.window)
+  );
+}
+
 const DATE_CHANGE_LABEL = {
   start: 'تاریخ شروع پوشش تغییر کرده است.',
   end: 'تاریخ پایان پوشش تغییر کرده است.',
@@ -1404,12 +1433,12 @@ function FreshOfferDetails({
 
 function ComparisonRefresh({
   result,
-  saleWindow,
+  previousWindow,
   samples,
   onRetry,
 }: {
   result: ComparisonState | undefined;
-  saleWindow: Quote['window'] | undefined;
+  previousWindow: Quote['window'] | undefined;
   samples: Labels;
   onRetry: (() => void) | undefined;
 }): ReactElement {
@@ -1417,7 +1446,7 @@ function ComparisonRefresh({
     !result ||
     result.kind === 'UNAVAILABLE' ||
     (result.kind === 'COMPARISON' &&
-      (!!saleWindow || SAMPLES.some((id) => result.quote.offers[id].status === 'UNAVAILABLE')));
+      (!!previousWindow || SAMPLES.some((id) => result.quote.offers[id].status === 'UNAVAILABLE')));
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col gap-2 text-sm text-content">
       {result && (
@@ -1428,19 +1457,21 @@ function ComparisonRefresh({
               با دسترسی فعلی به سوابق بیمه، دریافت پیشنهادهای تازه ممکن نیست.
             </Alert>
           ) : (
-            <FreshOfferDetails result={result} samples={samples} previousWindow={saleWindow} />
+            <FreshOfferDetails result={result} samples={samples} previousWindow={previousWindow} />
           )}
         </>
       )}
       {canRetry && onRetry && (
         <>
           <p>
-            {saleWindow
+            {previousWindow
               ? 'سقف‌های واردشده حفظ می‌شوند. برای ادامه باید یک پیشنهاد تازه انتخاب کنید و شرایط آن را بررسی کنید.'
               : 'با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.'}
           </p>
           <Button type="button" tone="secondary" onClick={onRetry}>
-            {saleWindow ? 'دریافت پیشنهادهای تازه برای مقایسه' : 'دریافت دوبارهٔ پیشنهادهای بیمه'}
+            {previousWindow
+              ? 'دریافت پیشنهادهای تازه برای مقایسه'
+              : 'دریافت دوبارهٔ پیشنهادهای بیمه'}
           </Button>
         </>
       )}
@@ -4146,6 +4177,7 @@ function OfferReview({
   refreshOffers,
   canRecoverWithoutQuotes,
   canRefreshSale,
+  renewalWindow,
   comparisonRetryHref,
   refresh,
   renewalHref,
@@ -4511,29 +4543,37 @@ function OfferReview({
         </Button>
       </div>
     ) : null;
-  // A complete sale needs both signed offers to start. After a read, keep its
+  // A complete comparison needs both signed offers to start. After a read, keep its
   // refresh available even if a provider drops out or the read fails.
   const beforeReview = !pending && !recovering && (state.kind === 'IDLE' || canReopen);
-  const completeSale =
+  const completeComparison =
     (!refreshed || refreshed.origin === 'PARTIAL') &&
-    SAMPLES.every((id) => newSale?.offers[id].status === 'AVAILABLE' && review.tokens[id]);
+    SAMPLES.every((id) => quote?.offers[id].status === 'AVAILABLE' && review.tokens[id]);
   const saleWindow =
-    beforeReview && ((canRefreshSale && completeSale) || refreshed?.origin === 'SALE')
+    beforeReview && ((canRefreshSale && completeComparison) || refreshed?.origin === 'SALE')
       ? saleQuote?.window
       : undefined;
+  const completeWindow =
+    saleWindow ??
+    (beforeReview && (completeComparison || refreshed?.origin === 'RENEWAL')
+      ? renewalWindow
+      : undefined);
   const retryHref = beforeReview && state.kind === 'IDLE' ? comparisonRetryHref : undefined;
   const retryPartial =
     retryHref && (refreshed ? refreshed.origin === 'PARTIAL' : quote && comparison.active);
   const retry =
-    slot && (saleWindow || retryPartial) ? (
+    slot && (completeWindow || retryPartial) ? (
       <ComparisonRefresh
         result={refreshed?.result}
-        saleWindow={saleWindow}
+        previousWindow={completeWindow}
         samples={samples}
         onRetry={
           saleWindow && !canRefreshSale
             ? undefined
-            : () => refreshOffers({ origin: saleWindow ? 'SALE' : 'PARTIAL' })
+            : () =>
+                refreshOffers({
+                  origin: saleWindow ? 'SALE' : completeWindow ? 'RENEWAL' : 'PARTIAL',
+                })
         }
       />
     ) : retryHref && !refreshed ? (

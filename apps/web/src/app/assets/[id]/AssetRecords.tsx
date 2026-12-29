@@ -38,6 +38,7 @@ import {
   type InsuranceClaimRead,
   type InsurancePolicySummary,
   type InsuranceQuoteRead,
+  type InsuranceReviewForm,
 } from '@/server/asset-records';
 import {
   VerificationProvider,
@@ -169,6 +170,19 @@ function renewalSource({
   validTo,
 }: InsurancePolicySummary): Pick<InsurancePolicySummary, 'premiumMinor' | 'validTo'> {
   return { premiumMinor, validTo };
+}
+
+function matchesRenewalPreview(
+  policy: InsurancePolicySummary,
+  current: NonNullable<InsuranceReviewForm['preview']>['current'],
+): boolean {
+  return (
+    policy.coverage === current.coverage &&
+    Date.parse(policy.validFrom) === Date.parse(current.validFrom) &&
+    Date.parse(policy.validTo) === Date.parse(current.validTo) &&
+    policy.premiumMinor === current.premiumMinor &&
+    policy.insuredValueMinor === current.insuredValueMinor
+  );
 }
 
 function PolicyPeriod({ policy }: { policy: InsurancePolicySummary }): ReactNode {
@@ -1234,8 +1248,21 @@ export function AssetRecords({
   const history =
     policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data) ? policies.data : undefined;
   const originalPolicy = renewal ? history?.find((policy) => policy.id === renewal.id) : undefined;
+  // Losing the unique source during a refresh must not restore the original
+  // signed choices when the review component remounts.
+  const signedPreview = quotes?.review?.preview;
+  const matchesSource =
+    !renewal?.renewalRecoveryKey ||
+    !signedPreview ||
+    (!!originalPolicy &&
+      renewal.renewalRecoveryKey === originalPolicy.renewalRecoveryKey &&
+      renewal.renewalRecoveryKey === quotes?.review?.recoveryKey &&
+      canPreviewRenewal(originalPolicy, now) &&
+      matchesRenewalPreview(renewal, signedPreview.current) &&
+      matchesRenewalPreview(originalPolicy, signedPreview.current));
   const validComparison =
     renewal !== null &&
+    matchesSource &&
     originalPolicy?.renewalUnavailableReason !== 'OVERLAP' &&
     quotes?.kind === 'OK' &&
     insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
@@ -1293,6 +1320,16 @@ export function AssetRecords({
       ? comparisonRetryHref(quoteLinks, policies, renewal, now)
       : undefined;
   const retryHref = retryableComparison ? comparisonHref : undefined;
+  // Only the unique, eligible history row may anchor a complete renewal read.
+  const renewalWindow =
+    validComparison &&
+    comparisonHref &&
+    renewal &&
+    recoveryPolicy &&
+    review?.preview &&
+    renewal.renewalRecoveryKey === review.recoveryKey
+      ? quotes.data.window
+      : undefined;
   // The reviewed or recovered window may differ from the comparison. Exclude
   // the renewal source by ID before dropping IDs and financial details.
   const overlapCandidates =
@@ -1506,6 +1543,7 @@ export function AssetRecords({
               requireSelection={quoteLinks.requireSelection ?? false}
               canRecoverWithoutQuotes={!!recoveryPolicy}
               canRefreshSale={!!(newSale && comparisonHref)}
+              renewalWindow={renewalWindow}
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               reopenedSale={
