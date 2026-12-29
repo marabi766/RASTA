@@ -6,6 +6,7 @@ import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AllExceptionsFilter, getContext, RolesGuard, runWithContext } from '@rasta/nest-common';
+import { ERROR_CODES } from '@rasta/contracts';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { expectNotDisclosed } from '@rasta/testing';
 import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
@@ -1652,6 +1653,7 @@ describe('POST insurance-simulations', () => {
     const first = { ...offers.sampleA, premiumMinor: '9007199254740992' };
     const second = { ...first, premiumMinor: '9007199254740993' };
     const token = 'sample-credential';
+    const outage = 'private sibling outage';
     const caller = () => post().set('Authorization', `Bearer ${token}`);
     const reply = async (binding: string) => ({
       source: 'FIXTURE',
@@ -1665,17 +1667,187 @@ describe('POST insurance-simulations', () => {
       lookup: jest.fn(reply),
     });
 
-    async function compare() {
-      const { body } = await request(app.getHttpServer())
-        .get(`/v1/assets/${assetId}/insurance-quotes`)
-        .expect(200)
-        .expect('Cache-Control', 'private, no-store');
+    const quoteRequest = (): request.Test =>
+      request(app.getHttpServer()).get(`/v1/assets/${assetId}/insurance-quotes`);
+
+    async function compare(query = quoteRequest()) {
+      const { body } = await query.expect(200).expect('Cache-Control', 'private, no-store');
       const result = insuranceQuoteResponseSchema.parse(body);
       if (!result.saleBindings) throw new Error('Missing sale bindings');
       expect(result.saleBindings.sampleA).not.toEqual(result.saleBindings.sampleB);
       expect(body).not.toHaveProperty('ownershipBinding');
-      return { offers: result.offers, bindings: result.saleBindings };
+      return { ...result, bindings: result.saleBindings };
     }
+
+    async function reviewSale(sample: 'sampleA' | 'sampleB', siblingFails: boolean) {
+      const quotes = { sampleA: offline('offline-a'), sampleB: offline('offline-b') };
+      salePolicies = [overlappingPolicy];
+      await restart(service(enabled, undefined, { quotes }));
+      const review = await compare(
+        quoteRequest().set('Authorization', `Bearer ${token}`).query({ includeOverlap: 'true' }),
+      );
+      // An identical sibling price must never authorize switching adapters.
+      expect(review.offers).toEqual({ sampleA: first, sampleB: first });
+      expect(review.coverageOverlap).toBe(true);
+      const offer = review.offers[sample];
+      if (offer.status !== 'AVAILABLE') throw new Error('Missing reviewed offer');
+      const body = {
+        selection: {
+          kind: 'REVIEWED',
+          sample,
+          window: review.window,
+          offer,
+          coverageOverlap: review.coverageOverlap,
+          adapterBinding: review.bindings[sample],
+        },
+        receipt: 'BOUND_V1',
+      } as const;
+      const sibling = sample === 'sampleA' ? quotes.sampleB : quotes.sampleA;
+      if (siblingFails) {
+        sibling.quote
+          .mockResolvedValueOnce({ window, offer: first })
+          .mockRejectedValue(new Error(outage));
+      }
+      return { body, selected: quotes[sample], sibling };
+    }
+
+    function expectSaleAudit(status: 'SIMULATED' | 'FAILED'): void {
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'insurance.new-sale.simulation',
+          operation: 'NEW_SALE_SIMULATION',
+          organizationId: 'org-a',
+          userId: 'user-sample',
+          assetId,
+          status,
+        }),
+      );
+    }
+
+    function expectRevalidation(
+      { body, selected, sibling }: Awaited<ReturnType<typeof reviewSale>>,
+      response: unknown,
+      ...changedTerms: string[]
+    ): void {
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      const [claim] = jest.mocked(attempts.createMany).mock.invocationCallOrder;
+      for (const adapter of [selected, sibling]) {
+        expect(adapter.quote).toHaveBeenCalledTimes(3);
+        const [, beforeClaim, beforeDispatch] = adapter.quote.mock.invocationCallOrder;
+        expect(beforeClaim).toBeLessThan(claim!);
+        expect(beforeDispatch).toBeGreaterThan(claim!);
+        expect(adapter.lookup).not.toHaveBeenCalled();
+      }
+      expect(sibling.simulate).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        [
+          audit.mock.calls,
+          jest.mocked(attempts.createMany).mock.calls,
+          jest.mocked(attempts.updateMany).mock.calls,
+          response,
+        ],
+        [
+          token,
+          key,
+          outage,
+          sibling.adapterId,
+          selected.adapterId,
+          body.selection.adapterBinding,
+          first.premiumMinor,
+          first.deductibleMinor,
+          ...changedTerms,
+        ],
+      );
+    }
+
+    it.each(['sampleA', 'sampleB'] as const)(
+      'dispatches only the signed %s terms when the sibling fails after the claim',
+      async (sample) => {
+        const sale = await reviewSale(sample, true);
+        const { body, selected } = sale;
+        await post().send(body).expect(401);
+        await caller().set('test-role', 'DRIVER').send(body).expect(403);
+        await caller().set('test-org', 'org-b').send(body).expect(404);
+        await caller().set('test-user', 'another').send(body).expect(422);
+        expect(attempts.createMany).not.toHaveBeenCalled();
+
+        // The rejected sibling settles first, even when the selected adapter is sampleA.
+        selected.quote.mockImplementation(async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return { window, offer: first };
+        });
+        const response = await caller()
+          .send(body)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        const receipt = simulationResponseSchema.parse(response.body);
+        if (receipt.status !== 'SIMULATED') throw new Error('Missing fixture receipt');
+        const proof = expectedProof(token, receipt.reference, body);
+        expect(receipt).toHaveProperty('receiptProof', proof);
+        expectSaleAudit('SIMULATED');
+        await caller().send(body).expect(200, receipt);
+        await caller()
+          .send({ ...body, operation: 'NEW_SALE_STATUS' })
+          .expect(200, receipt);
+        expectRevalidation(sale, response.body);
+        expect(selected.simulate).toHaveBeenCalledTimes(1);
+        expect(selected.simulate.mock.invocationCallOrder[0]).toBeGreaterThan(
+          selected.quote.mock.invocationCallOrder[2]!,
+        );
+        expect(attempts.createMany).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            organizationId: 'org-a',
+            key: hashRequest({ organizationId: 'org-a', key }),
+            requestHash: selected.simulate.mock.calls[0]?.[0],
+          }),
+          skipDuplicates: true,
+        });
+        expectNotDisclosed(audit.mock.calls, [receipt.reference, proof]);
+        expectNotDisclosed(jest.mocked(attempts.updateMany).mock.calls, [proof]);
+      },
+    );
+
+    it.each([
+      { sample: 'sampleA', field: 'premium', changed: second, siblingFails: false },
+      {
+        sample: 'sampleB',
+        field: 'deductible',
+        changed: { ...first, deductibleMinor: offers.sampleB.deductibleMinor },
+        siblingFails: false,
+      },
+      { sample: 'sampleA', field: 'premium', changed: second, siblingFails: true },
+    ] as const)(
+      'stops dispatch when the signed $field changes after the claim (sibling fails: $siblingFails)',
+      async ({ sample, changed, siblingFails }) => {
+        const sale = await reviewSale(sample, siblingFails);
+        const { body, selected } = sale;
+        selected.quote
+          .mockResolvedValueOnce({ window, offer: first })
+          .mockResolvedValue({ window, offer: changed });
+        const rejected = await caller().send(body).expect(422);
+        expect(rejected.body).toHaveProperty('code', ERROR_CODES.BUSINESS_RULE_VIOLATION);
+        expectSaleAudit('FAILED');
+        const outcome = { status: 'UNVERIFIED' };
+        expect(attempts.updateMany).toHaveBeenCalledWith({
+          where: expect.objectContaining({ organizationId: 'org-a', state: 'IN_PROGRESS' }),
+          data: expect.objectContaining({ state: 'COMPLETED', responseBody: outcome }),
+        });
+
+        selected.quote.mockResolvedValue({ window, offer: first });
+        await caller()
+          .send({ ...body, operation: 'NEW_SALE_STATUS' })
+          .expect(200, outcome);
+        await caller().send(body).expect(200, outcome);
+        await caller()
+          .send({ ...body, selection: { ...body.selection, offer: changed } })
+          .expect(409);
+        expectRevalidation(sale, rejected.body, changed.premiumMinor, changed.deductibleMinor);
+        expect(selected.simulate).not.toHaveBeenCalled();
+      },
+    );
 
     it.each(['completed', 'interrupted'])(
       'refuses new-sale recovery across mixed prices without redispatch (%s)',
