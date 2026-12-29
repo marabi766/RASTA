@@ -30,7 +30,7 @@ import {
  */
 jest.setTimeout(120_000);
 
-type Tx = Prisma.TransactionClient;
+type Tx = Pick<Prisma.TransactionClient, '$executeRawUnsafe' | '$queryRawUnsafe'>;
 type Row = Record<string, unknown>;
 
 const GROSS = 10_000n;
@@ -329,39 +329,45 @@ describe('the proof of a settlement at its creation (real database, runtime role
    * commission, settlement, transaction. Commits as it stands: everything below
    * refused is refused for its one difference.
    */
-  const write = (transactionId: string, forgery: Forgery = {}) => {
+  const stage = async (tx: Tx, transactionId: string, forgery: Forgery): Promise<void> => {
     const settledAt = new Date();
-    return runtime.$transaction(async (tx) => {
-      const journalId =
-        forgery.journalId ?? (await insertJournal(tx, transactionId, forgery.journal));
-      if (!forgery.journalId) {
-        await insertLegs(tx, journalId, forgery.legs?.(accounts) ?? walletLegs(accounts));
-      }
-      await forgery.hold?.(journalId, tx);
-      if (forgery.commission !== null) {
-        await insertRow(tx, 'commission', {
-          ...commissionRow(transactionId, journalId, settledAt),
-          ...forgery.commission,
-        });
-      }
-      await insertRow(tx, 'settlement', {
-        ...settlementRow(transactionId, journalId, settledAt),
-        ...forgery.settlement,
+    const journalId =
+      forgery.journalId ??
+      (await insertJournal(tx, transactionId, {
+        posted_at: settledAt,
+        ...forgery.journal,
+      }));
+    if (!forgery.journalId) {
+      await insertLegs(tx, journalId, forgery.legs?.(accounts) ?? walletLegs(accounts));
+    }
+    await forgery.hold?.(journalId, tx);
+    if (forgery.commission !== null) {
+      await insertRow(tx, 'commission', {
+        ...commissionRow(transactionId, journalId, settledAt),
+        ...forgery.commission,
       });
-      if (forgery.move !== false) {
-        await tx.$executeRawUnsafe(
-          `UPDATE "transaction"
+    }
+    await insertRow(tx, 'settlement', {
+      ...settlementRow(transactionId, journalId, settledAt),
+      ...forgery.settlement,
+    });
+    if (forgery.move !== false) {
+      await tx.$executeRawUnsafe(
+        `UPDATE "transaction"
               SET status = 'SETTLED', settled_at = $2::timestamp(3), commission_amount_minor = $3::bigint,
                   net_amount_minor = gross_amount_minor - $3::bigint
-            WHERE id = $1`,
-          transactionId,
-          settledAt,
-          REVENUE,
-        );
-      }
-      await forgery.lateHold?.(journalId, tx);
-    });
+            WHERE id = $1 AND organization_id = $4`,
+        transactionId,
+        settledAt,
+        REVENUE,
+        payer,
+      );
+    }
+    await forgery.lateHold?.(journalId, tx);
   };
+
+  const write = (transactionId: string, forgery: Forgery = {}) =>
+    runtime.$transaction((tx) => stage(tx, transactionId, forgery));
 
   /** Refused, and nothing of it stayed: the real settlement still finds the transaction free. */
   const refused = async (transactionId: string, forgery: Forgery, because: RegExp | string) => {
@@ -402,6 +408,78 @@ describe('the proof of a settlement at its creation (real database, runtime role
     await owner.$disconnect();
   });
 
+  describe('settlement detail before the deferred creation checks', () => {
+    // Let the real reader see the staged rows on the same connection. No constraint
+    // is lifted and even the valid control rolls back after the assertions.
+    const inspect = async (forgery: Forgery, valid = false): Promise<void> => {
+      const transactionId = await pending();
+      const id = `STL_${ulid()}`;
+      const rollback = new Error('roll back the settlement detail fixture');
+      await expect(
+        asActor({ organizationId: payer }, () =>
+          prisma.transaction(async (tx) => {
+            await stage(tx, transactionId, {
+              ...forgery,
+              settlement: { ...forgery.settlement, id },
+            });
+            const snapshot = Object.create(prisma, { client: { value: tx } }) as PrismaService;
+            const reader = wire(snapshot).settlements;
+            for (const organizationId of [payer, chargedPayee]) {
+              const read = asActor({ organizationId }, () => reader.get(organizationId, id));
+              if (valid) await expect(read).resolves.toMatchObject({ id, transactionId });
+              else await expect(read).rejects.toMatchObject({ code: 'NOT_FOUND' });
+            }
+            throw rollback;
+          }),
+        ),
+      ).rejects.toBe(rollback);
+    };
+
+    it('reads the exact posting as a control', () => inspect({}, true));
+
+    it.each([
+      ['unsettled transaction', { move: false }],
+      ['absent commission', { commission: null }],
+      ['different commission', { commission: { amount_minor: Number(REVENUE - 1n) } }],
+      ['wrong journal type', { journal: { journal_type: 'FUNDS_HELD' } }],
+      ['foreign journal', { journal: { organization_id: stranger } }],
+      ['journal without a transaction', { journal: { transaction_id: null } }],
+      ['missing entries', { legs: () => [] }],
+      ['missing commission credit', { legs: (from) => walletLegs(from).slice(0, 2) }],
+      [
+        'balanced but misallocated credits',
+        {
+          legs: (from) =>
+            walletLegs(from).map((leg) => {
+              if (leg.direction === 'DEBIT') return leg;
+              return {
+                ...leg,
+                amount: leg.organizationId === chargedPayee ? NET - 1n : REVENUE + 1n,
+              };
+            }),
+        },
+      ],
+    ] satisfies [string, Forgery][])('hides a settlement with %s', async (_label, forgery) =>
+      inspect(forgery),
+    );
+
+    it('rejects a journal posted against a different transaction', async () => {
+      await inspect({ journal: { transaction_id: await pending() } });
+    });
+
+    it('rejects a balanced posting to another tenant’s wallet', async () => {
+      const elsewhere = await accountOf(stranger, 'WALLET');
+      await inspect({
+        legs: (from) =>
+          walletLegs(from).map((leg) =>
+            leg.organizationId === chargedPayee
+              ? { ...leg, accountId: elsewhere, organizationId: stranger }
+              : leg,
+          ),
+      });
+    });
+  });
+
   describe('settle() keeps working, in its current write order', () => {
     it.each([
       ['held, charged', true, () => chargedPayee, true, 1_000n],
@@ -413,6 +491,31 @@ describe('the proof of a settlement at its creation (real database, runtime role
       const transactionId = await pending({ holdFunds, to: to(), line });
       const result = await settleForReal(transactionId);
       expect(result.commissionAmountMinor).toBe(commission);
+      for (const organizationId of [payer, to()]) {
+        await expect(
+          asActor({ organizationId }, () =>
+            wiring.settlements.get(organizationId, result.settlementId),
+          ),
+        ).resolves.toMatchObject({
+          id: result.settlementId,
+          journalId: result.journalId,
+          transactionId,
+          organizationId: payer,
+          payerOrganizationId: payer,
+          payeeOrganizationId: to(),
+          currency: 'IRR',
+          grossAmountMinor: GROSS,
+          netAmountMinor: GROSS - commission,
+          commissionAmountMinor: commission,
+          settledAt: result.settledAt,
+          settledBy: 'USR-ITEST',
+        });
+      }
+      await expect(
+        asActor({ organizationId: stranger }, () =>
+          wiring.settlements.get(stranger, result.settlementId),
+        ),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
       expect(await rowsOf(transactionId)).toMatchObject({
         settlements: 1n,
         commissions: 1n,

@@ -4,6 +4,7 @@ import { BUSINESS_LINES, ERROR_CODES, type BusinessLine } from '@rasta/contracts
 import { RastaError, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { withFinancialSpan } from '@rasta/observability';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { PURPOSE_TYPE } from '../ledger/accounts';
 import { LedgerService } from '../ledger/ledger.service';
 import { WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
@@ -47,6 +48,37 @@ import {
   type SettlementBooks,
 } from '../access/access';
 import { OrganizationHierarchy } from '../organization/organization-hierarchy';
+
+const settlementTransactionSelect = {
+  id: true,
+  organizationId: true,
+  counterpartyOrganizationId: true,
+  status: true,
+  settledAt: true,
+  businessLine: true,
+  currency: true,
+  grossAmountMinor: true,
+  netAmountMinor: true,
+  commissionAmountMinor: true,
+  commission: {
+    select: {
+      organizationId: true,
+      transactionId: true,
+      journalId: true,
+      appliedAt: true,
+      currency: true,
+      businessLine: true,
+      grossAmountMinor: true,
+      amountMinor: true,
+      ruleId: true,
+      outcome: true,
+    },
+  },
+} satisfies Prisma.TransactionSelect;
+
+type SettlementTransaction = Prisma.TransactionGetPayload<{
+  select: typeof settlementTransactionSelect;
+}>;
 
 /**
  * Settlement — the one operation this whole service is arranged around
@@ -136,22 +168,69 @@ export class SettlementService {
     transaction: ReplayTransaction,
   ): Promise<SettlementResult & { settledBy: string }> {
     this.assertSettlementEnabled(transaction);
-    const { settlement, commission, organizationId, counterpartyOrganizationId, settledAt } =
-      transaction;
+    const { settlement } = transaction;
     const invalid = () => RastaError.internal('Inconsistent settlement evidence');
     if (
       transaction.id !== transactionId ||
+      !settlement ||
+      settlement.actingOrganizationId !== getOrganizationId()
+    )
+      throw invalid();
+
+    const { commission, counterpartyOrganizationId, settledAt } = this.verifySettlementTransaction(
+      settlement,
+      transaction,
+      invalid,
+    );
+    await this.verifySettlementJournal(settlement, () =>
+      RastaError.internal('Inconsistent settlement journal'),
+    );
+    return {
+      settlementId: settlement.id,
+      transactionId,
+      transactionType: transaction.transactionType,
+      journalId: settlement.journalId,
+      grossAmountMinor: settlement.grossAmountMinor,
+      netAmountMinor: settlement.netAmountMinor,
+      commissionAmountMinor: settlement.commissionAmountMinor,
+      currency: settlement.currency,
+      commissionMatched: commission.outcome === 'RULE_APPLIED',
+      commissionOutcome: commission.outcome,
+      businessLine: transaction.businessLine,
+      payeeOrganizationId: counterpartyOrganizationId,
+      settledAt,
+      settledBy: settlement.settledBy,
+    };
+  }
+
+  /** Both parties can read the original posting. Only a command retry must match its actor. */
+  private verifySettlementTransaction(
+    settlement: SettlementRow,
+    transaction: SettlementTransaction,
+    invalid: () => RastaError,
+  ): {
+    commission: NonNullable<SettlementTransaction['commission']>;
+    counterpartyOrganizationId: string;
+    settledAt: Date;
+  } {
+    const {
+      id: transactionId,
+      commission,
+      organizationId,
+      counterpartyOrganizationId,
+      settledAt,
+    } = transaction;
+    if (
       !['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'].includes(transaction.status) ||
       !counterpartyOrganizationId ||
       !settledAt ||
-      !settlement?.id ||
+      !settlement.id ||
       !settlement.journalId ||
       !settlement.settledBy ||
       settlement.transactionId !== transactionId ||
       settlement.organizationId !== organizationId ||
       settlement.payerOrganizationId !== organizationId ||
       settlement.payeeOrganizationId !== counterpartyOrganizationId ||
-      settlement.actingOrganizationId !== getOrganizationId() ||
       settlement.settledAt?.getTime() !== settledAt.getTime() ||
       settlement.currency !== transaction.currency ||
       settlement.grossAmountMinor !== transaction.grossAmountMinor ||
@@ -180,26 +259,13 @@ export class SettlementService {
     )
       throw invalid();
 
-    await this.verifySettlementJournal(settlement);
-    return {
-      settlementId: settlement.id,
-      transactionId,
-      transactionType: transaction.transactionType,
-      journalId: settlement.journalId,
-      grossAmountMinor: settlement.grossAmountMinor,
-      netAmountMinor: settlement.netAmountMinor,
-      commissionAmountMinor: settlement.commissionAmountMinor,
-      currency: settlement.currency,
-      commissionMatched: commission.outcome === 'RULE_APPLIED',
-      commissionOutcome: commission.outcome,
-      businessLine: transaction.businessLine,
-      payeeOrganizationId: counterpartyOrganizationId,
-      settledAt,
-      settledBy: settlement.settledBy,
-    };
+    return { commission, counterpartyOrganizationId, settledAt };
   }
 
-  private async verifySettlementJournal(settlement: SettlementRow): Promise<void> {
+  private async verifySettlementJournal(
+    settlement: SettlementRow,
+    invalid: () => RastaError,
+  ): Promise<void> {
     const { organizationId, transactionId, payeeOrganizationId, settledAt } = settlement;
     // The caller can be a delegate. Read only the authorised payer's original journal,
     // including the payee and platform legs that a single tenant cannot see alone.
@@ -227,7 +293,14 @@ export class SettlementService {
                 direction: true,
                 amountMinor: true,
                 currency: true,
-                account: { select: { purpose: true, organizationId: true, currency: true } },
+                account: {
+                  select: {
+                    purpose: true,
+                    accountType: true,
+                    organizationId: true,
+                    currency: true,
+                  },
+                },
               },
             },
           },
@@ -243,13 +316,13 @@ export class SettlementService {
       journal.postedBy !== settlement.settledBy ||
       journal.postedAt?.getTime() !== settledAt.getTime()
     )
-      throw RastaError.internal('Inconsistent settlement journal');
+      throw invalid();
 
     const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
     // Mirror transaction_holds and trg_settlement_creation_proven (20261105120000).
     // Even after reversal, only the original journal's release proves an escrow debit.
     const holds = await runUnscoped(
-      'verify the authorised payer’s transaction holds on delegated settlement replay',
+      'verify the authorised payer’s transaction holds for settlement detail or replay',
       () =>
         this.prisma.client.walletHold.findMany({
           where: {
@@ -279,6 +352,7 @@ export class SettlementService {
         (entry) =>
           entry.direction === direction &&
           entry.account?.purpose === purpose &&
+          entry.account.accountType === PURPOSE_TYPE[purpose] &&
           entry.account.organizationId === owner &&
           entry.account.currency === currency &&
           entry.organizationId === owner &&
@@ -299,7 +373,7 @@ export class SettlementService {
           commissionAmountMinor,
         ))
     )
-      throw RastaError.internal('Inconsistent settlement journal');
+      throw invalid();
   }
 
   returnReversal(
@@ -862,7 +936,7 @@ export class SettlementService {
   }
 
   /** Apply the linked transaction's visibility before reading amounts or resolving cursors. */
-  private transactionScope(): Prisma.SettlementWhereInput {
+  private transactionScope(): { transaction: Prisma.TransactionWhereInput } {
     return {
       transaction: transactionHistoryScope(
         visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE),
@@ -871,6 +945,8 @@ export class SettlementService {
   }
 
   async get(organizationId: string, id: string): Promise<SettlementRow> {
+    const scope = this.transactionScope();
+    const absent = () => RastaError.notFound('Settlement', id);
     const row = await runUnscoped(
       'settlement detail is limited to the caller as payer or payee within the deployment profile',
       async () =>
@@ -878,12 +954,35 @@ export class SettlementService {
           where: {
             id,
             OR: [{ organizationId }, { payeeOrganizationId: organizationId }],
-            ...this.transactionScope(),
+            ...scope,
           },
         }),
     );
-    // Absent, hidden and foreign settlements have the same response (docs/09).
-    if (!row) throw RastaError.notFound('Settlement', id);
+    // Absent, hidden, foreign and unsubstantiated settlements have the same response (docs/09).
+    if (
+      !row ||
+      row.id !== id ||
+      row.organizationId !== row.payerOrganizationId ||
+      (row.organizationId !== organizationId && row.payeeOrganizationId !== organizationId)
+    )
+      throw absent();
+
+    const transaction = await runUnscoped(
+      'verify the exact transaction and commission of the authorised settlement for either party',
+      () =>
+        this.prisma.client.transaction.findFirst({
+          where: {
+            ...scope.transaction,
+            id: row.transactionId,
+            organizationId: row.organizationId,
+            counterpartyOrganizationId: row.payeeOrganizationId,
+          },
+          select: settlementTransactionSelect,
+        }),
+    );
+    if (!transaction) throw absent();
+    this.verifySettlementTransaction(row, transaction, absent);
+    await this.verifySettlementJournal(row, absent);
     return row;
   }
 
