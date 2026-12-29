@@ -1,6 +1,6 @@
 import { expectNotDisclosed } from '@rasta/testing';
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { axe } from 'jest-axe';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { axe as runAxe } from 'jest-axe';
 import { compile } from 'tailwindcss';
 
 import { formatMoney } from '@/lib/format';
@@ -75,6 +75,11 @@ const page = (items: ReturnRequest[]): ReadResult<ReturnPage> => ({
 });
 const UNAVAILABLE = { kind: 'UNAVAILABLE', status: 503, correlationId: 'COR-1' } as const;
 
+// Next links update their visibility while the accessibility scan is running.
+function axe(container: HTMLElement): ReturnType<typeof runAxe> {
+  return act(() => runAxe(container));
+}
+
 beforeEach(() => window.sessionStorage.clear());
 
 describe('the list', () => {
@@ -140,7 +145,12 @@ describe('buyer refund follow-up on the current page', () => {
     belowReceivedValue: true,
     settlementHref: `/settlements/STL_test?returnId=${resolved(1).id}&lookup=test#return-refund`,
   } as const;
-  const pending = { status: 'PENDING' } as const;
+  function pendingFor(id: string): Extract<ListRefund, { status: 'PENDING' }> {
+    return {
+      status: 'PENDING',
+      settlementHref: `/settlements/STL_test?returnId=${id}&lookup=test#return-refund`,
+    };
+  }
   const recheckName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
   const recheckPageName = 'بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه';
   const nextCursor = resolved(9).id;
@@ -155,7 +165,12 @@ describe('buyer refund follow-up on the current page', () => {
 
   it('isolates 150 of 200 IRR from full credit and follow-up cases on the same page', async () => {
     const items = [resolved(1), resolved(2), resolved(3), resolved(4), REQUESTED];
-    const unverified = { status: 'UNVERIFIED', belowReceivedValue: true } as const;
+    const pending = pendingFor(items[2].id);
+    const unverified = {
+      status: 'UNVERIFIED',
+      belowReceivedValue: true,
+      settlementHref: pending.settlementHref,
+    } as const;
     const refunds = new Map<string, ListRefund>([
       [items[0].id, below],
       [items[1].id, applied],
@@ -173,16 +188,16 @@ describe('buyer refund follow-up on the current page', () => {
     const rows = screen.getAllByRole('listitem');
     expect(all).toBeChecked();
     expect(rows[1]).toHaveTextContent(formatMoney('200'));
-    expect(screen.getByRole('link', { name: 'بررسی بازپرداخت در تسویه' })).toHaveAttribute(
-      'href',
-      below.settlementHref,
-    );
+    const review = { name: 'بررسی بازپرداخت در تسویه' };
+    expect(within(rows[0]).getByRole('link', review)).toHaveAttribute('href', below.settlementHref);
     fireEvent.click(filter);
     expect(screen.getAllByRole('listitem')).toEqual([rows[0]]);
     expect(rows[0]).toHaveTextContent(formatMoney('150'));
     expect(rows[0]).not.toHaveTextContent(/بدهی|طلب|مانده/);
     fireEvent.click(followUp);
     expect(screen.getAllByRole('listitem')).toEqual([rows[2], rows[3]]);
+    expect(screen.getByRole('link', review)).toHaveAttribute('href', pending.settlementHref);
+    expect(within(rows[3]).queryByRole('link', review)).toBeNull();
     fireEvent.click(all);
     expect(screen.getAllByRole('listitem')).toEqual(rows);
     expect(await axe(container)).toHaveNoViolations();
@@ -260,7 +275,7 @@ describe('buyer refund follow-up on the current page', () => {
     ];
     const unverified = { status: 'UNVERIFIED', grossMinor: '123456789' } as const;
     const refunds = new Map<string, ListRefund>([
-      [resolved(1).id, pending],
+      [resolved(1).id, pendingFor(resolved(1).id)],
       [resolved(2).id, applied],
       [REQUESTED.id, unverified],
       [resolved(3).id, { status: 'REJECTED' }],
@@ -367,7 +382,7 @@ describe('buyer refund follow-up on the current page', () => {
       const rows = [resolved(1), resolved(2), resolved(3)];
       const refunds = new Map<string, ListRefund>([
         [rows[0].id, below],
-        [rows[1].id, pending],
+        [rows[1].id, pendingFor(rows[1].id)],
         [rows[2].id, { status: 'UNVERIFIED' }],
       ]);
       const { container } = render(
