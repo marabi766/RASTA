@@ -50,6 +50,7 @@ import {
   type PersonalPurchaseHistory,
   personalPurchaseHistoryRequest,
   type PersonalPurchaseOutcome,
+  type PersonalPurchaseOutcomeItem,
   type PersonalPurchaseOutcomePage,
   type PersonalPurchaseStatement,
   purchaseBreakdownRequest,
@@ -380,6 +381,9 @@ const purchaseOutcomeVariants = [
     },
   })),
 ];
+const nullablePurchaseOutcome = {
+  oneOf: [...purchaseOutcomeVariants, { type: 'object', nullable: true, enum: [null] }],
+};
 const purchaseLookupsRequest = z.strictObject({ orderIds: purchaseLookupIdsSchema });
 const purchaseLookupBatchRequest = z.union([
   purchaseLookupsRequest,
@@ -464,7 +468,10 @@ const purchaseReceiptFields = {
   },
 };
 
-function purchaseBatchResponse(statement: ApiResponseSchemaHost['schema']): ApiResponseOptions {
+function purchaseBatchResponse(
+  field: 'statement' | 'outcome',
+  value: ApiResponseSchemaHost['schema'],
+): ApiResponseOptions {
   return {
     schema: {
       type: 'object',
@@ -479,10 +486,10 @@ function purchaseBatchResponse(statement: ApiResponseSchemaHost['schema']): ApiR
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['orderId', 'statement'],
+            required: ['orderId', field],
             properties: {
               orderId: purchaseStatementBody.properties.orderId,
-              statement,
+              [field]: value,
             },
           },
         },
@@ -1434,9 +1441,7 @@ export class RewardController {
       required: ['source', 'outcome'],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        outcome: {
-          oneOf: [...purchaseOutcomeVariants, { type: 'object', nullable: true, enum: [null] }],
-        },
+        outcome: nullablePurchaseOutcome,
       },
     },
   })
@@ -1445,6 +1450,29 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; outcome: PersonalPurchaseOutcome | null } {
     return { source: 'FIXTURE', outcome: this.rewards.myPurchaseOutcome(body.orderId) };
+  }
+
+  @Post('me/purchase/outcomes/batch')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s purchase reward outcomes for a batch of orders',
+    description:
+      'Read only. Requires parts, rewards and a fixture. Returns one outcome per requested order in input order from one checkpoint. Missing, foreign and unconfirmed orders return null. Point totals include confirmed offsets and confer no spendable credit.',
+  })
+  @ApiBody({ schema: purchaseBatchBody })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse(purchaseBatchResponse('outcome', nullablePurchaseOutcome))
+  myPurchaseOutcomes(
+    @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalPurchaseOutcomeItem[] } {
+    return { source: 'FIXTURE', items: this.rewards.myPurchaseOutcomes(body.orderIds) };
   }
 
   @Post('me/purchase/outcomes')
@@ -1646,7 +1674,7 @@ export class RewardController {
     description: 'Invalid, duplicate or out-of-range order list, unexpected fields or query.',
   })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
-  @ApiOkResponse(purchaseBatchResponse({ ...purchasePointSchema, nullable: true }))
+  @ApiOkResponse(purchaseBatchResponse('statement', { ...purchasePointSchema, nullable: true }))
   myPurchaseStatements(
     @Body(zodPipe(purchaseLookupsRequest)) body: z.infer<typeof purchaseLookupsRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
@@ -1718,7 +1746,7 @@ export class RewardController {
     description: 'Expected distinct order IDs, an optional boolean includeLineRefs and no query.',
   })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
-  @ApiOkResponse(purchaseBatchResponse(purchaseBreakdownSchema))
+  @ApiOkResponse(purchaseBatchResponse('statement', purchaseBreakdownSchema))
   myPurchaseBreakdowns(
     @Body(zodPipe(purchaseBreakdownsRequest)) body: z.infer<typeof purchaseBreakdownsRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
