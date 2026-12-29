@@ -96,6 +96,17 @@ function submission(session = member()): FormData {
   return form;
 }
 
+function formFor(handle: string, session = member()): FormData {
+  const form = submission(session);
+  form.delete('orderId');
+  form.set('receiptHandle', handle);
+  return form;
+}
+
+function respond(value: Record<string, unknown>): void {
+  gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...value }));
+}
+
 function evaluationForm(handles: string[], session = member()): FormData {
   const form = submission(session);
   form.delete('orderId');
@@ -689,17 +700,6 @@ describe('personal purchase compensation receipts', () => {
     ])
       expect(result.receiptHandle).not.toContain(value);
     return result.receiptHandle;
-  }
-
-  function formFor(handle: string, session = member()): FormData {
-    const form = submission(session);
-    form.delete('orderId');
-    form.set('receiptHandle', handle);
-    return form;
-  }
-
-  function respond(value: Record<string, unknown>): void {
-    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', ...value }));
   }
 
   describe('receipts for the current purchase review', () => {
@@ -1793,6 +1793,272 @@ describe('personal posted purchase refunds', () => {
       expect(init?.method ?? 'GET').toBe('GET');
       expect(init?.body).toBeUndefined();
     }
+  });
+
+  describe('single receipt from the verified posted grants', () => {
+    const applied = { status: 'APPLIED', hasPendingCase: false };
+    const rewards = detail.grants.map((row) => ({ ...row, sourceReference: orderId }));
+    const history = {
+      balance: { ...owner, totalPoints: 0 },
+      purchaseSummary: { ...owner, triggerEvent: 'ORDER_COMPLETED' },
+      rewards,
+    };
+    const historyPath =
+      'http://gateway.test:3000/v1/rewards/me?limit=100&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-04-04&grantedThrough=2026-04-04';
+    const settled = { originalPoints: '16', compensationPoints: '-16', netPoints: '0' };
+    const lines = [firstLine, { ...secondLine, compensationPoints: '-11', netPoints: '0' }];
+    const statement = { ...settled, lines };
+    const evidence = { ...settled, receiptRef: 'c'.repeat(64), status: 'COMPENSATED' };
+    const receipt = { ...evidence, lines: [...lines].reverse() };
+    const outcome = { ...evidence, eligible: true, grantCount: 2 };
+    const otherRef = 'd'.repeat(64);
+
+    beforeEach(() => {
+      process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
+    });
+
+    async function openReceipt(): Promise<string> {
+      const posted = grants.map((row) => ({ ...row, compensationPoints: -row.points }));
+      gateway.mockResolvedValueOnce(
+        Response.json({
+          ...owner,
+          items: [{ grantId, reversal: applied, grants: posted }],
+        }),
+      );
+      const page = await submitPostedRefund(refundForm(start()));
+      if (page.kind !== 'page' || !page.items[0]) throw new Error('Expected posted purchase');
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...detail, totalPoints: 0, reversal: applied }),
+      );
+      const result = await submitPostedRefund(refundForm(page.items[0].lookupRef));
+      expect(result).toStrictEqual({
+        kind: 'detail',
+        reversal: applied,
+        grants: grants.map(({ points }) => ({ points, grantedAt })),
+        receiptHandle: expect.any(String),
+      });
+      if (result.kind !== 'detail' || !result.receiptHandle) throw new Error('Expected selection');
+      const payload = Buffer.from(result.receiptHandle.split('.')[0] ?? '', 'base64url');
+      expect(JSON.parse(payload.toString('utf8'))).toEqual({
+        sealed: expect.any(String),
+        exp: expect.any(Number),
+      });
+      expect(gateway).toHaveBeenCalledTimes(2);
+      return result.receiptHandle;
+    }
+
+    it('matches exact grants and lines, verifies the outcome and pins the same receipt for rechecking', async () => {
+      const handle = await openReceipt();
+      const unrelated = rewards.map((row, index) => ({
+        ...row,
+        id: 'RWD_' + String(index + 1).repeat(26),
+        sourceReference: 'ORD_' + '2'.repeat(26),
+      }));
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...history, rewards: [...unrelated, ...rewards.slice().reverse()] }),
+      );
+      [{ statement }, { receipt }, { outcome }].forEach(respond);
+      const result = await submitPurchaseReceipt(formFor(handle));
+      expect(result).toStrictEqual({
+        kind: 'confirmed',
+        receiptRef: evidence.receiptRef,
+        recheckRef: expect.any(String),
+      });
+      if (result.kind !== 'confirmed') throw new Error('Expected a verified receipt');
+      expect(
+        gateway.mock.calls
+          .slice(2)
+          .map(([url, init]) => [
+            String(url),
+            init?.method ?? 'GET',
+            init?.body && JSON.parse(String(init.body)),
+          ]),
+      ).toEqual([
+        [historyPath, 'GET', undefined],
+        [endpoint + '/breakdown', 'POST', { orderId, includeLineRefs: true }],
+        [endpoint + '/compensation-receipt', 'POST', { orderId }],
+        [endpoint + '/outcome', 'POST', { orderId }],
+      ]);
+      for (const [, init] of gateway.mock.calls) {
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+        expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+        expect(init?.cache).toBe('no-store');
+      }
+      respond({ receipt: { ...receipt, receiptRef: otherRef } });
+      await expect(submitPurchaseReceipt(formFor(result.recheckRef))).resolves.toEqual({
+        kind: 'unavailable',
+      });
+      expect(gateway).toHaveBeenCalledTimes(7);
+    });
+
+    it('rejects foreign, missing, duplicated, split or changed grant evidence before requesting an order', async () => {
+      const handle = await openReceipt();
+      const [anchor, sibling] = rewards;
+      const otherId = 'RWD_' + '3'.repeat(26);
+      for (const data of [
+        { ...history, balance: { ...history.balance, organizationId: 'ORG-B' } },
+        { ...history, balance: { ...history.balance, totalPoints: 2_147_483_648 } },
+        { ...history, balance: null },
+        { ...history, purchaseSummary: { ...history.purchaseSummary, userId: 'USR-B' } },
+        { ...history, purchaseSummary: undefined },
+        { ...history, rewards: [{ ...anchor, sourceReference: 'wrong' }, sibling] },
+        { ...history, rewards: [anchor, { ...sibling, userId: 'USR-B' }] },
+        { ...history, rewards: [{ ...anchor, organizationId: 'ORG-B' }, sibling] },
+        { ...history, rewards: [anchor, sibling, sibling] },
+        { ...history, rewards: [{ ...anchor, id: otherId }, sibling] },
+        { ...history, rewards: [anchor, { ...sibling, id: otherId }] },
+        { ...history, rewards: [anchor, { ...sibling, sourceReference: 'ORD_' + '2'.repeat(26) }] },
+        {
+          ...history,
+          rewards: [
+            { ...anchor, points: 11 },
+            { ...sibling, points: 5 },
+          ],
+        },
+        { ...history, rewards: [{ ...anchor, grantedAt: '2026-04-01T10:00:00.000Z' }, sibling] },
+        { ...history, nextCursor: grantId },
+      ]) {
+        gateway.mockResolvedValueOnce(Response.json(data));
+        await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({
+          kind: 'unavailable',
+        });
+      }
+      for (const [url] of gateway.mock.calls.slice(2)) expect(String(url)).toBe(historyPath);
+    });
+
+    it('never infers compensation from applied status, zero totals or equal amounts alone', async () => {
+      const handle = await openReceipt();
+      const changed = { ...firstLine, lineRef: otherRef };
+      for (const [responses, kind] of [
+        [[{ statement: breakdown }], 'missing'],
+        [[{ statement: { ...totals, lines: [firstLine] } }], 'unavailable'],
+        [[{ statement }, { receipt: null }], 'missing'],
+        [[{ statement }, { receipt: { ...receipt, lines: [changed, lines[1]] } }], 'unavailable'],
+        [
+          [
+            { statement },
+            {
+              receipt: {
+                ...receipt,
+                lines: [firstLine, { ...lines[1], lineRef: firstLine.lineRef }],
+              },
+            },
+          ],
+          'unavailable',
+        ],
+        [
+          [{ statement }, { receipt }, { outcome: { ...outcome, receiptRef: otherRef } }],
+          'unavailable',
+        ],
+      ] as const) {
+        gateway.mockResolvedValueOnce(Response.json(history));
+        responses.forEach(respond);
+        await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind });
+      }
+    });
+
+    it('rejects a foreign session, lost role, disabled fixture or unbound form before any receipt reads', async () => {
+      const handle = await openReceipt();
+      for (const session of [member('ORG-B'), { ...member(), issuedAt: member().issuedAt + 1 }]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        await expect(submitPurchaseReceipt(formFor(handle, session))).resolves.toEqual({
+          kind: 'invalid',
+        });
+      }
+      const auditor = member('ORG-A', ['AUDITOR']);
+      jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+      await expect(submitPurchaseReceipt(formFor(handle, auditor))).resolves.toEqual({
+        kind: 'forbidden',
+      });
+      for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+        const form = formFor(handle);
+        form.set(field, 'forged');
+        await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      const duplicate = formFor(handle);
+      duplicate.append('receiptHandle', handle);
+      const injected = formFor(handle);
+      injected.set('orderId', orderId);
+      for (const form of [duplicate, injected, formFor(handle + 'x'), formFor(start())])
+        await expect(submitPurchaseReceipt(form)).resolves.toEqual({ kind: 'invalid' });
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind: 'forbidden' });
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it('distinguishes upstream denial from unavailable evidence and stops at the failed read', async () => {
+      const handle = await openReceipt();
+      for (const [status, kind] of [
+        [403, 'forbidden'],
+        [503, 'unavailable'],
+      ] as const) {
+        for (let step = 0; step < 4; step++) {
+          const before = gateway.mock.calls.length;
+          if (step > 0) gateway.mockResolvedValueOnce(Response.json(history));
+          if (step > 1) respond({ statement });
+          if (step > 2) respond({ receipt });
+          const error = status === 403 ? { code: 'FORBIDDEN', message: orderId } : {};
+          gateway.mockResolvedValueOnce(Response.json(error, { status }));
+          await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({ kind });
+          expect(gateway).toHaveBeenCalledTimes(before + step + 1);
+        }
+      }
+    });
+
+    function pageRows(page: number, firstOrder?: string): typeof rewards {
+      const sample = rewards[0];
+      if (!sample) throw new Error('Expected a grant');
+      return Array.from({ length: 100 }, (_, index) => {
+        const suffix = String(page * 100 + index).padStart(26, '0');
+        const sourceReference = index === 0 && firstOrder ? firstOrder : 'ORD_' + suffix;
+        return { ...sample, id: 'RWD_' + suffix, sourceReference };
+      });
+    }
+
+    it('rejects split orders across pages even when the last page alone matches', async () => {
+      const handle = await openReceipt();
+      const rows = pageRows(0, orderId);
+      gateway.mockResolvedValueOnce(
+        Response.json({ ...history, rewards: rows, nextCursor: rows.at(-1)?.id }),
+      );
+      gateway.mockResolvedValueOnce(Response.json(history));
+      await expect(submitPurchaseReceipt(formFor(handle))).resolves.toEqual({
+        kind: 'unavailable',
+      });
+      expect(gateway).toHaveBeenCalledTimes(4);
+    });
+
+    it('bounds large histories and resumes from a private cursor for the original buyer only', async () => {
+      const handle = await openReceipt();
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const rows = pageRows(page);
+        cursor = rows.at(-1)?.id;
+        gateway.mockResolvedValueOnce(
+          Response.json({ ...history, rewards: rows, nextCursor: cursor }),
+        );
+      }
+      const result = await submitPurchaseReceipt(formFor(handle));
+      expect(result).toEqual({ kind: 'more', recheckRef: expect.any(String) });
+      if (result.kind !== 'more') throw new Error('Expected a scoped continuation');
+      expect(result.recheckRef).not.toContain(cursor);
+      const foreign = member('ORG-B');
+      jest.mocked(currentSession).mockResolvedValueOnce(foreign);
+      await expect(submitPurchaseReceipt(formFor(result.recheckRef, foreign))).resolves.toEqual({
+        kind: 'invalid',
+      });
+      expect(gateway).toHaveBeenCalledTimes(12);
+      gateway.mockResolvedValueOnce(Response.json(history));
+      [{ statement }, { receipt }, { outcome }].forEach(respond);
+      await expect(submitPurchaseReceipt(formFor(result.recheckRef))).resolves.toEqual({
+        kind: 'confirmed',
+        receiptRef: evidence.receiptRef,
+        recheckRef: expect.any(String),
+      });
+      expect(String(gateway.mock.calls[12]?.[0])).toBe(historyPath + '&cursor=' + cursor);
+    });
   });
 
   it('rejects foreign, duplicated, inflated or unposted rows and invalid continuation evidence', async () => {

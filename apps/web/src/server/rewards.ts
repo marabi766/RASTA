@@ -1757,15 +1757,24 @@ const receiptPosition = z.strictObject({
   cursor: purchaseOrderId,
   orderId: purchaseOrderId.optional(),
 });
+const receiptOrder = z.strictObject({
+  orderId: purchaseOrderId,
+  reversalId: reversalReference.optional(),
+  lineDigest: purchaseEvidenceRef,
+  receiptRef: purchaseEvidenceRef.optional(),
+});
+const postedReceiptSelection = z.strictObject({
+  grantId: grantCursor,
+  snapshot: purchaseSnapshot,
+  grantedFrom: z.iso.date(),
+  grantedThrough: z.iso.date(),
+  after: grantCursor.optional(),
+});
 const purchaseReceiptLinks = refundLinks(
   'reward-personal-purchase-compensation-receipt',
   z.union([
-    z.strictObject({
-      orderId: purchaseOrderId,
-      reversalId: reversalReference.optional(),
-      lineDigest: purchaseEvidenceRef,
-      receiptRef: purchaseEvidenceRef.optional(),
-    }),
+    receiptOrder,
+    postedReceiptSelection,
     receiptPosition.extend({
       reversalId: reversalReference,
       lineDigest: purchaseEvidenceRef,
@@ -2084,7 +2093,7 @@ export type PostedRefundResult =
       items: (PostedSummary & ReturnType<typeof refundPoints> & { lookupRef: string })[];
       nextPage?: string;
     }
-  | (PostedSummary & GrantDetail)
+  | (PostedSummary & GrantDetail & { receiptHandle?: string })
   | RefundFailure;
 
 // Detail confirms the original grants, not their offsets. Never carry cached
@@ -2141,7 +2150,22 @@ export async function readPostedRefund(
   const { target } = position;
   if (target.kind === 'lookup') {
     const result = await readRefundGrants(session, owner, target);
-    return result.kind === 'detail' ? { ...result, reversal: target.reversal } : result;
+    if (result.kind !== 'detail') return result;
+    const detail = { ...result, reversal: target.reversal };
+    if (!purchaseStatementsEnabled(session)) return detail;
+    const days = result.grants.map(({ grantedAt }) => localDateFromIso(grantedAt)).sort();
+    const grantedFrom = days[0];
+    const grantedThrough = days.at(-1);
+    if (!grantedFrom || !grantedThrough) return detail;
+    return {
+      ...detail,
+      receiptHandle: purchaseReceiptLinks.issue(session, owner.userId.value, {
+        grantId: target.grantId,
+        snapshot: target.snapshot,
+        grantedFrom,
+        grantedThrough,
+      }),
+    };
   }
 
   const { after } = target;
@@ -2565,16 +2589,115 @@ async function findReceiptOrder(
   return { cursor, orderId: match };
 }
 
+// Posted refunds identify a grant. Only the buyer's own grant history links
+// it to an order. Dates narrow that search, never establish a match.
+async function resolvePostedReceipt(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
+  selection: z.infer<typeof postedReceiptSelection>,
+): Promise<
+  z.infer<typeof receiptOrder> | HistoryReadFailure | { kind: 'more'; recheckRef: string }
+> {
+  const { grantedFrom, grantedThrough } = selection;
+  const query = new URLSearchParams({
+    limit: String(receiptPageSize),
+    triggerEvent: purchaseTrigger,
+    grantedFrom,
+    grantedThrough,
+  });
+  const history = z.object({
+    balance: z.object({ ...owner, totalPoints: nonnegativeCount.max(maxTotalPoints) }),
+    purchaseSummary: z.object({ ...owner, triggerEvent: z.literal(purchaseTrigger) }),
+    rewards: z.array(
+      grant.extend({
+        ...owner,
+        id: grantCursor,
+        triggerEvent: z.literal(purchaseTrigger),
+        sourceReference: purchaseOrderId,
+      }),
+    ),
+    nextCursor: grantCursor.optional(),
+  });
+  const seen = new Set<string>();
+  const previousOrders = new Set<string>();
+  let cursor = selection.after;
+  if (cursor) seen.add(cursor);
+  let remaining = receiptPagesPerRequest;
+  do {
+    if (cursor) query.set('cursor', cursor);
+    const reply = await readFromGateway(session, '/v1/rewards/me?' + query, history);
+    if (personalReadDenied(reply)) return { kind: 'forbidden' };
+    if (reply.kind !== 'OK') return { kind: 'unavailable' };
+    const { rewards, nextCursor } = reply.data;
+    // Purchase pages count whole orders, with the last order's first grant as cursor.
+    const heads = new Map<string, string>();
+    for (const { id, sourceReference, grantedAt } of rewards) {
+      const day = localDateFromIso(grantedAt);
+      if (
+        previousOrders.has(sourceReference) ||
+        seen.has(id) ||
+        day < grantedFrom ||
+        day > grantedThrough
+      )
+        return { kind: 'unavailable' };
+      seen.add(id);
+      if (!heads.has(sourceReference)) heads.set(sourceReference, id);
+    }
+    if (
+      heads.size > receiptPageSize ||
+      (nextCursor && (heads.size !== receiptPageSize || [...heads.values()].at(-1) !== nextCursor))
+    )
+      return { kind: 'unavailable' };
+    const orderId = rewards.find(({ id }) => id === selection.grantId)?.sourceReference;
+    if (orderId) {
+      const grants = rewards.filter((row) => row.sourceReference === orderId);
+      if (
+        grantSnapshot(grants.map(({ id, points }) => ({ grantId: id, points }))) !==
+        selection.snapshot
+      )
+        return { kind: 'unavailable' };
+      const statement = await lookupPurchaseStatement(session, orderId, 'breakdown');
+      if (statement.kind !== 'found') return statement;
+      if (
+        !statement.lines ||
+        !matchesReviewedGrants(
+          grants.map(({ points }) => points),
+          statement.lines,
+          false,
+        )
+      )
+        return { kind: 'unavailable' };
+      if (statement.totals.netPoints !== '0') return { kind: 'missing' };
+      return { orderId, lineDigest: purchaseLineDigest(statement.lines) };
+    }
+    if (!nextCursor) return { kind: 'unavailable' };
+    for (const id of heads.keys()) previousOrders.add(id);
+    cursor = nextCursor;
+  } while (--remaining > 0);
+  return {
+    kind: 'more',
+    recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
+      ...selection,
+      after: cursor,
+    }),
+  };
+}
+
 export async function readPurchaseReceipt(
   session: WebSession,
   reference: string | { reversalId: string },
 ): Promise<PurchaseReceiptResult> {
   const owner = purchaseStatementOwner(session);
   if (!owner) return { kind: 'forbidden' };
-  const target =
+  const selection =
     typeof reference === 'string'
       ? purchaseReceiptLinks.read(session, owner.userId, reference)?.target
       : undefined;
+  const target =
+    selection && 'grantId' in selection
+      ? await resolvePostedReceipt(session, owner, selection)
+      : selection;
+  if (target && 'kind' in target) return target;
   const reversalId =
     typeof reference === 'string'
       ? target?.reversalId
