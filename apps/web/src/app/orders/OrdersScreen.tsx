@@ -573,6 +573,19 @@ function ReceiptShipments({ complete, items }: OrderShipments): React.JSX.Elemen
   );
 }
 
+const BUYER_PERFORMANCE_SECTION = {
+  id: 'order-supplier-performance',
+  label: 'عملکرد تأمین‌کننده',
+} as const;
+
+// Only the detail route resolves supplier access and evidence for the selected order.
+export function buyerPerformanceSection(order: Order): typeof BUYER_PERFORMANCE_SECTION | null {
+  return order.buyerOrganizationId !== order.supplierOrganizationId &&
+    provincePageEnabled('/suppliers')
+    ? BUYER_PERFORMANCE_SECTION
+    : null;
+}
+
 function OrderRow({
   order,
   query,
@@ -588,6 +601,7 @@ function OrderRow({
   const { role } = queue;
   const detailHref = contextHref(context, `/orders/${encodeURIComponent(order.id)}`, queue);
   const titleId = orderTitleId(order.id);
+  const performance = role === 'BUYER' ? buyerPerformanceSection(order) : null;
   const { offered, shortcuts } = actions;
   const review = ITEM_REVIEWS.find(({ command }) => shortcuts.includes(command));
   const forReceipt = review?.command === 'CONFIRM_RECEIPT';
@@ -602,7 +616,12 @@ function OrderRow({
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <Link id={titleId} href={detailHref} className="font-medium underline">
+        <Link
+          id={titleId}
+          href={detailHref}
+          prefetch={performance ? false : undefined}
+          className="font-medium underline"
+        >
           سفارش <Identifier>{order.id}</Identifier>
         </Link>
         <StatusBadge status={order.status} label={orderStatusLabel(order.status)} />
@@ -625,7 +644,7 @@ function OrderRow({
           {canDispute ? ' اگر سفارش نرسیده یا مغایرتی دارد، اختلاف ثبت کنید.' : null}
         </p>
       ) : null}
-      {links.length > 0 ? (
+      {links.length > 0 || performance ? (
         // Full navigation lets the detail route recheck actions and disclosure before rendering a form.
         <div className="mt-3 flex flex-wrap gap-2">
           {links.map((command) => (
@@ -638,6 +657,16 @@ function OrderRow({
               {COMMAND_LABELS[command]}
             </ButtonLink>
           ))}
+          {performance && (
+            <ButtonLink
+              tone="quiet"
+              href={`${detailHref}#${performance.id}`}
+              aria-describedby={titleId}
+              referrerPolicy="no-referrer"
+            >
+              {performance.label}
+            </ButtonLink>
+          )}
         </div>
       ) : null}
       {others.length > 0 ? (

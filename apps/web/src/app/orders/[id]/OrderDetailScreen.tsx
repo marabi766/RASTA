@@ -48,7 +48,7 @@ import {
   type ReadResult,
 } from '@/server/orders';
 
-import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
+import { OrderAmountNotice, buyerPerformanceSection, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
 import { OrderReference } from './OrderReference';
 import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
@@ -560,6 +560,7 @@ export function OrderDetailScreen({
   }
 
   const order = result.data;
+  const performance = isBuyer ? buyerPerformanceSection(order) : null;
   // Finance shortcuts must target only forms offered by the order workflow.
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
@@ -635,9 +636,20 @@ export function OrderDetailScreen({
             )}
           </p>
         )}
-        {isBuyer && supplierPerformance !== undefined && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-            {supplierPerformance.kind === 'MATCHED' && (
+        {performance && (
+          <section
+            id={performance.id}
+            aria-label={performance.label}
+            tabIndex={-1}
+            dir="rtl"
+            className="mt-3 flex flex-wrap items-center gap-2 text-sm"
+          >
+            {supplierPerformance === undefined && (
+              <p className="text-content-muted">
+                اطلاعات عملکرد تأمین‌کننده برای این سفارش در دسترس نیست.
+              </p>
+            )}
+            {supplierPerformance?.kind === 'MATCHED' && (
               <>
                 <p className="min-w-0 wrap-anywhere">
                   تأمین‌کنندهٔ سفارش: <IsolatedText>{supplierPerformance.name}</IsolatedText>
@@ -651,10 +663,10 @@ export function OrderDetailScreen({
                 </ButtonLink>
               </>
             )}
-            {supplierPerformance.kind === 'UNMATCHED' && (
+            {supplierPerformance?.kind === 'UNMATCHED' && (
               <p className="text-content-muted">پیوند بخش عملکرد تأمین‌کننده در دسترس نیست.</p>
             )}
-            {supplierPerformance.kind === 'UNAVAILABLE' && (
+            {supplierPerformance?.kind === 'UNAVAILABLE' && (
               <>
                 <p className="text-content-muted">دریافت اطلاعات تأمین‌کنندهٔ سفارش ممکن نشد.</p>
                 {supplierPerformance.retryHref && (
@@ -668,7 +680,7 @@ export function OrderDetailScreen({
                 )}
               </>
             )}
-          </div>
+          </section>
         )}
         {branch ? (
           <Alert tone="warning" className="mt-3">

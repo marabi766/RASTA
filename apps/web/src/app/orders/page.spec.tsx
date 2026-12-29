@@ -977,6 +977,7 @@ describe('supplier performance from order details', () => {
     ],
   } satisfies SupplierPerformance;
   const gateway = jest.mocked(callGateway);
+  const performanceName = { name: 'عملکرد تأمین‌کننده' };
   const linkName = { name: 'بخش عملکرد تأمین‌کننده' };
   const ownLinkName = { name: /مشاهدهٔ عملکرد تأمین‌کننده/ };
   const ownUnavailable = 'گزارش عملکرد تأمین‌کننده در دسترس نیست.';
@@ -986,6 +987,7 @@ describe('supplier performance from order details', () => {
   const lookupFailure = 'دریافت اطلاعات تأمین‌کنندهٔ سفارش ممکن نشد.';
   const retryName = { name: 'تلاش دوباره برای دریافت اطلاعات تأمین‌کننده' };
   const queue = { role: 'BUYER', status: 'CONFIRMED', cursor: 'ORD_PREV' };
+  const queueRead = `role=BUYER&limit=${ORDERS_PER_PAGE}&status=CONFIRMED&cursor=ORD_PREV`;
   const directory = '/v1/suppliers?limit=200&organizationId=ORG-SELLER';
   const supplierPath = `/v1/suppliers/${seller.id}`;
   const performancePath = `${supplierPath}/performance`;
@@ -1132,8 +1134,102 @@ describe('supplier performance from order details', () => {
     return new URL(href(screen.getByRole('link', ownLinkName)), 'http://portal.test');
   }
 
+  it('opens the selected buyer row’s seller evidence and returns to the same filtered page', async () => {
+    const position = { ...queue, cursor: 'BUYER.CONFIRMED.ORD_EARLIER.ORD_PREV' };
+    const list = pageHref(buyer, '/orders', position);
+    const rows = [
+      { ...order, id: 'ORD_OTHER', supplierOrganizationId: foreign.organizationId },
+      order,
+    ];
+    await visit(list, queueRead, rows, null, buyer);
+    const shortcuts = screen.getAllByRole('link', performanceName);
+    expect(shortcuts).toHaveLength(rows.length);
+    rows.forEach(({ id }, index) => {
+      const detail = pageHref(buyer, `/orders/${id}`, position);
+      expect(shortcuts[index]).toHaveAttribute('href', `${detail}#order-supplier-performance`);
+      expect(shortcuts[index]).toHaveAccessibleDescription(`سفارش ${id}`);
+      expect(shortcuts[index]).toHaveAttribute('referrerpolicy', 'no-referrer');
+    });
+    expect(supplierReads()).toEqual([]);
+    expect(document.querySelector('a[href^="/suppliers"], a[href*="#command-"]')).toBeNull();
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+
+    const shortcut = href(shortcuts[1]);
+    const target = new URL(shortcut, 'http://portal.test');
+    cleanup();
+    await openOrder([foreign, seller], buyer, order, target);
+    const section = screen.getByRole('region', performanceName);
+    expect(section).toBe(document.getElementById(target.hash.slice(1)));
+    expect(section).toHaveAttribute('tabindex', '-1');
+    expect(section).toHaveTextContent(seller.displayName);
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+    expect(supplierReads().map(({ path }) => path)).toEqual([directory]);
+    const evidence = new URL(href(within(section).getByRole('link', linkName)), target);
+    expect(evidence.pathname).toBe(`/suppliers/${seller.id}`);
+    expect(evidence.hash).toBe('#supplier-performance');
+    expect(screen.queryByRole('link', ownLinkName)).toBeNull();
+    expect(backToQueue()).toBe(list);
+    await visit(backToQueue(), queueRead, rows, null, buyer);
+    expect(href(screen.getAllByRole('link', performanceName)[1])).toBe(shortcut);
+    expect(supplierReads()).toEqual([]);
+  });
+
+  it.each([
+    ['no match', buyer, [foreign], unavailable],
+    ['a failed lookup', buyer, new GatewayRequestError(503, 'directory-down'), lookupFailure],
+    [
+      'no supplier scope',
+      scopedBuyer,
+      [seller],
+      'اطلاعات عملکرد تأمین‌کننده برای این سفارش در دسترس نیست.',
+    ],
+  ] as const)('lands on a read-only status for %s', async (_case, viewer, result, message) => {
+    const list = pageHref(viewer, '/orders', queue);
+    await visit(list, queueRead, [order], null, viewer);
+    const target = new URL(href(screen.getByRole('link', performanceName)), 'http://portal.test');
+    cleanup();
+    await openOrder(result, viewer, order, target);
+    const section = screen.getByRole('region', performanceName);
+    expect(section).toBe(document.getElementById(target.hash.slice(1)));
+    expect(within(section).getByText(message)).toBeVisible();
+    expect(supplierReads().map(({ path }) => path)).toEqual(viewer === buyer ? [directory] : []);
+    expect(document.querySelector('a[href^="/suppliers"], [id^="command-"]')).toBeNull();
+    expect(document.body).not.toHaveTextContent(foreign.displayName);
+    expect(document.body).not.toHaveTextContent(seller.displayName);
+    expect(backToQueue()).toBe(list);
+  });
+
+  it('omits the buyer shortcut for sales and dual-party orders', async () => {
+    const sales = pageHref(owner, '/orders', { role: 'SUPPLIER' });
+    await visit(sales, `role=SUPPLIER&limit=${ORDERS_PER_PAGE}`, [order], null, owner);
+    expect(screen.getByText(order.id)).toBeVisible();
+    expect(screen.queryByRole('link', performanceName)).toBeNull();
+    const dual = { ...order, supplierOrganizationId: order.buyerOrganizationId };
+    const purchases = pageHref(buyer, '/orders', { role: 'BUYER' });
+    await visit(purchases, `role=BUYER&limit=${ORDERS_PER_PAGE}`, [dual], null, buyer);
+    expect(screen.getByText(dual.id)).toBeVisible();
+    expect(screen.queryByRole('link', performanceName)).toBeNull();
+  });
+
+  it('omits the buyer shortcut and its destination when suppliers are disabled', async () => {
+    await jest.mocked(provincePageEnabled).withImplementation(
+      (path) => path !== '/suppliers',
+      async () => {
+        await visit(pageHref(buyer, '/orders', queue), queueRead, [order], null, buyer);
+        expect(screen.getByText(order.id)).toBeVisible();
+        expect(screen.queryByRole('link', performanceName)).toBeNull();
+        cleanup();
+        await openOrder([seller]);
+        expect(screen.queryByRole('region', performanceName)).toBeNull();
+        expect(supplierReads()).toEqual([]);
+      },
+    );
+  });
+
   it('opens only the exact seller’s measured standing despite conflicting role and supplier hints', async () => {
     const target = await ownTarget();
+    expect(screen.queryByRole('region', performanceName)).toBeNull();
     const link = screen.getByRole('link', ownLinkName);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
