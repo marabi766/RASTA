@@ -33,6 +33,7 @@ import {
   orderSettlementFailed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
+import { returnRejection } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { returnInspected } from '../../test/return-inspected';
@@ -167,6 +168,7 @@ const orderNotifications = [
   },
   ...orderDisputes,
   ...disputeResolutions,
+  returnRejection,
   { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
   { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
@@ -706,6 +708,7 @@ describe('notification dedupe window', () => {
 
   const supplierReturns = [
     'RETURN_REQUESTED',
+    'RETURN_REJECTED',
     'RETURN_IN_TRANSIT',
     'RETURN_RECEIVED',
     'RETURN_INSPECTED',
@@ -713,6 +716,7 @@ describe('notification dedupe window', () => {
   ] as const;
   const returnRuleKeys = {
     RETURN_REQUESTED: 'return.requested',
+    RETURN_REJECTED: returnRejection.ruleKey,
     RETURN_CANCELLED: 'return.cancelled',
     RETURN_IN_TRANSIT: 'return.in-transit',
     RETURN_RECEIVED: 'return.received',
@@ -938,6 +942,7 @@ describe('notification dedupe window', () => {
     supplier: string,
   ): EventEnvelope {
     if (name === 'RETURN_REQUESTED') return returnReceipts(buyer, supplier, 'REQUESTED').requested;
+    if (name === 'RETURN_REJECTED') return returnRejection.makeEvent(buyer, supplier);
     if (name === 'RETURN_CANCELLED') return returnReceipts(buyer, supplier, 'AUTHORIZED').cancelled;
     if (name === 'RETURN_IN_TRANSIT') return returnInTransit(buyer, supplier);
     if (name === 'RETURN_RECEIVED') return returnReceived(buyer, supplier);
@@ -1519,7 +1524,8 @@ function dispatchFixtures() {
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const inbox = jest.fn(table('inAppNotification').createMany);
     const deliveries = jest.fn(table('notificationDelivery').createMany);
-    const findPreferences = jest.fn(async () => preferences);
+    type PreferenceQuery = { where: { organizationId: string; userId: { in: string[] } } };
+    const findPreferences = jest.fn(async (_query: PreferenceQuery) => preferences);
     const tx = {
       notificationIntent: { updateMany },
       notificationPreference: { findMany: findPreferences },
@@ -2205,6 +2211,7 @@ describe('notification dispatch transaction', () => {
   });
 
   it.each([
+    { makeEvent: returnRejection.makeEvent, buyerRule: returnRejection.ruleKey },
     { makeEvent: returnReceived, buyerRule: 'return.received' },
     { makeEvent: returnInspected, buyerRule: 'return.inspected' },
     { makeEvent: returnResolved, buyerRule: 'return.resolved' },
@@ -2223,17 +2230,33 @@ describe('notification dispatch transaction', () => {
       h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
       h.recipients[2]!.role = 'SUPPLIER';
       h.recipients.push(
+        { userId: 'seller', role: 'SUPPLIER', email: null },
+        { userId: 'foreign-consent', role: 'SUPPLIER', email: null },
         { userId: 'mixed', role: 'SUPPLIER', email: null },
         { userId: 'mixed', role: 'AUDITOR', email: null },
       );
-      const consent = { scope: 'RULE', channel: 'IN_APP', enabled: true };
       const ruleKey = buyerRule + '-supplier';
-      h.preferences.length = 0;
-      h.preferences.push(
+      const consent = {
+        organizationId,
+        scope: 'RULE',
+        scopeKey: ruleKey,
+        channel: 'IN_APP',
+        enabled: true,
+      };
+      const saved = [
         { ...consent, userId: 'one', scope: 'GLOBAL', scopeKey: null },
-        { ...consent, userId: 'two', scopeKey: ruleKey },
+        { ...consent, userId: 'two' },
         { ...consent, userId: 'three', scopeKey: buyerRule },
-        { ...consent, userId: 'mixed', scopeKey: ruleKey },
+        { ...consent, userId: 'seller' },
+        { ...consent, userId: 'foreign-consent', organizationId: 'ORG-FOREIGN' },
+        { ...consent, userId: 'former-member' },
+        { ...consent, userId: 'mixed' },
+      ];
+      h.findPreferences.mockImplementation(async ({ where }) =>
+        saved.filter(
+          (row) =>
+            row.organizationId === where.organizationId && where.userId.in.includes(row.userId),
+        ),
       );
       await h.run();
       expect(h.resolve).toHaveBeenCalledWith(
@@ -2246,22 +2269,25 @@ describe('notification dispatch transaction', () => {
       );
       expect(h.findPreferences).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { organizationId, userId: { in: ['one', 'two', 'three'] } },
+          where: {
+            organizationId,
+            userId: { in: ['one', 'two', 'three', 'seller', 'foreign-consent'] },
+          },
         }),
       );
       expect(h.inbox).toHaveBeenCalledTimes(1);
       expect(h.inbox).toHaveBeenCalledWith({
-        data: [
+        data: ['two', 'seller'].map((userId) =>
           expect.objectContaining({
             organizationId,
-            userId: 'two',
+            userId,
             ruleKey,
             subjectId: event.aggregateId,
           }),
-        ],
+        ),
       });
       expect(h.commit).toHaveBeenCalledWith(
-        expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+        expect.objectContaining({ inApp: 2, emailQueued: 0, emailDeferred: 0 }),
       );
     },
   );
@@ -2955,6 +2981,7 @@ describe('provincial notification claims', () => {
         'return.requested-supplier',
         'return.authorized',
         'return.rejected',
+        'return.rejected-supplier',
         'return.cancelled',
         'return.cancelled-supplier',
         'return.in-transit',
@@ -3010,6 +3037,7 @@ describe('provincial notification claims', () => {
         'return.requested-supplier',
         'return.authorized',
         'return.rejected',
+        'return.rejected-supplier',
         'return.cancelled',
         'return.cancelled-supplier',
         'return.in-transit',

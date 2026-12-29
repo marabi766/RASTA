@@ -27,7 +27,7 @@ import {
   orderHoldWhileCancelling,
 } from './order-fulfilled';
 import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
-import { returnDecisions } from './return-decisions';
+import { returnAuthorization, returnRejection } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
 import { returnInspected } from './return-inspected';
 import { returnReceipts } from './return-receipts';
@@ -120,6 +120,7 @@ describe('preferences decide who is told', () => {
       makeEvent: (buyer: string, supplier: string) =>
         returnReceipts(buyer, supplier, 'REQUESTED').requested,
     },
+    returnRejection,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
@@ -308,9 +309,13 @@ describe('preferences decide who is told', () => {
     if (isReturn) {
       const privateFacts = [
         String(event.payload.orderId),
-        String(event.payload.requestedBy ?? event.payload.returnShipmentId),
+        String(
+          event.payload.requestedBy ?? event.payload.rejectedBy ?? event.payload.returnShipmentId,
+        ),
         'PRIVATE-PRODUCT',
-        event.eventName === 'RETURN_REQUESTED' ? 'PRIVATE-LINE' : 'PRIVATE-RETURN-LINE',
+        event.eventName === 'RETURN_REQUESTED' || event.eventName === 'RETURN_REJECTED'
+          ? 'PRIVATE-LINE'
+          : 'PRIVATE-RETURN-LINE',
         ...(event.eventName === 'RETURN_INSPECTED'
           ? [String(event.payload.reportDocumentId), String(event.payload.inspectedAt)]
           : []),
@@ -369,7 +374,7 @@ describe('preferences decide who is told', () => {
   const cases = [
     orderHoldWhileCancelling,
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
-    ...returnDecisions,
+    returnAuthorization,
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();

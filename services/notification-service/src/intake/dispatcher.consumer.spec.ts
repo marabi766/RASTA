@@ -28,7 +28,7 @@ import {
   recognitionRuleChanged,
 } from '../../test/reward-granted';
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
-import { returnDecisions } from '../../test/return-decisions';
+import { returnAuthorization, returnDecisions, returnRejection } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
@@ -793,44 +793,66 @@ describe('DispatcherConsumer.handle', () => {
     });
 
     it.each(returnDecisions)(
-      'keeps $scenario private and keys retries by buyer, return and outcome',
+      'keeps $scenario private and keys retries by recipient, return and outcome',
       async ({ makeEvent, ruleKey, title }) => {
         const { consumer, ingest, logger } = setup();
         const decision = makeEvent(buyer, supplier);
         const { payload } = decision;
-        await consumer.handle(decision, marketplace);
-        await consumer.handle(decision, retry);
-        await consumer.handle({ ...decision, eventId: ulid(), streamSeq: 3 }, retry);
-        await consumer.handle(makeEvent(buyer, supplier, payload.orderId), marketplace);
+        await runWithContext(marketplaceContext, async () => {
+          await consumer.handle(decision, marketplace);
+          await consumer.handle(decision, retry);
+          await consumer.handle({ ...decision, eventId: ulid(), streamSeq: 3 }, retry);
+          await consumer.handle(makeEvent(buyer, supplier, payload.orderId), marketplace);
+        });
 
-        const intent = ingest.mock.calls[0]![0];
-        const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-        expect(keys).toHaveLength(4);
-        expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
-        expect(keys[3]).not.toBe(intent.dedupeKey);
-        expect(intent).toMatchObject({
-          organizationId: buyer,
-          ruleKey,
-          subjectType: 'ReturnRequest',
-          subjectId: payload.returnRequestId,
-          sourceTopic: marketplace.topic,
-          classification: 'ROUTINE',
-        });
-        expect(intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
-        const rule = ruleForKey(ruleKey)!;
-        expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
-        expect(emailTemplateForRule(ruleKey)).toBeUndefined();
-        const notice = renderInApp(rule.template, intent.contextData);
-        expect(notice).toEqual({
-          title,
-          body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
-          actionPath: '/returns/' + payload.returnRequestId,
-        });
-        expectNotDisclosed(
-          [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
-          [supplier, payload.orderId, 'PRIVATE-ACTOR', 'PRIVATE-LINE', 'PRIVATE-PRODUCT'],
-          { input: payload },
+        const intents = ingest.mock.calls.map(([entry]) => entry);
+        const recipients = ruleKey === returnRejection.ruleKey ? [buyer, supplier] : [buyer];
+        expect(intents.map((entry) => entry.organizationId)).toEqual(
+          Array(4).fill(recipients).flat(),
         );
+        expect(new Set(intents.map((entry) => entry.dedupeKey)).size).toBe(2 * recipients.length);
+        for (const organizationId of recipients) {
+          const isBuyer = organizationId === buyer;
+          const entries = intents.filter((entry) => entry.organizationId === organizationId);
+          const intent = entries[0]!;
+          expect(entries.slice(0, 3).map((entry) => entry.dedupeKey)).toEqual(
+            Array(3).fill(intent.dedupeKey),
+          );
+          expect(entries[3]!.dedupeKey).not.toBe(intent.dedupeKey);
+          const recipientRule = isBuyer ? ruleKey : 'return.rejected-supplier';
+          expect(intent).toMatchObject({
+            ruleKey: recipientRule,
+            templateKey: recipientRule + '.in-app',
+            subjectType: 'ReturnRequest',
+            subjectId: payload.returnRequestId,
+            sourceTopic: marketplace.topic,
+            classification: 'ROUTINE',
+          });
+          expect(intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
+          const rule = ruleForKey(recipientRule)!;
+          expect(rule.recipientRoles).toEqual([
+            'ORGANIZATION_ADMIN',
+            isBuyer ? 'PROCUREMENT_USER' : 'SUPPLIER',
+          ]);
+          expect(emailTemplateForRule(recipientRule)).toBeUndefined();
+          const notice = renderInApp(rule.template, intent.contextData);
+          expect(notice).toEqual({
+            title: isBuyer ? title : 'رد درخواست مرجوعی ثبت شد',
+            body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
+            actionPath: '/returns/' + payload.returnRequestId,
+          });
+          expectNotDisclosed(
+            [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+            [
+              isBuyer ? supplier : buyer,
+              payload.orderId,
+              'PRIVATE-ACTOR',
+              'PRIVATE-LINE',
+              'PRIVATE-PRODUCT',
+            ],
+            { input: payload },
+          );
+        }
       },
     );
 
@@ -852,16 +874,31 @@ describe('DispatcherConsumer.handle', () => {
           { aggregateType: 'Order' },
           { aggregateId: 'RET_' + ulid() },
           { streamKey: payload.orderId },
+          ...(decision.eventName === 'RETURN_REJECTED'
+            ? [
+                { eventId: decision.eventId + ':return.rejected-supplier' },
+                { streamKey: undefined },
+                { streamSeq: undefined },
+                { streamSeq: 0 },
+              ]
+            : []),
+          { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
+          { payload: { ...payload, recipientOrganizationId: 'ORG-FOREIGN' } },
+          { payload: { ...payload, supplierOrganizationId: undefined } },
           { payload: { ...payload, supplierOrganizationId: buyer } },
           { payload: { ...payload, returnVersion: 1 } },
           { payload: { ...payload, lines: [] } },
           { payload: { ...payload, reason: 'PRIVATE-REASON' } },
         ]) {
-          await expect(consumer.handle({ ...decision, ...override }, retry)).rejects.toBeInstanceOf(
-            PoisonEventError,
-          );
+          await expect(
+            runWithContext(marketplaceContext, () =>
+              consumer.handle({ ...decision, ...override }, retry),
+            ),
+          ).rejects.toBeInstanceOf(PoisonEventError);
         }
-        await expect(consumer.handle(decision, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        await expect(
+          runWithContext(marketplaceContext, () => consumer.handle(decision, delivery)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
         expect(ingest).not.toHaveBeenCalled();
         expectNotDisclosed(
           logger.lines,
@@ -966,7 +1003,7 @@ describe('DispatcherConsumer.handle', () => {
       const received = returnReceived(buyer, supplier);
       const { payload } = received;
       const { returnRequestId, orderId, lines, returnShipmentId } = payload;
-      const authorized = returnDecisions[0].makeEvent(buyer, supplier, orderId);
+      const authorized = returnAuthorization.makeEvent(buyer, supplier, orderId);
       const resolved = returnResolved(buyer, supplier, orderId);
       const subject = { aggregateId: returnRequestId, streamKey: returnRequestId };
       await consumer.handle(
@@ -1289,6 +1326,7 @@ describe('DispatcherConsumer.handle', () => {
         record: returnReceipts(buyer, supplier, 'REQUESTED').requested,
         ruleKey: 'return.requested-supplier',
       },
+      { record: returnRejection.makeEvent(buyer, supplier), ruleKey: 'return.rejected-supplier' },
       ...cancellationCases.map(({ cancelledFrom }) => ({
         record: returnReceipts(buyer, supplier, cancelledFrom).cancelled,
         ruleKey: 'return.cancelled-supplier',

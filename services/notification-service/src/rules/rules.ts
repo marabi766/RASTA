@@ -1089,14 +1089,32 @@ export const RETURN_AUTHORIZED_RULE: NotificationRule<ReturnAuthorizedPayload> =
   },
 };
 
-export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
+const returnRejection = {
   ...buyerReturnRule,
-  ruleKey: 'return.rejected',
   eventName: RETURN_REQUEST_EVENTS.RETURN_REJECTED,
   payloadSchema: returnRejectedPayloadSchema.refine(distinctReturnParties, {
     path: ['supplierOrganizationId'],
   }),
+  sourceIdentity: returnSourceIdentity,
   dedupeBucket: () => 'rejected',
+} as const;
+
+export const RETURN_REJECTED_SUPPLIER_RULE: AdditionalRecipient<ReturnRejectedPayload> = {
+  ...returnRejection,
+  ...supplierReceipt,
+  ruleKey: 'return.rejected-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...returnTemplate,
+    key: 'return.rejected-supplier.in-app',
+    title: 'رد درخواست مرجوعی ثبت شد',
+  },
+};
+
+export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
+  ...returnRejection,
+  ruleKey: 'return.rejected',
+  additionalRecipient: RETURN_REJECTED_SUPPLIER_RULE,
   template: {
     ...returnTemplate,
     key: 'return.rejected.in-app',
