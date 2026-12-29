@@ -61,6 +61,7 @@ const held: StockReservation = {
   version: 1,
 };
 const foreign = { ...held, organizationId: OTHER, holderOrganizationId: OTHER };
+const consumed = { ...held, status: 'CONSUMED', endedAt, version: 2 } as const;
 const read = jest.mocked(callGateway);
 const write = jest.mocked(callGatewayWrite);
 const answer = (data: unknown): GatewayResponse<unknown> => ({ data, correlationId: 'test' });
@@ -136,6 +137,15 @@ function lookup(): void {
   fireEvent.click(screen.getByRole('button', { name: 'بررسی رزرو' }));
 }
 
+async function openActiveReservation(label: string): Promise<HTMLButtonElement> {
+  render(await view(9, 3));
+  read.mockResolvedValueOnce(answer(held));
+  lookup();
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: label });
+  read.mockClear();
+  return button;
+}
+
 function expectBalance(expected: string[]): void {
   const row = screen.getByRole('row', { name: /PRD_/ });
   expect(
@@ -195,7 +205,10 @@ it('replays a lost receipt with the exact key and body, making a single movement
   });
   read.mockResolvedValueOnce(answer(held));
   fireEvent.submit(reservationForm());
-  fireEvent.click(await screen.findByRole('button', { name: 'پیگیری همان درخواست' }));
+  const retry = await screen.findByRole('button', { name: 'پیگیری همان درخواست' });
+  expect(screen.queryByRole('button', { name: 'بررسی وضعیت رزرو' })).toBeNull();
+  expect(read).toHaveBeenCalledTimes(1);
+  fireEvent.click(retry);
   await screen.findByText(held.id);
   expect(write).toHaveBeenCalledTimes(2);
   expect(write.mock.calls[1]).toEqual(write.mock.calls[0]);
@@ -203,6 +216,17 @@ it('replays a lost receipt with the exact key and body, making a single movement
   expect(revalidatePath).toHaveBeenCalledTimes(1);
   rerender(await view(9, movements.size * held.quantity));
   expectBalance(['۹', '۳', '۶']);
+});
+
+it('never uses a previously viewed reservation to resolve a lost new receipt', async () => {
+  await openActiveReservation('آزادسازی رزرو');
+  write.mockResolvedValueOnce(answer({}));
+  fireEvent.submit(reservationForm());
+  await screen.findByRole('button', { name: 'پیگیری همان درخواست' });
+  expect(screen.queryByText(held.id)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'بررسی وضعیت رزرو' })).toBeNull();
+  expect(read).not.toHaveBeenCalled();
+  expect(write).toHaveBeenCalledTimes(1);
 });
 
 it.each([
@@ -282,9 +306,127 @@ it('shows only the safe denial if the hold expires between lookup and issue', as
   expectBalance(['۳', '۳', '۰']);
 });
 
+it.each([
+  ['issue', 'ثبت خروج کالای رزروشده', 'CONSUMED', 'خروج کالای رزروشده ثبت شده است.'],
+  ['release', 'آزادسازی رزرو', 'RELEASED', 'رزرو آزاد شده است.'],
+] as const)(
+  'resolves an uncertain %s from one signed read without replay',
+  async (action, label, status, message) => {
+    const button = await openActiveReservation(label);
+    if (action === 'issue') write.mockRejectedValueOnce(new Error('private'));
+    else write.mockResolvedValueOnce(answer({}));
+    read.mockResolvedValueOnce(answer({ ...held, version: 2, status, endedAt }));
+    fireEvent.click(button);
+    await screen.findByText(message);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[0]).toMatchObject({
+      path: `/v1/stock/reservations/${held.id}/${action}`,
+      credential: { organizationId: OWNER },
+      body: { expectedVersion: held.version },
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0]?.[0]).toMatchObject({
+      path: `/v1/stock/reservations/${held.id}`,
+      credential: { organizationId: OWNER },
+    });
+    expect(screen.getByLabelText(/شناسهٔ رزرو این انبار/)).toHaveValue(held.id);
+    expect(screen.getByText(/برای دیدن موجودی به‌روز/)).toBeInTheDocument();
+    expectBalance(['۹', '۳', '۶']);
+    expect(
+      screen.queryByText(/private|هنوز مشخص نیست|پیگیری همان درخواست|بررسی وضعیت رزرو/),
+    ).toBeNull();
+    expect(screen.queryByRole('button', { name: label })).toBeNull();
+    expect(revalidatePath).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ['active', held],
+  ['foreign tenant', { ...consumed, organizationId: OTHER, holderOrganizationId: OTHER }],
+  ['another warehouse', { ...consumed, warehouseId: `WHS_${'1'.repeat(26)}` }],
+  ['another reservation', { ...consumed, id: `SRV_${'1'.repeat(26)}` }],
+  ['another item', { ...consumed, stockItemId: `SKI_${'1'.repeat(26)}` }],
+  ['another quantity', { ...consumed, quantity: held.quantity + 1 }],
+  ['opposite outcome', { ...consumed, status: 'RELEASED' }],
+  ['expired', { ...consumed, status: 'EXPIRED', expiresAt: endedAt }],
+  ['unavailable', null],
+] as const)(
+  'keeps the exact issue replay when the read is inconclusive (%s)',
+  async (_reason, evidence) => {
+    const issue = await openActiveReservation('ثبت خروج کالای رزروشده');
+    write.mockResolvedValueOnce(answer({})).mockResolvedValueOnce(answer(consumed));
+    if (evidence) read.mockResolvedValue(answer(evidence));
+    else read.mockRejectedValue(new GatewayRequestError(503, 'test'));
+    fireEvent.click(issue);
+    const retry = await screen.findByRole('button', { name: 'پیگیری همان درخواست' });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/هنوز مشخص نیست/)).toBeInTheDocument();
+    expect(screen.getByText(held.id)).toBeInTheDocument();
+    expect(screen.queryByText(/ORG-OTHER|SKI_|ثبت شده است|آزاد شده است|منقضی شده است/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /ثبت خروج|آزادسازی رزرو|رزرو کالا/ })).toBeNull();
+    expect(screen.queryByLabelText(/شناسهٔ رزرو این انبار/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت رزرو' }));
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(retry).toBeEnabled();
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[1]).toEqual(read.mock.calls[0]);
+    fireEvent.click(retry);
+    await screen.findByText('خروج کالای رزروشده ثبت شده است.');
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write.mock.calls[0]?.[0].idempotencyKey).toBeTruthy();
+    expect(write.mock.calls[1]).toEqual(write.mock.calls[0]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(revalidatePath).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('rechecks a pending release without bypassing the retry delay or changed authority', async () => {
+  const release = await openActiveReservation('آزادسازی رزرو');
+  write.mockRejectedValueOnce(
+    new GatewayRequestError(409, 'test', { code: 'CONFLICT', message: 'private' }, 30),
+  );
+  read
+    .mockResolvedValueOnce(answer(held))
+    .mockRejectedValueOnce(new Error('private'))
+    .mockResolvedValueOnce(answer({ ...held, status: 'RELEASED', endedAt, version: 2 }));
+  fireEvent.click(release);
+  const check = await screen.findByRole('button', { name: 'بررسی وضعیت رزرو' });
+  const retry = screen.getByRole('button', { name: 'در حال پردازش…' });
+  expect(retry).toBeDisabled();
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(1);
+  jest.mocked(currentSession).mockResolvedValueOnce({
+    ...session,
+    organizationId: OTHER,
+    accessToken: actingAccessToken(OTHER),
+  });
+  fireEvent.click(check);
+  expect(check).toBeDisabled();
+  await waitFor(() => expect(check).toBeEnabled());
+  expect(read).toHaveBeenCalledTimes(1);
+  fireEvent.click(check);
+  await waitFor(() => {
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(check).toBeEnabled();
+  });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(retry).toBeDisabled();
+  expect(screen.queryByText(/private|ORG-OTHER/)).toBeNull();
+  expect(screen.getByText(/هنوز مشخص نیست/)).toBeInTheDocument();
+  fireEvent.click(check);
+  await screen.findByText('رزرو آزاد شده است.');
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(read.mock.calls[2]).toEqual(read.mock.calls[0]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(/هنوز مشخص نیست|پیگیری همان درخواست|بررسی وضعیت رزرو/)).toBeNull();
+});
+
 it('replays an ambiguous release with one key and does not infer a result from a later denial', async () => {
   render(await view(3, 3));
-  read.mockResolvedValueOnce(answer(held));
+  read.mockResolvedValueOnce(answer(held)).mockResolvedValueOnce(answer(held));
   lookup();
   write
     .mockResolvedValueOnce(answer({ ...foreign, status: 'RELEASED', endedAt, version: 2 }))
