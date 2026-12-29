@@ -27,6 +27,7 @@ import { writeThroughGateway, type FieldMapping, type WriteResult } from './writ
 
 // ADR-056 §3. Only the acting warehouse owner can hold stock (Q-104).
 const PATH = '/v1/stock/reservations';
+export const RESERVATIONS_PER_PAGE = 20;
 const MAX_LINES = 50;
 const INITIAL_VERSION = 1;
 const MS_PER_SECOND = 1000;
@@ -74,29 +75,52 @@ const reservation = z
   });
 export type StockReservation = z.infer<typeof reservation>;
 
-export async function fetchReservation(
+const activeFilter = z.strictObject({
+  stockItemId: line.shape.stockItemId,
+  cursor: reservationId.optional(),
+});
+const reservationPage = z
+  .object({
+    items: z.array(reservation).max(RESERVATIONS_PER_PAGE),
+    nextCursor: reservationId.nullable(),
+    hasMore: z.boolean(),
+  })
+  .refine(({ items, nextCursor, hasMore }) =>
+    hasMore
+      ? items.length === RESERVATIONS_PER_PAGE && nextCursor === items.at(-1)?.id
+      : nextCursor === null,
+  );
+export type ReservationPage = z.infer<typeof reservationPage>;
+
+function activeForOwner(row: StockReservation, owner: string | null, now: number): boolean {
+  return (
+    row.organizationId === owner &&
+    row.status === 'ACTIVE' &&
+    (row.expiresAt === null || Date.parse(row.expiresAt) > now)
+  );
+}
+
+async function readReservations<T>(
   session: WebSession,
-  id: string,
-): Promise<ReadResult<StockReservation>> {
+  path: string | null,
+  schema: z.ZodType<T>,
+  matches: (data: T, owner: string | null) => boolean,
+): Promise<ReadResult<T>> {
   const authority = sessionAuthority(session);
   if (!authority) throw new UnresolvedSessionOrganization();
   if (authority.organizationId === null) throw new NoActingOrganization();
   const settings = webServerEnv();
   if (!inventoryReadAccess(authority.roles, settings).origin) return { kind: 'FORBIDDEN' };
-  if (!reservationId.safeParse(id).success) return { kind: 'NOT_FOUND' };
+  if (path === null) return { kind: 'NOT_FOUND' };
   const credential = tenantCredential(session);
   try {
     const response = await callGateway<unknown>({
       baseUrl: settings.API_GATEWAY_URL,
-      path: `${PATH}/${id}`,
+      path,
       credential,
     });
-    const parsed = reservation.safeParse(response.data);
-    if (
-      !parsed.success ||
-      parsed.data.id !== id ||
-      parsed.data.organizationId !== credential.organizationId
-    ) {
+    const parsed = schema.safeParse(response.data);
+    if (!parsed.success || !matches(parsed.data, credential.organizationId)) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     return { kind: 'OK', data: parsed.data };
@@ -109,6 +133,54 @@ export async function fetchReservation(
     if (error.status === 404) return { kind: 'NOT_FOUND' };
     return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
   }
+}
+
+export function fetchReservation(
+  session: WebSession,
+  id: string,
+): Promise<ReadResult<StockReservation>> {
+  const path = reservationId.safeParse(id).success ? `${PATH}/${id}` : null;
+  return readReservations(
+    session,
+    path,
+    reservation,
+    (row, owner) => row.id === id && row.organizationId === owner,
+  );
+}
+
+/** Recover one item's active holds after reload. Only validated rows can back fresh forms. */
+export function fetchActiveReservations(
+  session: WebSession,
+  stockItemId: string,
+  cursor?: string,
+): Promise<ReadResult<ReservationPage>> {
+  let path: string | null = null;
+  if (activeFilter.safeParse({ stockItemId, cursor }).success) {
+    const search = new URLSearchParams({
+      status: 'ACTIVE',
+      stockItemId,
+      limit: String(RESERVATIONS_PER_PAGE),
+    });
+    if (cursor !== undefined) search.set('cursor', cursor);
+    path = `${PATH}?${search.toString()}`;
+  }
+  return readReservations(session, path, reservationPage, ({ items }, owner) => {
+    const now = Date.now();
+    // The service seeks strictly below the last ID, newest first.
+    let before = cursor;
+    for (const row of items) {
+      if (
+        !activeForOwner(row, owner, now) ||
+        row.stockItemId !== stockItemId ||
+        row.warehouseId !== items[0]?.warehouseId ||
+        (before !== undefined && row.id >= before)
+      ) {
+        return false;
+      }
+      before = row.id;
+    }
+    return true;
+  });
 }
 
 const PURPOSE = 'inventory-reservation';
@@ -133,15 +205,11 @@ export function mintReservationSubmission(
   const parsed = target.safeParse(intent);
   if (!parsed.success) return null;
   const issuedAt = Date.now();
-  if (parsed.data.action !== 'reserve') {
-    const row = parsed.data.reservation;
-    if (
-      row.organizationId !== caller.organizationId ||
-      row.status !== 'ACTIVE' ||
-      (row.expiresAt !== null && Date.parse(row.expiresAt) <= issuedAt)
-    ) {
-      return null;
-    }
+  if (
+    parsed.data.action !== 'reserve' &&
+    !activeForOwner(parsed.data.reservation, caller.organizationId, issuedAt)
+  ) {
+    return null;
   }
   const windowSeconds = inventoryReplayWindowSeconds();
   const until = (Math.floor(issuedAt / MS_PER_SECOND) + windowSeconds) * MS_PER_SECOND;
