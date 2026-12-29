@@ -705,12 +705,45 @@ function ClaimFields({
     FormData
   >(submitClaimRecord.bind(null, identity.assetId, claimAnchor), IDLE_RECORD_FORM);
 
-  // A return to this same page can replace an invalid choice. Keep the action
-  // mounted so an unconfirmed request can only retry its original selection.
-  const [submittedFrom, setSubmittedFrom] = useState(initialSelection);
-  const state =
-    response.kind === 'INVALID' && submittedFrom !== initialSelection ? IDLE_RECORD_FORM : response;
   const filing = claimAnchor === null;
+  // The page keys this form by actor, login, organization and asset. Within
+  // that scope only the claim number belongs to the selected policy.
+  const [choice, setChoice] = useState({
+    link: initialSelection,
+    value: initialSelection ?? '',
+    draft: 0,
+  });
+  const [submission, setSubmission] = useState({ current: choice, previous: choice });
+  if (choice.link !== initialSelection) {
+    setChoice({
+      link: initialSelection,
+      value: initialSelection ?? '',
+      // Start blank on a rejected link. Keep any new edits made after that reset.
+      draft: filing && initialSelection === null ? choice.draft + 1 : choice.draft,
+    });
+  }
+  const form = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    // A history link also reopens a manually collapsed draft.
+    const disclosure = form.current?.closest('details');
+    if (filing && initialSelection !== undefined && disclosure) disclosure.open = true;
+  }, [filing, initialSelection]);
+
+  // While a new request is pending, useActionState still holds the previous
+  // response. Keep validation with its choice, even on a round trip. An
+  // uncertain write always keeps its original payload and submission key.
+  const submittedFrom = pending ? submission.previous : submission.current;
+  const state =
+    response.kind === 'INVALID' && submittedFrom !== choice ? IDLE_RECORD_FORM : response;
+  const incident =
+    response.kind === 'INVALID' && submittedFrom.draft === choice.draft
+      ? response.values
+      : undefined;
+  // A native form reset restores the mounted default. Refresh it for links and
+  // submissions, leaving keyboard focus in place during dropdown edits.
+  const selectionKey = filing
+    ? `${initialSelection}:${submission.current.value}`
+    : (initialSelection ?? '');
   const title = filing ? 'ثبت درخواست خسارت' : 'افزودن مدرک به پروندهٔ خسارت';
   const retry = state.kind === 'UNCONFIRMED';
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
@@ -727,13 +760,14 @@ function ClaimFields({
 
   return (
     <Disclosure
-      key={filing ? initialSelection : undefined}
+      key={choice.draft}
       summary={title + '…'}
-      open={state.kind !== 'IDLE' || initialSelection !== undefined}
+      open={response.kind !== 'IDLE' || initialSelection !== undefined}
     >
       <form
+        ref={form}
         action={action}
-        onSubmit={() => setSubmittedFrom(initialSelection)}
+        onSubmit={() => setSubmission({ current: choice, previous: submission.current })}
         aria-label={title}
         className="flex flex-col gap-4"
         dir="rtl"
@@ -746,7 +780,7 @@ function ClaimFields({
           }
         />
         {banner}
-        {filing && initialSelection === null && state.kind === 'IDLE' && (
+        {filing && initialSelection === null && !choice.value && state.kind === 'IDLE' && (
           <Alert tone="warning">
             بیمه‌نامهٔ انتخاب‌شده در دسترس نیست. بیمه‌نامهٔ زمان حادثه را از فهرست انتخاب کنید.
           </Alert>
@@ -779,11 +813,16 @@ function ClaimFields({
             >
               {(control) => (
                 <select
-                  key={initialSelection ?? ''}
+                  key={selectionKey}
                   {...control}
                   name="selection"
                   className={controlClassName}
-                  defaultValue={values?.selection ?? initialSelection ?? ''}
+                  defaultValue={
+                    filing ? choice.value : (values?.selection ?? initialSelection ?? '')
+                  }
+                  onChange={(event) => {
+                    if (filing) setChoice({ ...choice, value: event.currentTarget.value });
+                  }}
                 >
                   <option value="">انتخاب کنید</option>
                   {options.map(({ value, label }) => (
@@ -802,7 +841,7 @@ function ClaimFields({
                       {...control}
                       name="incidentAt"
                       type="datetime-local"
-                      defaultValue={values?.incidentAt ?? ''}
+                      defaultValue={incident?.incidentAt ?? ''}
                       className={controlClassName}
                     />
                   )}
@@ -819,7 +858,7 @@ function ClaimFields({
                       name="description"
                       minLength={10}
                       maxLength={2000}
-                      defaultValue={values?.description ?? ''}
+                      defaultValue={incident?.description ?? ''}
                       className={controlClassName}
                     />
                   )}
@@ -827,6 +866,7 @@ function ClaimFields({
                 <Field label="شمارهٔ پرونده" error={errors.claimNumber} hint="اختیاری.">
                   {(control) => (
                     <input
+                      key={choice.value}
                       {...control}
                       name="claimNumber"
                       maxLength={64}
@@ -846,7 +886,7 @@ function ClaimFields({
                       name="claimedAmountMinor"
                       inputMode="numeric"
                       dir="ltr"
-                      defaultValue={values?.claimedAmountMinor ?? ''}
+                      defaultValue={incident?.claimedAmountMinor ?? ''}
                       className={controlClassName}
                     />
                   )}

@@ -139,10 +139,13 @@ function answer(
   files?: {
     dossier: readonly unknown[];
     evidence: readonly unknown[];
+    assetId?: string;
     assetStatus?: string;
     detail?: Record<string, unknown>;
   },
 ): void {
+  const dossierId = files?.assetId ?? assetId;
+  const dossierClaimsPath = `/v1/assets/${dossierId}/insurance-claims`;
   gateway.mockClear().mockImplementation(async ({ path }) => {
     const correlationId = 'test';
     if (path.endsWith('/dossier')) {
@@ -151,7 +154,7 @@ function answer(
         correlationId,
         data: {
           asset: {
-            id: assetId,
+            id: dossierId,
             organizationId,
             status: files?.assetStatus ?? 'ACTIVE',
             name: 'لودر نمونه',
@@ -172,8 +175,8 @@ function answer(
       if (status !== 200) throw new GatewayRequestError(status, correlationId);
       return { data: policies, correlationId };
     }
-    if (path === claimsPath) return { data: claims, correlationId };
-    if (path === `${claimsPath}/${selected.id}`) {
+    if (path === dossierClaimsPath) return { data: claims, correlationId };
+    if (path === `${dossierClaimsPath}/${selected.id}`) {
       const documents = files?.evidence ?? [
         { id: 'CLD-ONE', documentId: 'DOC-ONE', state: 'ATTACHED', documentRemovedAt: null },
       ];
@@ -204,8 +207,9 @@ async function dossier(
 // Render the records slot or the route's rejection message without the portal shell.
 async function records(
   searchParams: Record<string, string | string[]> = {},
+  id = assetId,
 ): Promise<ReactElement> {
-  const content = await dossier(searchParams);
+  const content = await dossier(searchParams, id);
   if (isValidElement<{ records: ReactElement }>(content) && content.type === DossierScreen) {
     return content.props.records;
   }
@@ -708,6 +712,18 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     form.set('claimNumber', filingBody.claimNumber);
     form.set('claimedAmountMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
     return form;
+  }
+
+  function fillIncident(form: HTMLFormElement): void {
+    const ui = within(form);
+    fireEvent.change(ui.getByLabelText(/تاریخ و ساعت حادثه/), {
+      target: { value: '۱۴۰۵/۰۳/۱۱ ۰۳:۳۰' },
+    });
+    fireEvent.change(ui.getByLabelText(/شرح حادثه/), { target: { value: filingBody.description } });
+    fireEvent.change(ui.getByLabelText(/شمارهٔ پرونده/), {
+      target: { value: filingBody.claimNumber },
+    });
+    fireEvent.change(ui.getByLabelText(/مبلغ درخواستی/), { target: { value: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' } });
   }
 
   function refresh(): Record<string, string> {
@@ -1653,6 +1669,180 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const firstChoice = policyHistoryAnchor(manager, assetId, policy.id);
     const secondChoice = policyHistoryAnchor(manager, assetId, secondPolicy.id);
     const form = (): HTMLFormElement => screen.getByRole<HTMLFormElement>('form', { name: title });
+    const submit = async (): Promise<void> => {
+      await act(async () => {
+        fireEvent.click(within(form()).getByRole('button', { name: title }));
+      });
+    };
+    const expectLockedRetry = async (): Promise<void> => {
+      const before = new FormData(form());
+      const corrected = recordClaimFormValues(before);
+      const duringSubmit = jest.fn();
+      sent.mockImplementationOnce(async () => {
+        duringSubmit(
+          recordClaimFormValues(new FormData(form())),
+          within(form())
+            .getByLabelText(/مبلغ درخواستی/)
+            .getAttribute('aria-invalid'),
+        );
+        throw new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT');
+      });
+      await submit();
+      expect(duringSubmit).toHaveBeenCalledWith(corrected, null);
+      expect(sent).toHaveBeenCalledTimes(1);
+      const retry = new FormData(form());
+      expect(retry.get('claimIntent')).toBe('retry');
+      expect(retry.get('submission')).toBe(before.get('submission'));
+      expect(recordClaimFormValues(retry)).toEqual(corrected);
+    };
+
+    it.each(['history', 'dropdown'])(
+      'keeps the unsent incident and files once after correcting the policy via %s',
+      async (via) => {
+        answer(200, [], [policy, secondPolicy], 200, files);
+        const view = render(await records({ ctx, claimPolicy: firstChoice }));
+        fillIncident(form());
+        const original = new FormData(form());
+        expect(original.get('claimNumber')).toBe(filingBody.claimNumber);
+
+        if (via === 'history') {
+          fireEvent.click(screen.getByText(title + '…'));
+          const target = link('ثبت خسارت برای بیمه‌نامهٔ POL-2');
+          view.rerender(await records(Object.fromEntries(target.searchParams)));
+        } else {
+          fireEvent.change(within(form()).getByRole('combobox'), {
+            target: { value: secondChoice },
+          });
+        }
+
+        expect(form()).toBeVisible();
+        const corrected = new FormData(form());
+        expect(recordClaimFormValues(corrected)).toEqual({
+          baseline: original.get('baseline'),
+          selection: secondChoice,
+          incidentAt: '2026-06-01T03:30',
+          description: filingBody.description,
+          claimedAmountMinor: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳',
+          claimNumber: '',
+        });
+        expect(corrected.get('submission')).toBe(original.get('submission'));
+        expect(sent).not.toHaveBeenCalled();
+        sent.mockResolvedValueOnce({
+          data: { ...receipt, policyId: secondPolicy.id, claimNumber: null },
+          correlationId: 'filed',
+        });
+        await expect(submit()).rejects.toThrow('test redirect');
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          method: 'POST',
+          path: claimsPath,
+          idempotencyKey: original.get('submission'),
+          credential: { accessToken: manager.accessToken, organizationId },
+        });
+        expect(sent.mock.calls[0]?.[0].body).toEqual({
+          policyId: secondPolicy.id,
+          incidentAt: filingBody.incidentAt,
+          description: filingBody.description,
+          claimedAmountMinor: filingBody.claimedAmountMinor,
+        });
+      },
+    );
+
+    it('keeps edits after validation without restoring a previous policy reference', async () => {
+      answer(200, [], [policy, secondPolicy], 200, files);
+      const view = render(await records());
+      fillIncident(selectFirstOption(title));
+      const amount = (): HTMLElement => within(form()).getByLabelText(/مبلغ درخواستی/);
+      fireEvent.change(amount(), { target: { value: '12.3' } });
+      await submit();
+      expect(amount()).toHaveAttribute('aria-invalid', 'true');
+      fireEvent.change(amount(), { target: { value: '۱۲۳' } });
+      const edited = recordClaimFormValues(new FormData(form()));
+      expect(edited.selection).toBe(firstChoice);
+      expect(edited.claimNumber).toBe(filingBody.claimNumber);
+      expect(edited.claimedAmountMinor).toBe('۱۲۳');
+
+      for (const claimPolicy of [secondChoice, firstChoice]) {
+        if (claimPolicy === secondChoice) {
+          fireEvent.change(within(form()).getByRole('combobox'), {
+            target: { value: claimPolicy },
+          });
+        } else {
+          view.rerender(await records({ ctx, claimPolicy }));
+        }
+        expect(form()).toBeVisible();
+        expect(amount()).not.toHaveAttribute('aria-invalid');
+        expect(recordClaimFormValues(new FormData(form()))).toEqual({
+          ...edited,
+          selection: claimPolicy,
+          claimNumber: '',
+        });
+      }
+      expect(sent).not.toHaveBeenCalled();
+      await expectLockedRetry();
+    });
+
+    it('keeps a new incident started after a rejected history link', async () => {
+      answer(200, [], [policy, secondPolicy], 200, files);
+      const view = render(await records({ ctx, claimPolicy: firstChoice }));
+      fillIncident(form());
+      fireEvent.change(within(form()).getByLabelText(/تاریخ و ساعت حادثه/), {
+        target: { value: '۱۴۰۵/۰۳/۱۲ ۰۳:۳۰' },
+      });
+      fireEvent.change(within(form()).getByLabelText(/مبلغ درخواستی/), {
+        target: { value: '1.2' },
+      });
+      await submit();
+      expect(within(form()).getByLabelText(/مبلغ درخواستی/)).toHaveAttribute(
+        'aria-invalid',
+        'true',
+      );
+      view.rerender(await records({ ctx, claimPolicy: policy.id }));
+      expect(form()).toHaveFormValues({ incidentAt: '', description: '', claimedAmountMinor: '' });
+      const choice = within(form()).getByRole('combobox');
+      expect(choice).toHaveValue('');
+      fireEvent.change(choice, { target: { value: firstChoice } });
+      expect(within(form()).queryByText(/بیمه‌نامهٔ انتخاب‌شده در دسترس نیست/)).toBeNull();
+      fillIncident(form());
+      const draft = recordClaimFormValues(new FormData(form()));
+      view.rerender(await records({ ctx, claimPolicy: secondChoice }));
+      expect(recordClaimFormValues(new FormData(form()))).toEqual({
+        ...draft,
+        selection: secondChoice,
+        claimNumber: '',
+      });
+      expect(sent).not.toHaveBeenCalled();
+      await expectLockedRetry();
+    });
+
+    it.each(['asset', 'actor', 'login'])(
+      'starts without an unsent incident on a different %s',
+      async (scope) => {
+        const view = render(await records());
+        fillIncident(selectFirstOption(title));
+        const original = new FormData(form());
+        const nextAsset = scope === 'asset' ? 'AST-OTHER' : assetId;
+        if (scope === 'actor') {
+          jest.mocked(currentSession).mockResolvedValue({ ...manager, subject: 'USR_2' });
+        } else if (scope === 'login') {
+          jest.mocked(currentSession).mockResolvedValue({ ...manager, csrfToken: 'next-login' });
+        }
+        answer(200, [], [{ ...policy, assetId: nextAsset }], 200, { ...files, assetId: nextAsset });
+        view.rerender(await records({}, nextAsset));
+        fireEvent.click(screen.getByText(title + '…'));
+        const fresh = new FormData(form());
+        expect(fresh.get('submission')).not.toBe(original.get('submission'));
+        expect(fresh.get('baseline')).not.toBe(original.get('baseline'));
+        expect(form()).toHaveFormValues({
+          selection: '',
+          incidentAt: '',
+          description: '',
+          claimedAmountMinor: '',
+          claimNumber: '',
+        });
+        expect(sent).not.toHaveBeenCalled();
+      },
+    );
 
     it('opens each policy, submits the second choice and refreshes one linked claim', async () => {
       answer(200, [], [policy, secondPolicy], 200, files);
@@ -1731,6 +1921,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     it('leaves stale, foreign and ambiguous choices blank even with another eligible policy', async () => {
       answer(200, [], [policy, secondPolicy], 200, files);
       const view = render(await records({ ctx, claimPolicy: secondChoice }));
+      fillIncident(form());
       const data = filing(form());
       answer(200, [], [policy, { ...secondPolicy, status: 'CANCELLED' }], 200, files);
       for (const claimPolicy of [
@@ -1746,6 +1937,12 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         const selection = within(form()).getByRole('combobox');
         expect(selection).toHaveValue('');
         expect(selection).toBeRequired();
+        expect(form()).toHaveFormValues({
+          incidentAt: '',
+          description: '',
+          claimedAmountMinor: '',
+          claimNumber: '',
+        });
         expect(within(form()).getByText(/بیمه‌نامهٔ انتخاب‌شده در دسترس نیست/)).toBeVisible();
       }
       expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data)).toMatchObject({
@@ -2135,14 +2332,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const view = render(await records());
     const form = selectFirstOption(title);
     const ui = within(form);
-    fireEvent.change(ui.getByLabelText(/تاریخ و ساعت حادثه/), {
-      target: { value: '۱۴۰۵/۰۳/۱۱ ۰۳:۳۰' },
-    });
-    fireEvent.change(ui.getByLabelText(/شرح حادثه/), { target: { value: filingBody.description } });
-    fireEvent.change(ui.getByLabelText(/شمارهٔ پرونده/), {
-      target: { value: filingBody.claimNumber },
-    });
-    fireEvent.change(ui.getByLabelText(/مبلغ درخواستی/), { target: { value: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' } });
+    fillIncident(form);
     sent.mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
     await act(async () => {
       fireEvent.click(ui.getByRole('button', { name: title }));
@@ -2162,6 +2352,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     expect(screen.getByText(/ارسال دوباره فقط برای بیمه‌نامهٔ درخواست قبلی است/)).toBeVisible();
     expect(afterLink.get('selection')).toBe(policyHistoryAnchor(manager, assetId, policy.id));
     expect(afterLink.get('submission')).toBe(heldForm.get('submission'));
+    expect(afterLink.get('claimIntent')).toBe('retry');
+    expect(recordClaimFormValues(afterLink)).toEqual(recordClaimFormValues(heldForm));
     expect(sent).toHaveBeenCalledTimes(1);
     view.rerender(
       await records({
