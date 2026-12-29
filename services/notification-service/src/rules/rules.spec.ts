@@ -65,6 +65,7 @@ import {
   RETURN_RECEIVED_RULE,
   RETURN_RECEIVED_SUPPLIER_RULE,
   RETURN_REJECTED_RULE,
+  RETURN_REJECTED_SUPPLIER_RULE,
   RETURN_REQUESTED_RULE,
   RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
@@ -180,6 +181,7 @@ const RULES = [
   RETURN_RECEIVED_RULE,
   RETURN_RECEIVED_SUPPLIER_RULE,
   RETURN_REJECTED_RULE,
+  RETURN_REJECTED_SUPPLIER_RULE,
   RETURN_REQUESTED_RULE,
   RETURN_REQUESTED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
@@ -236,6 +238,7 @@ describe('rule catalogue', () => {
     ORDER_SETTLEMENT_FAILED_SUPPLIER_RULE,
     ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE,
     RETURN_REQUESTED_SUPPLIER_RULE,
+    RETURN_REJECTED_SUPPLIER_RULE,
     RETURN_CANCELLED_SUPPLIER_RULE,
     RETURN_IN_TRANSIT_SUPPLIER_RULE,
     RETURN_RECEIVED_SUPPLIER_RULE,
@@ -323,6 +326,7 @@ describe('rule catalogue', () => {
 
   it.each([
     RETURN_REQUESTED_RULE,
+    RETURN_REJECTED_RULE,
     RETURN_CANCELLED_RULE,
     RETURN_IN_TRANSIT_RULE,
     RETURN_RECEIVED_RULE,
@@ -671,6 +675,9 @@ describe('rule catalogue', () => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
     expect(rulesByKey(rules).has(RETURN_REQUESTED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(RETURN_REJECTED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(RETURN_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(

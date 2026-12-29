@@ -58,17 +58,18 @@ function returnRejected(
   };
 }
 
-export const returnDecisions = [
-  {
-    scenario: 'return authorization',
-    ruleKey: 'return.authorized',
-    makeEvent: returnAuthorized,
-    title: 'تأمین‌کننده درخواست مرجوعی را پذیرفت',
-  },
-  {
-    scenario: 'return rejection',
-    ruleKey: 'return.rejected',
-    makeEvent: returnRejected,
-    title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
-  },
-] as const;
+export const returnAuthorization = {
+  scenario: 'return authorization',
+  ruleKey: 'return.authorized',
+  makeEvent: returnAuthorized,
+  title: 'تأمین‌کننده درخواست مرجوعی را پذیرفت',
+} as const;
+
+export const returnRejection = {
+  scenario: 'return rejection',
+  ruleKey: 'return.rejected',
+  makeEvent: returnRejected,
+  title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+} as const;
+
+export const returnDecisions = [returnAuthorization, returnRejection] as const;

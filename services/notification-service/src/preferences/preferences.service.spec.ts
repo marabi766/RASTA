@@ -211,6 +211,7 @@ const supplierReceipts = [
   'order.settlement-started-supplier',
   'order.settlement-failed-supplier',
   'return.requested-supplier',
+  'return.rejected-supplier',
   'return.cancelled-supplier',
   'return.in-transit-supplier',
   'return.received-supplier',
