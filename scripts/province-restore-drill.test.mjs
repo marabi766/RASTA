@@ -1177,6 +1177,102 @@ test('both restored purchases retain consumed stock, outbound delivery and buyer
   assertNoReturnDetails(JSON.stringify(restored));
 });
 
+// Vary only the synthetic input before the adapter generates its independent
+// archive and transaction pins. Editing rows.json alone also breaks a pin.
+/** @param {string} secondReceipt @returns {Promise<typeof offlineRecovery>} */
+async function timedPurchases(secondReceipt) {
+  const fixture = new URL('./province-offline-recovery.mjs', import.meta.url);
+  fixture.search = secondReceipt === simultaneous ? '?simultaneous' : '?premature';
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (url !== fixture.href) return next(url, context);
+      const firstDelivery = "'2026-11-30T10:00:00.000Z'";
+      const source = readFileSync(fixture, 'utf8')
+        .replace(
+          "deliveredAt: '2026-11-30T11:00:00.000Z'",
+          'deliveredAt: buyer === 0 ? ' + firstDelivery + " : '2026-11-30T11:00:00.000Z'",
+        )
+        .replace(
+          "receiptConfirmedAt: '2026-11-30T12:00:00.000Z'",
+          'receiptConfirmedAt: i === 0 ? ' + firstDelivery + ' : ' + JSON.stringify(secondReceipt),
+        );
+      return { format: 'module', shortCircuit: true, source };
+    },
+  });
+  try {
+    return (await import(fixture.href)).offlineRecovery;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+/** @param {unknown} error */
+function privateReceiptFailure(error) {
+  const phase = 'purchase receipt check';
+  assert.ok(error instanceof Error && 'provinceFailure' in error);
+  assert.equal(error.message, 'Province restore drill failed during ' + phase + '.');
+  assert.deepEqual(
+    error.provinceFailure,
+    provinceRestoreFailure({ phase, database: 'rasta_marketplace' }),
+  );
+  const output = error.message + JSON.stringify(error);
+  assertNoReturnDetails(output);
+  assert.doesNotMatch(
+    output,
+    /synthetic-|stock-[01]|outbound-[01]|reservation-[01]|2026-|[0-9a-f]{64}/,
+  );
+  return true;
+}
+
+const simultaneous = '2026-11-30T14:30:00.000+03:30';
+const premature = '2026-11-30T14:29:59.999+03:30';
+for (const receipt of [simultaneous, premature]) {
+  const timing = receipt === simultaneous ? 'at delivery' : 'before delivery';
+  test('independently pinned purchases with buyer confirmation ' + timing, async (t) => {
+    const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const createRecovery = await timedPurchases(receipt);
+    const adapter = await createRecovery(root, stocked, revision);
+    const initial = adapter.restore({ ...recoveryPlan(stocked), requiredRestores: stockedTargets });
+    const marketplace = join(root, 'restored', 'rasta_marketplace', 'rows.json');
+    const inventory = join(root, 'restored', 'rasta_inventory', 'rows.json');
+    if (receipt === premature) {
+      await assert.rejects(initial, privateReceiptFailure);
+    } else {
+      const restored = await initial;
+      await Promise.all([restored.recheck(), restored.recheck()]);
+      const original = readFileSync(marketplace, 'utf8');
+      const purchases = JSON.parse(original);
+      // Even a later, correctly ordered receipt must still match its original pin.
+      for (const changed of [premature, '2026-11-30T11:00:00.001Z']) {
+        purchases.records[1][0].receiptConfirmedAt = changed;
+        const raw = JSON.stringify(purchases);
+        writeFileSync(marketplace, raw);
+        await assert.rejects(restored.recheck(), privateReceiptFailure);
+        assert.equal(readFileSync(marketplace, 'utf8'), raw);
+      }
+      writeFileSync(marketplace, original);
+      await restored.recheck();
+    }
+    const purchases = JSON.parse(readFileSync(marketplace, 'utf8')).records;
+    const stock = JSON.parse(readFileSync(inventory, 'utf8')).records;
+    for (const [i, [order]] of purchases.entries()) {
+      const shipment = stock[1 - i][2];
+      assert.equal(shipment.consigneeOrganizationId, order.organizationId);
+      assert.equal(shipment.orderReference, order.id);
+      assert.ok(Date.parse(shipment.dispatchedAt) <= Date.parse(shipment.deliveredAt));
+      const confirmed = Date.parse(order.receiptConfirmedAt);
+      assert.ok(
+        Date.parse(order.fulfilledAt) <= confirmed && confirmed <= Date.parse(order.completedAt),
+      );
+      assert.equal(
+        confirmed - Date.parse(shipment.deliveredAt),
+        i === 1 && receipt === premature ? -1 : 0,
+      );
+    }
+  });
+}
+
 test('damaged purchase links keep the target offline with private, read-only recovery steps', async (t) => {
   const { restored, marketplaceFile, inventoryFile } = await offlineRestore(
     t,
@@ -1214,6 +1310,7 @@ test('damaged purchase links keep the target offline with private, read-only rec
               a.with(2, { ...a[2], consigneeOrganizationId: null }),
               a.with(2, { ...a[2], consigneeOrganizationId: tenants[0] }),
               a.with(2, { ...a[2], dispatchedAt: null }),
+              a.with(2, { ...a[2], deliveredAt: '2026-11-30T11:00:00.001Z' }),
               a.with(2, { ...a[2], deliveredBy: 'private synthetic carrier' }),
             ],
           }
@@ -1259,11 +1356,16 @@ test('damaged purchase links keep the target offline with private, read-only rec
 });
 
 test('both buyers can trace a restored return to its original line and open refund case', async (t) => {
-  const { marketplaceFile, economicFile, restored } = await offlineRestore(t, profile);
+  const { marketplaceFile, economicFile, inventoryFile, restored } = await offlineRestore(
+    t,
+    profile,
+  );
+  assert.equal(existsSync(inventoryFile), false);
   const marketplace = JSON.parse(readFileSync(marketplaceFile, 'utf8')).records;
   const economic = JSON.parse(readFileSync(economicFile, 'utf8')).records;
   for (const [i, org] of tenants.entries()) {
     const [order, line, request, returned, history] = marketplace[i];
+    assert.equal(Object.hasOwn(order, 'receiptConfirmedAt'), false);
     const refund = economic[i].at(-1);
     const { transaction, settlement } = refund;
     for (const row of [
