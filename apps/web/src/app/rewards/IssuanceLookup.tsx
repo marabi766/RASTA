@@ -9,6 +9,7 @@ import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-ref
 import type { IssuanceNavigation, ListedIssuanceOutcome } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
+import { ReceiptIdentifier } from '@/ui/text/Identifier';
 import {
   type IssuanceLookupActionResult,
   type IssuanceReceiptActionResult,
@@ -185,9 +186,9 @@ export function IssuanceLookup({
             <p>رسید آزمایشی کسر امتیاز تأیید شد. این امتیازها اعتبار قابل خرج ایجاد نمی‌کنند.</p>
             <p>
               شناسهٔ رسید{' '}
-              <bdi dir="ltr" className="select-all break-all font-mono text-sm">
-                {result.receiptRef}
-              </bdi>
+              <span className="text-sm">
+                <ReceiptIdentifier value={result.receiptRef} />
+              </span>
             </p>
           </div>
         )}

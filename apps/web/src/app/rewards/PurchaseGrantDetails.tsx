@@ -6,6 +6,7 @@ import { createContext, useContext, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
+import { ReceiptIdentifier } from '@/ui/text/Identifier';
 import {
   type PurchaseDetailsActionResult,
   type PurchaseReceiptActionResult,
@@ -69,10 +70,7 @@ export function ReceiptConfirmation({
       <h3 className="font-bold">رسید آزمایشی کسر امتیاز بابت برگشت خرید</h3>
       {children}
       <p className="text-sm">
-        شناسهٔ رسید{' '}
-        <bdi dir="ltr" className="select-all break-all font-mono">
-          {receiptRef}
-        </bdi>
+        شناسهٔ رسید <ReceiptIdentifier value={receiptRef} />
       </p>
     </div>
   );
