@@ -373,6 +373,21 @@ const PURCHASE_LOOKUPS = CASES.filter(
   ({ module, exported }) =>
     module === 'apps/web/src/app/rewards/actions.ts' && exported === 'findPurchasePoints',
 );
+// These reads take FormData first. Keep an explicit list, so a new action must
+// still pass the shared write retry tests until its own signature is reviewed.
+const REWARD_RECEIPT_READS = [
+  'submitIssuanceOutcomes',
+  'submitIssuanceReceipt',
+  'submitIssuanceStatements',
+  'submitPurchaseDetails',
+  'submitPurchaseEvaluations',
+  'submitPurchaseOutcomes',
+  'submitPurchaseReceipt',
+  'submitPurchaseReceipts',
+  'submitPurchaseReversalDetails',
+  'submitPurchaseReversalLookups',
+] as const;
+
 // These exports take the form or a lookup reference directly. They never accept
 // previous UI state. Preserve the shared retry invariant for every other action.
 const DIRECT = new Map<string, unknown>([
@@ -484,6 +499,13 @@ const DIRECT = new Map<string, unknown>([
     actionKey('apps/web/src/app/procurement/discovery/approvals/actions.ts', 'submitReview'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
+  ...REWARD_RECEIPT_READS.map(
+    (name) =>
+      [
+        actionKey('apps/web/src/app/rewards/actions.ts', name),
+        { kind: 'REFUSED', reason: 'NO_SESSION' },
+      ] as const,
+  ),
   [
     actionKey('apps/web/src/app/rewards/actions.ts', 'submitIssuanceRevocations'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
@@ -595,6 +617,36 @@ it.each([
     } finally {
       storeSession = null;
       jest.restoreAllMocks();
+    }
+  },
+);
+
+it.each(REWARD_RECEIPT_READS)(
+  '%s refuses both write retry states and invalid read bindings without dispatch',
+  async (exported) => {
+    const key = actionKey('apps/web/src/app/rewards/actions.ts', exported);
+    const entry = DIRECT_CASES.find((candidate) => candidate.key === key);
+    if (!entry) throw new Error('Missing direct reward read: ' + exported);
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    try {
+      const { session, submissionId, form } = signedSubmission();
+      for (const previous of [UNCONFIRMED, IN_PROGRESS]) {
+        await expect(entry.action(previous, form)).resolves.toEqual({ kind: 'forbidden' });
+      }
+      form.set(CSRF_FIELD, 'invalid');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(CSRF_FIELD, session.csrfToken);
+      form.set(SUBMISSION_FIELD, 'unbound');
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(SUBMISSION_FIELD, submissionId);
+      form.append(SUBMISSION_FIELD, submissionId);
+      await expect(entry.action(form)).resolves.toEqual({ kind: 'forbidden' });
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      storeSession = null;
+      network.mockRestore();
     }
   },
 );

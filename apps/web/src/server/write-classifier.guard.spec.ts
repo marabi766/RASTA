@@ -59,6 +59,7 @@ const GATEWAY = 'src/server/gateway.ts';
 const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
 const RULE_ACTIONS = 'src/app/rewards/rules/actions.ts';
 const REWARDS_RULES = 'src/server/rewards-rules.ts';
+const REWARDS_RECEIPTS = 'src/server/rewards.ts';
 const MIDDLEWARE = 'src/middleware.ts';
 const URL_READER = 'pkg:@rasta/config/dist/url-reader';
 const NODE_UTIL = 'node:util';
@@ -160,6 +161,7 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
   },
   [NODE_UTIL]: {
     [REWARDS_RULES]: 'compares rule receipts with the submitted definitions via isDeepStrictEqual',
+    [REWARDS_RECEIPTS]: 'compares purchase and reversal results across reads via isDeepStrictEqual',
     'src/server/order-finance.ts': 'compares order data via isDeepStrictEqual',
     'src/server/return-refund.ts': 'compares return data via isDeepStrictEqual',
     'src/app/assets/[id]/record-actions.ts': 'compares record inputs via isDeepStrictEqual',
@@ -720,6 +722,7 @@ describe('the guard, on each way a write could bypass the writer', () => {
   const reviewedHelpers = [
     [MIDDLEWARE, URL_READER, 'readUrl', 'tryReadUrl'],
     [REWARDS_RULES, NODE_UTIL, 'isDeepStrictEqual', 'inspect'],
+    [REWARDS_RECEIPTS, NODE_UTIL, 'isDeepStrictEqual', 'inspect'],
   ] as const;
   const helperEscapes = reviewedHelpers.flatMap(([id, target, reviewed, other]) => {
     const specifier = target.replace(/^pkg:/, '');
