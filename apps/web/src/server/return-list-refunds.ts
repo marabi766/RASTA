@@ -2,6 +2,7 @@ import type { ReturnListSide } from '@/lib/return-fields';
 import { fetchReturnOrder } from './orders';
 import {
   canReadReturnCredit,
+  createRefundTransactionLinkReader,
   readVerifiedReversal,
   settlementReturnHref,
   type ReturnRefund,
@@ -14,13 +15,15 @@ import {
   type ReturnRequest,
 } from './returns';
 import type { WebSession } from './session';
+import type { ReturnReversal } from './settlements';
 
-// Only a below-value credit carries a signed destination. Keep the ceiling and journal private.
+// Only a below-value credit carries a settlement link. Keep the ceiling and journal private.
 export type ListRefund =
   | Exclude<ReturnRefund, { status: 'APPLIED' }>
   | ({
       readonly status: 'APPLIED';
       readonly grossMinor: string;
+      readonly transactionHref?: string;
     } & (
       | { readonly belowReceivedValue: false }
       | { readonly belowReceivedValue: true; readonly settlementHref: string }
@@ -29,6 +32,13 @@ export type ListRefund =
 const BATCH_SIZE = 4;
 const SHIPMENT_PAGES = 1;
 const unverified = { status: 'UNVERIFIED' } as const;
+
+async function inBatches<T>(items: readonly T[], read: (item: T) => Promise<void>): Promise<void> {
+  for (let offset = 0; offset < items.length; offset += BATCH_SIZE) {
+    // An optional read failure leaves the row at its last verified state.
+    await Promise.allSettled(items.slice(offset, offset + BATCH_SIZE).map(read));
+  }
+}
 
 /** Per-request evidence only. A filtered page cannot establish an order total. */
 export async function readReturnListRefunds(
@@ -51,6 +61,7 @@ export async function readReturnListRefunds(
   // Share an order only within this page read. A recheck must verify its parties again.
   const orders = new Map<string, ReturnType<typeof fetchReturnOrder>>();
   const returnByReversal = new Map<string, string>();
+  const candidates: ReturnReversal[] = [];
   async function verify(row: ReturnRequest): Promise<void> {
     if (
       !row.resolvedAt ||
@@ -92,6 +103,7 @@ export async function readReturnListRefunds(
         return;
       }
       returnByReversal.set(reversalId, row.id);
+      candidates.push(checked.record);
     }
     refunds.set(
       row.id,
@@ -106,10 +118,15 @@ export async function readReturnListRefunds(
     );
   }
 
-  const bounded = resolved.slice(0, RETURNS_PER_PAGE);
-  for (let offset = 0; offset < bounded.length; offset += BATCH_SIZE) {
-    // A failed optional read leaves only its own row unverified.
-    await Promise.allSettled(bounded.slice(offset, offset + BATCH_SIZE).map(verify));
-  }
+  await inBatches(resolved.slice(0, RETURNS_PER_PAGE), verify);
+  // A later batch may invalidate an earlier reversal. Only link the remaining verified credits.
+  const transactionLink = createRefundTransactionLinkReader(session);
+  await inBatches(candidates, async (record) => {
+    const id = record.returnRequestId;
+    const refund = refunds.get(id);
+    if (refund?.status !== 'APPLIED') return;
+    const transactionHref = await transactionLink(record);
+    if (transactionHref) refunds.set(id, { ...refund, transactionHref });
+  });
   return refunds;
 }
