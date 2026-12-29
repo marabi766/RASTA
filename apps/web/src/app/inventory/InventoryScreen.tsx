@@ -6,6 +6,7 @@ import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplie
 import { cursorPaginationSchema, organizationIdSchema } from '@rasta/contracts';
 import Link from 'next/link';
 import type { ReactElement } from 'react';
+import { z } from 'zod';
 
 import {
   Alert,
@@ -36,13 +37,14 @@ import type { Binding } from '@/lib/unresolved-order';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { inventoryReadAccess } from '@/server/inventory-access';
-import { pageContext } from '@/server/page-context';
+import { pageContext, type PageParams } from '@/server/page-context';
 import { hasSellerRole } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import { sellerProductFilter } from '@/server/seller-offers';
-import type { WebSession } from '@/server/session';
+import { open, seal, type WebSession } from '@/server/session';
 import { sessionWriteRoles } from '@/server/session-organization';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
 import { fetchSuppliers } from '@/server/suppliers';
 import type {
@@ -273,12 +275,68 @@ const STOCK_FRAGMENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 type StockTarget = { readonly rowId: string; readonly productId: string };
 type StockTargets = ReadonlyMap<string, StockTarget | null>;
 
+const stockReview = z
+  .strictObject({
+    warehouse: z.string().refine(isWarehouseId),
+    productId: z.string().regex(PRODUCT_ID_PATTERN),
+    stockItemId: z.string().regex(STOCK_FRAGMENT_ID),
+    stockFocus: z.string().optional(),
+    pickingFocus: z.string().optional(),
+  })
+  .refine(({ stockFocus, pickingFocus }) => stockFocus === undefined || pickingFocus === undefined);
+type StockReview = z.infer<typeof stockReview>;
+
+// The performance action belongs to the whole table. Only a complete, filtered
+// balance identifies a particular stock row, even when the ledger is unavailable.
+function reviewedStock(
+  selection: InventorySelection | null,
+  query: InventoryQuery,
+): StockReview | undefined {
+  if (
+    !query.productId ||
+    selection?.warehouse.kind !== 'OK' ||
+    selection.warehouse.data.id !== query.warehouse ||
+    selection.stock?.kind !== 'OK'
+  )
+    return undefined;
+  const { items, hasMore, nextCursor } = selection.stock.data;
+  const [item] = items;
+  if (
+    hasMore ||
+    nextCursor !== null ||
+    items.length !== 1 ||
+    !item ||
+    item.warehouseId !== query.warehouse ||
+    item.productId !== query.productId
+  )
+    return undefined;
+  return stockReview.safeParse({
+    warehouse: query.warehouse,
+    productId: query.productId,
+    stockItemId: item.id,
+    stockFocus: query.stockFocus,
+    pickingFocus: query.pickingFocus,
+  }).data;
+}
+
+function stockRowId(id: string): string {
+  return `stock-row-${id}`;
+}
+
 /** Both tables use the same targets, scoped to this warehouse and this stock page. */
 function visibleStockTargets(
   selection: InventorySelection | null,
   query: InventoryQuery,
+  review: StockReview | undefined,
 ): StockTargets {
   const targets = new Map<string, StockTarget | null>();
+  if (review) {
+    targets.set(review.stockItemId, {
+      rowId: stockRowId(review.stockItemId),
+      productId: review.productId,
+    });
+    return targets;
+  }
   if (
     selection?.warehouse.kind !== 'OK' ||
     selection.stock?.kind !== 'OK' ||
@@ -301,7 +359,7 @@ function visibleStockTargets(
     ) {
       targets.set(item.id, null);
     } else {
-      targets.set(item.id, { rowId: `stock-row-${item.id}`, productId: item.productId });
+      targets.set(item.id, { rowId: stockRowId(item.id), productId: item.productId });
     }
   }
   return targets;
@@ -336,21 +394,71 @@ function OfferManagementLink({
 
 const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
 const SUPPLIER_MATCH_LIMIT = 2;
+const STOCK_REVIEW_SECONDS = 55 * 60;
+const stockOrigin = z.strictObject({ fromStock: z.string() });
 
-function stockSupplierPerformance(session: WebSession): Promise<ReactElement> | null {
-  if (!provincePageEnabled('/suppliers') || !provincePageEnabled('/inventory')) return null;
+function stockSupplierOrganization(session: WebSession): string | null {
+  if (
+    !provincePageEnabled('/suppliers') ||
+    !provincePageEnabled('/inventory') ||
+    !provincePageEnabled(SELLER_OFFERS)
+  )
+    return null;
   const actor = supplierActor(session);
-  const scope = supplierRecordScope(session);
   const organizationId = actor?.organizationId;
   if (
     !actor ||
-    !scope ||
     !organizationId ||
+    !hasSellerRole(actor.roles) ||
     !canActAsSupplier(actor, organizationId) ||
     !organizationIdSchema.safeParse(organizationId).success ||
     !inventoryReadAccess(actor.roles, webServerEnv()).origin
   )
     return null;
+  return organizationId;
+}
+
+function stockReviewPurpose(supplierId: string): string {
+  return `supplier-stock-review:${supplierId}`;
+}
+
+// The signature binds the opaque selection to this login, acting organization
+// and supplier. Recheck the nested offer or picking link before carrying it back.
+export function supplierStockReturn(
+  session: WebSession,
+  query: PageParams,
+  supplier: { readonly id: string; readonly organizationId: string },
+): { href: string; origin: z.infer<typeof stockOrigin> } | undefined {
+  const origin = stockOrigin.safeParse(query).data;
+  if (!origin || stockSupplierOrganization(session) !== supplier.organizationId) return undefined;
+  const payload = verifyPayload(
+    session,
+    stockReviewPurpose(supplier.id),
+    origin.fromStock,
+    z.object({ sealed: z.string() }),
+  );
+  const review = payload && open(payload.sealed, webServerEnv().WEB_SESSION_SECRET, stockReview);
+  if (!review) return undefined;
+  const selection = { ...review, context: pageContext(session) };
+  if (
+    (review.stockFocus !== undefined &&
+      readStockFocus(session, review.stockFocus)?.productId !== review.productId) ||
+    (review.pickingFocus !== undefined && !pickingReturnHref(session, selection))
+  )
+    return undefined;
+  return {
+    href: `${inventoryHref(selection, {})}#${stockRowId(review.stockItemId)}`,
+    origin,
+  };
+}
+
+function stockSupplierPerformance(
+  session: WebSession,
+  review: StockReview | undefined,
+): Promise<ReactElement> | null {
+  const organizationId = stockSupplierOrganization(session);
+  const scope = supplierRecordScope(session);
+  if (!scope || !organizationId) return null;
 
   // A second record or an incomplete directory page cannot establish one owner.
   // Leave the private measurement to the supplier page, which rechecks ownership.
@@ -371,20 +479,28 @@ function stockSupplierPerformance(session: WebSession): Promise<ReactElement> | 
         SUPPLIER_SEGMENT.test(supplier.id)
           ? supplierRecordHref(scope, supplier)
           : null;
-      if (!path) {
+      if (!path || !supplier) {
         return (
           <p dir="rtl" className="text-sm text-content-muted">
             گزارش عملکرد تأمین‌کننده در دسترس نیست.
           </p>
         );
       }
+      const fromStock = review
+        ? signPayload(
+            session,
+            stockReviewPurpose(supplier.id),
+            { sealed: seal(review, webServerEnv().WEB_SESSION_SECRET) },
+            STOCK_REVIEW_SECONDS,
+          )
+        : undefined;
       return (
         <ButtonLink
           dir="rtl"
           href={contextHref(
             pageContext(session),
             `${path}#supplier-performance`,
-            {},
+            { fromStock },
             { bindPath: true },
           )}
           tone="secondary"
@@ -435,7 +551,8 @@ export function inventoryView(
     session && !requested.stockFocus && !denied ? pickingReturnHref(session, requested) : null;
   const query = pickingReturn ? requested : { ...requested, pickingFocus: undefined };
   const selection = visibleSelection(props);
-  const stockTargets = visibleStockTargets(selection, query);
+  const review = reviewedStock(selection, query);
+  const stockTargets = visibleStockTargets(selection, query, review);
   const roles = session && sessionWriteRoles(session);
   const choosingWarehouse = query.stockFocus && !query.warehouse && warehouses.kind === 'OK';
   const canManageOffers = Boolean(
@@ -513,7 +630,7 @@ export function inventoryView(
     canManageOffers &&
     selection?.warehouse.kind === 'OK' &&
     selection.warehouse.data.id === query.warehouse
-      ? stockSupplierPerformance(session)
+      ? stockSupplierPerformance(session, review)
       : null;
   return performance ? performance.then(renderView) : renderView(null);
 }

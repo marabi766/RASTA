@@ -51,7 +51,11 @@ export interface SupplierDetailScreenProps {
   readonly retry?: {
     readonly id: string;
     readonly context: string;
-    readonly origin?: SupplierComparison | { readonly fromOrder: string } | undefined;
+    readonly origin?:
+      | SupplierComparison
+      | { readonly fromOrder: string }
+      | { readonly fromStock: string }
+      | undefined;
   };
   readonly performance?: ReadResult<SupplierPerformance> | undefined;
   /**
