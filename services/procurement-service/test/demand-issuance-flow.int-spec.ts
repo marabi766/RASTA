@@ -1,4 +1,7 @@
-import { rfqIssuedPayloadSchema } from '@rasta/contracts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { quotationSubmittedPayloadSchema, rfqIssuedPayloadSchema } from '@rasta/contracts';
+import { expectNotDisclosed } from '@rasta/testing';
+import request from 'supertest';
 import {
   aggregationViewSchema,
   authenticatedDemandReceiptSchema,
@@ -6,25 +9,36 @@ import {
   type AuthenticatedDemandReceipt,
 } from '../src/demand/dto';
 import { demandIdsDigest } from '../src/events/events';
-import { rfqViewSchema } from '../src/rfq/dto';
-import { buyer, client, key } from './api-helpers';
+import { authenticatedQuotationReceiptSchema, quotationListSchema } from '../src/quotation/dto';
+import { rfqViewSchema, type RfqView } from '../src/rfq/dto';
+import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
+import { actor, buyer, client, key } from './api-helpers';
 import { newProductId } from './helpers';
-import { HOUR, startRfqApi, T0, type RfqHarness } from './rfq-helpers';
+import { AFTER_READY, HOUR, startRfqApi, T0, type RfqHarness } from './rfq-helpers';
 
 const MIN_QUANTITY = 5;
 const WINDOW_HOURS = 10;
 const CLOSE = new Date(T0.getTime() + WINDOW_HOURS * HOUR);
 const ISSUER = 'USR-ISSUER';
+const CONFIRMER = 'USR-CONFIRMER';
+const SUBMISSION_WINDOW_MS = 8_000;
 
 describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
   let h: RfqHarness;
 
   beforeAll(async () => {
     h = await startRfqApi({
+      AUDIT_SERVICE_URL: 'http://audit.test',
+      PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
       PROCUREMENT_AGGREGATION_MIN_QUANTITY: String(MIN_QUANTITY),
       PROCUREMENT_AGGREGATION_WINDOW_HOURS: String(WINDOW_HOURS),
       PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'CLOSE',
     });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    h?.clock.set(null);
   });
 
   afterAll(async () => {
@@ -179,6 +193,229 @@ describe('demand window through RFQ issuance (ADR-070 §§ 2–3)', () => {
     expect(await rows(organizationId)).toEqual(persisted);
     expect(await h.events(organizationId, 'RFQ_ISSUED')).toEqual(events);
     expect(await rows(other)).toEqual([]);
+  });
+
+  async function issueGroupedRfq(): Promise<{
+    issued: RfqView;
+    first: ReturnType<typeof client>;
+    supplier: string;
+    rival: string;
+  }> {
+    const { api, clock } = h;
+    clock.set(null);
+    const issueAt = new Date((await clock.now(api.prisma.client)).getTime() - HOUR);
+    const timeToReady = AFTER_READY.getTime() - T0.getTime();
+    const { organizationId, aggregation } = await h.readyAggregation(
+      h.org(),
+      new Date(issueAt.getTime() - timeToReady),
+    );
+    expect(aggregationViewSchema.parse(aggregation)).toMatchObject({
+      organizationId,
+      status: 'READY',
+      demandCount: 2,
+      totalQuantity: MIN_QUANTITY,
+    });
+
+    // Issue in the past, then use the database clock for both the receipts and the close.
+    clock.set(null);
+    const deadline = new Date(
+      (await clock.now(api.prisma.client)).getTime() + SUBMISSION_WINDOW_MS,
+    );
+    clock.set(issueAt);
+    const body = h.issueBody(aggregation, { quotationClosingAt: deadline.toISOString() });
+    const supplier = body.invitedSupplierOrganizationIds[0]!;
+    const rival = body.invitedSupplierOrganizationIds[1]!;
+    const first = h.admin(organizationId, ISSUER);
+    const issued = rfqViewSchema.parse(
+      (await first.issueRfq(aggregation.id, body).expect(201)).body,
+    );
+    expect(issued).toMatchObject({
+      organizationId,
+      aggregationId: aggregation.id,
+      productId: aggregation.productId,
+      status: 'PUBLISHED',
+      quotationClosingAt: deadline.toISOString(),
+      totalQuantity: MIN_QUANTITY,
+      invitedSupplierOrganizationIds: [supplier, rival].sort(),
+    });
+    clock.set(null);
+    return { issued, first, supplier, rival };
+  }
+
+  it('accepts one sealed bid on reinstatement and reveals it only after authorized opening', async () => {
+    const { api, clock } = h;
+    const { issued, first, supplier, rival } = await issueGroupedRfq();
+    const { id, organizationId } = issued;
+    const deadline = Date.parse(issued.quotationClosingAt);
+    const person = { rastaUserId: 'USR-QUOTER' };
+    const token = actor(supplier, ['SUPPLIER'], person);
+    const revoked = actor(supplier, ['PROCUREMENT_USER'], person);
+    const invitee = client(api, token);
+    const invitation = await invitee.rfq(id).expect(200);
+    expect(invitation.body).not.toHaveProperty('invitedSupplierOrganizationIds');
+    expectNotDisclosed(invitation.body, [rival]);
+    const content = {
+      unitPriceMinor: '9007199254740993',
+      answers: [
+        { criterionCode: 'PRICE', answer: 'قیمت محرمانه قطعه' },
+        { criterionCode: 'ISO', answer: 'گواهی محرمانه' },
+      ],
+      note: 'یادداشت محرمانه',
+    };
+    const confidential = [
+      content.unitPriceMinor,
+      ...content.answers.map((a) => a.answer),
+      content.note,
+    ];
+    const put = (bearer: string, k = key(), expectedRevision?: number): request.Test =>
+      request(api.app.getHttpServer())
+        .put('/v1/rfqs/' + id + '/quotations/mine')
+        .set('authorization', 'Bearer ' + bearer)
+        .set('idempotency-key', k)
+        .send({ content, expectedRevision });
+
+    // Neither a missing role nor a suspension after invitation can consume the submission key.
+    const k = key();
+    const forbidden = await put(revoked, k).expect(403);
+    h.supplier.set(supplier, 'SUSPENDED');
+    const denied = await put(token, k).expect(422);
+    expect(denied.body.details[0].code).toBe('SUPPLIER_NOT_ELIGIBLE');
+    expect(await h.events(organizationId, 'QUOTATION_SUBMITTED')).toEqual([]);
+    await first.quotations(id).expect(200, { rfqId: id, opened: false, count: 0, items: [] });
+
+    h.supplier.set(supplier, 'ELIGIBLE');
+    const accepted = await put(token, k).expect(200);
+    const receipt = authenticatedQuotationReceiptSchema.parse(accepted.body);
+    expect(receipt).toMatchObject({ rfqId: id, revision: 1, status: 'SUBMITTED' });
+    expect(Date.parse(receipt.receivedAt)).toBeLessThan(deadline);
+    await put(token, k).expect(200, accepted.body);
+    const revokedReplay = await put(revoked, k).expect(403);
+    const duplicate = await put(token).expect(409);
+    const events = await h.events(organizationId, 'QUOTATION_SUBMITTED');
+    expect(events).toHaveLength(1);
+    const bid = quotationSubmittedPayloadSchema.parse(events[0]);
+    expect(bid).toMatchObject({
+      organizationId,
+      rfqId: id,
+      supplierOrganizationId: supplier,
+      submittedBy: person.rastaUserId,
+      quotationId: receipt.quotationId,
+      revision: 1,
+      receivedAt: receipt.receivedAt,
+      receipt: receipt.receipt,
+      contentCommitment: receipt.contentCommitment,
+    });
+
+    const sealed = { rfqId: id, opened: false, count: 1, items: [{ receivedAt: bid.receivedAt }] };
+    await first.quotations(id).expect('Cache-Control', 'private, no-store').expect(200, sealed);
+    const fetchChain = jest
+      .spyOn(api.get(RfqEvidenceClient), 'fetchChain')
+      .mockRejectedValue(new Error('Unexpected receipt lookup before close'));
+    const early = await first.openQuotations(id, { expectedVersion: issued.version }).expect(409);
+    expect(early.body).toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+    expect(fetchChain).not.toHaveBeenCalled();
+
+    // PostgreSQL enforces the deadline even while the RFQ is still PUBLISHED.
+    for (;;) {
+      const remaining = deadline - (await clock.now(api.prisma.client)).getTime();
+      if (remaining <= 0) break;
+      await delay(remaining);
+    }
+    const late = await put(actor(rival, ['SUPPLIER'])).expect(422);
+    expect(late.body.details[0].code).toBe('QUOTATION_WINDOW_CLOSED');
+    const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
+    const revision = await put(token, key(), receipt.revision).expect(422);
+    expect(revision.body.details[0].code).toBe('QUOTATION_WINDOW_CLOSED');
+    expect(await h.events(organizationId, 'QUOTATION_SUBMITTED')).toEqual(events);
+    expect(await h.events(organizationId, 'QUOTATION_REVISED')).toEqual([]);
+
+    // Supply only the actual outbox link to the audit client. Opening verifies it against the seal.
+    fetchChain.mockResolvedValue({
+      rfqId: id,
+      genesis: bid.previousReceipt,
+      head: bid.receipt,
+      links: [
+        {
+          seq: 1,
+          quotationId: bid.quotationId,
+          revision: bid.revision,
+          receivedAt: bid.receivedAt,
+          contentCommitment: bid.contentCommitment,
+          ciphertextSha256: bid.ciphertextSha256,
+          previousReceipt: bid.previousReceipt,
+          receipt: bid.receipt,
+        },
+      ],
+    });
+    const proposal = await first
+      .openQuotations(id, { expectedVersion: closed.version })
+      .expect(202);
+    expect(fetchChain).toHaveBeenCalledWith(organizationId, id);
+    const confirmation = { expectedVersion: closed.version, proposal: proposal.body };
+    const self = await first.openQuotations(id, confirmation).expect(403);
+    await first.quotations(id).expect(200, sealed);
+    expect(await h.events(organizationId, 'QUOTATIONS_OPENED')).toEqual([]);
+    expectNotDisclosed(
+      [early.body, proposal.body, self.body],
+      [supplier, bid.quotationId, ...confidential],
+    );
+    await h
+      .admin(organizationId, CONFIRMER)
+      .openQuotations(id, confirmation)
+      .expect(200, {
+        rfqId: id,
+        status: 'EVALUATING',
+        version: closed.version + 1,
+      });
+    const opened = await first
+      .quotations(id)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
+    expect(quotationListSchema.parse(opened.body)).toEqual({
+      rfqId: id,
+      opened: true,
+      count: 1,
+      items: [
+        {
+          quotationId: bid.quotationId,
+          supplierOrganizationId: supplier,
+          receivedAt: bid.receivedAt,
+          status: 'SUBMITTED',
+          content,
+        },
+      ],
+    });
+    const opening = await h.events(organizationId, 'QUOTATIONS_OPENED');
+    expect(opening).toEqual([
+      {
+        rfqId: id,
+        organizationId,
+        rfqVersion: closed.version + 1,
+        quotationCount: 1,
+        proposedBy: ISSUER,
+        actorId: CONFIRMER,
+        outcome: 'OPENED',
+      },
+    ]);
+    const reader = await client(api, buyer(organizationId)).quotations(id).expect(403);
+    const other = await h.admin(h.org()).quotations(id).expect(404);
+    const invited = await invitee.quotations(id).expect(404);
+    const refusals = [
+      forbidden,
+      denied,
+      revokedReplay,
+      duplicate,
+      late,
+      revision,
+      reader,
+      other,
+      invited,
+    ];
+    expectNotDisclosed(
+      refusals.map((response) => response.body),
+      [receipt.receiptTag, receipt.receipt, receipt.contentCommitment, ...confidential],
+    );
+    expectNotDisclosed([accepted.body, events, opening], confidential);
   });
 
   it('lapses a window one unit short even when foreign or late demand would fill the gap', async () => {

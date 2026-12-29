@@ -3,6 +3,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { generateSealingKeyPair, SealingScheme } from '@rasta/sealing';
 import { receiptLink } from '../../test/receipt-link';
 import { criteriaDigest } from '../rfq/dto';
+import type { StandingOfOrganization } from '../rfq/supplier-standing.client';
 import { toCriterionView } from '../rfq/views';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
@@ -113,15 +114,13 @@ function fixture(command: Command, offset: number, revision = 2) {
     receiptOf.mockResolvedValue(link.receipt);
   });
   const rfqs = { invitedRecord: async () => seen };
-  const standing = {
-    fetchStanding: async () => ({
-      organizationId: supplier,
-      asOf: now.toISOString(),
-      goodsSupplyApprovedAt: now.toISOString(),
-      contractingApprovedAt: null,
-      suspensions: [],
-    }),
-  };
+  const fetchStanding = jest.fn(async (): Promise<StandingOfOrganization> => ({
+    organizationId: supplier,
+    asOf: now.toISOString(),
+    goodsSupplyApprovedAt: now.toISOString(),
+    contractingApprovedAt: null,
+    suspensions: [],
+  }));
   const publisher = { enqueue: jest.fn() };
   const fence = {
     hold: jest.fn(),
@@ -135,7 +134,7 @@ function fixture(command: Command, offset: number, revision = 2) {
       new ProcurementAccess(env),
       publisher,
       { now: async () => now },
-      standing,
+      { fetchStanding },
       { requestDigest: jest.fn().mockReturnValue('digest') },
       env,
     ] as unknown as ConstructorParameters<typeof QuotationService>),
@@ -195,6 +194,7 @@ function fixture(command: Command, offset: number, revision = 2) {
   };
   return {
     run,
+    fetchStanding,
     seen,
     locked,
     expectRefusal,
@@ -320,6 +320,58 @@ describe.each(['submit', 'revise'] as const)('issued criteria before %s', (comma
 describe('receipt evidence under the RFQ append lock', () => {
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('only seals after reinstatement and records the fresh standing on the first receipt', async () => {
+    const f = fixture('submit', 9);
+    const seal = jest.spyOn(SealingScheme.prototype, 'seal');
+    const suspension = {
+      suspensionId: 'SUS_1',
+      suspendedAt: at(3).toISOString(),
+      reinstatedAt: null,
+    };
+    const suspended = {
+      organizationId: supplier,
+      asOf: at(4).toISOString(),
+      goodsSupplyApprovedAt: issuedAt.toISOString(),
+      contractingApprovedAt: null,
+      suspensions: [suspension],
+    };
+    const restoredAt = at(8);
+    f.fetchStanding.mockResolvedValueOnce(suspended).mockResolvedValueOnce({
+      ...suspended,
+      asOf: restoredAt.toISOString(),
+      suspensions: [{ ...suspension, reinstatedAt: at(7).toISOString() }],
+    });
+
+    await expect(f.run()).rejects.toMatchObject({
+      status: 422,
+      message: 'Quotation refused: SUPPLIER_NOT_ELIGIBLE',
+    });
+    expect(f.fence.hold).not.toHaveBeenCalled();
+    expect(seal).not.toHaveBeenCalled();
+    f.expectNoEffects();
+
+    const view = await f.run();
+    expect(f.fetchStanding.mock.calls).toEqual([[supplier], [supplier]]);
+    expect(seal).toHaveBeenCalledTimes(1);
+    expect(f.tx.quotation.create).toHaveBeenCalledTimes(1);
+    expect(f.repository.insertReceipt).toHaveBeenCalledTimes(1);
+    expect(f.repository.insertReceipt).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({
+        organizationId: f.rfq.organizationId,
+        rfqId,
+        quotationId: view.quotationId,
+        seq: 1,
+        revision: 1,
+        eligibleAsOf: restoredAt,
+        receivedAt: at(9),
+        receipt: view.receipt,
+      }),
+    );
+    expect(f.publisher.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.fence.complete).toHaveBeenCalledWith(f.tx, view);
   });
 
   function otherLink(
