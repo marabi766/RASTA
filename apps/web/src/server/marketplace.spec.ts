@@ -155,6 +155,42 @@ describe('searching the catalogue', () => {
   }));
   const cursor = cursorFor('PRD_26');
 
+  it.each([1_000_000, '003'])(
+    'carries quantity %s through continuation and comparison without changing qualification',
+    async (quantity) => {
+      const search = answering({ items: [PRODUCT], nextCursor: null });
+      const detail = answering({ items: [OFFER] });
+      const sort = 'PRICE_ASC';
+      const result = await withFetch(search.impl, () =>
+        searchProducts(SESSION, { quantity, sort, cursor }),
+      );
+      expect(result).toStrictEqual({ kind: 'OK', data: { items: [PRODUCT], nextCursor: null } });
+      const offers = await withFetch(detail.impl, () =>
+        fetchOffers(SESSION, PRODUCT.id, sort, quantity),
+      );
+      expect(offers).toStrictEqual({ kind: 'OK', data: { items: [OFFER] } });
+      const params = { sort, quantity: String(Number(quantity)) };
+      expect(Object.fromEntries(new URL(search.urls[0]!).searchParams)).toEqual({
+        ...params,
+        cursor,
+      });
+      expect(Object.fromEntries(new URL(detail.urls[0]!).searchParams)).toEqual(params);
+    },
+  );
+
+  it.each([0, -1, 1.5, 1_000_001, NaN, Infinity, '', ' 2', '1e2', '2.0', '1000001'])(
+    'refuses invalid quantity %s on both reads before contacting the gateway',
+    async (quantity) => {
+      const { impl, urls } = answering({ items: [] });
+      const refusal = { kind: 'UNAVAILABLE', status: 400, correlationId: expect.any(String) };
+      await withFetch(impl, async () => {
+        expect(await searchProducts(SESSION, { quantity })).toStrictEqual(refusal);
+        expect(await fetchOffers(SESSION, PRODUCT.id, undefined, quantity)).toStrictEqual(refusal);
+      });
+      expect(urls).toEqual([]);
+    },
+  );
+
   it('continues the same tenant search and preserves the exact price and availability', async () => {
     const filters = { q: 'شیلنگ + بست', category: 'PARTS', sort: 'PRICE_DESC', limit: 25 } as const;
     const first = answering({ items, nextCursor: cursor });

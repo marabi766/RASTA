@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
+import { ID_PREFIXES, numberInput, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
+import { PLACE_ORDER_LIMITS } from '../lib/place-order-fields';
 import { callGateway, GatewayOutcomeUnknownError, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
@@ -22,6 +23,9 @@ import type { ReadResult } from './assets';
 export const OFFER_SORTS = ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'] as const;
 export const PRODUCT_SEARCH_LIMITS = [25, 50, 100] as const;
 const DEFAULT_SEARCH_LIMIT = PRODUCT_SEARCH_LIMITS[0];
+const catalogueQuantity = numberInput(
+  z.number().int().min(1).max(PLACE_ORDER_LIMITS.quantity.max),
+).optional();
 
 const offerSchema = z.object({
   id: z.string(),
@@ -148,6 +152,8 @@ export interface ProductSearchQuery {
   readonly q?: string;
   readonly category?: string;
   readonly sort?: (typeof OFFER_SORTS)[number];
+  /** Order links carry decimal text. Forward only a validated count to the API. */
+  readonly quantity?: string | number;
   readonly limit?: (typeof PRODUCT_SEARCH_LIMITS)[number];
 }
 
@@ -161,6 +167,7 @@ function productSearchPath(query: ProductSearchRequest): string {
   if (query.q) params.set('q', query.q);
   if (query.category) params.set('category', query.category);
   if (query.sort) params.set('sort', query.sort);
+  if (query.quantity !== undefined) params.set('quantity', String(query.quantity));
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   if (query.cursor !== undefined) params.set('cursor', query.cursor);
   const search = params.toString();
@@ -172,12 +179,16 @@ export function searchProducts(
   session: WebSession,
   query: ProductSearchRequest = {},
 ): Promise<ReadResult<ProductPage>> {
-  if (query.cursor !== undefined && !catalogueCursor.safeParse(query.cursor).success) {
+  const quantity = catalogueQuantity.safeParse(query.quantity);
+  if (
+    !quantity.success ||
+    (query.cursor !== undefined && !catalogueCursor.safeParse(query.cursor).success)
+  ) {
     return Promise.resolve({ kind: 'UNAVAILABLE', status: 400, correlationId: randomUUID() });
   }
   return read(
     session,
-    productSearchPath(query),
+    productSearchPath({ ...query, quantity: quantity.data }),
     productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT, query.cursor),
     { unreadableBodyIsMalformed: true },
   );
@@ -221,9 +232,15 @@ export function fetchOffers(
   session: WebSession,
   productId: string,
   sort?: (typeof OFFER_SORTS)[number],
+  quantity?: ProductSearchQuery['quantity'],
 ): Promise<ReadResult<OffersPage>> {
+  const count = catalogueQuantity.safeParse(quantity);
+  if (!count.success) {
+    return Promise.resolve({ kind: 'UNAVAILABLE', status: 400, correlationId: randomUUID() });
+  }
   const params = new URLSearchParams();
   if (sort) params.set('sort', sort);
+  if (count.data !== undefined) params.set('quantity', String(count.data));
   const search = params.toString();
 
   return read(
