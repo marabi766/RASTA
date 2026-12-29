@@ -86,6 +86,7 @@ const fixtureRow = z.strictObject({
   pending: record.nullable(),
   purchases: record.nullable(),
   issuances: record.nullable(),
+  refunds: record.optional(),
 });
 const postingChange = z.strictObject({
   expected: z.string().nullable(),
@@ -94,6 +95,7 @@ const postingChange = z.strictObject({
 const postingChanges = z.strictObject({
   purchases: postingChange.optional(),
   issuances: postingChange.optional(),
+  refunds: postingChange.optional(),
   replacePending: z.string().optional(),
   clearPending: z.literal(true).optional(),
 });
@@ -101,7 +103,14 @@ type FixtureRow = z.infer<typeof fixtureRow>;
 const empty: FixtureRow = { pending: null, purchases: null, issuances: null };
 // A single byte can take six bytes when escaped in JSON.
 const maxRowBytes =
-  Buffer.byteLength(JSON.stringify(empty)) + Object.keys(empty).length * 6 * maxPendingFixtureBytes;
+  Buffer.byteLength(JSON.stringify({ ...empty, refunds: null })) +
+  Object.keys(fixtureRow.shape).length * 6 * maxPendingFixtureBytes;
+
+function withRefunds(row: FixtureRow, refunds: string | null | undefined): FixtureRow {
+  if (refunds === null) delete row.refunds;
+  else if (refunds !== undefined) row.refunds = refunds;
+  return row;
+}
 
 function isEmpty(row: FixtureRow): boolean {
   return Object.values(row).every((value) => value === null);
@@ -126,6 +135,7 @@ function recoveryView(
   return {
     read: (id) => (id === organizationId && store.read(id) === expected ? expected : null),
     readPurchases: (id) => (id === organizationId ? store.readPurchases(id) : undefined),
+    readRefunds: (id) => (id === organizationId ? store.readRefunds?.(id) : undefined),
     readIssuances: (id) => (id === organizationId ? store.readIssuances(id) : undefined),
     // A recovery journal can only change work together with its posting evidence.
     create: () => false,
@@ -268,22 +278,40 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     readPurchases(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.purchases);
     },
+    readRefunds(organizationId) {
+      return access(
+        organizationId,
+        undefined,
+        (db) => load(db, organizationId).row.refunds ?? null,
+      );
+    },
     readIssuances(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.issuances);
     },
     readIdlePostings(organizationId) {
       return access(organizationId, null, (db) => {
-        const { row } = load(db, organizationId);
-        return row.pending === null ? { purchases: row.purchases, issuances: row.issuances } : null;
+        const { pending, ...snapshot } = load(db, organizationId).row;
+        return pending === null ? snapshot : null;
       });
     },
-    savePurchase(organizationId, advance) {
+    saveRefunds(organizationId, advance) {
+      return update(
+        organizationId,
+        (row) => {
+          if (row.pending !== null) return null;
+          const refunds = advance(row);
+          return refunds ? { ...row, refunds } : null;
+        },
+        'immediate',
+      );
+    },
+    savePurchase(organizationId, advance, refunds) {
       return update(
         organizationId,
         (row) => {
           if (row.pending !== null) return null;
           const purchases = advance(row);
-          return purchases ? { ...row, purchases } : null;
+          return purchases ? withRefunds({ ...row, purchases }, refunds) : null;
         },
         'immediate',
       );
@@ -358,6 +386,12 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
           if (row[key] !== change.expected || (row[key] !== null && change.record === null))
             return null;
           next[key] = change.record;
+        }
+        if (changes.refunds) {
+          const { expected, record } = changes.refunds;
+          if (!changes.purchases || (row.refunds ?? null) !== expected) return null;
+          if (pending === null && record !== expected) return null;
+          return withRefunds(next, record);
         }
         return next;
       });

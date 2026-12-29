@@ -542,14 +542,18 @@ function statementPortal() {
 }
 
 function statementChecks(app: INestApplication, query: jest.Mock, foreignStatus: 200 | 403 = 200) {
-  const checkStatement = async (compensationPoints: string, netPoints: string): Promise<void> => {
+  const checkStatement = async (
+    ...balance: [] | [compensationPoints: string, netPoints: string]
+  ): Promise<void> => {
     const reads = query.mock.calls.length;
     await post(app)
       .send({ orderId })
       .expect('Cache-Control', 'private, no-store')
       .expect(200, {
         source: 'FIXTURE',
-        statement: { originalPoints: '5', compensationPoints, netPoints },
+        statement: balance.length
+          ? { originalPoints: '5', compensationPoints: balance[0], netPoints: balance[1] }
+          : null,
       });
     for (const [token, id] of [
       [reader(), 'ORD_00000000000000000000000002'],
@@ -592,7 +596,8 @@ function statementChecks(app: INestApplication, query: jest.Mock, foreignStatus:
 async function purchaseConsumerFixture() {
   const env = testEnvironment(provinceJson('parts', 'rewards'));
   const { adapters, commits, resolveSettlement, query, settlement } = rewardFixture();
-  const { reservation, readReversal, reversalDb } = adapters.createPurchase();
+  const { reservation, readReversal: readOwnerReversal, reversalDb } = adapters.createPurchase();
+  const readReversal = jest.fn(readOwnerReversal);
   const decision = await runWithContext(system, () =>
     reservePurchasePoints(event, { ...reservation, profile: env.RASTA_PROVINCE_PROFILE }, at),
   );
@@ -650,13 +655,11 @@ async function purchaseConsumerFixture() {
       store,
       savePurchase,
       deliver: (input: unknown) => runWithContext(system, () => consumer.handlePurchase(input)),
-      postings: () =>
-        runWithContext(
-          system,
-          () =>
-            journal
-              .restorePurchases({ organizationId }, reversalDb)
-              ?.checkpointTenant({ organizationId })?.postings,
+      history: () =>
+        runWithContext(system, () =>
+          journal
+            .restorePurchases({ organizationId }, reversalDb)
+            ?.checkpointTenant({ organizationId }),
         ),
       checkpoint: () => runWithContext(system, () => store.readIdlePostings?.(organizationId)),
       ...statementChecks(app, query, 403),
@@ -668,6 +671,7 @@ async function purchaseConsumerFixture() {
     settlement,
     resolveSettlement,
     readFixture,
+    readReversal,
     unexpected,
     open,
     evaluation,
@@ -1112,6 +1116,116 @@ describe('provincial reward statements through AppModule', () => {
     expect(readIssuance).not.toHaveBeenCalled();
   });
 
+  it.each(['REVERSED', 'SETTLED'] as const)(
+    'keeps a refund before settlement excluded across cold restarts with %s evidence',
+    async (status) => {
+      const fixture = await purchaseConsumerFixture();
+      const { env, query, readReversal } = fixture;
+      const directory = createPendingFixtureDirectory();
+      const purchase = { ...scope, settlementId };
+      let active: RewardTriggerConsumer | undefined;
+      async function restart() {
+        await active?.stop();
+        await closeHarness();
+        harness = await start(undefined, undefined, env);
+        const worker = await fixture.open(harness.app, directory);
+        active = worker.consumer;
+        return worker;
+      }
+
+      try {
+        harness = await start(undefined, undefined, env);
+        const record = completionSchema.parse(await completionRecord(harness.app));
+        const first = await fixture.open(harness.app, directory);
+        active = first.consumer;
+        async function refund(worker: typeof first, early: boolean): Promise<void> {
+          query
+            .mockClear()
+            .mockResolvedValueOnce([target])
+            .mockResolvedValueOnce([reversedBeforePosting]);
+          const delivery = worker.deliver(applied);
+          if (early)
+            await expect(delivery).rejects.toMatchObject({
+              code: ERROR_CODES.INTERNAL_ERROR,
+              message: 'Purchase delivery was not committed',
+            });
+          else await expect(delivery).resolves.toBe('SKIPPED');
+          expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+            caseScope,
+            grantScope,
+          ]);
+        }
+
+        // No completion claim yet. The consumer must leave the refund retryable.
+        await refund(first, true);
+        expect(first.checkpoint()).toEqual({
+          purchases: null,
+          issuances: null,
+          refunds: expect.any(String),
+        });
+        expect(first.savePurchase).not.toHaveBeenCalled();
+        // With no committed history the reader is closed, including for the owner.
+        await post(harness.app).send({ orderId }).expect(403);
+
+        const late = await restart();
+        if (status === 'REVERSED') {
+          readReversal.mockReturnValueOnce({
+            ...purchase,
+            status,
+            cases: ['APPLIED'],
+            fullyReversed: true,
+          });
+        }
+        await expect(late.deliver(record)).resolves.toBe('SKIPPED');
+        expect(readReversal).toHaveBeenLastCalledWith(purchase);
+        expect(late.savePurchase).toHaveBeenCalledTimes(1);
+        const saved = late.checkpoint();
+        expect(saved).toEqual({ purchases: expect.any(String), issuances: null });
+        const history = late.history();
+        expect(history).toMatchObject({
+          postings: [],
+          excluded: [{ purchase, afterPostings: 0, status: 'REVERSED_BEFORE_AWARD' }],
+        });
+        await late.checkStatement();
+
+        const replay = await restart();
+        await replay.checkStatement();
+        const unavailable = { code: ERROR_CODES.UPSTREAM_UNAVAILABLE };
+        readReversal.mockImplementationOnce(() => {
+          throw new Error('owner unavailable');
+        });
+        await expect(replay.deliver(record)).rejects.toMatchObject(unavailable);
+        query.mockClear().mockRejectedValueOnce(new Error('owner unavailable'));
+        await expect(replay.deliver(applied)).rejects.toMatchObject(unavailable);
+        expect(query.mock.calls.map(([, selection]) => selection)).toEqual([caseScope]);
+        readReversal.mockReturnValueOnce({
+          ...purchase,
+          organizationId: foreign,
+          status: 'SETTLED',
+          cases: [],
+          fullyReversed: false,
+        });
+        await expect(replay.deliver(record)).rejects.toMatchObject({
+          reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+        });
+        // Both owners now report stale clearance. Replay the completion before
+        // any duplicate refund could re-establish the exclusion in memory.
+        await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
+        await refund(replay, false);
+        await refund(replay, false);
+        await expect(replay.deliver(record)).resolves.toBe('SKIPPED');
+        expect(replay.history()).toStrictEqual(history);
+        expect(replay.checkpoint()).toEqual(saved);
+        expect(replay.savePurchase).not.toHaveBeenCalled();
+        expect(fixture.unexpected).not.toHaveBeenCalled();
+        await replay.checkStatement();
+      } finally {
+        await active?.stop();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('keeps one settled refund across a consumer restart, late deliveries and a conflicting completion', async () => {
     const fixture = await purchaseConsumerFixture();
     const { env, query, resolveSettlement } = fixture;
@@ -1124,7 +1238,7 @@ describe('provincial reward statements through AppModule', () => {
       active = first.consumer;
       await expect(first.deliver(record)).resolves.toBeUndefined();
       await first.checkStatement('0', String(points));
-      const [posting] = first.postings() ?? [];
+      const [posting] = first.history()?.postings ?? [];
       const purchase = { ...scope, settlementId };
       expect(posting).toMatchObject({ purchase, grants: [{ ruleId, points }], offsets: [] });
       const [grant] = posting.grants;
@@ -1153,7 +1267,7 @@ describe('provincial reward statements through AppModule', () => {
       await first.checkStatement(String(-points), '0');
       const saved = first.checkpoint();
       expect(saved).toEqual({ purchases: expect.any(String), issuances: null });
-      const compensated = first.postings();
+      const compensated = first.history()?.postings;
       expect(first.savePurchase).toHaveBeenCalledTimes(2);
       expect(compensated).toMatchObject([
         { purchase, grants: [grant], offsets: [{ grantId: grant.id, points: String(-points) }] },
@@ -1228,7 +1342,7 @@ describe('provincial reward statements through AppModule', () => {
       await refund(replay, 'SKIPPED');
       await replay.checkStatement(String(-points), '0');
       expect(replay.checkpoint()).toEqual(saved);
-      expect(replay.postings()).toStrictEqual(compensated);
+      expect(replay.history()?.postings).toStrictEqual(compensated);
       expect(resolveSettlement).toHaveBeenCalledTimes(3);
       expect(replay.savePurchase).not.toHaveBeenCalled();
       expect(fixture.readFixture).toHaveBeenCalledTimes(1);

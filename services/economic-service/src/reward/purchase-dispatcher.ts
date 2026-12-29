@@ -6,6 +6,7 @@ import { ECONOMIC_TOPIC, type EconomicEnv, moduleSelected } from '../config/env'
 import { resolvePartitionKey } from '../events/routing';
 import {
   type DirectPurchaseDelivery,
+  type EarlyRefund,
   type PurchaseCompletionResult,
   type PurchaseFixture,
   type PurchasePostingFixtureStore,
@@ -71,6 +72,7 @@ export const purchaseDelivery = z.union([
 
 export type PurchaseDelivery =
   Awaited<ReturnType<PurchasePostingSimulation['deliver']>> | PurchaseRefusal;
+type HeldRefund = { status: 'EARLY_REFUND'; refund: EarlyRefund };
 
 /** Bind the entire claim to the owner's record before consulting the frozen award. */
 export async function dispatchVerifiedPurchase(
@@ -78,10 +80,10 @@ export async function dispatchVerifiedPurchase(
   store: PurchasePostingFixtureStore,
   fixture: PurchaseFixture,
   env: ConstructorParameters<typeof LocalPurchaseDispatcher>[1],
-): Promise<PurchaseDelivery> {
-  let refusal: PurchaseRefusal | undefined;
+): Promise<PurchaseDelivery | HeldRefund> {
+  let outcome: PurchaseRefusal | HeldRefund | undefined;
   function refuse(reason: PurchaseRefusal['reason']): null {
-    refusal = { status: 'REFUSED', reason };
+    outcome = { status: 'REFUSED', reason };
     return null;
   }
   const simulation = new PurchasePostingSimulation(
@@ -126,10 +128,12 @@ export async function dispatchVerifiedPurchase(
     },
   );
   const result = await new LocalPurchaseDispatcher(simulation, env).dispatch(signal, {
-    beforeAward: 'RETRY',
+    beforeAward(refund) {
+      outcome ??= { status: 'EARLY_REFUND', refund };
+    },
     refuse,
   });
-  return refusal ?? result;
+  return outcome ?? result;
 }
 
 /** Explicit test harness only. Never subscribes, publishes or establishes a caller context. */
