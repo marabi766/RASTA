@@ -7,7 +7,11 @@ import { assetEnvSchema } from '../config/env';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import type { LocalInsuranceQuoteAdapters, SaleAdapters } from './insurance-quote-comparison';
-import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
+import {
+  fixtureOffers as offers,
+  fixtureSaleWindow,
+  type NewSaleSelection,
+} from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
@@ -66,11 +70,12 @@ function setup(
   scenario?: FixtureDispatchScenario,
   acknowledgements = new InMemoryFixtureAcknowledgements(),
   adapters?: LocalInsuranceQuoteAdapters & SaleAdapters,
+  idempotencyKey = attemptDelegate(),
 ) {
   const findFirst = jest.fn().mockResolvedValue(originalAsset);
   const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
   const repository = {
-    client: { asset: { findFirst }, idempotencyKey: attemptDelegate() },
+    client: { asset: { findFirst }, idempotencyKey },
   } as unknown as AssetRepository;
   const insurance = createInsuranceService(
     repository,
@@ -118,6 +123,59 @@ async function reviewedCommand(
   );
   if (!saleBindings) throw new Error('Missing fixture sale bindings');
   return { ...command, selection: { ...selection, adapterBinding: saleBindings.sampleA } };
+}
+
+async function competingSales(scenario?: FixtureDispatchScenario) {
+  // Only the attempt rows are shared. Each service has its own in-flight map and provider.
+  const attempts = attemptDelegate();
+  const inserts = jest.spyOn(attempts, 'createMany');
+  const replica = (requestId: string, acknowledgements?: InMemoryFixtureAcknowledgements) => {
+    const fixture = setup(scenario, acknowledgements, undefined, attempts);
+    const context = { ...actor, requestId };
+    const { insurance } = fixture;
+    return {
+      ...fixture,
+      record: jest.spyOn(insurance, 'recordPolicy'),
+      confirm: (terms: NewSaleSelection, key = command.idempotencyKey) =>
+        runWithContext(context, () => insurance.simulateNewSale(command.assetId, key, terms)),
+      recover: () => runWithContext(context, () => insurance.recoverNewSale(command.assetId)),
+    };
+  };
+  const first = replica('first');
+  const second = replica('second');
+  const review = await runWithContext(actor, () =>
+    first.insurance.compareQuotes(command.assetId, undefined, undefined, true, true),
+  );
+  const reviewed = (sample: NewSaleSelection['sample']): NewSaleSelection => {
+    const offer = review.offers[sample];
+    if (!review.saleBindings || offer.status !== 'AVAILABLE') throw new Error('Missing fixture');
+    return {
+      kind: 'REVIEWED',
+      sample,
+      offer,
+      window: review.window,
+      adapterBinding: review.saleBindings[sample],
+    };
+  };
+  const checking = gate();
+  const delay = gate();
+  const compare = second.insurance.compareQuotes.bind(second.insurance);
+  jest.spyOn(second.insurance, 'compareQuotes').mockImplementationOnce(async (...args) => {
+    checking.release();
+    await delay.wait;
+    return compare(...args);
+  });
+  return {
+    first,
+    second,
+    replica,
+    inserts,
+    checking: checking.wait,
+    resume: delay.release,
+    terms: reviewed('sampleA'),
+    other: reviewed('sampleB'),
+    ownershipBinding: review.ownershipBinding,
+  };
 }
 
 function offlineAdapter(adapterId: string, offer: typeof offers.sampleA) {
@@ -206,6 +264,130 @@ describe('isolated new-sale simulation', () => {
     );
     expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
   });
+
+  it.each(['ACKNOWLEDGE', 'LOSE_REPLY_AFTER_ACCEPTANCE'] as const)(
+    'dispatches one reviewed sale across competing services and recovers only its evidence (%s)',
+    async (scenario) => {
+      const { first, second, replica, inserts, checking, resume, terms, ownershipBinding } =
+        await competingSales(scenario);
+      const accepted = jest.spyOn(first.acknowledgements, 'recordIfAbsent');
+      const dispatched = gate();
+      const dispatch = gate();
+      first.simulate.mockImplementationOnce(async (binding) => {
+        dispatched.release();
+        await dispatch.wait;
+        return first.acknowledge(binding);
+      });
+
+      // Both reads miss. Keep the winning claim open until the other insert loses.
+      const retry = second.confirm(terms);
+      await checking;
+      const original = first.confirm(terms);
+      await dispatched.wait;
+      resume();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(inserts.mock.calls.map(([args]) => args.skipDuplicates)).toEqual([true, true]);
+      await expect(
+        second.confirm({ ...terms, offer: { ...terms.offer, premiumMinor: '1' } }),
+      ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      dispatch.release();
+      const results = await Promise.all([original, retry]);
+
+      expect(accepted).toHaveBeenCalledTimes(1);
+      const [[reply]] = accepted.mock.calls;
+      const receipt = { status: 'SIMULATED', reference: `SIM-${reply.reference}` };
+      const outcome = scenario === 'ACKNOWLEDGE' ? receipt : { status: 'UNVERIFIED' };
+      expect(results).toEqual([outcome, outcome]);
+      expect(first.lookup).not.toHaveBeenCalled();
+      expect(second.lookup).not.toHaveBeenCalled();
+
+      jest.setSystemTime(new Date(terms.window.validFrom));
+      const recovered = {
+        status: 'RECOVERED',
+        reference: receipt.reference,
+        selection: terms,
+        ownershipBinding,
+      };
+      // The second service has no provider evidence of its own.
+      await expect(second.recover()).resolves.toEqual(
+        scenario === 'ACKNOWLEDGE' ? recovered : { status: 'UNVERIFIED' },
+      );
+      const restarted = replica('restart', first.acknowledgements);
+      await expect(restarted.recover()).resolves.toEqual(recovered);
+      expect(restarted.lookup.mock.calls).toEqual(
+        scenario === 'ACKNOWLEDGE' ? [] : [[reply.binding]],
+      );
+      await expect(second.confirm(terms)).resolves.toEqual(receipt);
+      expect(first.simulate.mock.calls).toEqual([[reply.binding]]);
+      expect(second.simulate).not.toHaveBeenCalled();
+      expect(restarted.simulate).not.toHaveBeenCalled();
+      for (const service of [first, second, restarted])
+        expect(service.record).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['same quote', true],
+    ['different quote', true],
+    ['different quote', false],
+  ] as const)('resolves a concurrent claim for the %s (expired %s)', async (review, expired) => {
+    const { first, second, inserts, checking, resume, terms, other } = await competingSales();
+    const retry = second.confirm(review === 'same quote' ? terms : other);
+    await checking;
+    const receipt = await first.confirm(terms);
+    expect(receipt.status).toBe('SIMULATED');
+    if (expired) jest.setSystemTime(new Date(terms.window.validFrom));
+    resume();
+    if (review === 'same quote') {
+      await expect(retry).resolves.toEqual(receipt);
+    } else {
+      await expect(retry).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    }
+    if (expired) {
+      await expect(second.confirm(terms, 'fresh-key')).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+    }
+    expect(inserts).toHaveBeenCalledTimes(expired ? 1 : 2);
+    expect(first.simulate).toHaveBeenCalledTimes(1);
+    expect(second.simulate).not.toHaveBeenCalled();
+    expect(second.lookup).not.toHaveBeenCalled();
+  });
+
+  it('does not turn a failed ownership check into a concurrent replay', async () => {
+    const { first, second, checking, resume, terms } = await competingSales();
+    const retry = second.confirm(terms);
+    await checking;
+    await expect(first.confirm(terms)).resolves.toMatchObject({ status: 'SIMULATED' });
+    // A later read could succeed, but the failed access check must still deny this caller.
+    second.findFirst.mockResolvedValueOnce(null);
+    resume();
+    await expect(retry).rejects.toMatchObject({ status: 404 });
+    expect(second.simulate).not.toHaveBeenCalled();
+    expect(second.lookup).not.toHaveBeenCalled();
+  });
+
+  it.each(['claim', 'dispatch'])(
+    'refuses a comparison that expires just before %s',
+    async (stage) => {
+      const { first, inserts, terms } = await competingSales();
+      const compare = first.insurance.compareQuotes.bind(first.insurance);
+      const checks = jest.spyOn(first.insurance, 'compareQuotes');
+      if (stage === 'dispatch') checks.mockImplementationOnce(compare);
+      checks.mockImplementationOnce(async (...args) => {
+        const current = await compare(...args);
+        jest.setSystemTime(new Date(terms.window.validFrom));
+        return current;
+      });
+
+      await expect(first.confirm(terms)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      expect(inserts).toHaveBeenCalledTimes(stage === 'claim' ? 0 : 1);
+      await expect(first.recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+      expect(first.simulate).not.toHaveBeenCalled();
+      expect(first.lookup).not.toHaveBeenCalled();
+      expect(first.record).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     'stops dispatch if overlap changes after claiming (reviewed overlap %s)',

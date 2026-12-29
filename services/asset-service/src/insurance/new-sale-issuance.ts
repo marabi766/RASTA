@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
-import { assetIdSchema } from '@rasta/contracts';
+import { assetIdSchema, ERROR_CODES } from '@rasta/contracts';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
@@ -144,6 +144,7 @@ export type PreparedSimulation = {
   provider?: NewSaleProvider;
   validateWithoutReceipt?: () => Promise<void>;
   beforeClaim?: () => Promise<void>;
+  assertSaleWindow?: (at: Date) => void;
   recheckReceipt?: () => Promise<void>;
   beforeDispatch: () => Promise<void>;
 };
@@ -230,13 +231,29 @@ export abstract class FixtureIssuanceAdapter<
     if (prepared.validateWithoutReceipt && prior?.outcome?.status !== 'SIMULATED') {
       await prepared.validateWithoutReceipt();
     }
+    if (!prior && operation === 'lookup') return unverified;
+    let claimedAt: Date | undefined;
+    if (!prior && prepared.beforeClaim) {
+      try {
+        await prepared.beforeClaim();
+        claimedAt = new Date();
+        prepared.assertSaleWindow?.(claimedAt);
+      } catch (error) {
+        if (!(error instanceof RastaError) || error.code !== ERROR_CODES.BUSINESS_RULE_VIOLATION) {
+          throw error;
+        }
+        // A competing confirmation can commit while the quote expires. Only
+        // the exact durable request can supersede a failed terms check.
+        prior = await this.attempts.read(request);
+        if (!prior) throw error;
+      }
+    }
     if (!prior) {
-      if (operation === 'lookup') return unverified;
-      if (prepared.beforeClaim) await prepared.beforeClaim();
-      const token = await this.attempts.claim(request);
+      const token = await this.attempts.claim(request, claimedAt);
       if (token) {
         try {
           await prepared.beforeDispatch();
+          prepared.assertSaleWindow?.(new Date());
         } catch (error) {
           // Close a claim invalidated while waiting for the durable insert.
           await this.attempts.finish(request, token, unverified);
@@ -445,6 +462,11 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       recheckReceipt,
       beforeClaim: validateTerms,
       beforeDispatch: validateTerms,
+      assertSaleWindow: (at) => {
+        if (fixtureSaleWindow(at).validFrom !== selection.window.validFrom) {
+          throw RastaError.businessRule('Insurance offer changed or unavailable');
+        }
+      },
     };
   }
 }
