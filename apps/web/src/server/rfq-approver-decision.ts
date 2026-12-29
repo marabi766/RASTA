@@ -1,28 +1,19 @@
-import { createHmac } from 'node:crypto';
 import { refuseAlteredEnvironment } from '@rasta/config';
 import { organizationIdSchema, plainText } from '@rasta/contracts';
 import { EncryptJWT, jwtDecrypt, type JWTPayload } from 'jose';
 import { z } from 'zod';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import { CSRF_FIELD, verifyCsrf } from './csrf';
-import { webServerEnv } from './env';
-import { tokenPerson } from './realm-roles';
 import {
+  approverScope,
   readApproverInbox,
   recordApprovalReview,
   type ObservationResult,
 } from './rfq-approver-inbox';
-import { observationTransport } from './rfq-approver-transport';
-import { rfqEnabled } from './rfq-capability';
+import type { ApproverTransport } from './rfq-approver-transport';
 import type { WebSession } from './session';
-import { sessionAuthority } from './session-organization';
 import { isBoundSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
-
-// ADR-070 §6. No runtime binding until observation, decision, receipt and audit are registered.
-export function decisionTransport(): typeof fetch | null {
-  return null;
-}
 
 const LIST = '/v1/purchase-order-approvals';
 const HEADER = { alg: 'dir', enc: 'A256GCM' };
@@ -57,34 +48,6 @@ export type DecisionResult =
   | { kind: 'UNAVAILABLE' | 'UNKNOWN_OUTCOME' | 'INVALID' }
   | { kind: 'CONFIRMED'; decision: 'APPROVED' | 'REJECTED' };
 
-// Match the inbox's session and signed authority. A review claim alone never authorizes a decision.
-function scope(session: WebSession): { key: Buffer; memberships: readonly string[] } | null {
-  const authority = sessionAuthority(session);
-  const person = tokenPerson(session.accessToken);
-  if (
-    !rfqEnabled() ||
-    !observationTransport() ||
-    !authority?.organizationId ||
-    !person?.platformUser ||
-    !person.actorId ||
-    authority.roles.some((role) => ['SUPPLIER', 'SYSTEM_ADMIN', 'AUDITOR'].includes(role))
-  )
-    return null;
-  const key = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
-    .update(
-      JSON.stringify([
-        LIST,
-        authority.organizationId,
-        [...new Set(authority.roles)].sort(),
-        person.actorId,
-        session.subject,
-        session.csrfToken,
-      ]),
-    )
-    .digest();
-  return { key, memberships: person.memberships };
-}
-
 async function open(token: string, key: Buffer): Promise<JWTPayload> {
   const { payload } = await jwtDecrypt(token, key, {
     keyManagementAlgorithms: [HEADER.alg],
@@ -111,13 +74,14 @@ async function currentStep(
 export async function reviewForDecision(
   session: WebSession,
   form: FormData,
-  adapter: typeof fetch | null,
+  transport: ApproverTransport | null,
 ): Promise<ReviewResult> {
   const token = form instanceof FormData ? form.get('review') : null;
-  const result = await recordApprovalReview(session, form);
-  if (!adapter || result.kind !== 'RECORDED' || typeof token !== 'string') return result;
+  const result = await recordApprovalReview(session, form, transport);
+  if (transport?.mode !== 'DECIDE' || result.kind !== 'RECORDED' || typeof token !== 'string')
+    return result;
   try {
-    const context = scope(session);
+    const context = approverScope(session);
     if (!context) return result;
     const review = selection.parse((await open(token, context.key))['review']);
     const step = await currentStep(session, context.key, review);
@@ -142,15 +106,17 @@ export async function decideApproval(
   session: WebSession,
   form: FormData,
   mode: 'DECIDE' | 'RECEIPT',
-  adapter: typeof fetch | null,
+  transport: ApproverTransport | null,
 ): Promise<DecisionResult> {
   const unavailable = { kind: 'UNAVAILABLE' } as const;
   const unknown = { kind: 'UNKNOWN_OUTCOME' } as const;
-  if (!adapter || !(form instanceof FormData) || !verifyCsrf(session, form).ok) return unavailable;
+  if (transport?.mode !== 'DECIDE' || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return unavailable;
+  const adapter = transport.fetchImpl;
   const input = command.safeParse(Object.fromEntries(form));
   if (!input.success || [...form.keys()].length !== Object.keys(input.data).length)
     return { kind: 'INVALID' };
-  const context = scope(session);
+  const context = approverScope(session);
   if (!context) return unavailable;
   const recovery = mode === 'RECEIPT';
   let dispatched = false;

@@ -4,14 +4,13 @@ import { formatMoney } from '@/lib/format';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import type * as decisions from '@/server/rfq-approver-decision';
-import type * as observations from '@/server/rfq-approver-transport';
-import { decisionTransport } from '@/server/rfq-approver-decision';
-import { observationTransport } from '@/server/rfq-approver-transport';
+import type * as bindings from '@/server/rfq-approver-transport';
+import { approverTransport } from '@/server/rfq-approver-transport';
 import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId } from '@/server/submission';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
+import { ProcurementHandoffs } from '../../../../../e2e/fixtures/procurement-handoffs';
 import { submitDecision, submitDecisionReceipt, submitNextMatch, submitReview } from './actions';
 import ApprovalsPage from './page';
 
@@ -21,11 +20,7 @@ jest.mock('@/server/credential-fetch', () => {
     actual.credentialFetch(input, init, fetchImpl);
   return { ...actual, credentialFetch };
 });
-jest.mock('@/server/rfq-approver-decision', () => ({
-  ...jest.requireActual<typeof decisions>('@/server/rfq-approver-decision'),
-  decisionTransport: jest.fn(),
-}));
-jest.mock('@/server/rfq-approver-transport', () => ({ observationTransport: jest.fn() }));
+jest.mock('@/server/rfq-approver-transport', () => ({ approverTransport: jest.fn() }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
   missingSessionReason: jest.fn().mockResolvedValue('NO_SESSION'),
@@ -71,8 +66,7 @@ function actor(organizationId = authority, extra: Record<string, unknown> = {}):
 }
 beforeEach(() => {
   gateway.mockReset();
-  jest.mocked(decisionTransport).mockReturnValue(null);
-  jest.mocked(observationTransport).mockReturnValue(null);
+  jest.mocked(approverTransport).mockReturnValue(null);
   session.mockResolvedValue(actor());
 });
 
@@ -656,7 +650,7 @@ it('drops the query when redirecting to sign in', async () => {
 
 describe('explicit review after detail refresh', () => {
   beforeEach(() => {
-    jest.mocked(observationTransport).mockReturnValue(gateway);
+    jest.mocked(approverTransport).mockReturnValue({ mode: 'OBSERVE', fetchImpl: gateway });
   });
 
   async function reviewed(params: Record<string, string>): Promise<FormData> {
@@ -845,9 +839,9 @@ describe('explicit review after detail refresh', () => {
 
   it('cannot use a valid proof with a closed route or disabled profile', async () => {
     const form = await reviewed(await selectLast());
-    const actual = jest.requireActual<typeof observations>('@/server/rfq-approver-transport');
-    expect(actual.observationTransport()).toBeNull();
-    jest.mocked(observationTransport).mockReturnValueOnce(null);
+    const actual = jest.requireActual<typeof bindings>('@/server/rfq-approver-transport');
+    expect(actual.approverTransport()).toBeNull();
+    jest.mocked(approverTransport).mockReturnValueOnce(null);
     await expect(submitReview(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
     process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     try {
@@ -856,6 +850,159 @@ describe('explicit review after detail refresh', () => {
       process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
     }
     expectOnlyReads(1);
+  });
+
+  describe('one server transport against the pending approval protocol', () => {
+    type Dispatch = { path: string; key: string | null };
+
+    async function pendingReview(): Promise<{
+      protocol: ProcurementHandoffs;
+      reviewer: WebSession;
+      review: FormData;
+      writes: Dispatch[];
+    }> {
+      const protocol = new ProcurementHandoffs();
+      Object.assign(protocol.snapshot, {
+        status: 'EVALUATED',
+        history: 'pending',
+        submitted: true,
+        withdrawn: true,
+      });
+      const reviewer = { ...actor(), ...protocol.member('approver') };
+      session.mockResolvedValue(reviewer);
+      const writes: Dispatch[] = [];
+      const send: typeof fetch = async (target, init) => {
+        const url = new URL(String(target));
+        if (url.origin !== 'http://gateway.test:3000' || init?.redirect !== 'manual')
+          throw new Error('Unexpected gateway destination');
+        const endpoint = url.pathname + url.search;
+        const headers = new Headers(init.headers);
+        if (init.method === 'POST')
+          writes.push({ path: endpoint, key: headers.get('idempotency-key') });
+        const response = protocol.reply(
+          init.method,
+          endpoint,
+          Object.fromEntries(headers),
+          Buffer.from(typeof init.body === 'string' ? init.body : ''),
+        );
+        if (response === 'disconnect') throw new TypeError('Connection lost');
+        const { status, data } = response;
+        return status === 204 ? new Response(null, { status }) : Response.json(data, { status });
+      };
+      // Only authenticated reads use the default gateway. Every write needs the injected binding.
+      gateway.mockImplementation((target: URL, init: RequestInit) => {
+        if (init.method !== 'GET') throw new Error('Unexpected default transport write');
+        return send(target, init);
+      });
+      jest.mocked(approverTransport).mockReturnValue({ mode: 'DECIDE', fetchImpl: send });
+      const params = refreshParams(await render({ ctx: pageContext(reviewer) }));
+      const review = reviewForm(await render(params, true));
+      return { protocol, reviewer, review, writes };
+    }
+
+    async function grantForm(review: FormData): Promise<FormData> {
+      jest.mocked(approverTransport).mockClear();
+      const result = await submitReview(review);
+      expect(approverTransport).toHaveBeenCalledTimes(1);
+      if (!('proof' in result)) throw new Error('Missing decision proof');
+      expectConfidential(result.proof);
+      const form = new FormData();
+      form.set('csrf', String(review.get('csrf')));
+      form.set('proof', result.proof);
+      form.set('decision', 'GRANT');
+      return form;
+    }
+
+    it('rejects a modified review authentication tag before reading or observing the step', async () => {
+      const { protocol, review, writes } = await pendingReview();
+      const token = String(review.get('review'));
+      const tag = token.lastIndexOf('.') + 1;
+      const changed = token[tag] === 'A' ? 'B' : 'A';
+      review.set('review', token.slice(0, tag) + changed + token.slice(tag + 1));
+      const reads = protocol.reads.length;
+      await expect(submitReview(review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(protocol.reads).toHaveLength(reads);
+      expect(writes).toEqual([]);
+      expect(protocol.issuanceCount).toBe(0);
+    });
+
+    it.each([
+      ['GRANT', 'APPROVED', 'issued', 1],
+      ['REJECT', 'REJECTED', 'rejected', 0],
+    ] as const)(
+      'recovers a lost %s and interrupted receipt without replay',
+      async (choice, decision, history, orders) => {
+        const { protocol, reviewer, review, writes } = await pendingReview();
+        const form = await grantForm(review);
+        for (const token of [review.get('review'), form.get('proof')]) {
+          expect(token).not.toContain(protocol.approvalId);
+          expect(token).not.toContain(protocol.terms.quotationId);
+          expect(token).not.toContain(protocol.terms.amountMinor);
+        }
+        if (choice === 'REJECT') {
+          form.set('decision', choice);
+          form.set('reason', protocol.refusalReason);
+        }
+        const step = path + '/' + protocol.approvalId;
+        const key = writes[0]?.key ?? null;
+        expect(isBoundSubmissionId(key, reviewer)).toBe(true);
+        expect(writes).toEqual([{ path: step + '/observation', key }]);
+        expect(protocol.snapshot.history).toBe('pending');
+        expect(protocol.issuanceCount).toBe(0);
+        await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+        expect(protocol.snapshot.history).toBe(history);
+        expect(protocol.issuanceCount).toBe(orders);
+        const reads = protocol.reads.length;
+        protocol.interruptNextReceipt = true;
+        await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
+        expect(protocol.interruptNextReceipt).toBe(false);
+        await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'CONFIRMED', decision });
+        expect(protocol.reads).toHaveLength(reads);
+        expect(writes).toEqual([
+          { path: step + '/observation', key },
+          { path: step + '/decision', key },
+          { path: step + '/decision/receipt', key },
+          { path: step + '/decision/receipt', key },
+        ]);
+        expect(protocol.issuanceCount).toBe(orders);
+      },
+    );
+
+    it.each(['requester', 'foreignApprover'] as const)(
+      'denies the %s the inbox, signed review, decision and receipt',
+      async (member) => {
+        const { protocol, review, writes } = await pendingReview();
+        const form = await grantForm(review);
+        const other = { ...actor(), ...protocol.member(member) };
+        session.mockResolvedValue(other);
+        const inbox = await render({ ctx: pageContext(other) });
+        expect(protocol.reads.at(-1)).toBe(member + ' ' + path);
+        expect(inbox).not.toContain('?refresh=');
+        expect(inbox).not.toContain(protocol.approvalId);
+        expect(inbox).not.toContain(formatMoney(protocol.terms.amountMinor));
+        const reads = gateway.mock.calls.length;
+        await expect(submitReview(review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        expect(gateway).toHaveBeenCalledTimes(reads);
+        expect(writes).toHaveLength(1);
+        expect(protocol.snapshot.history).toBe('pending');
+        expect(protocol.issuanceCount).toBe(0);
+      },
+    );
+
+    it('blocks both writes when the selected round is superseded', async () => {
+      const { protocol, review, writes } = await pendingReview();
+      const form = await grantForm(review);
+      protocol.snapshot.history = 'substituted';
+      const reads = protocol.reads.length;
+      await expect(submitReview(review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      const detail = 'approver ' + path + '/' + protocol.approvalId;
+      expect(protocol.reads.slice(reads)).toEqual([detail, detail]);
+      expect(writes).toHaveLength(1);
+      expect(protocol.issuanceCount).toBe(0);
+    });
   });
 
   describe('decisions bound to a recorded review', () => {
@@ -869,7 +1016,11 @@ describe('explicit review after detail refresh', () => {
     };
     beforeEach(() => {
       adapter.mockReset();
-      jest.mocked(decisionTransport).mockReturnValue(adapter);
+      jest.mocked(approverTransport).mockReturnValue({
+        mode: 'DECIDE',
+        fetchImpl: (target, init) =>
+          String(target).endsWith('/observation') ? gateway(target, init) : adapter(target, init),
+      });
     });
 
     async function recordedForm(
@@ -937,13 +1088,13 @@ describe('explicit review after detail refresh', () => {
       'refuses decisions and receipt lookups before dispatch on %s',
       async (reason) => {
         const { form } = await recordedForm();
-        jest.mocked(decisionTransport).mockClear();
+        jest.mocked(approverTransport).mockClear();
         for (const action of [submitDecision, submitDecisionReceipt]) {
           session.mockResolvedValueOnce(null);
           jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
           await expect(action(form)).resolves.toEqual({ kind: 'REFUSED', reason });
         }
-        expect(decisionTransport).not.toHaveBeenCalled();
+        expect(approverTransport).not.toHaveBeenCalled();
         expect(gateway).not.toHaveBeenCalled();
         expect(adapter).not.toHaveBeenCalled();
       },
@@ -951,10 +1102,12 @@ describe('explicit review after detail refresh', () => {
 
     it('keeps the route closed and refuses unrecorded proofs, invalid CSRF or a changed authority before any request', async () => {
       const { form, review } = await recordedForm();
-      const runtime = jest.requireActual<typeof decisions>('@/server/rfq-approver-decision');
-      expect(runtime.decisionTransport()).toBeNull();
+      const runtime = jest.requireActual<typeof bindings>('@/server/rfq-approver-transport');
+      expect(runtime.approverTransport()).toBeNull();
       for (const action of [submitDecision, submitDecisionReceipt]) {
-        jest.mocked(decisionTransport).mockReturnValueOnce(null);
+        jest.mocked(approverTransport).mockReturnValueOnce(null);
+        await expect(action(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        jest.mocked(approverTransport).mockReturnValueOnce({ mode: 'OBSERVE', fetchImpl: gateway });
         await expect(action(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
         process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
         try {
