@@ -1647,6 +1647,15 @@ export function readPurchaseEvaluation(
 type PurchaseMatch = { detail: string } | { evaluation: string };
 type LookupResult = PurchaseMatch | { lookup: 'invalid' | 'missing' | 'unavailable' | 'stale' };
 
+/** The parts shortcut uses the same personal read as a manual search in rewards. */
+export function orderPurchaseLookupEnabled(session: WebSession, orderId: string): boolean {
+  return (
+    rewardOwner(session) !== null &&
+    moduleEnabled('parts') &&
+    purchaseOrderId.safeParse(orderId).success
+  );
+}
+
 export async function lookupPurchase(session: WebSession, orderId: unknown): Promise<LookupResult> {
   const parsed = purchaseOrderId.safeParse(orderId);
   if (!parsed.success) return { lookup: 'invalid' };
