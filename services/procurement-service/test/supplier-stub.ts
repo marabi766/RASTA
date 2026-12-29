@@ -71,8 +71,20 @@ export async function startSupplierStub(options: {
       response.writeHead(500, { 'content-type': 'application/json' }).end('{"code":"INTERNAL"}');
       return;
     }
-    if (standing === 'SLOW')
-      await new Promise((resolve) => setTimeout(resolve, options.slowMs ?? 1000));
+    if (standing === 'SLOW' && !response.destroyed) {
+      // When the real client hits its deadline, cancel the pending fixture
+      // response too. It must not query a closed test database in the next suite.
+      await new Promise<void>((resolve) => {
+        function finish() {
+          clearTimeout(timer);
+          response.off('close', finish);
+          resolve();
+        }
+        const timer = setTimeout(finish, options.slowMs ?? 1000);
+        response.once('close', finish);
+      });
+    }
+    if (response.destroyed || response.writableEnded) return;
     const asOf = (await options.now()).toISOString();
     const body = {
       organizationId: standing === 'SOMEONE_ELSE' ? `ORG_${ulid()}` : organizationId,
