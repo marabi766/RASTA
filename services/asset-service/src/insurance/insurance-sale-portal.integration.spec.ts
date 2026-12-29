@@ -17,6 +17,7 @@ import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
+import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
 
 const session = portalSession('ORG_1');
@@ -461,6 +462,39 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
     expect(sampleB.lookup).not.toHaveBeenCalled();
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds a damaged recovery receipt after a lost completion write and replays the sealed result', async () => {
+    const { confirmation, recoveryReference } = await review();
+    jest
+      .spyOn(NewSaleAttemptStore.prototype, 'finish')
+      .mockRejectedValueOnce(new Error('private detail'));
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
+    expect(posts).toEqual([{ key: expect.any(String), body: submission(), status: 500 }]);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+
+    await replace(sampleB);
+    jest.setSystemTime(tomorrow);
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    corruptProof = 'receiptProof';
+    await expect(status(recoveryReference)).resolves.toEqual({
+      kind: 'RETRY',
+      confirmation: recoveryReference,
+    });
+    expect(sampleB.lookup.mock.calls).toEqual(sampleB.simulate.mock.calls);
+    corruptProof = false;
+    await expect(status(recoveryReference)).resolves.toEqual(simulated);
+    const statusPost = {
+      key: posts[0]?.key,
+      body: { ...submission(), operation: 'NEW_SALE_STATUS' },
+      status: 200,
+    };
+    expect(posts.slice(1)).toEqual([statusPost, statusPost]);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleB.lookup).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
   });
 
   it('requires a new review after the quoted UTC window rolls over', async () => {
