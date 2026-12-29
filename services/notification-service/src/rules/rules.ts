@@ -119,7 +119,7 @@ export interface NotificationRule<TPayload = unknown> {
   matches?(payload: TPayload): boolean;
   /** Must match the envelope. Platform-wide records have no recipient tenant. */
   organizationId(payload: TPayload): string | null;
-  /** Only a strictly identified source can address a different party to the order. */
+  /** Only a strictly identified source can address another party. */
   recipientOrganizationId?(payload: TPayload): string;
   /** A second receipt based on the same validated payload and source identity. */
   readonly additionalRecipient?: AdditionalRecipient<TPayload>;
@@ -2371,30 +2371,48 @@ const settlementCompletedPayload = settlementParties
     { path: ['grossAmountMinor'] },
   );
 
-export const SETTLEMENT_COMPLETED_RULE: NotificationRule<
-  z.infer<typeof settlementCompletedPayload>
-> = {
+type SettlementCompleted = z.infer<typeof settlementCompletedPayload>;
+
+const settlementCompletion = {
   ...settlementScope,
-  ruleKey: 'settlement.completed',
   eventName: 'SETTLEMENT_COMPLETED',
   subjectType: 'Settlement',
   payloadSchema: settlementCompletedPayload,
-  sourceIdentity: ({ settlementId, transactionId }) => ({
+  sourceIdentity: ({ settlementId, transactionId }: SettlementCompleted) => ({
     aggregateId: settlementId,
     streamKey: transactionId,
     requireSequence: true,
   }),
-  subjectId: ({ payerOrganizationId, settlementId }) =>
-    financialSubjectId(payerOrganizationId, settlementId),
   dedupeBucket: () => 'completed',
   severity: 'INFO',
+} as const;
+
+const settlementCompletionTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: [],
+  title: 'تسویه در دفتر کل رستا ثبت شد',
+  body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+} as const;
+
+export const SETTLEMENT_COMPLETED_PAYEE_RULE: AdditionalRecipient<SettlementCompleted> = {
+  ...settlementCompletion,
+  ruleKey: 'settlement.completed-payee',
+  recipientOrganizationId: ({ payeeOrganizationId }) => payeeOrganizationId,
+  subjectId: ({ payeeOrganizationId, settlementId }) =>
+    financialSubjectId(payeeOrganizationId, settlementId),
   template: {
-    version: TEMPLATE_CATALOGUE_VERSION,
-    key: 'settlement.completed.in-app',
-    requiredVariables: [],
-    title: 'تسویه در دفتر کل رستا ثبت شد',
-    body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+    ...settlementCompletionTemplate,
+    key: 'settlement.completed-payee.in-app',
   },
+};
+
+export const SETTLEMENT_COMPLETED_RULE: NotificationRule<SettlementCompleted> = {
+  ...settlementCompletion,
+  ruleKey: 'settlement.completed',
+  additionalRecipient: SETTLEMENT_COMPLETED_PAYEE_RULE,
+  subjectId: ({ payerOrganizationId, settlementId }) =>
+    financialSubjectId(payerOrganizationId, settlementId),
+  template: { ...settlementCompletionTemplate, key: 'settlement.completed.in-app' },
 };
 
 // Economic emits one refusal per attempted settlement, without a settlement or journal.

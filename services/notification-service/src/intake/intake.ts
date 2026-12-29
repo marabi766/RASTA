@@ -131,7 +131,7 @@ export function decideIntake(
     );
   }
 
-  const subjectId = rule.subjectId(payload);
+  const sourceSubjectId = rule.subjectId(payload);
   // Only an applicable second receipt requires cross-tenant stream binding.
   // Older buyer-only events may omit the cause and stream metadata.
   const candidate =
@@ -158,10 +158,10 @@ export function decideIntake(
     (rule.subjectProducer !== undefined &&
       (envelope.producer !== rule.subjectProducer ||
         envelope.aggregateType !== rule.subjectType ||
-        envelope.aggregateId !== (source?.aggregateId ?? subjectId) ||
+        envelope.aggregateId !== (source?.aggregateId ?? sourceSubjectId) ||
         (source
           ? envelope.streamKey !== source.streamKey
-          : envelope.streamKey !== undefined && envelope.streamKey !== subjectId)))
+          : envelope.streamKey !== undefined && envelope.streamKey !== sourceSubjectId)))
   ) {
     throw new PoisonEventError(
       POISON_REASONS.PAYLOAD_INVALID,
@@ -169,9 +169,11 @@ export function decideIntake(
     );
   }
   if (rule.matches && !rule.matches(payload)) return { kind: 'IGNORED' };
-  // Route only after the originating tenant, aggregate and order stream agree.
+  // Route only after the originating tenant, aggregate and stream agree.
   const forRecipient = (recipient: NotificationRule, sourceEventId: string): RoutedIntent => {
     const organizationId = recipient.recipientOrganizationId?.(payload) ?? sourceTenant;
+    // Financial inbox subjects are private to each recipient organization.
+    const subjectId = recipient === rule ? sourceSubjectId : recipient.subjectId(payload);
     const bucket = recipient.dedupeBucket(payload, envelope.streamSeq);
     const { context, dropped } = sanitiseContext(payload, recipient.contextAllowlist);
 
@@ -217,7 +219,7 @@ export function decideIntake(
   if (!additional) return { kind: 'INTENT', ...primary };
 
   // Both processed_event and notification_intent use globally unique event IDs.
-  // Preserve the original marketplace ULID for existing buyer receipts. The
+  // Preserve the original ULID for existing primary receipts. The
   // second key retains that ULID and a stable rule suffix, within VARCHAR(64).
   return {
     kind: 'INTENT',

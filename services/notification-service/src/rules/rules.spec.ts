@@ -85,6 +85,7 @@ import {
   ruleForEvent,
   ruleForKey,
   rulesForProfile,
+  SETTLEMENT_COMPLETED_PAYEE_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   subscribedTopics,
@@ -198,6 +199,7 @@ const RULES = [
   REWARD_RULE_CHANGED_RULE,
   PARTICIPATION_RULE_CHANGED_RULE,
   RECOGNITION_RULE_CHANGED_RULE,
+  SETTLEMENT_COMPLETED_PAYEE_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   SUPPLIER_QUALIFIED_RULE,
@@ -264,6 +266,7 @@ describe('rule catalogue', () => {
     SUPPLIER_SUSPENDED_RULE,
     SUPPLIER_REINSTATED_RULE,
     INSURANCE_RECORDED_RULE,
+    SETTLEMENT_COMPLETED_PAYEE_RULE,
     SETTLEMENT_COMPLETED_RULE,
     SETTLEMENT_REFUSED_RULE,
     WALLET_OPENED_RULE,
@@ -745,6 +748,9 @@ describe('rule catalogue', () => {
     );
     expect(rulesByKey(rules).has(ORDER_SETTLEMENT_STARTED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(SETTLEMENT_COMPLETED_PAYEE_RULE.ruleKey)).toBe(
+      events.includes('SETTLEMENT_COMPLETED'),
     );
     const topics = ['rasta.insurance.v1'];
     if (events.includes('PAYMENT_REFUND_UNRECONCILED')) topics.push('rasta.economic.v1');
