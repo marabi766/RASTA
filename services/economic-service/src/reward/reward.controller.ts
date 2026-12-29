@@ -34,6 +34,7 @@ import {
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceCompensationReceipt,
+  type PersonalIssuanceCompensationReceiptItem,
   personalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
   type PersonalIssuanceOutcomePage,
@@ -273,7 +274,7 @@ function issuanceDetailResponse(
 }
 
 function issuanceBatchResponse(
-  field: 'statement' | 'outcome',
+  field: 'statement' | 'outcome' | 'receipt',
   ...variants: [IssuanceFields, ...IssuanceFields[]]
 ): ApiResponseOptions {
   return {
@@ -1071,6 +1072,32 @@ export class RewardController {
     return {
       source: 'FIXTURE',
       receipt: this.rewards.myIssuanceCompensationReceipt(body.issuanceId),
+    };
+  }
+
+  @Post('me/issuance/compensation-receipts')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated compensation receipts for reviewed insurance issuances',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns one item per requested ID in input order from one snapshot. Only a fully offset frozen award has a receipt. Missing, foreign, active and revoked-before-award issuances return null. Point values are decimal strings with no spendable credit.',
+  })
+  @ApiBody(issuanceBatchBody)
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range issuance list, unexpected fields or query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceBatchResponse('receipt', issuanceReceiptFields))
+  myIssuanceCompensationReceipts(
+    @Body(zodPipe(issuanceBatchRequest)) body: z.infer<typeof issuanceBatchRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; items: PersonalIssuanceCompensationReceiptItem[] } {
+    return {
+      source: 'FIXTURE',
+      items: this.rewards.myIssuanceCompensationReceipts(body.issuanceIds),
     };
   }
 

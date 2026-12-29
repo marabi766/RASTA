@@ -74,6 +74,7 @@ import {
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceCompensationReceipt,
+  type PersonalIssuanceCompensationReceiptItem,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
   type PersonalIssuanceOutcomePage,
@@ -216,6 +217,14 @@ export const purchaseLookupIdsSchema = prefixedIdSchema(ID_PREFIXES.order)
   .min(1)
   .max(MAX_PURCHASE_LOOKUPS)
   .refine((ids) => new Set(ids).size === ids.length, 'Order IDs must be distinct');
+
+function validatedIssuanceLookupIds(issuanceIds: readonly string[]): string[] {
+  const ids = issuanceLookupIdsSchema.safeParse(issuanceIds);
+  if (!ids.success) {
+    throw RastaError.validation([{ path: 'issuanceIds', message: 'Invalid issuance ID list' }]);
+  }
+  return ids.data;
+}
 
 function validatedPurchaseLookupIds(orderIds: readonly string[]): string[] {
   const ids = purchaseLookupIdsSchema.safeParse(orderIds);
@@ -1628,13 +1637,10 @@ export class RewardService {
   }
 
   myIssuanceBreakdowns(issuanceIds: readonly string[]): PersonalIssuanceBreakdownItem[] {
-    const ids = issuanceLookupIdsSchema.safeParse(issuanceIds);
-    if (!ids.success) {
-      throw RastaError.validation([{ path: 'issuanceIds', message: 'Invalid issuance ID list' }]);
-    }
+    const ids = validatedIssuanceLookupIds(issuanceIds);
     // Pin one authorized snapshot so the grant and its offsets cannot drift between items.
     const issuances = this.personalFixture('insurance');
-    return ids.data.map((issuanceId) => ({
+    return ids.map((issuanceId) => ({
       issuanceId,
       statement: issuances.myBreakdown(issuanceId),
     }));
@@ -1646,6 +1652,18 @@ export class RewardService {
 
   myIssuanceCompensationReceipt(issuanceId: string): PersonalIssuanceCompensationReceipt | null {
     return this.personalFixture('insurance').myCompensationReceipt(issuanceId);
+  }
+
+  myIssuanceCompensationReceipts(
+    issuanceIds: readonly string[],
+  ): PersonalIssuanceCompensationReceiptItem[] {
+    const ids = validatedIssuanceLookupIds(issuanceIds);
+    // Keep every grant and its confirmed offset on the same authorized checkpoint.
+    const issuances = this.personalFixture('insurance');
+    return ids.map((issuanceId) => ({
+      issuanceId,
+      receipt: issuances.myCompensationReceipt(issuanceId),
+    }));
   }
 
   myIssuanceOutcomes(issuanceIds: readonly string[]): PersonalIssuanceOutcomeItem[] {
