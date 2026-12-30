@@ -142,15 +142,15 @@ function run(input, env) {
   return result;
 }
 
-/** @param {string} plan @param {NodeJS.ProcessEnv} env */
-function refused(plan, env) {
+const reviewRefusal =
+  /^Previous profile withheld\. Recheck the exact reverse plan and destination backup against the local review\.\n$/;
+
+/** @param {string} plan @param {NodeJS.ProcessEnv} env @param {RegExp} [diagnostic] */
+function refused(plan, env, diagnostic = reviewRefusal) {
   const result = run(plan, env);
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
-  assert.match(
-    result.stderr,
-    /^Previous profile withheld\. Recheck the exact reverse plan and destination backup against the local review\.\n$/,
-  );
+  assert.match(result.stderr, diagnostic);
 }
 
 test('a matching companion exports only the previous profile with read-only permissions', async (t) => {
@@ -159,6 +159,20 @@ test('a matching companion exports only the previous profile with read-only perm
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, JSON.stringify(previous) + '\n');
   assert.equal(result.stderr, '');
+});
+
+test('a planner calling the review guard must supply the same exact evidence', async (t) => {
+  const { plan, env, review, report } = await fixture(t);
+  const verify = t.mock.fn(createPreviousProfile);
+  const missing = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: undefined };
+  assert.ok('error' in (await createReviewedPreviousProfile(plan, missing, verify)));
+  assert.equal(verify.mock.callCount(), 0);
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env, verify), {
+    profile: JSON.stringify(previous),
+  });
+  assert.equal(verify.mock.callCount(), 1);
+  writeFileSync(review, report + '\n');
+  assert.ok('error' in (await createReviewedPreviousProfile(plan, env, verify)));
 });
 
 test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
@@ -194,6 +208,7 @@ test('a changed destination still needs a new review after its manifest is regen
   assert.deepEqual(await createReviewedPreviousProfile(plan, env), {
     error: 'Invalid or mismatched current province backup.',
   });
+  refused(plan, env, /^Invalid or mismatched current province backup\.\n$/);
   destination.record();
   assert.deepEqual(await createPreviousProfile(plan, env), { profile: JSON.stringify(previous) });
   refused(plan, env);
@@ -201,6 +216,10 @@ test('a changed destination still needs a new review after its manifest is regen
   assert.deepEqual(await createReviewedPreviousProfile(plan, env), {
     profile: JSON.stringify(previous),
   });
+  const result = run(plan, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(previous) + '\n');
+  assert.equal(result.stderr, '');
 });
 
 test('a valid substitute plan and original backup cannot reuse the same destination review', async (t) => {
@@ -241,6 +260,24 @@ test('a destination changed during the original check cannot escape the review',
     hook.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test('changing an already hashed original dump before export withholds the profile', async (t) => {
+  const { plan, env, original } = await fixture(t);
+  const path = join(original.directory, original.targets[0] + '.dump');
+  let changed = false;
+  const result = await createReviewedPreviousProfile(plan, env, async (raw, settings) => {
+    const checked = await createPreviousProfile(raw, settings);
+    if ('profile' in checked) {
+      const bytes = readFileSync(path);
+      bytes[0] ^= 1;
+      writeFileSync(path, bytes);
+      changed = true;
+    }
+    return checked;
+  });
+  assert.ok(changed);
+  assert.ok('error' in result && result.error.startsWith('Previous profile withheld.'));
 });
 
 test('a report cannot override the province, the canonical plan or either destination manifest', async (t) => {
@@ -287,6 +324,7 @@ test('the original backup remains mandatory and independently verified', async (
   );
   writeFileSync(join(original.directory, original.targets[0] + '.dump'), 'private-synthetic');
   assert.deepEqual(await createReviewedPreviousProfile(plan, env), error);
+  refused(plan, env, /^Invalid or mismatched original province backup\.\n$/);
   original.record();
   writeFileSync(original.restore, '{}');
   assert.deepEqual(await createReviewedPreviousProfile(plan, env), error);
@@ -298,6 +336,7 @@ test('partial, malformed or indirect reviews and non-exact plan bytes fail close
   symlinkSync(review, linked);
   refused(plan, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: linked });
   refused(plan, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: undefined });
+  refused(plan, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: join(root, 'missing-review') });
   refused(plan, { ...env, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' });
   refused(plan + '\n', env);
   refused('x'.repeat(4097), env);

@@ -1179,7 +1179,7 @@ const REVIEW_ERROR =
   'Previous profile withheld. Recheck the exact reverse plan and destination backup against the local review.';
 
 /**
- * Keep the files used for the report stable across both planner checks.
+ * Keep each input stable until both planner checks have finished.
  * @param {string} path
  * @param {number} [maxBytes]
  */
@@ -1197,6 +1197,46 @@ function pinReviewInput(path, maxBytes) {
       now.size === before.size
     );
   };
+}
+
+/**
+ * Derive paths from a validated service list, never from manifest rows.
+ * The browser limit applies only to the reviewed destination. The planner
+ * streams original dumps and accepts any safe integer size.
+ * @param {string} trusted
+ * @param {string} directory
+ * @param {readonly string[]} services
+ * @param {number} dumpLimit
+ * @returns {(() => boolean)[]}
+ */
+function pinBackupInputs(trusted, directory, services, dumpLimit) {
+  return [
+    pinReviewInput(trusted),
+    pinReviewInput(join(trusted, 'dump-manifest.json'), MAX_ROWS_BYTES),
+    pinReviewInput(join(trusted, 'restore-manifest.json'), MAX_ROWS_BYTES),
+    pinReviewInput(directory),
+    ...services.map((service) =>
+      pinReviewInput(join(directory, 'rasta_' + service.replaceAll('-', '_') + '.dump'), dumpLimit),
+    ),
+  ];
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} settings
+ * @returns {Promise<(() => boolean)[] | null>}
+ */
+async function pinOriginalInputs(raw, settings) {
+  const trusted = settings.RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS;
+  const directory = settings.RASTA_PROVINCE_ORIGINAL_DUMPS;
+  if (!trusted?.trim() || !directory?.trim()) return null;
+  const { provinceId } = JSON.parse(settings.RASTA_PROVINCE_PROFILE ?? '');
+  const { modules } = JSON.parse(raw);
+  const original = await prepareBundle({
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+  });
+  if ('error' in original) return null;
+  return pinBackupInputs(trusted, directory, original.plan.services, Number.MAX_SAFE_INTEGER);
 }
 
 /**
@@ -1224,11 +1264,15 @@ function destinationReview(planDigest, dumps) {
 }
 
 /**
+ * The change planner must pass its own createPreviousProfile when calling
+ * from its top-level CLI. Importing that pending entry point would wait on
+ * the very export it is trying to finish.
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
+ * @param {typeof import('./province-change-plan.mjs').createPreviousProfile} [verifyPrevious]
  * @returns {Promise<{profile: string} | {error: string}>}
  */
-export async function createReviewedPreviousProfile(raw, source) {
+export async function createReviewedPreviousProfile(raw, source, verifyPrevious) {
   const refused = { error: REVIEW_ERROR };
   try {
     if (typeof raw !== 'string' || Buffer.byteLength(raw) > REVIEW_LIMIT || raw !== raw.trim())
@@ -1249,31 +1293,25 @@ export async function createReviewedPreviousProfile(raw, source) {
     const manifest = join(trusted, 'dump-manifest.json');
     const unchanged = [
       pinReviewInput(review, REVIEW_LIMIT),
-      pinReviewInput(trusted),
-      pinReviewInput(manifest, MAX_ROWS_BYTES),
-      pinReviewInput(join(trusted, 'restore-manifest.json'), MAX_ROWS_BYTES),
-      pinReviewInput(directory),
-      ...active.plan.services.map((service) =>
-        pinReviewInput(
-          join(directory, 'rasta_' + service.replaceAll('-', '_') + '.dump'),
-          REVIEW_DUMP_LIMIT,
-        ),
-      ),
+      ...pinBackupInputs(trusted, directory, active.plan.services, REVIEW_DUMP_LIMIT),
     ];
     const report = readRegularFile(review, READ_REVIEW);
     const planDigest = digest(raw);
     if (report.split('\n')[REVIEW_PLAN_LINE] !== planDigest) return refused;
 
-    // The planner streams and hashes every destination dump against these
-    // exact manifest rows, then independently verifies the original backup.
-    const { createPreviousProfile } = await import('./province-change-plan.mjs');
-    const previous = await createPreviousProfile(raw, settings);
+    // Let the planner report its precise proposal or backup error even if a
+    // pin failed. A successful export still requires every original pin.
+    const original = await pinOriginalInputs(raw, settings).catch(() => null);
+    const verify =
+      verifyPrevious ?? (await import('./province-change-plan.mjs')).createPreviousProfile;
+    const previous = await verify(raw, settings);
     if ('error' in previous) return previous;
+    if (!original) return refused;
     const verified = readRegularFile(manifest, READ_ROWS);
-    if (!unchanged.every((check) => check())) return refused;
     /** @type {{dumps: Parameters<typeof destinationReview>[1]}} */
     const { dumps } = JSON.parse(verified);
     if (report !== destinationReview(planDigest, dumps)) return refused;
+    if (![...unchanged, ...original].every((check) => check())) return refused;
     return previous;
   } catch {
     return refused;
