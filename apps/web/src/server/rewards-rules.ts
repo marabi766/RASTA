@@ -7,7 +7,7 @@ import { verifyCsrf } from './csrf';
 import { webServerEnv } from './env';
 import { replayStamps, type ReplayEnv } from './replay-stamp';
 import { signPayload, verifyPayload } from './signed-payload';
-import { isBoundSubmissionId } from './submission';
+import { isBoundSubmissionId, submissionBinding } from './submission';
 import { localDateTimeToIso } from './usage';
 import { writeThroughGateway, type WriteResult } from './write';
 import { z } from 'zod';
@@ -517,6 +517,16 @@ export function newRecognitionSubmission(
 
 const participationStamps = replayStamps('participation-rule-create/v1');
 
+// Remount the editor and reject old preview requests if the login maps to a different
+// platform user. Neither the React key nor the readable replay stamp exposes that ID.
+export function recognitionFormScope(session: WebSession): string {
+  return recognitionTag(
+    'form',
+    submissionBinding(session).session,
+    tokenPerson(session.accessToken)?.actorId,
+  );
+}
+
 export function newParticipationSubmission(
   session: WebSession,
   rules: RuleList,
@@ -543,7 +553,7 @@ function versionSubmission(
   return {
     ...versionStamps.mintSubmission(
       session,
-      creator.organizationId,
+      versionStamps === recognitionStamps ? recognitionFormScope(session) : creator.organizationId,
       Date.now(),
       rewardReplayEnv(),
       version,
@@ -621,6 +631,7 @@ function checkVersion(
   session: WebSession,
   form: FormData,
   versionStamps: typeof recognitionStamps,
+  hasRecognitionReview = false,
 ) {
   const creator = ruleCreator(session);
   if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
@@ -628,14 +639,20 @@ function checkVersion(
   const submissionId = form.get(SUBMISSION_FIELD);
   if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED' as const;
   const now = Date.now();
-  const terms = versionStamps.terms(
-    session,
-    form.get(REPLAY_FIELD),
-    submissionId,
-    creator.organizationId,
-    now,
-    rewardReplayEnv(),
-  );
+  const readTerms = (target: string) =>
+    versionStamps.terms(
+      session,
+      form.get(REPLAY_FIELD),
+      submissionId,
+      target,
+      now,
+      rewardReplayEnv(),
+    );
+  // An outstanding pre-preview retry still has to prove its actor-bound review before any read.
+  const terms =
+    readTerms(
+      versionStamps === recognitionStamps ? recognitionFormScope(session) : creator.organizationId,
+    ) ?? (hasRecognitionReview ? readTerms(creator.organizationId) : null);
   if (!terms) return 'REFUSED' as const;
   if (now >= terms.deadline) return 'EXPIRED' as const;
   const expectedCurrentVersion = terms.version ?? 0;
@@ -902,6 +919,152 @@ export type RecognitionReview = { kind: 'READY'; token: string } & ReturnType<
   typeof recognitionComparison
 >;
 
+async function currentRecognitionRule(
+  session: WebSession,
+): Promise<z.infer<typeof recognitionVersion> | undefined | 'UNAVAILABLE'> {
+  const rules = await fetchRewardRules(session);
+  if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return 'UNAVAILABLE';
+  const history = await readFromGateway(session, recognitionPath, recognitionHistory);
+  return history.kind === 'OK' ? history.data.items[0] : 'UNAVAILABLE';
+}
+
+const noCurrentRule = z.strictObject({
+  status: z.literal('NO_RULE'),
+  basis: z.null(),
+  level: z.null(),
+  badges: z.tuple([]),
+});
+const previewStanding = z.discriminatedUnion('status', [
+  noCurrentRule.extend({
+    status: z.literal('NO_BASIS'),
+    basis: z.strictObject({
+      kind: z.literal('PARTICIPATION_SCORE'),
+      value: z.null(),
+      participationRuleVersion: z.null(),
+    }),
+  }),
+  z.strictObject({
+    status: z.literal('EVALUATED'),
+    basis: z.discriminatedUnion('kind', [
+      z.strictObject({
+        kind: z.literal('PARTICIPATION_SCORE'),
+        value: z.int32().nonnegative(),
+        participationRuleVersion: z.int32().positive(),
+      }),
+      z.strictObject({
+        kind: z.literal('REWARD_POINTS_CUMULATIVE'),
+        value: z.int32().nonnegative(),
+        participationRuleVersion: z.null(),
+      }),
+    ]),
+    level: level.strict().nullable(),
+    badges: z.array(badge.strict()).max(maxBadges),
+  }),
+]);
+type PreviewStanding = z.infer<typeof previewStanding> | z.infer<typeof noCurrentRule>;
+
+// Verify the service's answer against the exact two definitions. Never infer a missing award
+// or fill in a missing basis from another read.
+function matchesStanding(
+  standing: PreviewStanding,
+  rule: z.infer<typeof recognitionInput> | undefined,
+): boolean {
+  if (!rule) return standing.status === 'NO_RULE';
+  if (standing.status === 'NO_RULE' || standing.basis.kind !== rule.basis) return false;
+  if (standing.status === 'NO_BASIS') return true;
+  const attained = (item: RecognitionTerm): boolean => item.threshold <= standing.basis.value;
+  const levels = rule.levels.filter(attained);
+  return (
+    isDeepStrictEqual(
+      standing.level,
+      levels.length ? { ...levels.at(-1), rank: levels.length } : null,
+    ) && isDeepStrictEqual(standing.badges, rule.badges.filter(attained))
+  );
+}
+
+type DisplayStanding =
+  | { status: 'NO_RULE' }
+  | { status: 'NO_BASIS' }
+  | {
+      status: 'EVALUATED';
+      basis: Extract<PreviewStanding, { status: 'EVALUATED' }>['basis'];
+      level: RecognitionTerm | null;
+      badges: RecognitionTerm[];
+    };
+
+function publicStanding(standing: PreviewStanding): DisplayStanding {
+  if (standing.status !== 'EVALUATED') return { status: standing.status };
+  return {
+    status: standing.status,
+    basis: standing.basis,
+    level: standing.level && publicTerm(standing.level),
+    badges: standing.badges.map(publicTerm),
+  };
+}
+
+export type RecognitionPreview =
+  | { kind: 'INVALID' | 'REFUSED' | 'EXPIRED' | 'STALE' | 'UNAVAILABLE' }
+  | {
+      kind: 'PREVIEW';
+      asOf: string;
+      currentVersion: number;
+      current: DisplayStanding;
+      proposed: DisplayStanding;
+    };
+
+export async function previewRecognitionRule(
+  session: WebSession,
+  form: FormData,
+): Promise<RecognitionPreview> {
+  const checked = checkVersion(session, form, recognitionStamps);
+  if (typeof checked === 'string') return { kind: checked };
+  const { creator, terms, expectedCurrentVersion } = checked;
+  const definition = recognitionFields(form);
+  if (!definition) return { kind: 'INVALID' };
+  const current = await currentRecognitionRule(session);
+  if (current === 'UNAVAILABLE') return { kind: current };
+  if ((current?.version ?? 0) !== expectedCurrentVersion) return { kind: 'STALE' };
+  if (Date.now() >= terms.deadline) return { kind: 'EXPIRED' };
+
+  // This POST is a private read. It must neither spend the creation key nor mint a review.
+  const reply = await writeThroughGateway(session, {
+    path: recognitionPath + '/preview',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { expectedCurrentVersion, ...definition },
+    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleVersion } },
+    schema: z
+      .strictObject({
+        previewOnly: z.literal(true),
+        organizationId: z.literal(creator.organizationId),
+        userId: z.literal(creator.actor),
+        asOf: utcInstant,
+        currentVersion: z.literal(expectedCurrentVersion),
+        current: z.union([noCurrentRule, previewStanding]),
+        proposed: previewStanding,
+      })
+      .refine(
+        (data) =>
+          matchesStanding(data.current, current) &&
+          matchesStanding(data.proposed, definition) &&
+          (data.current.basis?.kind !== data.proposed.basis.kind ||
+            isDeepStrictEqual(data.current.basis, data.proposed.basis)),
+      ),
+  });
+  if (reply.kind === 'INVALID' && reply.message === staleVersion) return { kind: 'STALE' };
+  if (reply.kind === 'FORBIDDEN' || (reply.kind === 'UNAVAILABLE' && reply.status === 401))
+    return { kind: 'REFUSED' };
+  if (reply.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+  if (Date.now() >= terms.deadline) return { kind: 'EXPIRED' };
+  return {
+    kind: 'PREVIEW',
+    asOf: reply.data.asOf,
+    currentVersion: reply.data.currentVersion,
+    current: publicStanding(reply.data.current),
+    proposed: publicStanding(reply.data.proposed),
+  };
+}
+
 const recognitionPurpose = 'recognition-rule-review/v1';
 const recognitionProof = z.object({ request: z.string(), current: z.string() });
 const millisecondsPerSecond = 1000;
@@ -918,7 +1081,7 @@ export async function reviewOrCreateRecognitionRule(
   form: FormData,
   token: string | null,
 ): Promise<RecognitionOutcome | RecognitionReview> {
-  const checked = checkVersion(session, form, recognitionStamps);
+  const checked = checkVersion(session, form, recognitionStamps, token !== null);
   if (typeof checked === 'string') return checked;
   const { creator, submissionId, terms, expectedCurrentVersion } = checked;
   const definition = recognitionFields(form);
@@ -936,11 +1099,8 @@ export async function reviewOrCreateRecognitionRule(
     token === null ? null : verifyPayload(session, recognitionPurpose, token, recognitionProof);
   if (token !== null && saved?.request !== request) return 'REFUSED';
 
-  const rules = await fetchRewardRules(session);
-  if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return 'UNAVAILABLE';
-  const history = await readFromGateway(session, recognitionPath, recognitionHistory);
-  if (history.kind !== 'OK') return 'UNAVAILABLE';
-  const current = history.data.items[0];
+  const current = await currentRecognitionRule(session);
+  if (current === 'UNAVAILABLE') return current;
   const revision = recognitionTag('current', submissionId, current ?? null);
   if ((current?.version ?? 0) !== expectedCurrentVersion || (saved && saved.current !== revision))
     return 'STALE';
