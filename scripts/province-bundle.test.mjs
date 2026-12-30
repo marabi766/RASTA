@@ -20,6 +20,8 @@ import { profileDigest, recoveryPreflight } from './province-start.mjs';
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const combined = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'];
 const marker = 'offline-private-canary';
+const maxEvidenceBytes = 4096;
+const readOnlyFlags = ['--permission', '--allow-fs-read=' + resolve(import.meta.dirname, '..')];
 const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
@@ -123,17 +125,36 @@ function profile(modules, provinceId = 'آزمایش') {
   return JSON.stringify({ provinceId, modules });
 }
 
+/** @param {string[]} modules @param {string} [provinceId] @returns {string} */
+function targetEvidence(modules, provinceId) {
+  const targetDigest = profileDigest(JSON.parse(profile(modules, provinceId)));
+  return (
+    JSON.stringify({
+      format: 'province-change-evidence-v1',
+      targetDigest,
+      modules: [...modules].sort(),
+    }) + '\n'
+  );
+}
+
 /** @param {string} path @param {string} data */
 function put(path, data = '') {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, data);
 }
 
-/** @param {string} script @param {string[]} args @param {NodeJS.ProcessEnv} env */
-function run(script, args, env) {
-  const result = spawnSync(process.execPath, [script, ...args], {
+/**
+ * @param {string} script
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} [input]
+ * @param {string[]} [flags]
+ */
+function run(script, args, env, input, flags = []) {
+  const result = spawnSync(process.execPath, [...flags, script, ...args], {
     cwd: dirname(script),
     env,
+    input,
     timeout: 15_000,
     encoding: 'utf8',
   });
@@ -249,6 +270,21 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
       POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
     });
   }
+  /** @param {string} [input] @param {{digest?: string | null, readOnly?: boolean}} [options] */
+  function reviewed(input, { digest = pin, readOnly = false } = {}) {
+    // Refusals must give the expected error even with writes and child processes denied.
+    // Normal copying needs fs.symlink for workspace dependencies.
+    return run(
+      join(import.meta.dirname, 'province-bundle.mjs'),
+      ['--reviewed', stage, output],
+      {
+        RASTA_PROVINCE_PROFILE: profile(buildModules),
+        RASTA_PROVINCE_BUILD_SHA256: digest ?? undefined,
+      },
+      input,
+      readOnly ? readOnlyFlags : [],
+    );
+  }
   /** @param {string} app @param {NodeJS.ProcessEnv} env */
   function start(app, env) {
     return run(join(runtime, app, 'start.mjs'), [], {
@@ -257,8 +293,102 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
       ...env,
     });
   }
-  return { stage, output, runtime, pack, start, pin };
+  return { stage, output, runtime, pack, reviewed, start, pin };
 }
+
+test('reviewed staging matches the configured target and only packages its selected apps', (t) => {
+  const modules = ['rfq', 'procurement'];
+  const { reviewed, stage, output, runtime } = fixture(t, modules);
+  const crlf = '\r\n';
+  const evidence =
+    targetEvidence(modules)
+      .trimEnd()
+      .padEnd(maxEvidenceBytes - crlf.length) + crlf;
+  assert.equal(Buffer.byteLength(evidence), maxEvidenceBytes);
+  const result = reviewed(evidence);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout + result.stderr, '');
+  assert.deepEqual(readdirSync(dirname(stage)).sort(), ['bundle', 'staging']);
+  assert.deepEqual(readdirSync(output).sort(), ['provisioning.json', 'runtime']);
+  const services = [...shared, 'economic', 'procurement', 'supplier'];
+  assert.deepEqual(
+    readdirSync(runtime).sort(),
+    ['web', 'api-gateway', ...services.map((name) => name + '-service')].sort(),
+  );
+  for (const app of readdirSync(runtime)) {
+    const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
+    assert.equal(selection.digest, JSON.parse(evidence).targetDigest);
+  }
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(runtime, appPathsManifest), 'utf8')),
+    appPathsFor(modules),
+  );
+});
+
+test('reviewed staging requires a configured profile and two paths', (t) => {
+  const modules = ['parts'];
+  const { stage, output, pin } = fixture(t, modules);
+  const script = join(import.meta.dirname, 'province-bundle.mjs');
+  const env = { RASTA_PROVINCE_BUILD_SHA256: pin };
+  const evidence = targetEvidence(modules);
+  const missing = run(script, ['--reviewed', stage, output], env, evidence, readOnlyFlags);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, '');
+  assert.equal(missing.stderr, 'Invalid or missing RASTA_PROVINCE_PROFILE.\n');
+  for (const args of [
+    ['--reviewed', stage],
+    [stage, '--reviewed'],
+    ['--reviewed', stage, output, marker],
+  ]) {
+    const configured = { ...env, RASTA_PROVINCE_PROFILE: profile(modules) };
+    const result = run(script, args, configured, evidence, readOnlyFlags);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^Expected \[--reviewed\]/);
+  }
+  assert.equal(existsSync(output), false);
+});
+
+test('reviewed staging refuses missing, foreign, stale or altered evidence before writing', (t) => {
+  const modules = ['parts', 'procurement', 'rfq'];
+  const { reviewed, stage, output } = fixture(t, modules);
+  const evidence = targetEvidence(modules);
+  // An untrusted staging tree cannot supply evidence when stdin is empty.
+  put(join(stage, 'target-evidence.json'), evidence);
+  const stale = ['parts', 'procurement']; // Same services, different RFQ selection.
+  for (const input of [
+    undefined,
+    marker,
+    targetEvidence(modules, 'دیگر'),
+    targetEvidence(stale),
+    JSON.stringify({ ...JSON.parse(evidence), modules: stale }),
+    JSON.stringify({ ...JSON.parse(evidence), note: marker }),
+    evidence.padEnd(maxEvidenceBytes + 1),
+  ]) {
+    const result = reviewed(input, { readOnly: true });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Change evidence does not match the active province profile.\n');
+    assert.equal(existsSync(output), false);
+    assert.deepEqual(readdirSync(dirname(stage)), ['staging']);
+  }
+});
+
+test('matching evidence still requires an independent pin for the staged bytes', (t) => {
+  const modules = ['parts'];
+  const { reviewed, stage, output } = fixture(t, modules);
+  const evidence = targetEvidence(modules);
+  const missing = reviewed(evidence, { digest: null, readOnly: true });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stderr, 'Missing or invalid province build digest.\n');
+  assert.equal(existsSync(output), false);
+  put(join(stage, 'api-gateway/dist/main.js'), 'throw Error("must not run");');
+  const changed = reviewed(evidence);
+  assert.equal(changed.status, 1);
+  assert.equal(changed.stdout, '');
+  assert.equal(changed.stderr, digestFailure);
+  assert.equal(existsSync(output), false);
+});
 
 for (const [modules, services] of [
   [['procurement'], [...shared, 'procurement', 'supplier']],

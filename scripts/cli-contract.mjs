@@ -588,7 +588,11 @@ export const CLI_CONTRACT = Object.freeze({
   'scripts/prisma.mjs': { positionals: ['forwarded'], other: ['--schema', '--stdin'] },
   'scripts/progress.mjs': { positionals: ['enum'] },
   'scripts/province-build-digest.mjs': { positionals: ['path'], other: ['-service'] },
-  'scripts/province-bundle.mjs': { positionals: ['path', 'path'], other: ['-service'] },
+  'scripts/province-bundle.mjs': {
+    positionals: ['path', 'path'],
+    accepts: { '--reviewed': 'switch' },
+    other: ['-service'],
+  },
   // Restore modes consume stdin alone. Dump modes also require a directory.
   'scripts/province-bundle-plan.mjs': {
     positionals: [],

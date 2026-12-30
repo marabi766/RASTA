@@ -20,6 +20,8 @@ import {
 } from './province-build-digest.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
 
+const REVIEWED_FLAG = '--reviewed';
+const MAX_EVIDENCE_BYTES = 4096;
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
 const DEPENDENCY_RECOVERY =
@@ -245,16 +247,39 @@ function copyDeployment(stage, target, app, modules) {
   copyFileSync(join(import.meta.dirname, 'province-start.mjs'), join(target, 'start.mjs'));
 }
 
-/** @param {string[]} args @param {NodeJS.ProcessEnv} env */
+/** @returns {Promise<string>} */
+async function readTargetEvidence() {
+  if (process.stdin.isTTY) return '';
+  const input = Buffer.alloc(MAX_EVIDENCE_BYTES);
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    if (chunk.length > input.length - bytes) return '';
+    input.set(chunk, bytes);
+    bytes += chunk.length;
+  }
+  return input.toString('utf8', 0, bytes);
+}
+
+/** @param {string[]} args @param {NodeJS.ProcessEnv} env @returns {Promise<string | null>} */
 async function assemble(args, env) {
-  if (args.length !== 2) return 'Expected a staging directory and a new output directory.';
-  const selection = await prepareBundle(env);
+  const reviewed = args[0] === REVIEWED_FLAG;
+  const paths = reviewed ? args.slice(1) : args;
+  if (paths.length !== 2 || paths.some((path) => !path || path.startsWith('--')))
+    return 'Expected [--reviewed] followed by a staging directory and a new output directory.';
+  // Plan and verify against the same independently configured profile.
+  const configured = { RASTA_PROVINCE_PROFILE: env.RASTA_PROVINCE_PROFILE };
+  const selection = await prepareBundle(configured);
   if ('error' in selection) return selection.error;
   const { plan, digest } = selection;
   const pin = env.RASTA_PROVINCE_BUILD_SHA256;
   if (!pin || !/^[a-f0-9]{64}$/.test(pin)) return 'Missing or invalid province build digest.';
-  const stage = realpathSync(args[0]);
-  const dest = resolve(args[1]);
+  if (reviewed) {
+    const { verifyChangeEvidence } = await import('./province-change-plan.mjs');
+    const review = await verifyChangeEvidence(await readTargetEvidence(), configured);
+    if ('error' in review) return review.error;
+  }
+  const stage = realpathSync(paths[0]);
+  const dest = resolve(paths[1]);
   const output = join(realpathSync(dirname(dest)), basename(dest));
   if (inside(stage, output)) return 'Output must be outside staging.';
   // Exclusive creation prevents stale deployments surviving a reduced selection.
