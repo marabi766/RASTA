@@ -164,6 +164,16 @@ async function boot(options: {
   handle: () => Promise<void | 'SKIPPED'>;
   relayRow: boolean;
 }): Promise<Booted> {
+  // The consumer factory reads the deployment directly from process.env.
+  // afterEach restores the runner's profile and companion installation.
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({
+      provinceId: 'sample',
+      modules: ['parts', 'procurement', 'rfq'],
+    }),
+    RASTA_INSTALLED_OPERATIONS_FOR: undefined,
+  });
   const source: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: 'test',
