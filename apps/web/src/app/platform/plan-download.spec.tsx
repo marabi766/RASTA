@@ -65,6 +65,9 @@ const resume = { name: 'ادامهٔ ویرایش با این انتخاب‌ه�
 const rfq = { name: 'استعلام محرمانهٔ قیمت' };
 const insurance = { name: 'بیمه', exact: true };
 const supplier = { name: 'باز کردن تأمین‌کنندگان در زبانهٔ جدید', exact: true };
+const destinationChoice = { name: 'مقصد ضروری استان' };
+const removeRequirement = { name: 'برداشتن الزام حفظ مقصد' };
+const directOrders = { name: 'سفارش مستقیم قطعات' };
 
 function session(
   organizationId = 'ORG-TEST-A',
@@ -191,6 +194,197 @@ function expectReviewReads(): void {
   expect(paths.sort()).toEqual(['/v1/organizations?limit=100', '/v1/users/me']);
 }
 
+async function chooseDestination(label: string): Promise<void> {
+  const control = screen.getByRole('combobox', destinationChoice);
+  const option = within(control).getByRole<HTMLOptionElement>('option', { name: label });
+  await act(async () => {
+    fireEvent.change(control, { target: { value: option.value } });
+  });
+}
+
+async function retainDestination(label = 'سفارش‌ها'): Promise<void> {
+  await chooseDestination(label);
+  expect(screen.getByText('مقصد ضروری شما «' + label + '» است.')).toBeVisible();
+}
+
+it('rejects a stale choice before retaining a destination', async () => {
+  const { files } = await openDraft();
+  current.mockResolvedValue(session(undefined, []));
+  await chooseDestination('سفارش‌ها');
+  expect(screen.queryByRole('button', removeRequirement)).toBeNull();
+  expect(screen.queryByRole('combobox', destinationChoice)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(files).toHaveLength(0);
+});
+
+it('keeps a blocked draft through refresh until the operator explicitly releases the destination', async () => {
+  const { files, rerender } = await openDraft();
+  await retainDestination();
+  fireEvent.click(screen.getByRole('checkbox', directOrders));
+  loadBundle(['parts', 'procurement', 'rfq']);
+  await refreshPlanner(rerender);
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.getByRole('checkbox', directOrders)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  fireEvent.click(screen.getByRole('button', removeRequirement));
+  await requestDownload();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toContain(
+    '"modules":["insurance","procurement","rfq"]',
+  );
+});
+
+it('blocks losing the sole orders provider and repairs only that module in the draft', async () => {
+  const { files } = await openDraft();
+  await retainDestination();
+  expectReviewReads();
+  gateway.mockClear();
+  fireEvent.click(screen.getByRole('checkbox', rfq));
+  fireEvent.click(screen.getByRole('checkbox', directOrders));
+  expect(screen.getByText('مقصد ضروری در پیشنهاد شما در دسترس نیست.')).toBeVisible();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.queryByRole('button', { name: /باز کردن سفارش‌ها/ })).toBeNull();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'بازگرداندن «سفارش مستقیم قطعات» برای مقصد ضروری' }),
+  );
+  expect(screen.getByRole('checkbox', directOrders)).toBeChecked();
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(gateway).not.toHaveBeenCalled();
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toBe(
+    'data:application/json;charset=utf-8,' +
+      JSON.stringify({
+        format: 'province-change-v1',
+        source: createHash('sha256')
+          .update(JSON.stringify([profile.provinceId, profile.modules]))
+          .digest('hex'),
+        modules: ['insurance', 'inventory', 'parts', 'procurement'],
+      }),
+  );
+});
+
+it('warns about a file that would remove the destination before replacing any edits', async () => {
+  const { files } = await openDraft();
+  await retainDestination();
+  gateway.mockClear();
+  const plan = JSON.stringify({
+    format: 'province-change-v1',
+    source: createHash('sha256')
+      .update(JSON.stringify([profile.provinceId, profile.modules]))
+      .digest('hex'),
+    modules: ['insurance', 'procurement', 'rfq'],
+  });
+  fireEvent.change(screen.getByLabelText('انتخاب فایل طرح'), {
+    target: { files: [new File([plan], 'test.json', { type: 'application/json' })] },
+  });
+  expect(
+    await screen.findByText('با اعمال این فایل، مقصد ضروری از دسترس خارج می‌شود.'),
+  ).toBeVisible();
+  expect(screen.getByRole('checkbox', directOrders)).toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(files).toHaveLength(0);
+});
+
+it('keeps a shared supplier destination while another provider remains selected', async () => {
+  usePortalMenus();
+  const { files } = await openDraft();
+  await retainDestination('تأمین‌کنندگان');
+  fireEvent.click(screen.getByRole('checkbox', directOrders));
+  expect(screen.queryByText('مقصد ضروری در پیشنهاد شما در دسترس نیست.')).toBeNull();
+  await requestDownload();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toContain(
+    '"modules":["insurance","inventory","procurement","rfq"]',
+  );
+});
+
+it('rebases an authorized RFQ destination and previews its grouped demand prerequisite without opening it', async () => {
+  const label = 'استعلام‌های خرید';
+  const buyer = { label, href: '/procurement/discovery?view=buyer&ctx=first' };
+  jest.mocked(prospectivePortalNavigation).mockReturnValue([buyer]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([buyer]);
+  const { files, rerender } = await openDraft();
+  await retainDestination(label);
+  loadBundle(['parts']);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([]);
+  jest
+    .mocked(prospectivePortalNavigation)
+    .mockReturnValue([{ label, href: '/procurement/discovery?view=buyer&ctx=fresh' }]);
+  await requestDownload();
+  await refreshPlanner(rerender);
+  expectReviewReads();
+  expect(screen.getByText(/یکی از ماژول‌های پشتیبان این مقصد/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.queryByRole('button', download)).toBeNull();
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'پیش‌نمایش بازگرداندن «استعلام محرمانهٔ قیمت» برای مقصد ضروری',
+    }),
+  );
+  const groupedDemands = { name: 'تجمیع تقاضاها' };
+  expect(screen.getByRole('checkbox', groupedDemands)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن ماژول و پیش‌نیازها به پیش‌نویس' }));
+  for (const module of [directOrders, insurance, groupedDemands, rfq])
+    expect(screen.getByRole('checkbox', module)).toBeChecked();
+  expect(screen.queryByRole('button', { name: /باز کردن استعلام‌های خرید/ })).toBeNull();
+  expect(document.body.innerHTML).not.toContain('ctx=');
+  gateway.mockClear();
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toContain(
+    '"modules":["insurance","parts","procurement","rfq"]',
+  );
+});
+
+it.each<[string, () => void]>([
+  [
+    'a role change with the same menu and acting organization',
+    () =>
+      current.mockResolvedValue({
+        ...session(),
+        accessToken: actingAccessToken('ORG-TEST-A', ['OPERATOR'], {
+          sub: 'test-reader',
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      }),
+  ],
+  [
+    'replacement with a different destination bearing the same label',
+    () => {
+      const replacement = { label: 'سفارش‌ها', href: '/suppliers' };
+      jest.mocked(prospectivePortalNavigation).mockReturnValue([replacement]);
+      jest.mocked(visiblePortalNavigation).mockReturnValue([replacement]);
+    },
+  ],
+  [
+    'revocation from the live menu while the module remains enabled',
+    () => jest.mocked(visiblePortalNavigation).mockReturnValue([]),
+  ],
+])('invalidates a required destination after %s', async (_, change) => {
+  const { files, rerender } = await openDraft();
+  await retainDestination();
+  change();
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  await refreshPlanner(rerender);
+  expect(screen.getByText('مقصد قبلی با دسترسی فعلی قابل تأیید نیست.')).toBeVisible();
+  expect(screen.queryByText(/سفارش‌ها/)).toBeNull();
+  expect(screen.queryByRole('button', resume)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'ادامهٔ ویرایش بدون مقصد قبلی' }));
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(screen.queryByRole('button', removeRequirement)).toBeNull();
+  expect(screen.queryByText(/مقصد ضروری شما/)).toBeNull();
+});
+
 it('opens a retained supplier page with a fresh check and keeps the reviewed draft intact', async () => {
   usePortalMenus();
   const links = await review();
@@ -267,6 +461,7 @@ it('shows a planned-only destination in the preview without making it available'
     future.label,
   );
   expect(screen.queryByRole('button', { name: /باز کردن پاداش/ })).toBeNull();
+  expect(screen.queryByRole('combobox', destinationChoice)).toBeNull();
   expect(links).toHaveLength(0);
 });
 
@@ -565,12 +760,14 @@ it.each<[string, () => void]>([
   ],
 ])('never transfers edits to %s on refresh', async (_, change) => {
   const { files, rerender } = await openDraft();
+  await retainDestination();
   change();
   await requestDownload();
   await refreshPlanner(rerender);
   expect(screen.queryByRole('button', resume)).toBeNull();
   expect(screen.queryByText('افزودن در پیش‌نویس قبلی')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.queryByRole('button', removeRequirement)).toBeNull();
   expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
   expect(screen.queryByRole('button', download)).toBeNull();
   expect(files).toHaveLength(0);
@@ -709,6 +906,10 @@ it.each([download, { name: 'باز کردن سفارش‌ها در زبانهٔ 
 it('rejects forged CSRF, unknown fields and malformed review keys before directory access', async () => {
   gateway.mockClear();
   const input = { reviewKey: 'a'.repeat(64), csrfToken: session().csrfToken };
+  expect(await checkProvincePlan(input, { providers: ['parts'] })).toBe(false);
+  expect(
+    await openProvinceDestination({ ...input, entryKey: input.reviewKey }, 'other'),
+  ).toBeNull();
   for (const payload of [
     null,
     { ...input, csrfToken: 'test-other' },
