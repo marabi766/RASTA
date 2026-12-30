@@ -6,6 +6,7 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { reviewInsuranceClaim, type ClaimReviewFailure } from '@/server/asset-records';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 
+import { claimActionFields } from './claim-action-fields';
 // Match the allowlist in server/unconfirmed-retry for gateway and client-supplied state.
 const CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -30,7 +31,10 @@ export async function submitClaimReview(
     const reason = await missingSessionReason();
     return { kind: 'REFUSED', reason, message: SESSION_REFUSAL_MESSAGES[reason] };
   }
-  const result = await reviewInsuranceClaim(session, form);
+  const result = await reviewInsuranceClaim(
+    session,
+    form instanceof FormData ? claimActionFields(form) : form,
+  );
   if (result.kind === 'UPDATED') redirect(result.href);
   return result.kind === 'UNCONFIRMED' ? unconfirmed(result.correlationId) : result;
 }

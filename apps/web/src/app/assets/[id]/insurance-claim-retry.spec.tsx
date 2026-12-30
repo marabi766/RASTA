@@ -2031,6 +2031,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       sent.mockClear();
       serve(receipt);
       loseReview(() => serve({ ...next, history: [started] }));
+      form.append('$ACTION_KEY', 'rendered');
       await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
       view.rerender(await records(refresh()));
       expect(screen.getByText(/خسارت ۲ · در حال بررسی/)).toBeVisible();
@@ -3632,6 +3633,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     answer(200, [], [policy], 200, files);
     const view = render(await records());
     const claim = filing();
+    claim.append('$ACTION_REF_0', '');
+    claim.append('$ACTION_0:0', 'reference');
+    claim.append('$ACTION_0:1', 'bound');
+    claim.append('$ACTION_KEY', 'rendered');
     sent.mockResolvedValueOnce({ data: receipt, correlationId: 'filed' });
     await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, claim)).rejects.toThrow(
       'test redirect',
@@ -3760,6 +3765,9 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const attach = new FormData(form);
     const duplicate = new FormData(form);
     duplicate.append('selection', String(attach.get('selection')));
+    duplicate.append('$ACTION_KEY', 'rendered');
+    const disguised = new FormData(form);
+    disguised.append('$ACTION_0:0-extra', 'foreign');
     const injected = new FormData(form);
     injected.append('documentId', 'DOC-FOREIGN');
     const invalid = new FormData(form);
@@ -3771,6 +3779,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       [assetId, null, attach],
       [assetId, focus, claim],
       [assetId, focus, duplicate],
+      [assetId, focus, disguised],
       [assetId, focus, injected],
     ] as const) {
       expect(await submitClaimRecord(target, anchor, IDLE_RECORD_FORM, body)).toMatchObject({

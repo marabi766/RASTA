@@ -12,6 +12,7 @@ import type { GatewayProblem } from '../src/server/gateway';
 import type { CurrentUser } from '../src/server/identity';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
+import { localActionReply } from './fixtures/province-action';
 import { listenOnLoopback } from './fixtures/loopback-http';
 import { signInMember } from './fixtures/settlement-session';
 
@@ -474,6 +475,10 @@ async function checkEvidence(page: Page): Promise<void> {
 async function submitAction(button: Locator, outcome: 'redirect' | 'refused'): Promise<void> {
   const page = button.page();
   const previous = new URL(page.url());
+  if (outcome === 'refused') {
+    expectNotDisclosed(await localActionReply(button), privateDossier);
+    return;
+  }
   const [request] = await Promise.all([
     page.waitForRequest(
       (pending) =>
@@ -483,17 +488,13 @@ async function submitAction(button: Locator, outcome: 'redirect' | 'refused'): P
   ]);
   const response = await request.response();
   if (!response) throw new Error('Claim form returned no response');
-  expect(response.status()).toBe(outcome === 'redirect' ? 303 : 200);
-  if (outcome === 'redirect') {
-    await page.waitForURL(
-      (url) =>
-        url.searchParams.has('claimFocus') &&
-        url.searchParams.get('claimRetry') !== previous.searchParams.get('claimRetry'),
-      { timeout: 15_000 },
-    );
-  } else {
-    expectNotDisclosed(await response.text(), privateDossier);
-  }
+  expect(response.status()).toBe(303);
+  await page.waitForURL(
+    (url) =>
+      url.searchParams.has('claimFocus') &&
+      url.searchParams.get('claimRetry') !== previous.searchParams.get('claimRetry'),
+    { timeout: 15_000 },
+  );
 }
 
 async function prepareDecision(page: Page): Promise<Locator> {
@@ -527,7 +528,8 @@ async function selectPolicy(page: Page): Promise<Locator> {
     .getByRole('link', { name: 'ثبت خسارت برای بیمه‌نامهٔ ' + policy.policyNumber })
     .click();
   const form = page.getByRole('form', { name: fileTitle });
-  await expect(form.locator('option:checked')).toContainText(policy.policyNumber);
+  const selectedPolicy = form.getByRole('combobox', { name: /بیمه‌نامهٔ زمان حادثه/ });
+  await expect(selectedPolicy.locator('option:checked')).toContainText(policy.policyNumber);
   await expect(form.getByRole('button', { name: fileTitle })).toBeEnabled();
   return form;
 }
@@ -563,7 +565,13 @@ async function fileAndReview(page: Page, fixture: ReviewScenario['fixture']): Pr
   await test.step('File against the selected existing policy and attach its asset report', async () => {
     const form = await selectPolicy(page);
     await expect(form).toContainText('ثبت این مبلغ به معنی تأیید خسارت یا پرداخت نیست.');
-    await form.getByLabel(/تاریخ و ساعت حادثه/).fill('۱۴۰۵/۰۳/۱۱ ۰۳:۳۰');
+    // The no-JavaScript control accepts ISO only. Exercise the hydrated Persian field.
+    const incident = form.getByLabel(/تاریخ و ساعت حادثه/);
+    await expect(incident).toHaveAttribute('type', 'text');
+    await incident.fill('۱۴۰۵/۰۳/۱۱ ۰۳:۳۰');
+    await expect(form.locator('input[type="hidden"][name="incidentAt"]')).toHaveValue(
+      /^2026-06-01T03:30(?::00)?$/,
+    );
     await form.getByLabel(/شرح حادثه/).fill(filing.description);
     await form.getByLabel(/شمارهٔ پرونده/).fill(filing.claimNumber);
     await form.getByLabel(/مبلغ درخواستی/).fill(toPersianDigits(filing.claimedAmountMinor));

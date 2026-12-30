@@ -21,6 +21,7 @@ import {
 } from '../src/server/unresolved-request-store';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
+import { localActionReply } from './fixtures/province-action';
 import { listenOnLoopback } from './fixtures/loopback-http';
 import { signInMember } from './fixtures/settlement-session';
 
@@ -556,14 +557,7 @@ async function rejectStale(page: Page, originalKey: string): Promise<void> {
   await expect(draft.locator('[name="note"]')).toHaveValue(stale.note);
   expect((await submissionField(page).inputValue()) === originalKey).toBe(true);
   await expect(draft.getByRole('alert')).toHaveCount(0);
-  const [request] = await Promise.all([
-    page.waitForRequest((req) => req.method() === 'POST' && req.url() === url),
-    submitButton(page).click(),
-  ]);
-  const response = await request.response();
-  if (!response) throw new Error('Missing stale submission response');
-  expect(response.status()).toBe(200);
-  checkNoDemand(await response.text());
+  checkNoDemand(await localActionReply(submitButton(page)));
   await expect(draft.getByRole('alert')).toHaveText(
     'این درخواست معتبر شناخته نشد. صفحه را تازه کنید و دوباره تلاش کنید.',
   );

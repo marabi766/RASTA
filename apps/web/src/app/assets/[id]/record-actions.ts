@@ -1,5 +1,6 @@
 'use server';
 
+import { claimActionFields } from './claim-action-fields';
 import { isDeepStrictEqual } from 'node:util';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import {
@@ -205,15 +206,16 @@ export async function submitClaimRecord(
   assetId: string,
   claimAnchor: string | null,
   previous: ClaimState,
-  form: FormData,
+  posted: FormData,
 ): Promise<ClaimState> {
-  if (previous?.kind === 'ATTACHMENT_PENDING' && form instanceof FormData) {
-    return retryFiledAttachment(assetId, claimAnchor, previous, form);
+  if (previous?.kind === 'ATTACHMENT_PENDING' && posted instanceof FormData) {
+    return retryFiledAttachment(assetId, claimAnchor, previous, claimActionFields(posted));
   }
   if (previous?.kind === 'ATTACHMENT_PENDING' || previous?.kind === 'ATTACHMENT_BLOCKED') {
     return { kind: 'ATTACHMENT_BLOCKED' };
   }
-  if (!(form instanceof FormData)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  if (!(posted instanceof FormData)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  const form = claimActionFields(posted);
   // An exact filing replay can settle an earlier unknown outcome. Once it
   // does, only the attachment can be outstanding, even if its own reply is lost.
   let continuation: AttachmentState | undefined;
