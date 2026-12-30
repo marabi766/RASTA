@@ -1,5 +1,6 @@
 import { URLSearchParams as ServerSearchParams } from 'node:url';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 
 import InventoryPage from '@/app/inventory/page';
@@ -12,7 +13,7 @@ import {
 import { IDLE_INVENTORY_FORM } from '@/app/inventory/inventory-form-state';
 import { CONSIGNEE_FIELD, ORDER_FIELD, legField } from '@/lib/inventory-commands';
 import { saveUnresolvedInventory, clearUnresolvedInventory } from '@/lib/unresolved-inventory';
-import { mintInventorySubmission } from '@/server/inventory-replay';
+import { mintInventorySubmission, verifyInventoryStamp } from '@/server/inventory-replay';
 import { submissionBinding } from '@/server/submission';
 import ShipmentPage from '@/app/inventory/shipments/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
@@ -28,9 +29,9 @@ import OrderPage from './page';
 
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/navigation', () => ({
-  redirect: (url: string) => {
+  redirect: jest.fn((url: string): never => {
     throw new Error('NEXT_REDIRECT:' + url);
-  },
+  }),
 }));
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -121,6 +122,8 @@ const gateway = jest.mocked(callGateway);
 const heading = 'رهگیری محموله فیزیکی';
 const warning = /فهرست محموله‌ها کامل نیست/;
 const shipmentList = { name: /مشاهدهٔ فهرست محموله‌های/ };
+const resumeShipment = { name: /ادامه برای ثبت (ارسال|تحویل) محموله|بررسی محمولهٔ تحویل‌شده/ };
+const additionalShipment = { name: 'انتخاب انبار برای ایجاد محمولهٔ دیگر' };
 const receipt = { name: 'تأیید دریافت' };
 
 function page(items: object[], nextCursor: string | null = null): object {
@@ -355,6 +358,7 @@ it('bounds origin reads, shows only this buyer and order, and preserves the mark
   }
   expect(screen.getByText(warning)).toBeVisible();
   expect(screen.getByRole('link', { name: /انتخاب انبار/ })).toBeVisible();
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
   expect(screen.getByText(/برای ثبت ارسال یا تحویل/)).toBeVisible();
   const links = screen.getAllByRole('link', { name: /رهگیری محموله/ });
   expect(links).toHaveLength(2);
@@ -375,6 +379,71 @@ it('bounds origin reads, shows only this buyer and order, and preserves the mark
 });
 
 it.each([
+  { item: inTransit, name: 'ادامه برای ثبت تحویل محموله', hash: '#shipment-next' },
+  { item: delivered, name: 'بررسی محمولهٔ تحویل‌شده', hash: '#shipment-tracking' },
+])(
+  'continues a single $item.status shipment without offering dispatch again',
+  async ({ item, name, hash }) => {
+    const session = await visit([page([item])], supplier);
+    const link = screen.getByRole('link', resumeShipment);
+    expect(link).toHaveAccessibleName(name);
+    expect(link).toHaveAttribute(
+      'href',
+      `/inventory/shipments/${item.id}?from=order&${CONTEXT_PARAM}=${pageContext(session)}${hash}`,
+    );
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(screen.getByRole('link', additionalShipment)).toBeVisible();
+  },
+);
+
+it('keeps a lone partial match available for review without choosing it for dispatch', async () => {
+  await visit([page([created], 'loop'), page([], 'loop')], supplier);
+  expect(screen.getByText(warning)).toBeVisible();
+  expect(screen.getByRole('link', { name: /رهگیری محموله/ })).toHaveTextContent(created.id);
+  expect(screen.getByRole('link', shipmentList)).toBeVisible();
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
+  expect(screen.getByRole('link', additionalShipment)).toBeVisible();
+});
+
+it('leaves the choice to the seller when more than one shipment matches', async () => {
+  await visit([page([created, inTransit])], supplier);
+  expect(screen.queryByText(warning)).toBeNull();
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
+  expect(screen.getAllByRole('link', { name: /رهگیری محموله/ })).toHaveLength(2);
+  expect(screen.getByRole('link', additionalShipment)).toBeVisible();
+});
+
+it('does not continue a shipment with a different buyer or order', async () => {
+  await visit(
+    [
+      page([
+        { ...created, consigneeOrganizationId: STRANGER },
+        { ...inTransit, orderReference: ORDER_ID + 'X' },
+      ]),
+    ],
+    supplier,
+  );
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
+  expect(screen.queryByRole('link', { name: /رهگیری محموله/ })).toBeNull();
+  expect(document.body.innerHTML).not.toContain(created.id);
+  expect(document.body.innerHTML).not.toContain(inTransit.id);
+  expect(screen.getByRole('link', { name: 'انتخاب انبار برای ایجاد محموله' })).toBeVisible();
+});
+
+it.each([
+  ['buyer', { current: { ...supplier.current, availableActions: [] } }],
+  [
+    'seller without fulfillment',
+    { ...supplier, current: { ...supplier.current, availableActions: [] } },
+  ],
+])('keeps shipment preparation off the order for a %s', async (_reason, viewer) => {
+  await visit([page([created])], viewer);
+  expect(screen.getByRole('link', { name: /رهگیری محموله/ })).toBeVisible();
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
+  expect(screen.queryByRole('link', { name: /انتخاب انبار/ })).toBeNull();
+});
+
+it.each([
   ['OPERATOR', true],
   ['FLEET_MANAGER', false],
 ] as const)(
@@ -385,6 +454,9 @@ it.each([
     const preparation = screen.queryByRole('link', { name: /انتخاب انبار/ });
     if (canOperate) expect(preparation).toBeVisible();
     else expect(preparation).toBeNull();
+    const continuation = screen.queryByRole('link', resumeShipment);
+    if (canOperate) expect(continuation).toBeVisible();
+    else expect(continuation).toBeNull();
     const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
     expect(link).toBeVisible();
     const url = new URL(link.href);
@@ -532,9 +604,15 @@ async function followShipmentList(link: HTMLAnchorElement) {
 async function followDetail(
   link: HTMLAnchorElement,
   page: typeof ShipmentPage,
-): Promise<Pick<typeof screen, 'getByRole'>> {
-  const url = new URL(link.href);
+): Promise<Pick<typeof screen, 'getByRole' | 'findByRole'>> {
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  return renderDetail(new URL(link.href), page);
+}
+
+async function renderDetail(
+  url: URL,
+  page: typeof ShipmentPage,
+): Promise<Pick<typeof screen, 'getByRole' | 'findByRole'>> {
   const result = await page({
     params: Promise.resolve({ id: url.pathname.slice(url.pathname.lastIndexOf('/') + 1) }),
     searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
@@ -681,6 +759,7 @@ it('discards all supplier matches when a later origin page contains a foreign wa
     supplier,
   );
   expect(screen.getByText(warning)).toBeVisible();
+  expect(screen.queryByRole('link', resumeShipment)).toBeNull();
   expect(screen.queryByRole('link', { name: /رهگیری محموله/ })).toBeNull();
   expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
 });
@@ -996,6 +1075,90 @@ async function prepare() {
   gateway.mockClear();
   return { session, fields };
 }
+
+it('returns from creation through the order to the signed dispatch form for the same shipment', async () => {
+  const { fields } = await prepare();
+  const saved = {
+    ...created,
+    originWarehouseId: origin.id,
+    legs: [{ sequence: 1, carrierName: 'باربری نمونه', carrierReference: null }],
+  };
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce({
+    data: { id: saved.id, status: saved.status },
+    correlationId: 'test-create',
+  });
+  expectedWrites = 1;
+  await expect(submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).rejects.toThrow(
+    `NEXT_REDIRECT:/inventory/shipments/${saved.id}`,
+  );
+  const destination = new URL(jest.mocked(redirect).mock.calls[0]?.[0] ?? '', 'http://portal.test');
+  expect(destination.pathname).toBe(`/inventory/shipments/${saved.id}`);
+
+  function readSavedShipment(): void {
+    const path = `/v1/shipments/${saved.id}`;
+    gateway.mockImplementation(async ({ path: request }) => {
+      const correlationId = 'test-read';
+      if (request === orderPath) return { data: supplier.current, correlationId };
+      if (request === path) return { data: saved, correlationId };
+      if (request === `${path}/tracking`)
+        return { data: { ...saved, shipmentId: saved.id, events: [] }, correlationId };
+      if (request.startsWith('/v1/warehouses?')) return { data: page([origin]), correlationId };
+      throw new Error('Unexpected read');
+    });
+  }
+  cleanup();
+  readSavedShipment();
+  const landing = await renderDetail(destination, ShipmentPage);
+  const back = landing.getByRole<HTMLAnchorElement>('link', { name: 'مشاهدهٔ سفارش' });
+  expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const target = back.href;
+  cleanup();
+  const session = await visit(
+    [
+      page(
+        [
+          { ...inTransit, consigneeOrganizationId: STRANGER },
+          { ...delivered, orderReference: ORDER_ID + 'X' },
+        ],
+        'next',
+      ),
+      page([saved]),
+    ],
+    { ...supplier, target },
+  );
+  const resume = screen.getByRole<HTMLAnchorElement>('link', resumeShipment);
+  expect(resume).toHaveAccessibleName('ادامه برای ثبت ارسال محموله');
+  expect(resume).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${saved.id}?from=order&${CONTEXT_PARAM}=${pageContext(session)}#shipment-next`,
+  );
+  const extra = screen.getByRole<HTMLAnchorElement>('link', additionalShipment);
+  expect(extra).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const links = within(screen.getByRole('region', { name: heading })).getAllByRole('link');
+  expect(links.indexOf(resume)).toBeLessThan(links.indexOf(extra));
+  expect(screen.queryByRole('link', { name: 'انتخاب انبار برای ایجاد محموله' })).toBeNull();
+
+  readSavedShipment();
+  const detail = await followDetail(resume, ShipmentPage);
+  const form = await detail.findByRole<HTMLFormElement>('form', { name: 'ثبت ارسال محموله' });
+  expect(form.closest('section')).toHaveAttribute('aria-labelledby', 'shipment-next');
+  const dispatch = new FormData(form);
+  expect(dispatch.get('csrf')).toBe(session.csrfToken);
+  const shipmentScope = { kind: 'SHIPMENT', shipmentId: saved.id } as const;
+  expect(
+    verifyInventoryStamp(
+      session,
+      dispatch.get('replay'),
+      shipmentScope,
+      String(dispatch.get('submission')),
+    ),
+  ).toMatchObject({
+    command: 'DISPATCH_SHIPMENT',
+    expectedVersion: saved.version,
+  });
+  const picker = await openInventory(extra);
+  expect(picker.getByRole('link', { name: /انبار نمونه/ })).toBeVisible();
+});
 
 it('keeps an unrelated warehouse retry off the confirmed order form', async () => {
   const { session, link } = await startPreparation();
