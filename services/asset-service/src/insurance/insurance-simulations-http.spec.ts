@@ -977,6 +977,86 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
     });
 
+    it('reads only the selected sealed renewal when an uncertain attempt has identical terms', async () => {
+      const body = await loseReceipt();
+      const savedKey = randomUUID();
+      const saved = await submit().set('Idempotency-Key', savedKey).send(body).expect(200);
+      const receipt = simulationResponseSchema.parse(saved.body);
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing receipt');
+      const target = recoverReview(body);
+      const select = (attemptKey: string) => ({
+        ...target,
+        review: {
+          ...target.review,
+          attemptReference: hashRequest({ organizationId: 'org-a', key: attemptKey }),
+        },
+      });
+      const exact = select(savedKey);
+      const unknown = { status: 'UNVERIFIED' };
+      await recover().send(target).expect(200, unknown);
+      jest.mocked(attempts.findMany).mockClear();
+      await recover().send(select(key)).expect(200, unknown);
+      await recover().send(select(randomUUID())).expect(200, unknown);
+      await recover()
+        .send({ ...target, review: { ...target.review, attemptReference: savedKey } })
+        .expect(400);
+      await recover().set('test-role', 'DRIVER').send(exact).expect(403);
+      await recover().set('test-org', 'org-b').send(exact).expect(404);
+      await recover().set('test-user', 'another').send(exact).expect(200, unknown);
+      const { selection } = exact.review;
+      for (const offer of [
+        { ...selection.offer, premiumMinor: '9999999999' },
+        { ...selection.offer, deductibleMinor: '12345' },
+      ])
+        await recover()
+          .send({ ...exact, review: { ...exact.review, selection: { ...selection, offer } } })
+          .expect(200, unknown);
+      findFirst.mockResolvedValueOnce(returned);
+      await recover().send(exact).expect(200, unknown);
+      const result = await recover().send(exact).expect(200);
+      expect(result.body).toEqual({
+        status: 'RECOVERED',
+        reference: receipt.reference,
+        ...target.review,
+        receiptProof: expect.any(String),
+      });
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expectNotDisclosed(audit.mock.calls, [
+        savedKey,
+        exact.review.attemptReference,
+        receipt.reference,
+      ]);
+    });
+
+    it('withholds a substituted saved receipt or an ownership change during its read', async () => {
+      const body = await review();
+      await submit().send(body).expect(200);
+      const target = recoverReview(body);
+      const attemptReference = hashRequest({ organizationId: 'org-a', key });
+      const exact = { ...target, review: { ...target.review, attemptReference } };
+      const [row] = await attempts.findMany({
+        where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
+        orderBy: { key: 'asc' },
+        take: 1,
+      });
+      if (!row) throw new Error('Missing saved renewal');
+      const reads = jest.mocked(attempts.findFirst);
+      const reference = `SIM-${randomUUID()}`;
+      reads.mockResolvedValueOnce({ ...row, responseBody: { status: 'SIMULATED', reference } });
+      const failed = await recover().send(exact).expect(500);
+      expectNotDisclosed(failed.body, [attemptReference, row.claimToken, reference]);
+      reads.mockClear();
+      findFirst.mockImplementation(() => (reads.mock.calls.length ? returned : asset));
+      await recover().send(exact).expect(404);
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    });
+
     it('withholds a first-page renewal on a short or failed later read', async () => {
       await seedHistory('insurance:renewal:fixture:v1', 'f');
       await loseReceipt();

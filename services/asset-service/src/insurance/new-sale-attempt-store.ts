@@ -236,17 +236,44 @@ export class NewSaleAttemptStore {
     }
   }
 
-  async read(request: AttemptKey): Promise<Attempt | null> {
+  // An exact recovery can only disclose a previously sealed receipt. It must
+  // never turn an open claim or an uncertain dispatch into a provider lookup.
+  async savedRenewal(request: AttemptKey): Promise<Receipt | null> {
+    if (!('recheckRenewal' in request) || !request.recoveryTag) return null;
+    try {
+      const saved = await this.readAttempt(request, 'RECEIPT');
+      return saved?.outcome?.status === 'SIMULATED' ? saved.outcome : null;
+    } catch (error) {
+      if (error instanceof RastaError) throw error;
+      throw RastaError.internal('Insurance simulation store unavailable');
+    }
+  }
+
+  read(request: AttemptKey): Promise<Attempt | null> {
+    return this.readAttempt(request, 'STATUS');
+  }
+
+  private async readAttempt(
+    request: AttemptKey,
+    purpose: 'STATUS' | 'RECEIPT',
+  ): Promise<Attempt | null> {
     const row = await this.prisma.client.idempotencyKey.findFirst({
-      where: scope(request),
+      where: {
+        ...scope(request),
+        ...(purpose === 'RECEIPT' && { requestHash: request.requestHash }),
+      },
     });
     if (!row) return null;
-    if (row.requestHash !== request.requestHash) throw RastaError.idempotencyKeyReused();
+    if (row.requestHash !== request.requestHash) {
+      if (purpose === 'RECEIPT') return null;
+      throw RastaError.idempotencyKeyReused();
+    }
     const token = row.claimToken;
     const claim = claimForRequest(request, token);
     if (!claim) {
       throw RastaError.internal('Invalid insurance simulation record');
     }
+    if (purpose === 'RECEIPT' && !claim.tag) return null;
     if (
       row.state === 'IN_PROGRESS' &&
       row.responseBody === null &&
