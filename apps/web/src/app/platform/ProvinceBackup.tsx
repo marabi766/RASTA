@@ -795,17 +795,27 @@ export function DestinationBackup(props: DestinationProps): ReactElement {
   return <DestinationReviewView key={key} {...props} />;
 }
 
-// Mount only for the current, fully checked dump set. A new check (including a
-// repair) drops this report without touching the active profile's checklist.
+type ReportSelection = (file: File | null) => void;
+
+// Only the selected file survives a dump correction. Unmounting this review
+// invalidates in-flight reads and every comparison from the previous set.
 function DestinationDrill({
   source,
   services,
   hashManifest,
-}: Props & { hashManifest: () => Promise<string> }): ReactElement {
+  retained,
+  onFileChange,
+}: Props & {
+  hashManifest: () => Promise<string>;
+  retained: File | null;
+  onFileChange: ReportSelection;
+}): ReactElement {
   const picker = useId();
-  const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
-    async (raw) => inspectDrillDetails(raw, await hashManifest(), source, services),
-  );
+  const { evidence, reportControl, selectReport, readReport, resetReport, review } =
+    useReport<DrillInspection>(async (raw) =>
+      inspectDrillDetails(raw, await hashManifest(), source, services),
+    );
+  const toRecheck = evidence ? null : retained;
   function status(): string {
     if (!evidence) return 'گزارش تمرین بازیابی مقصد هنوز بررسی نشده است.';
     if ('comparePreviousPin' in evidence)
@@ -835,14 +845,28 @@ function DestinationDrill({
             aria-labelledby={picker + '-label'}
             aria-describedby={picker + '-hint'}
             className="sr-only"
-            onChange={selectReport}
+            onChange={(event) => selectReport(event, onFileChange)}
           />
         </label>
-        {evidence && (
+        {toRecheck && (
+          <Button
+            type="button"
+            tone="secondary"
+            aria-describedby={picker + '-recheck'}
+            onClick={() => {
+              reportControl.current?.focus();
+              void readReport(toRecheck);
+            }}
+          >
+            <RotateCcw size={16} aria-hidden /> بررسی دوبارهٔ گزارش تمرین مقصد
+          </Button>
+        )}
+        {(evidence || retained) && (
           <Button
             type="button"
             tone="secondary"
             onClick={() => {
+              onFileChange(null);
               resetReport();
               reportControl.current?.focus();
             }}
@@ -857,6 +881,13 @@ function DestinationDrill({
         retryLabel="تلاش دوباره برای خواندن گزارش تمرین مقصد"
       >
         <p>{status()}</p>
+        {toRecheck && (
+          <p id={picker + '-recheck'}>
+            فایل گزارش تمرین مقصد فقط در حافظهٔ این صفحه نگه داشته شده است. می‌توانید آن را با فهرست
+            پشتیبان، نمایه و سرویس‌های فعلی مقصد دوباره بسنجید. شناسه‌های هر دو ساخت و اثر انگشت
+            نمایهٔ پیشنهادی باید از نو بررسی شوند.
+          </p>
+        )}
       </ReportReview>
     </div>
   );
@@ -872,10 +903,12 @@ function DestinationReviewView({
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const [review, setReview] = useState<DestinationReview>({ kind: 'unchecked' });
+  const [drillFile, setDrillFile] = useState<File | null>(null);
   const targets = services.map((service) => ({ service, label: 'پشتیبان مقصد' }));
   const partner = 'partner' in review ? review.partner : undefined;
   const retryPicker = picker + '-retry';
   const batch = review.kind === 'listed' ? review.batch : undefined;
+  const verified = batch?.kind === 'match' || batch?.kind === 'linked';
   const planning = review.kind === 'unchecked' || (review.kind === 'listed' && !batch);
   const summary =
     review.kind === 'listed' && batch?.kind === 'linked'
@@ -964,6 +997,7 @@ function DestinationReviewView({
             tone="secondary"
             onClick={() => {
               ticket.current++;
+              setDrillFile(null);
               setReview({ kind: 'unchecked' });
               control.current?.focus();
             }}
@@ -990,6 +1024,12 @@ function DestinationReviewView({
           </p>
         )}
         {review.kind === 'listed' && <p>{destinationDumpMessage(batch, review.entries.length)}</p>}
+        {drillFile && !verified && (
+          <p>
+            فایل گزارش تمرین مقصد در حافظهٔ این صفحه نگه داشته شده است. پس از تطبیق همهٔ فایل‌های
+            پشتیبان مقصد می‌توانید گزارش را دوباره بررسی کنید.
+          </p>
+        )}
         {planning && plan !== null && (
           <p>این طرح فقط برای برنامه‌ریزی است و گواه تطبیق فایل‌های پشتیبان نیست.</p>
         )}
@@ -1018,8 +1058,14 @@ function DestinationReviewView({
           )}
         </div>
       )}
-      {review.kind === 'listed' && (batch?.kind === 'match' || batch?.kind === 'linked') && (
-        <DestinationDrill source={source} services={targets} hashManifest={review.hashManifest} />
+      {review.kind === 'listed' && verified && (
+        <DestinationDrill
+          source={source}
+          services={targets}
+          hashManifest={review.hashManifest}
+          retained={drillFile}
+          onFileChange={setDrillFile}
+        />
       )}
     </div>
   );
@@ -1448,7 +1494,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
   review: ReviewProps;
-  selectReport: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
+  selectReport: (event: ChangeEvent<HTMLInputElement>, retain?: ReportSelection) => Promise<void>;
   readReport: (file: File) => Promise<void>;
   resetReport: () => void;
 } {
@@ -1504,11 +1550,14 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     setEvidence(null);
   }
 
-  function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  function selectReport(
+    event: ChangeEvent<HTMLInputElement>,
+    retain?: ReportSelection,
+  ): Promise<void> {
     const files = event.currentTarget.files;
     const file = files?.length === 1 ? files[0] : null;
     event.currentTarget.value = '';
-    return readReport(file);
+    return readReport(file, retain);
   }
 
   function retryReport(): void {
@@ -1517,14 +1566,16 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     void readReport(evidence.file);
   }
 
-  async function readReport(file: File | null): Promise<void> {
+  async function readReport(file: File | null, retain?: ReportSelection): Promise<void> {
     if (options?.blocked) return;
     options?.onRead();
     const current = ++ticket.current;
     if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_LIST_BYTES) {
+      retain?.(null);
       setEvidence({ kind: 'unverified' });
       return;
     }
+    retain?.(file);
     setEvidence({ kind: 'reading' });
     let raw: string;
     try {
