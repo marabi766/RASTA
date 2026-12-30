@@ -7,6 +7,7 @@ import {
   getOrganizationId,
   runWithContext,
 } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import type { ConsumerRunConfig } from 'kafkajs';
 import { ulid } from 'ulid';
 import { fundsHeld, reservationNotices } from '../../test/funds-held';
@@ -18,6 +19,7 @@ import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
+import { quotationEvidence, quotationSubmitted } from '../../test/quotation-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { policyWorker } from '../../test/policy-worker';
@@ -895,15 +897,14 @@ describe('notification dedupe window', () => {
     }
   });
 
-  it('deduplicates RFQ receipts and checks each supplier’s consent in its own organization', async () => {
+  async function ingestRfqReplays(
+    event: EventEnvelope<{ organizationId: string }>,
+  ): Promise<Prisma.NotificationIntentCreateInput[]> {
     const db = new DatabaseSync(':memory:');
     try {
-      const buyer = 'ORG_' + ulid();
-      const first = 'ORG_' + ulid();
-      const second = 'ORG_' + ulid();
-      const event = rfqIssued(buyer, [first, second]);
-      const issued = { ...procurementDelivery, key: event.aggregateId };
-      const retry = { ...issued, topic: issued.topic + '.retry' };
+      const buyer = event.payload.organizationId;
+      const original = { ...procurementDelivery, key: event.aggregateId };
+      const retry = { ...original, topic: original.topic + '.retry' };
       const rows: Prisma.NotificationIntentCreateInput[] = [];
       const { repository } = dedupeRepository(
         db,
@@ -931,59 +932,193 @@ describe('notification dedupe window', () => {
         correlationId: event.correlationId,
       });
       await runWithContext(source, async () => {
-        await expect(consumer.handle(event, issued)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, original)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
           'SKIPPED',
         );
+        expect(getOrganizationId()).toBe(buyer);
       });
-      expect(rows.map((row) => row.organizationId)).toEqual([first, second]);
-      for (const row of rows) {
-        const { organizationId } = row;
-        const allowed = organizationId === first ? 'one' : 'two';
-        const blocked = organizationId === first ? 'two' : 'one';
-        const h = dispatchFixtures().fixture({ module: 'rfq' });
-        Object.assign(h.intent, row);
-        for (const recipient of h.recipients) recipient.role = 'SUPPLIER';
-        const optIn = {
-          scope: 'CATEGORY',
-          scopeKey: 'SUPPLIERS',
-          channel: 'IN_APP',
-          enabled: true,
-        };
-        h.preferences.length = 0;
-        h.preferences.push(
-          { ...optIn, userId: allowed },
-          { ...optIn, userId: allowed, channel: 'EMAIL' },
-          { ...optIn, userId: blocked },
-          { ...optIn, userId: blocked, scope: 'RULE', scopeKey: row.ruleKey, enabled: false },
-          { ...optIn, userId: 'three', scope: 'GLOBAL', scopeKey: null },
-        );
-        await h.run();
-        expect(h.findPreferences).toHaveBeenCalledWith(
-          expect.objectContaining({
-            where: { organizationId, userId: { in: ['one', 'two', 'three'] } },
-          }),
-        );
-        expect(h.inbox).toHaveBeenCalledTimes(1);
-        expect(h.inbox).toHaveBeenCalledWith({
-          data: [
-            expect.objectContaining({
-              organizationId,
-              userId: allowed,
-              ruleKey: 'rfq.invited',
-              subjectId: event.aggregateId,
-            }),
-          ],
-        });
-        expect(h.writes.deliveryAttempt).toBe(1);
-        expect(h.commit).toHaveBeenCalledWith(
-          expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
-        );
-      }
+      return rows;
     } finally {
       db.close();
     }
+  }
+
+  it('deduplicates RFQ receipts and checks each supplier’s consent in its own organization', async () => {
+    const first = 'ORG_' + ulid();
+    const second = 'ORG_' + ulid();
+    const event = rfqIssued('ORG_' + ulid(), [first, second]);
+    const rows = await ingestRfqReplays(event);
+    expect(rows.map((row) => row.organizationId)).toEqual([first, second]);
+    for (const row of rows) {
+      const { organizationId } = row;
+      const allowed = organizationId === first ? 'one' : 'two';
+      const blocked = organizationId === first ? 'two' : 'one';
+      const h = dispatchFixtures().fixture({ module: 'rfq' });
+      Object.assign(h.intent, row);
+      for (const recipient of h.recipients) recipient.role = 'SUPPLIER';
+      const optIn = {
+        scope: 'CATEGORY',
+        scopeKey: 'SUPPLIERS',
+        channel: 'IN_APP',
+        enabled: true,
+      };
+      h.preferences.length = 0;
+      h.preferences.push(
+        { ...optIn, userId: allowed },
+        { ...optIn, userId: allowed, channel: 'EMAIL' },
+        { ...optIn, userId: blocked },
+        { ...optIn, userId: blocked, scope: 'RULE', scopeKey: row.ruleKey, enabled: false },
+        { ...optIn, userId: 'three', scope: 'GLOBAL', scopeKey: null },
+      );
+      await h.run();
+      expect(h.findPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { organizationId, userId: { in: ['one', 'two', 'three'] } },
+        }),
+      );
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            organizationId,
+            userId: allowed,
+            ruleKey: 'rfq.invited',
+            subjectId: event.aggregateId,
+          }),
+        ],
+      });
+      expect(h.writes.deliveryAttempt).toBe(1);
+      expect(h.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+      );
+    }
+  });
+
+  it('delivers one private in-app acknowledgement to the submitting supplier on replay', async () => {
+    const supplier = 'ORG_' + ulid();
+    const event = quotationSubmitted('ORG_' + ulid(), supplier);
+    const { submittedBy } = event.payload;
+    const rows = await ingestRfqReplays(event);
+    expect(rows).toHaveLength(1);
+    const { sourceStreamSeq, ...intent } = rows[0]!;
+    expect(sourceStreamSeq).toBe(2n);
+    expect(intent).toMatchObject({
+      organizationId: supplier,
+      sourcePartitionKey: event.aggregateId,
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      contextData: {},
+    });
+    const privateFields = quotationEvidence(event.payload);
+    expectNotDisclosed(intent, [...privateFields, submittedBy]);
+    const h = dispatchFixtures().fixture({ module: 'rfq' });
+    Object.assign(h.intent, rows[0]);
+    const other = 'USR_' + ulid();
+    const member = { userId: submittedBy, role: 'SUPPLIER', email: 'member@example.test' };
+    h.recipients.splice(0, h.recipients.length, { ...member, userId: other }, member, member);
+    h.preferences.length = 0;
+    for (const userId of [other, submittedBy]) {
+      for (const channel of ['IN_APP', 'EMAIL']) {
+        h.preferences.push({
+          userId,
+          scope: 'CATEGORY',
+          scopeKey: 'SUPPLIERS',
+          channel,
+          enabled: true,
+        });
+      }
+    }
+    await h.run();
+    expect(h.resolve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        organizationId: supplier,
+        roles: ['SUPPLIER'],
+        excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'],
+        fresh: true,
+        matchesUser: expect.any(Function),
+      }),
+    );
+    expect(h.findPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: supplier, userId: { in: [submittedBy] } },
+      }),
+    );
+    expect(h.inbox).toHaveBeenCalledTimes(1);
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organizationId: supplier,
+          userId: submittedBy,
+          ruleKey: 'quotation.submitted',
+          subjectId: intent.subjectId,
+          title: 'پیشنهاد قیمت شما دریافت شد',
+          actionPath: '/procurement/discovery?view=supplier',
+        }),
+      ],
+    });
+    expect(h.writes.notificationDelivery).toBe(2);
+    expect(h.deliveries).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        expect.objectContaining({
+          userId: submittedBy,
+          channel: 'EMAIL',
+          status: 'SUPPRESSED',
+          attemptCount: 0,
+          suppressionReason: 'NO_EMAIL_TEMPLATE',
+        }),
+      ]),
+    });
+    expectNotDisclosed(
+      [
+        h.inbox.mock.calls,
+        h.deliveries.mock.calls,
+        Object.values(h.logger).map((fn) => fn.mock.calls),
+      ],
+      [...privateFields, event.payload.rfqId, other, member.email],
+    );
+    expect(h.writes.deliveryAttempt).toBe(1);
+    expect(h.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+    );
+  });
+
+  it.each([
+    'other member',
+    'buyer tenant',
+    'different RFQ',
+    'non-supplier',
+    'AUDITOR',
+    'SYSTEM_ADMIN',
+    'UNION_ADMIN',
+  ])('suppresses a quotation receipt before preference lookup for %s', async (scenario) => {
+    const h = dispatchFixtures().fixture({ module: 'rfq' });
+    const event = quotationSubmitted('ORG_' + ulid(), 'ORG_' + ulid());
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
+    );
+    const decision = decideIntake(event, { ...procurementDelivery, key: event.aggregateId }, rules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a private quotation receipt');
+    Object.assign(h.intent, decision.intent);
+    if (scenario === 'buyer tenant') h.intent.organizationId = event.payload.organizationId;
+    if (scenario === 'different RFQ') h.intent.sourcePartitionKey = 'RFQ_' + ulid();
+    const userId = scenario === 'other member' ? 'USR_' + ulid() : event.payload.submittedBy;
+    const role = scenario === 'non-supplier' ? 'FLEET_MANAGER' : 'SUPPLIER';
+    h.recipients.splice(0, h.recipients.length, { userId, role, email: null });
+    if (['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'].includes(scenario)) {
+      h.recipients.push({ userId, role: scenario, email: null });
+    }
+    await h.run();
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'SUPPRESSED',
+          terminalReason: 'NO_ELIGIBLE_RECIPIENT',
+        }),
+      }),
+    );
+    expect(h.findPreferences).not.toHaveBeenCalled();
+    expect(h.writes).toEqual({});
   });
 
   function partsConsumer(

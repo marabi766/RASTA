@@ -6,6 +6,7 @@ import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
 import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
+import { quotationEvidence, quotationSubmitted } from '../../test/quotation-submitted';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { inventoryDelivery, stockReleased } from '../../test/stock-released';
@@ -412,6 +413,97 @@ describe('DispatcherConsumer.handle', () => {
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [...privateFields, outsider, '918273645']);
     });
+  });
+
+  describe('confidential quotation acknowledgements', () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const event = quotationSubmitted(buyer, supplier);
+    const submitted = { ...procurementDelivery, key: event.aggregateId };
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const confidential = [...quotationEvidence(event.payload), supplier, event.payload.submittedBy];
+
+    it('keeps the supplier, submitter and receipt evidence out of the acceptance log', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await runWithContext(source, () => consumer.handle(event, submitted));
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expectNotDisclosed(logger.lines, [...confidential, event.payload.rfqId]);
+    });
+
+    it('requires procurement service authority in the buyer tenant and a bound RFQ key', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await expect(consumer.handle(event, submitted)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const change of [
+        { organizationId: supplier },
+        { callerService: 'other-service' },
+        { authType: 'USER' as const },
+        { roles: ['SUPPLIER'] },
+      ]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, submitted)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      for (const change of [{ key: null }, { key: 'RFQ_' + ulid() }, { topic: delivery.topic }]) {
+        await expect(
+          runWithContext(source, () => consumer.handle(event, { ...submitted, ...change })),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, confidential);
+    });
+
+    it.each([
+      { tenantId: undefined },
+      { tenantId: supplier },
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { eventId: 'invalid' },
+      { aggregateType: 'Quotation' },
+      { aggregateId: 'RFQ_' + ulid() },
+      { streamKey: undefined },
+      { streamKey: 'RFQ_' + ulid() },
+      { streamSeq: 0 },
+      { anonymous: true as const },
+      { actor: undefined },
+      { actor: { type: 'USER' as const, id: 'USR_' + ulid() } },
+      { actor: { type: 'SERVICE' as const, id: event.payload.submittedBy } },
+      {
+        actor: { type: 'USER' as const, id: 'malformed' },
+        payload: { ...event.payload, submittedBy: 'malformed' },
+      },
+      { occurredAt: '2026-10-22T09:00:01.000Z' },
+      ...[
+        { organizationId: 'ORG_' + ulid() },
+        { supplierOrganizationId: buyer },
+        { supplierOrganizationId: 'malformed' },
+        { submittedBy: 'USR_' + ulid() },
+        { revision: 2 },
+        { receipt: event.payload.previousReceipt },
+        { contentCommitment: 'invalid' },
+        { unitPriceMinor: '123456789' },
+        { ciphertext: 'private-sealed' },
+        { note: 'private-bid' },
+      ].map((change) => ({ payload: { ...event.payload, ...change } })),
+    ])(
+      'refuses inconsistent or excessive evidence %# without persisting or logging it',
+      async (change) => {
+        const { consumer, ingest, logger } = setup('procurement', 'rfq');
+        await expect(
+          runWithContext(source, () => consumer.handle({ ...event, ...change }, submitted)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, [
+          ...confidential,
+          '123456789',
+          'private-sealed',
+          'private-bid',
+        ]);
+      },
+    );
   });
 
   describe('confidential RFQ invitations', () => {
