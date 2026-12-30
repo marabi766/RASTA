@@ -397,13 +397,13 @@ function TransactionRows({
                     {transactionTypeLabel(transaction.transactionType)}
                   </Link>
                   {paymentTransactions?.includes(transaction.id) && (
-                    <Link
-                      prefetch={false}
+                    // Read the current membership on a fresh request, even during hydration.
+                    <a
                       href={walletPaymentHref(query, transaction.id)}
                       className="mt-1 block text-xs underline"
                     >
                       بررسی پرداخت و بازپرداخت
-                    </Link>
+                    </a>
                   )}
                   <OrderLink href={orderReviews?.get(transaction.id)?.returnHref}>
                     مشاهدهٔ جزئیات بازگشت کالا

@@ -943,6 +943,16 @@ function mixedRead(path: string, buyer: boolean, linked: boolean): unknown {
       settlement: { id: settlement.id, settledAt: settlement.settledAt },
     } satisfies Transaction;
   }
+  if (path === settlementPath) {
+    // The buyer must reconcile the original posting before reading any return.
+    return {
+      ...settlement,
+      payerOrganizationId: BUYER,
+      payeeOrganizationId: fixtureSupplier,
+      grossAmountMinor: gross,
+      netAmountMinor: gross,
+    };
+  }
   if (path === evidencePath) {
     return {
       ...mixedOrder,
@@ -1017,6 +1027,7 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
   const other = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
   let linked = true;
   let evidenceReads = 0;
+  let settlementReads = 0;
   let supplierFinanceReads = 0;
   let rejected = 0;
   const api = listenOnLoopback((req, res) => {
@@ -1028,6 +1039,7 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
     } else {
       if (org === fixtureSupplier && /^\/v1\/(transactions|settlements|rewards)\b/.test(path))
         supplierFinanceReads++;
+      if (org === BUYER && path === settlementPath) settlementReads++;
       if (org === BUYER && path === evidencePath) evidenceReads++;
       data = mixedRead(path, org === BUYER, linked);
     }
@@ -1048,11 +1060,13 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
     const supplier = await other.newPage();
     const reopen = async (): Promise<void> => {
       const previous = evidenceReads;
+      const priorSettlements = settlementReads;
       await reopenCreditedOrder(page, supplier, mixedOrder, RETURN_ID, {
         origin,
         gross,
         credit: corrections.RETURN_REQUEST,
       });
+      expect(settlementReads).toBeGreaterThan(priorSettlements);
       expect(evidenceReads).toBeGreaterThan(previous);
       await expect(page.locator('body')).not.toContainText(/۳۰۰ ریال|۵۰۰ ریال/);
       await expect(supplier.locator('body')).not.toContainText(

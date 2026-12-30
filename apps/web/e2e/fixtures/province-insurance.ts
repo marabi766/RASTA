@@ -199,6 +199,7 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
   ]);
   const receipts = new Map<string, { reference: string; operation: string }>();
   const lookups = new Map<Lookup, { key: string; body: unknown }>();
+  const policyRefreshes = new Set<string>();
   const evidence = {
     calls: [] as string[],
     denied: [] as string[],
@@ -333,7 +334,23 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
       return respond(res, 404);
     }
     if (req.method === 'GET') {
-      if (resource === 'insurance-policies') {
+      if (resource === 'insurance-policies' || resource.startsWith('insurance-policies?')) {
+        // A refresh is distinct from the plain dossier read. Only the two opaque
+        // query fields for one fresh comparison may accompany this fixture.
+        if (resource.includes('?')) {
+          const params = new URLSearchParams(resource.slice(resource.indexOf('?') + 1));
+          const check = params.get('checkId') ?? '';
+          const checks = params.get('verificationChecks') ?? '';
+          if (
+            params.size !== 2 ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(check) ||
+            !/^[A-Za-z0-9_-]{43}$/.test(checks) ||
+            policyRefreshes.has(check)
+          ) {
+            return respond(res, 400);
+          }
+          policyRefreshes.add(check);
+        }
         evidence.historyReads++;
         return readPolicies(res);
       }

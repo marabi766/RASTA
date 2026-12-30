@@ -227,6 +227,7 @@ function sellerGateway() {
         }
         if (path === orderPath) return respond(res, 200, order);
         if (path === '/v1/warehouses') return list([warehouse]);
+        if (path === '/v1/warehouses/' + warehouse.id) return respond(res, 200, warehouse);
         if (['/v1/returns', '/v1/stock', '/v1/suppliers'].includes(path)) return list([]);
         if (path === '/v1/shipments' && searchParams.get('side') === 'origin')
           return list([shipment]);

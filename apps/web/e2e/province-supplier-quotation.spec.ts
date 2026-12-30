@@ -12,6 +12,7 @@ import { rfqProfile } from '../src/test/procurement/profiles';
 import { taggedReceipt } from '../src/test/procurement/quotation-receipt';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
+import { localActionReply } from './fixtures/province-action';
 import { listenOnLoopback } from './fixtures/loopback-http';
 import { signInMember } from './fixtures/settlement-session';
 
@@ -386,15 +387,8 @@ async function review(page: Page, terms: typeof submitted): Promise<Locator> {
 }
 
 async function confirmQuotation(page: Page, button: Locator, hidden: string[]): Promise<void> {
-  const detailUrl = page.url();
-  const [attempt] = await Promise.all([
-    page.waitForRequest((request) => request.method() === 'POST' && request.url() === detailUrl),
-    button.click(),
-  ]);
-  const response = await attempt.response();
-  if (!response) throw new Error('Missing quotation action response');
-  expect(response.status()).toBe(200);
-  expectNotDisclosed(await response.text(), hidden);
+  expect(button.page()).toBe(page);
+  expectNotDisclosed(await localActionReply(button), hidden);
 }
 
 async function expectReceipt(page: Page): Promise<void> {

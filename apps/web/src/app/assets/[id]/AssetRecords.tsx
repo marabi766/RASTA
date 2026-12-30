@@ -853,14 +853,15 @@ function PolicyList({
             ) : null}
           </dl>
           {claimHref && (
-            <Link
+            // Read the current membership on a fresh request, even during hydration.
+            <a
               href={claimHref}
-              prefetch={false}
+
               className="self-start text-sm font-medium underline underline-offset-4"
               aria-label={`ثبت خسارت برای بیمه‌نامهٔ ${policy.policyNumber}`}
             >
               ثبت خسارت برای بیمه‌نامه
-            </Link>
+            </a>
           )}
           {simulationLink}
           {recovery && policy.renewalRecoveryKey && <PolicyReceiptSlot />}
