@@ -44,6 +44,7 @@ import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type {
   ClaimOption,
+  CorrectionDocument,
   PolicyDocumentOption,
   PolicyHistoryCheck,
   RecordPolicyFormValues,
@@ -673,6 +674,7 @@ export interface ClaimCorrection {
   readonly anchor: string;
   readonly policy: string;
   readonly incidentAt: string;
+  readonly documents: readonly CorrectionDocument[] | null;
 }
 
 interface ClaimFormProps extends RecordIdentity {
@@ -834,7 +836,7 @@ export function RecordClaimForm({
 function ClaimFields({
   claimAnchor,
   options,
-  documentOptions = [],
+  documentOptions: filingDocuments = [],
   registration,
   filingReturn,
   initialSelection,
@@ -885,6 +887,27 @@ function ClaimFields({
   const [registering, setRegistering] = useState<ClaimFormProps['registration']>();
   const hasPolicy = filing && options.some(({ value }) => value === choice.value);
   const missingPolicy = returned && !hasPolicy;
+  const correcting = !!source && choice.draft === 0;
+  // The upload redirect drops the correction link. Preserve only choices
+  // whose exact dossier link is still present in the new read.
+  const references = correcting
+    ? correction === undefined
+      ? source.documents
+      : correction?.documents
+    : undefined;
+  const reuseByDocument = new Map(
+    references?.map(({ filingValue, reuseValue }) => [filingValue, reuseValue] as const),
+  );
+  const documentOptions =
+    references === null
+      ? []
+      : filingDocuments.flatMap(({ value, label }) => {
+          const reuse = reuseByDocument.get(value);
+          if (reuse === null) return [];
+          if (reuse) return [{ value: reuse, label: `استفادهٔ دوباره از «${label}»` }];
+          // A dossier title could itself look like a reuse option.
+          return [{ value, label: reuseByDocument.size ? `از پروندهٔ دارایی «${label}»` : label }];
+        });
   const selectedDocuments = documentChoice.draft === choice.draft ? documentChoice.values : [];
   const missingDocuments = selectedDocuments.filter(
     (token) => !documentOptions.some(({ value }) => value === token),
@@ -994,11 +1017,14 @@ function ClaimFields({
     );
   }
   const retry = state.kind === 'UNCONFIRMED';
-  const correcting = !!source && choice.draft === 0;
   const submissionBlocked =
     !!registering ||
     pending ||
-    (!retry && (missingDocument || missingPolicy || (correcting && !selectedDocuments.length)));
+    (!retry &&
+      (missingDocument ||
+        missingPolicy ||
+        references === null ||
+        (correcting && !selectedDocuments.length)));
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const banner =
@@ -1046,6 +1072,13 @@ function ClaimFields({
           <Alert tone="info">
             درخواست اصلاح‌شده به‌صورت پرونده‌ای تازه ثبت می‌شود. پروندهٔ ردشده در سوابق می‌ماند.
             بیمه‌نامه و زمان حادثه را بررسی کنید و مدرک را دوباره انتخاب کنید.
+            {references?.some(({ reuseValue }) => reuseValue) &&
+              ' برای پیوست مدرک پروندهٔ ردشده، گزینهٔ «استفادهٔ دوباره» را انتخاب کنید. هیچ مدرکی خودکار منتقل نمی‌شود.'}
+          </Alert>
+        )}
+        {references === null && !retry && (
+          <Alert tone="warning">
+            بررسی مدارک پروندهٔ ردشده ممکن نشد. برای ثبت درخواست اصلاح‌شده صفحه را تازه کنید.
           </Alert>
         )}
         {retry && switching && (
@@ -1184,7 +1217,7 @@ function ClaimFields({
                   error={errors.claimDocument}
                   onChange={(values) => setDocumentChoice({ draft: choice.draft, values })}
                 />
-                {hydrated && registration && hasPolicy && (
+                {hydrated && registration && hasPolicy && references !== null && (
                   <Button
                     type="button"
                     tone="secondary"

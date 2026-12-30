@@ -505,6 +505,7 @@ function insuranceDigest(
     | 'claim'
     | 'claim-document'
     | 'claim-filing-document'
+    | 'claim-correction-document'
     | 'claim-filing-facts'
     | 'claim-attachment-key'
     | 'claim-form'
@@ -586,13 +587,12 @@ const CLAIM_BASELINE_PURPOSE = 'insurance-claim-record';
 const CLAIM_CORRECTION_PURPOSE = 'insurance-claim-correction';
 // The shortest asset-service idempotency window is an hour. Allow five minutes for transit and clock skew.
 const CLAIM_FORM_MAX_AGE_SECONDS = 55 * 60;
+const claimAnchorSchema = z.string().regex(/^claim-[\w-]{43}$/);
 const claimBaselineSchema = z.object({
   assetId: assetIdSchema,
   submissionId: z.string(),
-  claimAnchor: z
-    .string()
-    .regex(/^claim-[\w-]{43}$/)
-    .nullable(),
+  claimAnchor: claimAnchorSchema.nullable(),
+  correctionAnchor: claimAnchorSchema.optional(),
 });
 
 /** Filing and attaching have separate keys. An attachment can never switch to a filing. */
@@ -614,7 +614,7 @@ export function openClaimBaseline(
   token: unknown,
   submissionId: string,
   claimAnchor: string | null,
-): { assetId: string; requiresDocument: boolean } | null {
+): { assetId: string; requiresDocument: boolean; correctionAnchor?: string } | null {
   // The signed filing, never a posted flag, determines whether omitting the
   // document is permitted. A correction cannot target an existing claim.
   const standard = verifyPayload(session, CLAIM_BASELINE_PURPOSE, token, claimBaselineSchema);
@@ -625,6 +625,7 @@ export function openClaimBaseline(
       : null);
   if (
     !payload ||
+    (standard ? !!payload.correctionAnchor : !payload.correctionAnchor) ||
     payload.submissionId !== submissionId ||
     payload.claimAnchor !== claimAnchor ||
     !insuranceEnabled() ||
@@ -632,7 +633,11 @@ export function openClaimBaseline(
     !canReviewInsurance(session, payload.assetId)
   )
     return null;
-  return { assetId: payload.assetId, requiresDocument: !standard };
+  return {
+    assetId: payload.assetId,
+    requiresDocument: !standard,
+    ...(payload.correctionAnchor && { correctionAnchor: payload.correctionAnchor }),
+  };
 }
 
 export const CLAIM_FORM_ID = 'insurance-claim-form';
@@ -746,6 +751,13 @@ interface ReviewAttachment {
   document: Pick<AssetDocumentSummary, 'kind' | 'title'> | null;
 }
 
+/** Only opaque choices cross the client boundary. A removed reference blocks
+ * the ordinary dossier choice too, even if the file was linked again. */
+export interface CorrectionDocument {
+  readonly filingValue: string;
+  readonly reuseValue: string | null;
+}
+
 export interface ClaimFollowUp {
   anchor: string;
   incidentAt: string;
@@ -754,6 +766,7 @@ export interface ClaimFollowUp {
   canStartReview: boolean;
   evidenceHref: string | null;
   attachmentOptions?: ClaimOption[];
+  correctionDocuments?: readonly CorrectionDocument[];
   reviewForm?: ClaimReviewFormData;
   evidence?: ReadResult<{
     coveragePeriod: z.infer<typeof policyCoveragePeriod>;
@@ -956,13 +969,19 @@ function filingDocumentChoice(
   ).toString('base64url');
 }
 
+interface FilingDocument extends ClaimOption {
+  documentId: string;
+  issuedAt: string | null;
+  expiresAt: string | null;
+}
+
 // Only the title is visible at filing. A duplicate label, padded alias or
 // relinked file must not silently change which document the claimant chose.
 function filingDocumentChoices(
   session: WebSession,
   assetId: string,
   dossier: readonly AssetDocumentSummary[],
-): (ClaimOption & { documentId: string })[] {
+): FilingDocument[] {
   const byFile = uniqueDossierIndex(dossier, (file) => file.documentId.trim());
   const byLink = uniqueDossierIndex(dossier, (file) => file.id.trim());
   const byTitle = uniqueDossierIndex(dossier, documentTitleKey);
@@ -979,25 +998,96 @@ function filingDocumentChoices(
     )
       return [];
     const value = filingDocumentChoice(session, assetId, parsed.data);
-    return [{ value, label: parsed.data.title, documentId: parsed.data.documentId }];
+    const { title, documentId, issuedAt, expiresAt } = parsed.data;
+    return [{ value, label: title, documentId, issuedAt, expiresAt }];
   });
+}
+
+// Resolve the rejection through the authorized history, then bind each choice
+// to both the original reference and the current, unambiguous dossier link.
+// Neither the incident narrative nor the decision is part of this projection.
+async function readCorrectionDocuments(
+  session: WebSession,
+  organizationId: string,
+  assetId: string,
+  source: { id: string; policyId: string; incidentAt: string },
+  choices: readonly FilingDocument[],
+  period?: z.infer<typeof policyCoveragePeriod>,
+): Promise<ReadResult<{ options: CorrectionDocument[]; referenceIds: string[] }>> {
+  const { id, policyId, incidentAt } = source;
+  const incident = Date.parse(incidentAt);
+  const detail = await readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-claims/${encodeURIComponent(id)}`,
+    z.object({
+      id: z.literal(id),
+      organizationId: z.literal(organizationId).optional(),
+      assetId: z.literal(assetId),
+      policyId: z.literal(policyId),
+      incidentAt: z.literal(incidentAt),
+      status: z.literal('REJECTED'),
+      coveragePeriod: policyCoveragePeriod.refine(
+        ({ validFrom, validTo }) =>
+          Date.parse(validFrom) <= incident &&
+          incident <= Date.parse(validTo) &&
+          (!period ||
+            (Date.parse(validFrom) === Date.parse(period.validFrom) &&
+              Date.parse(validTo) === Date.parse(period.validTo))),
+      ),
+      documents: claimEvidenceSchema(organizationId, assetId, id),
+    }),
+  );
+  if (detail.kind !== 'OK') return detail;
+  const { documents, coveragePeriod } = detail.data;
+  const byFile = new Map(documents.map((reference) => [reference.documentId, reference]));
+  const now = Date.now();
+  const options = choices.flatMap(({ documentId, value, issuedAt, expiresAt }) => {
+    const reference = byFile.get(documentId);
+    if (!reference) return [];
+    const live =
+      reference.state === 'ATTACHED' &&
+      (!issuedAt || Date.parse(issuedAt) <= now) &&
+      (!expiresAt || now < Date.parse(expiresAt));
+    const reuseValue = live
+      ? insuranceDigest(
+          'claim-correction-document',
+          session,
+          assetId,
+          JSON.stringify([
+            id,
+            policyId,
+            incidentAt,
+            coveragePeriod,
+            reference.id,
+            reference.attachedAt,
+            value,
+          ]),
+        ).toString('base64url')
+      : null;
+    return [{ filingValue: value, reuseValue }];
+  });
+  return { kind: 'OK', data: { options, referenceIds: documents.map((row) => row.id) } };
 }
 
 // Resolve the entire selection before any write, in the claimant's original
 // order even if the dossier has been reordered since the form was shown.
 function resolveFilingDocuments(
-  session: WebSession,
-  assetId: string,
-  dossier: readonly AssetDocumentSummary[],
+  choices: readonly FilingDocument[],
   selection: string,
+  correction: readonly CorrectionDocument[] = [],
 ): { value: string; documentId: string }[] | null {
   if (!claimDocumentSelection.safeParse(selection).success) return null;
-  const available = filingDocumentChoices(session, assetId, dossier);
+  const overrides = new Map(correction.map((row) => [row.filingValue, row.reuseValue]));
+  const available = new Map<string, string>();
+  for (const { value, documentId } of choices) {
+    const token = overrides.has(value) ? overrides.get(value) : value;
+    if (token) available.set(token, documentId);
+  }
   const documents = [];
   for (const token of selection.split(CLAIM_DOCUMENT_SEPARATOR)) {
-    const document = available.find(({ value }) => value === token);
-    if (!document) return null;
-    documents.push(document);
+    const documentId = available.get(token);
+    if (!documentId) return null;
+    documents.push({ value: token, documentId });
   }
   return documents;
 }
@@ -1090,6 +1180,7 @@ export async function fetchInsuranceClaims(
   focus: unknown,
   dossierDocuments?: readonly AssetDocumentSummary[],
   reviewSubmissionId?: string,
+  correctionAnchor?: string,
 ): Promise<InsuranceClaimRead | undefined> {
   const { read, target } = await readInsuranceClaims(
     session,
@@ -1098,6 +1189,7 @@ export async function fetchInsuranceClaims(
     focus,
     dossierDocuments,
     reviewSubmissionId ? 'display' : undefined,
+    correctionAnchor,
   );
   if (read?.kind === 'OK' && target && reviewSubmissionId) {
     const row = read.data.find(({ anchor }) => anchor === focus);
@@ -1133,6 +1225,7 @@ async function readInsuranceClaims(
   focus: unknown,
   dossierDocuments?: readonly AssetDocumentSummary[],
   review?: 'display' | 'submit',
+  correctionAnchor?: string,
 ): Promise<{ read?: InsuranceClaimRead; target?: ReviewTarget }> {
   const organizationId = actingOrganizationId(session);
   if (!insuranceEnabled() || !organizationId || !assetIdSchema.safeParse(assetId).success)
@@ -1177,9 +1270,8 @@ async function readInsuranceClaims(
       ? filingDocumentChoices(session, assetId, rawDossier.data.documents).map(({ value }) => value)
       : [],
   );
-  const filingDocuments = filingOptions
-    .filter(({ value }) => verified.has(value))
-    .map(({ value, label }) => ({ value, label }));
+  const verifiedOptions = filingOptions.filter(({ value }) => verified.has(value));
+  const filingDocuments = verifiedOptions.map(({ value, label }) => ({ value, label }));
   const data: ClaimFollowUp[] = [];
   let target: ReviewTarget | undefined;
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
@@ -1220,6 +1312,23 @@ async function readInsuranceClaims(
       canStartReview: canReview && status === 'SUBMITTED',
       evidenceHref: href('claimFocus', anchor),
     };
+    if (
+      !focus &&
+      canReview &&
+      dossierDocuments !== undefined &&
+      status === 'REJECTED' &&
+      correctionAnchor === anchor
+    ) {
+      const references = await readCorrectionDocuments(
+        session,
+        organizationId,
+        assetId,
+        { id, policyId: recordedId, incidentAt },
+        verifiedOptions,
+        period.data,
+      );
+      if (references.kind === 'OK') row.correctionDocuments = references.data.options;
+    }
     if (focus === anchor) {
       const detail = await readFromGateway(
         session,
@@ -3089,8 +3198,12 @@ const claimFiling = z.object({
 });
 const claimAttachment = z.object({ selection: claimDocumentToken });
 type ClaimCommand =
-  | (z.output<typeof claimFiling> & { claimAnchor: null })
-  | (z.output<typeof claimAttachment> & { claimAnchor: string; filingFacts?: string });
+  | (z.output<typeof claimFiling> & { claimAnchor: null; baseline: string })
+  | (z.output<typeof claimAttachment> & {
+      claimAnchor: string;
+      filingFacts?: string;
+      correctionAnchor?: string;
+    });
 
 export function parseClaimForm(
   values: ClaimFormValues,
@@ -3098,7 +3211,8 @@ export function parseClaimForm(
 ): ParsedRecordForm<ClaimCommand, ClaimField> {
   if (claimAnchor === null) {
     const parsed = legacyParse(claimFiling, values);
-    if (parsed.success) return { ok: true, body: { ...parsed.data, claimAnchor } };
+    if (parsed.success)
+      return { ok: true, body: { ...parsed.data, claimAnchor, baseline: values.baseline } };
     return {
       ok: false,
       fieldErrors: firstIssuePerField(
@@ -3401,6 +3515,7 @@ const CLAIM_ATTACHMENT_PURPOSE = 'insurance-filed-claim-attachment';
 const attachmentReceipt = z.object({
   submissionId: z.string(),
   claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
+  correctionAnchor: claimAnchorSchema.optional(),
   selection: claimDocumentSelection,
   filingFacts: z.string().regex(/^[\w-]{43}$/),
 });
@@ -3428,11 +3543,11 @@ export async function attachFiledClaim(
 ): Promise<ClaimWrite | null> {
   const receipt = verifyPayload(session, CLAIM_ATTACHMENT_PURPOSE, token, attachmentReceipt);
   if (!receipt || receipt.submissionId !== submissionId) return null;
-  const { claimAnchor, selection, filingFacts } = receipt;
+  const { claimAnchor, selection, filingFacts, correctionAnchor } = receipt;
   return recordInsuranceClaim(
     session,
     assetId,
-    { claimAnchor, selection, filingFacts },
+    { claimAnchor, selection, filingFacts, ...(correctionAnchor && { correctionAnchor }) },
     submissionId,
   );
 }
@@ -3464,17 +3579,56 @@ export async function recordInsuranceClaim(
   if (!organizationId) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
   const root = `/v1/assets/${encodeURIComponent(assetId)}`;
   const missing = { kind: 'NOT_FOUND', correlationId: randomUUID() } as const;
+  const baseline =
+    command.claimAnchor === null
+      ? openClaimBaseline(session, command.baseline, submissionId, null)
+      : undefined;
+  if (
+    command.claimAnchor === null &&
+    (baseline?.assetId !== assetId || (baseline.requiresDocument && !command.claimDocument))
+  )
+    return missing;
+  const correctionAnchor =
+    command.claimAnchor === null ? baseline?.correctionAnchor : command.correctionAnchor;
   const dossier = await readClaimDossier(session, organizationId, assetId);
   if (dossier.kind !== 'OK') return claimReadFailure(dossier);
   if (dossier.data.asset.status === 'DECOMMISSIONED') return missing;
 
+  const selection =
+    command.claimAnchor === null
+      ? command.claimDocument
+      : command.filingFacts
+        ? command.selection
+        : undefined;
+  const choices = selection ? filingDocumentChoices(session, assetId, dossier.data.documents) : [];
+  const history = correctionAnchor
+    ? await readClaimList(session, assetId, organizationId)
+    : undefined;
+  const referenceIds = new Set<string>();
+  let correction: readonly CorrectionDocument[] | undefined;
+  if (history) {
+    if (history.list.kind !== 'OK') return claimReadFailure(history.list);
+    const source = history.list.data.find(
+      ({ id }) => claimHistoryAnchor(session, assetId, id) === correctionAnchor,
+    );
+    if (source?.status !== 'REJECTED' || command.claimAnchor === correctionAnchor) return missing;
+    const references = await readCorrectionDocuments(
+      session,
+      organizationId,
+      assetId,
+      source,
+      choices,
+    );
+    if (references.kind !== 'OK') return claimReadFailure(references);
+    correction = references.data.options;
+    // A reused document must have a distinct attachment on the new claim,
+    // even when the owner omits the parent claim ID from its response.
+    for (const id of references.data.referenceIds) referenceIds.add(id);
+  }
+  const documents = selection ? resolveFilingDocuments(choices, selection, correction) : null;
+  if (selection !== undefined && !documents) return missing;
+
   if (command.claimAnchor === null) {
-    const selection = command.claimDocument;
-    if (
-      selection !== undefined &&
-      !resolveFilingDocuments(session, assetId, dossier.data.documents, selection)
-    )
-      return missing;
     const policies = await readPolicyList(
       session,
       assetId,
@@ -3502,7 +3656,10 @@ export async function recordInsuranceClaim(
       // the person what has since happened to this claim.
       schema: z
         .object({
-          id: seedIdSchema(ID_PREFIXES.insuranceClaim),
+          id: seedIdSchema(ID_PREFIXES.insuranceClaim).refine(
+            (id) =>
+              !correctionAnchor || claimHistoryAnchor(session, assetId, id) !== correctionAnchor,
+          ),
           organizationId: z.literal(organizationId).optional(),
           assetId: z.literal(assetId),
           policyId: z.literal(policy.id),
@@ -3543,6 +3700,7 @@ export async function recordInsuranceClaim(
       {
         submissionId,
         claimAnchor: claimHistoryAnchor(session, assetId, id),
+        ...(correctionAnchor && { correctionAnchor }),
         selection,
         filingFacts: filingFacts(session, assetId, { id, policyId: policy.id, incidentAt }),
       },
@@ -3551,7 +3709,11 @@ export async function recordInsuranceClaim(
     return { ...filed, data: { id, attachmentReceipt: token } };
   }
 
-  const { path, list, claim: claimSchema } = await readClaimList(session, assetId, organizationId);
+  const {
+    path,
+    list,
+    claim: claimSchema,
+  } = history ?? (await readClaimList(session, assetId, organizationId));
   if (list.kind !== 'OK') return claimReadFailure(list);
   const claim = list.data.find(
     ({ id }) => claimHistoryAnchor(session, assetId, id) === command.claimAnchor,
@@ -3559,15 +3721,8 @@ export async function recordInsuranceClaim(
   if (!claim || !canAttachClaimDocument(claim.status)) return missing;
   const claimPath = `${path}/${encodeURIComponent(claim.id)}`;
   const pending: { documentId: string; key: string }[] = [];
-  const referenceIds = new Set<string>();
   if (command.filingFacts) {
     if (command.filingFacts !== filingFacts(session, assetId, claim)) return missing;
-    const documents = resolveFilingDocuments(
-      session,
-      assetId,
-      dossier.data.documents,
-      command.selection,
-    );
     if (!documents) return missing;
     const detail = await readFromGateway(
       session,
@@ -3584,7 +3739,10 @@ export async function recordInsuranceClaim(
     if (detail.kind !== 'OK') return claimReadFailure(detail);
     // An attachment response may have been lost. Trust only a current, live
     // reference, never a removed one, and leave concurrent inserts to the owner.
-    for (const row of detail.data.documents) referenceIds.add(row.id);
+    for (const row of detail.data.documents) {
+      if (referenceIds.has(row.id)) return missing;
+      referenceIds.add(row.id);
+    }
     for (const { documentId, value } of documents) {
       const existing = detail.data.documents.find((row) => row.documentId === documentId);
       if (existing) {

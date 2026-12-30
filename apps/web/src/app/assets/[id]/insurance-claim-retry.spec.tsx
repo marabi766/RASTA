@@ -149,6 +149,7 @@ function answer(
     assetId?: string;
     assetStatus?: string;
     detail?: Record<string, unknown>;
+    rejectedDetail?: Record<string, unknown>;
   },
 ): void {
   const dossierId = files?.assetId ?? assetId;
@@ -183,6 +184,15 @@ function answer(
       return { data: policies, correlationId };
     }
     if (path === dossierClaimsPath) return { data: claims, correlationId };
+    const source = claims.find(
+      (row) => row.status === 'REJECTED' && path === dossierClaimsPath + '/' + row.id,
+    );
+    if (source && (source.id !== selected.id || files?.rejectedDetail)) {
+      return {
+        data: { ...source, coveragePeriod, documents: [], ...files?.rejectedDetail },
+        correlationId,
+      };
+    }
     if (path === `${dossierClaimsPath}/${selected.id}`) {
       const documents = files?.evidence ?? [
         { id: 'CLD-ONE', documentId: 'DOC-ONE', state: 'ATTACHED', documentRemovedAt: null },
@@ -719,6 +729,14 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     form.set('claimNumber', filingBody.claimNumber);
     form.set('claimedAmountMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
     return form;
+  }
+
+  function attachmentRetry(form: FormData, token: string): FormData {
+    const retry = new FormData();
+    for (const name of ['csrf', 'submission', 'baseline']) retry.set(name, String(form.get(name)));
+    retry.set('claimIntent', 'attach');
+    retry.set('attachmentReceipt', token);
+    return retry;
   }
 
   function fillIncident(form: HTMLFormElement): void {
@@ -2011,6 +2029,263 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const rejectedAnchor = claimHistoryAnchor(manager, assetId, rejected.id);
     const correction = { ctx, claimCorrection: rejectedAnchor };
 
+    describe('explicit evidence reuse from a rejection', () => {
+      const photo = { ...doc, id: 'ADR-TWO', documentId: 'DOC-TWO', title: 'تصویر صحنه' };
+      const removed = { ...doc, id: 'ADR-OLD', documentId: 'DOC-OLD', title: 'مدرک حذف‌شده' };
+      const extra = { ...doc, id: 'ADR-NEW', documentId: 'DOC-NEW', title: 'گزارش تکمیلی' };
+      const evidence = { ...attachment, claimId: rejected.id, organizationId, assetId };
+      const original = {
+        description: 'شرح خصوصی پروندهٔ قدیمی',
+        decisionNotes: 'یادداشت خصوصی ارزیاب',
+        documents: [
+          evidence,
+          { ...evidence, id: 'CLD-TWO', documentId: photo.documentId },
+          { ...removedReplay, id: 'CLD-OLD', documentId: removed.documentId },
+        ],
+      };
+      const prior = {
+        ...files,
+        dossier: [doc, photo, removed, extra],
+        detail: receipt,
+        rejectedDetail: original,
+      };
+      const reuse = (label: string): string => `استفادهٔ دوباره از «${label}»`;
+      function chooseEvidence(): FormData {
+        const ui = within(form());
+        const option = ui.getByRole<HTMLOptionElement>('option', { name: reuse(doc.title) });
+        expect(option.value).toMatch(/^[\w-]{43}$/);
+        fireEvent.change(ui.getByRole('listbox'), { target: { value: option.value } });
+        return filing(form());
+      }
+
+      it('files separately, attaches only the chosen live reference and reconciles a lost reply', async () => {
+        const before = JSON.stringify({ rejected, original });
+        answer(200, [rejected], [policy], 200, prior);
+        const view = render(await records(correction));
+        expect(claimReads()).toEqual([claimsPath, claimsPath + '/' + rejected.id]);
+        const ui = within(form());
+        expect(new FormData(form()).get('claimDocument')).toBe('');
+        expect(ui.getByRole('option', { name: reuse(photo.title) })).toBeVisible();
+        expect(
+          ui.getByRole('option', { name: `از پروندهٔ دارایی «${extra.title}»` }),
+        ).toBeVisible();
+        expect(ui.queryByRole('option', { name: doc.title })).toBeNull();
+        expect(ui.queryByText(new RegExp(removed.title))).toBeNull();
+        expect(ui.getByRole('button', { name: title })).toBeDisabled();
+        for (const secret of [
+          original.description,
+          original.decisionNotes,
+          evidence.id,
+          rejected.id,
+        ])
+          expect(view.container.innerHTML).not.toContain(secret);
+        const data = chooseEvidence();
+        expect(sent).not.toHaveBeenCalled();
+        answer(200, [selected, rejected], [policy], 200, prior);
+        sent
+          .mockResolvedValueOnce({ data: receipt, correlationId: 'filed' })
+          .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+        const pending = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data);
+        expect(pending.kind).toBe('ATTACHMENT_PENDING');
+        if (pending.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+        expect(JSON.stringify(pending)).not.toMatch(
+          /خصوصی|محرمانه|CLD-ONE|DOC-ONE|CLM-ONE|CLM-TWO/,
+        );
+        expect(redirect).not.toHaveBeenCalled();
+        expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+          claimsPath,
+          claimsPath + '/' + selected.id + '/documents',
+        ]);
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          method: 'POST',
+          idempotencyKey: data.get('submission'),
+        });
+        expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+        expect(sent.mock.calls[1]?.[0].body).toEqual({ documentId: doc.documentId });
+        answer(200, [selected, rejected], [policy], 200, {
+          ...prior,
+          evidence: [{ ...attachment, id: 'CLD-NEW', claimId: selected.id }],
+        });
+        const retry = attachmentRetry(data, pending.receipt);
+        await expect(submitClaimRecord(assetId, null, pending, retry)).rejects.toThrow(
+          'test redirect',
+        );
+        expect(refresh().claimCorrection).toBeUndefined();
+        expect(sent).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify({ rejected, original })).toBe(before);
+      });
+
+      it('distinguishes a lookalike title and rejects the original attachment row on write and replay', async () => {
+        const lookalike = { ...extra, title: reuse(doc.title) };
+        answer(200, [rejected], [policy], 200, { ...prior, dossier: [doc, lookalike] });
+        render(await records(correction));
+        const data = chooseEvidence();
+        expect(
+          within(form()).getByRole('checkbox', { name: `از پروندهٔ دارایی «${lookalike.title}»` }),
+        ).not.toBeChecked();
+        answer(200, [selected, rejected], [policy], 200, prior);
+        sent
+          .mockResolvedValueOnce({ data: receipt, correlationId: 'filed' })
+          .mockResolvedValueOnce({ data: attachment, correlationId: 'stale' });
+        const pending = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data);
+        if (pending.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+        const retry = attachmentRetry(data, pending.receipt);
+        answer(200, [selected, rejected], [policy], 200, { ...prior, evidence: [attachment] });
+        await expect(submitClaimRecord(assetId, null, pending, retry)).resolves.toMatchObject({
+          kind: 'ATTACHMENT_PENDING',
+        });
+        expect(sent).toHaveBeenCalledTimes(2);
+        expect(redirect).not.toHaveBeenCalled();
+        answer(200, [selected, rejected], [policy], 200, prior);
+        sent.mockResolvedValueOnce({
+          data: { ...attachment, id: 'CLD-FRESH' },
+          correlationId: 'attached',
+        });
+        await expect(submitClaimRecord(assetId, null, pending, retry)).rejects.toThrow(
+          'test redirect',
+        );
+        expect(sent).toHaveBeenCalledTimes(3);
+        expect(sent.mock.calls[2]?.[0]).toMatchObject({
+          path: claimsPath + '/' + selected.id + '/documents',
+          idempotencyKey: sent.mock.calls[1]?.[0].idempotencyKey,
+          body: { documentId: doc.documentId },
+        });
+      });
+
+      it('rechecks the original reference and filer permission after the new filing', async () => {
+        answer(200, [rejected], [policy], 200, prior);
+        render(await records(correction));
+        const data = chooseEvidence();
+        sent.mockImplementationOnce(async () => {
+          answer(200, [selected, rejected], [policy], 200, {
+            ...prior,
+            rejectedDetail: { ...original, documents: [removedReplay] },
+          });
+          return { data: receipt, correlationId: 'filed' };
+        });
+        const pending = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data);
+        if (pending.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+        const retry = attachmentRetry(data, pending.receipt);
+        await expect(submitClaimRecord(assetId, null, pending, retry)).resolves.toMatchObject({
+          kind: 'ATTACHMENT_PENDING',
+        });
+        jest.mocked(currentSession).mockResolvedValue(session);
+        await expect(submitClaimRecord(assetId, null, pending, retry)).resolves.toEqual({
+          kind: 'ATTACHMENT_BLOCKED',
+        });
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(redirect).not.toHaveBeenCalled();
+      });
+
+      it('rejects a filing acknowledgement that points back to the original claim', async () => {
+        answer(200, [rejected], [policy], 200, prior);
+        render(await records(correction));
+        sent.mockResolvedValueOnce({
+          data: { ...receipt, id: rejected.id },
+          correlationId: 'mismatch',
+        });
+        await expect(
+          submitClaimRecord(assetId, null, IDLE_RECORD_FORM, chooseEvidence()),
+        ).resolves.toMatchObject({ kind: 'UNCONFIRMED' });
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(redirect).not.toHaveBeenCalled();
+      });
+
+      it('does not accept an evidence choice from another rejection of the same policy', async () => {
+        const another = { ...rejected, id: 'CLM-THREE' };
+        answer(200, [rejected, another], [policy], 200, {
+          ...prior,
+          rejectedDetail: { documents: [attachment] },
+        });
+        const view = render(await records(correction));
+        const first = chooseEvidence();
+        view.rerender(
+          await records({
+            ctx,
+            claimCorrection: claimHistoryAnchor(manager, assetId, another.id),
+          }),
+        );
+        const second = chooseEvidence();
+        expect(second.get('claimDocument')).not.toBe(first.get('claimDocument'));
+        second.set('claimDocument', String(first.get('claimDocument')));
+        await expect(
+          submitClaimRecord(assetId, null, IDLE_RECORD_FORM, second),
+        ).resolves.toMatchObject({ kind: 'NOT_FOUND' });
+        expect(sent).not.toHaveBeenCalled();
+      });
+
+      it('rechecks source, attachment identity and organization before any write', async () => {
+        answer(200, [rejected], [policy], 200, prior);
+        const view = render(await records(correction));
+        const data = chooseEvidence();
+        for (const [change, expected] of [
+          [{ status: 'APPROVED' }, 'INVALID'],
+          [{ id: selected.id }, 'INVALID'],
+          [{ assetId: 'AST-OTHER' }, 'INVALID'],
+          [{ organizationId: 'ORG_2' }, 'INVALID'],
+          [{ documents: [] }, 'NOT_FOUND'],
+          [{ documents: [removedReplay] }, 'NOT_FOUND'],
+          [{ documents: [{ ...evidence, id: 'CLD-REPLACED' }] }, 'NOT_FOUND'],
+          [{ documents: [{ ...evidence, claimId: selected.id }] }, 'INVALID'],
+          [{ documents: [{ ...evidence, organizationId: 'ORG_2' }] }, 'INVALID'],
+          [{ documents: [{ ...evidence, assetId: 'AST-OTHER' }] }, 'INVALID'],
+          [{ documents: [evidence, evidence] }, 'INVALID'],
+        ] as const) {
+          answer(200, [rejected], [policy], 200, {
+            ...prior,
+            rejectedDetail: { ...original, ...change },
+          });
+          const result = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data);
+          expect(result.kind).toBe(expected);
+          expect(JSON.stringify(result)).not.toMatch(/خصوصی|CLD-ONE|DOC-ONE|CLM-ONE/);
+          expect(sent).not.toHaveBeenCalled();
+        }
+        view.rerender(await records(correction));
+        expect(within(form()).getByText(/بررسی مدارک پروندهٔ ردشده ممکن نشد/)).toBeVisible();
+        expect(within(form()).queryByRole('option', { name: reuse(doc.title) })).toBeNull();
+        expect(within(form()).getByRole('button', { name: title })).toBeDisabled();
+        expect(redirect).not.toHaveBeenCalled();
+      });
+
+      it('rejects ordinary dossier tokens for prior, removed, expired and future evidence', async () => {
+        answer(200, [rejected], [policy], 200, {
+          ...prior,
+          dossier: [
+            doc,
+            removed,
+            { ...photo, expiresAt: '2020-01-01T00:00:00.000Z' },
+            { ...extra, issuedAt: '2099-01-01T00:00:00.000Z' },
+          ],
+          rejectedDetail: {
+            ...original,
+            documents: [
+              ...original.documents,
+              { ...evidence, id: 'CLD-NEW', documentId: extra.documentId },
+            ],
+          },
+        });
+        const view = render(await records({ ctx, claimPolicy: firstChoice }));
+        const tokens = [doc, removed, photo, extra].map(
+          (file) =>
+            within(form()).getByRole<HTMLOptionElement>('option', { name: file.title }).value,
+        );
+        expect(claimReads()).toEqual([claimsPath]);
+        view.rerender(await records(correction));
+        for (const file of [removed, photo, extra])
+          expect(within(form()).queryByText(new RegExp(file.title))).toBeNull();
+        const data = chooseEvidence();
+        for (const token of tokens) {
+          data.set('claimDocument', token);
+          await expect(
+            submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data),
+          ).resolves.toMatchObject({
+            kind: 'NOT_FOUND',
+          });
+        }
+        expect(sent).not.toHaveBeenCalled();
+      });
+    });
+
     it('files a fresh correction with the verified policy and Tehran incident, retaining the terminal rejection', async () => {
       // Repeated numbers are not identities. The covered policy is the second row.
       const policies = [{ ...secondPolicy, policyNumber: policy.policyNumber }, policy];
@@ -2214,6 +2489,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     it('does not offer corrections to readers or on a retired asset', async () => {
       answer(200, [rejected], [policy], 200, { ...files, assetStatus: 'DECOMMISSIONED' });
       const view = render(await records(correction));
+      expect(claimReads()).toEqual([claimsPath]);
       expect(screen.queryByRole('link', { name: correctionLabel })).toBeNull();
       expect(screen.queryByText(title + '…')).toBeNull();
       jest.mocked(currentSession).mockResolvedValue(session);
@@ -2225,6 +2501,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         }),
       );
       expect(screen.getByRole('listitem', { name: /رد ثبت شده/ })).toBeVisible();
+      expect(claimReads()).toEqual([claimsPath]);
       expect(screen.queryByRole('link', { name: correctionLabel })).toBeNull();
       expect(screen.queryByText(title + '…')).toBeNull();
       expect(sent).not.toHaveBeenCalled();
@@ -2521,15 +2798,6 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(option.value).toMatch(/^[\w-]{43}$/);
       fireEvent.change(list, { target: { value: option.value } });
       return form;
-    }
-
-    function attachmentRetry(form: FormData, token: string): FormData {
-      const retry = new FormData();
-      for (const name of ['csrf', 'submission', 'baseline'])
-        retry.set(name, String(form.get(name)));
-      retry.set('claimIntent', 'attach');
-      retry.set('attachmentReceipt', token);
-      return retry;
     }
 
     function withBothDocuments(): HTMLFormElement {

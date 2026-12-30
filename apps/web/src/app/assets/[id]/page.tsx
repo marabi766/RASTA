@@ -272,6 +272,17 @@ export default async function AssetDossierPage({
     : undefined;
   const renewal = target?.renewal;
   const claimFocus = historyAnchor(query.claimFocus, 'claim-');
+  // A correction selects a single row from this read. Never mix it with a
+  // policy override, an attachment return or a different claim's retry.
+  const requestedCorrection =
+    query.claimCorrection === undefined
+      ? undefined
+      : query.claimPolicy === undefined &&
+          query.claimDocument === undefined &&
+          query.claimFocus === undefined &&
+          query.claimRetry === undefined
+        ? (historyAnchor(query.claimCorrection, 'claim-') ?? null)
+        : null;
   const policyFocus = insuranceEnabled ? historyAnchor(query.policyFocus, 'policy-') : undefined;
   const retrySelection = {
     policyFocus,
@@ -322,6 +333,7 @@ export default async function AssetDossierPage({
           claimFocus && roles !== null && result.data.asset.status !== 'DECOMMISSIONED'
             ? mintSubmissionId(session)
             : undefined,
+          recordForms ? (requestedCorrection ?? undefined) : undefined,
         )
       : undefined,
   ]);
@@ -364,17 +376,6 @@ export default async function AssetDossierPage({
     query.claimPolicy === undefined
       ? undefined
       : (policyOptions.find(({ value }) => value === requestedPolicy)?.value ?? null);
-  // A correction selects a single row from this read. Never mix it with a
-  // policy override, an attachment return or a different claim's retry.
-  const requestedCorrection =
-    query.claimCorrection === undefined
-      ? undefined
-      : query.claimPolicy === undefined &&
-          query.claimDocument === undefined &&
-          query.claimFocus === undefined &&
-          query.claimRetry === undefined
-        ? (historyAnchor(query.claimCorrection, 'claim-') ?? null)
-        : null;
   const notice = readFlash(
     session,
     typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
@@ -459,7 +460,12 @@ export default async function AssetDossierPage({
         submissionId={submissionId}
         baseline={sealClaimBaseline(
           session,
-          { assetId: id, claimAnchor, submissionId },
+          {
+            assetId: id,
+            claimAnchor,
+            submissionId,
+            ...(correction && { correctionAnchor: correction.anchor }),
+          },
           correction ? 'correction' : 'standard',
         )}
       />
