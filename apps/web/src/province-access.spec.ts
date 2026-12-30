@@ -48,6 +48,91 @@ function restart(...modules: ProvinceModule[]): void {
 
 afterEach(() => jest.restoreAllMocks());
 
+describe('explicit procurement selection', () => {
+  const buyer = { organizationId: 'ORG-A', roles: ['FLEET_MANAGER'] };
+  const supplier = { organizationId: 'ORG-B', roles: ['WORKSHOP'] };
+  const denied = { aggregations: false, buyer: false, supplier: false, issuer: false };
+
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      WEB_PROCUREMENT_DEMAND_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP',
+    });
+    restart('parts', 'procurement', 'rfq');
+  });
+
+  it('accepts reordered modules and keeps the configured organization and role checks', async () => {
+    const province = await import('./server/province');
+    const policy = await import('./server/rfq-discovery-policy');
+    const loaded = province.provinceProfile();
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      modules: ['rfq', 'parts', 'procurement'],
+      provinceId: loaded.provinceId,
+    });
+
+    expect(province.procurementSelection()).toBe(loaded);
+    expect(policy.provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: true });
+    expect(policy.discoveryCapabilities(buyer)).toEqual({
+      aggregations: true,
+      buyer: true,
+      supplier: false,
+      issuer: true,
+    });
+    expect(policy.discoveryCapabilities(supplier)).toEqual({ ...denied, supplier: true });
+    expect(policy.aggregationSettingAccess(buyer)).toBe('write');
+    expect(policy.canCancelAggregation(buyer)).toBe(true);
+    expect(policy.discoveryCapabilities({ ...buyer, organizationId: null })).toEqual(denied);
+    expect(policy.discoveryCapabilities({ ...buyer, roles: ['ORGANIZATION_ADMIN'] })).toEqual(
+      denied,
+    );
+    expect(province.provinceProfile()).toBe(loaded);
+    expect(loaded.modules).toEqual(['parts', 'procurement', 'rfq']);
+  });
+
+  it.each([
+    ['different province', 'دیگر', ['parts', 'procurement', 'rfq']],
+    ['replaced module', 'آزمایش', ['rewards', 'procurement', 'rfq']],
+    ['removed module', 'آزمایش', ['procurement', 'rfq']],
+    ['added module', 'آزمایش', ['parts', 'procurement', 'rfq', 'inventory']],
+    ['duplicate module', 'آزمایش', ['procurement', 'rfq', 'rfq']],
+    ['missing selection', undefined, undefined],
+  ])('denies discovery on %s and keeps the cached deployment', async (_, provinceId, modules) => {
+    const province = await import('./server/province');
+    const policy = await import('./server/rfq-discovery-policy');
+    const loaded = province.provinceProfile();
+    expect(policy.discoveryCapabilities(buyer).issuer).toBe(true);
+    expect(policy.discoveryCapabilities(supplier).supplier).toBe(true);
+
+    if (provinceId === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+    else process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId, modules });
+
+    expect(policy.discoveryCapabilities(buyer)).toEqual(denied);
+    expect(policy.discoveryCapabilities(supplier)).toEqual(denied);
+    expect(policy.aggregationSettingAccess(buyer)).toBeNull();
+    expect(policy.canCancelAggregation(buyer)).toBe(false);
+    expect(policy.provinceDiscoveryEnabled()).toEqual({ procurement: false, rfq: false });
+    expect(province.procurementSelection()).toBeUndefined();
+    expect(province.provinceProfile()).toBe(loaded);
+    expect(province.provinceApiEnabled('/v1/orders')).toBe(true);
+  });
+
+  it('pins a procurement-only deployment on first discovery and refuses a later RFQ opt-in', async () => {
+    restart('procurement');
+    const policy = await import('./server/rfq-discovery-policy');
+    expect(policy.provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: false });
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'آزمایش',
+      modules: ['procurement', 'rfq'],
+    });
+    expect(policy.provinceDiscoveryEnabled()).toEqual({ procurement: false, rfq: false });
+    expect(policy.discoveryCapabilities(buyer)).toEqual(denied);
+    expect(policy.discoveryCapabilities(supplier)).toEqual(denied);
+  });
+});
+
 it('evaluates a reviewed selection without replacing the live profile or its shared asset service', async () => {
   restart('parts', 'procurement', 'rfq', 'insurance');
   const { provinceApiEnabled, provinceProfile, transactionScope } =
