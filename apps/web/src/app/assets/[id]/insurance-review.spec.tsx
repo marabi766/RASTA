@@ -7355,6 +7355,49 @@ describe('saved renewal simulation against its source policy', () => {
       expect(action).not.toHaveBeenCalled();
     });
 
+    it('reads only the saved renewal for this reference without changing history or checking status', async () => {
+      const read = jest.mocked(submitReviewedRenewalRecovery).mockResolvedValueOnce(receipt);
+      const { container } = render(recoveryView(true));
+      fireEvent.click(screen.getByRole('button', enter));
+      fireEvent.click(screen.getByRole('checkbox', { name: /فقط رسید ذخیره‌شده/ }));
+      submitReference(missing);
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(read).toHaveBeenCalledWith(
+        review.assetId,
+        source.id,
+        missing,
+        expect.any(FormData),
+        'SAVED',
+      );
+      expect(Array.from(read.mock.calls[0]![3].entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+      expect(container.innerHTML).not.toContain(missing);
+      expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expectReceiptRecord(source.id);
+      expectOnlyStatus();
+    });
+
+    it.each([
+      ['UNVERIFIED', /رسید ذخیره‌شده برای این شناسه تأیید نشد/],
+      ['EXPIRED', /مهلت نمایش این رسید تمدید پایان یافته است/],
+      ['DENIED', /اجازهٔ پیگیری این درخواست تمدید را ندارید/],
+      ['TERMS_CHANGED', /شرایط پیشنهاد تغییر کرده است/],
+    ] as const)(
+      'keeps %s distinct without falling back to another renewal',
+      async (kind, message) => {
+        jest.mocked(submitReviewedRenewalRecovery).mockResolvedValueOnce({ kind });
+        render(recoveryView(true));
+        fireEvent.click(screen.getByRole('button', enter));
+        fireEvent.click(screen.getByRole('checkbox', { name: /فقط رسید ذخیره‌شده/ }));
+        submitReference(missing);
+        expect(await screen.findByText(message)).toBeVisible();
+        expect(screen.queryByRole('heading', heading)).toBeNull();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expectOnlyStatus();
+      },
+    );
+
     it('keeps a manual status read-only when history has no permission to compare', async () => {
       const comparisonHref = freshInsuranceComparisonHref('org-a', review.assetId, other.id);
       action.mockResolvedValueOnce({ ...changed, comparisonHref });

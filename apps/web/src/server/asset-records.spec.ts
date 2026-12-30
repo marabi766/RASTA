@@ -2832,7 +2832,7 @@ describe('reading', () => {
           function proof(
             headers: Headers,
             actor = manager.subject,
-            saleAdapterProof?: string,
+            extraBinding?: string,
             reviewed?: typeof recovered,
           ): string {
             const evidence = reviewed ?? recovered;
@@ -2857,7 +2857,7 @@ describe('reading', () => {
                   offer.currency,
                   offer.premiumMinor,
                   offer.deductibleMinor,
-                  ...(saleAdapterProof ? [saleAdapterProof] : []),
+                  ...(extraBinding ? [extraBinding] : []),
                 ]),
               )
               .digest('base64url');
@@ -2940,6 +2940,45 @@ describe('reading', () => {
               expect(keys.size).toBe(2);
               const pair = [endpoint + '/insurance-policies', endpoint + '/insurance-simulations'];
               expect(calls).toEqual([...pair, ...pair]);
+            });
+
+            it('requires CSRF and a proof for the exact saved attempt even with identical terms', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              const form = new FormData();
+              const request = () =>
+                submitReviewedRenewalRecovery(ASSET, renewal.id, recoveryReference, form, 'SAVED');
+              const denied = answering([]);
+              await withFetch(denied.impl, async () => {
+                expect(await request()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                form.set(CSRF_FIELD, manager.csrfToken);
+                form.set(SUBMISSION_FIELD, 'forged');
+                expect(await request()).toEqual({ kind: 'UNAVAILABLE' });
+                form.delete(SUBMISSION_FIELD);
+              });
+              expect(denied.urls).toEqual([]);
+              const attempts: string[] = [];
+              const run = (bindingForProof?: string) =>
+                withFetch(async (url, init) => {
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  attempts.push(JSON.parse(String(init?.body)).review.attemptReference);
+                  const headers = new Headers(init?.headers);
+                  return answering({
+                    ...recovered,
+                    receiptProof: proof(headers, manager.subject, bindingForProof, recovered),
+                  }).impl(url, init);
+                }, request);
+              expect(await run()).toEqual({ kind: 'UNAVAILABLE' });
+              expect(await run('0'.repeat(64))).toEqual({ kind: 'UNAVAILABLE' });
+              expect(attempts[0]).toMatch(/^[a-f0-9]{64}$/);
+              expect(await run(attempts[0])).toEqual({
+                kind: 'SIMULATED',
+                policyLookup: expect.any(String),
+                sample: selection.sample,
+                window: selection.window,
+                offer: selected,
+              });
+              expect(attempts).toEqual(Array(3).fill(attempts[0]));
             });
 
             it('rejects altered, foreign, expired and non-renewal references before any read', async () => {

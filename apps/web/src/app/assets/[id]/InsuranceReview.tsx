@@ -3829,6 +3829,9 @@ function KnownReceipt({
   const isActive = useReceiptScopeActive();
   const renewal = review.renewalPolicyId !== null;
   const fieldLabel = renewal ? 'شناسهٔ پیگیری تمدید' : 'شناسهٔ پیگیری خرید بیمهٔ جدید';
+  const [savedOnly, setSavedOnly] = useState(false);
+  const savedOnlyId = useId();
+  const savedOnlyLabel = 'فقط رسید ذخیره‌شدهٔ همین درخواست را نمایش بده';
   const [result, check, pending] = useActionState<KnownReceiptResult, string>(
     async (_, reference) => {
       if (!isReference(reference)) return fieldLabel + ' معتبر نیست.';
@@ -3843,6 +3846,31 @@ function KnownReceipt({
       const current = (): boolean =>
         isActive() && matchesReceiptList(slot, references, pendingReference);
       if ((renewal && !review.renewalPolicyId) || !current()) return null;
+      if (savedOnly && review.renewalPolicyId) {
+        const form = new FormData();
+        form.set(CSRF_FIELD, review.csrfToken);
+        try {
+          const saved = await submitReviewedRenewalRecovery(
+            review.assetId,
+            review.renewalPolicyId,
+            reference,
+            form,
+            'SAVED',
+          );
+          if (!current()) return null;
+          if (saved.kind === 'SIMULATED') return { reference, receipt: saved };
+          if (saved.kind === 'REFUSED') return reviewMessage(saved);
+          if (saved.kind === 'TERMS_CHANGED') return { kind: 'TERMS_CHANGED' };
+          return {
+            UNVERIFIED: 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ تمدید مشخص نیست.',
+            EXPIRED: 'مهلت نمایش این رسید تمدید پایان یافته است.',
+            DENIED: 'اجازهٔ پیگیری این درخواست تمدید را ندارید.',
+            UNAVAILABLE: RECEIPT_RETRY_MESSAGE,
+          }[saved.kind];
+        } catch {
+          return current() ? RECEIPT_RETRY_MESSAGE : null;
+        }
+      }
       const status = await readReceiptStatus(review, reference);
       if (!current()) return null;
       if (status?.kind === 'SIMULATED') return { reference, receipt: status };
@@ -3916,6 +3944,22 @@ function KnownReceipt({
             onChange={() => setEdited(true)}
             disabled={pending}
           />
+          {renewal && (
+            <label htmlFor={savedOnlyId} className="flex items-center gap-2 text-sm">
+              <input
+                id={savedOnlyId}
+                aria-label={savedOnlyLabel}
+                type="checkbox"
+                checked={savedOnly}
+                disabled={pending}
+                onChange={(event) => {
+                  setEdited(true);
+                  setSavedOnly(event.currentTarget.checked);
+                }}
+              />
+              {savedOnlyLabel}
+            </label>
+          )}
           {!pending && !edited && result && (
             <>
               <Alert tone="info">

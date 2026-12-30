@@ -123,9 +123,10 @@ export async function submitReviewedRenewalRecovery(
   renewalPolicyId: string,
   reference: string,
   form: FormData,
+  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
 ): Promise<InsuranceRecoveryState> {
   return submitReceiptRead(form, (session) =>
-    recoverReviewedInsuranceRenewal(session, assetId, renewalPolicyId, reference),
+    recoverReviewedInsuranceRenewal(session, assetId, renewalPolicyId, reference, mode),
   );
 }
 
