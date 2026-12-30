@@ -120,6 +120,26 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
+describe('scoped issuance fixture recovery', () => {
+  const file = 'services/economic-service/src/reward/issuance-fixture-recovery.ts';
+
+  it.each<[string, number]>([
+    ['${target.organizationId}', 3],
+    ['${target.grantId}', 3],
+    ['t.organization_id = r.organization_id', 1],
+    ['r.credit_amount_minor = 0', 1],
+    ['FOR UPDATE OF r, t', 1],
+  ])('requires a fresh review after changing %s', (binding, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(3);
+    expect(reviewed.every((row) => row.decision === 'has bound organization predicate')).toBe(true);
+    const changed = sites(source.replaceAll(binding, 'NULL'), file);
+    expect(changed).toHaveLength(3);
+    expect(unclassified(changed, reviewed)).toHaveLength(count);
+  });
+});
+
 describe('marketplace, inventory and supplier SQL', () => {
   const supplier = 'services/supplier-service/src/supplier/supplier.repository.ts';
   const market = 'services/marketplace-service/src/';
