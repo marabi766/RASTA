@@ -709,6 +709,9 @@ describe('province recovery evidence', () => {
       const planning = /فقط برای برنامه‌ریزی/;
       const reverse = { name: 'دریافت فایل طرح بازگشت' };
       const report = { name: 'دریافت گزارش تطبیق پشتیبان مقصد' };
+      const reviewPicker = 'انتخاب گزارش قبلی تطبیق پشتیبان مقصد';
+      const reviewMatched = /تمام محتوای گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان است/;
+      const reviewMismatch = /گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان نیست/;
       const reset = { name: 'پاک کردن بررسی پشتیبان مقصد' };
       const confirmed =
         /اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است/;
@@ -716,6 +719,10 @@ describe('province recovery evidence', () => {
       function downloadText(link: HTMLElement): string {
         const href = link.getAttribute('href') ?? '';
         return decodeURIComponent(href.slice(href.indexOf(',') + 1));
+      }
+
+      function reviewFile(body: string): File {
+        return new File([body], 'never-render-review.txt', { type: 'text/plain' });
       }
 
       function chooseLists(manifest = setManifest): void {
@@ -758,7 +765,7 @@ describe('province recovery evidence', () => {
         );
       }
 
-      it('discards the old report when the reverse selection changes for the same destination', async () => {
+      it('clears verification and rejects the saved report for a stale plan at the same destination', async () => {
         const source = recovery.profileDigest;
         const selection = (modules: string[]) =>
           JSON.stringify({ format: 'province-change-v1', source, modules });
@@ -768,15 +775,30 @@ describe('province recovery evidence', () => {
         chooseLists();
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
-        expect(downloadText(await screen.findByRole('link', report))).toContain(hash(first));
+        const body = downloadText(await screen.findByRole('link', report));
+        expect(body).toContain(hash(first));
         expect(downloadText(screen.getByRole('link', reverse))).toBe(first);
+        const saved = reviewFile(body);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMatched);
 
         view.rerender(destination(source, next));
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
         expect(downloadText(screen.getByRole('link', reverse))).toBe(next);
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        await screen.findByLabelText(reviewPicker);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMismatch);
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(downloadText(screen.getByRole('link', reverse))).toBe(next);
         view.rerender(destination(source, first));
+        expect(screen.queryByText(reviewMismatch)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(unchecked);
       });
@@ -801,7 +823,55 @@ describe('province recovery evidence', () => {
         return { container, request, store, toggle, href };
       }
 
-      it('matches the exact destination manifest, build files and candidate profile locally without changing downloads or binding a checklist', async () => {
+      it('rejects ambiguous or unreadable reviews privately and ignores a late match after replacement', async () => {
+        const { container, request, store } = await openReverse();
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        const body = downloadText(await screen.findByRole('link', report));
+        const saved = reviewFile(body);
+        const slice = jest.spyOn(saved, 'slice');
+        replace(reviewPicker, saved, saved);
+        expect(screen.getByText(/فقط یک فایل گزارش تطبیق پشتیبان مقصد/)).toBeVisible();
+        expect(slice).not.toHaveBeenCalled();
+        slice.mockImplementationOnce(() => {
+          throw new Error('never-render-read-error');
+        });
+        replace(reviewPicker, saved);
+        await screen.findByText(/خواندن گزارش تطبیق پشتیبان مقصد ممکن نشد/);
+        expect(screen.getByLabelText(reviewPicker)).toHaveAttribute('aria-invalid', 'true');
+
+        let finish!: () => Promise<void>;
+        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+          this: FileReader,
+          part: Blob,
+        ) {
+          finish = () =>
+            new Promise<void>((done) => {
+              this.addEventListener('loadend', () => done(), { once: true });
+              this.readAsArrayBuffer(part);
+            });
+        });
+        replace(reviewPicker, saved);
+        expect(screen.getByText(/در حال تطبیق گزارش قبلی پشتیبان مقصد/)).toBeVisible();
+        const extra = reviewFile(body + '\n');
+        const readExtra = jest.spyOn(extra, 'slice');
+        replace(reviewPicker, extra);
+        await screen.findByText(reviewMismatch);
+        expect(readExtra).not.toHaveBeenCalled();
+        await act(finish);
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.getByLabelText(reviewPicker)).toHaveAccessibleDescription(reviewMismatch);
+        expect(downloadText(screen.getByRole('link', report))).toBe(body);
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('keeps saved reverse reviews independent of exact manifest, build and candidate profile comparisons in the drill', async () => {
         const { container, request, store, href } = await openReverse();
         const padded = setManifest + '\n';
         const reviewed = {
@@ -815,6 +885,11 @@ describe('province recovery evidence', () => {
         replace(destinationPicker, ...files);
         await screen.findByLabelText(drillPicker);
         const before = downloadText(screen.getByRole('link', report));
+        const saved = reviewFile(before);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMatched);
+        expect(screen.getByText(drillPending)).toBeVisible();
+        expect(screen.queryByLabelText(drillPrevious)).toBeNull();
         replace(drillPicker, file(reportText({ recovery: reviewed })));
         expect(await screen.findByText(drillMatched)).toHaveTextContent(/پاسخ ۵۰۳/);
         expect(screen.queryByLabelText(expectedPin)).toBeNull();
@@ -827,6 +902,17 @@ describe('province recovery evidence', () => {
           expect(matches).toHaveTextContent(drillProfileMatched);
         });
         expect(screen.getByText(drillMatched)).toBeVisible();
+        expect(screen.getByText(reviewMatched)).toBeVisible();
+        // Keep the digests and length intact. The saved text must match in full.
+        replace(reviewPicker, reviewFile(before.replace('نسخهٔ ۱', 'نسخهٔ ۲')));
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        await screen.findByText(reviewMismatch);
+        expect(screen.getByLabelText(reviewPicker)).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.getByText(drillMatched)).toBeVisible();
+        expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched);
+        expect(screen.getByText(pinMatched)).toHaveTextContent(drillProfileMatched);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMatched);
         expect(screen.queryByText(matched)).toBeNull();
         expect(screen.queryByText(/برای دریافت یا تطبیق چک‌لیست/)).toBeNull();
         expect(screen.queryByRole('link', { name: /چک‌لیست/ })).toBeNull();
@@ -842,6 +928,7 @@ describe('province recovery evidence', () => {
         expect(screen.queryByText(pinMatched)).toBeNull();
         await screen.findByText(drillMismatch);
         expect(screen.queryByLabelText(drillPrevious)).toBeNull();
+        expect(screen.getByText(reviewMatched)).toBeVisible();
         expect(downloadText(screen.getByRole('link', report))).toBe(before);
         expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
         expect(fetchRequest).not.toHaveBeenCalled();
@@ -1002,6 +1089,7 @@ describe('province recovery evidence', () => {
       it('checks the complete unordered set, blocks a corrupt retry and forgets evidence on draft edits', async () => {
         const { container, request, store, toggle, href } = await openReverse();
         expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
         expect(screen.queryByRole('link', report)).toBeNull();
         chooseLists();
@@ -1011,6 +1099,7 @@ describe('province recovery evidence', () => {
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(unverified);
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
         expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         replace(destinationPicker, ...[...files].reverse());
         expect(await screen.findByText(confirmed)).toBeVisible();
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(confirmed);
@@ -1046,14 +1135,26 @@ describe('province recovery evidence', () => {
         expect(body).toContain('مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند');
         expect(body).not.toMatch(/never-render|private-example|rasta_|\.dump/);
         expect(screen.queryByText(setVerified)).toBeNull();
+        const saved = reviewFile(body);
+        const importPicker = screen.getByLabelText(reviewPicker);
+        expect(importPicker).toHaveAccessibleDescription(/در همین مرورگر.*به سرور فرستاده نمی‌شود/);
+        replace(reviewPicker, saved);
+        expect(await screen.findByText(reviewMatched)).toHaveTextContent(
+          /آمادگی برای بازیابی را ثابت نمی‌کند/,
+        );
+        expect(importPicker).toHaveAccessibleDescription(reviewMatched);
+        expect(importPicker).toHaveAttribute('aria-invalid', 'false');
         expect(await axe(container)).toHaveNoViolations();
 
         const last = files[files.length - 1];
         replace(destinationPicker, ...files.slice(0, -1), new File([contents[0]], last.name));
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
         expect(screen.queryByRole('link', reverse)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(await screen.findByText(changed)).toBeVisible();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
         expect(screen.queryByRole('link', reverse)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
@@ -1063,7 +1164,11 @@ describe('province recovery evidence', () => {
         replace(destinationPicker, ...files);
         await screen.findByText(confirmed);
         expect(downloadText(screen.getByRole('link', report))).toBe(body);
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMatched);
         toggle('بیمه');
+        expect(screen.queryByText(reviewMatched)).toBeNull();
         expect(screen.queryByLabelText(listsPicker)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         toggle('بیمه');
@@ -1316,13 +1421,18 @@ describe('province recovery evidence', () => {
         expect(screen.queryByRole('link', reverse)).toBeNull();
       });
 
-      it('requires a new byte check for reselected lists and clears the report on reset', async () => {
+      it('requires a new byte check for reselected lists, rejects a substituted set and clears verification on reset', async () => {
         const { href } = await openReverse();
         chooseLists();
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
         const first = downloadText(await screen.findByRole('link', report));
+        const saved = reviewFile(first);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMatched);
         chooseLists();
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(screen.queryByRole('link', reverse)).toBeNull();
         await screen.findByText(unverified);
@@ -1337,8 +1447,16 @@ describe('province recovery evidence', () => {
         const second = downloadText(await screen.findByRole('link', report));
         expect(second).not.toBe(first);
         expect(second).not.toContain(nextDigest);
+        expect(reviewFile(second).size).toBe(saved.size);
+        replace(reviewPicker, saved);
+        await screen.findByText(reviewMismatch);
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        replace(reviewPicker, reviewFile(second));
+        await screen.findByText(reviewMatched);
         expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
         fireEvent.click(screen.getByRole('button', reset));
+        expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
         expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
@@ -1385,6 +1503,7 @@ describe('province recovery evidence', () => {
           );
         replace(destinationPicker, ...files);
         expect(await screen.findByText(/ساخت گزارش تطبیق برای این طرح ممکن نشد/)).toBeVisible();
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByRole('link', reverse)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
@@ -1397,6 +1516,7 @@ describe('province recovery evidence', () => {
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
         await screen.findByText(confirmed);
+        expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
         replace(destinationPicker, ...files.slice(1));
         expect(screen.queryByText(confirmed)).toBeNull();
