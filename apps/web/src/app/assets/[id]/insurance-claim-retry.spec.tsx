@@ -1931,6 +1931,189 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(redirect).not.toHaveBeenCalled();
     });
 
+    const decided = { ...approved, documentSetVersion: 'c'.repeat(43) };
+    const started = {
+      status: review.status,
+      actor: manager.subject,
+      notes: 'بررسی اولیه',
+      occurredAt: approved.updatedAt,
+    };
+
+    function loseReview(readback: () => void, correlationId = 'lost'): void {
+      sent.mockImplementationOnce(async () => {
+        readback();
+        throw new GatewayOutcomeUnknownError(503, correlationId, 'TRANSPORT');
+      });
+    }
+
+    it.each(['APPROVED', 'REJECTED'])(
+      'recovers a lost %s from the same authorized dossier after one POST',
+      async (decision) => {
+        serve(authorized);
+        const view = render(await records(focused));
+        const form = approval();
+        const isApproval = decision === 'APPROVED';
+        const notes = isApproval ? approved.decisionNotes : 'مدارک کافی نیست';
+        form.set('decision', decision);
+        form.set('notes', notes);
+        if (!isApproval) form.set('approvedAmountMinor', '');
+        const row = {
+          ...approved,
+          status: decision,
+          decisionNotes: notes,
+          approvedAmountMinor: isApproval ? approved.approvedAmountMinor : null,
+        };
+        const detail = { ...row, documentSetVersion: decided.documentSetVersion };
+        loseReview(() => {
+          if (!isApproval) return serve(detail);
+          answer(200, [other, row], [policy], 200, {
+            dossier: files.dossier,
+            evidence: [attachment],
+            detail: {
+              ...detail,
+              history: [started, { ...started, status: decision, notes }],
+            },
+          });
+        });
+        await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          path: path + '/decision',
+          credential,
+          method: 'POST',
+          body: {
+            decision,
+            notes,
+            documentSetVersion: reviewedVersion,
+            ...(isApproval ? { approvedAmountMinor: row.approvedAmountMinor } : {}),
+          },
+        });
+        expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+          `/v1/assets/${assetId}/dossier`,
+          `/v1/assets/${assetId}/insurance-policies`,
+          claimsPath,
+          path,
+        ]);
+        for (const [request] of gateway.mock.calls) expect(request.credential).toEqual(credential);
+        view.rerender(await records(refresh()));
+        expect(
+          screen.getByText(isApproval ? /خسارت ۲ · تأیید ثبت شده/ : /خسارت ۲ · رد ثبت شده/),
+        ).toBeVisible();
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(view.container.innerHTML).not.toMatch(
+          /9007199254740993|مستندات بررسی شد|مدارک کافی نیست/,
+        );
+        expect(sent).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('needs the matching history actor and notes to recover a lost review start', async () => {
+      serve(receipt);
+      const view = render(await records(focused));
+      const form = new FormData(reviewForm(start));
+      form.set('notes', started.notes);
+      const next = { ...authorized, updatedAt: approved.updatedAt };
+      for (const history of [
+        undefined,
+        [],
+        [{ ...started, actor: 'USR_2' }],
+        [{ ...started, notes: null }],
+        [started, started],
+      ]) {
+        serve(receipt);
+        loseReview(() => serve({ ...next, history }));
+        await expect(submitClaimReview(null, form)).resolves.toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: 'lost',
+        });
+      }
+      expect(redirect).not.toHaveBeenCalled();
+      sent.mockClear();
+      serve(receipt);
+      loseReview(() => serve({ ...next, history: [started] }));
+      await expect(submitClaimReview(null, form)).rejects.toThrow('test redirect');
+      view.rerender(await records(refresh()));
+      expect(screen.getByText(/خسارت ۲ · در حال بررسی/)).toBeVisible();
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps conflicting or unavailable readbacks unconfirmed without a second POST', async () => {
+      serve(authorized);
+      render(await records(focused));
+      const form = approval();
+      const changes = [
+        { organizationId: 'ORG_2' },
+        { assetId: 'AST_OTHER' },
+        { id: other.id },
+        { status: 'REJECTED' },
+        { decidedBy: 'USR_2' },
+        { decisionNotes: null },
+        { approvedAmountMinor: '9007199254740992' },
+        { claimedAmountMinor: null },
+        { documentSetVersion: reviewedVersion },
+        { documentSetVersion: 'invalid' },
+        { updatedAt: review.updatedAt },
+        { decidedAt: null },
+        { decidedAt: '2026-06-03T00:00:00.000Z' },
+        { coveragePeriod: { ...coveragePeriod, validFrom: selected.incidentAt } },
+        { settledAt: approved.updatedAt },
+        {
+          history: [
+            { ...started, status: 'APPROVED', actor: 'USR_2', notes: approved.decisionNotes },
+          ],
+        },
+      ];
+      const readbacks = [
+        ...changes.map((change) => () => serve({ ...decided, ...change })),
+        ...[
+          { decidedBy: 'USR_2' },
+          { approvedAmountMinor: '9007199254740992' },
+          { updatedAt: '2026-06-03T00:00:00.000Z' },
+          { decidedAt: review.updatedAt },
+        ].map((change) => () => {
+          const listed = { ...approved, ...change };
+          answer(200, [listed], [policy], 200, {
+            ...files,
+            evidence: [attachment],
+            detail: decided,
+          });
+        }),
+        () => serve(decided, [removedReplay]),
+        () => serve(decided, [{ ...attachment, id: 'CLD-OTHER' }]),
+        () => serve(decided, [{ ...attachment, attachedBy: 'USR_2' }]),
+        () => serve(decided, [attachment], [{ ...doc, id: 'ADR-OTHER' }]),
+        () => serve(decided, [attachment], []),
+        () => answer(200, [selected], [policy], 403),
+        () => answer(503, [selected], [policy], 200, files),
+      ];
+      for (const readback of readbacks) {
+        serve(authorized);
+        loseReview(readback, 'private notes\n9007199254740993');
+        const result = await submitClaimReview(null, form);
+        expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: '-' });
+        await expect(submitClaimReview(result, form)).resolves.toEqual(result);
+      }
+      expect(sent).toHaveBeenCalledTimes(readbacks.length);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('never replaces a contradictory POST receipt with a later matching decision', async () => {
+      serve(authorized);
+      render(await records(focused));
+      sent.mockImplementationOnce(async () => {
+        serve(decided);
+        return { data: { ...approved, decidedBy: 'USR_2' }, correlationId: 'mismatch' };
+      });
+      await expect(submitClaimReview(null, approval())).resolves.toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: 'mismatch',
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
     it.each([
       ['lost response', new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT')],
       [

@@ -787,6 +787,7 @@ function claimDocumentSchema(organizationId: string, assetId: string, claimId: s
       id: exactDocumentId,
       documentId: exactDocumentId,
       state: z.enum(['ATTACHED', 'DOCUMENT_REMOVED']),
+      attachedBy: z.string().min(1).optional(),
       attachedAt: claimInstant.optional(),
       documentRemovedAt: utcInstant.nullable(),
     })
@@ -817,7 +818,12 @@ export function canRetryClaimRead(result: ReadResult<unknown>): boolean {
   );
 }
 
-async function readClaimList(session: WebSession, assetId: string, organizationId: string) {
+async function readClaimList(
+  session: WebSession,
+  assetId: string,
+  organizationId: string,
+  projection: 'summary' | 'review' = 'summary',
+) {
   const claim = z.object({
     id: seedIdSchema(ID_PREFIXES.insuranceClaim),
     organizationId: z.literal(organizationId).optional(),
@@ -826,11 +832,13 @@ async function readClaimList(session: WebSession, assetId: string, organizationI
     incidentAt: claimInstant,
     status: claimStatus,
   });
+  // Only the server-side review check needs to compare additional receipt fields.
+  const row = projection === 'review' ? claim.loose() : claim;
   const path = `/v1/assets/${encodeURIComponent(assetId)}/insurance-claims`;
   const list = await readFromGateway(
     session,
     path,
-    z.array(claim).refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
+    z.array(row).refine((rows) => new Set(rows.map((item) => item.id)).size === rows.length),
   );
   return { path, list, claim };
 }
@@ -900,6 +908,32 @@ interface ReviewTarget {
   status: ClaimReviewFormData['status'];
   version: string;
   facts: z.infer<typeof reviewFacts>;
+}
+
+function reviewVersion(
+  session: WebSession,
+  assetId: string,
+  { id, policyId, incidentAt, status, facts }: Omit<ReviewTarget, 'version'>,
+  { policyNumber, validFrom, validTo }: InsurancePolicySummary,
+  documents: z.infer<ReturnType<typeof claimEvidenceSchema>>,
+  files: readonly AssetDocumentSummary[],
+): string {
+  return insuranceDigest(
+    'claim-review',
+    session,
+    assetId,
+    JSON.stringify([
+      id,
+      policyId,
+      policyNumber,
+      { validFrom, validTo },
+      incidentAt,
+      status,
+      facts,
+      documents,
+      files,
+    ]),
+  ).toString('base64url');
 }
 
 function readClaimDossier(session: WebSession, organizationId: string, assetId: string) {
@@ -1400,23 +1434,16 @@ async function readInsuranceClaims(
           row.evidence.data.attachments = matches.attachments;
           // Neither the opaque selection nor an unchanged status alone proves
           // this is the same evidence the reviewer inspected.
-          const version = insuranceDigest(
-            'claim-review',
+          const reviewed = { id, policyId: recordedId, incidentAt, status, facts };
+          const version = reviewVersion(
             session,
             assetId,
-            JSON.stringify([
-              id,
-              recordedId,
-              policy.policyNumber,
-              period.data,
-              incidentAt,
-              status,
-              facts,
-              documents,
-              matches.files,
-            ]),
-          ).toString('base64url');
-          target = { id, policyId: recordedId, incidentAt, status, version, facts };
+            reviewed,
+            policy,
+            documents,
+            matches.files,
+          );
+          target = { ...reviewed, version };
         }
         if (attaching && availableDocuments) {
           const held = new Set(documents.map(({ documentId }) => documentId));
@@ -3393,28 +3420,114 @@ function reviewReceipt(
 ) {
   const { facts } = target;
   const decision = command.operation === 'decision' ? command.body : null;
-  return z
-    .object({
-      id: z.literal(target.id),
-      assetId: z.literal(assetId),
-      organizationId: z.literal(organizationId).optional(),
-      policyId: z.literal(target.policyId),
-      incidentAt: z.literal(target.incidentAt),
-      submittedBy: z.literal(facts.submittedBy),
-      createdAt: z.literal(facts.createdAt),
-      updatedAt: claimInstant.refine((time) => Date.parse(time) >= Date.parse(facts.updatedAt)),
-      claimNumber: z.literal(facts.claimNumber),
-      description: z.literal(facts.description),
-      claimedAmountMinor: z.literal(facts.claimedAmountMinor),
-      status: z.literal(decision?.decision ?? 'UNDER_REVIEW'),
-      approvedAmountMinor: z.literal(decision?.approvedAmountMinor ?? null),
-      decisionNotes: z.literal(decision?.notes ?? null),
-      decidedBy: z.literal(decision ? session.subject : null),
-      decidedAt: decision ? claimInstant : z.null(),
-      settledAt: z.null(),
-      settlementReference: z.null(),
-    })
-    .transform(({ id }) => ({ id }));
+  return z.object({
+    id: z.literal(target.id),
+    assetId: z.literal(assetId),
+    organizationId: z.literal(organizationId).optional(),
+    policyId: z.literal(target.policyId),
+    incidentAt: z.literal(target.incidentAt),
+    submittedBy: z.literal(facts.submittedBy),
+    createdAt: z.literal(facts.createdAt),
+    updatedAt: claimInstant.refine((time) => Date.parse(time) >= Date.parse(facts.updatedAt)),
+    claimNumber: z.literal(facts.claimNumber),
+    description: z.literal(facts.description),
+    claimedAmountMinor: z.literal(facts.claimedAmountMinor),
+    status: z.literal(decision?.decision ?? 'UNDER_REVIEW'),
+    approvedAmountMinor: z.literal(decision?.approvedAmountMinor ?? null),
+    decisionNotes: z.literal(decision?.notes ?? null),
+    decidedBy: z.literal(decision ? session.subject : null),
+    decidedAt: decision ? claimInstant : z.null(),
+    settledAt: z.null(),
+    settlementReference: z.null(),
+  });
+}
+
+const reviewHistoryEntry = z.object({
+  status: claimStatus,
+  actor: z.string().nullable(),
+  notes: z.string().nullable(),
+  occurredAt: claimInstant,
+});
+
+/** Reconcile only the transition already sent. The owner rotates its document
+ * version with status and updatedAt. Rebuild the signed precondition with the
+ * freshly scoped references, links and policy to detect any evidence change. */
+async function confirmLostReview(
+  session: WebSession,
+  organizationId: string,
+  assetId: string,
+  target: ReviewTarget,
+  command: ReviewCommand,
+  receipt: ReturnType<typeof reviewReceipt>,
+): Promise<boolean> {
+  const dossier = await readClaimDossier(session, organizationId, assetId);
+  if (dossier.kind !== 'OK' || dossier.data.asset.status === 'DECOMMISSIONED') return false;
+  const matches = matchReviewDocuments(target.facts.documents, dossier.data.documents);
+  if (!matches) return false;
+  const policies = await fetchInsurancePolicies(session, assetId);
+  if (policies?.kind !== 'OK') return false;
+  const policy = policies.data.find(({ id }) => id === target.policyId);
+  if (
+    !policy ||
+    policy.status === 'CANCELLED' ||
+    new Set(policies.data.map(({ id }) => id)).size !== policies.data.length
+  )
+    return false;
+
+  const { path, list } = await readClaimList(session, assetId, organizationId, 'review');
+  if (list.kind !== 'OK') return false;
+  // Accept a summary, but every supplied receipt field must agree with the detail.
+  const listed = receipt.partial().safeParse(list.data.find(({ id }) => id === target.id));
+  if (!listed.success) return false;
+  const detail = await readFromGateway(
+    session,
+    `${path}/${encodeURIComponent(target.id)}`,
+    receipt.extend({
+      coveragePeriod: policyCoveragePeriod.refine(
+        ({ validFrom, validTo }) =>
+          Date.parse(validFrom) === Date.parse(policy.validFrom) &&
+          Date.parse(validTo) === Date.parse(policy.validTo),
+      ),
+      documents: claimEvidenceSchema(organizationId, assetId, target.id),
+      documentSetVersion: reviewFacts.shape.documentSetVersion,
+      history: z.array(reviewHistoryEntry).optional(),
+    }),
+  );
+  if (detail.kind !== 'OK') return false;
+  const { updatedAt, decidedAt, status, documents, documentSetVersion, history } = detail.data;
+  const previous = Date.parse(target.facts.updatedAt);
+  if (
+    (listed.data.updatedAt !== undefined && listed.data.updatedAt !== updatedAt) ||
+    (listed.data.decidedAt !== undefined && listed.data.decidedAt !== decidedAt) ||
+    Date.parse(updatedAt) <= previous ||
+    (decidedAt &&
+      (Date.parse(decidedAt) < previous || Date.parse(decidedAt) > Date.parse(updatedAt))) ||
+    documentSetVersion === target.facts.documentSetVersion ||
+    reviewVersion(session, assetId, target, policy, documents, matches.files) !== target.version
+  )
+    return false;
+
+  // Only the history identifies who started a review. For a decision the
+  // receipt already binds decidedBy and notes, and any history must agree.
+  if (!history) return command.operation === 'decision';
+  const last = history.at(-1);
+  return (
+    last?.status === status &&
+    last.actor === session.subject &&
+    last.notes === (command.body.notes ?? null) &&
+    Date.parse(last.occurredAt) >= previous &&
+    (!decidedAt || last.occurredAt === decidedAt) &&
+    history
+      .slice(0, -1)
+      .every(
+        (entry, index, prior) =>
+          Date.parse(entry.occurredAt) <= Date.parse(last.occurredAt) &&
+          ((index === 0 && entry.status === 'SUBMITTED') ||
+            (index === prior.length - 1 &&
+              command.operation === 'decision' &&
+              entry.status === 'UNDER_REVIEW')),
+      )
+  );
 }
 
 /** Re-open the exact filing and attachments before the one allowed transition.
@@ -3469,11 +3582,13 @@ export async function reviewInsuranceClaim(
   )
     return refused;
 
+  const receipt = reviewReceipt(session, organizationId, assetId, target, command);
   const result = await writeThroughGateway(session, {
     path: `${root}/insurance-claims/${encodeURIComponent(target.id)}/${command.operation}`,
     body: { ...command.body, documentSetVersion: target.facts.documentSetVersion },
     idempotency: 'NONE',
-    schema: reviewReceipt(session, organizationId, assetId, target, command),
+    // Keep a contradictory receipt distinct from a missing response.
+    schema: receipt.transform(() => true).catch(false),
     mapping: {
       paths: {},
       messages: {
@@ -3486,9 +3601,16 @@ export async function reviewInsuranceClaim(
   });
   switch (result.kind) {
     case 'CREATED':
-      return { kind: 'UPDATED', href: refreshClaimHref(session, assetId, claimAnchor) };
+    case 'UNKNOWN_OUTCOME': {
+      const confirmed =
+        result.kind === 'CREATED'
+          ? result.data
+          : await confirmLostReview(session, organizationId, assetId, target, command, receipt);
+      return confirmed
+        ? { kind: 'UPDATED', href: refreshClaimHref(session, assetId, claimAnchor) }
+        : { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+    }
     case 'IN_PROGRESS':
-    case 'UNKNOWN_OUTCOME':
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     case 'INVALID':
       return result.message === ABOVE_CEILING
