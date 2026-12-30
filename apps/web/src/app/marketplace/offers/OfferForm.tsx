@@ -93,6 +93,7 @@ interface Props {
   stamp: string;
   offer: SellerOffer | null;
   reloadHref?: string;
+  supplierReviewHref?: string;
   products?: readonly CatalogueChoice[];
 }
 
@@ -102,10 +103,12 @@ export function OfferForm({
   stamp,
   offer,
   reloadHref,
+  supplierReviewHref,
   products = [],
 }: Props): ReactElement {
   const [state, action, pending] = useActionState(submitSellerOffer, { kind: 'IDLE' });
   const choiceId = useId();
+  const selectedProduct = useRef<HTMLInputElement>(null);
   const [productId, setProductId] = useState('');
   const [values, setValues] = useState({
     unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
@@ -155,6 +158,8 @@ export function OfferForm({
   const stale = offer !== null && state.kind === 'STALE';
   const locked = pending || retry || stale;
   const reviewHref = stale ? reloadHref : undefined;
+  const supplierHelp =
+    state.kind === 'FORBIDDEN' && !pending && (offer || productId) ? supplierReviewHref : undefined;
   const message = feedback(state, Boolean(reviewHref));
   function field(name: keyof typeof values, label: string, hint?: string): ReactElement {
     return (
@@ -181,8 +186,8 @@ export function OfferForm({
       action={action}
       aria-busy={pending}
       className="grid gap-3 py-3"
-      // Action resets can clear the checkbox while the signed edit is still pending confirmation.
-      onReset={offer ? (event) => event.preventDefault() : undefined}
+      // Saves redirect. An action that returns must keep the selected radio and visibility checkbox.
+      onReset={(event) => event.preventDefault()}
     >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
@@ -198,6 +203,7 @@ export function OfferForm({
             >
               <input
                 id={`${choiceId}-option-${product.id}`}
+                ref={productId === product.id ? selectedProduct : undefined}
                 type="radio"
                 aria-labelledby={`${choiceId}-text-${product.id}`}
                 name="productId"
@@ -340,14 +346,43 @@ export function OfferForm({
           tone="warning"
           title={retry ? 'در انتظار تأیید' : 'بررسی پیشنهاد'}
           actions={
-            reviewHref && (
-              <ButtonLink href={reviewHref} tone="secondary">
-                بررسی آخرین وضعیت همین پیشنهاد
-              </ButtonLink>
+            supplierHelp ? (
+              <>
+                <ButtonLink
+                  href={supplierHelp}
+                  tone="secondary"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerPolicy="no-referrer"
+                >
+                  بررسی ثبت‌نام و صلاحیت‌های تأمین‌کننده (زبانهٔ جدید)
+                </ButtonLink>
+                {!offer && (
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    onClick={() => selectedProduct.current?.focus()}
+                  >
+                    بازگشت به کالای انتخاب‌شده
+                  </Button>
+                )}
+              </>
+            ) : (
+              reviewHref && (
+                <ButtonLink href={reviewHref} tone="secondary">
+                  بررسی آخرین وضعیت همین پیشنهاد
+                </ButtonLink>
+              )
             )
           }
         >
           {message}
+          {supplierHelp && (
+            <p>
+              برای حفظ اطلاعات پیشنهاد، این زبانه را باز نگه دارید. پس از بررسی به همین زبانه
+              برگردید. پیشنهاد خودکار ارسال نمی‌شود.
+            </p>
+          )}
         </Alert>
       )}
       {!offer && !retry ? (

@@ -23,6 +23,7 @@ import { OffersScreen } from '../[productId]/OffersScreen';
 import { submitPlaceOrder } from '../[productId]/place-order-actions';
 import { submitSellerOffer } from './actions';
 import { OfferForm } from './OfferForm';
+import { sellerForm } from './SellerOffersView';
 import ContinueOfferPage from './continue/page';
 import SellerOffersPage from './page';
 
@@ -385,8 +386,9 @@ it.each([{ limit: '101' }, { limit: ['50', '100'] }])(
   },
 );
 
-async function selectSecondPart() {
+async function selectSecondPart(session: WebSession = seller) {
   prepareSearch([first, second]);
+  jest.mocked(currentSession).mockResolvedValue(session);
   const view = await renderSearch('لنت');
   const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'ثبت و انتشار پیشنهاد' });
   expect(submit).toBeDisabled();
@@ -403,6 +405,169 @@ async function selectSecondPart() {
   return { view, fields, form, submit, choice };
 }
 
+const reviewLabel = /بررسی ثبت‌نام و صلاحیت‌های تأمین‌کننده/;
+const denied = 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
+function refusal(status: number): GatewayRequestError {
+  return new GatewayRequestError(status, 'test-denied', {
+    code: status === 403 ? 'FORBIDDEN' : 'NOT_FOUND',
+    message: 'private refusal detail',
+  });
+}
+
+const supplier = {
+  id: 'SUP_A',
+  organizationId: 'ORG_A',
+  displayName: 'تأمین‌کنندهٔ نمونه',
+  status: 'ACTIVE',
+  capabilities: [],
+  qualifiedFor: [],
+  registeredAt: '2026-10-20T12:00:00.000Z',
+};
+
+it.each([
+  { status: 403, items: [], destination: '/suppliers', anchor: 'supplier-register' },
+  {
+    status: 404,
+    items: [supplier],
+    destination: '/suppliers/SUP_A',
+    anchor: 'supplier-qualifications',
+  },
+])(
+  'keeps the denied offer in its tab while opening $anchor without replay',
+  async ({ status, items, destination, anchor }) => {
+    const { form, choice, submit } = await selectSecondPart();
+    fireEvent.change(form.querySelector('input[name="minimumQuantity"]')!, {
+      target: { value: '۳' },
+    });
+    const before = Array.from(new FormData(form).entries());
+    const button = items.length
+      ? screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' })
+      : submit;
+    expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
+    jest.mocked(callGatewayWrite).mockRejectedValueOnce(refusal(status));
+    withSubmitter(button, () => fireEvent.click(button));
+    const link = await screen.findByRole('link', { name: reviewLabel });
+    expect(screen.getByText(denied)).toBeInTheDocument();
+    expect(screen.queryByText(/private refusal detail/)).toBeNull();
+    expect(screen.getByText(/پیشنهاد خودکار ارسال نمی‌شود/)).toBeInTheDocument();
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const params = offerLink(reviewLabel);
+    expect(params).toEqual(boundQuery(seller, { supplierReview: 'own' }));
+    expect(callGateway).toHaveBeenCalledTimes(3);
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce(response({ items, hasMore: false, nextCursor: null }));
+    await expect(sellerPage(params)).rejects.toMatchObject({
+      digest: expect.stringContaining(`;${destination}?ctx=${params.ctx}#${anchor};`),
+    });
+    expect(jest.mocked(callGateway).mock.calls[3]?.[0]).toMatchObject({
+      path: expect.stringMatching(/^\/v1\/suppliers\?limit=\d+&organizationId=ORG_A$/),
+      credential: { organizationId: 'ORG_A' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به کالای انتخاب‌شده' }));
+    expect(choice).toHaveFocus();
+    expect(choice).toBeChecked();
+    expect(Array.from(new FormData(form).entries())).toEqual(before);
+    expect(submit).toBeEnabled();
+    expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('retains the publication choice when a saved draft is refused', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  render(sellerForm(seller, { ...saved, status: 'DRAFT' }));
+  const publish = screen.getByRole('checkbox', { name: /انتشار پیش‌نویس/ });
+  fireEvent.click(publish);
+  jest.mocked(callGatewayWrite).mockRejectedValueOnce(refusal(403));
+  fireEvent.click(screen.getByRole('button', { name: 'ذخیره و انتشار' }));
+  await screen.findByRole('link', { name: reviewLabel });
+  expect(publish).toBeChecked();
+  expect(screen.queryByRole('button', { name: 'بازگشت به کالای انتخاب‌شده' })).toBeNull();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('keeps an unconfirmed 403 on the original retry path', async () => {
+  const { submit, choice } = await selectSecondPart();
+  jest
+    .mocked(callGatewayWrite)
+    .mockRejectedValueOnce(new GatewayRequestError(403, 'test-unproven'));
+  withSubmitter(submit, () => fireEvent.click(submit));
+  await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
+  expect(choice).toBeChecked();
+  expect(choice).toBeDisabled();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('does not offer supplier actions to a platform operator even after an offer refusal', async () => {
+  const operator = { ...seller, accessToken: actingAccessToken('ORG_A', ['UNION_ADMIN']) };
+  const { submit } = await selectSecondPart(operator);
+  jest.mocked(callGatewayWrite).mockRejectedValueOnce(refusal(403));
+  withSubmitter(submit, () => fireEvent.click(submit));
+  await screen.findByText(denied);
+  expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
+  await sellerPage(boundQuery(operator, { supplierReview: 'own' }));
+  expect(callGateway).toHaveBeenCalledTimes(3);
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('does not treat a CSRF refusal as a supplier problem', async () => {
+  const { submit } = await selectSecondPart();
+  jest.mocked(currentSession).mockResolvedValue({ ...seller, csrfToken: 'changed' });
+  withSubmitter(submit, () => fireEvent.click(submit));
+  await screen.findByText('صفحه را تازه کنید و دوباره تلاش کنید.');
+  expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('rejects forged review selectors, lost role and a different organization context', async () => {
+  prepareSearch();
+  const params = boundQuery(seller, { supplierReview: 'own' });
+  await sellerPage({ ...params, organizationId: 'ORG_B' });
+  await sellerPage({ ...params, supplierReview: ['own', 'own'] });
+  jest.mocked(currentSession).mockResolvedValue({
+    ...seller,
+    accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']),
+  });
+  await sellerPage(params);
+  expect(callGateway).not.toHaveBeenCalled();
+  jest.mocked(currentSession).mockResolvedValue({
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  });
+  await sellerPage(params);
+  expect(callGateway).toHaveBeenCalledTimes(2);
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it.each([
+  { items: [{ ...supplier, organizationId: 'ORG_B' }], hasMore: false, nextCursor: null },
+  { items: [{ ...supplier, id: 'SUP_A/../SUP_B' }], hasMore: false, nextCursor: null },
+  { items: [supplier, { ...supplier, id: 'SUP_B' }], hasMore: false, nextCursor: null },
+  { items: [], hasMore: true, nextCursor: 'SUP_B' },
+  { items: [], hasMore: false },
+])(
+  'does not infer a supplier destination from an ambiguous directory response %#',
+  async (data) => {
+    prepareSearch();
+    jest.mocked(currentSession).mockResolvedValue({
+      ...seller,
+      accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'UNION_ADMIN']),
+    });
+    jest.mocked(callGateway).mockReset().mockResolvedValueOnce(response(data));
+    const params = boundQuery(seller, { supplierReview: 'own' });
+    render(await sellerPage(params));
+    expect(screen.getByText('بررسی پروندهٔ تأمین‌کننده ممکن نشد')).toBeInTheDocument();
+    expect(offerLink('تلاش دوباره')).toEqual(params);
+    expect(screen.queryByText(supplier.displayName)).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  },
+);
+
 it('keeps a draft private on retry after a lost response and rejects a publication receipt', async () => {
   const { fields, form, choice } = await selectSecondPart();
   const draft = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' });
@@ -413,6 +578,7 @@ it('keeps a draft private on retry after a lost response and rejects a publicati
     .mockResolvedValueOnce(response(saved));
   withSubmitter(draft, () => fireEvent.click(draft));
   const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
   expect(screen.queryByRole('button', { name: 'ثبت و انتشار پیشنهاد' })).toBeNull();
   expect(choice).toBeDisabled();
   expect(new FormData(form).getAll('publish')).toEqual(['no']);
