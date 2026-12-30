@@ -18,6 +18,7 @@ interface ReviewedSite extends RawSite {
   decision: string;
 }
 const root = resolve(__dirname, '../../../..');
+const issuanceFixture = 'services/economic-service/src/reward/issuance-fixture-recovery.ts';
 const reversalFixture = 'services/economic-service/test/reward-purchase-reversal.int-spec.ts';
 const inventory = JSON.parse(
   readFileSync(join(__dirname, 'raw-sql-inventory.json'), 'utf8'),
@@ -121,20 +122,30 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
 describe('scoped issuance fixture recovery', () => {
-  const file = 'services/economic-service/src/reward/issuance-fixture-recovery.ts';
+  const source = readFileSync(join(root, issuanceFixture), 'utf8');
+  const reviewed = inventory.filter((row) => row.file === issuanceFixture);
 
-  it.each<[string, number]>([
-    ['${target.organizationId}', 3],
-    ['${target.grantId}', 3],
-    ['t.organization_id = r.organization_id', 1],
-    ['r.credit_amount_minor = 0', 1],
-    ['FOR UPDATE OF r, t', 1],
-  ])('requires a fresh review after changing %s', (binding, count) => {
-    const source = readFileSync(join(root, file), 'utf8');
-    const reviewed = inventory.filter((row) => row.file === file);
+  it('covers the tenant grant lock, offset lookup and offset insert', () => {
+    const actual = sites(source, issuanceFixture);
+    expect(actual).toHaveLength(3);
     expect(reviewed).toHaveLength(3);
     expect(reviewed.every((row) => row.decision === 'has bound organization predicate')).toBe(true);
-    const changed = sites(source.replaceAll(binding, 'NULL'), file);
+    expect(unclassified(actual, reviewed)).toEqual([]);
+  });
+
+  it.each<[string, string, number]>([
+    ['${schema}', '${Prisma.raw(runId)}', 3],
+    ['${target.organizationId}', 'NULL', 3],
+    ['${target.grantId}', 'NULL', 3],
+    ['t.organization_id = r.organization_id', 'TRUE', 1],
+    ['t.grant_id = r.id', 'TRUE', 1],
+    ['r.user_id = ${target.beneficiaryUserId}', 'TRUE', 1],
+    ['r.credit_amount_minor = 0', 'TRUE', 1],
+    ['FOR UPDATE OF r, t', '', 1],
+    ['organization_id = ${target.organizationId} AND grant_id = ${target.grantId}', 'TRUE', 1],
+    ['${JSON.stringify(offset)}', '${Prisma.raw(JSON.stringify(offset))}', 1],
+  ])('requires a fresh review after changing %s', (binding, replacement, count) => {
+    const changed = sites(source.replaceAll(binding, replacement), issuanceFixture);
     expect(changed).toHaveLength(3);
     expect(unclassified(changed, reviewed)).toHaveLength(count);
   });
@@ -887,6 +898,21 @@ describe('interpolated SQL fragments and compensation guards', () => {
   // Call hashes stop at interpolations. Compensation also relies on the caller's
   // tenant, the locked grant plan, replay checks and rollback on a short batch.
   const fragments: [string, Record<string, string>][] = [
+    // The SQL hashes alone cannot see how the schema is derived or who may append an offset.
+    [
+      issuanceFixture,
+      {
+        reference: '1ed0a179933658718e45074f3094e4f2e0d8d42ef3fcaf7351b9bca5936b94eb',
+        fixtureTriggerPrefix: 'a0d4179b2e78f7836d9050879872ec29438b624e189d58d6ebd0f48b5ebee5f2',
+        storedGrant: '1f5c481ff65d4b27e45ec67431f26a582215e772f5b97570169744e2c1043874',
+        'issuanceFixtureSchema()':
+          'b69a6e95bd0e7190eef9918b95f656dba0c23abc13cddc4bdea4ce85eb7cef3a',
+        'postgresStorage()': 'c2239429d36a7e0f7bda012bb36aeeb73f09925245f4607376f6da3da6c89ba5',
+        'postgres()': 'c1e613f27c0bd7cab0a9417ea253d696dff8afbdae85a58944ec066c1a097d1b',
+        'reconcile()': '6e59f33b6d6941b47e9e4166a61a8dc488cdd14138bf1c81f86e4471e00c7f15',
+        'withGrant()': 'f3ba2c9b30c4bb6f3893bcf703c017a78bd42392296f089cbedba8fcfb1b0433',
+      },
+    ],
     // A retained read must preserve source verification, the lock order, cap accounting and the no-write boundary.
     [
       reward + 'purchase-points.ts',
@@ -1166,6 +1192,22 @@ describe('interpolated SQL fragments and compensation guards', () => {
     expect(reviewed).toHaveProperty(label);
     expect(digests(file, changed, reviewed)[label]).not.toBe(reviewed[label]);
   }
+
+  it.each([
+    ['issuanceFixtureSchema()', 'z.uuidv4()', 'z.string()'],
+    ['issuanceFixtureSchema()', "process.env.NODE_ENV !== 'test' || !id", '!id'],
+    ['postgresStorage()', 'issuanceFixtureSchema(runId)', 'Prisma.raw(runId)'],
+    ['postgresStorage()', 'if (!row) return null;', ''],
+    ['postgresStorage()', 'rows.map(({ snapshot }) => snapshot)', '[]'],
+    ['postgresStorage()', 'written !== 1', 'false'],
+    ['withGrant()', 'issuanceDeliveryRefusal(key.organizationId)', 'false'],
+    ['withGrant()', 'saved.organizationId !== scope.organizationId', 'false'],
+    ['storedGrant', 'creditAmountMinor: z.literal(0n)', 'creditAmountMinor: z.bigint()'],
+    ['reconcile()', 'await reversal.reconcile(scope, cutoff)', 'input'],
+    ['reconcile()', "outcome.status === 'SIMULATED'", 'true'],
+  ])('rejects issuance recovery changes to %s at %s', (label, guard, replacement) => {
+    expectGuardMutation(issuanceFixture, label, guard, replacement);
+  });
 
   // Verified partial refunds get a tenant-scoped receipt without offsetting points.
   it.each([
