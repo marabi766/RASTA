@@ -938,6 +938,47 @@ describe('durable fixture renewal', () => {
     expect(simulate).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves no claim for a repriced bound renewal and recovers only the reconfirmed attempt across replicas', async () => {
+    const { actor, command, replicas, attempts, simulate, lookup } = await setup('lost');
+    const { assetId, renewalPolicyId, idempotencyKey, selection } = command;
+    const { ownershipBinding } = await asActor(actor, () =>
+      replicas[0].insurance.renewalReceiptContext(assetId, renewalPolicyId),
+    );
+    const current = { assetId, renewalPolicyId, ownershipBinding, selection, idempotencyKey };
+    const offer = fixtureOffers.sampleA;
+    const stale = {
+      ...current,
+      idempotencyKey: randomUUID(),
+      selection: {
+        ...selection,
+        offer: { ...offer, premiumMinor: (BigInt(offer.premiumMinor) - 1n).toString() },
+      },
+    };
+    await expect(asActor(actor, () => replicas[0].adapter.issue(stale))).rejects.toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+      details: [{ path: 'selection.offer', code: 'RENEWAL_REPRICED_BEFORE_CLAIM' }],
+    });
+    await expect(attempts()).resolves.toEqual([]);
+    expect(simulate).not.toHaveBeenCalled();
+    await expect(asActor(actor, () => replicas[1].adapter.issue(current))).resolves.toEqual(
+      unverified,
+    );
+    await expect(attempts()).resolves.toHaveLength(1);
+    await asActor(actor, async () => {
+      await expect(replicas[2].adapter.status(stale)).resolves.toEqual(unverified);
+      const receipt = await replicas[2].adapter.status(current);
+      expect(receipt).toMatchObject({
+        status: 'SIMULATED',
+        reference: expect.stringMatching(/^SIM-/),
+      });
+      await expect(replicas[0].adapter.status(current)).resolves.toEqual(receipt);
+    });
+    await expect(attempts()).resolves.toHaveLength(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
   it('reconciles only a uniquely reviewed persisted renewal across replicas', async () => {
     const { actor, org, command, replicas, attempts, simulate, lookup } = await setup();
     const { assetId, renewalPolicyId } = command;

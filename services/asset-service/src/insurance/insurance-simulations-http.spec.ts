@@ -1446,11 +1446,21 @@ describe('POST insurance-simulations', () => {
         quotes.sampleB.quote.mockRejectedValueOnce(new Error('private quote outage'));
         const unavailable = await submit().send(body).expect(422);
         expectNotDisclosed(unavailable.body, ['private quote outage', quotes.sampleB.adapterId]);
+        expect(unavailable.text).not.toContain('RENEWAL_REPRICED_BEFORE_CLAIM');
         quotes.sampleB.quote.mockImplementationOnce(async (terms) => ({
           window: terms,
           offer: { ...offers.sampleB, premiumMinor: '14000001' },
         }));
-        await submit().send(body).expect(422);
+        const repriced = await submit().send(body).expect(422);
+        expect(repriced.body).toMatchObject({
+          code: ERROR_CODES.BUSINESS_RULE_VIOLATION,
+          details: [{ path: 'selection.offer', code: 'RENEWAL_REPRICED_BEFORE_CLAIM' }],
+        });
+        expectNotDisclosed(repriced.body, [
+          '14000001',
+          offers.sampleB.premiumMinor,
+          quotes.sampleB.adapterId,
+        ]);
         expect(attempts.createMany).not.toHaveBeenCalled();
         expect(quotes.sampleB.simulate).not.toHaveBeenCalled();
         expect(quotes.sampleA.simulate).not.toHaveBeenCalled();
@@ -1683,6 +1693,25 @@ describe('POST insurance-simulations', () => {
       expect(attempts.updateMany).toHaveBeenCalledTimes(1);
     });
 
+    it('prefers a concurrently saved bound receipt to a pre-claim price change', async () => {
+      const body = await review();
+      const receipt = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
+      expect(receipt.status).toBe('SIMULATED');
+      // The exact attempt becomes visible between the initial read and the
+      // failed price check. A competing writer has already issued a receipt.
+      jest.mocked(attempts.findFirst).mockResolvedValueOnce(null);
+      const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValueOnce({
+        source: 'FIXTURE',
+        window: body.selection.window,
+        offers: { ...offers, sampleA: { ...offers.sampleA, deductibleMinor: '1' } },
+      });
+      await submit().send(body).expect(200, receipt);
+      expect(compare).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
     it('recovers a lost bound reply after withdrawal without accepting a stale confirmation', async () => {
       const body = await review();
       const status = { ...body, operation: 'RENEWAL_STATUS' };
@@ -1704,6 +1733,13 @@ describe('POST insurance-simulations', () => {
         offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB },
       });
       await submit().send(body).expect(422);
+      compare.mockResolvedValueOnce({
+        source: 'FIXTURE',
+        window: body.selection.window,
+        offers: { ...offers, sampleA: { ...offers.sampleA, premiumMinor: '1' } },
+      });
+      const replay = await submit().send(body).expect(422);
+      expect(replay.text).not.toContain('RENEWAL_REPRICED_BEFORE_CLAIM');
       compare.mockClear();
       await submit().set('test-role', 'DRIVER').send(status).expect(403);
       await submit().set('test-org', 'org-b').send(status).expect(404);
