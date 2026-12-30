@@ -3,6 +3,7 @@ import { parseProvinceProfile, provinceServices } from '@rasta/config';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
+import { DestinationBackup } from './ProvinceBackup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { inspectBackup, MAX_DUMP_BYTES, MAX_LIST_BYTES } from './province-backup';
 
@@ -324,7 +325,7 @@ it('ignores a late result after replacement or reset', async () => {
   expect(screen.queryByRole('button', { name: 'پاک کردن نتیجه' })).toBeNull();
 });
 
-describe('restore evidence for the active province', () => {
+describe('province recovery evidence', () => {
   const active = parseProvinceProfile({
     provinceId: profile.provinceId,
     modules: ['parts', 'procurement', 'rfq'],
@@ -640,6 +641,163 @@ describe('restore evidence for the active province', () => {
       expect(screen.queryByText(setVerified)).toBeNull();
       replace(dumpSetPicker, ...files);
       await screen.findByText(setVerified);
+    });
+
+    describe('staged destination dump verification', () => {
+      const listsPicker = 'انتخاب فهرست‌های پشتیبان و بازیابی مقصد';
+      const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
+      const unchecked = /فهرست‌های پشتیبان مقصد بررسی نشده‌اند/;
+      const unverified = /فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند/;
+      const confirmed =
+        /اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است/;
+
+      function chooseLists(manifest = setManifest): void {
+        replace(
+          listsPicker,
+          new File([inventory], 'never-render-targets.json'),
+          new File([manifest], 'never-render-dumps.json'),
+        );
+      }
+
+      function destination(digest = recovery.profileDigest): React.ReactElement {
+        return (
+          <DestinationBackup
+            source={digest}
+            services={[...provinceServices(active)]}
+            statusId="destination-review"
+          >
+            {null}
+          </DestinationBackup>
+        );
+      }
+
+      it('checks the complete unordered set, blocks a corrupt retry and forgets evidence on draft edits', async () => {
+        const { container } = open();
+        const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+        const store = jest.spyOn(Storage.prototype, 'setItem');
+        const toggle = (name: string): void => {
+          fireEvent.click(screen.getByRole('checkbox', { name }));
+        };
+        fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+        toggle('تجمیع تقاضاها');
+        toggle('استعلام محرمانهٔ قیمت');
+        const modules = [...active.modules].sort();
+        const evidence = JSON.stringify({
+          format: 'province-change-evidence-v1',
+          targetDigest: recovery.profileDigest,
+          modules,
+        });
+        replace('انتخاب فایل طرح', new File([evidence], 'never-render-plan.json'));
+        const target = 'انتخاب نمایهٔ مقصد طرح';
+        await screen.findByLabelText(target);
+        const staged = JSON.stringify({ provinceId: active.provinceId, modules });
+        replace(target, new File([staged], 'never-render-staged.json'));
+        const reverse = { name: 'دریافت فایل طرح بازگشت' };
+        const href = (await screen.findByRole('link', reverse)).getAttribute('href');
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        chooseLists();
+        const picker = await screen.findByLabelText(destinationPicker);
+        expect(picker).toHaveAttribute('multiple');
+        expect(picker).toHaveAccessibleDescription(/جایگزین آزمایش بازیابی نیست/);
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(unverified);
+        replace(destinationPicker, ...[...files].reverse());
+        expect(await screen.findByText(confirmed)).toBeVisible();
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(confirmed);
+        expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
+        expect(screen.queryByText(setVerified)).toBeNull();
+        expect(await axe(container)).toHaveNoViolations();
+
+        const last = files[files.length - 1];
+        replace(destinationPicker, ...files.slice(0, -1), new File([contents[0]], last.name));
+        expect(screen.queryByText(confirmed)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(await screen.findByText(changed)).toBeVisible();
+        expect(screen.queryByText(confirmed)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        replace(destinationPicker, ...files);
+        await screen.findByText(confirmed);
+        toggle('بیمه');
+        expect(screen.queryByLabelText(listsPicker)).toBeNull();
+        toggle('بیمه');
+        expect(screen.getByText(unchecked)).toBeVisible();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.queryByText(confirmed)).toBeNull();
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('drops a prior match immediately on an incomplete selection without reading any dumps', async () => {
+        render(destination());
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        await screen.findByText(confirmed);
+        const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+        replace(destinationPicker, ...files.slice(1));
+        expect(screen.queryByText(confirmed)).toBeNull();
+        await screen.findByText(/دقیقاً .* فایل پشتیبان را با هم انتخاب کنید/);
+        expect(read).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'پاک کردن بررسی پشتیبان مقصد' }));
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.getByLabelText(listsPicker)).toHaveFocus();
+      });
+
+      it('keeps the active handoff pending even for identical lists and resets on a new profile digest', async () => {
+        const { select } = open(active);
+        select(file(setManifest), file(inventory));
+        await screen.findByLabelText(reportPicker);
+        drillFiles().importReport({
+          recovery: { ...recovery, dumpManifestSha256: hash(setManifest) },
+        });
+        await screen.findByText(matched);
+        const pending = /یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید/;
+        expect(screen.getByText(pending)).toBeVisible();
+        const view = render(destination());
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        await screen.findByText(confirmed);
+        expect(screen.getByText(pending)).toBeVisible();
+        expect(screen.queryByText(setVerified)).toBeNull();
+        expect(view.container.innerHTML).not.toMatch(/never-render|rasta_|[a-f0-9]{64}/);
+        view.rerender(destination(hash('another staged profile')));
+        expect(screen.getByText(unchecked)).toBeVisible();
+        expect(screen.queryByText(confirmed)).toBeNull();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        chooseLists();
+        await screen.findByText(/با نمایهٔ مقصد مطابقت ندارد/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.getByText(matched)).toBeVisible();
+      });
+
+      it('discards a late hash when the reviewed destination manifest is replaced', async () => {
+        render(destination());
+        chooseLists();
+        const picker = await screen.findByLabelText(destinationPicker);
+        let finish!: (value: ArrayBuffer) => void;
+        const pending = new Promise<ArrayBuffer>((resolve) => {
+          finish = resolve;
+        });
+        const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+        replace(destinationPicker, ...files);
+        await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+        expect(picker).toBeDisabled();
+        expect(screen.getByText(/در حال بررسی فایل ۱ از/)).toBeVisible();
+        chooseLists(setManifest.replace(setEntries[0].sha256, hash('changed')));
+        await screen.findByText(unverified);
+        await act(async () =>
+          finish(Uint8Array.from(Buffer.from(setEntries[0].sha256, 'hex')).buffer),
+        );
+        expect(hashing).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(unverified)).toBeVisible();
+        replace(destinationPicker, ...files);
+        await screen.findByText(changed);
+        expect(screen.queryByText(confirmed)).toBeNull();
+      });
     });
   });
 
