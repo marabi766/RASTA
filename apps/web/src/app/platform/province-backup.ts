@@ -316,37 +316,60 @@ export async function verifyDumpSet(
   entries: readonly DumpEntry[],
   isCurrent: () => boolean,
   onProgress: (current: number) => void,
+  onChecked?: (index: number, file: File, kind: DumpCheck) => void,
 ): Promise<DumpSetCheck | null> {
   // The validated inventory has exactly one entry per expected service. Require
   // the bundle's original filenames and check every size before reading bytes.
   if (!entries.length || files.length !== entries.length) return { kind: 'count-mismatch' };
   const remaining = new Map(files.map((file) => [file.name, file]));
   if (remaining.size !== files.length) return { kind: 'duplicate' };
-  const plan: { file: File; entry: DumpEntry }[] = [];
+  const plan: { file: File; entry: DumpEntry; issue: ReturnType<typeof dumpSizeIssue> }[] = [];
   for (const entry of entries) {
     const name = `${entry.database}.dump`;
     const file = remaining.get(name);
     if (!file) return { kind: 'name-mismatch' };
     remaining.delete(name);
     const issue = dumpSizeIssue(file, entry);
-    if (issue) return { kind: issue, label: entry.label };
-    plan.push({ file, entry });
+    // Only the destination review needs to inspect the other rows after a
+    // failure. No replacement can fix an oversized manifest entry.
+    if (issue && (!onChecked || entry.bytes > MAX_DUMP_BYTES))
+      return { kind: issue, label: entry.label };
+    plan.push({ file, entry, issue });
   }
 
   // SubtleCrypto buffers a whole dump. Finish it before starting the next one.
-  for (const [index, { file, entry }] of plan.entries()) {
+  let failure: DumpSetCheck | undefined;
+  for (const [index, { file, entry, issue }] of plan.entries()) {
     if (!isCurrent()) return null;
     onProgress(index + 1);
-    const kind = await verifyDump(file, entry, isCurrent);
+    const kind = issue ?? (await verifyDump(file, entry, isCurrent));
     if (!isCurrent()) return null;
-    if (kind !== 'match') return { kind, label: entry.label };
+    onChecked?.(index, file, kind);
+    if (kind !== 'match') {
+      failure ??= { kind, label: entry.label };
+      if (!onChecked) return failure;
+    }
   }
-  return { kind: 'match' };
+  return failure ?? { kind: 'match' };
 }
 
 const REVERSE_REVIEW = 'rasta-province-reverse-review-v1';
+type FailedDump = {
+  index: number;
+  issue: Exclude<DumpCheck, 'match'> | 'choose-one' | 'name-mismatch';
+};
+export type DestinationRepair = {
+  kind: 'repair';
+  entries: readonly DumpEntry[];
+  verified: readonly File[];
+  failed: FailedDump;
+  remaining: readonly FailedDump[];
+};
 export type DestinationCheck =
-  DumpSetCheck | { kind: 'unbound' } | { kind: 'linked'; planDigest: string; reference: string };
+  | DumpSetCheck
+  | DestinationRepair
+  | { kind: 'unbound' }
+  | { kind: 'linked'; planDigest: string; reference: string };
 
 // Keep the planner's JSON byte-for-byte importable. Only a complete, current
 // byte check may produce a separate local comparison reference for that plan.
@@ -356,9 +379,37 @@ export async function verifyDestinationSet(
   plan: { source: string; contents: string } | null,
   isCurrent: () => boolean,
   onProgress: (current: number) => void,
+  repair?: DestinationRepair,
 ): Promise<DestinationCheck | null> {
-  const result = await verifyDumpSet(files, entries, isCurrent, onProgress);
+  if (repair) {
+    // Each inspection creates fresh entries, even for reselected identical lists.
+    if (repair.entries !== entries) return { kind: 'unbound' };
+    const { index } = repair.failed;
+    const entry = entries[index];
+    if (files.length !== 1) return { ...repair, failed: { index, issue: 'choose-one' } };
+    const [file] = files;
+    if (file.name !== `${entry.database}.dump`)
+      return { ...repair, failed: { index, issue: 'name-mismatch' } };
+    const [failed, ...remaining] = repair.remaining;
+    if (failed) {
+      const issue = await verifyDump(file, entry, isCurrent);
+      if (!isCurrent()) return null;
+      if (issue !== 'match') return { ...repair, failed: { index, issue } };
+      return { kind: 'repair', entries, verified: [...repair.verified, file], failed, remaining };
+    }
+    // Retained handles save picking files again. They confer no trust on the
+    // final set, which must pass the same checks as a fresh selection.
+    files = [...repair.verified, file];
+  }
+  const verified: File[] = [];
+  const failures: FailedDump[] = [];
+  const result = await verifyDumpSet(files, entries, isCurrent, onProgress, (index, file, kind) => {
+    if (kind === 'match') verified.push(file);
+    else failures.push({ index, issue: kind });
+  });
   if (!isCurrent()) return null;
+  const [failed, ...remaining] = failures;
+  if (failed) return { kind: 'repair', entries, verified, failed, remaining };
   if (result?.kind !== 'match' || !plan) return result;
   try {
     const parsed: unknown = JSON.parse(plan.contents);
