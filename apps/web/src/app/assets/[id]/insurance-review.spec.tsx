@@ -35,6 +35,7 @@ import {
   submitPolicyVerifications,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedRenewalRecovery,
 } from './insurance-actions';
 import {
   MAX_VERIFICATION_SELECTIONS,
@@ -50,6 +51,7 @@ jest.mock('./insurance-actions', () => ({
   submitPolicyVerifications: jest.fn(),
   submitReceiptPolicies: jest.fn(),
   submitRenewalRecovery: jest.fn(),
+  submitReviewedRenewalRecovery: jest.fn(),
 }));
 jest.mock('@/server/asset-records', () => {
   const actual = jest.requireActual<typeof AssetRecordsModule>('@/server/asset-records');
@@ -303,6 +305,7 @@ beforeEach(() => {
   readPolicies.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
+  jest.mocked(submitReviewedRenewalRecovery).mockReset();
   sessionStorage.clear();
 });
 
@@ -1192,6 +1195,134 @@ describe('renewal after losing the tab receipt', () => {
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
   const recovery = jest.mocked(submitRenewalRecovery);
+  describe('lookup by the reviewed renewal', () => {
+    const specific = { name: /پیگیری تمدید با همین شرایط/ };
+    const recoverReview = jest.mocked(submitReviewedRenewalRecovery);
+
+    function openReviewed(): ReturnType<typeof render> {
+      action.mockResolvedValueOnce(freshSecond);
+      const page = render(
+        <InsuranceReview
+          {...renewalProps}
+          review={renewal}
+          source={preview.current}
+          renewalHref={renewalHref}
+        />,
+      );
+      expect(screen.queryByRole('button', specific)).toBeNull();
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      return page;
+    }
+
+    it('lets the user narrow an inconclusive automatic lookup without submitting a renewal', async () => {
+      recovery.mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+      action.mockResolvedValueOnce(freshSecond);
+      recoverReview.mockResolvedValueOnce({ ...receipt, offer: freshSecond.offer });
+      render(<InsuranceReview {...renewalProps} review={renewal} />);
+      fireEvent.click(screen.getByRole('button', lookup));
+      expect(await screen.findByText(/پیشنهاد قبلی را با همان مبالغ و دوره/)).toBeVisible();
+      expect(recoverReview).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      fireEvent.click(await screen.findByRole('button', specific));
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(recoverReview).toHaveBeenCalledTimes(1);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(sessionStorage).toHaveLength(0);
+    });
+
+    it('checks just the encrypted review and opens its policy evidence without confirming', async () => {
+      recoverReview
+        .mockResolvedValueOnce({ ...receipt, offer: freshSecond.offer })
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+      const page = openReviewed();
+      const check = await screen.findByRole('button', specific);
+      expect(recoverReview).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', confirm)).toBeEnabled();
+      expect(page.container.innerHTML).not.toContain(freshSecond.recoveryReference);
+      fireEvent.click(check);
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      const [asset, prior, reference, form] = recoverReview.mock.calls[0]!;
+      expect([asset, prior, reference, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        freshSecond.recoveryReference,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+      expectReceiptRecord(policyId);
+      readPolicies.mockResolvedValueOnce(foundPolicies);
+      fireEvent.click(screen.getByRole('button', policyLookup));
+      expect(await screen.findByText(foundPolicy.policyNumber, { exact: false })).toBeVisible();
+      expect(readPolicies).toHaveBeenCalledWith(
+        review.assetId,
+        policyId,
+        receipt.policyLookup,
+        expect.any(FormData),
+      );
+      fireEvent.click(screen.getByRole('button', specific));
+      expect(await screen.findByText(/درخواست یکتایی با این شرایط پیدا نشد/)).toBeVisible();
+      expectNoReceipt(policyId);
+      expect(screen.queryByText(foundPolicy.policyNumber, { exact: false })).toBeNull();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(recovery).not.toHaveBeenCalled();
+      expect(submitNewSaleRecovery).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    });
+
+    it.each([
+      ['EXPIRED', /مهلت پیگیری با این بررسی/],
+      ['DENIED', /اجازهٔ پیگیری این درخواست تمدید/],
+      ['TERMS_CHANGED', /شرایط یا مبالغ بیمه‌نامه تغییر/],
+      ['UNAVAILABLE', /پیگیری فعلاً ممکن نیست/],
+    ] as const)(
+      'explains %s without showing money or falling back to another attempt',
+      async (kind, message) => {
+        recoverReview.mockResolvedValueOnce({ kind });
+        openReviewed();
+        fireEvent.click(await screen.findByRole('button', specific));
+        expect(await screen.findByText(message)).toBeVisible();
+        expectNoReceipt(policyId);
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expect(screen.queryByRole('button', lookup)).toBeNull();
+        expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+        expect(screen.queryByRole('button', specific)).toBeNull();
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(recovery).not.toHaveBeenCalled();
+        expect(readPolicies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('drops a delayed match after switching authenticated scope', async () => {
+      let finish!: (value: typeof receipt) => void;
+      recoverReview.mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            finish = done;
+          }),
+      );
+      const page = openReviewed();
+      fireEvent.click(await screen.findByRole('button', specific));
+      expect(screen.getByRole('button', specific)).toBeDisabled();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      page.rerender(
+        <InsuranceReview {...renewalProps} review={{ ...renewal, recoveryKey: 'other-scope' }} />,
+      );
+      await act(async () => finish(receipt));
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', specific)).toBeNull();
+      expect(screen.queryByRole('button', policyLookup)).toBeNull();
+      expect(screen.getByRole('button', lookup)).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(recovery).not.toHaveBeenCalled();
+    });
+  });
+
   it('rechecks the original policy after lost receipt recovery without replaying the sale', async () => {
     recovery.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
     verifyPolicy

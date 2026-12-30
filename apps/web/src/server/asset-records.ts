@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { EncryptJWT, jwtDecrypt } from 'jose';
+import { EncryptJWT, errors as joseErrors, jwtDecrypt } from 'jose';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import {
@@ -2072,7 +2072,30 @@ export async function reviewInsuranceQuote(
 }
 
 export type InsuranceRecoveryResult =
-  VerifiedReceipt | { kind: 'UNVERIFIED' } | { kind: 'UNAVAILABLE' };
+  | VerifiedReceipt
+  | { kind: 'UNVERIFIED' }
+  | { kind: 'EXPIRED' }
+  | { kind: 'TERMS_CHANGED' }
+  | { kind: 'DENIED' }
+  | { kind: 'UNAVAILABLE' };
+
+async function openInsuranceReference(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  reference: string,
+): Promise<z.infer<typeof recoverySelection>> {
+  const { payload } = await jwtDecrypt(
+    reference,
+    insuranceDigest('status', session, assetId, renewalPolicyId),
+    {
+      keyManagementAlgorithms: [RECOVERY_HEADER.alg],
+      contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
+      requiredClaims: ['exp'],
+    },
+  );
+  return recoverySelection.parse(payload);
+}
 
 export async function recoverInsuranceRenewal(
   session: WebSession,
@@ -2085,6 +2108,21 @@ export async function recoverInsuranceRenewal(
   });
 }
 
+export async function recoverReviewedInsuranceRenewal(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string,
+  reference: unknown,
+): Promise<InsuranceRecoveryResult> {
+  return (
+    (await recoverInsuranceReceipt(session, assetId, {
+      operation: 'RENEWAL_REVIEW_RECOVERY',
+      renewalPolicyId,
+      reference,
+    })) ?? { kind: 'DENIED' }
+  );
+}
+
 export async function recoverInsuranceNewSale(
   session: WebSession,
   assetId: string,
@@ -2093,17 +2131,18 @@ export async function recoverInsuranceNewSale(
   return recoverInsuranceReceipt(session, assetId, { operation: 'NEW_SALE_RECOVERY', recoveryKey });
 }
 
-// The session slot pins the open sale form to its original scope. Neither it
-// nor browser-held terms go to the gateway. A fresh request ID binds the reply.
+// The session slot pins an open sale form to its original scope. Only authenticated
+// review terms may narrow a renewal lookup. A fresh request ID binds the reply.
 async function recoverInsuranceReceipt(
   session: WebSession,
   assetId: string,
   target:
     | { operation: 'RENEWAL_RECOVERY'; renewalPolicyId: string }
+    | { operation: 'RENEWAL_REVIEW_RECOVERY'; renewalPolicyId: string; reference: unknown }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
-  const renewal = target.operation === 'RENEWAL_RECOVERY';
+  const renewal = target.operation !== 'NEW_SALE_RECOVERY';
   if (
     !organizationId ||
     !canReviewInsurance(session, assetId) ||
@@ -2114,17 +2153,58 @@ async function recoverInsuranceReceipt(
   )
     return undefined;
   const renewalPolicyId = renewal ? target.renewalPolicyId : null;
+  let review: z.infer<typeof recoverySelection> | undefined;
+  if (target.operation === 'RENEWAL_REVIEW_RECOVERY') {
+    const { reference } = target;
+    if (typeof reference !== 'string' || !reference || reference.length > RECOVERY_MAX_LENGTH)
+      return { kind: 'UNVERIFIED' };
+    try {
+      review = await openInsuranceReference(session, assetId, renewalPolicyId, reference);
+    } catch (error) {
+      return { kind: error instanceof joseErrors.JWTExpired ? 'EXPIRED' : 'UNVERIFIED' };
+    }
+    if (
+      review.assetId !== assetId ||
+      review.renewalPolicyId !== renewalPolicyId ||
+      !review.source ||
+      !review.renewalTerms ||
+      review.newSaleTerms
+    )
+      return { kind: 'UNVERIFIED' };
+  }
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
+  if (review && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
+  const terms = review?.renewalTerms;
+  if (review && terms && !matchesReview(session, review, terms, fresh.renewal))
+    return { kind: 'TERMS_CHANGED' };
   const submissionId = randomUUID();
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
-    body: { operation: target.operation, ...(renewal && { renewalPolicyId }), receipt: 'BOUND_V1' },
+    body: {
+      operation: target.operation,
+      ...(renewal && { renewalPolicyId }),
+      receipt: 'BOUND_V1',
+      ...(review &&
+        terms && {
+          review: {
+            ownershipBinding: terms.ownershipBinding,
+            selection: {
+              kind: 'REVIEWED',
+              sample: review.sample,
+              window: terms.window,
+              offer: terms.offer,
+            },
+          },
+        }),
+    },
     submissionId,
     unresolvedOn422: true,
     schema: recoveredReceipt,
     mapping: { paths: {} },
   });
+  if (review && (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND'))
+    return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
   // Only bound sales carry adapter evidence. Verify it in the receipt tuple
@@ -2132,12 +2212,27 @@ async function recoverInsuranceReceipt(
   const { saleAdapterProof } = result.data;
   if (renewal && saleAdapterProof !== undefined) return { kind: 'UNAVAILABLE' };
   const { sample, window, offer } = result.data.selection;
+  if (
+    review &&
+    (sample !== review.sample ||
+      !matchesReview(
+        session,
+        review,
+        { window, offer, ownershipBinding: result.data.ownershipBinding },
+        fresh.renewal,
+      ))
+  )
+    return { kind: 'UNVERIFIED' };
   if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
     return { kind: 'UNAVAILABLE' };
   const expected = createHmac('sha256', session.accessToken)
     .update(
       JSON.stringify([
-        renewal ? 'rasta:insurance-renewal-recovery:v1' : 'rasta:insurance-new-sale-recovery:v1',
+        review
+          ? 'rasta:insurance-renewal-review-recovery:v1'
+          : renewal
+            ? 'rasta:insurance-renewal-recovery:v1'
+            : 'rasta:insurance-new-sale-recovery:v1',
         organizationId,
         session.subject,
         assetId,
@@ -2179,16 +2274,7 @@ export async function confirmInsuranceSimulation(
   let restored: RestoredTerms | undefined;
   if (operation === status && reference && reference.length <= RECOVERY_MAX_LENGTH) {
     try {
-      const { payload } = await jwtDecrypt(
-        reference,
-        insuranceDigest('status', session, assetId, renewalPolicyId),
-        {
-          keyManagementAlgorithms: [RECOVERY_HEADER.alg],
-          contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
-          requiredClaims: ['exp'],
-        },
-      );
-      const recovery = recoverySelection.parse(payload);
+      const recovery = await openInsuranceReference(session, assetId, renewalPolicyId, reference);
       if (
         signed &&
         (recovery.submissionId !== signed.submissionId ||

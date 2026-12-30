@@ -99,6 +99,7 @@ export const portal = jest.requireActual<{
   >;
   recoverInsuranceNewSale: PortalAction<[string]>;
   recoverInsuranceRenewal: PortalAction<[string]>;
+  recoverReviewedInsuranceRenewal: PortalAction<[string, string]>;
 }>(join(web, 'server/asset-records'));
 
 export const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(

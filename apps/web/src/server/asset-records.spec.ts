@@ -28,6 +28,7 @@ import {
   recordInsurancePolicy,
   recoverInsuranceNewSale,
   recoverInsuranceRenewal,
+  recoverReviewedInsuranceRenewal,
   recordPolicyFormValues,
   sealClaimBaseline,
   validityWindowOf,
@@ -57,6 +58,7 @@ import {
   submitPolicyVerifications,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedRenewalRecovery,
   type InsuranceReviewState,
 } from '@/app/assets/[id]/insurance-actions';
 import { pageContext, pageParamsWithContext } from './page-context';
@@ -2715,25 +2717,30 @@ describe('reading', () => {
             headers: Headers,
             actor = manager.subject,
             saleAdapterProof?: string,
+            reviewed?: typeof recovered,
           ): string {
+            const evidence = reviewed ?? recovered;
+            const { sample, window, offer } = evidence.selection;
             return createHmac('sha256', manager.accessToken)
               .update(
                 JSON.stringify([
-                  'rasta:insurance-renewal-recovery:v1',
+                  reviewed
+                    ? 'rasta:insurance-renewal-review-recovery:v1'
+                    : 'rasta:insurance-renewal-recovery:v1',
                   manager.organizationId,
                   actor,
                   ASSET,
                   renewal.id,
                   headers.get('Idempotency-Key'),
-                  receipt.reference,
-                  binding,
-                  'sampleB',
-                  renewing.window.coverage,
-                  renewing.window.validFrom,
-                  renewing.window.validTo,
-                  selected.currency,
-                  selected.premiumMinor,
-                  selected.deductibleMinor,
+                  evidence.reference,
+                  evidence.ownershipBinding,
+                  sample,
+                  window.coverage,
+                  window.validFrom,
+                  window.validTo,
+                  offer.currency,
+                  offer.premiumMinor,
+                  offer.deductibleMinor,
                   ...(saleAdapterProof ? [saleAdapterProof] : []),
                 ]),
               )
@@ -2753,6 +2760,174 @@ describe('reading', () => {
             selection,
           };
           const read = () => recoverInsuranceRenewal(manager, ASSET, renewal.id);
+
+          describe('recovery by the reviewed terms', () => {
+            const lookup = (reference: unknown, session: WebSession = manager) =>
+              recoverReviewedInsuranceRenewal(session, ASSET, renewal.id, reference);
+
+            it('sends only the scoped review under a fresh lookup key and requires CSRF', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              const form = new FormData();
+              const request = () =>
+                submitReviewedRenewalRecovery(ASSET, renewal.id, recoveryReference, form);
+              const calls: string[] = [];
+              const keys = new Set<string>();
+              await withFetch(
+                async (url, init) => {
+                  calls.push(String(url));
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  const headers = new Headers(init?.headers);
+                  const key = headers.get('Idempotency-Key');
+                  if (!key) throw new Error('Missing receipt request id');
+                  keys.add(key);
+                  expect(init?.method).toBe('POST');
+                  expect(init?.cache).toBe('no-store');
+                  expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+                  expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+                  expect(JSON.parse(String(init?.body))).toEqual({
+                    operation: 'RENEWAL_REVIEW_RECOVERY',
+                    renewalPolicyId: renewal.id,
+                    receipt: 'BOUND_V1',
+                    review: { ownershipBinding: binding, selection },
+                  });
+                  return answering({
+                    ...recovered,
+                    receiptProof: proof(headers, manager.subject, undefined, recovered),
+                  }).impl(url, init);
+                },
+                async () => {
+                  jest.mocked(currentSession).mockResolvedValueOnce(null);
+                  expect(await request()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+                  expect(await request()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                  form.set(CSRF_FIELD, 'wrong');
+                  expect(await request()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                  form.set(CSRF_FIELD, manager.csrfToken);
+                  form.append(CSRF_FIELD, manager.csrfToken);
+                  expect(await request()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                  form.set(CSRF_FIELD, manager.csrfToken);
+                  form.set(SUBMISSION_FIELD, 'forged');
+                  expect(await request()).toEqual({ kind: 'UNAVAILABLE' });
+                  expect(calls).toEqual([]);
+                  form.delete(SUBMISSION_FIELD);
+                  const expected = {
+                    kind: 'SIMULATED',
+                    policyLookup: expect.any(String),
+                    sample: selection.sample,
+                    window: selection.window,
+                    offer: selected,
+                  };
+                  expect(await request()).toEqual(expected);
+                  expect(await request()).toEqual(expected);
+                },
+              );
+              expect(keys.size).toBe(2);
+              const pair = [endpoint + '/insurance-policies', endpoint + '/insurance-simulations'];
+              expect(calls).toEqual([...pair, ...pair]);
+            });
+
+            it('rejects altered, foreign, expired and non-renewal references before any read', async () => {
+              const form = await renewalConfirmation();
+              const reference = form.recoveryReference;
+              const sale = await confirmationForm();
+              const denied = answering([]);
+              await withFetch(denied.impl, async () => {
+                for (const invalid of [
+                  null,
+                  '',
+                  reference + 'A',
+                  reference.slice(1),
+                  form.get(SUBMISSION_FIELD),
+                  sale.recoveryReference,
+                ]) {
+                  expect(await lookup(invalid)).toEqual({ kind: 'UNVERIFIED' });
+                }
+                expect(await lookup(reference, SESSION)).toEqual({ kind: 'DENIED' });
+                expect(await lookup(reference, { ...manager, csrfToken: 'rotated' })).toEqual({
+                  kind: 'UNVERIFIED',
+                });
+                expect(await lookup(reference, { ...manager, subject: 'USR_2' })).toEqual({
+                  kind: 'UNVERIFIED',
+                });
+                expect(
+                  await recoverReviewedInsuranceRenewal(manager, ASSET, otherPolicy, reference),
+                ).toEqual({ kind: 'UNVERIFIED' });
+                jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+                expect(await lookup(reference)).toEqual({ kind: 'EXPIRED' });
+              });
+              expect(denied.urls).toEqual([]);
+            });
+
+            it('rechecks the original policy, including its identity and money, before lookup', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              for (const [policies, kind] of [
+                [[{ ...renewal, premiumMinor: '1' }], 'TERMS_CHANGED'],
+                [[{ ...renewal, policyNumber: 'different' }], 'TERMS_CHANGED'],
+                [[renewal, renewal], 'UNAVAILABLE'],
+                [[{ ...renewal, id: otherPolicy }], 'UNAVAILABLE'],
+              ] as const) {
+                const gateway = answering(policies);
+                expect(await withFetch(gateway.impl, () => lookup(recoveryReference))).toEqual({
+                  kind,
+                });
+                expect(gateway.urls).toEqual([endpoint + '/insurance-policies']);
+              }
+            });
+
+            it('rejects even a valid proof for different terms, a generic proof or a denied read', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              const run = (reply: (headers: Headers) => ReturnType<typeof answering>) =>
+                withFetch(
+                  async (url, init) => {
+                    if (String(url) === endpoint + '/insurance-policies')
+                      return answering([renewal]).impl(url, init);
+                    return reply(new Headers(init?.headers)).impl(url, init);
+                  },
+                  () => lookup(recoveryReference),
+                );
+              for (const altered of [
+                { ...recovered, ownershipBinding: 'B'.repeat(43) },
+                { ...recovered, selection: { ...selection, sample: 'sampleA' } },
+                {
+                  ...recovered,
+                  selection: {
+                    ...selection,
+                    offer: { ...selected, premiumMinor: fresh.premiumMinor },
+                  },
+                },
+                {
+                  ...recovered,
+                  selection: {
+                    ...selection,
+                    window: {
+                      ...selection.window,
+                      validFrom: '2027-01-13T00:00:00Z',
+                      validTo: '2028-01-13T00:00:00Z',
+                    },
+                  },
+                },
+              ]) {
+                expect(
+                  await run((headers) =>
+                    answering({
+                      ...altered,
+                      receiptProof: proof(headers, manager.subject, undefined, altered),
+                    }),
+                  ),
+                ).toEqual({ kind: 'UNVERIFIED' });
+              }
+              expect(
+                await run((headers) => answering({ ...recovered, receiptProof: proof(headers) })),
+              ).toEqual({ kind: 'UNAVAILABLE' });
+              expect(await run(() => answering({ status: 'UNVERIFIED' }))).toEqual({
+                kind: 'UNVERIFIED',
+              });
+              expect(
+                await run(() => answering({ code: 'NOT_FOUND', message: 'Asset not found' }, 404)),
+              ).toEqual({ kind: 'DENIED' });
+              expect(await run(() => answering({}, 503))).toEqual({ kind: 'UNAVAILABLE' });
+            });
+          });
 
           it('requires a current session and a single CSRF field with no submission data', async () => {
             const gateway = answering([]);

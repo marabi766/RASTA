@@ -594,6 +594,14 @@ describe('POST insurance-simulations', () => {
       } as const;
     }
 
+    function recoverReview({ ownershipBinding, selection }: Awaited<ReturnType<typeof review>>) {
+      return {
+        ...recovery,
+        operation: 'RENEWAL_REVIEW_RECOVERY',
+        review: { ownershipBinding, selection },
+      };
+    }
+
     async function loseReceipt() {
       const shared = new InMemoryFixtureAcknowledgements();
       const renewal = new FixtureNewSaleProvider(shared, 'LOSE_REPLY_AFTER_ACCEPTANCE');
@@ -742,6 +750,8 @@ describe('POST insurance-simulations', () => {
         .send(changed)
         .expect(200, second.body);
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      // The scoped quote-only sibling has no protected price to authenticate.
+      await recover().send(recoverReview(original)).expect(200, { status: 'UNVERIFIED' });
       expect(simulate).toHaveBeenCalledTimes(2);
       expect(lookup).not.toHaveBeenCalled();
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
@@ -873,6 +883,85 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
     });
 
+    it('requires an exact scoped review before reconciling just the matching lost reply', async () => {
+      const body = await loseReceipt();
+      const target = recoverReview(body);
+      const { selection, ownershipBinding } = target.review;
+      const { offer, window } = selection;
+      const unknown = { status: 'UNVERIFIED' };
+      await post().send(target).expect(401);
+      await recover().set('test-role', 'DRIVER').send(target).expect(403);
+      await recover().set('test-org', 'org-b').send(target).expect(404);
+      await recover()
+        .send({ ...target, renewalPolicyId: 'INS_01J0000000000000000000000B' })
+        .expect(404);
+      await recover().query({ operation: 'RENEWAL_SIMULATION' }).send(target).expect(400);
+      for (const invalid of [
+        { ...target, review: undefined },
+        { ...target, receipt: undefined },
+        { ...target, organizationId: 'org-b' },
+        { ...target, review: { selection } },
+        { ...target, review: { ownershipBinding } },
+        { ...target, review: { ...target.review, ownershipGeneration: 1 } },
+        {
+          ...target,
+          review: { ownershipBinding, selection: { ...selection, coverageOverlap: true } },
+        },
+        {
+          ...target,
+          review: {
+            ownershipBinding,
+            selection: {
+              ...selection,
+              window: { ...window, validFrom: '2026-01-01T00:01:00.000Z' },
+            },
+          },
+        },
+      ])
+        await recover().send(invalid).expect(400);
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      await recover().set('test-user', 'another').send(target).expect(200, unknown);
+      findFirst.mockResolvedValueOnce(returned);
+      await recover().send(target).expect(200, unknown);
+      await recover()
+        .send({ ...target, review: { ownershipBinding: 'x'.repeat(43), selection } })
+        .expect(200, unknown);
+      for (const altered of [
+        { ...selection, sample: 'sampleB' },
+        { ...selection, offer: { ...offer, premiumMinor: '9999999999' } },
+        { ...selection, offer: { ...offer, deductibleMinor: '12345' } },
+      ])
+        await recover()
+          .send({ ...target, review: { ownershipBinding, selection: altered } })
+          .expect(200, unknown);
+      expect(lookup).not.toHaveBeenCalled();
+      const other = await review('sampleB');
+      await submit().set('Idempotency-Key', 'another-review').send(other).expect(200);
+      await recover().send(recovery).expect(200, unknown);
+      const nonce = randomUUID();
+      const result = await recover(nonce).send(target).expect(200);
+      const receipt = simulationResponseSchema.parse(result.body);
+      if (receipt.status !== 'RECOVERED') throw new Error('Missing reviewed receipt');
+      expect(receipt).toMatchObject(target.review);
+      await recover(nonce).send(target).expect(200, receipt);
+      await recover().send(recovery).expect(200, unknown);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledWith(simulate.mock.calls[0]![0]);
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: target.operation, status: 'RECOVERED' }),
+      );
+      expectNotDisclosed(audit.mock.calls, [
+        token,
+        nonce,
+        receipt.reference,
+        receipt.receiptProof,
+        ownershipBinding,
+        offer.premiumMinor,
+      ]);
+    });
+
     it('never chooses between matches on different pages or dispatches when none exists', async () => {
       const body = await review();
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
@@ -882,6 +971,7 @@ describe('POST insurance-simulations', () => {
       await submit().set('Idempotency-Key', 'another-simulation-key').send(body).expect(200);
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      await recover().send(recoverReview(body)).expect(200, { status: 'UNVERIFIED' });
       expect(lookup).not.toHaveBeenCalled();
       expect(simulate).toHaveBeenCalledTimes(2);
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
