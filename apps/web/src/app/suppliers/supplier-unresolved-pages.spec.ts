@@ -26,6 +26,8 @@ Object.assign(process.env, {
 const SUPPLIER_ORG = 'ORG-SUP';
 const SUPPLIER_ID = 'SUP_01J00000000000000000000000';
 const mockSession = { current: null as unknown };
+const mockCredentialRead = jest.fn();
+let mockOwner: string | undefined;
 const mockDetail = {
   id: SUPPLIER_ID,
   organizationId: SUPPLIER_ORG,
@@ -38,6 +40,9 @@ const mockDetail = {
   suspensions: [],
 };
 
+jest.mock('@/server/supplier-credential-options', () => ({
+  fetchSupplierCredentialOptions: (id: string) => mockCredentialRead(id),
+}));
 jest.mock('@/server/current-session', () => ({
   currentSession: async () => mockSession.current,
   missingSessionReason: async () => 'NO_SESSION',
@@ -56,7 +61,7 @@ jest.mock('@/server/suppliers', () => ({
   // Keep the record readable even when the pending-write test changes organizations.
   fetchSupplier: async ({ organizationId }: { organizationId: string }) => ({
     kind: 'OK',
-    data: { ...mockDetail, organizationId },
+    data: { ...mockDetail, organizationId: mockOwner ?? organizationId },
     correlationId: 'c',
   }),
   fetchOwnPerformance: async () => undefined,
@@ -164,6 +169,95 @@ beforeEach(() => {
   mockSession.current = SESSION;
 });
 afterEach(() => useUnresolvedStore(undefined));
+
+describe('owner requests for qualification documents', () => {
+  const request = { pickEvidence: '1' };
+  const options = {
+    kind: 'OK',
+    data: {
+      items: [
+        { documentId: 'DOC_PRIVATE', filename: 'گواهی.pdf', createdAt: '2026-08-03T08:00:00Z' },
+      ],
+      truncated: false,
+    },
+  };
+  beforeEach(() => {
+    mockCredentialRead.mockReset().mockResolvedValue(options);
+  });
+  afterEach(() => {
+    mockOwner = undefined;
+    mockDetail.status = 'ACTIVE';
+    mockDetail.id = SUPPLIER_ID;
+  });
+
+  it('only reads on explicit, context-bound detail requests, including a refresh', async () => {
+    const [form] = props(await detailTree(), SubmitQualificationForm);
+    const picker = form?.picker as { href: string; result: unknown };
+    expect(picker.result).toBeNull();
+    const url = new URL(picker.href, 'http://localhost');
+    expect(url.pathname).toBe(`/suppliers/${SUPPLIER_ID}`);
+    const query = Object.fromEntries(url.searchParams);
+    expect(query).toEqual(boundQuery(SESSION, request));
+    await listTree(request);
+    await detailTree({ pickEvidence: '0' });
+    await DetailPage({
+      params: Promise.resolve({ id: SUPPLIER_ID }),
+      searchParams: Promise.resolve(request),
+    });
+    expect(mockCredentialRead).not.toHaveBeenCalled();
+
+    for (const result of [options, { kind: 'FORBIDDEN' }]) {
+      mockCredentialRead.mockResolvedValueOnce(result);
+      const tree = await DetailPage({
+        params: Promise.resolve({ id: SUPPLIER_ID }),
+        searchParams: Promise.resolve(query),
+      });
+      expect(props(tree, SubmitQualificationForm)).toEqual([
+        expect.objectContaining({
+          picker: expect.objectContaining({ supplierId: SUPPLIER_ID, result }),
+        }),
+      ]);
+    }
+    expect(mockCredentialRead.mock.calls).toEqual([[SUPPLIER_ID], [SUPPLIER_ID]]);
+  });
+
+  it('does not read for a reviewer or a stale organization, another supplier, or another owner', async () => {
+    const query = boundQuery(SESSION, request);
+    mockSession.current = {
+      ...SESSION,
+      accessToken: actingAccessToken(SUPPLIER_ORG, ['UNION_ADMIN']),
+    };
+    expect(props(await detailTree(request), SubmitQualificationForm)).toHaveLength(0);
+    mockSession.current = {
+      ...SESSION,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['SUPPLIER']),
+    };
+    const stale = await DetailPage({
+      params: Promise.resolve({ id: SUPPLIER_ID }),
+      searchParams: Promise.resolve(query),
+    });
+    expect(props(stale, SubmitQualificationForm)).toHaveLength(0);
+    mockSession.current = SESSION;
+    mockOwner = 'ORG-B';
+    expect(props(await detailTree(request), SubmitQualificationForm)).toHaveLength(0);
+    mockOwner = undefined;
+    mockDetail.id = 'SUP_OTHER';
+    expect(props(await detailTree(request), SubmitQualificationForm)).toHaveLength(0);
+    expect(mockCredentialRead).not.toHaveBeenCalled();
+  });
+
+  it('skips suspended records and held forms even with a valid request', async () => {
+    mockDetail.status = 'SUSPENDED';
+    await detailTree(request);
+    mockDetail.status = 'ACTIVE';
+    await lose(supplierWriteScope(SUPPLIER_ID), 'sub_waiting');
+    expect(props(await detailTree(request), SubmitQualificationForm)).toEqual([
+      expect.objectContaining({ held: true }),
+    ]);
+    expect(mockCredentialRead).not.toHaveBeenCalled();
+  });
+});
 
 describe('the shared navigation', () => {
   it('is the sidebar of both screens, on /suppliers (spelling checked in supplier-persian.spec.tsx)', async () => {

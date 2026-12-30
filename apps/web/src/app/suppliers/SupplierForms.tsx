@@ -5,8 +5,10 @@ import {
   startTransition,
   useActionState,
   useContext,
+  useEffect,
   useRef,
   useState,
+  useTransition,
   type ReactNode,
 } from 'react';
 
@@ -25,9 +27,6 @@ import {
   HELD_IN_PROGRESS_MESSAGE,
   INITIAL_EVIDENCE_ROWS,
   MAX_DISPLAY_NAME_LENGTH,
-  MAX_DOCUMENT_ID_LENGTH,
-  MAX_EVIDENCE_ITEMS,
-  MAX_EVIDENCE_LABEL_LENGTH,
   MAX_NOTE_LENGTH,
   MAX_REASON_LENGTH,
   MAX_STATEMENT_LENGTH,
@@ -63,6 +62,7 @@ import {
   type SupplierCapability,
 } from '@/lib/supplier-fields';
 
+import { CredentialName, EvidenceFields, type CredentialPicker } from './CredentialPicker';
 import {
   submitApproveQualification,
   submitQualificationRequest,
@@ -445,6 +445,7 @@ interface QualificationProps extends SupplierBoundIdentity {
   /** The capabilities the page found open: none awaiting a decision, none approved. */
   readonly capabilities: readonly SupplierCapability[];
   readonly corrections?: readonly QualificationCorrection[];
+  readonly picker?: CredentialPicker;
   readonly children?: ReactNode;
 }
 
@@ -492,31 +493,86 @@ function qualificationDraft(form: FormData, rows: number): SubmitFormValues {
   };
 }
 
+interface DraftTransfer {
+  readonly audience: string;
+  readonly draft: SubmitFormValues;
+}
+
 export function SubmitQualificationForm(props: QualificationProps): ReactNode {
-  // Retire reviewed content when the page changes the supplier, authority or offer.
-  const scope = JSON.stringify([
+  const picker =
+    !props.held && props.picker?.supplierId === props.supplierId ? props.picker : undefined;
+  const [reading, startRead] = useTransition();
+  const [transfer, setTransfer] = useState<DraftTransfer | null>(null);
+  const audience = JSON.stringify([
     props.supplierId,
-    props.baseline,
-    props.submissionId,
     props.csrfToken,
     props.held === true,
     props.capabilities,
     props.corrections,
+    picker?.context,
   ]);
-  return <QualificationSteps key={scope} {...props} />;
+  // A fresh server render mints new proofs. Only carry unreviewed fields across
+  // an explicit list read for the same authority and unchanged offer.
+  const scope = JSON.stringify([
+    audience,
+    props.baseline,
+    props.submissionId,
+    picker?.result?.kind,
+  ]);
+  const result = picker?.result;
+  const initialDraft =
+    transfer?.audience === audience && (result?.kind === 'OK' || result?.kind === 'UNAVAILABLE')
+      ? transfer.draft
+      : undefined;
+  useEffect(() => {
+    if (!reading && transfer) setTransfer(null);
+  }, [reading, transfer]);
+
+  return (
+    <QualificationSteps
+      key={scope}
+      {...props}
+      picker={picker}
+      initialDraft={initialDraft}
+      focusResult={!reading && transfer?.audience === audience}
+      reading={reading}
+      onRead={(draft, navigate) => {
+        setTransfer({ audience, draft });
+        startRead(navigate);
+      }}
+    />
+  );
 }
 
 function QualificationSteps({
   capabilities,
   corrections = [],
   children,
+  picker,
+  initialDraft,
+  focusResult,
+  reading,
+  onRead,
   ...identity
-}: QualificationProps): ReactNode {
-  const [rows, setRows] = useState(INITIAL_EVIDENCE_ROWS);
+}: QualificationProps & {
+  initialDraft?: SubmitFormValues;
+  focusResult: boolean;
+  reading: boolean;
+  onRead: (draft: SubmitFormValues, navigate: () => void) => void;
+}): ReactNode {
+  const [rows, setRows] = useState(
+    Math.max(INITIAL_EVIDENCE_ROWS, initialDraft?.evidence.length ?? 0),
+  );
+  const [retired, setRetired] = useState(false);
   const editorRef = useRef<HTMLFormElement>(null);
 
   function correctionFor(capability: string): QualificationCorrection | undefined {
     return corrections.find((item) => item.capability === capability);
+  }
+
+  function retire(reply: QualificationReply): QualificationStep {
+    setRetired(true);
+    return qualificationEditor(reply, identity.submissionId);
   }
 
   function advance(
@@ -528,7 +584,7 @@ function QualificationSteps({
       | { kind: 'DISCARD'; from: QualificationStep },
   ): QualificationStep | Promise<QualificationStep> {
     // A queued second press cannot confirm a new review or repeat a completed attempt.
-    if (intent.from !== current || blocked(identity, current.reply)) return current;
+    if (reading || intent.from !== current || blocked(identity, current.reply)) return current;
     if (intent.kind === 'CANCEL_SWITCH' || intent.kind === 'DISCARD') {
       if (current.switchTo === null) return current;
       return intent.kind === 'CANCEL_SWITCH'
@@ -559,19 +615,19 @@ function QualificationSteps({
 
     const { form } = intent;
     const reason = proofRefusal(form, identity, current.submissionId);
-    if (reason) return qualificationEditor({ kind: 'REFUSED', reason }, identity.submissionId);
+    if (reason) return retire({ kind: 'REFUSED', reason });
     if (!current.review) {
       const draft = qualificationDraft(form, rows);
       const source = correctionFor(current.values.capability);
       if (correctionFor(draft.capability) !== source) {
-        return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
+        return retire({ kind: 'REFUSED', reason: 'BASELINE' });
       }
       const parsed = parseSubmitForm(submitFormValues(form));
       const editor = qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId, draft);
       if (!parsed.ok) return { ...editor, errors: parsed.fieldErrors };
       const { capability, evidence } = parsed.body;
       if (!capabilities.includes(capability)) {
-        return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
+        return retire({ kind: 'REFUSED', reason: 'BASELINE' });
       }
       if (
         source &&
@@ -615,24 +671,24 @@ function QualificationSteps({
         case 'CAPACITY':
           return { ...current, reply };
         case 'FAILED':
-          return reply.status === UNAUTHORIZED_STATUS
-            ? qualificationEditor(reply, identity.submissionId)
-            : { ...current, reply };
+          return reply.status === UNAUTHORIZED_STATUS ? retire(reply) : { ...current, reply };
         case 'UNCONFIRMED':
           // Retain the unresolved command's reference. Only reconciliation can lift the hold.
           return { ...current, reply, submissionId: reply.submissionId ?? current.submissionId };
         default:
-          return qualificationEditor(reply, identity.submissionId);
+          return retire(reply);
       }
     });
   }
 
   const [step, dispatch, pending] = useActionState(
     advance,
-    qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId),
+    qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId, initialDraft),
   );
   const { reply, values, errors, review, switchTo } = step;
-  const disabled = pending || blocked(identity, reply);
+  const disabled = reading || pending || blocked(identity, reply);
+  const available = retired ? undefined : picker;
+  const documents = !reading && available?.result?.kind === 'OK' ? available.result.data.items : [];
   const correction = correctionFor(values.capability);
   const correctionNotice = correction ? (
     <div className="flex flex-col gap-2 rounded-md border border-border p-4 text-sm">
@@ -644,6 +700,13 @@ function QualificationSteps({
       <p>درخواست تازه برای بررسی فرستاده می‌شود و سابقه رد قبلی باقی می‌ماند.</p>
     </div>
   ) : null;
+
+  function request(navigate: () => void): void {
+    if (disabled || review || switchTo !== null || !editorRef.current) return;
+    const draft = qualificationDraft(new FormData(editorRef.current), rows);
+    if (correctionFor(draft.capability) !== correctionFor(values.capability)) return;
+    onRead(draft, navigate);
+  }
 
   function selectCategory(capability: string): void {
     if (disabled || !editorRef.current) return;
@@ -741,6 +804,9 @@ function QualificationSteps({
                 <ul className="flex flex-col gap-2">
                   {review.evidence.map(({ documentId, label }) => (
                     <li key={documentId} className="flex flex-wrap gap-2 whitespace-pre-wrap">
+                      <CredentialName
+                        option={documents.find((item) => item.documentId === documentId)}
+                      />
                       <Identifier>{documentId}</Identifier>
                       {label ? <IsolatedText>{label}</IsolatedText> : null}
                     </li>
@@ -770,10 +836,10 @@ function QualificationSteps({
 
   return withHistory(
     <form
-      key={correction ? `edit-${correction.id}` : 'edit'}
+      key={`edit-${correction?.id ?? ''}-${retired}`}
       ref={editorRef}
       action={submit}
-      aria-busy={pending}
+      aria-busy={pending || reading}
       className="flex flex-col gap-4"
     >
       <Hidden {...identity} submissionId={step.submissionId} />
@@ -815,6 +881,7 @@ function QualificationSteps({
           <textarea
             {...control}
             name="statement"
+            readOnly={reading}
             rows={3}
             defaultValue={values.statement}
             maxLength={MAX_STATEMENT_LENGTH}
@@ -823,60 +890,18 @@ function QualificationSteps({
         )}
       </Field>
 
-      <fieldset className="flex flex-col gap-3">
-        <legend className="text-sm font-medium">
-          {correction ? 'سند تازه (الزامی)' : 'سند پیوست (اختیاری)'}
-        </legend>
-        <p className="text-xs text-content-muted">
-          فقط شناسه سند در سرویس اسناد را بنویسید؛ این صفحه سند را نمی‌گشاید.{' '}
-          {correction
-            ? 'دست‌کم یک سند تازه وارد کنید.'
-            : 'هیچ سندی اجباری نیست و بازبین تصمیم می‌گیرد چه چیزی کافی است.'}{' '}
-          حداکثر {MAX_EVIDENCE_ITEMS} سند.
-        </p>
-        {Array.from({ length: rows }, (_, index) => {
-          const row = values.evidence[index];
-          return (
-            <div key={`${index}-${row?.documentId ?? ''}`} className="grid gap-3 sm:grid-cols-2">
-              <Field label={`شناسه سند ${index + 1}`}>
-                {(control) => (
-                  <input
-                    {...control}
-                    name={`${EVIDENCE_ID_PREFIX}${index}`}
-                    defaultValue={row?.documentId ?? ''}
-                    maxLength={MAX_DOCUMENT_ID_LENGTH}
-                    dir="ltr"
-                    className={controlClassName}
-                  />
-                )}
-              </Field>
-              <Field label={`برچسب سند ${index + 1}`}>
-                {(control) => (
-                  <input
-                    {...control}
-                    name={`${EVIDENCE_LABEL_PREFIX}${index}`}
-                    defaultValue={row?.label ?? ''}
-                    maxLength={MAX_EVIDENCE_LABEL_LENGTH}
-                    className={controlClassName}
-                  />
-                )}
-              </Field>
-            </div>
-          );
-        })}
-        {errors.evidence ? (
-          <p role="alert" className="text-xs text-danger-text">
-            {errors.evidence}
-          </p>
-        ) : null}
-        {rows < MAX_EVIDENCE_ITEMS ? (
-          <div>
-            <Button type="button" tone="quiet" disabled={pending} onClick={() => setRows(rows + 1)}>
-              افزودن سند
-            </Button>
-          </div>
-        ) : null}
-      </fieldset>
+      <EvidenceFields
+        picker={available}
+        initial={values.evidence}
+        rows={rows}
+        addRow={() => setRows(rows + 1)}
+        previous={correction?.previousDocuments}
+        error={errors.evidence}
+        disabled={disabled}
+        reading={reading}
+        focusResult={focusResult ? focusStep : undefined}
+        request={request}
+      />
 
       <div>
         <Button type="submit" disabled={disabled}>

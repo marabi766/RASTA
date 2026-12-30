@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import type { ReactElement, ReactNode } from 'react';
+import { cloneElement, type ReactElement, type ReactNode } from 'react';
 import { z } from 'zod';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
@@ -14,6 +14,7 @@ import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
 import { isOwnCase, supplierActor } from '@/server/supplier-commands';
+import { fetchSupplierCredentialOptions } from '@/server/supplier-credential-options';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -49,6 +50,7 @@ import { pageContext, pageParamsWithContext, type PageParams } from '@/server/pa
  */
 export const dynamic = 'force-dynamic';
 const HTTP_UNAUTHORIZED = 401;
+const REQUEST_EVIDENCE = '1';
 const MS_PER_SECOND = 1000;
 const orderRetryQuery = z.strictObject({
   // Bounded base64url envelope and the 32-byte signature from signed-payload.
@@ -105,7 +107,10 @@ export default async function SupplierPage({
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
-  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  const { kind, params: pageQuery } = await pageParamsWithContext(session, searchParams);
+  const { pickEvidence, ...origin } = pageQuery;
+  const requested = kind === 'valid' && pickEvidence === REQUEST_EVIDENCE;
+  const query = requested ? origin : pageQuery;
   const scope = supplierRecordScope(session);
   // A queue link must still belong to a reviewer. It never grants access to
   // the record, proves its status or authorizes a decision.
@@ -207,6 +212,32 @@ export default async function SupplierPage({
   const directoryHref =
     canReturn && directoryLink ? supplierDirectoryHref(context, query) : '/suppliers';
 
+  const held = unresolved?.kind !== 'NONE';
+  const commands =
+    result.kind === 'OK' ? supplierCommandsFor(session, result.data, held, actor) : NO_COMMANDS;
+  let submit = commands.submit;
+  // Only the owner's open command can request a list. The flag carries no document
+  // or form data. The reader resolves the session and checks this supplier again.
+  if (submit && !held && !review && result.kind === 'OK') {
+    const href = contextHref(context, `/suppliers/${encodeURIComponent(id)}`, {
+      ...(stock?.origin ?? offers?.origin ?? comparison ?? supplierDirectoryParams(query)),
+      pickEvidence: REQUEST_EVIDENCE,
+    });
+    submit = cloneElement(submit, {
+      picker: {
+        supplierId: id,
+        context,
+        href,
+        result:
+          result.data.status !== 'ACTIVE'
+            ? { kind: 'SUSPENDED' }
+            : requested
+              ? await fetchSupplierCredentialOptions(id)
+              : null,
+      },
+    });
+  }
+
   return (
     <AppShell
       key={actingScope(session)}
@@ -249,7 +280,7 @@ export default async function SupplierPage({
             session={session}
             pending={unresolved}
             supplierId={id}
-            query={query}
+            query={pageQuery}
           />
         </div>
       ) : null}
@@ -277,11 +308,7 @@ export default async function SupplierPage({
             id,
             SUPPLIER_NOTICES,
           )}
-          commands={
-            result.kind === 'OK'
-              ? supplierCommandsFor(session, result.data, unresolved?.kind !== 'NONE', actor)
-              : NO_COMMANDS
-          }
+          commands={{ ...commands, submit }}
         />
       </div>
     </AppShell>

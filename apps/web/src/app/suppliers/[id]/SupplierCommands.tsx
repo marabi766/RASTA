@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactElement, ReactNode } from 'react';
 
 import { supplierCapabilityLabel } from '@/lib/supplier-fields';
 import { mintSubmissionId } from '@/server/submission';
@@ -39,7 +39,7 @@ import { setOwn } from '@/lib/own-key';
 
 export interface SupplierCommandsView {
   /** Send a qualification request, when the person may and a capability is open. */
-  readonly submit: ReactNode;
+  readonly submit: ReactElement<ComponentProps<typeof SubmitQualificationForm>> | null;
   /** Approve and reject, per qualification awaiting a decision. */
   readonly decisions: Readonly<Record<string, ReactNode>>;
   /** Suspend (an active supplier) or reinstate (a suspended one). */
@@ -105,7 +105,7 @@ export function supplierCommandsFor(
     }),
   });
 
-  let submit: ReactNode = null;
+  let submit: SupplierCommandsView['submit'] = null;
   if (canActAsSupplier(actor, supplier.organizationId)) {
     const capabilities = offerableCapabilities(supplier.qualifications);
     if (capabilities.length > 0) {
