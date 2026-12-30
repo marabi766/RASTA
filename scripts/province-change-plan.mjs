@@ -19,9 +19,11 @@
 // RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs < change.json > reverse.json
 // Before considering rollback, review reverse.json with the normal command
 // against the upgraded profile and its own backup.
-// To export the previous profile, also set RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS
-// and RASTA_PROVINCE_ORIGINAL_DUMPS to the pre-upgrade backup paths.
-// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs < reverse.json > previous-profile.json
+// Set RASTA_PROVINCE_REVERSE_REVIEW to the local review of the exact reverse
+// plan and destination dumps. Use the reviewed JSON bytes without a trailing LF.
+// Set RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS and RASTA_PROVINCE_ORIGINAL_DUMPS
+// to the pre-upgrade backup paths.
+// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs < rasta-province-reverse.json > previous-profile.json
 // This only exports configuration. It cannot restore services or data.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -404,6 +406,33 @@ function changePreview(prior, target, rollbackBackup) {
   });
 }
 
+/**
+ * The review guard can refuse while pinning inputs, before the planner can
+ * identify a missing current backup. Diagnose paths only, never open dumps
+ * or retry an export after a refusal.
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<boolean>}
+ */
+async function missingCurrentInputs(source) {
+  const trusted = source.RASTA_PROVINCE_TRUSTED_MANIFESTS;
+  const directory = source.RASTA_PROVINCE_DUMPS;
+  if (!trusted?.trim() || !directory?.trim()) return true;
+  const active = await prepareBundle({ RASTA_PROVINCE_PROFILE: source.RASTA_PROVINCE_PROFILE });
+  if ('error' in active) return false;
+  for (const root of [trusted, directory]) {
+    if (root.split(sep).includes('..') || (await realpath(root)) !== resolve(root)) return true;
+  }
+  const files = [
+    join(trusted, 'restore-manifest.json'),
+    join(trusted, 'dump-manifest.json'),
+    ...databaseNames(active.plan.services).map((name) => join(directory, name + '.dump')),
+  ];
+  for (const file of files) {
+    if (!(await lstat(file)).isFile()) return true;
+  }
+  return false;
+}
+
 async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
   const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
@@ -420,7 +449,17 @@ async function cli() {
   if (output === EVIDENCE_OUTPUT) return createChangeEvidence(raw, process.env);
   if (output === VERIFY_OUTPUT) return verifyChangeEvidence(raw, process.env);
   if (output === REVERSE_OUTPUT) return createReverseSelection(raw, process.env);
-  if (output === PREVIOUS_OUTPUT) return createPreviousProfile(raw, process.env);
+  if (output === PREVIOUS_OUTPUT) {
+    const { createReviewedPreviousProfile } = await import('./province-offline-recovery.mjs');
+    const reviewed = await createReviewedPreviousProfile(raw, process.env, createPreviousProfile);
+    if (
+      'error' in reviewed &&
+      process.env.RASTA_PROVINCE_REVERSE_REVIEW?.trim() &&
+      (await missingCurrentInputs(process.env).catch(() => true))
+    )
+      return { error: invalidBackup };
+    return reviewed;
+  }
   return checkProvinceChange(raw, process.env);
 }
 if (import.meta.main) {
