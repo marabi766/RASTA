@@ -171,7 +171,7 @@ export function inspectBackup(
 
 export type DestinationInspection =
   | { kind: 'invalid' | 'unreadable' | 'mismatch' | 'incomplete' }
-  | { kind: 'listed'; entries: readonly DumpEntry[] };
+  | { kind: 'listed'; entries: readonly DumpEntry[]; bytes: bigint };
 
 // Only a complete pair for the staged profile can supply expected dump bytes.
 // Keep the validated entries, without retaining raw files or creating a recovery reference.
@@ -195,7 +195,8 @@ export async function inspectDestinationLists(
     );
     if (!contents.every((input) => input !== null)) return { kind: 'unreadable' };
     const { result, entries } = inspectSelection(contents, source, services);
-    if (result.kind === 'listed' && entries) return { kind: 'listed', entries };
+    if (result.kind === 'listed' && entries)
+      return { kind: 'listed', entries, bytes: result.bytes };
     if (result.kind === 'mismatch' || result.kind === 'incomplete') return { kind: result.kind };
     return { kind: 'invalid' };
   } catch {
@@ -341,4 +342,41 @@ export async function verifyDumpSet(
     if (kind !== 'match') return { kind, label: entry.label };
   }
   return { kind: 'match' };
+}
+
+const REVERSE_REVIEW = 'rasta-province-reverse-review-v1';
+export type DestinationCheck =
+  DumpSetCheck | { kind: 'unbound' } | { kind: 'linked'; planDigest: string; reference: string };
+
+// Keep the planner's JSON byte-for-byte importable. Only a complete, current
+// byte check may produce a separate local comparison reference for that plan.
+export async function verifyDestinationSet(
+  files: readonly File[],
+  entries: readonly DumpEntry[],
+  plan: { source: string; contents: string } | null,
+  isCurrent: () => boolean,
+  onProgress: (current: number) => void,
+): Promise<DestinationCheck | null> {
+  const result = await verifyDumpSet(files, entries, isCurrent, onProgress);
+  if (!isCurrent()) return null;
+  if (result?.kind !== 'match' || !plan) return result;
+  try {
+    const parsed: unknown = JSON.parse(plan.contents);
+    if (!record(parsed) || parsed.source !== plan.source) return { kind: 'unbound' };
+    const encoder = new TextEncoder();
+    const planDigest = await sha256(encoder.encode(plan.contents));
+    if (!isCurrent()) return null;
+    if (!digest.test(planDigest)) return { kind: 'unbound' };
+
+    // Both lists cover this exact set. Bind each verified size and digest to
+    // its database independent of selection order, without exporting any row.
+    const dumps = entries.map(({ database, bytes, sha256 }) => [database, bytes, sha256] as const);
+    dumps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const review = JSON.stringify([REVERSE_REVIEW, planDigest, dumps]);
+    const reference = await sha256(encoder.encode(review));
+    if (!isCurrent()) return null;
+    return digest.test(reference) ? { kind: 'linked', planDigest, reference } : { kind: 'unbound' };
+  } catch {
+    return { kind: 'unbound' };
+  }
 }
