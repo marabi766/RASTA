@@ -94,7 +94,7 @@ export const portal = jest.requireActual<{
   fetchReceiptPolicies: PortalAction<[string | null, string]>;
   refreshPolicyVerifications: PortalAction<[readonly { policyId: string; token: string }[]]>;
   fetchInsuranceQuotes: PortalAction<[renewal?: { id: string; renewalEligible: true }]>;
-  reviewInsuranceQuote: PortalAction<[string | null, string]>;
+  reviewInsuranceQuote: PortalAction<[string | null, string, 'COMPARE'?]>;
   confirmInsuranceSimulation: PortalAction<
     [string | null, string, ('CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS')?]
   >;

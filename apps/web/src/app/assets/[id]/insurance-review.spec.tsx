@@ -3206,6 +3206,7 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
         review.assetId,
         renewalPolicyId,
         review.tokens[id],
+        'COMPARE',
       );
       expect([...reviewCall(1)[3]]).toEqual([
         [CSRF_FIELD, review.csrfToken],
@@ -3353,6 +3354,7 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       review.assetId,
       renewalPolicyId,
       'fresh-a',
+      'COMPARE',
     );
     expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
     expect(sessionStorage).toHaveLength(0);
@@ -3488,6 +3490,7 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
         review.assetId,
         renewalPolicyId,
         refreshed.tokens.sampleA,
+        'COMPARE',
       );
       expect([...reviewCall(1)[3]]).toEqual([
         [CSRF_FIELD, review.csrfToken],
@@ -3895,6 +3898,7 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       review.assetId,
       renewalPolicyId,
       'replacement-b',
+      'COMPARE',
     );
     expect(action).toHaveBeenCalledTimes(2);
     expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
@@ -4716,7 +4720,7 @@ describe('renewal repriced by the owner before claiming', () => {
   });
 });
 
-describe('new sale refusal at confirmation', () => {
+describe('new sale refusal at review or confirmation', () => {
   const slot = 'rasta:insurance:sale-scope';
   const next = {
     ...freshSecond,
@@ -4800,6 +4804,51 @@ describe('new sale refusal at confirmation', () => {
     tokens: { sampleA: 'fresh-a' },
   } as const;
   const reviewFirst = { name: `بررسی پیشنهاد ${samples.sampleA}` };
+
+  it('keeps the alternative after withdrawal at initial review without selecting or buying it', async () => {
+    action
+      .mockResolvedValueOnce(refusal)
+      .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: next.confirmation });
+    const firstOnly = { sampleA: offer, sampleB: { status: 'UNAVAILABLE' } } as const;
+    const { container } = render(salePage(firstOnly, false, { sampleA: review.tokens.sampleA }));
+    fireEvent.click(screen.getByRole('button', reviewFirst));
+    const only = await screen.findByRole('radio', { name: samples.sampleB });
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
+    expect(only).not.toBeChecked();
+    expect(screen.getByText(/پیشنهاد انتخابی هنگام بررسی دیگر در دسترس نبود/)).toBeVisible();
+    const previous = screen.getByRole('region', previousComparison);
+    expect(previous).toHaveTextContent(formatMoney(offer.premiumMinor));
+    expect(previous).toHaveTextContent(`پیشنهاد تازهٔ ${samples.sampleA} در دسترس نیست`);
+    expect(container).toHaveTextContent(formatMoney(next.offer.premiumMinor));
+    expect(container).toHaveTextContent(formatMoney(next.offer.deductibleMinor));
+    expect(container).toHaveTextContent(formatJalaliDateTime(next.window.validFrom));
+    expect(screen.queryByRole('button', reviewFirst)).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+
+    fireEvent.click(only);
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const button = await screen.findByRole('button', confirm);
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, refusal.replacement.tokens.sampleB],
+    ]);
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    fireEvent.click(button);
+    expect(await screen.findByRole('button', lookup)).toBeEnabled();
+    expect([...reviewCall(2)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, next.confirmation],
+    ]);
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(sessionStorage.getItem(slot)).toBe(next.recoveryReference);
+  });
 
   it('requires selection, review and confirmation of a newly available alternative after withdrawal', async () => {
     const first = {
