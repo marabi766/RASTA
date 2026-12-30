@@ -7,27 +7,153 @@ import { formatQuantity } from '@/lib/inventory-fields';
 import { Alert, Button, ButtonLink, Identifier } from '@/ui';
 
 import {
+  issueShipmentReservation,
+  reviewShipmentReservation,
   submitShipmentReservation,
+  type ShipmentIssueResult,
   type ShipmentReservationResult,
 } from './shipment-reservation-action';
 
 const MS_PER_SECOND = 1000;
 const RESERVE_LABEL = 'رزرو همهٔ اقلام سفارش';
 
-type State = { result: ShipmentReservationResult; retry?: FormData } | null;
+type Result = ShipmentReservationResult | ShipmentIssueResult;
+type State<R extends Result> = { result: R; retry?: FormData } | null;
+type Retry = { retryOf: Result };
 
-async function send(previous: State, request: FormData | 'retry'): Promise<State> {
-  // Only an explicit retry can reuse a pending submission. Ignore queued
-  // submits, even if the server has since rendered a fresh form.
-  if (previous && request !== 'retry') return previous;
-  const packet = request === 'retry' ? previous?.retry : request;
+// Each retry belongs to exactly the response that offered it. A queued click
+// must not skip the next response's Retry-After or send a new submission.
+function retryPacket(previous: State<Result>, request: Retry): FormData | undefined {
+  return previous?.result === request.retryOf ? previous.retry : undefined;
+}
+
+async function send(
+  previous: State<ShipmentReservationResult>,
+  request: FormData | Retry,
+): Promise<State<ShipmentReservationResult>> {
+  if (previous && request instanceof FormData) return previous;
+  const packet = request instanceof FormData ? request : retryPacket(previous, request);
   if (!packet) return previous;
-  const result = await submitShipmentReservation(packet).catch((): ShipmentReservationResult => ({
-    kind: 'UNCONFIRMED',
-  }));
+  const result = await submitShipmentReservation(packet, 'selectable').catch(
+    (): ShipmentReservationResult => ({
+      kind: 'UNCONFIRMED',
+    }),
+  );
   // A later refusal says nothing about whether the original request committed.
   if (previous && result.kind === 'REFUSED') return { result: { kind: 'UNCONFIRMED' } };
   return result.kind === 'UNCONFIRMED' ? { result, retry: packet } : { result };
+}
+
+function useRetryDelay(result: Result | undefined): boolean {
+  const [elapsed, setElapsed] = useState<Result | null>(null);
+  useEffect(() => {
+    if (result?.kind !== 'UNCONFIRMED' || !result.retryAfterSeconds) return;
+    const timer = setTimeout(() => setElapsed(result), result.retryAfterSeconds * MS_PER_SECOND);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return result?.kind === 'UNCONFIRMED' && Boolean(result.retryAfterSeconds) && elapsed !== result;
+}
+
+type IssueState = State<ShipmentIssueResult>;
+type IssueStep = 'review' | 'cancel' | 'issue' | Retry;
+
+async function sendIssue(
+  csrfToken: string,
+  select: string,
+  previous: IssueState,
+  step: IssueStep,
+): Promise<IssueState> {
+  const result = previous?.result;
+  if (step === 'cancel') return result?.kind === 'READY' ? null : previous;
+  if (step === 'review') {
+    if (result && result.kind !== 'REFUSED') return previous;
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrfToken);
+    form.set(REPLAY_FIELD, select);
+    return {
+      result: await reviewShipmentReservation(form).catch((): ShipmentIssueResult => ({
+        kind: 'REFUSED',
+        message: 'بررسی رزرو ممکن نشد. دوباره تلاش کنید.',
+      })),
+    };
+  }
+
+  // A queued review cannot confirm a write. Only an explicit retry can reuse one.
+  let packet: FormData | undefined;
+  if (step === 'issue') {
+    if (result?.kind !== 'READY') return previous;
+    packet = new FormData();
+    packet.set(CSRF_FIELD, csrfToken);
+    packet.set(REPLAY_FIELD, result.replay);
+  } else packet = retryPacket(previous, step);
+  if (!packet) return previous;
+  const outcome = await issueShipmentReservation(packet).catch((): ShipmentIssueResult => ({
+    kind: 'UNCONFIRMED',
+  }));
+  if (step !== 'issue' && outcome.kind === 'REFUSED') return { result: { kind: 'UNCONFIRMED' } };
+  return outcome.kind === 'UNCONFIRMED' ? { result: outcome, retry: packet } : { result: outcome };
+}
+
+function IssueReservation({
+  csrfToken,
+  select,
+  id,
+  quantity,
+}: {
+  csrfToken: string;
+  select: string;
+  id: string;
+  quantity: number;
+}): ReactElement {
+  const [state, submit, pending] = useActionState(sendIssue.bind(null, csrfToken, select), null);
+  const result = state?.result;
+  const waiting = useRetryDelay(result);
+  const run = (step: IssueStep): void => startTransition(() => submit(step));
+  if (result?.kind === 'ISSUED')
+    return <p role="status">خروج {formatQuantity(quantity)} واحد از انبار ثبت شد.</p>;
+  return (
+    <div
+      role="group"
+      aria-label={`خروج رزرو ${id}`}
+      className="mt-2 flex flex-wrap items-center gap-2"
+    >
+      {result?.kind === 'REFUSED' && <Alert tone="danger">{result.message}</Alert>}
+      {result?.kind === 'UNCONFIRMED' ? (
+        <>
+          <Alert tone="warning">
+            نتیجهٔ خروج مشخص نیست. درخواست تازه نفرستید. وضعیت این رزرو را در انبار بررسی کنید.
+            {!state?.retry && ' پیگیری از این فرم دیگر ممکن نیست.'}
+          </Alert>
+          {state?.retry && (
+            <Button
+              type="button"
+              disabled={pending || waiting}
+              onClick={() => run({ retryOf: result })}
+            >
+              {pending || waiting ? 'در حال بررسی خروج…' : 'پیگیری همان درخواست خروج'}
+            </Button>
+          )}
+        </>
+      ) : result?.kind === 'READY' ? (
+        <>
+          <p role="status" className="w-full">
+            رزرو فعال است. با تأیید خروج، {formatQuantity(quantity)} واحد از موجودی این انبار کم
+            می‌شود. وضعیت محموله تغییر نمی‌کند.
+          </p>
+          <Button type="button" disabled={pending} onClick={() => run('issue')}>
+            {pending ? 'در حال ثبت خروج…' : 'تأیید خروج از انبار'}
+          </Button>
+          <Button type="button" tone="secondary" disabled={pending} onClick={() => run('cancel')}>
+            انصراف
+          </Button>
+        </>
+      ) : (
+        <Button type="button" tone="secondary" disabled={pending} onClick={() => run('review')}>
+          {pending ? 'در حال بررسی رزرو…' : 'بررسی رزرو برای خروج'}
+        </Button>
+      )}
+    </div>
+  );
 }
 
 export function ShipmentReservation({
@@ -41,14 +167,7 @@ export function ShipmentReservation({
 }): ReactElement {
   const [state, submit, pending] = useActionState(send, null);
   const result = state?.result;
-  const [elapsed, setElapsed] = useState<ShipmentReservationResult | null>(null);
-  useEffect(() => {
-    if (result?.kind !== 'UNCONFIRMED' || !result.retryAfterSeconds) return;
-    const timer = setTimeout(() => setElapsed(result), result.retryAfterSeconds * MS_PER_SECOND);
-    return () => clearTimeout(timer);
-  }, [result]);
-  const waiting =
-    result?.kind === 'UNCONFIRMED' && Boolean(result.retryAfterSeconds) && elapsed !== result;
+  const waiting = useRetryDelay(result);
   const review = (
     <ButtonLink tone="quiet" href={warehouseHref} referrerPolicy="no-referrer">
       بررسی رزروهای انبار
@@ -57,19 +176,27 @@ export function ShipmentReservation({
 
   if (result?.kind === 'RECEIPT') {
     return (
-      <div role="status" className="text-sm">
-        <h3 className="font-medium">رسید ثبت رزرو اقلام سفارش</h3>
+      <div className="text-sm" dir="rtl">
+        <div role="status">
+          <h3 className="font-medium">رسید ثبت رزرو اقلام سفارش</h3>
+        </div>
         <ul className="my-2 divide-y divide-border">
-          {result.reservations.map(({ id, stockItemId, quantity }) => (
+          {result.reservations.map(({ id, stockItemId, quantity, select }) => (
             <li key={id} className="wrap-anywhere py-2">
               شناسهٔ رزرو <Identifier>{id}</Identifier>، قلم انبار{' '}
               <Identifier>{stockItemId}</Identifier>، تعداد {formatQuantity(quantity)}
+              {select && (
+                <IssueReservation
+                  csrfToken={csrfToken}
+                  select={select}
+                  id={id}
+                  quantity={quantity}
+                />
+              )}
             </li>
           ))}
         </ul>
-        <p>
-          این رسید وضعیت فعلی رزروها را نشان نمی‌دهد. برای بررسی هر رزرو از شناسهٔ آن استفاده کنید.
-        </p>
+        <p>این رسید مربوط به زمان ثبت رزروهاست. برای خروج هر قلم، ابتدا همان رزرو را بررسی کنید.</p>
         {review}
       </div>
     );
@@ -87,7 +214,7 @@ export function ShipmentReservation({
           <Button
             type="button"
             disabled={pending || waiting}
-            onClick={() => startTransition(() => submit('retry'))}
+            onClick={() => startTransition(() => submit({ retryOf: state.result }))}
           >
             {pending || waiting ? 'در حال بررسی رزرو…' : 'پیگیری همان درخواست رزرو'}
           </Button>
