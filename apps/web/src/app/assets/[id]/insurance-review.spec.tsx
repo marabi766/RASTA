@@ -4929,6 +4929,138 @@ describe('new sale refusal at review or confirmation', () => {
   } as const;
   const reviewFirst = { name: `بررسی پیشنهاد ${samples.sampleA}` };
 
+  const refusedTerms = {
+    sample: freshSecond.sample,
+    window: freshSecond.window,
+    offer: freshSecond.offer,
+  };
+  it.each([
+    {
+      change: 'withdrawal',
+      replacement: alternative,
+      token: alternative.tokens.sampleA,
+      reviewButton: reviewFirst,
+      reviewed: {
+        kind: 'REVIEWED',
+        sample: 'sampleA',
+        window: shiftedWindow,
+        offer,
+        confirmation: 'new-a',
+        recoveryReference: 'status-a',
+      },
+    },
+    {
+      change: 'repricing',
+      replacement: refusal.replacement,
+      token: refusal.replacement.tokens.sampleB,
+      reviewButton: reviewSecond,
+      reviewed: next,
+    },
+  ] as const)(
+    'restores status only after a lost reply and requires new consent after verified $change',
+    async ({ replacement, token, reviewButton, reviewed }) => {
+      action
+        .mockResolvedValueOnce(freshSecond)
+        .mockRejectedValueOnce(new Error('lost reply'))
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: freshSecond.recoveryReference })
+        .mockResolvedValueOnce({
+          kind: 'PRE_DISPATCH_REFUSED',
+          previousTerms: refusedTerms,
+          replacement,
+        })
+        .mockResolvedValueOnce(reviewed)
+        .mockResolvedValueOnce({
+          kind: 'SIMULATED',
+          sample: reviewed.sample,
+          window: reviewed.window,
+          offer: reviewed.offer,
+          policyLookup: 'verified-lookup',
+        });
+      const page = salePage(preview.offers, false);
+      const original = render(page);
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      fireEvent.click(await screen.findByRole('button', confirm));
+      expect(await screen.findByRole('button', lookup)).toBeEnabled();
+      expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+      original.unmount();
+      const { container } = render(page);
+      fireEvent.click(screen.getByRole('button', lookup));
+      expect(await screen.findByText(/پاسخ شبیه‌ساز تأیید نشد/)).toBeVisible();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+      fireEvent.click(screen.getByRole('button', lookup));
+      const choice = await screen.findByRole('radio', { name: samples[reviewed.sample] });
+      for (const index of [2, 3]) {
+        expect(reviewCall(index)[4]).toBe('COMPARE');
+        expect([...reviewCall(index)[3]]).toEqual([
+          [CSRF_FIELD, review.csrfToken],
+          [NEW_SALE_STATUS_FIELD, freshSecond.recoveryReference],
+        ]);
+      }
+      expect(choice).not.toBeChecked();
+      expect(screen.getByText(/درخواست قبلی پیش از ارسال به شبیه‌ساز رد شد/)).toBeVisible();
+      expect(screen.getByRole('region', previousComparison)).toHaveTextContent(
+        formatMoney(freshSecond.offer.premiumMinor),
+      );
+      expect(container).toHaveTextContent(formatMoney(reviewed.offer.premiumMinor));
+      expect(container).toHaveTextContent(formatMoney(reviewed.offer.deductibleMinor));
+      expect(screen.queryByRole('button', reviewButton)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(slot + ':receipt')).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      fireEvent.click(choice);
+      expect(action).toHaveBeenCalledTimes(4);
+      fireEvent.click(screen.getByRole('button', reviewButton));
+      const reconfirm = await screen.findByRole('button', confirm);
+      expect([...reviewCall(4)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, token],
+      ]);
+      expect(action).toHaveBeenCalledTimes(5);
+      fireEvent.click(reconfirm);
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples[reviewed.sample] }),
+      ).toBeVisible();
+      expect([...reviewCall(5)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, reviewed.confirmation],
+      ]);
+      expect(action).toHaveBeenCalledTimes(6);
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(slot + ':receipt')).toBe(
+        JSON.stringify([reviewed.recoveryReference]),
+      );
+    },
+  );
+
+  it('does not retire a newer pending sale when a verified refusal arrives late', async () => {
+    sessionStorage.setItem(slot, freshSecond.recoveryReference);
+    action
+      .mockImplementationOnce(async () => {
+        sessionStorage.setItem(slot, 'other-ref');
+        return {
+          kind: 'PRE_DISPATCH_REFUSED',
+          previousTerms: refusedTerms,
+          replacement: alternative,
+        };
+      })
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByRole('button', lookup));
+    await waitFor(() => expect(screen.getByRole('button', lookup)).toBeEnabled());
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe('other-ref');
+    fireEvent.click(screen.getByRole('button', lookup));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [NEW_SALE_STATUS_FIELD, 'other-ref'],
+    ]);
+  });
+
   it('keeps the alternative after withdrawal at initial review without selecting or buying it', async () => {
     action
       .mockResolvedValueOnce(refusal)

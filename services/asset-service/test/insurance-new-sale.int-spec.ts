@@ -611,6 +611,9 @@ describe('durable fixture issuance', () => {
 
     const cold = saleServices(second, undefined, quotes).service;
     await expect(
+      asActor(actor, () => cold.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
+    ).resolves.toEqual({ status: 'PRE_DISPATCH_REFUSED' });
+    await expect(
       asActor(actor, () => cold.simulateNewSale(assetId, key, alternative)),
     ).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
     await expect(
@@ -620,6 +623,9 @@ describe('durable fixture issuance', () => {
     const [{ binding, reference }] = accepted.mock.calls[0]!;
     jest.setSystemTime(new Date(window.validFrom));
     const replica = saleServices(restarted, undefined, quotes).service;
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
+    ).resolves.toEqual({ status: 'PRE_DISPATCH_REFUSED' });
     const recover = () => replica.recoverNewSale(assetId);
     await expect(asActor({ ...actor, organizationId: org.b }, recover)).rejects.toMatchObject({
       status: 404,

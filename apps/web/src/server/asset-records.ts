@@ -1563,6 +1563,13 @@ const simulationReceipt = z.union([
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
+const simulationStatus = z.union([
+  ...simulationReceipt.options,
+  z.strictObject({
+    status: z.literal('PRE_DISPATCH_REFUSED'),
+    refusalProof: simulationReceipt.options[0].shape.receiptProof,
+  }),
+]);
 const saleChoice = z.string().regex(/^sc1_[a-f0-9]{64}$/);
 const renewalChoice = z.string().regex(/^rc1_[a-f0-9]{64}$/);
 const receiptChoices = z.strictObject({
@@ -1962,7 +1969,7 @@ function matchesSimulationProof(
   organizationId: string,
   assetId: string,
   submissionId: string,
-  receipt: Extract<z.infer<typeof simulationReceipt>, { status: 'SIMULATED' }>,
+  receipt: Exclude<z.infer<typeof simulationStatus>, { status: 'UNVERIFIED' }>,
   {
     sample,
     window,
@@ -1979,11 +1986,13 @@ function matchesSimulationProof(
   const expected = createHmac('sha256', session.accessToken)
     .update(
       JSON.stringify([
-        'rasta:insurance-simulation:v1',
+        receipt.status === 'SIMULATED'
+          ? 'rasta:insurance-simulation:v1'
+          : 'rasta:insurance-new-sale-refusal:v1',
         organizationId,
         assetId,
         submissionId,
-        receipt.reference,
+        ...(receipt.status === 'SIMULATED' ? [receipt.reference] : []),
         sample,
         window.coverage,
         window.validFrom,
@@ -1997,7 +2006,8 @@ function matchesSimulationProof(
       ]),
     )
     .digest('base64url');
-  return timingSafeEqual(Buffer.from(expected), Buffer.from(receipt.receiptProof));
+  const proof = receipt.status === 'SIMULATED' ? receipt.receiptProof : receipt.refusalProof;
+  return timingSafeEqual(Buffer.from(expected), Buffer.from(proof));
 }
 
 // Only a proof-checked receipt can start this read. No payment, provider reference,
@@ -2029,6 +2039,7 @@ function verifiedReceipt(
 export type InsuranceSimulationResult =
   | ReviewFailure
   | VerifiedReceipt
+  | { kind: 'PRE_DISPATCH_REFUSED'; previousTerms: ReviewedTerms; replacement: FreshComparison }
   | { kind: 'STATUS_TERMS_CHANGED'; confirmation: string }
   | { kind: 'UNVERIFIED'; confirmation: string }
   | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
@@ -2658,13 +2669,14 @@ export async function confirmInsuranceSimulation(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-  reviewAction?: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS',
+  reviewAction?: 'CONFIRM' | 'NEW_SALE_STATUS' | 'PENDING_SALE_STATUS' | 'RENEWAL_STATUS',
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canReviewInsurance(session, assetId) || !insuranceEnabled())
     return undefined;
   // A standalone confirmation may submit the reviewed terms. Only an explicit
   // review action can start another comparison when those terms are unavailable.
-  const operation = reviewAction === undefined ? 'CONFIRM' : reviewAction;
+  const pendingSale = reviewAction === 'PENDING_SALE_STATUS';
+  const operation = pendingSale ? 'NEW_SALE_STATUS' : (reviewAction ?? 'CONFIRM');
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
   const signed = verifyPayload(session, SIMULATION_PURPOSE, token, confirmationSelection);
@@ -2768,6 +2780,9 @@ export async function confirmInsuranceSimulation(
 
   const reviewed = { sample, window: data.window, offer };
   const coverageOverlap = !renewal && 'coverageOverlap' in data && data.coverageOverlap;
+  // Only a pending lookup with an encrypted, bound snapshot can request a
+  // refusal. Legacy lookups and receipt history retain their original contract.
+  const includeRefusal = pendingSale && !signed && !!restored && !!adapterBinding;
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
@@ -2779,6 +2794,7 @@ export async function confirmInsuranceSimulation(
       },
       receipt: 'BOUND_V1',
       ...(operation === 'NEW_SALE_STATUS' && { operation }),
+      ...(includeRefusal && { includeRefusal }),
       ...(renewal && {
         operation: operation === 'CONFIRM' ? 'RENEWAL_SIMULATION' : operation,
         renewalPolicyId: renewal.id,
@@ -2790,7 +2806,7 @@ export async function confirmInsuranceSimulation(
     // A lookup can be refused even after a renewal receipt was saved.
     unresolvedOn422:
       !!renewal && (operation === 'CONFIRM' ? reviewAction !== 'CONFIRM' : !!restored),
-    schema: simulationReceipt,
+    schema: simulationStatus,
     mapping: {
       paths: { 'selection.offer': 'renewalOffer' },
       byDetailCode: { RENEWAL_REPRICED_BEFORE_CLAIM: REPRICED_RENEWAL },
@@ -2818,6 +2834,17 @@ export async function confirmInsuranceSimulation(
         )
       )
         return retry;
+      if (result.data.status === 'PRE_DISPATCH_REFUSED') {
+        if (!includeRefusal || renewal) return retry;
+        // Keep the pending lookup until a fresh, scoped read succeeds.
+        const quotes = await readInsuranceQuotes(session, assetId);
+        if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+        if (quotes.kind !== 'OK' || !quotes.data.saleBindings) return retry;
+        const next = changedSaleComparison(session, selection, quotes);
+        return next.kind === 'CHANGED' && next.replacement
+          ? { kind: 'PRE_DISPATCH_REFUSED', previousTerms: reviewed, replacement: next.replacement }
+          : retry;
+      }
       return verifiedReceipt(session, assetId, renewal, reviewed);
     }
     case 'FORBIDDEN':
@@ -2825,7 +2852,7 @@ export async function confirmInsuranceSimulation(
       return undefined;
     case 'INVALID':
       // Only a proven refusal of this confirmation permits a new selection.
-      // A lookup cannot establish that an earlier dispatch never happened.
+      // A failed lookup alone says nothing about an earlier dispatch.
       if (renewal && reviewAction === 'CONFIRM') {
         return result.message === null && result.fieldErrors.renewalOffer === REPRICED_RENEWAL
           ? comparisonAfterRenewalRepricing(session, selection)

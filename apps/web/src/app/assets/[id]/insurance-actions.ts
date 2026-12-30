@@ -217,16 +217,22 @@ export type InsuranceReviewState =
   | (InsuranceSimulationResult & { comparisonHref?: string })
   | Extract<InsuranceReviewResult, { kind: 'REVIEWED' }>;
 
+// Only direct-encryption compact JWE references can carry the original terms.
+// Route signed confirmations and opaque legacy keys through receipt lookup only.
+// The server still decrypts, validates and binds every reference before use.
+const ENCRYPTED_SALE_REFERENCE = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
+
 export async function submitInsuranceReview(
   assetId: string,
   renewalPolicyId: string | null,
   previous: InsuranceReviewState,
   form: FormData,
+  onRefusal?: 'COMPARE',
 ): Promise<InsuranceReviewState> {
   // A malformed retry has no matching key. Keep the original outcome unresolved.
   const submitted = form instanceof FormData ? form : new FormData();
   return keepUnconfirmed(previous, submitted, () =>
-    attemptReview(assetId, renewalPolicyId, previous, submitted),
+    attemptReview(assetId, renewalPolicyId, previous, submitted, onRefusal),
   );
 }
 
@@ -235,6 +241,7 @@ async function attemptReview(
   renewalPolicyId: string | null,
   previous: InsuranceReviewState,
   form: FormData,
+  onRefusal?: 'COMPARE',
 ): Promise<InsuranceReviewState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
@@ -250,6 +257,12 @@ async function attemptReview(
   const renewalChecks = form.getAll(RENEWAL_STATUS_FIELD);
   if (selections.length + confirmations.length + saleChecks.length + renewalChecks.length !== 1)
     return { kind: 'UNAVAILABLE' };
+  if (
+    onRefusal !== undefined &&
+    (onRefusal !== 'COMPARE' || renewalPolicyId !== null || saleChecks.length !== 1)
+  )
+    return { kind: 'UNAVAILABLE' };
+  let pendingSale = false;
   if (saleChecks.length || renewalChecks.length) {
     // A receipt lookup accepts one reference for this operation, never issuance inputs.
     const field = renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD;
@@ -260,6 +273,7 @@ async function attemptReview(
       Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== field)
     )
       return { kind: 'UNAVAILABLE' };
+    pendingSale = onRefusal === 'COMPARE' && ENCRYPTED_SALE_REFERENCE.test(reference);
   }
   // Issue replacement choices only for a clean baseline. Extra client-supplied
   // terms or adapter hints must never qualify a withdrawal for this handoff.
@@ -279,7 +293,13 @@ async function attemptReview(
         assetId,
         renewalPolicyId,
         renewalChecks[0] ?? saleChecks[0] ?? confirmations[0],
-        renewalChecks.length ? 'RENEWAL_STATUS' : saleChecks.length ? 'NEW_SALE_STATUS' : 'CONFIRM',
+        pendingSale
+          ? 'PENDING_SALE_STATUS'
+          : renewalChecks.length
+            ? 'RENEWAL_STATUS'
+            : saleChecks.length
+              ? 'NEW_SALE_STATUS'
+              : 'CONFIRM',
       );
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;

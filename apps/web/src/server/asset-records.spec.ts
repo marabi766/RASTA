@@ -5246,6 +5246,85 @@ describe('reading', () => {
           expect(withdrawn.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
         });
 
+        it('accepts a refusal check only for a clean, CSRF-verified pending sale lookup', async () => {
+          const form = await confirmationForm();
+          const check = (policyId: string | null = null) =>
+            submitInsuranceReview(ASSET, policyId, { kind: 'IDLE' }, form, 'COMPARE');
+          const gateway = answering({}, 503);
+          await withFetch(gateway.impl, async () => {
+            const unavailable = { kind: 'UNAVAILABLE' };
+            expect(await check()).toEqual(unavailable);
+            form.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
+            expect(await check()).toEqual(unavailable);
+            form.delete(SUBMISSION_FIELD);
+            form.set('premiumMinor', '1');
+            expect(await check()).toEqual(unavailable);
+            form.delete('premiumMinor');
+            form.append(NEW_SALE_STATUS_FIELD, form.recoveryReference);
+            expect(await check()).toEqual(unavailable);
+            form.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
+            form.delete(CSRF_FIELD);
+            expect(await check()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+            form.set(CSRF_FIELD, manager.csrfToken);
+            form.delete(NEW_SALE_STATUS_FIELD);
+            form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+            expect(await check(renewal.id)).toEqual(unavailable);
+          });
+          expect(gateway.urls).toEqual([]);
+        });
+
+        it('keeps the original status reference on mismatched refusals or a failed comparison', async () => {
+          const form = await confirmationForm();
+          const reference = form.recoveryReference;
+          form.delete(SUBMISSION_FIELD);
+          form.set(NEW_SALE_STATUS_FIELD, reference);
+          const reads = answering({}, 503);
+          const keys: (string | null)[] = [];
+          for (const changes of [
+            { purpose: 'rasta:insurance-simulation:v1' },
+            { organization: 'another-organization' },
+            { asset: 'AST_01J00000000000000000000001' },
+            { key: '00000000-0000-4000-8000-000000000012' },
+            { sample: 'sampleA' },
+            { premiumMinor: fresh.premiumMinor },
+            { deductibleMinor: fresh.deductibleMinor },
+            { adapter: saleBindings.sampleA },
+            {},
+          ]) {
+            const result = await withFetch(
+              async (url, init) => {
+                if (init?.method === 'GET') return reads.impl(url, init);
+                const key = new Headers(init?.headers).get('Idempotency-Key');
+                keys.push(key);
+                const fields = {
+                  purpose: 'rasta:insurance-new-sale-refusal:v1',
+                  organization: manager.organizationId,
+                  asset: ASSET,
+                  key,
+                  sample: 'sampleB',
+                  coverage: both.window.coverage,
+                  validFrom: both.window.validFrom,
+                  validTo: both.window.validTo,
+                  currency: selected.currency,
+                  ...original,
+                  adapter: saleBindings.sampleB,
+                  ...changes,
+                };
+                const refusalProof = createHmac('sha256', manager.accessToken)
+                  .update(JSON.stringify(Object.values(fields)))
+                  .digest('base64url');
+                return answering({ status: 'PRE_DISPATCH_REFUSED', refusalProof }).impl(url, init);
+              },
+              () => submitInsuranceReview(ASSET, null, { kind: 'IDLE' }, form, 'COMPARE'),
+            );
+            expect(result).toEqual({ kind: 'RETRY', confirmation: reference });
+            expect(reads.urls).toHaveLength(Object.keys(changes).length ? 0 : 1);
+          }
+          expect(keys).toEqual(Array(9).fill(expect.any(String)));
+          expect(new Set(keys).size).toBe(1);
+          expect(reads.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+        });
+
         it('checks a lost reply using only the signed selection and key until a bound receipt arrives', async () => {
           const form = await confirmationForm();
           const confirmation = form.get(SUBMISSION_FIELD);

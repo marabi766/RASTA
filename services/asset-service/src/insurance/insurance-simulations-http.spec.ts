@@ -2658,6 +2658,37 @@ describe('POST insurance-simulations', () => {
         await caller()
           .send({ ...body, operation: 'NEW_SALE_STATUS' })
           .expect(200, outcome);
+        const pending = { ...body, operation: 'NEW_SALE_STATUS', includeRefusal: true };
+        await post().send(pending).expect(401);
+        await caller().set('test-role', 'DRIVER').send(pending).expect(403);
+        await caller().set('test-org', 'org-b').send(pending).expect(404);
+        await caller().set('test-user', 'another').send(pending).expect(422);
+        await caller().set('Idempotency-Key', randomUUID()).send(pending).expect(200, outcome);
+        await caller()
+          .send({ ...body, includeRefusal: true })
+          .expect(400);
+        const status = await caller()
+          .send(pending)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        expect(status.body).toEqual({
+          status: 'PRE_DISPATCH_REFUSED',
+          refusalProof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+        });
+        expect(audit).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: 'insurance.new-sale.simulation',
+            operation: 'NEW_SALE_STATUS',
+            organizationId: 'org-a',
+            userId: 'user-sample',
+            assetId,
+            status: 'PRE_DISPATCH_REFUSED',
+          }),
+        );
+        expectNotDisclosed(
+          [audit.mock.calls, jest.mocked(attempts.updateMany).mock.calls],
+          [status.body.refusalProof],
+        );
         await caller().send(body).expect(200, outcome);
         await caller()
           .send({ ...body, selection: { ...body.selection, offer: changed } })

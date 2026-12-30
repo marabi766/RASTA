@@ -73,7 +73,8 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   let attempts: ReturnType<typeof attemptDelegate>;
   let sampleA: Adapter;
   let sampleB: Adapter;
-  let corruptProof: false | 'receiptProof' | 'saleAdapterProof';
+  let corruptProof: false | 'receiptProof' | 'saleAdapterProof' | 'refusalProof';
+  let loseReply: boolean;
   let replaceOnPost: Adapter | undefined;
   let overlapOnPost: boolean;
   let transferOnPost: boolean;
@@ -151,6 +152,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     transfers.length = firstBindings.length = bindings.length = posts.length = replies.length = 0;
     policies = [];
     corruptProof = false;
+    loseReply = false;
     replaceOnPost = undefined;
     overlapOnPost = false;
     transferOnPost = false;
@@ -176,6 +178,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       onSimulation: (response, key, body) => {
         posts.push({ key, body, status: response.status });
         replies.push(response.body);
+        if (loseReply) throw new Error('lost simulation reply');
         return corruptProof
           ? JSON.stringify({ ...response.body, [corruptProof]: 'x'.repeat(43) })
           : response.text;
@@ -276,6 +279,16 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
 
   function status(reference: string): Promise<unknown> {
     return portal.confirmInsuranceSimulation(session, assetId, null, reference, 'NEW_SALE_STATUS');
+  }
+
+  function pendingStatus(reference: string): Promise<unknown> {
+    return portal.confirmInsuranceSimulation(
+      session,
+      assetId,
+      null,
+      reference,
+      'PENDING_SALE_STATUS',
+    );
   }
 
   function submission(
@@ -539,6 +552,155 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       await reviewToken(fresh.tokens.sampleA, first, 'sampleA');
       expect(posts).toHaveLength(0);
       noDispatch();
+    });
+
+    it.each(['withdrawn', 'repriced'] as const)(
+      'proves a lost refusal for a %s offer before a fresh review and one replacement receipt',
+      async (change) => {
+        const { confirmation, recoveryReference, recoveryKey } = await reviewSecond();
+        const repriced = { ...second, premiumMinor: first.premiumMinor };
+        // The portal and pre-claim reads still agree. Only the post-claim read changes.
+        sampleB.quote
+          .mockResolvedValueOnce({ window, offer: second })
+          .mockResolvedValueOnce({ window, offer: second });
+        if (change === 'withdrawn') sampleB.quote.mockRejectedValue(new Error('private outage'));
+        else sampleB.quote.mockResolvedValue({ window, offer: repriced });
+        loseReply = true;
+        await expect(
+          portal.confirmInsuranceSimulation(session, assetId, null, confirmation, 'CONFIRM'),
+        ).resolves.toEqual({ kind: 'RETRY', confirmation });
+        loseReply = false;
+        expect(posts).toEqual([
+          { key: expect.any(String), body: submission(second, disclosure), status: 422 },
+        ]);
+        const original = await attempts.findMany({ where: saleAttemptScope });
+        expect(original).toMatchObject([
+          { state: 'COMPLETED', responseBody: { status: 'UNVERIFIED' } },
+        ]);
+        await replace(sampleB);
+        const reads = bindings.length;
+        corruptProof = 'refusalProof';
+        const retry = { kind: 'RETRY', confirmation: recoveryReference };
+        await expect(pendingStatus(recoveryReference)).resolves.toEqual(retry);
+        expect(bindings).toHaveLength(reads);
+        corruptProof = false;
+        // Repeating the original snapshot cannot restore the refused selection.
+        sampleB.quote.mockResolvedValueOnce({ window, offer: second });
+        await expect(pendingStatus(recoveryReference)).resolves.toEqual(retry);
+        const withdrawn = change === 'withdrawn';
+        if (withdrawn) jest.setSystemTime(tomorrow);
+        const currentWindow = withdrawn ? fixtureSaleWindow(tomorrow) : window;
+        sampleA.quote.mockResolvedValue({ window: currentWindow, offer: first });
+        const result = await pendingStatus(recoveryReference);
+        expect(result).toEqual({
+          kind: 'PRE_DISPATCH_REFUSED',
+          previousTerms: { sample: 'sampleB', window, offer: second },
+          replacement: {
+            kind: 'COMPARISON',
+            quote: {
+              source: 'FIXTURE',
+              window: currentWindow,
+              ...disclosure,
+              offers: { sampleA: first, sampleB: withdrawn ? { status: 'UNAVAILABLE' } : repriced },
+            },
+            tokens: {
+              sampleA: expect.any(String),
+              ...(!withdrawn && { sampleB: expect.any(String) }),
+            },
+          },
+        });
+        const proof = z
+          .strictObject({
+            status: z.literal('PRE_DISPATCH_REFUSED'),
+            refusalProof: z.string().length(43),
+          })
+          .parse(replies.at(-1));
+        expectNotDisclosed(result, [
+          confirmation,
+          recoveryReference,
+          proof.refusalProof,
+          ...firstBindings,
+          ...bindings,
+          sampleA.adapterId,
+          sampleB.adapterId,
+          session.accessToken,
+          'private outage',
+        ]);
+        expect(posts.slice(1)).toEqual(
+          Array(3).fill({
+            key: posts[0]?.key,
+            body: {
+              ...submission(second, disclosure),
+              operation: 'NEW_SALE_STATUS',
+              includeRefusal: true,
+            },
+            status: 200,
+          }),
+        );
+        const sample = withdrawn ? 'sampleA' : 'sampleB';
+        const selected = withdrawn ? first : repriced;
+        const token = z
+          .object({ replacement: z.object({ tokens: z.record(z.string(), z.string()) }) })
+          .parse(result).replacement.tokens[sample];
+        await expect(confirm(token)).resolves.toBeUndefined();
+        const fresh = await reviewToken(token, selected, sample, currentWindow);
+        expect(fresh.confirmation).not.toBe(confirmation);
+        expect(fresh.recoveryReference).not.toBe(recoveryReference);
+        expect(await attempts.findMany({ where: saleAttemptScope })).toEqual(original);
+        for (const provider of [sampleA, sampleB]) {
+          expect(provider.simulate).not.toHaveBeenCalled();
+          expect(provider.lookup).not.toHaveBeenCalled();
+        }
+        const receipt = { ...simulated, sample, window: currentWindow, offer: selected };
+        await expect(
+          portal.confirmInsuranceSimulation(session, assetId, null, fresh.confirmation, 'CONFIRM'),
+        ).resolves.toEqual(receipt);
+        const key = z.uuid().parse(posts.at(-1)?.key);
+        expect(key).not.toBe(posts[0]?.key);
+        const { reference } = z.object({ reference: z.string() }).parse(replies.at(-1));
+        await replace(sampleB);
+        await expect(confirm(fresh.confirmation)).resolves.toEqual(receipt);
+        await expect(pendingStatus(fresh.recoveryReference)).resolves.toEqual(receipt);
+        await expect(
+          portal.recoverInsuranceNewSale(session, assetId, recoveryKey),
+        ).resolves.toEqual(receipt);
+        expect(attempts.createMany).toHaveBeenCalledTimes(2);
+        expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([
+          original[0],
+          expect.objectContaining({
+            key: hashRequest({ organizationId: session.organizationId, key }),
+            state: 'COMPLETED',
+            responseBody: { status: 'SIMULATED', reference },
+          }),
+        ]);
+        expect(sampleA.simulate).toHaveBeenCalledTimes(withdrawn ? 1 : 0);
+        expect(sampleB.simulate).toHaveBeenCalledTimes(withdrawn ? 0 : 1);
+        expect(policies).toEqual([overlappingPolicy]);
+      },
+    );
+
+    it('keeps a lost acknowledgement blocked even if the selected offer disappears', async () => {
+      const { confirmation, recoveryReference } = await reviewSecond();
+      sampleB.simulate.mockRejectedValueOnce(new Error('private dispatch error'));
+      loseReply = true;
+      await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
+      loseReply = false;
+      await replace(sampleB);
+      sampleB.quote.mockRejectedValue(new Error('withdrawn'));
+      sampleB.lookup.mockRejectedValueOnce(new Error('private lookup error'));
+      jest.setSystemTime(tomorrow);
+      const reads = bindings.length;
+      await expect(pendingStatus(recoveryReference)).resolves.toEqual({
+        kind: 'UNVERIFIED',
+        confirmation: recoveryReference,
+      });
+      expect(replies.at(-1)).toEqual({ status: 'UNVERIFIED' });
+      expect(bindings).toHaveLength(reads);
+      expect(sampleA.simulate).not.toHaveBeenCalled();
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleB.lookup.mock.calls).toEqual(sampleB.simulate.mock.calls);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(policies).toEqual([overlappingPolicy]);
     });
 
     it.each(['withdrawn', 'repriced'] as const)(
