@@ -11,7 +11,10 @@ import {
 } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import type { MirrorFacts, ReturnGoodsClient } from '../src/returns/return-goods';
+import { mirrorStepOf } from '../src/returns/return-mirror';
 import { ReturnRepository } from '../src/returns/return.repository';
+import { commandKeyHash } from '../src/returns/return.service';
 import {
   MARKETPLACE_DEAD_LETTER_TOPIC,
   RETURN_MIRROR_CONSUMED_TOPICS,
@@ -155,6 +158,7 @@ describe('return mirror (RUN-005 PR 3)', () => {
   function mirrorWith(
     rules: { partialDispatchAllowed: boolean },
     repository = new ReturnRepository(prisma),
+    goods?: Pick<ReturnGoodsClient, 'mirrorFacts'>,
   ) {
     return new ReturnMirrorConsumer(
       // These database cases drive an enabled handler directly, without subscribing to Kafka.
@@ -166,6 +170,7 @@ describe('return mirror (RUN-005 PR 3)', () => {
       wiring.events,
       rules,
       silent,
+      goods,
     );
   }
 
@@ -373,18 +378,28 @@ describe('return mirror (RUN-005 PR 3)', () => {
       const invalid = event(f, 'RESOLVED');
       await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
       await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+      const balanced = {
+        dispositions: [{ orderLineId: f.lineId, disposition: 'RESTOCK', quantity: 1 }],
+      };
+      const premature = event(
+        f,
+        'RESOLVED',
+        { ...balanced, resolvedAt: '2026-10-16T11:59:59.999Z' },
+        { eventId: invalid.eventId },
+      );
+      await expectRefused(premature, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
       expect(await stored(f)).toMatchObject({ status: 'INSPECTED', version: 5 });
       expect(await history(f)).toHaveLength(5);
       expect(await published(f)).toHaveLength(5);
-      const corrected = event(
-        f,
-        'RESOLVED',
-        {
-          dispositions: [{ orderLineId: f.lineId, disposition: 'RESTOCK', quantity: 1 }],
-        },
-        { eventId: invalid.eventId },
-      );
+      const corrected = event(f, 'RESOLVED', balanced, { eventId: invalid.eventId });
       await deliver(corrected);
+      const resolved = await stored(f);
+      expect(resolved).toMatchObject({ status: 'RESOLVED', version: 6 });
+      const restarted = mirrorWith(STRICT);
+      await expect(deliver(corrected, restarted)).resolves.toBe('SKIPPED');
+      await expect(deliver(invalid, restarted)).resolves.toBe('SKIPPED');
+      expect(await stored(f)).toEqual(resolved);
+      expect(await history(f)).toHaveLength(6);
       expect(await marked(corrected.eventId)).toBe(true);
       expect(await published(f)).toHaveLength(6);
     });
@@ -442,6 +457,62 @@ describe('return mirror (RUN-005 PR 3)', () => {
   });
 
   describe('duplicates and order', () => {
+    it('checks a legacy short receipt against the stored buyer event before accepting recovery', async () => {
+      const f = await authorizedReturn();
+      await deliver(event(f, 'DISPATCHED'));
+      const received = event(f, 'RECEIVED');
+      const resolved = event(f, 'RESOLVED');
+      const full = mirrorStepOf(received);
+      const excess = mirrorStepOf(resolved);
+      if (full?.to !== 'RECEIVED' || excess?.to !== 'RESOLVED')
+        throw new Error('Invalid inventory fixtures');
+      const receipt = {
+        ...full.payload,
+        lines: full.payload.lines.map((line) => ({ ...line, receivedQuantity: 1 })),
+      };
+      const short = { ...received, payload: receipt };
+
+      // Reproduce the old writer at insert time. The actual history and outbox stay immutable.
+      const legacy = new ReturnRepository(prisma);
+      const insert = legacy.insertHistory.bind(legacy);
+      const oldHash = commandKeyHash('EVENT rasta.inventory.v1', f.shipmentId, received.eventId);
+      jest
+        .spyOn(legacy, 'insertHistory')
+        .mockImplementationOnce((tx, row) => insert(tx, { ...row, commandKeyHash: oldHash }));
+      await deliver(short, mirrorWith(STRICT, legacy));
+      await deliver(event(f, 'INSPECTED'));
+      const mirrorFacts = jest.fn<Promise<MirrorFacts>, [string, string]>().mockResolvedValue({
+        receipt: full.payload,
+        resolution: excess.payload,
+      });
+      const consumer = mirrorWith(STRICT, undefined, { mirrorFacts });
+      await expect(deliver(resolved, consumer)).rejects.toMatchObject({
+        reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+      });
+      expect(mirrorFacts).toHaveBeenCalledWith(f.supplier, f.requestId);
+      expect(await marked(resolved.eventId)).toBe(false);
+      expect(await stored(f)).toMatchObject({ status: 'INSPECTED', version: 5 });
+      expect(await history(f)).toHaveLength(5);
+      expect(await published(f)).toHaveLength(5);
+
+      const resolution = {
+        ...excess.payload,
+        dispositions: excess.payload.dispositions.slice(0, 1),
+      };
+      mirrorFacts.mockResolvedValue({ receipt, resolution });
+      await expect(deliver(short, consumer)).resolves.toBe('SKIPPED');
+      const restarted = mirrorWith(STRICT, undefined, { mirrorFacts });
+      await expect(deliver(short, restarted)).resolves.toBe('SKIPPED');
+      expect(mirrorFacts).toHaveBeenCalledTimes(2);
+      const corrected = { ...resolved, payload: resolution };
+      await expect(deliver(corrected, restarted)).resolves.toBeUndefined();
+      await expect(deliver(corrected, consumer)).resolves.toBe('SKIPPED');
+      expect(await marked(resolved.eventId)).toBe(true);
+      expect(await stored(f)).toMatchObject({ status: 'RESOLVED', version: 6 });
+      expect(await history(f)).toHaveLength(6);
+      expect(await published(f)).toHaveLength(6);
+    });
+
     it.each([1, 2])(
       'rolls back a crossed buyer on read %i and accepts the original signal once',
       async (phase) => {
