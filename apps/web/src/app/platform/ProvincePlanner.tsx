@@ -157,7 +157,7 @@ interface FileConfirmation {
   // Every edit creates a new set, so confirmation is scoped to the exact draft reviewed.
   readonly draft: ReadonlySet<ProvinceModule>;
   readonly mode: ImportMode;
-  // Null adds the entire file. Replacement starts with an empty set of local choices.
+  // Null adds the entire file. Replacement keeps only explicitly chosen local modules.
   readonly choices: ReadonlySet<ProvinceModule> | null;
 }
 interface FileCandidate {
@@ -631,7 +631,7 @@ function ProfilePicker({
         {purpose === 'reverse'
           ? 'برای دریافت طرح بازگشت، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
           : target
-            ? 'برای پیش‌نمایش افزودن ماژول‌های جاافتاده، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
+            ? 'برای بررسی اثر طرح و ماژول‌های جاافتاده، فایل JSON نمایهٔ مقصد همین طرح را انتخاب کنید'
             : 'برای پیش‌نمایش افزودن یا حذف ماژول‌ها، جداگانه یا هم‌زمان، فایل JSON نمایهٔ استان در زمان ساخت طرح را انتخاب کنید'}{' '}
         (حداکثر {count(MAX_PLAN_BYTES)} بایت). تطبیق استان فقط در همین مرورگر انجام می‌شود. فایل
         ارسال یا ذخیره نمی‌شود.
@@ -1062,24 +1062,39 @@ function previewImport(
 interface PlanImpactProps {
   readonly plan: ReturnType<typeof compare>;
   readonly navigation: readonly NavigationFunction[];
+  readonly renderRetention?: ((item: ModuleOption) => ReactElement | null) | undefined;
 }
 
-function NavigationImpact({ plan, navigation }: PlanImpactProps): ReactElement {
+function NavigationImpact({
+  plan,
+  navigation,
+  renderRetention,
+  fileComparison = false,
+}: PlanImpactProps & { fileComparison?: boolean }): ReactElement {
+  const title = fileComparison ? 'اثر فایل بر فهرست فعلی شما' : 'اثر بر فهرست فعلی شما';
   const removed: string[] = [];
   const retained: string[] = [];
+  const affected = new Map<ModuleOption, string[]>();
   for (const item of navigation) {
-    if (!plan.removed.some(({ id }) => item.providers.includes(id))) continue;
+    const lost = plan.removed.filter(({ id }) => item.providers.includes(id));
+    if (!lost.length) continue;
     const remaining = plan.proposed.filter(({ id }) => item.providers.includes(id));
     if (!remaining.length) {
       removed.push(item.label);
+      for (const provider of lost) {
+        affected.set(provider, [...(affected.get(provider) ?? []), item.label]);
+      }
     } else if (item.service) {
       const modules = remaining.map(({ label }) => label).join(' و ');
       retained.push(`${item.label} (سرویس ${item.service} با ${modules})`);
     }
   }
   return (
-    <div role="group" aria-label="اثر بر فهرست فعلی شما" dir="rtl">
-      <p className="font-semibold">اثر بر فهرست فعلی شما</p>
+    <div role="group" aria-label={title} dir="rtl">
+      <p className="font-semibold">{title}</p>
+      {fileComparison && (
+        <p>این مقایسه بر اساس ماژول‌های فایل است. اثر ویرایش‌های پیش‌نویس را جداگانه بررسی کنید.</p>
+      )}
       <p className="text-sm leading-7 text-content-muted">
         فقط گزینه‌های قابل مشاهده با نقش و سازمان فعلی شما بررسی می‌شوند. این طرح دسترسی تازه‌ای
         نمی‌دهد.
@@ -1089,11 +1104,23 @@ function NavigationImpact({ plan, navigation }: PlanImpactProps): ReactElement {
         {changes('گزینه‌هایی که با اجرای طرح حذف می‌شوند', removed)}
         {changes('گزینه‌هایی که با سرویس مشترک می‌مانند', retained)}
       </dl>
+      {renderRetention &&
+        [...affected].map(([provider, labels]) => {
+          const action = renderRetention(provider);
+          return (
+            action && (
+              <div key={provider.id} className="mt-3 space-y-2">
+                <p>برای حفظ دسترسی به {labels.join('، ')}</p>
+                {action}
+              </div>
+            )
+          );
+        })}
     </div>
   );
 }
 
-function PlanImpact({ plan, navigation }: PlanImpactProps): ReactElement {
+function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): ReactElement {
   const { added, removed, valid, changed, nextServices, newServices, retiredServices } = plan;
   return (
     <>
@@ -1106,7 +1133,9 @@ function PlanImpact({ plan, navigation }: PlanImpactProps): ReactElement {
       {valid && changed && !newServices.length && !retiredServices.length && (
         <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
       )}
-      {valid && changed && <NavigationImpact plan={plan} navigation={navigation} />}
+      {valid && changed && (
+        <NavigationImpact plan={plan} navigation={navigation} renderRetention={renderRetention} />
+      )}
       {valid && (
         <details className="border-t border-border py-3 text-sm">
           <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
@@ -1122,6 +1151,7 @@ function PlanImpact({ plan, navigation }: PlanImpactProps): ReactElement {
 function FileImpact({
   plan,
   navigation,
+  renderRetention,
   options,
   replacing = false,
 }: PlanImpactProps & {
@@ -1130,7 +1160,7 @@ function FileImpact({
 }): ReactElement {
   return (
     <>
-      <PlanImpact plan={plan} navigation={navigation} />
+      <PlanImpact plan={plan} navigation={navigation} renderRetention={renderRetention} />
       {!plan.changed && <p>{reviewMessages.unchanged}</p>}
       {!plan.valid &&
         (compare(options, plan.closure).valid ? (
@@ -1468,8 +1498,16 @@ export function ProvincePlanner({
     compare(options, active).valid
       ? evidence.fingerprint
       : null;
+  // A destination that only drops modules still needs verification before projecting links.
+  const compareNavigation =
+    validatedDraft &&
+    comparison?.valid &&
+    comparison.consistentCatalog &&
+    navigation.some((item) => comparison.removed.some(({ id }) => item.providers.includes(id)));
   const hasComparisonActions =
-    !pending && comparison && (comparison.hasActions || reverseTarget !== null);
+    !pending &&
+    comparison &&
+    (comparison.hasActions || reverseTarget !== null || compareNavigation);
 
   useEffect(() => {
     if (pendingId || bulkPending || bulkRemoval) preview.current?.focus();
@@ -1478,7 +1516,8 @@ export function ProvincePlanner({
   useEffect(() => {
     // The verified action replaces the file picker. Respect focus moved during the read.
     if (verified && document.activeElement === document.body) {
-      verifiedActions.current?.querySelector<HTMLElement>('button, a[download]')?.focus();
+      const actions = verifiedActions.current;
+      (actions?.querySelector<HTMLElement>('button, a[download]') ?? actions)?.focus();
     }
   }, [verified]);
 
@@ -1536,7 +1575,7 @@ export function ProvincePlanner({
     preview.current?.focus();
   }
 
-  function renderComparisonAddition(item: ModuleOption): ReactElement | null {
+  function renderDraftAddition(item: ModuleOption, intent: 'retain' | 'add'): ReactElement | null {
     // The file identifies a difference. Only the current row supplies prerequisites.
     const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
     if (!needed) return null;
@@ -1548,16 +1587,18 @@ export function ProvincePlanner({
         className="min-h-11 max-w-full"
         onClick={() => {
           if (needed.length) {
-            setPending({ kind: 'addition', id: item.id, fromComparison: true });
+            setPending({ kind: 'addition', id: item.id, fromComparison: intent === 'add' });
             return;
           }
           updateDraft(new Set([...selected, item.id]), 'singleAddition');
           preview.current?.focus();
         }}
       >
-        {needed.length
-          ? 'پیش‌نمایش افزودن «' + item.label + '» به پیش‌نویس'
-          : 'افزودن «' + item.label + '» به پیش‌نویس'}
+        {intent === 'retain'
+          ? (needed.length ? 'پیش‌نمایش حفظ «' : 'حفظ «') + item.label + '» در پیش‌نویس'
+          : needed.length
+            ? 'پیش‌نمایش افزودن «' + item.label + '» به پیش‌نویس'
+            : 'افزودن «' + item.label + '» به پیش‌نویس'}
       </Button>
     );
   }
@@ -1569,12 +1610,29 @@ export function ProvincePlanner({
     preview.current?.focus();
   }
 
-  function reviewFile(mode: ImportMode): void {
+  function reviewFile(mode: ImportMode, keep?: ProvinceModule): void {
     if (!incoming || !draftDiff || (mode === 'add' && !draftDiff.added.length)) return;
+    const choices = new Set(confirmation?.choices);
+    if (keep) choices.add(keep);
+    if (keep && confirmation) confirmationSummary.current?.focus();
     setReview({
       ...incoming,
-      confirmation: { mode, draft: selected, choices: mode === 'add' ? null : new Set() },
+      confirmation: { mode, draft: selected, choices: mode === 'add' ? null : choices },
     });
+  }
+
+  function renderFileRetention(item: ModuleOption): ReactElement | null {
+    if (!incoming || !selected.has(item.id) || adding || pending) return null;
+    return (
+      <Button
+        type="button"
+        tone="secondary"
+        className="min-h-11 max-w-full"
+        onClick={() => reviewFile('replace', item.id)}
+      >
+        حفظ «{item.label}» در پیش‌نمایش جایگزینی
+      </Button>
+    );
   }
 
   function applyFile(): void {
@@ -1666,7 +1724,11 @@ export function ProvincePlanner({
     navigable &&
     hasComparisonActions &&
     (verified ? (
-      <div className="mt-3 space-y-2 border-t border-border pt-3">
+      <div
+        ref={verifiedActions}
+        tabIndex={-1}
+        className="mt-3 space-y-2 border-t border-border pt-3"
+      >
         <p>
           {reverseTarget
             ? 'نمایهٔ مقصد با فایل تطبیق، پیش‌نویس و استان فعلی مطابقت دارد. طرح بازگشت فقط انتخاب فعلی ماژول‌ها را ثبت می‌کند. هیچ تغییری اعمال نمی‌شود.'
@@ -1674,7 +1736,10 @@ export function ProvincePlanner({
               ? 'مقصد طرح با استان فعلی مطابقت دارد. فعال‌سازی ماژول‌ها مرحله‌ای جداگانه است.'
               : 'نمایهٔ مبدأ با طرح و استان فعلی مطابقت دارد.'}
         </p>
-        <div ref={verifiedActions} className="flex flex-wrap gap-2">
+        {compareNavigation && (
+          <NavigationImpact plan={comparison} navigation={navigation} fileComparison />
+        )}
+        <div className="flex flex-wrap gap-2">
           {reverseTarget && typeof evidence?.profile === 'object' && (
             <DestinationBackup
               key={reverseTarget}
@@ -1860,6 +1925,7 @@ export function ProvincePlanner({
                   <FileImpact
                     plan={filePlan}
                     navigation={navigation}
+                    renderRetention={renderFileRetention}
                     options={options}
                     replacing={draftDiff?.changed === true}
                   />
@@ -1936,6 +2002,7 @@ export function ProvincePlanner({
                         <FileImpact
                           plan={reviewed.plan}
                           navigation={navigation}
+                          renderRetention={renderFileRetention}
                           options={options}
                           replacing={!adding}
                         />
@@ -1990,7 +2057,10 @@ export function ProvincePlanner({
                 comparison={staleComparison}
                 controls={
                   staleComparison.completeCatalog && !pending && linkToControl
-                    ? { link: linkToControl, renderAddition: renderComparisonAddition }
+                    ? {
+                        link: linkToControl,
+                        renderAddition: (item) => renderDraftAddition(item, 'add'),
+                      }
                     : undefined
                 }
               >
@@ -2345,7 +2415,15 @@ export function ProvincePlanner({
                       پیش‌نمایش تکمیل پیش‌نیازها
                     </Button>
                   )}
-                  <PlanImpact plan={plan} navigation={navigation} />
+                  <PlanImpact
+                    plan={plan}
+                    navigation={navigation}
+                    renderRetention={
+                      proposal && !confirmation && (!review || verified)
+                        ? (item) => renderDraftAddition(item, 'retain')
+                        : undefined
+                    }
+                  />
                 </>
               )}
               {proposal && (

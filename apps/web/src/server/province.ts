@@ -94,14 +94,44 @@ export function provinceDiscoveryEnabled(view: DiscoveryView): boolean {
 }
 
 export function provincePageEnabled(href: string): boolean {
-  const requirement = provincePageRequirement(href);
-  if (typeof requirement === 'boolean') return requirement;
-  return 'module' in requirement
-    ? moduleEnabled(requirement.module)
-    : serviceEnabled(requirement.service);
+  return pageAvailable(provincePageRequirement(href), moduleEnabled, serviceEnabled);
 }
 
 type PageRequirement = boolean | { module: ProvinceModule } | { service: ProvinceService };
+
+function pageAvailable(
+  requirement: PageRequirement,
+  hasModule: (id: ProvinceModule) => boolean,
+  hasService: (id: ProvinceService) => boolean,
+): boolean {
+  if (typeof requirement === 'boolean') return requirement;
+  return 'module' in requirement ? hasModule(requirement.module) : hasService(requirement.service);
+}
+
+/** Project the live gate onto each module's services without changing the deployment profile. */
+export function provincePageProviders(
+  href: string,
+  dependencies: readonly { id: ProvinceModule; services: ReadonlySet<ProvinceService> }[],
+): { providers: ProvinceModule[]; service?: ProvinceService } | null {
+  const requirement = provincePageRequirement(href);
+  if (
+    typeof requirement === 'boolean' ||
+    !pageAvailable(requirement, moduleEnabled, serviceEnabled)
+  )
+    return null;
+  const providers = dependencies
+    .filter(({ id, services }) =>
+      pageAvailable(
+        requirement,
+        (required) => required === id,
+        (service) => services.has(service),
+      ),
+    )
+    .map(({ id }) => id);
+  // Fixed services survive every valid selection, including existing operations.
+  if (!providers.length || providers.length === dependencies.length) return null;
+  return 'service' in requirement ? { providers, service: requirement.service } : { providers };
+}
 
 /** The live gate and the planner resolve the same route, including contextual discovery views. */
 export function provincePageRequirement(href: string): PageRequirement {
