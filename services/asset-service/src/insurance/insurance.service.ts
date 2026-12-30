@@ -251,6 +251,8 @@ type ListedPolicy = InsurancePolicyView & {
   renewalBlockingPolicyIds?: string[];
 };
 
+type OwnershipBindings = { ownershipBinding: string; receiptBinding: string };
+
 interface WarningCandidate {
   kind: 'policy' | 'inspection';
   id: string;
@@ -501,10 +503,10 @@ export class InsuranceService {
   async renewalReceiptContext(
     assetId: string,
     renewalPolicyId: string,
-  ): Promise<{ ownershipBinding: string; window: InsuranceWindow }> {
+  ): Promise<OwnershipBindings & { window: InsuranceWindow }> {
     this.assertInsuranceEnabled();
     const { organizationId } = this.comparisonAccess();
-    const { ownershipBinding, window } = await this.comparisonContext({
+    const { ownershipBinding, receiptBinding, window } = await this.comparisonContext({
       organizationId,
       assetId,
       renewalPolicyId,
@@ -513,8 +515,8 @@ export class InsuranceService {
       includeOverlap: false,
       bindOwnership: true,
     });
-    if (!ownershipBinding) throw RastaError.notFound('Asset', assetId);
-    return { ownershipBinding, window };
+    if (!ownershipBinding || !receiptBinding) throw RastaError.notFound('Asset', assetId);
+    return { ownershipBinding, receiptBinding, window };
   }
 
   async assertRenewalStatusAccess(
@@ -523,7 +525,7 @@ export class InsuranceService {
     reviewedOwnership: number | string,
     selection: NewSaleSelection,
     purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE',
-  ): Promise<string> {
+  ): Promise<OwnershipBindings> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const { window } = selection;
@@ -536,7 +538,8 @@ export class InsuranceService {
       includeOverlap: false,
       bindOwnership: true,
     });
-    if (!current.ownershipBinding) throw RastaError.notFound('Asset', assetId);
+    if (!current.ownershipBinding || !current.receiptBinding)
+      throw RastaError.notFound('Asset', assetId);
     if (
       current.window.coverage !== window.coverage ||
       current.window.validFrom !== window.validFrom ||
@@ -552,7 +555,7 @@ export class InsuranceService {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
     }
-    return current.ownershipBinding;
+    return { ownershipBinding: current.ownershipBinding, receiptBinding: current.receiptBinding };
   }
 
   async compareQuotes(
@@ -627,6 +630,7 @@ export class InsuranceService {
     window: InsuranceWindow;
     coverageOverlap?: boolean;
     ownershipBinding?: string;
+    receiptBinding?: string;
   }> {
     const {
       organizationId,
@@ -702,10 +706,8 @@ export class InsuranceService {
     if (renewalPolicyId !== undefined && !hasRenewalIdentity(policy)) {
       throw RastaError.notFound('Asset', assetId);
     }
-    const ownershipBinding = needsBinding
-      ? this.verifyOwnershipHistory(request, asset, policy)
-      : undefined;
-    const ownership = { ownershipGeneration, ...(bindOwnership && { ownershipBinding }) };
+    const bindings = needsBinding ? this.verifyOwnershipHistory(request, asset, policy) : undefined;
+    const ownership = { ownershipGeneration, ...(bindOwnership && bindings) };
     const now = new Date();
     if (!policy) {
       const window = fixtureSaleWindow(now);
@@ -751,34 +753,39 @@ export class InsuranceService {
     },
     asset: { ownershipGeneration: number; transfers?: readonly { id: string }[] },
     policy: Pick<ComparisonPolicy, 'id' | 'insurerName' | 'policyNumber' | 'validFrom'> | undefined,
-  ): string {
+  ): OwnershipBindings {
     // Transfer history moves with the asset (ADR-012). Each change appends one
     // unique ID, even on a return at the same timestamp. Refuse a torn read.
     // Hash the IDs instead of the easily enumerable generation counter.
     if (asset.transfers?.length !== asset.ownershipGeneration) {
       throw RastaError.notFound('Asset', assetId);
     }
-    // Both renewal offers share one opaque review binding. Pin the ordered
-    // pair before a sample is chosen.
+    // Keep an adapter-independent digest of the same scoped read for sealed
+    // receipts. Only the original, adapter-bound review leaves this service.
+    const owner = [
+      'rasta:insurance-ownership:v1',
+      organizationId,
+      getContext().userId,
+      assetId,
+      // Expiry is checked through the window. Bind the exact source even if its ID and dates survive a correction.
+      policy
+        ? [policy.id, policy.validFrom.toISOString(), policy.insurerName, policy.policyNumber]
+        : null,
+      asset.transfers.map(({ id }) => id),
+    ];
+    const digest = (fields: readonly unknown[]): string =>
+      createHash('sha256').update(JSON.stringify(fields)).digest('base64url');
+    const receiptBinding = digest(owner);
     const pair = policy ? this.renewalAdapters : undefined;
     const capabilities = saleCapabilities(pair);
-    const ownershipBinding = createHash('sha256')
-      .update(
-        JSON.stringify([
-          'rasta:insurance-ownership:v1',
-          organizationId,
-          getContext().userId,
-          assetId,
-          // Expiry is checked through the window. Bind the exact source even if its ID and dates survive a correction.
-          policy
-            ? [policy.id, policy.validFrom.toISOString(), policy.insurerName, policy.policyNumber]
-            : null,
-          asset.transfers.map(({ id }) => id),
-          ...(pair ? [pair.sampleA.adapterId, pair.sampleB.adapterId] : []),
+    const ownershipBinding = pair
+      ? digest([
+          ...owner,
+          pair.sampleA.adapterId,
+          pair.sampleB.adapterId,
           ...(capabilities ? [capabilities] : []),
-        ]),
-      )
-      .digest('base64url');
+        ])
+      : receiptBinding;
     if (typeof reviewedOwnership === 'string') {
       const provided = Buffer.from(reviewedOwnership);
       if (
@@ -788,7 +795,7 @@ export class InsuranceService {
         throw RastaError.notFound('Asset', assetId);
       }
     }
-    return ownershipBinding;
+    return { ownershipBinding, receiptBinding };
   }
 
   private renewalDecision(
