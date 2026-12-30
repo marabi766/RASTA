@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { render } from '@testing-library/react';
+import { act, fireEvent, render, within } from '@testing-library/react';
 
 import { pickSubmitAndRead } from '@/test/refusal';
 
@@ -19,6 +19,7 @@ import { RecordCostForm, RecordPartForm } from './maintenance/[id]/RepairOrderFo
 import { StatementCommandForm } from './contracts/[id]/StatementCommandForm';
 import { bindingOf } from '@/test/unresolved-binding';
 import { SubmitQualificationForm } from './suppliers/SupplierForms';
+import { reviewQualification } from './suppliers/supplier-registration.fixture';
 
 /**
  * A `<select>` keeps the choice a person made after an attempt is refused.
@@ -274,6 +275,12 @@ const CASES = [
   {
     form: 'send a supplier qualification request (capability)',
     select: 'capability',
+    submit: async (container: HTMLElement) => {
+      await reviewQualification(container);
+      await act(async () => {
+        fireEvent.click(within(container).getByRole('button', { name: 'ارسال درخواست صلاحیت' }));
+      });
+    },
     mount: () => (
       <SubmitQualificationForm
         supplierId="SUP_01J00000000000000000000000"
@@ -292,10 +299,12 @@ const CASES = [
 ] as const;
 
 describe('a select keeps the choice after the action refuses the attempt and the form is reset', () => {
-  it.each(CASES)('$form — $select', async ({ mount, select }) => {
+  it.each(CASES)('$form — $select', async (entry) => {
+    const { mount, select } = entry;
+    const submit = entry.select === 'capability' ? entry.submit : undefined;
     const { container } = render(mount());
 
-    const { picked, shownAfter } = await pickSubmitAndRead(container, select);
+    const { picked, shownAfter } = await pickSubmitAndRead(container, select, submit);
 
     expect(shownAfter).toBe(picked);
   });
