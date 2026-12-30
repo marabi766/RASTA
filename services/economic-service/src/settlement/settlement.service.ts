@@ -80,6 +80,67 @@ type SettlementTransaction = Prisma.TransactionGetPayload<{
   select: typeof settlementTransactionSelect;
 }>;
 
+const settlementJournalSelect = {
+  id: true,
+  organizationId: true,
+  transactionId: true,
+  journalType: true,
+  reversesId: true,
+  postedBy: true,
+  postedAt: true,
+  entries: {
+    select: {
+      organizationId: true,
+      direction: true,
+      amountMinor: true,
+      currency: true,
+      account: {
+        select: { purpose: true, accountType: true, organizationId: true, currency: true },
+      },
+    },
+  },
+} satisfies Prisma.JournalSelect;
+
+type SettlementJournal = Prisma.JournalGetPayload<{ select: typeof settlementJournalSelect }>;
+
+const settlementHoldSelect = {
+  status: true,
+  resolvedJournalId: true,
+  amountMinor: true,
+  currency: true,
+} satisfies Prisma.WalletHoldSelect;
+
+type SettlementHold = Prisma.WalletHoldGetPayload<{ select: typeof settlementHoldSelect }>;
+
+function settlementTransactionWhere(row: SettlementRow): Prisma.TransactionWhereInput {
+  return {
+    id: row.transactionId,
+    organizationId: row.organizationId,
+    counterpartyOrganizationId: row.payeeOrganizationId,
+  };
+}
+
+function settlementJournalWhere(row: SettlementRow): Prisma.JournalWhereInput {
+  return {
+    id: row.journalId,
+    organizationId: row.organizationId,
+    transactionId: row.transactionId,
+    journalType: 'SETTLEMENT',
+  };
+}
+
+// Keep transaction_holds' payer and wallet scope. Even after reversal, only
+// resolutions by the original journal determine how the settlement was funded.
+function settlementHoldWhere(row: SettlementRow): Prisma.WalletHoldWhereInput {
+  return {
+    organizationId: row.organizationId,
+    wallet: { organizationId: row.organizationId },
+    reference: row.transactionId,
+    referenceType: 'TRANSACTION',
+    OR: [{ status: 'ACTIVE' }, { resolvedJournalId: row.journalId }],
+  };
+}
+
 /**
  * Settlement — the one operation this whole service is arranged around
  * (docs/10 § 10.10, ADR-031).
@@ -266,75 +327,55 @@ export class SettlementService {
     settlement: SettlementRow,
     invalid: () => RastaError,
   ): Promise<void> {
-    const { organizationId, transactionId, payeeOrganizationId, settledAt } = settlement;
     // The caller can be a delegate. Read only the authorised payer's original journal,
     // including the payee and platform legs that a single tenant cannot see alone.
-    const journal = await runUnscoped(
+    const posting = await runUnscoped(
       'verify the authorised settlement across its counterparties',
       () =>
         this.prisma.client.journal.findFirst({
-          where: {
-            id: settlement.journalId,
-            organizationId,
-            transactionId,
-            journalType: 'SETTLEMENT',
-          },
-          select: {
-            id: true,
-            organizationId: true,
-            transactionId: true,
-            journalType: true,
-            reversesId: true,
-            postedBy: true,
-            postedAt: true,
-            entries: {
-              select: {
-                organizationId: true,
-                direction: true,
-                amountMinor: true,
-                currency: true,
-                account: {
-                  select: {
-                    purpose: true,
-                    accountType: true,
-                    organizationId: true,
-                    currency: true,
-                  },
-                },
-              },
-            },
-          },
+          where: settlementJournalWhere(settlement),
+          select: settlementJournalSelect,
         }),
     );
-    if (
-      !journal ||
-      journal.id !== settlement.journalId ||
-      journal.organizationId !== organizationId ||
-      journal.transactionId !== transactionId ||
-      journal.journalType !== 'SETTLEMENT' ||
-      journal.reversesId !== null ||
-      journal.postedBy !== settlement.settledBy ||
-      journal.postedAt?.getTime() !== settledAt.getTime()
-    )
-      throw invalid();
-
-    const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
-    // Keep transaction_holds' payer and wallet scope. Even after reversal, only
-    // resolutions by the original journal determine how the settlement was funded.
+    const journal = this.requireSettlementJournal(settlement, posting, invalid);
     const holds = await runUnscoped(
       'verify the authorised payer’s transaction holds for settlement detail or replay',
       () =>
         this.prisma.client.walletHold.findMany({
-          where: {
-            organizationId,
-            wallet: { organizationId },
-            reference: transactionId,
-            referenceType: 'TRANSACTION',
-            OR: [{ status: 'ACTIVE' }, { resolvedJournalId: journal.id }],
-          },
-          select: { status: true, resolvedJournalId: true, amountMinor: true, currency: true },
+          where: settlementHoldWhere(settlement),
+          select: settlementHoldSelect,
         }),
     );
+    this.verifySettlementEntries(settlement, journal, holds, invalid);
+  }
+
+  private requireSettlementJournal(
+    settlement: SettlementRow,
+    journal: SettlementJournal | null | undefined,
+    invalid: () => RastaError,
+  ): SettlementJournal {
+    if (
+      !journal ||
+      journal.id !== settlement.journalId ||
+      journal.organizationId !== settlement.organizationId ||
+      journal.transactionId !== settlement.transactionId ||
+      journal.journalType !== 'SETTLEMENT' ||
+      journal.reversesId !== null ||
+      journal.postedBy !== settlement.settledBy ||
+      journal.postedAt?.getTime() !== settlement.settledAt.getTime()
+    )
+      throw invalid();
+    return journal;
+  }
+
+  private verifySettlementEntries(
+    settlement: SettlementRow,
+    journal: SettlementJournal,
+    holds: readonly SettlementHold[],
+    invalid: () => RastaError,
+  ): void {
+    const { organizationId, payeeOrganizationId } = settlement;
+    const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
     // A direct debit requires no resolution. A conflicting or second resolution
     // invalidates the posting even when another hold matches the exact terms.
     const resolutions = holds.filter((hold) => hold.resolvedJournalId === journal.id);
@@ -988,12 +1029,7 @@ export class SettlementService {
       'verify the exact transaction and commission of the authorised settlement for either party',
       () =>
         this.prisma.client.transaction.findFirst({
-          where: {
-            ...scope.transaction,
-            id: row.transactionId,
-            organizationId: row.organizationId,
-            counterpartyOrganizationId: row.payeeOrganizationId,
-          },
+          where: { ...scope.transaction, ...settlementTransactionWhere(row) },
           select: settlementTransactionSelect,
         }),
     );
@@ -1001,6 +1037,57 @@ export class SettlementService {
     this.verifySettlementTransaction(row, transaction, absent);
     await this.verifySettlementJournal(row, absent);
     return row;
+  }
+
+  /** Verify a bounded page in batches. Each OR branch binds one exact posting
+   * to its own parties, even when the payee received funds from many payers. */
+  private async verifySettlementPage(
+    rows: readonly SettlementRow[],
+    transactionScope: Prisma.TransactionWhereInput,
+    invalid: () => RastaError,
+  ): Promise<void> {
+    const transactions = await this.prisma.client.transaction.findMany({
+      where: { AND: [transactionScope, { OR: rows.map(settlementTransactionWhere) }] },
+      select: settlementTransactionSelect,
+    });
+    const byTransaction = new Map(transactions.map((tx) => [tx.id, tx]));
+    for (const row of rows) {
+      const transaction = byTransaction.get(row.transactionId);
+      if (!transaction) throw invalid();
+      this.verifySettlementTransaction(row, transaction, invalid);
+    }
+
+    const journals = await this.prisma.client.journal.findMany({
+      where: { OR: rows.map(settlementJournalWhere) },
+      select: settlementJournalSelect,
+    });
+    const byJournal = new Map(journals.map((journal) => [journal.id, journal]));
+    const postings = new Map<
+      string,
+      {
+        row: SettlementRow;
+        journal: SettlementJournal;
+        holds: SettlementHold[];
+      }
+    >();
+    for (const row of rows) {
+      if (postings.has(row.transactionId)) throw invalid();
+      const journal = this.requireSettlementJournal(row, byJournal.get(row.journalId), invalid);
+      postings.set(row.transactionId, { row, journal, holds: [] });
+    }
+
+    const holds = await this.prisma.client.walletHold.findMany({
+      where: { OR: rows.map(settlementHoldWhere) },
+      select: { ...settlementHoldSelect, organizationId: true, reference: true },
+    });
+    for (const hold of holds) {
+      const posting = postings.get(hold.reference);
+      if (!posting || hold.organizationId !== posting.row.organizationId) throw invalid();
+      posting.holds.push(hold);
+    }
+    for (const { row, journal, holds } of postings.values()) {
+      this.verifySettlementEntries(row, journal, holds, invalid);
+    }
   }
 
   /**
@@ -1026,9 +1113,10 @@ export class SettlementService {
     organizationId: string,
     params: { incoming: boolean; limit: number; cursor?: string },
   ): Promise<SettlementRow[]> {
+    const { transaction } = this.transactionScope();
     const scope: Prisma.SettlementWhereInput = {
       ...(params.incoming ? { payeeOrganizationId: organizationId } : { organizationId }),
-      ...this.transactionScope(),
+      transaction,
     };
 
     const read = async (): Promise<SettlementRow[]> => {
@@ -1037,16 +1125,35 @@ export class SettlementService {
           .findFirst({ where: { AND: [scope, { id }] }, select: { id: true, settledAt: true } })
           .then((row) => (row ? { at: row.settledAt, id: row.id } : null)),
       );
-      return this.prisma.client.settlement.findMany({
+      const rows = await this.prisma.client.settlement.findMany({
         where: boundary ? { AND: [scope, after('settledAt', boundary)] } : scope,
         orderBy: [{ settledAt: 'desc' }, { id: 'desc' }],
         take: params.limit,
       });
+      if (!rows.length) return rows;
+
+      // Fail the whole page before disclosing amounts. Silently dropping a row
+      // could truncate keyset pagination and hide subsequent valid settlements.
+      const invalid = () => RastaError.internal('Inconsistent settlement evidence');
+      for (const row of rows) {
+        const party = params.incoming ? row.payeeOrganizationId : row.payerOrganizationId;
+        if (
+          !row.transactionId ||
+          !row.organizationId ||
+          !row.payeeOrganizationId ||
+          row.organizationId === row.payeeOrganizationId ||
+          row.organizationId !== row.payerOrganizationId ||
+          party !== organizationId
+        )
+          throw invalid();
+      }
+      await this.verifySettlementPage(rows, transaction, invalid);
+      return rows;
     };
 
     return params.incoming
       ? runUnscoped(
-          'a payee reads settlements where it is the counterparty, narrowed to its own id',
+          'a payee reads its own settlements and verifies evidence bound to each exact payer and transaction',
           read,
         )
       : read();

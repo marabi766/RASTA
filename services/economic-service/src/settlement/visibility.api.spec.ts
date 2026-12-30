@@ -1,7 +1,12 @@
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Logger } from '@rasta/logging';
-import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
+import {
+  AllExceptionsFilter,
+  RolesGuard,
+  currentUnscopedReason,
+  runWithContext,
+} from '@rasta/nest-common';
 import type { NextFunction, Request, Response } from 'express';
 import request from 'supertest';
 import { LedgerService } from '../ledger/ledger.service';
@@ -92,8 +97,8 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
   let roles: string[];
   const env = { RASTA_PROVINCE_PROFILE: '' };
   const settlement = { findFirst: jest.fn(), findMany: jest.fn() };
-  const transaction = { findFirst: jest.fn() };
-  const journal = { findFirst: jest.fn() };
+  const transaction = { findFirst: jest.fn(), findMany: jest.fn() };
+  const journal = { findFirst: jest.fn(), findMany: jest.fn() };
   const walletHold = { findMany: jest.fn() };
 
   beforeAll(async () => {
@@ -148,7 +153,9 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     settlement.findFirst.mockReset().mockResolvedValue(null);
     settlement.findMany.mockReset().mockResolvedValue([]);
     transaction.findFirst.mockReset().mockResolvedValue(settled);
+    transaction.findMany.mockReset().mockResolvedValue([settled]);
     journal.findFirst.mockReset().mockResolvedValue(posting);
+    journal.findMany.mockReset().mockResolvedValue([posting]);
     walletHold.findMany.mockReset().mockResolvedValue([]);
     env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     roles = ['ORGANIZATION_ADMIN'];
@@ -315,7 +322,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
         entries: [debit, credit, { ...fee, account: { ...fee.account, organizationId: 'other' } }],
       },
     ],
-  ] as const)('refuses detail with %s', async (_label, payment, journalRow) => {
+  ] as const)('refuses detail and history with %s', async (_label, payment, journalRow) => {
     settlement.findFirst.mockResolvedValue(row);
     transaction.findFirst.mockResolvedValue(payment);
     journal.findFirst.mockResolvedValue(journalRow);
@@ -323,6 +330,19 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     expect(body.code).toBe('NOT_FOUND');
     expect(JSON.stringify(body)).not.toContain(row.grossAmountMinor.toString());
     expect(JSON.stringify(body)).not.toContain(row.journalId);
+
+    settlement.findMany.mockResolvedValue([row]);
+    transaction.findMany.mockResolvedValue(payment ? [payment] : []);
+    journal.findMany.mockResolvedValue(journalRow ? [journalRow] : []);
+    for (const incoming of [false, true]) {
+      organizationId = incoming ? row.payeeOrganizationId : row.payerOrganizationId;
+      const history = await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+      expect(history.body.code).toBe('INTERNAL_ERROR');
+      expect(history.body).not.toHaveProperty('items');
+      expect(history.text).not.toContain(row.grossAmountMinor.toString());
+      expect(history.text).not.toContain(row.journalId);
+      expect(history.text).not.toContain(row.id);
+    }
   });
 
   it('refuses an unbalanced posting even if each entry matches its recorded amount', async () => {
@@ -378,6 +398,218 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     });
   });
 
+  describe.each([false, true])('settlement history (incoming=%s)', (incoming) => {
+    const payer = incoming ? 'another-payer' : row.payerOrganizationId;
+    const payee = incoming ? row.payeeOrganizationId : 'another-payee';
+    const other = {
+      ...row,
+      id: 'STL_' + 'B'.repeat(26),
+      transactionId: 'TX_2',
+      journalId: 'JRN_2',
+      organizationId: payer,
+      payerOrganizationId: payer,
+      payeeOrganizationId: payee,
+      actingOrganizationId: payer,
+    };
+    const otherPayment = {
+      ...settled,
+      id: other.transactionId,
+      organizationId: payer,
+      counterpartyOrganizationId: payee,
+      status: 'REVERSED',
+      commission: {
+        ...commission,
+        organizationId: payee,
+        transactionId: other.transactionId,
+        journalId: other.journalId,
+      },
+    };
+    const otherPosting = {
+      ...posting,
+      id: other.journalId,
+      transactionId: other.transactionId,
+      organizationId: payer,
+      entries: [
+        leg('DEBIT', 'ESCROW', payer, other.grossAmountMinor),
+        leg('CREDIT', 'WALLET', payee, other.netAmountMinor),
+        fee,
+      ],
+    };
+    const released = {
+      organizationId: payer,
+      reference: other.transactionId,
+      status: 'RELEASED',
+      resolvedJournalId: other.journalId,
+      amountMinor: other.grossAmountMinor,
+      currency: other.currency,
+    };
+    beforeEach(() => {
+      organizationId = incoming ? row.payeeOrganizationId : row.payerOrganizationId;
+      settlement.findMany.mockResolvedValue([other, row]);
+      transaction.findMany.mockResolvedValue([
+        { ...settled, status: 'PARTIALLY_REVERSED' },
+        otherPayment,
+      ]);
+      journal.findMany.mockResolvedValue([posting, otherPosting]);
+      walletHold.findMany.mockResolvedValue([released]);
+    });
+
+    it('pages tied original postings in order with evidence scoped to each pair of parties', async () => {
+      const cursor = 'STL_' + 'C'.repeat(26);
+      settlement.findFirst.mockResolvedValue({ id: cursor, settledAt: row.settledAt });
+      const { body } = await request(app.getHttpServer())
+        .get(path)
+        .query({ incoming, limit: 2, cursor })
+        .expect(200);
+      const page = [other, row];
+      expect(body.items).toEqual(
+        page.map((item) => ({
+          id: item.id,
+          transactionId: item.transactionId,
+          journalId: item.journalId,
+          payerOrganizationId: item.payerOrganizationId,
+          payeeOrganizationId: item.payeeOrganizationId,
+          grossAmountMinor: item.grossAmountMinor.toString(),
+          netAmountMinor: item.netAmountMinor.toString(),
+          commissionAmountMinor: item.commissionAmountMinor.toString(),
+          currency: item.currency,
+          settledAt: item.settledAt.toISOString(),
+        })),
+      );
+      const party = incoming ? { payeeOrganizationId: organizationId } : { organizationId };
+      expect(settlement.findMany).toHaveBeenCalledWith({
+        where: {
+          AND: [
+            { ...party, ...procurementScope },
+            {
+              OR: [
+                { settledAt: { lt: row.settledAt } },
+                { settledAt: row.settledAt, id: { lt: cursor } },
+              ],
+            },
+          ],
+        },
+        take: 2,
+        orderBy: [{ settledAt: 'desc' }, { id: 'desc' }],
+      });
+      expect(transaction.findMany).toHaveBeenCalledTimes(1);
+      expect(transaction.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            AND: [
+              procurementScope.transaction,
+              {
+                OR: page.map((item) => ({
+                  id: item.transactionId,
+                  organizationId: item.organizationId,
+                  counterpartyOrganizationId: item.payeeOrganizationId,
+                })),
+              },
+            ],
+          },
+        }),
+      );
+      expect(journal.findMany).toHaveBeenCalledTimes(1);
+      expect(journal.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            OR: page.map((item) => ({
+              id: item.journalId,
+              organizationId: item.organizationId,
+              transactionId: item.transactionId,
+              journalType: 'SETTLEMENT',
+            })),
+          },
+        }),
+      );
+      expect(walletHold.findMany).toHaveBeenCalledTimes(1);
+      expect(walletHold.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            OR: page.map((item) => ({
+              organizationId: item.organizationId,
+              wallet: { organizationId: item.organizationId },
+              reference: item.transactionId,
+              referenceType: 'TRANSACTION',
+              OR: [{ status: 'ACTIVE' }, { resolvedJournalId: item.journalId }],
+            })),
+          },
+        }),
+      );
+    });
+
+    it('keeps the payer guard on every outgoing evidence read for a settled payment', async () => {
+      const crossings: boolean[] = [];
+      const read = (records: unknown[]) => async (): Promise<unknown[]> => {
+        crossings.push(currentUnscopedReason() !== undefined);
+        return records;
+      };
+      settlement.findMany.mockImplementation(read([row]));
+      transaction.findMany.mockImplementation(read([settled]));
+      journal.findMany.mockImplementation(read([posting]));
+      walletHold.findMany.mockImplementation(read([]));
+      const { body } = await request(app.getHttpServer()).get(path).query({ incoming }).expect(200);
+      expect(body.items).toHaveLength(1);
+      expect(body.items[0].id).toBe(row.id);
+      expect(crossings).toEqual([incoming, incoming, incoming, incoming]);
+    });
+
+    it('refuses another organization’s cursor before reading the page or evidence', async () => {
+      organizationId = 'foreign';
+      const response = await request(app.getHttpServer())
+        .get(path)
+        .query({ incoming, cursor: row.id })
+        .expect(400);
+      expect(response.body.code).toBe('VALIDATION_FAILED');
+      expect(response.text).not.toContain(row.id);
+      const party = incoming ? { payeeOrganizationId: organizationId } : { organizationId };
+      expect(settlement.findFirst).toHaveBeenCalledWith({
+        where: { AND: [{ ...party, ...procurementScope }, { id: row.id }] },
+        select: { id: true, settledAt: true },
+      });
+      expect(settlement.findMany).not.toHaveBeenCalled();
+      expect(transaction.findMany).not.toHaveBeenCalled();
+      expect(journal.findMany).not.toHaveBeenCalled();
+      expect(walletHold.findMany).not.toHaveBeenCalled();
+    });
+
+    it('withholds the whole page when a later journal belongs to another transaction', async () => {
+      journal.findMany.mockResolvedValue([
+        otherPosting,
+        { ...posting, transactionId: other.transactionId },
+      ]);
+      const result = await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+      expect(result.body.code).toBe('INTERNAL_ERROR');
+      expect(result.body).not.toHaveProperty('items');
+      expect(result.text).not.toContain(other.id);
+      expect(result.text).not.toContain(row.grossAmountMinor.toString());
+    });
+
+    it.each([
+      ['missing release', []],
+      ['duplicate release', [released, released]],
+      ['foreign payer', [{ ...released, organizationId: 'foreign' }]],
+      ['wrong amount', [{ ...released, amountMinor: released.amountMinor - 1n }]],
+      ['active hold', [released, { ...released, status: 'ACTIVE', resolvedJournalId: null }]],
+    ] as const)(
+      'refuses a reversed transaction with invalid escrow evidence (%s)',
+      async (_label, holds) => {
+        walletHold.findMany.mockResolvedValue(holds);
+        const result = await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+        expect(result.body.code).toBe('INTERNAL_ERROR');
+        expect(result.body).not.toHaveProperty('items');
+      },
+    );
+
+    it('does not follow a row outside the requested side to its evidence', async () => {
+      organizationId = incoming ? row.payerOrganizationId : row.payeeOrganizationId;
+      await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+      expect(transaction.findMany).not.toHaveBeenCalled();
+      expect(journal.findMany).not.toHaveBeenCalled();
+      expect(walletHold.findMany).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(
     [
       { modules: ['procurement', 'rfq'], filter: procurementScope },
@@ -414,6 +646,9 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
         select: { id: true, settledAt: true },
       });
       expect(settlement.findMany).toHaveBeenCalledTimes(1);
+      expect(transaction.findMany).not.toHaveBeenCalled();
+      expect(journal.findMany).not.toHaveBeenCalled();
+      expect(walletHold.findMany).not.toHaveBeenCalled();
 
       settlement.findFirst.mockResolvedValue(row);
       await request(app.getHttpServer()).get(`${list}&cursor=${row.id}`).expect(200);
@@ -464,6 +699,9 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       expect(settlement.findMany).not.toHaveBeenCalled();
       expect(transaction.findFirst).not.toHaveBeenCalled();
       expect(journal.findFirst).not.toHaveBeenCalled();
+      expect(transaction.findMany).not.toHaveBeenCalled();
+      expect(journal.findMany).not.toHaveBeenCalled();
+      expect(walletHold.findMany).not.toHaveBeenCalled();
     },
   );
 });
