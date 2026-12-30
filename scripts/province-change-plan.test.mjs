@@ -1,6 +1,7 @@
 // @ts-check
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   mkdirSync,
@@ -12,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import activation from '../packages/config/province-activation.fixture.json' with { type: 'json' };
@@ -76,6 +77,8 @@ const mismatch = 'Change evidence does not match the active province profile.';
 const exportMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse' };
 const invalidProposal = 'Invalid province change proposal.';
 const staleProposal = 'The proposal does not match this deployment selection.';
+const reviewFailure =
+  'Previous profile withheld. Recheck the exact reverse plan and destination backup against the local review.';
 const retained = [
   'rasta_asset',
   'rasta_audit',
@@ -547,7 +550,8 @@ test('adding insurance to parts and rolling back toggles the notification asset 
 /**
  * @param {import('node:test').TestContext} t
  * @param {'rewards' | 'insurance'} added
- * @param {typeof base} enabled
+ * @param {{ provinceId: string, modules: string[] }} enabled
+ * @returns {Promise<void>}
  */
 async function checkPartsActivation(t, added, enabled) {
   const current = activation.partsOnly;
@@ -586,7 +590,8 @@ async function checkPartsActivation(t, added, enabled) {
     await checkProvinceChange(reverse, { ...original.env, ...selection }),
     invalidBackup,
   );
-  const active = { ...fixture(t, enabled, retained).env, ...selection };
+  const next = fixture(t, enabled, retained);
+  const active = { ...next.env, ...selection };
   assert.deepEqual(await provinceBundlePlan(active), activated);
   assert.deepEqual(await verifyChangeEvidence(evidence, active), { kind: 'active-profile-match' });
   for (const { change, env, enable, disable, target } of [
@@ -607,9 +612,11 @@ async function checkPartsActivation(t, added, enabled) {
     assert.equal(preview.rollbackBackup, 'verified');
   }
 
+  const plan = reversePlanBytes(reverse);
   const rollback = {
     ...active,
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
+    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(plan, next),
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
   };
@@ -624,17 +631,11 @@ async function checkPartsActivation(t, added, enabled) {
     1,
     staleProposal,
   );
-  offline(
-    [script],
-    reverse,
-    { ...rollback, RASTA_PROVINCE_PROFILE: foreignTarget },
-    1,
-    staleProposal,
-  );
+  offline([script], plan, { ...rollback, RASTA_PROVINCE_PROFILE: foreignTarget }, 1, staleProposal);
   const neighbor = { RASTA_PROVINCE_PROFILE: foreignTarget };
   assert.deepEqual(await verifyChangeEvidence(evidence, neighbor), { error: mismatch });
 
-  const previous = offline([script], reverse, rollback);
+  const previous = offline([script], plan, rollback);
   assert.equal(previous, JSON.stringify(current) + '\n');
   const restored = { RASTA_PROVINCE_PROFILE: previous };
   assert.deepEqual(await provinceBundlePlan(restored), before.plan);
@@ -766,6 +767,56 @@ test('reverse export requires a valid change and a complete verified backup, eve
 });
 
 /**
+ * The CLI terminates stdout with LF. The reviewed file is the exact JSON payload.
+ * @param {string} output
+ * @returns {string}
+ */
+function reversePlanBytes(output) {
+  const plan = JSON.stringify(JSON.parse(output));
+  assert.equal(output, plan + '\n');
+  return plan;
+}
+
+/**
+ * @param {string | Buffer} bytes
+ * @returns {string}
+ */
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Build the browser's companion independently from the selected fixture files.
+ * @param {string} plan
+ * @param {ReturnType<typeof fixture>} destination
+ * @returns {string}
+ */
+function writeReview(plan, { root, directory }) {
+  const digest = sha256(plan);
+  let total = 0;
+  const rows = readdirSync(directory)
+    .sort()
+    .map((file) => {
+      const bytes = readFileSync(join(directory, file));
+      total += bytes.length;
+      return [basename(file, '.dump'), bytes.length, sha256(bytes)];
+    });
+  const reference = sha256(JSON.stringify(['rasta-province-reverse-review-v1', digest, rows]));
+  const report = `گزارش تطبیق پشتیبان مقصد با طرح بازگشت رستا — نسخهٔ ۱
+اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.
+حجم کل ${rows.length.toLocaleString('fa-IR')} فایل بررسی‌شده ${total.toLocaleString('fa-IR')} بایت است.
+اثر انگشت فایل طرح بازگشت (SHA-256)
+${digest}
+شناسهٔ تطبیق طرح و مجموعهٔ پشتیبان مقصد (SHA-256)
+${reference}
+برای مقایسه، طرح و همهٔ فایل‌ها را دوباره بررسی کنید. این گزارش اصالت یا تازگی فایل‌ها را ثابت نمی‌کند.
+این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.`;
+  const path = join(root, digest + '.txt');
+  writeFileSync(path, report, { mode: 0o600 });
+  return path;
+}
+
+/**
  * @param {import('node:test').TestContext} t
  * @param {string[]} [modules]
  * @param {string} [database]
@@ -774,12 +825,13 @@ function previousFixture(t, modules = upgraded.modules, database = required) {
   const original = fixture(t);
   const proposal = JSON.stringify({ ...example, modules });
   const current = offline([script], proposal, { ...original.env, ...forwardMode });
-  const reverse = offline([script], proposal, { ...original.env, ...exportMode });
+  const reverse = reversePlanBytes(offline([script], proposal, { ...original.env, ...exportMode }));
   const next = fixture(t, JSON.parse(current), [...retained, database]);
   const env = {
     ...next.env,
     RASTA_PROVINCE_PROFILE: current,
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
+    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverse, next),
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
   };
@@ -820,6 +872,48 @@ test('upgrade then previous export restores the exact province, modules and serv
   launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_PROCUREMENT', 'bundle');
   // Only the reinstated owner's setting reaches the database guard. No URL is supplied.
   launch(profile, bundle.digest, 'inventory-service', 'DATABASE_URL_INVENTORY', 'database');
+});
+
+test('previous export refuses a missing review even with two valid backups', (t) => {
+  const { env, next, reverse } = previousFixture(t);
+  for (const review of [undefined, '', join(next.root, 'missing-review.txt')]) {
+    offline([script], reverse, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: review }, 1, reviewFailure);
+  }
+});
+
+test('previous export refuses a review for different plan bytes', (t) => {
+  const { env, next, reverse } = previousFixture(t);
+  const other = JSON.stringify({ ...JSON.parse(reverse), modules: ['parts'] });
+  const stale = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(other, next) };
+  offline([script], reverse, stale, 1, reviewFailure);
+  offline([script], reverse + '\n', env, 1, reviewFailure);
+});
+
+test('previous export refuses an edited review even when the digests are intact', (t) => {
+  const { env, reverse } = previousFixture(t);
+  const path = env.RASTA_PROVINCE_REVERSE_REVIEW;
+  const report = readFileSync(path, 'utf8');
+  writeFileSync(path, report.slice(0, -1));
+  offline([script], reverse, env, 1, reviewFailure);
+});
+
+test('previous export refuses a stale review after replacing a dump and its manifest', async (t) => {
+  const { env, next, reverse } = previousFixture(t);
+  writeFileSync(
+    join(next.directory, required + '.dump'),
+    'synthetic-private-' + required.toUpperCase(),
+  );
+  const refreshed = offline(
+    [planner, '--create-dump-manifest', next.directory],
+    JSON.stringify([...retained, required]),
+    next.env,
+  );
+  next.install(next.restore, refreshed);
+  const profile = JSON.stringify({ ...base, modules: ['inventory', 'parts'] });
+  assert.deepEqual(await createPreviousProfile(reverse, env), { profile });
+  offline([script], reverse, env, 1, reviewFailure);
+  const reviewed = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverse, next) };
+  assert.equal(offline([script], reverse, reviewed), profile + '\n');
 });
 
 test('previous profile rejects the replaced bundle and backup evidence even with identical owners', async (t) => {
@@ -864,10 +958,18 @@ test('previous profile rejects the replaced bundle and backup evidence even with
 
 test('previous export requires a valid reverse proposal and both independent backups', async (t) => {
   const { env, original, next, reverse } = previousFixture(t);
-  offline([script], upgrade, env, 1, staleProposal);
-  offline([script], reverse, { ...env, ...config }, 1, staleProposal);
-  const edited = { ...JSON.parse(reverse), provinceId: 'another-province' };
-  offline([script], JSON.stringify(edited), env, 1, invalidProposal);
+  // Supply matching reviews so these cases reach the planner's own proposal checks.
+  const stale = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(upgrade, next) };
+  offline([script], upgrade, stale, 1, staleProposal);
+  const reverted = {
+    ...env,
+    ...original.env,
+    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverse, original),
+  };
+  offline([script], reverse, reverted, 1, staleProposal);
+  const edited = JSON.stringify({ ...JSON.parse(reverse), provinceId: 'another-province' });
+  const malformed = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(edited, next) };
+  offline([script], edited, malformed, 1, invalidProposal);
   offline(
     [script],
     reverse,
@@ -963,7 +1065,8 @@ test('matching services cannot disguise a different reverse destination or reuse
     ...JSON.parse(reverse),
     modules: ['inventory', 'parts', 'rewards'],
   });
-  offline([script], edited, env, 1, originalFailure);
+  const reviewed = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(edited, next) };
+  offline([script], edited, reviewed, 1, originalFailure);
 });
 
 test('both trusted manifests must match the current province and selection even with identical owners', async (t) => {
