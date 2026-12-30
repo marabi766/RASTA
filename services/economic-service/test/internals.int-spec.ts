@@ -11,6 +11,7 @@ import {
   cleanup,
   fundWallet,
   newPrisma,
+  readBalances,
   tenants,
   testEnv,
   wire,
@@ -505,8 +506,54 @@ describe('economic internals', () => {
   // -------------------------------------------------------------------------
 
   describe('the wallet/ledger reconciliation', () => {
+    const holdAmount = 20_000n;
+
     function audit(): LedgerBalanceAudit {
       return new LedgerBalanceAudit(wiring.walletRepository, wiring.ledger, testEnv());
+    }
+
+    async function obligation(
+      organizationId: string,
+      grossAmountMinor = holdAmount,
+      currency = 'IRR',
+    ): Promise<string> {
+      const { id } = await asActor({ organizationId }, () =>
+        prisma.client.transaction.create({
+          data: {
+            id: `TXN_${ulid()}`,
+            organizationId,
+            transactionType: 'MARKETPLACE_ORDER',
+            grossAmountMinor,
+            currency,
+            occurredAt: new Date(),
+            correlationId: 'internals-itest',
+            createdBy: 'internals-itest',
+          },
+          select: { id: true },
+        }),
+      );
+      return id;
+    }
+
+    async function place(
+      organizationId: string,
+      walletId: string,
+      transactionId: string,
+    ): Promise<string> {
+      const { holdId } = await asActor({ organizationId }, () =>
+        wiring.prisma.transaction(async (tx) => {
+          const [locked] = await wiring.walletRepository.lock(tx, [walletId], organizationId);
+          return wiring.wallets.placeHold(tx, {
+            wallet: locked!,
+            amountMinor: holdAmount,
+            reference: transactionId,
+            referenceType: 'TRANSACTION',
+            transactionId,
+            placedBy: 'internals-itest',
+          });
+        }),
+      );
+      return holdId;
     }
 
     it('says nothing when it is switched off, and stops cleanly', () => {
@@ -519,23 +566,25 @@ describe('economic internals', () => {
 
     it('finds a wallet whose escrow disagrees with its holds', async () => {
       const { walletId } = await fundWallet(wiring, org.b, 80_000n);
-      const transactionId = await bareObligation(prisma, org.b);
+      const transactionId = await obligation(org.b);
+      await place(org.b, walletId, transactionId);
 
-      await asActor({ organizationId: org.b }, () =>
-        wiring.prisma.transaction(async (tx) => {
-          const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
-          return wiring.wallets.placeHold(tx, {
-            wallet: locked!,
-            amountMinor: 20_000n,
-            reference: transactionId,
-            referenceType: 'TRANSACTION',
-            transactionId,
-            placedBy: 'internals-itest',
-          });
-        }),
-      );
-
+      const before = await readBalances(prisma, walletId);
+      expect(before).toEqual({ available: 60_000n, pending: holdAmount, ledger: 80_000n });
+      await expect(
+        wiring.walletRepository.auditActiveHolds(
+          { id: walletId, organizationId: org.b },
+          prisma.client,
+        ),
+      ).resolves.toEqual({ totalMatches: true, funded: true, termsMatch: true });
+      await expect(
+        wiring.walletRepository.auditActiveHolds(
+          { id: walletId, organizationId: org.a },
+          prisma.client,
+        ),
+      ).resolves.toBeUndefined();
       expect((await audit().run()).find((row) => row.walletId === walletId)).toBeUndefined();
+      expect(await readBalances(prisma, walletId)).toEqual(before);
 
       // The hold row is resolved without the escrow moving — the exact drift
       // that would otherwise surface much later as a settlement failing for no
@@ -562,7 +611,58 @@ describe('economic internals', () => {
       const deviations = await audit().run();
       const found = deviations.find((row) => row.walletId === walletId);
       expect(found?.kind).toBe('PENDING_VS_HOLDS');
+
+      // An unfunded replacement restores the total. The original journal
+      // still belongs to the resolved hold and cannot back the replacement.
+      const reference = await obligation(org.b);
+      await asActor({ organizationId: org.b }, () =>
+        prisma.client.walletHold.create({
+          data: {
+            id: `HLD_${ulid()}`,
+            organizationId: org.b,
+            walletId,
+            amountMinor: holdAmount,
+            currency: 'IRR',
+            reference,
+            referenceType: 'TRANSACTION',
+            placedAt: new Date(),
+            placedBy: 'internals-itest',
+          },
+        }),
+      );
+      expect(await wiring.walletRepository.activeHoldTotal(walletId)).toBe(before.pending);
+      expect(await audit().run()).toContainEqual({ walletId, kind: 'UNFUNDED_TRANSACTION_HOLD' });
+      expect(await readBalances(prisma, walletId)).toEqual(before);
     });
+
+    it.each([
+      { drift: 'offsetting amounts', difference: 1n, currency: 'IRR' },
+      { drift: 'wrong currency', difference: 0n, currency: 'USD' },
+    ])(
+      'detects funded holds with $drift despite equal totals',
+      async ({ difference, currency }) => {
+        const organizationId = `${org.c}-TERMS-${currency}`;
+        try {
+          const { walletId } = await fundWallet(wiring, organizationId, 80_000n);
+          const first = await obligation(organizationId, holdAmount - difference);
+          const second = await obligation(organizationId, holdAmount + difference, currency);
+          for (const reference of [first, second]) {
+            const id = await place(organizationId, walletId, reference);
+            expect(await wiring.walletRepository.isHoldFunded(prisma.client, id)).toBe(true);
+          }
+          const before = await readBalances(prisma, walletId);
+          expect(before).toEqual({ available: 40_000n, pending: 40_000n, ledger: 80_000n });
+          expect(await wiring.walletRepository.activeHoldTotal(walletId)).toBe(before.pending);
+          expect(await audit().run()).toContainEqual({
+            walletId,
+            kind: 'TRANSACTION_HOLD_MISMATCH',
+          });
+          expect(await readBalances(prisma, walletId)).toEqual(before);
+        } finally {
+          await cleanup(prisma, [organizationId]);
+        }
+      },
+    );
 
     it('pages through the wallets, one snapshot per page', async () => {
       // Two wallets per page, so every wallet this run opened is reached
@@ -584,7 +684,7 @@ describe('economic internals', () => {
       // balance and reported a PENDING_VS_ESCROW that was never true.
       const organizationId = `${org.c}-SNAPSHOT`;
       const { walletId } = await fundWallet(wiring, organizationId, 50_000n);
-      const transactionId = await bareObligation(prisma, organizationId);
+      const transactionId = await obligation(organizationId);
 
       const findEscrow = wiring.walletRepository.findEscrowAccount.bind(wiring.walletRepository);
       let interleaved = false;
@@ -595,19 +695,7 @@ describe('economic internals', () => {
       ) => {
         if (owner === organizationId && !interleaved) {
           interleaved = true;
-          await asActor({ organizationId }, () =>
-            wiring.prisma.transaction(async (tx) => {
-              const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
-              return wiring.wallets.placeHold(tx, {
-                wallet: locked!,
-                amountMinor: 20_000n,
-                reference: transactionId,
-                referenceType: 'TRANSACTION',
-                transactionId,
-                placedBy: 'internals-itest',
-              });
-            }),
-          );
+          await place(organizationId, walletId, transactionId);
         }
         return findEscrow(owner, currency, client);
       };
@@ -635,21 +723,8 @@ describe('economic internals', () => {
       // agree with one another.
       const organizationId = `${org.c}-ESCROW-DRIFT`;
       const { walletId } = await fundWallet(wiring, organizationId, 80_000n);
-      const transactionId = await bareObligation(prisma, organizationId);
-
-      await asActor({ organizationId }, () =>
-        wiring.prisma.transaction(async (tx) => {
-          const [locked] = await wiring.walletRepository.lock(tx, [walletId]);
-          return wiring.wallets.placeHold(tx, {
-            wallet: locked!,
-            amountMinor: 20_000n,
-            reference: transactionId,
-            referenceType: 'TRANSACTION',
-            transactionId,
-            placedBy: 'internals-itest',
-          });
-        }),
-      );
+      const transactionId = await obligation(organizationId);
+      await place(organizationId, walletId, transactionId);
       expect((await audit().run()).find((row) => row.walletId === walletId)).toBeUndefined();
 
       // A balanced journal into escrow from a platform account, posted behind

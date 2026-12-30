@@ -42,16 +42,16 @@ import { AUDIT_TX_MAX_WAIT_MS, AUDIT_TX_TIMEOUT_MS } from '../config/operation-b
  * Prometheus label, because a scrape is readable by anyone on the monitoring
  * network and wallet identifiers are tenant data (AGENTS.md S-09).
  *
- * ## Three relations are checked, not one
+ * ## Reconciliation checks
  *
  *   1. `available` equals the wallet account's ledger balance
  *   2. `pending`   equals the escrow account's ledger balance
  *   3. `pending`   equals the sum of ACTIVE holds
+ *   4. Each ACTIVE transaction hold is funded for the payer wallet, amount
+ *      and currency of its transaction (ADR-034).
  *
- * The third is what makes the second meaningful. Escrow being a real ledger
- * balance (ADR-034) is only useful if the holds table agrees with it — one of
- * them being wrong is exactly the kind of drift that would otherwise surface
- * as a settlement failing for no visible reason.
+ * The totals can agree even when one transaction is backed by another's
+ * escrow. The fourth check verifies the individual claims on that balance.
  *
  * ## Safe on every replica
  *
@@ -245,9 +245,15 @@ export class LedgerBalanceAudit implements OnModuleInit, OnApplicationShutdown {
       return { walletId: wallet.id, kind: 'PENDING_VS_ESCROW' };
     }
 
-    const holdTotal = await this.wallets.activeHoldTotal(wallet.id, snapshot);
-    if (holdTotal !== wallet.pendingBalanceMinor) {
+    const holds = await this.wallets.auditActiveHolds(wallet, snapshot);
+    if (holds?.totalMatches !== true) {
       return { walletId: wallet.id, kind: 'PENDING_VS_HOLDS' };
+    }
+    if (holds.termsMatch !== true) {
+      return { walletId: wallet.id, kind: 'TRANSACTION_HOLD_MISMATCH' };
+    }
+    if (holds.funded !== true) {
+      return { walletId: wallet.id, kind: 'UNFUNDED_TRANSACTION_HOLD' };
     }
 
     return null;
@@ -256,5 +262,11 @@ export class LedgerBalanceAudit implements OnModuleInit, OnApplicationShutdown {
 
 export interface Deviation {
   walletId: string;
-  kind: 'INTERNAL_INCONSISTENCY' | 'AVAILABLE_VS_LEDGER' | 'PENDING_VS_ESCROW' | 'PENDING_VS_HOLDS';
+  kind:
+    | 'INTERNAL_INCONSISTENCY'
+    | 'AVAILABLE_VS_LEDGER'
+    | 'PENDING_VS_ESCROW'
+    | 'PENDING_VS_HOLDS'
+    | 'TRANSACTION_HOLD_MISMATCH'
+    | 'UNFUNDED_TRANSACTION_HOLD';
 }
