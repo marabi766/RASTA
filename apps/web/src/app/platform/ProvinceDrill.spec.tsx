@@ -16,7 +16,11 @@ const services = [...provinceServices(profile)]
   .sort()
   .map((service) => ({ service, label: service }));
 const databases = services.map(({ service }) => 'rasta_' + service.replaceAll('-', '_'));
-const dumps = databases.map((database) => ({ database, bytes: 42, sha256: hash(database) }));
+const dumps = databases.map((database) => ({
+  database,
+  bytes: Buffer.byteLength(database),
+  sha256: hash(database),
+}));
 const manifest = JSON.stringify({ profileDigest: source, dumps }, null, 2) + '\n';
 const revision = 'f'.repeat(40);
 const targetDigest = hash(
@@ -270,6 +274,7 @@ it.each([
   { reason: boundFailure.provinceFailure.phase, attempt: boundFailure, kind: 'unfinished' },
   { reason: rollbackFailure.provinceFailure.phase, attempt: rollbackFailure, kind: 'unfinished' },
   { reason: recoveryFailure.provinceFailure.phase, attempt: recoveryFailure, kind: 'unfinished' },
+  { reason: interrupted.provinceFailure.phase, attempt: interrupted, kind: 'unfinished' },
   { reason: 'missing database checks', attempt: coverageGap, kind: 'incomplete' },
 ])(
   'binds a later complete replacement after $reason to the same inputs and rollback scenario',
@@ -357,14 +362,73 @@ it('keeps the full-set requirement and rejects reused identifiers across success
   expect(inspect({}).kind).toBe('misrouted');
 });
 
+it('offers only a full recheck after a cleanup interruption with complete rollback readback', () => {
+  for (const evidence of [province, planned, unhealthy, exposed]) {
+    const attempt = {
+      ...interrupted,
+      province: { ...evidence, restartRecommendation: undefined },
+    };
+    const result = inspectDrillDetails(JSON.stringify(attempt), hash(manifest), source, services);
+    expect(result).toEqual({
+      kind: 'unfinished',
+      interruptedDuringCleanup: true,
+      recheck: { target: null, accepts: expect.any(Function) },
+    });
+    if (result.kind !== 'unfinished' || !result.recheck) throw new Error('Missing drill recheck');
+    const replacement = inspectDrillDetails(
+      JSON.stringify({ ...later, province: evidence }),
+      hash(manifest),
+      source,
+      services,
+      result.recheck,
+    );
+    expect(replacement).toHaveProperty('comparePreviousPin');
+  }
+});
+
+it('requires an unambiguous cleanup interruption, both run IDs and a proven clean exit', () => {
+  const { province: readback, provinceFailure } = interrupted;
+  const early = { signal: 'SIGINT', duringCleanup: false };
+  for (const changes of [
+    { signals: [early] },
+    { signals: [...interrupted.signals, early] },
+    { signals: [] },
+    { interrupted: false, signals: [] },
+    { provinceFailure: rollbackFailure.provinceFailure },
+    { provinceFailure: { ...provinceFailure, database: databases[0] } },
+    { province: undefined },
+    { province: undefined, provinceInputs: rollbackFailure.provinceInputs },
+    { provinceInputs: rollbackFailure.provinceInputs },
+    { province: { ...readback, databases: databases.slice(1) } },
+    { province: { ...readback, recovery: { ...recovery, databases: databases.slice(1) } } },
+    { project: 'invalid' },
+    { recoveryId: undefined },
+    { finishedAt: undefined },
+    { error: { message: 'private' } },
+    { cleanup: { passed: false } },
+    { cleanup: { passed: true, foreign: true } },
+    { cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [123] } } },
+    { processGroups: [123] },
+    { orphanProcessGroups: [123] },
+    { reportWriteFailures: ['private'] },
+  ]) {
+    const result = inspectDrillDetails(
+      JSON.stringify({ ...interrupted, ...changes }),
+      hash(manifest),
+      source,
+      services,
+    );
+    expect(result).not.toHaveProperty('recheck');
+    expect(result).not.toHaveProperty('comparePreviousPin');
+  }
+});
+
 it('recognizes checkpoints and unsuccessful finals without releasing recovery or build checks', () => {
   for (const evidence of [
     checkpoint,
-    interrupted,
+    { ...interrupted, cleanup: { passed: false } },
     { ...interrupted, province: undefined, cleanup: { passed: false } },
     { ...interrupted, interrupted: false, signals: [], cleanup: { passed: false } },
-    { ...interrupted, province: { ...planned, restartRecommendation: undefined } },
-    { ...interrupted, province: { ...unhealthy, restartRecommendation: undefined } },
   ]) {
     expect(inspectDrillDetails(JSON.stringify(evidence), hash(manifest), source, services)).toEqual(
       {
@@ -717,6 +781,12 @@ const retryableFile = (text: string) => ({
 });
 const select = (input: HTMLElement, ...files: unknown[]): void => {
   fireEvent.change(input, { target: { files } });
+};
+const files = databases.map((db) => new File([db], db + '.dump'));
+const setPicker = 'انتخاب مجموعهٔ پشتیبان';
+const verifySet = async (): Promise<void> => {
+  select(screen.getByLabelText(setPicker), ...[...files].reverse());
+  expect(await screen.findByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeVisible();
 };
 const reportLabel = 'انتخاب گزارش تمرین';
 const retryDrill = { name: 'تلاش دوباره برای خواندن گزارش تمرین' };
@@ -1115,7 +1185,9 @@ it('guides a fresh isolated rerun and accepts only a valid replacement for the s
   }
   expect(await axe(container)).toHaveNoViolations();
 
-  select(picker, file(raw));
+  expect(picker).toBeDisabled();
+  await verifySet();
+  select(picker, file(JSON.stringify(later)));
   expect(await screen.findByText(matching)).toBeVisible();
   expect(screen.queryByRole('list', { name: rerun })).toBeNull();
   fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
@@ -1179,8 +1251,10 @@ it('ignores superseded reads in both directions across a drill retry', async () 
   expect(screen.getByText(unfinished)).toBeVisible();
   expect(screen.queryByRole('textbox')).toBeNull();
 
+  expect(picker).toBeDisabled();
+  await verifySet();
   select(picker, slow);
-  select(picker, file(raw));
+  select(picker, file(JSON.stringify(later)));
   await screen.findByText(matching);
   await act(async () => finish(failed));
   expect(screen.getByText(matching)).toBeVisible();
@@ -1889,16 +1963,11 @@ function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<v
 
 describe('local recovery review checklist', () => {
   const inventory = JSON.stringify({ profileDigest: source, targets: databases });
-  const backup = JSON.stringify({
-    profileDigest: source,
-    dumps: dumps.map((item) => ({ ...item, bytes: Buffer.byteLength(item.database) })),
-  });
-  const files = databases.map((db) => new File([db], db + '.dump'));
+  const backup = JSON.stringify({ profileDigest: source, dumps });
   const bound = (run: typeof province | typeof planned): string =>
     writeReport({ ...run, recovery: { ...run.recovery, dumpManifestSha256: hash(backup) } });
   const reference = (text: string, targets = inventory): string =>
     hash(JSON.stringify(['rasta-recovery-review-v1', backup, targets, text]));
-  const setPicker = 'انتخاب مجموعهٔ پشتیبان';
   const repairPicker = 'جایگزینی فایل پشتیبان مبدأ';
   const download = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
   const reviewPicker = 'انتخاب چک‌لیست قبلی';
@@ -1921,10 +1990,6 @@ describe('local recovery review checklist', () => {
     change(expectedPin, previous.pin);
     change(label, candidate.pin);
     change(expectedProfile, targetDigest);
-  };
-  const verifySet = async (): Promise<void> => {
-    select(screen.getByLabelText(setPicker), ...[...files].reverse());
-    expect(await screen.findByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeVisible();
   };
   const load = async (input: HTMLElement, targets = inventory): Promise<HTMLElement> => {
     select(input, file(targets), file(backup));
@@ -1953,29 +2018,45 @@ describe('local recovery review checklist', () => {
     ...province,
     recovery: { ...recovery, dumpManifestSha256: hash(backup) },
   };
+  const stoppedCleanup = {
+    ...interrupted,
+    province: { ...rerunEvidence, restartRecommendation: undefined },
+    signals: [...interrupted.signals, { signal: 'SIGHUP', duringCleanup: true }],
+    cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [] } },
+  };
   const repeat = JSON.stringify({ ...later, province: rerunEvidence });
 
   it.each([
-    ['unbound', { provinceInputs: undefined }, unfinished],
-    ['unclean', { cleanup: { passed: false } }, unfinished],
+    ['unbound', { ...failedAttempt, provinceInputs: undefined }, unfinished],
+    ['unclean', { ...failedAttempt, cleanup: { passed: false } }, unfinished],
     ['unclean recovery', { ...stoppedRecovery, cleanup: { passed: false } }, unfinished],
+    [
+      'interrupted with leftover processes',
+      { ...stoppedCleanup, processGroups: [123] },
+      unfinished,
+    ],
     [
       'rollback interrupted during cleanup',
       {
+        ...failedAttempt,
         provinceFailure: rollbackFailure.provinceFailure,
         interrupted: true,
         signals: interrupted.signals,
       },
       unfinished,
     ],
-    ['foreign', { provinceInputs: boundFailure.provinceInputs }, /شواهد با فهرست/],
-  ] as const)('withholds recheck and review for a %s failure', async (_, changes, message) => {
+    [
+      'foreign',
+      { ...failedAttempt, provinceInputs: boundFailure.provinceInputs },
+      /شواهد با فهرست/,
+    ],
+  ] as const)('withholds recheck and review for a %s failure', async (_, attempt, message) => {
     const { input, container } = open();
     const picker = await load(input);
     await verifySet();
     compare();
     expect(link()).toBeVisible();
-    select(picker, file(JSON.stringify({ ...failedAttempt, ...changes })));
+    select(picker, file(JSON.stringify(attempt)));
     await screen.findByText(message);
     expect(screen.queryByLabelText(replacementLabel)).toBeNull();
     expect(screen.getByLabelText('سرویس فایل پشتیبان')).toBeEnabled();
@@ -1985,16 +2066,16 @@ describe('local recovery review checklist', () => {
     expect(container.textContent).not.toMatch(/private|rasta_|restart now|archive restore/);
   });
 
-  it.each(['rollback', 'recovery'])('rechecks all dumps after a %s stop', async (phase) => {
+  it.each([
+    ['rollback', { ...failedAttempt, provinceFailure: rollbackFailure.provinceFailure }],
+    ['recovery', stoppedRecovery],
+    ['cleanup', stoppedCleanup],
+  ] as const)('rechecks all dumps after a %s stop', async (phase, attempt) => {
     const { input, container } = open();
     const picker = await load(input);
     compare();
     await verifySet();
     expect(link()).toBeVisible();
-    const attempt =
-      phase === 'recovery'
-        ? stoppedRecovery
-        : { ...failedAttempt, provinceFailure: rollbackFailure.provinceFailure };
     select(picker, file(JSON.stringify(attempt)));
     const replacement = await screen.findByLabelText(replacementLabel);
     expect(replacement).toBeDisabled();
@@ -2004,6 +2085,14 @@ describe('local recovery review checklist', () => {
       );
       expect(screen.getByText(unfinished)).toBeVisible();
       expect(container.textContent).not.toContain('recovery verification');
+    }
+    if (phase === 'cleanup') {
+      expect(screen.getByText(/تمرین هنگام پاک‌سازی قطع شد/)).toHaveTextContent(
+        'هم شناسهٔ پروژه و هم شناسهٔ بازیابی باید تازه باشند',
+      );
+      expect(screen.getByText(unfinished)).toBeVisible();
+      expect(screen.queryByText(matching)).toBeNull();
+      expect(container.innerHTML).not.toMatch(/SIGTERM|SIGHUP|cleanup/);
     }
     expect(screen.getByText(/ابتدا همهٔ فایل‌های پشتیبان/)).toBeVisible();
     expect(screen.queryByLabelText('سرویس فایل پشتیبان')).toBeNull();
@@ -2024,6 +2113,21 @@ describe('local recovery review checklist', () => {
     expect(replacement).toBeDisabled();
     await verifySet();
     expect(replacement).toBeEnabled();
+    if (phase === 'cleanup') {
+      expect(screen.getByText(/همین ساخت‌ها و سناریو/)).toHaveTextContent(
+        'در محیطی جداگانه و خالی از ابتدا تکرار کنید',
+      );
+      for (const change of [
+        { pin: hash('other') },
+        { rejected: { ...candidate, pin: hash('other') } },
+      ]) {
+        const changed = { ...rerunEvidence, recovery: { ...rerunEvidence.recovery, ...change } };
+        select(replacement, file(JSON.stringify({ ...later, province: changed })));
+        await screen.findByText(/شواهد با فهرست/);
+        expect(screen.queryByLabelText(expectedPin)).toBeNull();
+        expect(link()).toBeNull();
+      }
+    }
     select(replacement, file(bound(province)));
     await screen.findByText(/شواهد با فهرست/);
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
