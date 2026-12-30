@@ -138,7 +138,7 @@ export function asSupplier<T>(organizationId: string, fn: () => T, userId = newU
 /** Runs `fn` as a platform operator in an unrelated organization. */
 export function asOperator<T>(fn: () => T, organizationId = newOrganizationId()): T {
   return runWithContext(
-    context({ organizationId, userId: newUserId(), roles: ['UNION_ADMIN'] }),
+    context({ organizationId, userId: newUserId(), platformUserId: true, roles: ['UNION_ADMIN'] }),
     fn,
   );
 }

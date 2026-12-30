@@ -191,6 +191,110 @@ describe('submitting', () => {
 });
 
 describe('a supplier can never decide its own case', () => {
+  it.each([
+    ['approve', 'APPROVED', 'SUPPLIER_QUALIFIED'],
+    ['reject', 'REJECTED', 'SUPPLIER_REJECTED'],
+  ])(
+    'blocks the former member who submitted from trying to %s, then records one independent decision',
+    async (action, state, eventName) => {
+      const h = harness();
+      const submitted = await asOwner(() =>
+        h.service.submit(h.supplier.id, { capability: 'WORKSHOP_SERVICE', evidence: [] }),
+      );
+      const decide = () =>
+        action === 'approve'
+          ? h.service.approve(h.supplier.id, submitted.id, { note: 'Private review' })
+          : h.service.reject(h.supplier.id, submitted.id, { reason: 'Missing evidence' });
+      const write = jest.spyOn(h.repository, 'recordDecision');
+      const formerMember: RequestContext = {
+        requestId: 'req-former',
+        correlationId: 'corr-former',
+        authType: 'USER',
+        userId: submitted.submittedBy,
+        platformUserId: true,
+        subject: 'sub-owner',
+        roles: ['UNION_ADMIN'],
+        organizationId: OTHER_ORG,
+        organizationIds: [OTHER_ORG],
+        startedAt: 0,
+      };
+
+      expect(await codeOf(() => runWithContext(formerMember, decide))).toBe('FORBIDDEN');
+      expect(
+        await codeOf(() =>
+          runWithContext(
+            {
+              ...formerMember,
+              userId: 'sub-owner',
+              platformUserId: false,
+            },
+            decide,
+          ),
+        ),
+      ).toBe('FORBIDDEN');
+      expect(write).not.toHaveBeenCalled();
+      expect(h.supplier.qualifications[0]).toMatchObject({
+        state: 'SUBMITTED',
+        decidedBy: null,
+        decidedAt: null,
+        decidedCorrelationId: null,
+        decisionNote: null,
+        rejectionReason: null,
+      });
+      expect(h.prisma.committed).toEqual([]);
+
+      const independent = () => asOperatorOf(OTHER_ORG, decide);
+      expect((await independent()).state).toBe(state);
+      expect(await codeOf(independent)).toBe('BUSINESS_RULE_VIOLATION');
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(h.supplier.qualifications[0]).toMatchObject({
+        state,
+        submittedBy: submitted.submittedBy,
+        decidedBy: 'USR_OPERATOR',
+        decidedAt: h.prisma.transactionInstant,
+        decidedCorrelationId: 'corr-1',
+      });
+      expect(h.prisma.committed).toMatchObject([
+        { eventName, aggregateId: submitted.id, organizationId: SUPPLIER_ORG },
+      ]);
+      expect(JSON.stringify(h.prisma.committed)).not.toContain('sub-operator');
+    },
+  );
+
+  it('recognizes a prior submission recorded under the reviewer’s token subject', async () => {
+    const qualification = aQualification({ submittedBy: 'sub-operator' });
+    const h = harness(aSupplier({ qualifications: [qualification] }));
+    const write = jest.spyOn(h.repository, 'recordDecision');
+    expect(
+      await codeOf(() =>
+        asOperatorOf(OTHER_ORG, () => h.service.approve(h.supplier.id, qualification.id, {})),
+      ),
+    ).toBe('FORBIDDEN');
+    expect(write).not.toHaveBeenCalled();
+    expect(qualification.state).toBe('SUBMITTED');
+    expect(h.prisma.committed).toEqual([]);
+  });
+
+  it.each(['USR_OPERATOR', 'sub-operator'])(
+    'leaves no decision when the stored submitter %s matches only at write time',
+    async (submittedBy) => {
+      const qualification = aQualification({ submittedBy });
+      const h = harness(aSupplier({ qualifications: [qualification] }));
+      jest.spyOn(h.repository, 'findQualification').mockResolvedValueOnce(aQualification());
+      const write = jest.spyOn(h.repository, 'recordDecision');
+      expect(
+        await codeOf(() =>
+          asOperatorOf(OTHER_ORG, () =>
+            h.service.reject(h.supplier.id, qualification.id, { reason: 'Missing evidence' }),
+          ),
+        ),
+      ).toBe('BUSINESS_RULE_VIOLATION');
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(qualification).toEqual(aQualification({ submittedBy }));
+      expect(h.prisma.committed).toEqual([]);
+    },
+  );
+
   it('refuses the supplier organization approving itself', async () => {
     const h = harness(aSupplier({ qualifications: [aQualification()] }));
 
@@ -317,6 +421,20 @@ describe('approving', () => {
         asRole('ORG-THIRD', ['UNION_ADMIN'], () => h.service.approve('SUP_2', 'QLF_1', {})),
       ),
     ).toBe('NOT_FOUND');
+  });
+
+  it('hides a qualification whose organization differs from the checked supplier', async () => {
+    const qualification = aQualification({ organizationId: OTHER_ORG });
+    const h = harness(aSupplier({ qualifications: [qualification] }));
+    expect(
+      await codeOf(() =>
+        asRole('ORG-THIRD', ['UNION_ADMIN'], () =>
+          h.service.approve(h.supplier.id, qualification.id, {}),
+        ),
+      ),
+    ).toBe('NOT_FOUND');
+    expect(qualification.state).toBe('SUBMITTED');
+    expect(h.prisma.committed).toEqual([]);
   });
 
   it('publishes nothing when the decision loses its race', async () => {

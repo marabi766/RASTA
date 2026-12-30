@@ -158,8 +158,11 @@ const repository = new SupplierRepository({} as PrismaService);
 
 const A_DECISION = {
   qualificationId: 'QLF_1',
+  supplierId: 'SUP_1',
+  organizationId: SUPPLIER_ORG,
   state: 'APPROVED',
   decidedBy: 'USR_OPERATOR',
+  decidedSubject: null,
   decidedAt: new Date('2026-03-01T00:00:00.000Z'),
   decidedCorrelationId: 'corr-1',
   decisionNote: null,
@@ -181,24 +184,62 @@ describe('the guarded client this suite runs against', () => {
 });
 
 describe('recording a qualification decision', () => {
+  it('reads the qualification and its evidence within the checked supplier organization', async () => {
+    const { tx, calls } = guardedClient();
+    const reader = new SupplierRepository({ client: tx } as PrismaService);
+    await asOperatorOf(OTHER_ORG, () =>
+      reader.findQualification('QLF_1', { id: 'SUP_1', organizationId: SUPPLIER_ORG }),
+    );
+    expect(calls[0]?.args).toMatchObject({
+      where: { id: 'QLF_1', supplierId: 'SUP_1', organizationId: SUPPLIER_ORG },
+      include: { evidence: { where: { organizationId: SUPPLIER_ORG } } },
+    });
+  });
+
   it('matches the qualification itself, not one the deciding operator happens to own', async () => {
     const { tx, calls } = guardedClient();
 
     const changed = await asOperatorOf(OTHER_ORG, () => repository.recordDecision(tx, A_DECISION));
 
     expect(changed).toBe(1);
-    // No `organizationId` in the predicate. The qualification belongs to the
-    // supplier, and `assertCanDecideAbout` has already refused every caller who
-    // does.
-    expect(calls[0]?.args.where).toEqual({ id: 'QLF_1', state: 'SUBMITTED' });
+    expect(calls[0]?.args.where).toEqual({
+      id: 'QLF_1',
+      supplierId: 'SUP_1',
+      organizationId: SUPPLIER_ORG,
+      state: 'SUBMITTED',
+      submittedBy: { not: A_DECISION.decidedBy },
+    });
+    expect(calls[0]?.args.data).toMatchObject({ decidedBy: A_DECISION.decidedBy });
   });
 
   it('does not require the deciding operator to belong to any organization', async () => {
     const { tx } = guardedClient();
-
     await expect(asPlatformOperator(() => repository.recordDecision(tx, A_DECISION))).resolves.toBe(
       1,
     );
+  });
+
+  it('excludes both identities on rejection and keeps the subject out of the audit', async () => {
+    const { tx, calls } = guardedClient();
+    const rejection = {
+      ...A_DECISION,
+      state: 'REJECTED',
+      decidedBy: 'USR_PLATFORM',
+      decidedSubject: 'sub-platform',
+      rejectionReason: 'Missing evidence',
+    } as const;
+
+    await expect(asPlatformOperator(() => repository.recordDecision(tx, rejection))).resolves.toBe(
+      1,
+    );
+    expect(calls[0]?.args).toMatchObject({
+      where: {
+        organizationId: SUPPLIER_ORG,
+        submittedBy: { notIn: [rejection.decidedBy, rejection.decidedSubject] },
+      },
+      data: { state: 'REJECTED', decidedBy: rejection.decidedBy },
+    });
+    expect(calls[0]?.args.data).not.toHaveProperty('decidedSubject');
   });
 });
 

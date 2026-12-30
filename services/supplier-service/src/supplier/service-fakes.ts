@@ -43,6 +43,7 @@ export interface FakeQualification {
   submittedAt: Date;
   decidedBy: string | null;
   decidedAt: Date | null;
+  decidedCorrelationId: string | null;
   decisionNote: string | null;
   rejectionReason: string | null;
   evidence: { documentId: string; label: string | null }[];
@@ -160,12 +161,21 @@ export class FakeRepository {
     return this.suppliers.find((row) => row.organizationId === organizationId) ?? null;
   }
 
-  async findQualification(id: string) {
-    for (const supplier of this.suppliers) {
-      const found = supplier.qualifications.find((row) => row.id === id);
-      if (found) return found;
-    }
-    return null;
+  async findQualification(
+    id: string,
+    supplier: Pick<FakeSupplier, 'id' | 'organizationId'>,
+  ): Promise<FakeQualification | null> {
+    const owner = this.suppliers.find(
+      (row) => row.id === supplier.id && row.organizationId === supplier.organizationId,
+    );
+    return (
+      owner?.qualifications.find(
+        (row) =>
+          row.id === id &&
+          row.supplierId === supplier.id &&
+          row.organizationId === supplier.organizationId,
+      ) ?? null
+    );
   }
 
   async lockSupplierForSubmission(
@@ -309,6 +319,7 @@ export class FakeRepository {
       submittedAt: new Date(),
       decidedBy: null,
       decidedAt: null,
+      decidedCorrelationId: null,
       decisionNote: null,
       rejectionReason: null,
       evidence: input.evidence.map((item) => ({
@@ -322,24 +333,27 @@ export class FakeRepository {
 
   async recordDecision(
     _tx: ExtendedPrismaClient,
-    input: {
-      qualificationId: string;
-      state: Exclude<QualificationStateName, 'SUBMITTED'>;
-      decidedBy: string;
-      decidedAt: Date;
-      decisionNote: string | null;
-      rejectionReason: string | null;
-    },
+    input: Parameters<SupplierRepository['recordDecision']>[1],
   ): Promise<number> {
     if (this.raceOn === 'decision') return 0;
 
-    const row = await this.findQualification(input.qualificationId);
-    // The real predicate. Only a SUBMITTED row is updated.
-    if (!row || row.state !== 'SUBMITTED') return 0;
+    const row = await this.findQualification(input.qualificationId, {
+      id: input.supplierId,
+      organizationId: input.organizationId,
+    });
+    if (
+      !row ||
+      row.state !== 'SUBMITTED' ||
+      row.submittedBy === input.decidedBy ||
+      row.submittedBy === input.decidedSubject
+    ) {
+      return 0;
+    }
 
     row.state = input.state;
     row.decidedBy = input.decidedBy;
     row.decidedAt = input.decidedAt;
+    row.decidedCorrelationId = input.decidedCorrelationId;
     row.decisionNote = input.decisionNote;
     row.rejectionReason = input.rejectionReason;
     return 1;
@@ -449,6 +463,7 @@ export function aQualification(overrides: Partial<FakeQualification> = {}): Fake
     submittedAt: new Date('2026-02-01T00:00:00.000Z'),
     decidedBy: null,
     decidedAt: null,
+    decidedCorrelationId: null,
     decisionNote: null,
     rejectionReason: null,
     evidence: [],
@@ -470,18 +485,36 @@ function context(overrides: Partial<RequestContext>): RequestContext {
 /** Runs `fn` as a platform operator belonging to `organizationId`. */
 export function asOperatorOf<T>(organizationId: string, fn: () => T): T {
   return runWithContext(
-    context({ organizationId, userId: 'USR_OPERATOR', roles: ['UNION_ADMIN'] }),
+    context({
+      organizationId,
+      userId: 'USR_OPERATOR',
+      platformUserId: true,
+      subject: 'sub-operator',
+      roles: ['UNION_ADMIN'],
+    }),
     fn,
   );
 }
 
 /** Runs `fn` as the supplier's own organization. */
 export function asOwner<T>(fn: () => T, roles: string[] = ['SUPPLIER']): T {
-  return runWithContext(context({ organizationId: SUPPLIER_ORG, userId: 'USR_OWNER', roles }), fn);
+  return runWithContext(
+    context({
+      organizationId: SUPPLIER_ORG,
+      userId: 'USR_OWNER',
+      platformUserId: true,
+      subject: 'sub-owner',
+      roles,
+    }),
+    fn,
+  );
 }
 
 export function asRole<T>(organizationId: string, roles: string[], fn: () => T): T {
-  return runWithContext(context({ organizationId, userId: 'USR_ACTOR', roles }), fn);
+  return runWithContext(
+    context({ organizationId, userId: 'USR_ACTOR', platformUserId: true, roles }),
+    fn,
+  );
 }
 
 export function asService<T>(
