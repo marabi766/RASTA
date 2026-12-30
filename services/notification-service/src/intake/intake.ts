@@ -165,7 +165,7 @@ export function decideIntake(
     (rule.eventVersion !== undefined && envelope.eventVersion !== rule.eventVersion) ||
     (rule.subjectProducer !== undefined &&
       (envelope.producer !== rule.subjectProducer ||
-        envelope.aggregateType !== rule.subjectType ||
+        envelope.aggregateType !== (source?.aggregateType ?? rule.subjectType) ||
         envelope.aggregateId !== (source?.aggregateId ?? sourceSubjectId) ||
         (source
           ? envelope.streamKey !== source.streamKey

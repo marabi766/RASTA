@@ -9,6 +9,7 @@ import {
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
+import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
@@ -294,6 +295,50 @@ describe('policy recording at dispatch', () => {
     expect(repo.suppressed).toEqual([]);
     expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
     expect(logger.lines.join(' ')).not.toContain('private upstream content');
+  });
+});
+
+describe('inventory reservation expiry recipients', () => {
+  it('resolves current owner operators only and never forwards email or stock details', async () => {
+    const owner = 'ORG-OWNER';
+    const event = stockReleased(owner);
+    const decision = decideIntake(
+      event,
+      { ...inventoryDelivery, key: event.aggregateId },
+      RULES_BY_EVENT,
+    );
+    if (decision.kind !== 'INTENT') throw new Error('Expected reservation expiry');
+    const repo = fakeRepository([intent(decision.intent)]);
+    const excludedRoles = ['AUDITOR', 'SYSTEM_ADMIN'];
+    const directory = port(async () => ({
+      recipients: [
+        { userId: 'USR-OWNER', role: 'ORGANIZATION_ADMIN', email: 'owner@example.invalid' },
+        { userId: 'USR-OTHER', role: 'PROCUREMENT_USER', email: null },
+        ...excludedRoles.flatMap((role) => [
+          { userId: role, role: 'ORGANIZATION_ADMIN', email: null },
+          { userId: role, role, email: null },
+        ]),
+      ],
+      truncated: false,
+    }));
+    await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
+    expect(repo.contextsSeen).toEqual([owner]);
+    expect(directory.queries).toMatchObject([
+      { organizationId: owner, roles: ['ORGANIZATION_ADMIN'], excludedRoles, fresh: true },
+    ]);
+    expect(repo.dispatched).toMatchObject([
+      {
+        intent: { organizationId: owner, contextData: {} },
+        recipients: [{ userId: 'USR-OWNER', role: 'ORGANIZATION_ADMIN', email: null }],
+        emailTemplate: null,
+        rule: { requiresScopedOptIn: true, category: 'EXPIRY' },
+        rendered: {
+          title: 'مهلت رزرو موجودی تمام شد',
+          body: 'موجودی رزروشده آزاد شد. برای تأمین سفارش‌ها، موجودی قابل تخصیص را دوباره بررسی کنید.',
+          actionPath: '/inventory',
+        },
+      },
+    ]);
   });
 });
 

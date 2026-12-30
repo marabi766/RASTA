@@ -19,6 +19,7 @@ import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
+import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { policyWorker } from '../../test/policy-worker';
 import {
   disputeResolutions,
@@ -749,6 +750,74 @@ describe('notification dedupe window', () => {
         expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
         expect(create).toHaveBeenCalledTimes(2);
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('deduplicates reservation expiries without dropping earlier expiries for the same item', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const owner = 'ORG_' + ulid();
+      const event = stockReleased(owner);
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['inventory'] }),
+      );
+      const rows: Prisma.NotificationIntentCreateInput[] = [];
+      const { repository } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          rows.push(row);
+          return row;
+        },
+      );
+      const ingest = async (envelope: EventEnvelope): Promise<string> => {
+        const delivery = { ...inventoryDelivery, key: envelope.aggregateId };
+        const decision = decideIntake(envelope, delivery, rules);
+        if (decision.kind !== 'INTENT') throw new Error('Expected stock reservation expiry');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      expect(await ingest(event)).toBe('CREATED');
+      expect(await ingest(event)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
+      const earlier = stockReleased(owner, event.aggregateId);
+      expect(await ingest({ ...earlier, streamSeq: 4 })).toBe('CREATED');
+      expect(rows.map((row) => row.subjectId)).toEqual([
+        event.payload.reservationId,
+        earlier.payload.reservationId,
+      ]);
+
+      const h = dispatchFixtures().fixture({ module: 'inventory' });
+      Object.assign(h.intent, rows[0]);
+      for (const recipient of h.recipients) recipient.role = 'ORGANIZATION_ADMIN';
+      const optIn = {
+        scope: 'RULE',
+        scopeKey: 'stock-reservation.expired',
+        channel: 'IN_APP',
+        enabled: true,
+      };
+      h.preferences.push(
+        { ...optIn, userId: 'one' },
+        { ...optIn, userId: 'one', channel: 'EMAIL' },
+        { ...optIn, userId: 'two', scope: 'GLOBAL', scopeKey: null },
+      );
+      await h.run();
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            organizationId: owner,
+            userId: 'one',
+            ruleKey: optIn.scopeKey,
+            subjectId: event.payload.reservationId,
+            actionPath: '/inventory',
+          }),
+        ],
+      });
+      expect(h.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+      );
     } finally {
       db.close();
     }
@@ -1746,7 +1815,7 @@ function dispatchFixtures() {
     options: {
       shortWrite?: Batch;
       suppressAll?: boolean;
-      module?: 'insurance' | 'parts' | 'rewards' | 'rfq';
+      module?: 'insurance' | 'parts' | 'rewards' | 'rfq' | 'inventory';
     } = {},
   ) {
     const now = new Date('2026-01-01T00:00:00Z');

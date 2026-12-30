@@ -41,6 +41,7 @@ import {
   userIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
+import { INVENTORY_EXCLUDED_ROLES, inventoryOperatorRoles } from '../config/inventory-roles';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import { MAX_CONTEXT_STRING_LENGTH, type ContextData } from './context-sanitiser';
 import { recordedDateSchema, type InAppTemplate } from './render';
@@ -73,6 +74,7 @@ export const SOURCE_TOPICS = {
   marketplace: 'rasta.marketplace.v1',
   supplier: 'rasta.supplier.v1',
   procurement: 'rasta.procurement.v1',
+  inventory: 'rasta.inventory.v1',
 } as const;
 
 // The consumer declaration scanner checks every possible topic across profiles.
@@ -115,6 +117,8 @@ export interface NotificationRule<TPayload = unknown> {
   readonly subjectProducer?: string;
   /** Required stream identity for rules with strict source checks. */
   sourceIdentity?(payload: TPayload): {
+    /** Defaults to subjectType when the notification concerns the stream aggregate itself. */
+    aggregateType?: string;
     aggregateId: string;
     streamKey: string;
     requireSequence?: boolean;
@@ -1005,6 +1009,102 @@ export const RFQ_ISSUED_RULE: NotificationRule<z.infer<typeof rfqInvitationEnvel
     title: 'دعوت به استعلام قیمت محرمانه',
     body: 'سازمان شما برای ارائهٔ پیشنهاد قیمت دعوت شده است. جزئیات و مهلت ارسال را در «دعوت‌های تأمین‌کننده» ببینید.',
     actionPath: '/procurement/discovery?view=supplier',
+  },
+};
+
+// ADR-056. Both manual releases and expiries travel on the stock item stream.
+// Keep only the routing and deduplication fields after checking the v1 facts.
+const inventoryId = z.string().min(1).max(128);
+const inventoryService = 'inventory-service';
+const stockRelease = z.object({
+  organizationId: organizationIdSchema,
+  stockItemId: z.string().regex(/^SKI_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+  reservationId: z.string().regex(/^SRV_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+  reason: z.enum(['RELEASED', 'EXPIRED']),
+});
+const stockReleasedEnvelope = z
+  .object({
+    actor: z.discriminatedUnion('type', [
+      z.object({ type: z.literal('SERVICE'), id: z.literal(inventoryService) }),
+      z.object({ type: z.literal('USER'), id: userIdSchema }),
+    ]),
+    anonymous: z.never().optional(),
+    occurredAt: z.string().check(isoDateTime({ offset: false })),
+    payload: z.strictObject({
+      ...stockRelease.shape,
+      warehouseId: inventoryId,
+      productId: inventoryId,
+      movementId: inventoryId,
+      itemVersion: z.number().int().positive(),
+      onHandAfter: z.number().int().nonnegative(),
+      reservedAfter: z.number().int().nonnegative(),
+      holderOrganizationId: organizationIdSchema,
+      orderReference: z
+        .string()
+        .regex(/^(ORD|PO|ADJ)_[0-9A-HJKMNP-TV-Z]{26}$/)
+        .nullable(),
+      quantity: z.number().int().positive(),
+      releasedBy: userIdSchema.nullable(),
+      releasedAt: z.string().check(isoDateTime({ offset: false })),
+    }),
+  })
+  .refine(({ payload }) => payload.holderOrganizationId === payload.organizationId, {
+    path: ['payload', 'holderOrganizationId'],
+  })
+  .refine(
+    ({ actor, payload }) =>
+      payload.reason === 'EXPIRED'
+        ? actor.type === 'SERVICE' && payload.releasedBy === null
+        : actor.type === 'USER' && actor.id === payload.releasedBy,
+    { path: ['payload', 'releasedBy'] },
+  )
+  .refine(({ occurredAt, payload }) => Date.parse(occurredAt) === Date.parse(payload.releasedAt), {
+    path: ['payload', 'releasedAt'],
+  })
+  .transform(({ payload: { organizationId, stockItemId, reservationId, reason } }) => ({
+    organizationId,
+    stockItemId,
+    reservationId,
+    reason,
+  }))
+  .pipe(stockRelease);
+
+export const STOCK_RESERVATION_EXPIRED_RULE: NotificationRule<z.infer<typeof stockRelease>> = {
+  ruleKey: 'stock-reservation.expired',
+  eventName: 'STOCK_RELEASED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.inventory,
+  subjectProducer: inventoryService,
+  schemaInput: 'envelope',
+  payloadSchema: stockReleasedEnvelope,
+  matches: ({ reason }) => reason === 'EXPIRED',
+  organizationId: ({ organizationId }) => organizationId,
+  recipientOrganizationId: ({ organizationId }) => organizationId,
+  sourceIdentity: ({ stockItemId }) => ({
+    aggregateType: 'StockItem',
+    aggregateId: stockItemId,
+    streamKey: stockItemId,
+    requireSequence: true,
+  }),
+  // Distinct reservations on one item may expire together or arrive out of order.
+  subjectType: 'StockReservation',
+  subjectId: ({ reservationId }) => reservationId,
+  dedupeBucket: () => 'expired',
+  contextAllowlist: [],
+  severity: 'WARNING',
+  classification: 'ROUTINE',
+  category: 'EXPIRY',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: inventoryOperatorRoles(),
+  excludedRoles: INVENTORY_EXCLUDED_ROLES,
+  template: {
+    key: 'stock-reservation.expired.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'مهلت رزرو موجودی تمام شد',
+    body: 'موجودی رزروشده آزاد شد. برای تأمین سفارش‌ها، موجودی قابل تخصیص را دوباره بررسی کنید.',
+    actionPath: '/inventory',
   },
 };
 
@@ -3030,6 +3130,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
   [RFQ_ISSUED_RULE.eventName, RFQ_ISSUED_RULE as NotificationRule],
   [PURCHASE_ORDER_ISSUED_RULE.eventName, PURCHASE_ORDER_ISSUED_RULE as NotificationRule],
+  [STOCK_RESERVATION_EXPIRED_RULE.eventName, STOCK_RESERVATION_EXPIRED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
@@ -3052,6 +3153,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         (rule.topic === SOURCE_TOPICS.marketplace && profile.modules.includes('parts')) ||
         (rule.topic === SOURCE_TOPICS.supplier && services.has('supplier')) ||
         (rule.topic === SOURCE_TOPICS.procurement && profile.modules.includes('rfq')) ||
+        (rule.topic === SOURCE_TOPICS.inventory && profile.modules.includes('inventory')) ||
         (rule.category === 'FINANCE' &&
           (rewardEvents.has(event)
             ? profile.modules.includes('rewards')
