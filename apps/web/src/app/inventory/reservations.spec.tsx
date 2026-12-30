@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
 
 import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
@@ -382,17 +382,26 @@ it('pages through a partially reserved item using the signed cursor, then starts
     .mockResolvedValueOnce(answer({ items, hasMore: true, nextCursor }))
     .mockResolvedValueOnce(lastPage(held))
     .mockResolvedValueOnce(lastPage());
-  fireEvent.submit(activeListForm());
+  await act(async () => {
+    fireEvent.submit(activeListForm());
+  });
+  expect(read).toHaveBeenCalledTimes(1);
   const next = await screen.findByRole<HTMLButtonElement>('button', { name: 'صفحهٔ بعدی رزروها' });
   expect(screen.getAllByText('بررسی این رزرو')).toHaveLength(RESERVATIONS_PER_PAGE);
   const injected = new FormData(next.form!);
   injected.set('cursor', held.id);
   expect(await submitStockReservation(injected)).toMatchObject({ kind: 'REFUSED' });
-  fireEvent.click(next);
+  await act(async () => {
+    fireEvent.click(next);
+  });
+  expect(read).toHaveBeenCalledTimes(2);
   await screen.findByText(held.id);
   expect(screen.queryByText(nextCursor)).toBeNull();
   expect(screen.queryByText('صفحهٔ بعدی رزروها')).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'نمایش رزروهای فعال' }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش رزروهای فعال' }));
+  });
+  expect(read).toHaveBeenCalledTimes(3);
   await screen.findByText(/رزرو فعالی در این صفحه پیدا نشد/);
   expect(screen.queryByText(held.id)).toBeNull();
   expect(read.mock.calls.map(([call]) => call.path)).toEqual([
