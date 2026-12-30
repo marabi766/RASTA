@@ -197,20 +197,27 @@ export type DestinationPartner = { readonly role: Role; readonly file: File };
 type DestinationFailure = Failure['error'] | 'incomplete';
 export type DestinationInspection =
   | { kind: DestinationFailure; partner?: DestinationPartner }
-  | { kind: 'listed'; entries: readonly DumpEntry[]; bytes: bigint };
+  | {
+      kind: 'listed';
+      entries: readonly DumpEntry[];
+      bytes: bigint;
+      hashManifest: () => Promise<string>;
+    };
 
 async function readDestinationList(
   { file, size }: { file: File; size: number },
   source: string,
   expected: ReadonlyMap<string, string>,
-): Promise<{ key: Role; entries: DumpEntry[] } | { error: DestinationFailure }> {
+): Promise<
+  { key: Role; entries: DumpEntry[]; contents: ArrayBuffer } | { error: DestinationFailure }
+> {
   try {
     const bytes = await readExactBytes(file, size);
     if (!bytes) return { error: 'unreadable' };
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     const list = inspectList(raw, source, expected);
     if ('error' in list) return list;
-    return list.missing.length ? { error: 'incomplete' } : list;
+    return list.missing.length ? { error: 'incomplete' } : { ...list, contents: bytes };
   } catch {
     return { error: 'unreadable' };
   }
@@ -244,8 +251,15 @@ export async function inspectDestinationLists(
     if ('error' in second)
       return { kind: second.error, partner: { role: first.key, file: selected[0] } };
     if (first.key === second.key) return { kind: 'invalid', partner };
-    const entries = first.key === 'dumps' ? first.entries : second.entries;
-    return { kind: 'listed', entries, bytes: dumpBytes(entries) };
+    const { entries, contents } = first.key === 'dumps' ? first : second;
+    // A rehearsal binds the original manifest bytes, including whitespace. Hash
+    // that bounded snapshot on demand without rereading either operator file.
+    return {
+      kind: 'listed',
+      entries,
+      bytes: dumpBytes(entries),
+      hashManifest: () => sha256(contents),
+    };
   } catch {
     return { kind: 'unreadable' };
   }

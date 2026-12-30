@@ -760,6 +760,74 @@ export function DestinationBackup(props: DestinationProps): ReactElement {
   return <DestinationReviewView key={key} {...props} />;
 }
 
+// Mount only for the current, fully checked dump set. A new check (including a
+// repair) drops this report without touching the active profile's checklist.
+function DestinationDrill({
+  source,
+  services,
+  hashManifest,
+}: Props & { hashManifest: () => Promise<string> }): ReactElement {
+  const picker = useId();
+  const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
+    async (raw) => inspectDrillDetails(raw, await hashManifest(), source, services),
+  );
+  function status(): string {
+    if (!evidence) return 'گزارش تمرین بازیابی مقصد هنوز بررسی نشده است.';
+    if ('comparePreviousPin' in evidence)
+      return `شواهد تمرین با فهرست پشتیبان، نمایه و سرویس‌های مقصد هم‌خوان است. طبق گزارش تمرین، ${outcomes[evidence.kind]}.`;
+    if (evidence.kind === 'incomplete' && evidence.missingOwners.length > 0)
+      return 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ مقصد سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.';
+    return messages[evidence.kind];
+  }
+
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <p id={picker + '-hint'} className="text-content-muted">
+        گزارش نهایی تمرین بازیابی مقصد با داده‌های ساختگی را در قالب <bdi dir="ltr">JSON</bdi> تا{' '}
+        {fa.format(MAX_LIST_BYTES)} بایت انتخاب کنید. فایل فقط در همین مرورگر بررسی می‌شود. این
+        بررسی اصالت گزارش را تأیید نمی‌کند، بازیابی انجام نمی‌دهد و چک‌لیست نمایهٔ فعال را تغییر
+        نمی‌دهد.
+      </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <label htmlFor={picker} className={pickerStyle}>
+          <Files size={17} aria-hidden />
+          <span id={picker + '-label'}>انتخاب گزارش تمرین بازیابی مقصد</span>
+          <input
+            ref={reportControl}
+            id={picker}
+            type="file"
+            accept=".json,application/json"
+            aria-labelledby={picker + '-label'}
+            aria-describedby={picker + '-hint'}
+            className="sr-only"
+            onChange={selectReport}
+          />
+        </label>
+        {review.retry && (
+          <Button type="button" tone="secondary" onClick={review.retry}>
+            <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن گزارش تمرین مقصد
+          </Button>
+        )}
+        {evidence && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              resetReport();
+              reportControl.current?.focus();
+            }}
+          >
+            <RotateCcw size={16} aria-hidden /> پاک کردن گزارش تمرین مقصد
+          </Button>
+        )}
+      </div>
+      <p role="status" aria-atomic="true">
+        {status()}
+      </p>
+    </div>
+  );
+}
+
 function DestinationReviewView({
   source,
   services,
@@ -770,6 +838,7 @@ function DestinationReviewView({
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const [review, setReview] = useState<DestinationReview>({ kind: 'unchecked' });
+  const targets = services.map((service) => ({ service, label: 'پشتیبان مقصد' }));
   const partner = 'partner' in review ? review.partner : undefined;
   const retryPicker = picker + '-retry';
   const batch = review.kind === 'listed' ? review.batch : undefined;
@@ -793,12 +862,7 @@ function DestinationReviewView({
     const attempt = ++ticket.current;
     const files = takeFiles(event.currentTarget, retained ? 1 : DESTINATION_LIST_COUNT);
     setReview({ kind: 'reading' });
-    const result = await inspectDestinationLists(
-      files,
-      source,
-      services.map((service) => ({ service, label: 'پشتیبان مقصد' })),
-      retained,
-    );
+    const result = await inspectDestinationLists(files, source, targets, retained);
     if (attempt === ticket.current) setReview(result);
   }
 
@@ -919,6 +983,9 @@ function DestinationReviewView({
             <DestinationReport check={batch} summary={summary} statusId={statusId} />
           )}
         </div>
+      )}
+      {review.kind === 'listed' && (batch?.kind === 'match' || batch?.kind === 'linked') && (
+        <DestinationDrill source={source} services={targets} hashManifest={review.hashManifest} />
       )}
     </div>
   );
@@ -1328,7 +1395,7 @@ function selectedBuild(
 }
 
 function useReport<T extends DrillInspection | StandaloneRollback>(
-  inspect: (raw: string) => T,
+  inspect: (raw: string) => T | Promise<T>,
   inventories?: InventoryPair,
   options?: {
     blocked: boolean;
@@ -1347,6 +1414,13 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   const reportControl = useRef<HTMLInputElement>(null);
   const [evidence, setEvidence] = useState<ReportResult<T> | null>(null);
   const build = selectedBuild(evidence);
+
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
 
   const attempts = useRef<Partial<Record<ComparisonKey, number>>>({});
 
@@ -1419,7 +1493,8 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     }
     if (current !== ticket.current) return;
     try {
-      const result = inspect(raw);
+      const result = await inspect(raw);
+      if (current !== ticket.current) return;
       const reference =
         inventories && 'compareCandidateProfileDigest' in result
           ? await recoveryReference(inventories, { raw, size: file.size })
