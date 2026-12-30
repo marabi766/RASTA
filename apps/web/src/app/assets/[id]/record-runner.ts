@@ -76,11 +76,28 @@ function isClaimPost(form: FormData, anchor: string | null, retry: boolean): boo
     BASELINE_FIELD,
     ...(anchor === null ? CLAIM_FIELDS : ['selection']),
   ];
+  if (anchor === null && form.has('claimDocument')) fields.push('claimDocument');
   if (retry) fields.push('claimIntent');
   return (
     (!retry || form.get('claimIntent') === 'retry') &&
     Array.from(form.keys()).every((name) => fields.includes(name)) &&
     fields.every((name) => form.getAll(name).length === 1 && typeof form.get(name) === 'string')
+  );
+}
+
+export function redirectToClaim(
+  session: WebSession,
+  assetId: string,
+  claimAnchor: string | null,
+  submissionId: string,
+  id: string,
+): never {
+  const focus = claimHistoryAnchor(session, assetId, id);
+  redirect(
+    pageHref(session, `/assets/${encodeURIComponent(assetId)}#${focus}`, {
+      claimFocus: focus,
+      claimRetry: claimFormKey(session, assetId, claimAnchor, submissionId),
+    }),
   );
 }
 
@@ -183,13 +200,7 @@ async function attemptRecord<V, B, F extends string>(
     // person lands on reads the lists again, so it shows what was recorded.
     const { assetId } = baseline;
     if (command.record === 'claim') {
-      const focus = claimHistoryAnchor(session, assetId, result.data.id);
-      redirect(
-        pageHref(session, `/assets/${encodeURIComponent(assetId)}#${focus}`, {
-          claimFocus: focus,
-          claimRetry: claimFormKey(session, assetId, command.claimAnchor, submissionId),
-        }),
-      );
+      redirectToClaim(session, assetId, command.claimAnchor, submissionId, result.data.id);
     }
     // Native redirects can target the fragment. App Router can discard it.
     const anchor =

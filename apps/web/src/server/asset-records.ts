@@ -494,6 +494,9 @@ function insuranceDigest(
     | 'verification'
     | 'claim'
     | 'claim-document'
+    | 'claim-filing-document'
+    | 'claim-filing-facts'
+    | 'claim-attachment-key'
     | 'claim-form'
     | 'claim-review'
     | 'renewal-source',
@@ -720,7 +723,10 @@ function claimEvidenceSchema(organizationId: string, assetId: string, claimId: s
     );
 }
 
-export type InsuranceClaimRead = ReadResult<ClaimFollowUp[]> & { readonly retryHref?: string };
+export type InsuranceClaimRead = ReadResult<ClaimFollowUp[]> & {
+  readonly retryHref?: string;
+  readonly filingDocuments?: readonly ClaimOption[];
+};
 
 const RETRYABLE_CLAIM_ERRORS = new Set([408, 429]);
 
@@ -830,9 +836,11 @@ function readClaimDossier(session: WebSession, organizationId: string, assetId: 
           organizationId: scope.organizationId.optional(),
           assetId: scope.assetId.optional(),
           deletedAt: z.null().optional(),
+          removed: z.literal(false).optional(),
           removedAt: z.null().optional(),
           documentRemovedAt: z.null().optional(),
           state: z.literal('ATTACHED').optional(),
+          verified: z.literal(true).optional(),
         }),
       )
       .prefault([]),
@@ -864,6 +872,43 @@ function uniqueDossierIndex(
   return index;
 }
 
+function documentTitleKey({ title }: AssetDocumentSummary): string {
+  return normalizePersianText(title.normalize('NFC').replaceAll('\u200c', ''));
+}
+
+// Only the title is visible at filing. A duplicate label, padded alias or
+// relinked file must not silently change which document the claimant chose.
+function filingDocumentChoices(
+  session: WebSession,
+  assetId: string,
+  dossier: readonly AssetDocumentSummary[],
+): (ClaimOption & { documentId: string })[] {
+  const byFile = uniqueDossierIndex(dossier, (file) => file.documentId.trim());
+  const byLink = uniqueDossierIndex(dossier, (file) => file.id.trim());
+  const byTitle = uniqueDossierIndex(dossier, documentTitleKey);
+  return dossier.flatMap((file) => {
+    const parsed = reviewDocument.safeParse(file);
+    if (
+      !parsed.success ||
+      parsed.data.title !== file.title ||
+      !byFile.get(file.documentId) ||
+      !byLink.get(file.id) ||
+      byLink.has(file.documentId) ||
+      byFile.has(file.id) ||
+      !byTitle.get(documentTitleKey(file))
+    )
+      return [];
+    const { id, documentId, kind, title, issuedAt, expiresAt } = parsed.data;
+    const value = insuranceDigest(
+      'claim-filing-document',
+      session,
+      assetId,
+      JSON.stringify([id, documentId, kind, title, issuedAt, expiresAt]),
+    ).toString('base64url');
+    return [{ value, label: title, documentId }];
+  });
+}
+
 // A dossier link and a claim attachment have different IDs. Only the exact file ID
 // joins them. Never resolve a tombstone, even if the file was linked again.
 function matchReviewDocuments(
@@ -871,8 +916,8 @@ function matchReviewDocuments(
   dossier: readonly AssetDocumentSummary[],
 ): { files: AssetDocumentSummary[]; attachments: ReviewAttachment[] } | null {
   // The reviewer sees kind and title, never opaque document or link IDs.
-  const label = ({ kind, title }: AssetDocumentSummary): string =>
-    JSON.stringify([kind, normalizePersianText(title.normalize('NFC').replaceAll('\u200c', ''))]);
+  const label = (file: AssetDocumentSummary): string =>
+    JSON.stringify([file.kind, documentTitleKey(file)]);
   // Count padded aliases as collisions. A selected record still needs exact IDs.
   const byFile = uniqueDossierIndex(dossier, (file) => file.documentId.trim());
   const byLink = uniqueDossierIndex(dossier, (file) => file.id.trim());
@@ -979,6 +1024,26 @@ async function readInsuranceClaims(
       claimRetry,
     });
   const canReview = canReviewInsurance(session, assetId);
+  // The page projection omits per-link ownership and removal flags. Offer only
+  // unchanged documents present in both that projection and the scoped reply.
+  const filingOptions =
+    review !== 'submit' &&
+    canReview &&
+    dossierDocuments?.length &&
+    claimPolicyOptions(policies).length
+      ? filingDocumentChoices(session, assetId, dossierDocuments)
+      : [];
+  const rawDossier = filingOptions.length
+    ? await readClaimDossier(session, organizationId, assetId)
+    : undefined;
+  const verified = new Set(
+    rawDossier?.kind === 'OK' && rawDossier.data.asset.status !== 'DECOMMISSIONED'
+      ? filingDocumentChoices(session, assetId, rawDossier.data.documents).map(({ value }) => value)
+      : [],
+  );
+  const filingDocuments = filingOptions
+    .filter(({ value }) => verified.has(value))
+    .map(({ value, label }) => ({ value, label }));
   const data: ClaimFollowUp[] = [];
   let target: ReviewTarget | undefined;
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
@@ -1061,7 +1126,8 @@ async function readInsuranceClaims(
           // The page projection drops row scope and is absent for some delegated
           // decision roles. Verify the raw dossier before showing any file name.
           if (review === 'display') {
-            const dossier = await readClaimDossier(session, organizationId, assetId);
+            const dossier =
+              rawDossier ?? (await readClaimDossier(session, organizationId, assetId));
             availableDocuments =
               dossier.kind === 'OK' && dossier.data.asset.status !== 'DECOMMISSIONED'
                 ? dossier.data.documents
@@ -1120,7 +1186,10 @@ async function readInsuranceClaims(
     }
     data.push(row);
   }
-  return { read: { kind: 'OK', data }, ...(target && { target }) };
+  return {
+    read: { kind: 'OK', data, ...(filingDocuments.length && { filingDocuments }) },
+    ...(target && { target }),
+  };
 }
 
 function insuranceRecoveryKey(
@@ -2622,17 +2691,33 @@ export const CLAIM_FIELDS = [
   'claimNumber',
   'claimedAmountMinor',
 ] as const;
-export type ClaimField = (typeof CLAIM_FIELDS)[number];
-export type ClaimFormValues = Record<ClaimField | 'baseline', string>;
+export type ClaimField = (typeof CLAIM_FIELDS)[number] | 'claimDocument';
+export type ClaimFormValues = Record<(typeof CLAIM_FIELDS)[number] | 'baseline', string> & {
+  claimDocument?: string;
+};
+
+const claimDocumentToken = z
+  .string()
+  .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.'));
 
 export function recordClaimFormValues(form: FormData): ClaimFormValues {
   const fields = readFields(form, ['baseline', ...CLAIM_FIELDS]);
+  const document = form.get('claimDocument');
   // Browser multipart text and a hidden retry field can use different newlines.
-  return { ...fields, description: fields.description.replace(/\r\n?/g, '\n') };
+  return {
+    ...fields,
+    description: fields.description.replace(/\r\n?/g, '\n'),
+    // Keep an invalid choice invalid without reflecting an arbitrary identifier.
+    ...(document !== null &&
+      document !== '' && {
+        claimDocument: claimDocumentToken.safeParse(document).data ?? '',
+      }),
+  };
 }
 
 const claimFiling = z.object({
   selection: z.string().regex(/^policy-[\w-]{43}$/, formMessage('بیمه‌نامه را انتخاب کنید.')),
+  claimDocument: claimDocumentToken.optional(),
   incidentAt: z
     .string()
     .regex(
@@ -2660,14 +2745,10 @@ const claimFiling = z.object({
     .pipe(documentNumber('شمارهٔ پرونده', 1, 64).optional()),
   claimedAmountMinor: optionalRials('مبلغ درخواستی'),
 });
-const claimAttachment = z.object({
-  selection: z
-    .string()
-    .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.')),
-});
+const claimAttachment = z.object({ selection: claimDocumentToken });
 type ClaimCommand =
   | (z.output<typeof claimFiling> & { claimAnchor: null })
-  | (z.output<typeof claimAttachment> & { claimAnchor: string });
+  | (z.output<typeof claimAttachment> & { claimAnchor: string; filingFacts?: string });
 
 export function parseClaimForm(
   values: ClaimFormValues,
@@ -2678,8 +2759,10 @@ export function parseClaimForm(
     if (parsed.success) return { ok: true, body: { ...parsed.data, claimAnchor } };
     return {
       ok: false,
-      fieldErrors: firstIssuePerField(parsed.refusal, (value): value is ClaimField =>
-        (CLAIM_FIELDS as readonly string[]).includes(value),
+      fieldErrors: firstIssuePerField(
+        parsed.refusal,
+        (value): value is ClaimField =>
+          value === 'claimDocument' || (CLAIM_FIELDS as readonly string[]).includes(value),
       ),
     };
   }
@@ -2970,7 +3053,53 @@ export async function reviewInsuranceClaim(
   }
 }
 
-type ClaimWrite = WriteResult<WrittenRecord, ClaimField>;
+type ClaimWrite = WriteResult<WrittenRecord & { attachmentReceipt?: string }, ClaimField>;
+
+const CLAIM_ATTACHMENT_PURPOSE = 'insurance-filed-claim-attachment';
+const attachmentReceipt = z.object({
+  submissionId: z.string(),
+  claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
+  selection: claimDocumentToken,
+  filingFacts: z.string().regex(/^[\w-]{43}$/),
+});
+
+function filingFacts(
+  session: WebSession,
+  assetId: string,
+  claim: { id: string; policyId: string; incidentAt: string },
+): string {
+  return insuranceDigest(
+    'claim-filing-facts',
+    session,
+    assetId,
+    JSON.stringify([claim.id, claim.policyId, claim.incidentAt]),
+  ).toString('base64url');
+}
+
+// Signed only after an exact filing acknowledgement. This continuation contains
+// no incident text, amounts or record IDs and can never issue a filing command.
+export async function attachFiledClaim(
+  session: WebSession,
+  assetId: string,
+  submissionId: string,
+  token: string,
+): Promise<ClaimWrite | null> {
+  const receipt = verifyPayload(session, CLAIM_ATTACHMENT_PURPOSE, token, attachmentReceipt);
+  if (!receipt || receipt.submissionId !== submissionId) return null;
+  const { claimAnchor, selection, filingFacts } = receipt;
+  const key = insuranceDigest(
+    'claim-attachment-key',
+    session,
+    assetId,
+    JSON.stringify([submissionId, claimAnchor, selection]),
+  );
+  return recordInsuranceClaim(
+    session,
+    assetId,
+    { claimAnchor, selection, filingFacts },
+    key.toString('base64url'),
+  );
+}
 
 function claimReadFailure(read: Exclude<ReadResult<unknown>, { kind: 'OK' }>): ClaimWrite {
   if (read.kind === 'FORBIDDEN' || read.kind === 'NOT_FOUND')
@@ -3004,6 +3133,14 @@ export async function recordInsuranceClaim(
   if (dossier.data.asset.status === 'DECOMMISSIONED') return missing;
 
   if (command.claimAnchor === null) {
+    const selection = command.claimDocument;
+    if (
+      selection &&
+      !filingDocumentChoices(session, assetId, dossier.data.documents).some(
+        ({ value }) => value === selection,
+      )
+    )
+      return missing;
     const policies = await readPolicyList(
       session,
       assetId,
@@ -3023,7 +3160,7 @@ export async function recordInsuranceClaim(
       ...(claimNumber === undefined ? {} : { claimNumber }),
       ...(claimedAmountMinor === undefined ? {} : { claimedAmountMinor }),
     };
-    return writeThroughGateway(session, {
+    const filed = await writeThroughGateway(session, {
       path: `${root}/insurance-claims`,
       body,
       submissionId,
@@ -3064,21 +3201,64 @@ export async function recordInsuranceClaim(
           'درخواست خسارت پذیرفته نشد. بیمه‌نامه، زمان حادثه و اطلاعات درخواست را بررسی کنید.',
       },
     });
+    if (filed.kind !== 'CREATED' || !selection) return filed;
+    const { id } = filed.data;
+    const token = signPayload(
+      session,
+      CLAIM_ATTACHMENT_PURPOSE,
+      {
+        submissionId,
+        claimAnchor: claimHistoryAnchor(session, assetId, id),
+        selection,
+        filingFacts: filingFacts(session, assetId, { id, policyId: policy.id, incidentAt }),
+      },
+      Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
+    );
+    return { ...filed, data: { id, attachmentReceipt: token } };
   }
 
-  const { path, list } = await readClaimList(session, assetId, organizationId);
+  const { path, list, claim: claimSchema } = await readClaimList(session, assetId, organizationId);
   if (list.kind !== 'OK') return claimReadFailure(list);
   const claim = list.data.find(
     ({ id }) => claimHistoryAnchor(session, assetId, id) === command.claimAnchor,
   );
   if (!claim || !canAttachClaimDocument(claim.status)) return missing;
-  const doc = uniqueAssetDocuments(dossier.data.documents).find(
-    ({ documentId }) =>
-      claimDocumentChoice(session, assetId, command.claimAnchor, documentId) === command.selection,
-  );
+  const doc = command.filingFacts
+    ? filingDocumentChoices(session, assetId, dossier.data.documents).find(
+        ({ value }) => value === command.selection,
+      )
+    : uniqueAssetDocuments(dossier.data.documents).find(
+        ({ documentId }) =>
+          claimDocumentChoice(session, assetId, command.claimAnchor, documentId) ===
+          command.selection,
+      );
   if (!doc) return missing;
+  const claimPath = `${path}/${encodeURIComponent(claim.id)}`;
+  if (command.filingFacts) {
+    if (command.filingFacts !== filingFacts(session, assetId, claim)) return missing;
+    const detail = await readFromGateway(
+      session,
+      claimPath,
+      claimSchema.extend({
+        id: z.literal(claim.id),
+        policyId: z.literal(claim.policyId),
+        incidentAt: z.literal(claim.incidentAt),
+        status: z.literal(claim.status),
+        submittedBy: z.literal(session.subject),
+        documents: claimEvidenceSchema(organizationId, assetId, claim.id),
+      }),
+    );
+    if (detail.kind !== 'OK') return claimReadFailure(detail);
+    // An attachment response may have been lost. Trust only a current, live
+    // reference, never a removed one, and leave concurrent inserts to the owner.
+    const existing = detail.data.documents.find(({ documentId }) => documentId === doc.documentId);
+    if (existing) {
+      if (existing.state !== 'ATTACHED') return missing;
+      return { kind: 'CREATED', data: { id: claim.id }, correlationId: randomUUID() };
+    }
+  }
   const result = await writeThroughGateway(session, {
-    path: `${path}/${encodeURIComponent(claim.id)}/documents`,
+    path: `${claimPath}/documents`,
     body: { documentId: doc.documentId },
     submissionId,
     schema: claimDocumentSchema(organizationId, assetId, claim.id)
@@ -3097,6 +3277,7 @@ export async function recordInsuranceClaim(
   // Q-128 preserves a removed reference on replay. Reread its claim without
   // acknowledging a live attachment or retrying the write.
   if (result.data === 'DOCUMENT_REMOVED') {
+    if (command.filingFacts) return missing;
     redirect(refreshClaimHref(session, assetId, command.claimAnchor));
   }
   return { ...result, data: { id: claim.id } };
