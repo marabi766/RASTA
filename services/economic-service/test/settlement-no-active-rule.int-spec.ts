@@ -1,3 +1,4 @@
+import './legacy-settlement-profile.fixture';
 import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
@@ -187,13 +188,25 @@ describe('settlement without an active commission rule (docs/24 Q-29, Q-08)', ()
     body: { counterpartyOrganizationId: string; businessLine?: BusinessLine },
   ): Promise<string> {
     const line = body.businessLine;
-    const created = await request(server)
-      .post('/v1/transactions')
-      .set('authorization', as(payer))
-      .set('idempotency-key', id(`nar-${label}`))
+    const transactionType = line ? TYPE_OF[line] : 'MARKETPLACE_ORDER';
+    const orderId = transactionType === 'MARKETPLACE_ORDER' ? 'ORD_' + ulid() : null;
+    const command = request(server).post('/v1/transactions');
+    if (orderId) {
+      command.set(
+        'x-internal-token',
+        await internalToken('marketplace-service', { organizationId: payer }),
+      );
+    } else {
+      command.set('authorization', as(payer));
+    }
+    const created = await command
+      .set('idempotency-key', orderId ? 'order:' + orderId + ':hold' : id('nar-' + label))
       .send({
         ...body,
-        transactionType: line ? TYPE_OF[line] : 'MARKETPLACE_ORDER',
+        transactionType,
+        ...(orderId
+          ? { sourceType: 'ORDER', sourceReference: orderId, holdNotAfter: ORDER_HOLD_DEADLINE }
+          : {}),
         grossAmountMinor: String(GROSS),
         currency: 'IRR',
         holdFunds: true,
