@@ -28,11 +28,13 @@ const inertRelay = { start: () => undefined, stop: async () => undefined };
 interface TestClaims {
   sub: string;
   organizationId: string;
-  roles: string[];
+  // ADR-060 requires an organization role even for a platform administrator.
+  tenantRoles: string[];
+  realmRoles?: string[];
 }
 
 const bearer = (claims: TestClaims) =>
-  `test.${Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')}`;
+  `Bearer test.${Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')}`;
 
 function serviceToken(callerService: string, organizationId: string): Promise<string> {
   return mintTestInternalToken(
@@ -88,8 +90,10 @@ describe('GET /v1/organizations/:id/procurement-thresholds provider contract', (
                 rastaUserId: `USR-CONTRACT-${ulid().slice(-8)}`,
                 organizationId: claims.organizationId,
                 organizationIds: [claims.organizationId],
-                organizationRoles: claims.roles.map((role) => `${claims.organizationId}:${role}`),
-                roles: claims.roles,
+                organizationRoles: claims.tenantRoles.map(
+                  (role) => `${claims.organizationId}:${role}`,
+                ),
+                roles: claims.realmRoles ?? [],
                 username: 'contract-test',
                 expiresAt: Date.now() + 60_000,
               };
@@ -214,7 +218,12 @@ describe('GET /v1/organizations/:id/procurement-thresholds provider contract', (
       .post(`/v1/organizations/${dehyari}/policies`)
       .set(
         'authorization',
-        `Bearer ${bearer({ sub: 'policy-setter', organizationId: dehyari, roles: ['SYSTEM_ADMIN'] })}`,
+        bearer({
+          sub: 'policy-setter',
+          organizationId: dehyari,
+          tenantRoles: ['ORGANIZATION_ADMIN'],
+          realmRoles: ['SYSTEM_ADMIN'],
+        }),
       )
       .send({
         key: policyKey,
@@ -302,7 +311,12 @@ describe('GET /v1/organizations/:id/procurement-thresholds provider contract', (
         .get(`/v1/organizations/${dehyari}/procurement-thresholds`)
         .set(
           'authorization',
-          `Bearer ${bearer({ sub: 'person', organizationId: dehyari, roles: [role] })}`,
+          bearer({
+            sub: 'person',
+            organizationId: dehyari,
+            tenantRoles: ['ORGANIZATION_ADMIN'],
+            realmRoles: role === 'SYSTEM_ADMIN' ? [role] : [],
+          }),
         )
         .expect(403);
     },
@@ -319,7 +333,12 @@ describe('GET /v1/organizations/:id/procurement-thresholds provider contract', (
       .set('x-internal-token', token)
       .set(
         'authorization',
-        `Bearer ${bearer({ sub: 'person', organizationId: dehyari, roles: ['SYSTEM_ADMIN'] })}`,
+        bearer({
+          sub: 'person',
+          organizationId: dehyari,
+          tenantRoles: ['ORGANIZATION_ADMIN'],
+          realmRoles: ['SYSTEM_ADMIN'],
+        }),
       )
       .expect(403);
   });
