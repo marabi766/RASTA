@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { z } from 'zod';
 import {
+  provinceApiModule,
   provinceNotificationAssetSetting,
   provinceServices,
   type ProvinceModule,
@@ -511,23 +512,26 @@ const operations = [
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
 ] as const satisfies readonly [string, ProvinceService, string][];
 
+type ApiOperation = (typeof operations)[number];
+type OperationPath = ApiOperation[0];
+
 interface ApiImpact {
   readonly blocked: string[];
   readonly retained: string[];
   readonly added: string[];
+  readonly missing: ApiOperation[];
 }
 
-function reviewApiAccess(
+function effectiveApiAccess(
   source: string,
   options: readonly ModuleOption[],
   companions: readonly ProvinceService[],
-  active: ReadonlySet<ProvinceModule>,
-  selected: ReadonlySet<ProvinceModule>,
-): ApiImpact | null {
+  modules: ReadonlySet<ProvinceModule>,
+): ReadonlySet<OperationPath> | null {
   // Check each module separately. A shared service supplied by another module
   // could otherwise hide a stale dependency, even with identical totals.
   for (const { id, services } of options) {
-    if (!active.has(id) && !selected.has(id)) continue;
+    if (!modules.has(id)) continue;
     const expected = new Set([
       ...provinceServices({ provinceId: source, modules: [id] }),
       ...companions,
@@ -538,24 +542,31 @@ function reviewApiAccess(
     )
       return null;
   }
-  function evaluate(modules: ReadonlySet<ProvinceModule>): Set<string> | null {
-    const services = provinceServices({ provinceId: source, modules: [...modules] });
-    const hasModule = (id: ProvinceModule | undefined): boolean =>
-      id === undefined || modules.has(id);
-    const hasService = (id: ProvinceService): boolean =>
-      services.has(id) || companions.includes(id);
-    const enabled = new Set<string>();
-    for (const [path, owner] of operations) {
-      if (!provinceApiAvailable(path, hasModule, hasService)) continue;
-      if (!hasService(owner)) return null;
-      enabled.add(path);
-    }
-    return enabled;
+  const services = provinceServices({ provinceId: source, modules: [...modules] });
+  const hasModule = (id: ProvinceModule | undefined): boolean =>
+    id === undefined || modules.has(id);
+  const hasService = (id: ProvinceService): boolean => services.has(id) || companions.includes(id);
+  const enabled = new Set<OperationPath>();
+  for (const [path, owner] of operations) {
+    if (!provinceApiAvailable(path, hasModule, hasService)) continue;
+    if (!hasService(owner)) return null;
+    enabled.add(path);
   }
-  const before = evaluate(active);
-  const after = evaluate(selected);
+  return enabled;
+}
+
+function reviewApiAccess(
+  before: ReadonlySet<OperationPath> | null,
+  after: ReadonlySet<OperationPath> | null,
+  required: ReadonlySet<OperationPath>,
+): ApiImpact | null {
   if (!before || !after) return null;
-  const impact: ApiImpact = { blocked: [], retained: [], added: [] };
+  const impact: ApiImpact = {
+    blocked: [],
+    retained: [],
+    added: [],
+    missing: operations.filter(([path]) => required.has(path) && !after.has(path)),
+  };
   for (const [path, , label] of operations) {
     if (before.has(path) && after.has(path)) impact.retained.push(label);
     else if (before.has(path)) impact.blocked.push(label);
@@ -1447,6 +1458,9 @@ export function ProvincePlanner({
   const [open, setOpen] = useState(false);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
+  const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationPath>>(
+    () => new Set(),
+  );
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
   const { selected, automatic, previous } = draft;
   const [request, setPending] = useState<ModulePreview | null>(null);
@@ -1579,11 +1593,20 @@ export function ProvincePlanner({
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
   const validatedDraft = !pending && valid ? selected : null;
-  const access =
-    validatedDraft && changed
-      ? reviewApiAccess(source, options, companions, active, validatedDraft)
-      : null;
-  const proposal = validatedDraft && access ? encodePlan(source, validatedDraft) : null;
+  const activeAccess = open ? effectiveApiAccess(source, options, companions, active) : null;
+  function reviewTarget(target: ReadonlySet<ProvinceModule>): ApiImpact | null {
+    return reviewApiAccess(
+      activeAccess,
+      effectiveApiAccess(source, options, companions, target),
+      requiredOperations,
+    );
+  }
+  const access = validatedDraft && changed ? reviewTarget(validatedDraft) : null;
+  // Review the actual replacement or additions, including any modules retained by the operator.
+  const fileTarget = reviewed ? reviewed.plan.valid && reviewed.next : incoming?.selected;
+  const fileAccess = fileTarget && requiredOperations.size ? reviewTarget(fileTarget) : null;
+  const proposal =
+    validatedDraft && access && !access.missing.length ? encodePlan(source, validatedDraft) : null;
   const evidenceDiff =
     evidence && validatedDraft
       ? selectionChanges(options, validatedDraft, evidence.fileModules)
@@ -1951,6 +1974,48 @@ export function ProvincePlanner({
           <div className="space-y-5">{children}</div>
         ) : (
           <div className="grid min-w-0 items-start gap-5 lg:grid-cols-summary-detail" dir="rtl">
+            {activeAccess && activeAccess.size > 0 && (
+              <fieldset
+                className="min-w-0 rounded-lg border border-border p-4 lg:col-span-2"
+                aria-describedby={panelId + '-operations-help'}
+              >
+                <legend className="font-semibold text-content">عملیات ضروری استان</legend>
+                <p
+                  id={panelId + '-operations-help'}
+                  className="text-sm leading-6 text-content-muted"
+                >
+                  عملیات فعالی را که باید پس از تغییر ماژول‌ها یا ورود فایل در دسترس بمانند، انتخاب
+                  کنید. تا بازگشت این عملیات نمی‌توانید طرح را دریافت کنید. این انتخاب‌ها فقط در
+                  همین صفحه می‌مانند و مجوز کاربر را تغییر نمی‌دهند.
+                </p>
+                <div className="mt-2 grid gap-x-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {operations.map(([path, , label], index) =>
+                    activeAccess.has(path) ? (
+                      <label
+                        key={path}
+                        htmlFor={panelId + '-operation-' + index}
+                        className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-content"
+                      >
+                        <input
+                          id={panelId + '-operation-' + index}
+                          aria-label={label}
+                          type="checkbox"
+                          className="size-5 shrink-0 accent-accent"
+                          checked={requiredOperations.has(path)}
+                          onChange={(event) => {
+                            const next = new Set(requiredOperations);
+                            if (event.currentTarget.checked) next.add(path);
+                            else next.delete(path);
+                            setRequiredOperations(next);
+                          }}
+                        />
+                        {label}
+                      </label>
+                    ) : null,
+                  )}
+                </div>
+              </fieldset>
+            )}
             <section
               aria-label="بررسی فایل طرح"
               className="min-w-0 rounded-lg border border-border p-4 lg:col-span-2"
@@ -2115,6 +2180,16 @@ export function ProvincePlanner({
                     )}
                   </Alert>
                 </section>
+              )}
+              {fileAccess && fileAccess.missing.length > 0 && (
+                <Alert
+                  tone="warning"
+                  title="با اعمال این فایل، عملیات ضروری مسدود می‌شوند."
+                  className="mt-3"
+                >
+                  <p>{fileAccess.missing.map(([, , label]) => label).join('، ')}</p>
+                  ماژول‌های لازم را حفظ کنید یا پیش از دریافت طرح به پیش‌نویس بازگردانید.
+                </Alert>
               )}
               {review !== null && !confirmation && (
                 <div className="mt-3 flex flex-wrap gap-2">
@@ -2530,7 +2605,7 @@ export function ProvincePlanner({
                     plan={plan}
                     navigation={navigation}
                     renderRetention={
-                      proposal && !confirmation && (!review || verified)
+                      access && !confirmation && (!review || verified)
                         ? (item) => renderDraftAddition(item, 'retain')
                         : undefined
                     }
@@ -2542,7 +2617,7 @@ export function ProvincePlanner({
                   دریافت طرح متوقف شد. از مسئول استقرار بخواهید پیکربندی سرویس‌ها را بررسی کند.
                 </Alert>
               )}
-              {proposal && access && (
+              {access && (
                 <div className="space-y-3 border-t border-border pt-3">
                   <div dir="rtl" role="group" aria-label="اثر طرح بر عملیات استان">
                     <h3 className="font-semibold text-content">اثر طرح بر عملیات استان</h3>
@@ -2556,22 +2631,56 @@ export function ProvincePlanner({
                       {changes('عملیاتی که فعال می‌شوند', access.added)}
                     </dl>
                   </div>
-                  <p className="flex items-center gap-2 text-sm text-accent-on-surface">
-                    <Check size={17} aria-hidden />
-                    پیش‌نیازهای ماژول‌ها کامل است.
-                  </p>
-                  <p className="text-sm leading-6 text-content-muted">
-                    برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا نیست.
-                  </p>
-                  <PlanDownload contents={proposal} />
-                  <ChangePreview
-                    key={JSON.stringify([comparisonConfiguration(source, options), proposal])}
-                    source={source}
-                    proposal={proposal}
-                    active={active}
-                    selected={selected}
-                    plan={plan}
-                  />
+                  {proposal ? (
+                    <>
+                      <p className="flex items-center gap-2 text-sm text-accent-on-surface">
+                        <Check size={17} aria-hidden />
+                        پیش‌نیازهای ماژول‌ها کامل است.
+                      </p>
+                      <p className="text-sm leading-6 text-content-muted">
+                        برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا
+                        نیست.
+                      </p>
+                      <PlanDownload contents={proposal} />
+                      <ChangePreview
+                        key={JSON.stringify([comparisonConfiguration(source, options), proposal])}
+                        source={source}
+                        proposal={proposal}
+                        active={active}
+                        selected={selected}
+                        plan={plan}
+                      />
+                    </>
+                  ) : (
+                    <Alert tone="warning" title="عملیات ضروری در پیش‌نویس مسدود می‌شوند.">
+                      برای دریافت طرح، ماژول‌های لازم را به پیش‌نویس بازگردانید.
+                      <ul>
+                        {access.missing.map(([path, owner, label]) => {
+                          const required = provinceApiModule(path);
+                          const providers = options.filter(
+                            (item) =>
+                              item.selected &&
+                              (required
+                                ? item.id === required
+                                : item.services.some(({ service }) => service === owner)),
+                          );
+                          return (
+                            <li key={path}>
+                              {label} —{' '}
+                              {providers.map((item, index) => (
+                                <Fragment key={item.id}>
+                                  {index > 0 && ' یا '}
+                                  <PlannerLink targetId={panelId + '-' + item.id}>
+                                    {item.label}
+                                  </PlannerLink>
+                                </Fragment>
+                              ))}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </Alert>
+                  )}
                 </div>
               )}
             </section>

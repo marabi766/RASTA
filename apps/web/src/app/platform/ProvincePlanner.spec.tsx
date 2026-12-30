@@ -308,6 +308,109 @@ it('reviews insurance operations even when removing insurance retires no service
   });
 });
 
+const requiredOperations = () => within(screen.getByRole('group', { name: 'عملیات ضروری استان' }));
+const requiredRfq = 'بررسی استعلام محرمانهٔ قیمت';
+const requiredDemands = 'تجمیع نیازهای خرید گروهی';
+const fileConflict = 'با اعمال این فایل، عملیات ضروری مسدود می‌شوند.';
+
+it('blocks export for a required RFQ despite unchanged services and restores only that module', async () => {
+  const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq', 'insurance'];
+  const { container } = boot(modules);
+  await expectLocalOnly(async () => {
+    expect(requiredOperations().queryByRole('checkbox', { name: 'مشاهدهٔ پاداش‌ها' })).toBeNull();
+    toggle('ثبت سفارش مستقیم قطعات');
+    toggle(requiredDemands);
+    toggle(requiredRfq);
+    toggle('استعلام محرمانهٔ قیمت');
+    expect(screen.getByText('سرویس‌های موردنیاز تغییری نمی‌کنند.')).toBeInTheDocument();
+    const impact = within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
+    expect(impact.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+      requiredRfq,
+    );
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent(requiredRfq);
+    expect(warning).not.toHaveTextContent(requiredDemands);
+    expect(getPlan()).toBeNull();
+    expect(screen.queryByLabelText('انتخاب طرح و پیش‌نمایش تغییر')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+
+    toggle('بیمه');
+    expect(getPlan()).toBeNull();
+    fireEvent.click(within(warning).getByRole('link', { name: 'استعلام محرمانهٔ قیمت' }));
+    expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toHaveFocus();
+    expect(getPlan()).toBeNull();
+    toggle('استعلام محرمانهٔ قیمت');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(requiredOperations().getByRole('checkbox', { name: requiredRfq })).toBeChecked();
+    expect(JSON.parse(download())).toEqual({
+      format: 'province-change-v1',
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, [...modules].sort()]))
+        .digest('hex'),
+      modules: ['parts', 'procurement', 'rfq'],
+    });
+    expect(provinceProfile().modules).toEqual(modules);
+  });
+});
+
+it('rechecks required operations for file choices, replacement, prerequisite repair and undo', async () => {
+  boot(['parts', 'procurement', 'rfq', 'insurance']);
+  await expectLocalOnly(async () => {
+    toggle('تجمیع تقاضاها');
+    fireEvent.click(confirmRemoval());
+    toggle('بیمه');
+    const exported = download();
+    reset();
+    toggle(requiredDemands);
+    toggle(requiredRfq);
+    pick(file(exported));
+    await fileReview().findByText(fileConflict);
+    expect(fileReview().getByRole('alert')).toHaveTextContent(requiredDemands);
+    fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
+    toggle('حفظ تجمیع تقاضاها');
+    expect(fileReview().getByText(fileConflict).parentElement).toHaveTextContent(requiredRfq);
+    expect(fileReview().getByText(fileConflict).parentElement).not.toHaveTextContent(
+      requiredDemands,
+    );
+    toggle('حفظ استعلام محرمانهٔ قیمت');
+    expect(fileReview().queryByText(fileConflict)).toBeNull();
+    toggle('حفظ استعلام محرمانهٔ قیمت');
+    toggle('حفظ تجمیع تقاضاها');
+    confirmReplacement();
+    expect(getPlan()).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(requiredRfq);
+    const preview = previewModule('استعلام محرمانهٔ قیمت');
+    expect(getPlan()).toBeNull();
+    fireEvent.click(within(preview).getByRole('button', { name: confirmAddition }));
+    expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement', 'rfq']);
+    fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+    expect(getPlan()).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(requiredDemands);
+  });
+});
+
+it('retains a required shared operation through another provider and isolates choices by province', async () => {
+  const modules: ProvinceModule[] = ['parts', 'procurement', 'rewards'];
+  const { rerender } = boot(modules);
+  const wallet = 'مشاهدهٔ کیف پول';
+  toggle(wallet);
+  toggle('سفارش مستقیم قطعات');
+  expect(JSON.parse(download()).modules).toEqual(['procurement', 'rewards']);
+  toggle('پاداش‌ها');
+  expect(getPlan()).toBeNull();
+  toggle(wallet);
+  expect(JSON.parse(download()).modules).toEqual(['procurement']);
+  toggle(wallet);
+  reset();
+  expect(requiredOperations().getByRole('checkbox', { name: wallet })).toBeChecked();
+  jest
+    .mocked(provinceProfile)
+    .mockReturnValue(parseProvinceProfile({ provinceId: 'other', modules }));
+  rerender(<ProvinceConfiguration />);
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(requiredOperations().getByRole('checkbox', { name: wallet })).not.toBeChecked();
+});
+
 it('distinguishes services with the same display label when adding parts to grouped demands', () => {
   const options = catalogWithServices([
     { id: 'procurement', selected: true, requires: [], label: 'تقاضا' },
@@ -1453,6 +1556,16 @@ describe('staging changes from a verified comparison', () => {
     chooseTarget();
     return within(draftEvidence()).findByRole('link', { name: reverseLabel });
   }
+
+  it('withdraws both downloads when a verified destination loses a required operation', async () => {
+    boot(originalModules);
+    await reviewReverse();
+    expect(getPlan()).toBeInTheDocument();
+    toggle('مشاهدهٔ انبارها');
+    expect(getPlan()).toBeNull();
+    expect(reverseLink()).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).not.toBeChecked();
+  });
 
   it('keeps both downloads blocked when only the active module has a missing service', async () => {
     const source = createHash('sha256')
