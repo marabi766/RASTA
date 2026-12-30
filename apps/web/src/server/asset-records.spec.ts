@@ -3889,6 +3889,136 @@ describe('reading', () => {
           expect(changed.urls).toEqual([endpoint + '/insurance-policies']);
         });
 
+        describe('renewal price changed at the owner', () => {
+          const repricing = {
+            path: 'selection.offer',
+            code: 'RENEWAL_REPRICED_BEFORE_CLAIM',
+            message: 'Renewal offer repriced before claim',
+          };
+          const refusal = {
+            code: 'BUSINESS_RULE_VIOLATION',
+            message: 'Insurance offer changed or unavailable',
+          };
+          const changed = { ...refusal, details: [repricing] };
+          const updated = { ...repricedRenewal, ownershipBinding: binding };
+
+          it.each([
+            ['ambiguous refusal', refusal, 422],
+            [
+              'unrecognised reason',
+              { ...refusal, details: [{ ...repricing, code: 'UNKNOWN' }] },
+              422,
+            ],
+            [
+              'unrelated field',
+              { ...refusal, details: [{ ...repricing, path: 'selection' }] },
+              422,
+            ],
+            [
+              'conflicting evidence',
+              { ...refusal, details: [repricing, { ...repricing, path: 'policy' }] },
+              422,
+            ],
+            ['wrong error code', { ...changed, code: 'NOT_FOUND' }, 422],
+            ['lost acknowledgement', changed, 503],
+          ] as const)(
+            'keeps the original status key after %s, even if a lookup reports repricing',
+            async (_label, problem, status) => {
+              const form = await renewalConfirmation();
+              const confirmation = String(form.get(SUBMISSION_FIELD));
+              const keys: (string | null)[] = [];
+              const bodies: Record<string, unknown>[] = [];
+              const reads: string[] = [];
+              await withFetch(
+                async (url, init) => {
+                  if (init?.method !== 'POST') {
+                    reads.push(String(url));
+                    return answering(
+                      String(url).endsWith('/insurance-policies') ? [renewal] : boundRenewal,
+                    ).impl(url, init);
+                  }
+                  keys.push(new Headers(init.headers).get('Idempotency-Key'));
+                  bodies.push(JSON.parse(String(init.body)));
+                  return (
+                    keys.length === 1 ? answering(problem, status) : answering(changed, 422)
+                  ).impl(url, init);
+                },
+                async () => {
+                  expect(await submit(form, ASSET, renewal.id)).toEqual({
+                    kind: 'RETRY',
+                    confirmation,
+                  });
+                  form.delete(SUBMISSION_FIELD);
+                  form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+                  expect(await submit(form, ASSET, renewal.id)).toEqual({
+                    kind: 'RETRY',
+                    confirmation: form.recoveryReference,
+                  });
+                },
+              );
+              expect(reads.filter((url) => !url.endsWith('/insurance-policies'))).toHaveLength(1);
+              expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+              expect(keys).toEqual([keys[0], keys[0]]);
+              expect(bodies[0]).toMatchObject({
+                operation: 'RENEWAL_SIMULATION',
+                ownershipBinding: binding,
+                renewalPolicyId: renewal.id,
+                receipt: 'BOUND_V1',
+              });
+              expect(bodies[1]).toEqual({ ...bodies[0], operation: 'RENEWAL_STATUS' });
+            },
+          );
+
+          it.each([
+            ['same price', [renewal], boundRenewal],
+            ['missing binding', [renewal], repricedRenewal],
+            ['reassigned ownership', [renewal], { ...updated, ownershipBinding: 'B'.repeat(43) }],
+            ['changed source premium', [{ ...renewal, premiumMinor: '1' }], updated],
+            ['another policy', [{ ...renewal, id: otherPolicy }], updated],
+            [
+              'expired policy',
+              [
+                {
+                  ...renewal,
+                  status: 'EXPIRED',
+                  renewalEligible: false,
+                  renewalUnavailableReason: 'EXPIRED',
+                },
+              ],
+              updated,
+            ],
+            ['denied comparison', [renewal], null],
+          ] as const)(
+            'withholds a replacement after repricing with %s',
+            async (_label, policies, quotes) => {
+              const form = await renewalConfirmation();
+              let posts = 0;
+              const result = await withFetch(
+                async (url, init) => {
+                  if (init?.method === 'POST') {
+                    posts++;
+                    return answering(changed, 422).impl(url, init);
+                  }
+                  if (String(url).endsWith('/insurance-policies'))
+                    return answering(posts ? policies : [renewal]).impl(url, init);
+                  if (!posts) return answering(boundRenewal).impl(url, init);
+                  return quotes === null
+                    ? answering({ code: 'FORBIDDEN', message: 'Access denied' }, 403).impl(
+                        url,
+                        init,
+                      )
+                    : answering(quotes).impl(url, init);
+                },
+                () => submit(form, ASSET, renewal.id),
+              );
+              expect(posts).toBe(1);
+              expect(result).toMatchObject({ kind: 'UNAVAILABLE' });
+              expect(result).not.toHaveProperty('replacement');
+              expect(JSON.stringify(result)).not.toContain(binding);
+            },
+          );
+        });
+
         async function checkExpiredPending(useSignedConfirmation: boolean): Promise<void> {
           const expiry = Date.parse(renewal.validTo);
           jest.setSystemTime(expiry - 1);
