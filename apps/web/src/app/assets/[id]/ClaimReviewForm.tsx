@@ -68,29 +68,33 @@ export function ClaimReviewForm({ form }: { form: ClaimReviewFormData }): ReactN
                 disabled={pending}
               >
                 <option value="">انتخاب کنید…</option>
-                <option value="APPROVED">تأیید خسارت</option>
+                {form.canApprove && <option value="APPROVED">تأیید خسارت</option>}
                 <option value="REJECTED">رد خسارت</option>
               </select>
             )}
           </Field>
-          <Field
-            label="مبلغ تأییدشده (ریال)"
-            hint="فقط برای تأیید خسارت. برای رد، مبلغ را خالی بگذارید."
-          >
-            {(control) => (
-              <input
-                {...control}
-                type="text"
-                inputMode="numeric"
-                name="approvedAmountMinor"
-                dir="ltr"
-                value={amount}
-                onChange={(event) => setAmount(event.target.value)}
-                className={controlClassName}
-                disabled={pending}
-              />
-            )}
-          </Field>
+          {form.canApprove ? (
+            <Field
+              label="مبلغ تأییدشده (ریال)"
+              hint="فقط برای تأیید خسارت. برای رد، مبلغ را خالی بگذارید."
+            >
+              {(control) => (
+                <input
+                  {...control}
+                  type="text"
+                  inputMode="numeric"
+                  name="approvedAmountMinor"
+                  dir="ltr"
+                  value={amount}
+                  onChange={(event) => setAmount(event.target.value)}
+                  className={controlClassName}
+                  disabled={pending}
+                />
+              )}
+            </Field>
+          ) : (
+            <input type="hidden" name="approvedAmountMinor" value="" />
+          )}
         </>
       )}
       <Field

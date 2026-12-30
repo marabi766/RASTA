@@ -1705,9 +1705,8 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(screen.queryByText(attachTitle + '…')).toBeNull();
       expect(reviewForm(decide)).toBeVisible();
       expect(dates).not.toHaveTextContent(doc.title);
-      expect(within(reviewForm(decide)).getByRole('button', { name: decide })).toBeDisabled();
-      // Removing the client-side guard cannot turn a tombstone into reviewable evidence.
-      reviewForm(decide).closest('fieldset')?.removeAttribute('disabled');
+      expect(within(reviewForm(decide)).getByRole('button', { name: decide })).toBeEnabled();
+      // Forging approval against either the refreshed or the original form must fail.
       await expect(submitClaimReview(null, approval())).resolves.toMatchObject({ kind: 'REFUSED' });
       await expect(submitClaimReview(null, staleDecision)).resolves.toMatchObject({
         kind: 'REFUSED',
@@ -1718,7 +1717,7 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).toHaveBeenCalledTimes(2);
     });
 
-    it('shows live file names and removal dates and closes an incomplete file to changes', async () => {
+    it('shows live file names and removal dates without offering approval or disclosing the narrative', async () => {
       const removed = {
         ...attachment,
         id: 'CLD-OLD',
@@ -1736,7 +1735,10 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       ]);
       expect(dates).toHaveTextContent(/مدرک ۲.*حذف در/);
       expect(dates).toHaveTextContent(doc.title);
-      expect(within(reviewForm(decide)).getByRole('button', { name: decide })).toBeDisabled();
+      const ui = within(reviewForm(decide));
+      expect(ui.getByRole('combobox')).toBeEnabled();
+      expect(ui.queryByRole('option', { name: 'تأیید خسارت' })).toBeNull();
+      expect(ui.queryByLabelText(/مبلغ تأییدشده/)).toBeNull();
       expect(screen.getByText(/۱ مدرک حذف شده است/)).toBeVisible();
       expect(view.container.innerHTML).not.toMatch(
         /CLD-OLD|DOC-OLD|CLD-ONE|DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
@@ -1746,6 +1748,95 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       view.rerender(await records(focused));
       expect(screen.queryByRole('form', { name: decide })).toBeNull();
       expect(screen.queryByRole('list', { name: 'زمان ثبت و حذف مدارک' })).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { stage: 'removal', evidence: [removedReplay], dossier: [] },
+      { stage: 'replacement', evidence: [removedReplay, sameTime], dossier: [photo] },
+    ])(
+      'allows one reasoned rejection after $stage and reopens correction',
+      async ({ evidence, dossier }) => {
+        const documentSetVersion = 'd'.repeat(43);
+        serve({ ...authorized, documentSetVersion }, evidence, dossier);
+        const view = render(await records(focused));
+        const form = reviewForm(decide);
+        const ui = within(form);
+        expect(ui.getByRole('combobox')).toBeEnabled();
+        expect(ui.queryByRole('option', { name: 'تأیید خسارت' })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(documentSetVersion);
+        expect(view.container.innerHTML).not.toContain(filingBody.description);
+        await expect(submitClaimReview(null, approval())).resolves.toMatchObject({
+          kind: 'REFUSED',
+        });
+        expect(sent).not.toHaveBeenCalled();
+        fireEvent.change(ui.getByRole('combobox'), { target: { value: 'REJECTED' } });
+        const reason = ui.getByLabelText(/یادداشت تصمیم/);
+        expect(reason).toBeRequired();
+        const notes = 'مدارک برای بررسی کافی نیست';
+        fireEvent.change(reason, { target: { value: `  ${notes}  ` } });
+        const data = new FormData(form);
+        const result = {
+          ...approved,
+          status: 'REJECTED',
+          decisionNotes: notes,
+          approvedAmountMinor: null,
+        };
+        sent.mockResolvedValueOnce({ data: result, correlationId: 'rejected' });
+        await expect(submitClaimReview(null, data)).rejects.toThrow('test redirect');
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          path: path + '/decision',
+          method: 'POST',
+          credential,
+        });
+        expect(sent.mock.calls[0]?.[0].body).toEqual({
+          decision: 'REJECTED',
+          notes,
+          documentSetVersion,
+        });
+        const query = refresh();
+        serve(result, evidence, dossier);
+        await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+        view.rerender(await records(query));
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(screen.getByRole('link', { name: 'ثبت درخواست اصلاح‌شده' })).toBeVisible();
+        expect(sent).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('refuses invalid, stale or revoked rejections of a claim with removed evidence', async () => {
+      serve(authorized, [removedReplay]);
+      const view = render(await records(focused));
+      const data = new FormData(reviewForm(decide));
+      data.set('decision', 'REJECTED');
+      for (const notes of ['   ', ' رد ']) {
+        data.set('notes', notes);
+        await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'INVALID' });
+      }
+      data.set('notes', 'مدارک کافی نیست');
+      data.set('approvedAmountMinor', '۱');
+      await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'INVALID' });
+      data.set('approvedAmountMinor', '');
+      serve({ ...authorized, documentSetVersion: 'e'.repeat(43) }, [removedReplay]);
+      await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+      serve(authorized, [removedReplay, sameTime], [photo]);
+      await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+      serve({ ...review, canDecide: false }, [removedReplay]);
+      await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+      view.rerender(await records(focused));
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('keeps starting review blocked after removal even if the disabled fieldset is bypassed', async () => {
+      serve(receipt, [removedReplay]);
+      render(await records(focused));
+      const form = reviewForm(start);
+      expect(within(form).getByRole('button', { name: start })).toBeDisabled();
+      form.closest('fieldset')?.removeAttribute('disabled');
+      await expect(submitClaimReview(null, new FormData(form))).resolves.toMatchObject({
+        kind: 'REFUSED',
+      });
       expect(sent).not.toHaveBeenCalled();
     });
 
