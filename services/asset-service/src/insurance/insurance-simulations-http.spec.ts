@@ -1851,19 +1851,18 @@ describe('POST insurance-simulations', () => {
       return { ...result, bindings: result.saleBindings };
     }
 
-    async function reviewSale(sample: 'sampleA' | 'sampleB', siblingFails: boolean) {
-      const quotes = { sampleA: offline('offline-a'), sampleB: offline('offline-b') };
-      salePolicies = [overlappingPolicy];
-      await restart(service(enabled, undefined, { quotes }));
-      const review = await compare(
+    const compareForSale = () =>
+      compare(
         quoteRequest().set('Authorization', `Bearer ${token}`).query({ includeOverlap: 'true' }),
       );
-      // An identical sibling price must never authorize switching adapters.
-      expect(review.offers).toEqual({ sampleA: first, sampleB: first });
-      expect(review.coverageOverlap).toBe(true);
+
+    function reviewedBody(
+      review: Awaited<ReturnType<typeof compare>>,
+      sample: 'sampleA' | 'sampleB',
+    ) {
       const offer = review.offers[sample];
       if (offer.status !== 'AVAILABLE') throw new Error('Missing reviewed offer');
-      const body = {
+      return {
         selection: {
           kind: 'REVIEWED',
           sample,
@@ -1874,6 +1873,17 @@ describe('POST insurance-simulations', () => {
         },
         receipt: 'BOUND_V1',
       } as const;
+    }
+
+    async function reviewSale(sample: 'sampleA' | 'sampleB', siblingFails: boolean) {
+      const quotes = { sampleA: offline('offline-a'), sampleB: offline('offline-b') };
+      salePolicies = [overlappingPolicy];
+      await restart(service(enabled, undefined, { quotes }));
+      const review = await compareForSale();
+      // An identical sibling price must never authorize switching adapters.
+      expect(review.offers).toEqual({ sampleA: first, sampleB: first });
+      expect(review.coverageOverlap).toBe(true);
+      const body = reviewedBody(review, sample);
       const sibling = sample === 'sampleA' ? quotes.sampleB : quotes.sampleA;
       if (siblingFails) {
         sibling.quote
@@ -1881,6 +1891,19 @@ describe('POST insurance-simulations', () => {
           .mockRejectedValue(new Error(outage));
       }
       return { body, selected: quotes[sample], sibling };
+    }
+
+    function replaceWhilePricing(selected: ReturnType<typeof offline>): ReturnType<typeof offline> {
+      const quotes = insurance['quotes'];
+      const pinned = quotes?.newSaleAdapters;
+      if (!quotes || !pinned) throw new Error('Missing fixture quotes');
+      const replacement = offline(selected.adapterId);
+      selected.quote.mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        jest.replaceProperty(quotes, 'newSaleAdapters', { ...pinned, sampleB: replacement });
+        return { window, offer: first };
+      });
+      return replacement;
     }
 
     function expectSaleAudit(status: 'SIMULATED' | 'FAILED'): void {
@@ -1934,6 +1957,79 @@ describe('POST insurance-simulations', () => {
         ],
       );
     }
+
+    it('withholds a same-ID replacement during pricing until a fresh authorized sale review', async () => {
+      const { body, selected, sibling } = await reviewSale('sampleB', false);
+      const replacement = replaceWhilePricing(selected);
+      const interrupted = await compareForSale();
+      expect(interrupted.bindings.sampleB).toBe(body.selection.adapterBinding);
+      expect(interrupted.offers).toEqual({ sampleA: first, sampleB: { status: 'UNAVAILABLE' } });
+      const refused = await caller().send(body).expect(422);
+      expect(refused.body).toHaveProperty('code', ERROR_CODES.BUSINESS_RULE_VIOLATION);
+      expectSaleAudit('FAILED');
+      expect(attempts.createMany).not.toHaveBeenCalled();
+      expect(replacement.quote).not.toHaveBeenCalled();
+      expectNotDisclosed(refused.body, [selected.adapterId, first.premiumMinor, token, key]);
+
+      // Install a coherent pricing and dispatch pair. The new price differs by one rial.
+      replacement.quote.mockResolvedValue({ window, offer: second });
+      const quotes = { sampleA: sibling, sampleB: replacement };
+      await restart(service(enabled, undefined, { quotes }));
+      await caller().send(body).expect(422);
+      sibling.quote.mockClear();
+      replacement.quote.mockClear();
+      const fresh = reviewedBody(await compareForSale(), 'sampleB');
+      expect(fresh.selection.offer).toEqual(second);
+      await caller().set('test-role', 'DRIVER').send(fresh).expect(403);
+      await caller().set('test-org', 'org-b').send(fresh).expect(404);
+      expect(attempts.createMany).not.toHaveBeenCalled();
+      const response = await caller()
+        .send(fresh)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const receipt = simulationResponseSchema.parse(response.body);
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing fixture receipt');
+      expect(receipt).toHaveProperty(
+        'receiptProof',
+        expectedProof(token, receipt.reference, fresh),
+      );
+      expectSaleAudit('SIMULATED');
+
+      jest.setSystemTime(new Date(window.validFrom));
+      await restart(service(enabled, undefined, { quotes }));
+      await caller()
+        .send({ ...fresh, operation: 'NEW_SALE_STATUS' })
+        .expect(200, receipt);
+      await caller().send(fresh).expect(200, receipt);
+      expectRevalidation(
+        { body: fresh, selected: replacement, sibling },
+        receipt,
+        second.premiumMinor,
+      );
+      await caller().set('Idempotency-Key', randomUUID()).send(fresh).expect(422);
+      expect(selected.simulate).not.toHaveBeenCalled();
+      expect(replacement.simulate).toHaveBeenCalledTimes(1);
+      await expect(
+        attempts.findMany({
+          where: { organizationId: 'org-a', endpoint: 'insurance:new-sale:fixture:v1' },
+          take: 2,
+        }),
+      ).resolves.toMatchObject([
+        { state: 'COMPLETED', responseBody: { status: 'SIMULATED', reference: receipt.reference } },
+      ]);
+    });
+
+    it('stops dispatch if the same-ID replacement happens while repricing after the claim', async () => {
+      const sale = await reviewSale('sampleB', false);
+      sale.selected.quote.mockResolvedValueOnce({ window, offer: first });
+      const replacement = replaceWhilePricing(sale.selected);
+      const refused = await caller().send(sale.body).expect(422);
+      expectSaleAudit('FAILED');
+      await caller().send(sale.body).expect(200, { status: 'UNVERIFIED' });
+      expectRevalidation(sale, refused.body);
+      expect(sale.selected.simulate).not.toHaveBeenCalled();
+      expect(replacement.simulate).not.toHaveBeenCalled();
+    });
 
     it.each(['sampleA', 'sampleB'] as const)(
       'dispatches only the signed %s terms when the sibling fails after the claim',

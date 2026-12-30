@@ -285,10 +285,23 @@ function saleBindings(
   };
 }
 
+function currentSaleOffers(
+  offers: InsuranceQuoteResponse['offers'],
+  pinned: SaleAdapters | undefined,
+  current: SaleAdapters | undefined,
+): InsuranceQuoteResponse['offers'] {
+  // IDs survive restarts. An in-flight price is valid only for the instance that can dispatch it.
+  return {
+    sampleA: pinned?.sampleA === current?.sampleA ? offers.sampleA : { status: 'UNAVAILABLE' },
+    sampleB: pinned?.sampleB === current?.sampleB ? offers.sampleB : { status: 'UNAVAILABLE' },
+  };
+}
+
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
   private readonly newSales: NewSaleIssuanceAdapter;
+  private readonly newSaleAdapters?: SaleAdapters;
   readonly renewalAdapters?: SaleAdapters;
 
   constructor(
@@ -309,14 +322,16 @@ export class InsuranceService {
     readonly renewalProvider?: RenewalIssuanceProvider,
     private readonly issuance?: OfflinePolicyIssuanceSource,
   ) {
-    this.renewalAdapters = quotes?.newSaleAdapters;
+    const adapters = quotes?.newSaleAdapters;
+    this.renewalAdapters = adapters;
+    this.newSaleAdapters = adapters && Object.freeze({ ...adapters });
     // Keep overlapping requests on one adapter. Each caller still checks access.
     this.newSales = new NewSaleIssuanceAdapter(
       this,
       newSaleProvider,
       IN_FLIGHT_WAIT_MS,
       new NewSaleAttemptStore(repository),
-      quotes?.newSaleAdapters,
+      this.newSaleAdapters,
     );
   }
 
@@ -531,7 +546,7 @@ export class InsuranceService {
   ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
-    const adapters = renewalPolicyId === undefined ? quotes.newSaleAdapters : undefined;
+    const adapters = renewalPolicyId === undefined ? this.newSaleAdapters : undefined;
     const bindSale = renewalPolicyId === undefined && (includeOverlap || !!adapters);
     const request = {
       organizationId,
@@ -542,7 +557,6 @@ export class InsuranceService {
       bindOwnership: bindOwnership || bindSale,
     };
     const initial = await this.comparisonContext(request);
-    // Pin each adapter identity before pricing can yield to a replacement.
     const bindings =
       bindSale && initial.ownershipBinding
         ? saleBindings(initial.ownershipBinding, adapters)
@@ -565,6 +579,10 @@ export class InsuranceService {
     }
     return {
       ...comparison,
+      offers:
+        renewalPolicyId === undefined
+          ? currentSaleOffers(comparison.offers, adapters, this.quotes?.newSaleAdapters)
+          : comparison.offers,
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
       ...(bindings && { saleBindings: bindings }),
