@@ -23,9 +23,11 @@ import {
   MAX_LIST_BYTES,
   readExactBytes,
   recoveryReference,
+  verifyDestinationSet,
   verifyDump,
   verifyDumpSet,
   type BackupTarget,
+  type DestinationCheck,
   type DestinationInspection,
   type DumpCheck,
   type DumpEntry,
@@ -607,23 +609,64 @@ type DestinationProps = {
   source: string;
   services: readonly ProvinceService[];
   statusId: string;
-  children: ReactNode;
+  children: ReactElement<{ contents: string; reverse: true }> | null;
 };
 
+type DestinationBatch = DestinationCheck | { kind: 'reading'; current?: number };
 type DestinationReview =
-  { kind: 'unchecked' | 'reading' } | (DestinationInspection & { batch?: DumpSetStatus });
+  { kind: 'unchecked' | 'reading' } | (DestinationInspection & { batch?: DestinationBatch });
+const destinationLimit =
+  'این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.';
+const destinationMatch =
+  'اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.';
 
-function destinationDumpMessage(batch: DumpSetStatus | undefined, count: number): string {
+function destinationDumpMessage(batch: DestinationBatch | undefined, count: number): string {
   if (!batch) return 'فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند.';
-  if (batch.kind === 'match')
-    return 'اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.';
+  if (batch.kind === 'unbound')
+    return 'ساخت گزارش تطبیق برای این طرح ممکن نشد. مجموعهٔ پشتیبان مقصد را دوباره انتخاب کنید.';
+  if (batch.kind === 'match' || batch.kind === 'linked') return destinationMatch;
   return dumpSetMessage(batch, count);
+}
+
+function DestinationReport({
+  check,
+  summary,
+  statusId,
+}: {
+  check: Extract<DestinationCheck, { kind: 'linked' }>;
+  summary: string;
+  statusId: string;
+}): ReactElement {
+  const contents = [
+    'گزارش تطبیق پشتیبان مقصد با طرح بازگشت رستا — نسخهٔ ۱',
+    destinationMatch,
+    summary,
+    'اثر انگشت فایل طرح بازگشت (SHA-256)',
+    check.planDigest,
+    'شناسهٔ تطبیق طرح و مجموعهٔ پشتیبان مقصد (SHA-256)',
+    check.reference,
+    'برای مقایسه، طرح و همهٔ فایل‌ها را دوباره بررسی کنید. این گزارش اصالت یا تازگی فایل‌ها را ثابت نمی‌کند.',
+    destinationLimit,
+  ].join('\n');
+  return (
+    <ButtonLink
+      tone="secondary"
+      href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
+      download="rasta-province-reverse-review.txt"
+      aria-describedby={statusId}
+    >
+      <Download size={17} aria-hidden />
+      دریافت گزارش تطبیق پشتیبان مقصد
+    </ButtonLink>
+  );
 }
 
 // Destination evidence belongs only to this staged profile, never to the active handoff.
 export function DestinationBackup(props: DestinationProps): ReactElement {
-  const key = JSON.stringify([props.source, props.services]);
-  return <DestinationReviewView key={key} {...props} />;
+  // Use the exact contents passed to PlanDownload, including the previous module set.
+  const plan = props.children?.props.reverse === true ? props.children.props.contents : null;
+  const key = JSON.stringify([props.source, props.services, plan]);
+  return <DestinationReviewView key={key} {...props} plan={plan} />;
 }
 
 function DestinationReviewView({
@@ -631,14 +674,18 @@ function DestinationReviewView({
   services,
   statusId,
   children,
-}: DestinationProps): ReactElement {
+  plan,
+}: DestinationProps & { plan: string | null }): ReactElement {
   const picker = useId();
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const [review, setReview] = useState<DestinationReview>({ kind: 'unchecked' });
   const batch = review.kind === 'listed' ? review.batch : undefined;
-  const canDownloadPlan =
-    review.kind === 'unchecked' || (review.kind === 'listed' && (!batch || batch.kind === 'match'));
+  const planning = review.kind === 'unchecked' || (review.kind === 'listed' && !batch);
+  const summary =
+    review.kind === 'listed' && batch?.kind === 'linked'
+      ? `حجم کل ${fa.format(review.entries.length)} فایل بررسی‌شده ${fa.format(review.bytes)} بایت است.`
+      : null;
 
   useEffect(
     () => () => {
@@ -664,8 +711,12 @@ function DestinationReviewView({
     const attempt = ++ticket.current;
     const isCurrent = (): boolean => attempt === ticket.current;
     setReview({ ...review, batch: { kind: 'reading' } });
-    const result = await verifyDumpSet(files, review.entries, isCurrent, (current) =>
-      setReview({ ...review, batch: { kind: 'reading', current } }),
+    const result = await verifyDestinationSet(
+      files,
+      review.entries,
+      plan === null ? null : { source, contents: plan },
+      isCurrent,
+      (current) => setReview({ ...review, batch: { kind: 'reading', current } }),
     );
     if (isCurrent() && result) setReview({ ...review, batch: result });
   }
@@ -718,11 +769,25 @@ function DestinationReviewView({
       <div id={statusId} role="status" aria-atomic="true">
         <p>{destinationMessages[review.kind]}</p>
         {review.kind === 'listed' && <p>{destinationDumpMessage(batch, review.entries.length)}</p>}
-        <p className="text-content-muted">
-          این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.
-        </p>
+        {planning && plan !== null && (
+          <p>این طرح فقط برای برنامه‌ریزی است و گواه تطبیق فایل‌های پشتیبان نیست.</p>
+        )}
+        {summary && (
+          <p>
+            {summary} گزارش تطبیق را جداگانه کنار فایل طرح نگه دارید. نتیجهٔ بررسی در فایل طرح ذخیره
+            نمی‌شود.
+          </p>
+        )}
+        <p className="text-content-muted">{destinationLimit}</p>
       </div>
-      {canDownloadPlan && children}
+      {(planning || batch?.kind === 'linked') && (
+        <div className="flex flex-wrap gap-2">
+          {children}
+          {batch?.kind === 'linked' && summary && (
+            <DestinationReport check={batch} summary={summary} statusId={statusId} />
+          )}
+        </div>
+      )}
     </div>
   );
 }
