@@ -56,6 +56,7 @@ export type AttemptKey = Readonly<
 >;
 type Attempt = { token: string; outcome: Outcome | null; createdAt?: Date };
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
+type RecoveryCandidate<T> = Candidate & { review: T; createdAtMs?: number; claimToken: string };
 type RecoverySearch<T> = {
   tag: (key: string) => string | RenewalTags;
   acceptsReview?: (review: T) => boolean;
@@ -164,6 +165,13 @@ export class NewSaleAttemptStore {
   async uniqueRecovery<T>(
     search: RecoverySearch<T>,
   ): Promise<(Candidate & { review: T }) | undefined> {
+    return (await this.recoveryCandidates(search, 1))?.[0];
+  }
+
+  async recoveryCandidates<T>(
+    search: RecoverySearch<T>,
+    limit: number,
+  ): Promise<RecoveryCandidate<T>[] | undefined> {
     const where = {
       organizationId: getOrganizationId(),
       endpoint: search.kind === 'newSale' ? newSaleEndpoint : renewalEndpoint,
@@ -175,7 +183,7 @@ export class NewSaleAttemptStore {
       const total = await attempts.count({ where });
       if (!Number.isSafeInteger(total) || total < 1) return undefined;
       let after: string | undefined;
-      let found: (Candidate & { review: T }) | undefined;
+      const found: RecoveryCandidate<T>[] = [];
       for (let remaining = total; remaining > 0; remaining -= recoveryPageSize) {
         const take = Math.min(remaining, recoveryPageSize);
         const page = await attempts.findMany({
@@ -222,8 +230,14 @@ export class NewSaleAttemptStore {
             // Only exclude a different review after verifying the stored claim.
             // A damaged scoped claim must still prevent a unique match.
             if (search.acceptsReview && !search.acceptsReview(review)) continue;
-            if (found) return undefined;
-            found = { key, requestHash, review };
+            if (found.length >= limit) return undefined;
+            found.push({
+              key,
+              requestHash,
+              review,
+              claimToken,
+              ...(search.kind === 'newSale' && { createdAtMs: row.createdAt.getTime() }),
+            });
           }
         }
         // Check the sealed refusals as a batch, without reading other actors'
@@ -241,7 +255,7 @@ export class NewSaleAttemptStore {
           if (verified !== refusals.length) return undefined;
         }
       }
-      if (!found || (await attempts.count({ where })) !== total) return undefined;
+      if (!found.length || (await attempts.count({ where })) !== total) return undefined;
       return found;
     } catch {
       throw RastaError.internal('Insurance simulation store unavailable');

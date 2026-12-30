@@ -28,6 +28,8 @@ import {
   insuranceSimulationBodySchema,
   offerProtection,
   restoreOffer,
+  saleChoiceSchema,
+  saleChoicesSchema,
   type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
@@ -363,6 +365,7 @@ export const simulationRequestSchema = z.union([
   }),
   z.strictObject({
     operation: z.literal('NEW_SALE_RECOVERY'),
+    choice: saleChoiceSchema.optional(),
     receipt: z.literal('BOUND_V1'),
   }),
   renewalBody,
@@ -381,14 +384,17 @@ export const simulationRequestSchema = z.union([
     review: reviewedRenewal.extend({ selection: renewalBody.shape.selection }),
     receipt: z.literal('BOUND_V1'),
   }),
-  z.strictObject({
-    operation: z.literal('NEW_SALE_REVIEW_RECOVERY'),
-    review: z.strictObject({
-      selection: selection.extend({ adapterBinding: ownershipBindingSchema }),
-      attemptReference: attemptReferenceSchema.optional(),
-    }),
-    receipt: z.literal('BOUND_V1'),
-  }),
+  z
+    .strictObject({
+      operation: z.literal('NEW_SALE_REVIEW_RECOVERY'),
+      choice: saleChoiceSchema.optional(),
+      review: z.strictObject({
+        selection: selection.extend({ adapterBinding: ownershipBindingSchema }),
+        attemptReference: attemptReferenceSchema.optional(),
+      }),
+      receipt: z.literal('BOUND_V1'),
+    })
+    .refine(({ choice, review }) => !choice || !review.attemptReference),
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
 const recoveryProofPurposes = {
@@ -401,6 +407,11 @@ const receiptProofSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const simulationResponseSchema = z.union([
   ...simulationSchema.options,
   simulationSchema.options[0].extend({ receiptProof: receiptProofSchema }),
+  z.strictObject({
+    status: z.literal('CHOICES'),
+    choices: saleChoicesSchema,
+    choicesProof: receiptProofSchema,
+  }),
   simulationSchema.options[0].extend({
     status: z.literal('RECOVERED'),
     selection: renewalBody.shape.selection,
@@ -456,6 +467,7 @@ export class InsuranceSimulations {
           ? await this.insurance.recoverNewSale(
               assetId,
               body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review : undefined,
+              body.choice,
             )
           : await this.insurance.simulateNewSale(
               assetId,
@@ -463,6 +475,44 @@ export class InsuranceSimulations {
               body.selection,
               'operation' in body ? body.operation : undefined,
             );
+    if (result.status === 'CHOICES') {
+      if (
+        !token ||
+        'selection' in body ||
+        'renewalPolicyId' in body ||
+        body.choice ||
+        ('review' in body && body.review.attemptReference)
+      )
+        throw RastaError.forbidden();
+      const terms = 'review' in body ? body.review.selection : undefined;
+      const choicesProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-new-sale-choices:v1',
+            body.operation,
+            getOrganizationId(),
+            getContext().userId,
+            assetId,
+            idempotencyKey,
+            ...(terms
+              ? [
+                  terms.sample,
+                  terms.window.coverage,
+                  terms.window.validFrom,
+                  terms.window.validTo,
+                  terms.offer.currency,
+                  terms.offer.premiumMinor,
+                  terms.offer.deductibleMinor,
+                  terms.adapterBinding,
+                  terms.coverageOverlap === true,
+                ]
+              : []),
+            result.choices,
+          ]),
+        )
+        .digest('base64url');
+      return { ...result, choicesProof };
+    }
     if (result.status === 'RECOVERED') {
       if (!token || 'selection' in body) throw RastaError.forbidden();
       const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
@@ -510,6 +560,7 @@ export class InsuranceSimulations {
             ...('review' in body && body.review.attemptReference
               ? [body.review.attemptReference]
               : []),
+            ...('choice' in body && body.choice ? [body.choice] : []),
           ]),
         )
         .digest('base64url');

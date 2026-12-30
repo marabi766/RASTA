@@ -62,6 +62,12 @@ export type Recovered = {
   ownershipBinding: string;
 };
 export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
+// Never offer a truncated set. Bound both the response and the sealed reads
+// performed when several purchases share the very same reviewed terms.
+const maxSaleChoices = 20;
+export const saleChoiceSchema = z.string().regex(/^sc1_[a-f0-9]{64}$/);
+export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxSaleChoices);
+export type NewSaleRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
 
 const replySchema = z.strictObject({
   source: z.literal('FIXTURE'),
@@ -445,28 +451,35 @@ export function offerProtection(
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
 > {
-  async recover(assetId: string, review?: z.infer<typeof reviewedNewSale>): Promise<Recovery> {
+  async recover(
+    assetId: string,
+    review?: z.infer<typeof reviewedNewSale>,
+    choice?: string,
+  ): Promise<NewSaleRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const target = reviewedNewSale.optional().safeParse(review);
-    if (!target.success) throw RastaError.validation([], 'Invalid new-sale review');
+    if (
+      !target.success ||
+      (choice !== undefined &&
+        (!saleChoiceSchema.safeParse(choice).success || target.data?.attemptReference))
+    )
+      throw RastaError.validation([], 'Invalid new-sale review');
     const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(assetId);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
     if (target.data && target.data.ownershipBinding !== ownershipBinding) return unverified;
-    if (target.data?.attemptReference) {
-      const { selection, attemptReference: key } = target.data;
-      if (!selection.adapterBinding) return unverified;
+    const recheckNewSale = async (): Promise<void> => {
+      const current = await this.insurance.newSaleStatusAccess(assetId, ownershipBinding);
+      if (current.ownershipBinding !== ownershipBinding)
+        throw RastaError.notFound('Asset', assetId);
+    };
+    const readSealed = (key: string, selection: NewSaleSelection): Promise<Receipt | null> => {
       // The exact hash binds the original adapter, actor, ownership history,
       // overlap and terms. Never prepare a dispatch or reconcile this read.
       const requestHash = newSaleHash(key, userId, assetId, selection, ownershipBinding);
-      const recheckNewSale = async (): Promise<void> => {
-        const current = await this.insurance.newSaleStatusAccess(assetId, ownershipBinding);
-        if (current.ownershipBinding !== ownershipBinding)
-          throw RastaError.notFound('Asset', assetId);
-      };
-      const receipt = await this.attempts.savedReceipt({
+      return this.attempts.savedReceipt({
         key,
         requestHash,
         recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
@@ -474,6 +487,11 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         matchesSaleWindow: (createdAt) => matchesSaleWindow(selection, createdAt),
         recheckNewSale,
       });
+    };
+    if (target.data?.attemptReference) {
+      const { selection, attemptReference: key } = target.data;
+      if (!selection.adapterBinding) return unverified;
+      const receipt = await readSealed(key, selection);
       if (!receipt) return unverified;
       await recheckNewSale();
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
@@ -485,43 +503,85 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     // The claim predates dispatch. Only older or fixed fixture claims can
     // omit the price. Match the original UTC day, adapter and overlap by hash.
     const match = () =>
-      this.attempts.uniqueRecovery<NewSaleSelection>({
-        kind: 'newSale',
-        tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
-        acceptsReview: (candidate) => selected === undefined || hashRequest(candidate) === selected,
-        matches: ({ key, requestHash, createdAt }, protectedOffer) => {
-          const offer = protectedOffer
-            ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)
-            : undefined;
-          if (protectedOffer && !offer) return undefined;
-          const window = fixtureSaleWindow(createdAt);
-          return (['sampleA', 'sampleB'] as const)
-            .flatMap((sample): NewSaleSelection[] => {
-              if (bindings[sample] === COMPARISON_ONLY) return [];
-              const selection: NewSaleSelection = {
-                kind: 'REVIEWED',
-                sample,
-                window,
-                offer: offer ?? fixtureOffers[sample],
-              };
-              const bound = { ...selection, adapterBinding: bindings[sample] };
-              // Older fixture receipts have no adapter binding. Their complete
-              // request hash must still match this actor and ownership history.
-              return this.saleAdapters ? [bound] : [bound, selection];
-            })
-            .flatMap((selection): NewSaleSelection[] => [
-              selection,
-              { ...selection, coverageOverlap: true },
-            ])
-            .filter(
-              (selection) =>
-                newSaleHash(key, userId, assetId, selection, ownershipBinding) === requestHash,
-            );
+      this.attempts.recoveryCandidates<NewSaleSelection>(
+        {
+          kind: 'newSale',
+          tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
+          acceptsReview: (candidate) =>
+            selected === undefined || hashRequest(candidate) === selected,
+          matches: ({ key, requestHash, createdAt }, protectedOffer) => {
+            const offer = protectedOffer
+              ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)
+              : undefined;
+            if (protectedOffer && !offer) return undefined;
+            const window = fixtureSaleWindow(createdAt);
+            return (['sampleA', 'sampleB'] as const)
+              .flatMap((sample): NewSaleSelection[] => {
+                if (bindings[sample] === COMPARISON_ONLY) return [];
+                const selection: NewSaleSelection = {
+                  kind: 'REVIEWED',
+                  sample,
+                  window,
+                  offer: offer ?? fixtureOffers[sample],
+                };
+                const bound = { ...selection, adapterBinding: bindings[sample] };
+                // Older fixture receipts have no adapter binding. Their complete
+                // request hash must still match this actor and ownership history.
+                return this.saleAdapters ? [bound] : [bound, selection];
+              })
+              .flatMap((selection): NewSaleSelection[] => [
+                selection,
+                { ...selection, coverageOverlap: true },
+              ])
+              .filter(
+                (selection) =>
+                  newSaleHash(key, userId, assetId, selection, ownershipBinding) === requestHash,
+              );
+          },
         },
-      });
-    const candidate = await match();
-    if (!candidate) return unverified;
+        maxSaleChoices,
+      );
+    const candidates = await match();
+    if (!candidates?.[0]) return unverified;
+    const candidate = candidates[0];
     const { key, review: selection } = candidate;
+    if (candidates.length > 1) {
+      const terms = hashRequest(selection);
+      if (!selection.adapterBinding || candidates.some((row) => hashRequest(row.review) !== terms))
+        return unverified;
+
+      // The scan is in key order. Preserve that order for same-time purchases.
+      // A choice refers to the entire verified set, never to an ordinal or to
+      // an idempotency key supplied by the caller.
+      const sealed = [];
+      for (const row of candidates) {
+        const receipt = await readSealed(row.key, selection);
+        if (!receipt || row.createdAtMs === undefined) return unverified;
+        sealed.push({ createdAtMs: row.createdAtMs, reference: receipt.reference });
+      }
+      if (new Set(sealed.map((entry) => entry.reference)).size !== sealed.length) return unverified;
+      const snapshot = hashRequest(candidates);
+      const current = await match();
+      if (!current || hashRequest(current) !== snapshot) return unverified;
+      await recheckNewSale();
+      const scope = hashRequest({
+        purpose: 'rasta:insurance-new-sale-choice:v1',
+        organizationId,
+        userId,
+        assetId,
+        ownershipBinding,
+        selected,
+        snapshot,
+      });
+      sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
+      const choices = sealed.map(({ reference }) => `sc1_${hashRequest({ scope, reference })}`);
+      if (choice === undefined) return { status: 'CHOICES', choices };
+      const purchase = sealed[choices.indexOf(choice)];
+      if (!purchase) return unverified;
+      return { status: 'RECOVERED', reference: purchase.reference, selection, ownershipBinding };
+    }
+    // A forged or stale selection must never fall back to reconciliation.
+    if (choice !== undefined) return unverified;
     const prepared = await this.prepareReview(
       key,
       userId,
@@ -535,7 +595,12 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
 
     // Reconciliation can race another attempt or a transfer.
     const current = await match();
-    if (current?.key !== key || current.requestHash !== candidate.requestHash) return unverified;
+    if (
+      current?.length !== 1 ||
+      current[0]?.key !== key ||
+      current[0].requestHash !== candidate.requestHash
+    )
+      return unverified;
     await recheckAccess(prepared.request);
     return {
       status: 'RECOVERED',

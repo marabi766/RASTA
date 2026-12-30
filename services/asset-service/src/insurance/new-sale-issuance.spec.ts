@@ -105,7 +105,11 @@ function setup(
   const recover = (
     review?: Parameters<typeof adapter.recover>[1],
     context: Partial<RequestContext> = {},
-  ) => runWithContext({ ...actor, ...context }, () => adapter.recover(command.assetId, review));
+    choice?: string,
+  ) =>
+    runWithContext({ ...actor, ...context }, () =>
+      adapter.recover(command.assetId, review, choice),
+    );
   return {
     issue,
     status,
@@ -856,6 +860,93 @@ describe('isolated new-sale simulation', () => {
     }
     expect(simulate).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it('selects one sealed purchase after restart and invalidates the entire set on a new match', async () => {
+    jest.setSystemTime(now.getTime() - 1000);
+    const { issue, input, adapters, idempotencyKey } = await pairedSale();
+    const first = await issue(input);
+    jest.setSystemTime(now);
+    const second = await issue({ ...input, idempotencyKey: 'second-sale' });
+    if (first.status !== 'SIMULATED' || second.status !== 'SIMULATED')
+      throw new Error('Missing persisted receipts');
+    expect(first.reference).not.toEqual(second.reference);
+    const { recover, insurance, findFirst } = setup(undefined, undefined, adapters, idempotencyKey);
+    const compare = jest.spyOn(insurance, 'compareQuotes');
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.newSaleStatusAccess(command.assetId),
+    );
+    const review = {
+      selection: { ...selection, adapterBinding: input.selection.adapterBinding },
+      ownershipBinding,
+    };
+    const offered = await recover(review);
+    if (offered.status !== 'CHOICES') throw new Error('Missing receipt choices');
+    const [older, newer] = offered.choices;
+    expect(offered.choices).toHaveLength(2);
+    expect(older).not.toEqual(newer);
+    await expect(recover(review, {}, newer)).resolves.toEqual({
+      status: 'RECOVERED',
+      ...review,
+      reference: second.reference,
+    });
+    await expect(recover(review, {}, older)).resolves.toEqual({
+      status: 'RECOVERED',
+      ...review,
+      reference: first.reference,
+    });
+    const refused = { status: 'UNVERIFIED' };
+    await expect(recover(undefined, {}, older)).resolves.toEqual(refused);
+    await expect(recover(review, { userId: 'USR-OTHER' }, newer)).resolves.toEqual(refused);
+    await expect(recover(review, {}, 'sc1_' + '0'.repeat(64))).resolves.toEqual(refused);
+    await expect(recover(review, {}, 'second-sale')).rejects.toMatchObject({ status: 400 });
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(2);
+    await issue({ ...input, idempotencyKey: 'another-sale' });
+    await expect(recover(review, {}, newer)).resolves.toEqual(refused);
+    await expect(recover(review)).resolves.toMatchObject({
+      status: 'CHOICES',
+      choices: expect.any(Array),
+    });
+    findFirst.mockResolvedValue(returnedAsset);
+    await expect(recover(review, {}, older)).resolves.toEqual(refused);
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(3);
+    expect(adapters.sampleB.simulate).not.toHaveBeenCalled();
+    expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+    expect(adapters.sampleB.lookup).not.toHaveBeenCalled();
+    expect(compare).not.toHaveBeenCalled();
+  });
+
+  it('withholds both choices and the intact receipt if its sibling is missing or substituted', async () => {
+    const { issue, input, recover, adapters, idempotencyKey: attempts } = await pairedSale();
+    await issue(input);
+    await issue({ ...input, idempotencyKey: 'second-sale' });
+    const offered = await recover();
+    if (offered.status !== 'CHOICES') throw new Error('Missing receipt choices');
+    const [first, second] = await attempts.findMany({
+      where: {
+        organizationId: originalAsset.organizationId,
+        endpoint: 'insurance:new-sale:fixture:v1',
+      },
+      orderBy: { key: 'asc' },
+      take: 2,
+    });
+    const choice = offered.choices[1];
+    if (!first || !second || !choice) throw new Error('Missing sale attempt');
+    // At the same instant, the second receipt in key order is the intact one.
+    const choose = () => recover(undefined, {}, choice);
+    const read = jest.spyOn(attempts, 'findFirst');
+    const update = jest.spyOn(attempts, 'updateMany');
+    for (const check of [recover, choose]) {
+      read.mockResolvedValueOnce(null);
+      await expect(check()).resolves.toEqual({ status: 'UNVERIFIED' });
+      read.mockResolvedValueOnce({ ...first, responseBody: second.responseBody });
+      await expect(check()).rejects.toMatchObject({ status: 500 });
+    }
+    expect(update).not.toHaveBeenCalled();
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(2);
+    expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+    expect(adapters.sampleB.simulate).not.toHaveBeenCalled();
+    expect(adapters.sampleB.lookup).not.toHaveBeenCalled();
   });
 
   it('recovers only the explicitly reviewed sale across two persisted price windows', async () => {

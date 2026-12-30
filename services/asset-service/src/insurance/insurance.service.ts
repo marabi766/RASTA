@@ -64,7 +64,7 @@ import {
   type InsuranceSimulationBody,
   type NewSaleProvider,
   type NewSaleReview,
-  type Recovery,
+  type NewSaleRecovery,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
@@ -427,11 +427,17 @@ export class InsuranceService {
     );
   }
 
-  async recoverNewSale(assetId: string, review?: NewSaleReview): Promise<Recovery> {
+  async recoverNewSale(
+    assetId: string,
+    review?: NewSaleReview,
+    choice?: string,
+  ): Promise<NewSaleRecovery> {
     if (review === undefined)
-      return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () => this.newSales.recover(assetId));
+      return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () =>
+        this.newSales.recover(assetId, undefined, choice),
+      );
 
-    return this.auditNewSale<Recovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
+    return this.auditNewSale<NewSaleRecovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
       const target = newSaleReviewSchema.safeParse(review);
       if (!target.success || !target.data.selection.adapterBinding)
         throw RastaError.validation([], 'Invalid new-sale review');
@@ -441,11 +447,11 @@ export class InsuranceService {
       const { ownershipBinding, saleBindings } = await this.newSaleStatusAccess(assetId);
       if (!attemptReference && saleBindings[selection.sample] !== selection.adapterBinding)
         return { status: 'UNVERIFIED' };
-      return this.newSales.recover(assetId, { ...target.data, ownershipBinding });
+      return this.newSales.recover(assetId, { ...target.data, ownershipBinding }, choice);
     });
   }
 
-  private async auditNewSale<T extends Simulation | Recovery>(
+  private async auditNewSale<T extends Simulation | NewSaleRecovery>(
     assetId: string,
     operation:
       'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' | 'NEW_SALE_RECOVERY' | 'NEW_SALE_REVIEW_RECOVERY',
