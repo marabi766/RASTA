@@ -41,6 +41,7 @@ const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).ext
   ownershipBinding: ownershipBindingSchema,
 });
 const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
+const reviewedRenewal = boundRenewalSchema.pick({ selection: true, ownershipBinding: true });
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
 
@@ -59,17 +60,28 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext' | 'renewalAdapters'
   >
 > {
-  async recover(assetId: string, renewalPolicyId: string): Promise<Recovery> {
+  async recover(
+    assetId: string,
+    renewalPolicyId: string,
+    review?: z.infer<typeof reviewedRenewal>,
+  ): Promise<Recovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
+    const target = reviewedRenewal.optional().safeParse(review);
+    if (!target.success) throw RastaError.validation([], 'Invalid renewal review');
     const { window, ownershipBinding } = await this.insurance.renewalReceiptContext(
       assetId,
       renewalPolicyId,
     );
+    if (target.data && target.data.ownershipBinding !== ownershipBinding)
+      return { status: 'UNVERIFIED' };
+    const selected = target.data && hashRequest(target.data.selection);
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
         kind: 'renewal',
         tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding, renewalPolicyId),
+        acceptsReview: (candidate) =>
+          selected === undefined || hashRequest(candidate.selection) === selected,
         matches: ({ key, requestHash }, protectedOffer) => {
           // Legacy claims can only be reconstructed from known fixture terms.
           // Never substitute a current quote for missing or damaged evidence.
@@ -95,8 +107,8 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       });
     const candidate = await match();
     if (!candidate) return { status: 'UNVERIFIED' };
-    const { key, review } = candidate;
-    const prepared = await this.prepareReview(key, userId, review, 'lookup');
+    const { key, review: matched } = candidate;
+    const prepared = await this.prepareReview(key, userId, matched, 'lookup');
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
     // A second attempt or transfer may have arrived during reconciliation.
@@ -107,7 +119,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     return {
       status: 'RECOVERED',
       reference: result.reference,
-      selection: review.selection,
+      selection: matched.selection,
       ownershipBinding,
     };
   }
@@ -255,6 +267,12 @@ export const simulationRequestSchema = z.union([
     renewalPolicyId: renewalSchema.shape.renewalPolicyId,
     receipt: z.literal('BOUND_V1'),
   }),
+  z.strictObject({
+    operation: z.literal('RENEWAL_REVIEW_RECOVERY'),
+    renewalPolicyId: renewalSchema.shape.renewalPolicyId,
+    review: reviewedRenewal.extend({ selection: renewalBody.shape.selection }),
+    receipt: z.literal('BOUND_V1'),
+  }),
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
 const receiptProofSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -322,11 +340,11 @@ export class InsuranceSimulations {
       if (!token || 'selection' in body) throw RastaError.forbidden();
       const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
       const { sample, window, offer } = reviewed;
-      const renewal = body.operation === 'RENEWAL_RECOVERY';
+      const renewal = 'renewalPolicyId' in body;
       if (renewal && (adapterBinding !== undefined || coverageOverlap !== undefined))
         throw RastaError.forbidden();
       // Only a request-specific proof of the matched sale adapter crosses HTTP.
-      // Renewals and legacy unbound fixtures keep their original receipt tuple.
+      // Separate explicit reviews from automatic recovery even for identical terms.
       const saleAdapterProof =
         adapterBinding === undefined
           ? undefined
@@ -343,9 +361,11 @@ export class InsuranceSimulations {
       const receiptProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
-            renewal
-              ? 'rasta:insurance-renewal-recovery:v1'
-              : 'rasta:insurance-new-sale-recovery:v1',
+            body.operation === 'RENEWAL_REVIEW_RECOVERY'
+              ? 'rasta:insurance-renewal-review-recovery:v1'
+              : renewal
+                ? 'rasta:insurance-renewal-recovery:v1'
+                : 'rasta:insurance-new-sale-recovery:v1',
             getOrganizationId(),
             getContext().userId,
             assetId,
@@ -416,6 +436,11 @@ export class InsuranceSimulations {
       if (!this.renewals) throw RastaError.upstreamUnavailable('asset');
       if (operation === 'RENEWAL_RECOVERY') {
         result = await this.renewals.recover(assetId, renewalPolicyId);
+        return result;
+      }
+      if (operation === 'RENEWAL_REVIEW_RECOVERY') {
+        if (!body.review) throw RastaError.validation([], 'Missing renewal review');
+        result = await this.renewals.recover(assetId, renewalPolicyId, body.review);
         return result;
       }
       const command = {
