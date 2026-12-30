@@ -32,6 +32,7 @@ Object.assign(process.env, {
 
 const currentSession = jest.fn();
 const issueOrderCommand = jest.fn();
+const fetchOrder = jest.fn();
 const redirect = jest.fn((url: string) => {
   throw new Error(`NEXT_REDIRECT:${url}`);
 });
@@ -46,7 +47,11 @@ jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }
 jest.mock('@/server/money-gate', () => ({ mayDispatch: async () => true }));
 jest.mock('@/server/orders', () => {
   const actual = jest.requireActual('@/server/orders');
-  return { ...actual, issueOrderCommand: (...a: unknown[]) => issueOrderCommand(...a) };
+  return {
+    ...actual,
+    fetchOrder: (...a: unknown[]) => fetchOrder(...a),
+    issueOrderCommand: (...a: unknown[]) => issueOrderCommand(...a),
+  };
 });
 
 const actions =
@@ -362,15 +367,43 @@ describe('what the service answers', () => {
   it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS'])(
     'reads %s as unconfirmed, never as "nothing was saved"',
     async (kind) => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId, ['PROCUREMENT_USER']),
+      });
+      fetchOrder.mockRejectedValueOnce(new Error('private upstream detail'));
       issueOrderCommand.mockResolvedValue({ kind, correlationId: 'c', retryAfterSeconds: 1 });
       await expect(submit(formData(RECEIPT))).resolves.toEqual({
         kind: 'UNCONFIRMED',
         correlationId: 'c',
         submissionId: expect.any(String),
       });
+      expect(fetchOrder).toHaveBeenCalledTimes(1);
       expect(redirect).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ['supplier', ['SUPPLIER']],
+    ['oversight', ['PROCUREMENT_USER', 'AUDITOR']],
+  ] as const)('does not reconcile or repeat a receipt for a %s role', async (_label, roles) => {
+    currentSession.mockResolvedValue({
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, roles),
+    });
+    issueOrderCommand.mockResolvedValue({ kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' });
+    const form = formData(RECEIPT);
+    const held = await submit(form);
+    expect(held).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: 'lost',
+      submissionId: form.get(SUBMISSION_FIELD),
+    });
+    expect(await submitWith(held, form)).toEqual(held);
+    expect(issueOrderCommand).toHaveBeenCalledTimes(1);
+    expect(fetchOrder).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
 
   it('keeps a retry of an unconfirmed send UNCONFIRMED when the retry is refused with a 429 (FU-173)', async () => {
     // The first answer was lost; the same form again meets the gateway's rate limit,
@@ -384,7 +417,8 @@ describe('what the service answers', () => {
         code: 'RATE_LIMIT_EXCEEDED',
         correlationId: 'corr-retry',
       });
-    const form = formData(RECEIPT);
+    // Use a retryable command. An unresolved receipt never posts again.
+    const form = formData([['command', 'FULFILL']]);
     const first = await submit(form);
     expect(first).toEqual({
       kind: 'UNCONFIRMED',
@@ -393,6 +427,7 @@ describe('what the service answers', () => {
     });
     expect(await submitWith(first, form)).toEqual(first);
     expect(issueOrderCommand).toHaveBeenCalledTimes(2);
+    expect(fetchOrder).not.toHaveBeenCalled();
   });
 
   it('never puts anything token-shaped in the state it returns', async () => {

@@ -17,7 +17,12 @@ import {
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { flashHref } from '@/server/flash';
-import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import {
+  callGateway,
+  callGatewayWrite,
+  GatewayOutcomeUnknownError,
+  GatewayRequestError,
+} from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms, stampOffer } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
@@ -506,6 +511,125 @@ it.each([
     expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toBeVisible();
   },
 );
+
+describe('buyer receipt with a lost command response', () => {
+  const queue = { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION', cursor: 'ORD_PREV' };
+  const awaiting = {
+    ...row('BUYER', queue.status),
+    id: 'ORD_SECOND',
+    confirmedAt: '2026-09-20T08:00:00.000Z',
+    fulfilledAt: '2026-09-21T08:00:00.000Z',
+    availableActions: ['CONFIRM_RECEIPT' as const],
+  };
+  const received = {
+    ...awaiting,
+    status: 'RECEIPT_CONFIRMED',
+    receiptConfirmedAt: '2026-09-22T08:00:00.000Z',
+    availableActions: ['RAISE_DISPUTE' as const],
+  };
+  const detail = pageHref(session, `/orders/${awaiting.id}`, queue);
+  const gateway = jest.mocked(callGateway);
+  const write = jest.mocked(callGatewayWrite);
+  let fields: FormData;
+
+  beforeEach(async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    jest
+      .mocked(issueOrderCommand)
+      .mockImplementation(
+        jest.requireActual<typeof import('@/server/orders')>('@/server/orders').issueOrderCommand,
+      );
+    const heading = await followShortcut(`${detail}#command-CONFIRM_RECEIPT`, awaiting);
+    const form = heading?.closest('form');
+    if (!form) throw new Error('Missing receipt form');
+    fireEvent.click(within(form).getByRole('checkbox'));
+    fields = new FormData(form);
+    gateway.mockReset().mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'gate' });
+    write.mockReset().mockRejectedValue(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+  });
+
+  afterEach(() => {
+    gateway.mockReset();
+    write.mockReset();
+  });
+
+  it('reads the committed receipt after one POST and returns to the order without a success flash', async () => {
+    gateway.mockResolvedValueOnce({ data: received, correlationId: 'order-read' });
+    await expect(submitOrderCommand(awaiting.id, IDLE_ORDER_COMMAND_FORM, fields)).rejects.toThrow(
+      'NEXT_REDIRECT',
+    );
+    expect(write).toHaveBeenCalledTimes(1);
+    const [[post]] = write.mock.calls;
+    expect(post).toMatchObject({
+      method: 'POST',
+      path: `/v1/orders/${awaiting.id}/confirm-receipt`,
+      idempotencyKey: fields.get(SUBMISSION_FIELD),
+    });
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      '/v1/wallets/provider/disclosure',
+      `/v1/orders/${awaiting.id}`,
+    ]);
+    expect(gateway.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]);
+    expect(write.mock.invocationCallOrder[0]).toBeLessThan(gateway.mock.invocationCallOrder[1]);
+    const read = gateway.mock.calls[1][0];
+    expect(read.method ?? 'GET').toBe('GET');
+    for (const request of [post, read]) {
+      expect(credentialHeaders(request.credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': session.organizationId,
+      });
+    }
+    const [[landing]] = jest.mocked(redirect).mock.calls;
+    expect(landing).toBe(detail);
+    await followShortcut(landing, received);
+    expect(backToQueue()).toBe(pageHref(session, '/orders', queue));
+    expect(screen.getByText('دریافت تأیید شد')).toBeVisible();
+    expect(screen.getByText(/تأیید دریافت به‌معنای تسویه نیست/)).toBeVisible();
+    expect(screen.queryByText('دریافت تأیید شد.')).toBeNull();
+    expect(screen.queryByRole('form', { name: 'تأیید دریافت' })).toBeNull();
+    expect(document.getElementById('command-RAISE_DISPUTE')).toBeVisible();
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['denied order', new GatewayRequestError(403, 'denied')],
+    ['missing order', new GatewayRequestError(404, 'missing')],
+    ['unavailable order', new GatewayRequestError(503, 'unavailable')],
+    ['pending receipt', awaiting],
+    ['wrong order', { ...received, id: 'ORD_OTHER' }],
+    ['foreign buyer', { ...received, buyerOrganizationId: 'ORG_B' }],
+    [
+      'supplier view',
+      { ...received, buyerOrganizationId: 'ORG_B', supplierOrganizationId: 'ORG_A' },
+    ],
+    ['same buyer and supplier', { ...received, supplierOrganizationId: 'ORG_A' }],
+    ['missing fulfillment', { ...received, fulfilledAt: null }],
+    ['missing receipt time', { ...received, receiptConfirmedAt: null }],
+    ['bad receipt time', { ...received, receiptConfirmedAt: 'invalid' }],
+    ['receipt before fulfillment', { ...received, receiptConfirmedAt: received.confirmedAt }],
+    ['open dispute', { ...received, openDisputeId: 'DSP_OPEN' }],
+    ['conflicting completion', { ...received, completedAt: received.receiptConfirmedAt }],
+    ['receipt still offered', { ...received, availableActions: awaiting.availableActions }],
+  ] as const)(
+    'holds the original request without a second POST for %s',
+    async (_label, evidence) => {
+      if (evidence instanceof Error) gateway.mockRejectedValueOnce(evidence);
+      else gateway.mockResolvedValueOnce({ data: evidence, correlationId: 'order-read' });
+      const held = await submitOrderCommand(awaiting.id, IDLE_ORDER_COMMAND_FORM, fields);
+      expect(held).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: 'lost',
+        submissionId: fields.get(SUBMISSION_FIELD),
+      });
+      expect(await submitOrderCommand(awaiting.id, held, fields)).toEqual(held);
+      fields.set(SUBMISSION_FIELD, mintSubmissionId(session));
+      expect(await submitOrderCommand(awaiting.id, held, fields)).toEqual(held);
+      expect(redirect).not.toHaveBeenCalled();
+      expect(gateway).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 describe('order detail organization context', () => {
   const order = {
