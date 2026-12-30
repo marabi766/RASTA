@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
-import type { RewardFixtureJournal } from './fixture-journal';
+import type { PostedIssuanceConfirmation, RewardFixtureJournal } from './fixture-journal';
 import type { IssuanceDelivery } from './issuance-dispatcher';
 import {
   frozenIssuanceGrantSchema,
@@ -34,15 +34,7 @@ type Offset = Checkpoint['awards'][number]['evidence']['offsets'][number];
 type Append = (offset: Readonly<Offset>) => Promise<void>;
 type Result = Awaited<ReturnType<IssuanceReversalSimulation['reconcile']>>;
 
-/** Retry against the beneficiary's frozen award, even after its rule is disabled.
- * The journal checks the posting and owner evidence before a write or replay.
- * A lost acknowledgment (null) requires reopening the journal and retrying. */
-export async function recoverPostedIssuanceRevocation(
-  journal: RewardFixtureJournal,
-  owner: IssuancePostingFixtureStore['owner'],
-  input: unknown,
-  asOf: Date,
-): Promise<IssuanceDelivery | null> {
+function postedRequest(input: unknown, asOf: Date): { scope: Scope; cutoff: Date } | null {
   const scope = issuanceReversalScope.safeParse(input).data;
   const cutoff = z.date().safeParse(asOf).data;
   if (
@@ -52,6 +44,33 @@ export async function recoverPostedIssuanceRevocation(
     issuanceDeliveryRefusal(scope.organizationId)
   )
     return null;
+  return { scope, cutoff };
+}
+
+/** Confirm a lost ISSUED acknowledgment against reopened history. No rule
+ * resolver is available here, even if the original delivery never committed. */
+export async function recoverPostedIssuanceAward(
+  journal: RewardFixtureJournal,
+  owner: IssuancePostingFixtureStore['owner'],
+  input: unknown,
+  asOf: Date,
+): Promise<PostedIssuanceConfirmation | null> {
+  const request = postedRequest(input, asOf);
+  return request ? journal.confirmPostedIssuance(request.scope, request.cutoff, owner) : null;
+}
+
+/** Retry against the beneficiary's frozen award, even after its rule is disabled.
+ * The journal checks the posting and owner evidence before a write or replay.
+ * A lost acknowledgment (null) requires reopening the journal and retrying. */
+export async function recoverPostedIssuanceRevocation(
+  journal: RewardFixtureJournal,
+  owner: IssuancePostingFixtureStore['owner'],
+  input: unknown,
+  asOf: Date,
+): Promise<IssuanceDelivery | null> {
+  const request = postedRequest(input, asOf);
+  if (!request) return null;
+  const { scope, cutoff } = request;
   const { organizationId, issuanceId } = scope;
   return journal.dispatchIssuance({ organizationId, issuanceId, status: 'REVOKED' }, cutoff, {
     owner,
