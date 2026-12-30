@@ -87,8 +87,11 @@ describe('a resolved dispute returns a transaction to where its settlement autho
       .set('idempotency-key', key)
       .send(body);
 
-  /** The saga mirrors dispute `disputeId` and then its operator's SETTLE decision. */
-  async function disputeAndResolve(orderId: string, transactionId: string): Promise<string> {
+  /** Keep the exact key and economic dispute identity for retries of a lost answer. */
+  async function disputeForResolution(
+    orderId: string,
+    transactionId: string,
+  ): Promise<{ key: string; resolve: () => ReturnType<typeof sagaCall> }> {
     const disputeId = `DSP_${ulid()}`;
     const disputed = await sagaCall(
       `/v1/transactions/${transactionId}/dispute`,
@@ -99,11 +102,20 @@ describe('a resolved dispute returns a transaction to where its settlement autho
     expect(disputed.body.status).toBe('DISPUTED');
     const economicDisputeId = disputed.body.disputeId as string;
 
-    const resolved = await sagaCall(
-      `/v1/transactions/${transactionId}/resolve-dispute`,
-      `order:${orderId}:resolve-dispute:${disputeId}`,
-      { resolution: 'Dispute resolved: SETTLE', disputeId: economicDisputeId },
-    );
+    const key = `order:${orderId}:resolve-dispute:${disputeId}`;
+    return {
+      key,
+      resolve: () =>
+        sagaCall(`/v1/transactions/${transactionId}/resolve-dispute`, key, {
+          resolution: 'Dispute resolved: SETTLE',
+          disputeId: economicDisputeId,
+        }),
+    };
+  }
+
+  async function disputeAndResolve(orderId: string, transactionId: string): Promise<string> {
+    const { resolve } = await disputeForResolution(orderId, transactionId);
+    const resolved = await resolve();
     expect(resolved.status).toBe(200);
     return resolved.body.status as string;
   }
@@ -230,7 +242,7 @@ describe('a resolved dispute returns a transaction to where its settlement autho
     expect(after.wallet.ledgerBalanceMinor).toBe(before.ledgerBalanceMinor);
   });
 
-  it('a dispute raised after the authorisation comes back to the settlement queue, as before', async () => {
+  it('recovers the original authorised decision after settlement without a second posting', async () => {
     const { orderId, transactionId } = await heldOrder();
     expect(
       (
@@ -240,13 +252,42 @@ describe('a resolved dispute returns a transaction to where its settlement autho
         )
       ).status,
     ).toBe(200);
-    expect(await disputeAndResolve(orderId, transactionId)).toBe('PENDING_SETTLEMENT');
+    const { key, resolve } = await disputeForResolution(orderId, transactionId);
+    const original = await resolve();
+    expect(original.status).toBe(200);
+    expect(original.body.status).toBe('PENDING_SETTLEMENT');
     expect(await moneyOf(transactionId)).toMatchObject({
       status: 'PENDING_SETTLEMENT',
       authorised: true,
       holds: [['ACTIVE', AMOUNT]],
       settlements: 0,
     });
+
+    const settled = await sagaCall('/v1/settlements', `order:${orderId}:settle`, { transactionId });
+    expect(settled.status).toBe(201);
+    const posted = await moneyOf(transactionId);
+    expect(posted).toMatchObject({
+      status: 'SETTLED',
+      journals: ['FUNDS_HELD', 'SETTLEMENT'],
+      holds: [['RELEASED', AMOUNT]],
+      settlements: 1,
+    });
+    expect(await resolve()).toMatchObject({ status: 200, body: original.body });
+    const legacy = await runUnscoped('model a completed resolution before bound receipts', () =>
+      harness.prisma.client.idempotencyKey.updateMany({
+        where: {
+          organizationId: payer,
+          endpoint: 'POST /v1/transactions/:id/resolve-dispute',
+          key,
+        },
+        data: { claimToken: null },
+      }),
+    );
+    expect(legacy.count).toBe(1);
+    const recovered = await resolve();
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toStrictEqual(original.body);
+    expect(await moneyOf(transactionId)).toStrictEqual(posted);
   });
 
   it('an obligation with no escrow, authorised when recorded, comes back to the settlement queue', async () => {

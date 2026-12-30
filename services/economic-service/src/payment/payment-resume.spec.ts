@@ -23,6 +23,7 @@ import {
   paymentFailedPayload,
   paymentReconciliationEscalatedPayload,
 } from '../events/events';
+import type { PaymentIntent } from '../generated/prisma';
 import { LedgerService } from '../ledger/ledger.service';
 import { withCommitReporting } from '../prisma/commit-reporting';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -1174,11 +1175,12 @@ describe('lost fixture capture reply', () => {
 
   it('refuses a conflicting authorization time under lock before crediting', async () => {
     const f = await lostReply();
-    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValueOnce({
+    const conflictingIntent: typeof f.intent & Pick<PaymentIntent, 'createdAt' | 'authorizedAt'> = {
       ...f.intent,
       createdAt: new Date(1),
       authorizedAt: new Date(0),
-    });
+    };
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValueOnce(conflictingIntent);
     await expect(f.recheck()).rejects.toMatchObject(unresolvedTopUp);
     expect(f.tx.transaction.create).not.toHaveBeenCalled();
     expect(f.credit).not.toHaveBeenCalled();

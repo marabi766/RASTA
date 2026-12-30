@@ -101,6 +101,7 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
     expect(idempotent.map(([name]) => name).sort()).toEqual([
       'CommissionController.createRule',
       'CommissionController.updateRule',
+      'PaymentController.recheck',
       'PaymentController.refund',
       'PaymentController.refundReceipt',
       'PaymentReconciliationController.approvalReceipt',
@@ -218,7 +219,7 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
 
   // Real authorization, transition, outbox call and key lifecycle. Only the
   // persistence boundary is in memory. Model the dispute IDs set by the DB.
-  async function fixture(authorised = false, principal = caller) {
+  async function fixture(authorised = false, principal = caller, named = true) {
     const row = {
       id,
       organizationId: payer,
@@ -246,7 +247,8 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
       disputeResolvedBy: null,
       disputeResolution: null,
       settlementAuthorised: authorised,
-      settlementAuthorisedAt: authorised ? opened : null,
+      settlementAuthorisedAt: authorised ? new Date(opened.getTime() - 1) : null,
+      settlementAuthorisedBy: authorised ? 'economic-service' : null,
       settlementAuthorisedService: authorised ? caller.callerService : null,
       settlementAuthorisationKey: authorised ? 'confirmation-key' : null,
       settledAt: null,
@@ -286,14 +288,19 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
       { simulated: true },
     );
     const controller = new TransactionController(service, new IdempotencyStore(prisma, env));
-    const issue = (actor = principal, value = text, target = id, disputeId = 'DSP_1') =>
+    const issue = (
+      actor = principal,
+      value = text,
+      target = id,
+      disputeId = named ? 'DSP_1' : undefined,
+    ) =>
       runWithContext(actor, () =>
         resolving
           ? controller.resolveDispute(
               target,
               key,
               canonicalBodyPipe(resolveDisputeSchema).transform(
-                { resolution: value, disputeId },
+                { resolution: value, ...(disputeId === undefined ? {} : { disputeId }) },
                 { type: 'body' },
               ) as ResolveDisputeDto,
             )
@@ -324,6 +331,162 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     }
     return { row, record, repository, idempotencyKey, issue, original, expectOneEffect };
+  }
+
+  if (resolving) {
+    async function settledResolution({ authorised = true, named = true } = {}) {
+      const subject = await fixture(authorised, caller, named);
+      if (authorised) subject.record.claimToken = null;
+      else {
+        Object.assign(subject.row, {
+          settlementAuthorisedAt: later,
+          settlementAuthorisedBy: 'economic-service',
+          settlementAuthorisedService: caller.callerService,
+          settlementAuthorisationKey: 'later-confirmation-key',
+        });
+      }
+      const settlement = {
+        id: 'STL_1',
+        journalId: 'JRN_1',
+        transactionId: id,
+        organizationId: payer,
+        payerOrganizationId: payer,
+        payeeOrganizationId: payee,
+        settledAt: later,
+        settledBy: 'economic-service',
+        currency: 'IRR',
+        grossAmountMinor: gross,
+        commissionAmountMinor: 1n,
+        netAmountMinor: gross - 1n,
+      };
+      const commission = {
+        id: 'COM_1',
+        organizationId: payee,
+        transactionId: id,
+        journalId: settlement.journalId,
+        appliedAt: later,
+        currency: settlement.currency,
+        businessLine: subject.row.businessLine,
+        grossAmountMinor: gross,
+        amountMinor: settlement.commissionAmountMinor,
+        ruleId: 'RULE_1',
+        outcome: 'RULE_APPLIED',
+      };
+      Object.assign(subject.row, {
+        status: 'SETTLED',
+        settledAt: later,
+        settlement,
+        commission,
+        netAmountMinor: settlement.netAmountMinor,
+        commissionAmountMinor: settlement.commissionAmountMinor,
+      });
+      for (const leg of subject.row.legs) {
+        if (leg.role === 'PAYEE') leg.amountMinor = settlement.netAmountMinor;
+      }
+      return { ...subject, settlement, commission };
+    }
+
+    it('recovers a lost legacy resolution after settlement without exposing later money or private fields', async () => {
+      const { record, original, issue, expectOneEffect } = await settledResolution();
+      record.responseBody = { ...original, settlementAuthorisationKey: 'private' };
+      await expect(issue()).resolves.toStrictEqual(original);
+      await expect(issue(caller, text, id, 'DSP_2')).rejects.toMatchObject(conflict);
+      expectOneEffect();
+    });
+
+    it('replays a bound HELD decision without disclosing later authorisation or guessing escrow history', async () => {
+      const { record, original, issue, expectOneEffect } = await settledResolution({
+        authorised: false,
+      });
+      await expect(issue()).resolves.toStrictEqual(original);
+      record.claimToken = null;
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('rejects later authority even if a legacy receipt claims it was already recorded', async () => {
+      const { record, row, original, issue, expectOneEffect } = await settledResolution();
+      row.settlementAuthorisedAt = later;
+      record.responseBody = {
+        ...original,
+        settlementAuthorisation: {
+          ...original.settlementAuthorisation,
+          authorisedAt: later.toISOString(),
+        },
+      };
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('requires a settlement for the same transaction, parties and balanced terms', async () => {
+      const { row, settlement, issue, expectOneEffect } = await settledResolution();
+      for (const change of [
+        { transactionId: 'TX_OTHER' },
+        { organizationId: 'ORG_OTHER' },
+        { payerOrganizationId: 'ORG_OTHER' },
+        { payeeOrganizationId: 'ORG_OTHER' },
+        { currency: 'USD' },
+        { grossAmountMinor: gross - 1n },
+        { commissionAmountMinor: 2n },
+        { netAmountMinor: gross },
+        { journalId: '' },
+        { settledAt: opened },
+      ]) {
+        Object.assign(row, { settlement: { ...settlement, ...change } });
+        await expect(issue()).rejects.toMatchObject(invalid);
+      }
+      Object.assign(row, { settlement: null });
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('rejects a posting that predates the decision even when all posting dates match', async () => {
+      const { row, settlement, commission, issue, expectOneEffect } = await settledResolution();
+      Object.assign(row, { settledAt: opened });
+      settlement.settledAt = opened;
+      commission.appliedAt = opened;
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('refuses a commission from another journal or tenant and a missing commission', async () => {
+      const { row, commission, issue, expectOneEffect } = await settledResolution();
+      for (const change of [{ journalId: 'JRN_OTHER' }, { organizationId: 'ORG_OTHER' }]) {
+        Object.assign(row, { commission: { ...commission, ...change } });
+        await expect(issue()).rejects.toMatchObject(invalid);
+      }
+      Object.assign(row, { commission: null });
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('requires the very dispute decided, even for identical words, actors and instants', async () => {
+      const { row, issue, expectOneEffect } = await settledResolution();
+      for (const [disputeId, resolvedDisputeId] of [
+        ['DSP_1', null],
+        ['DSP_1', 'DSP_2'],
+        ['DSP_2', 'DSP_2'],
+      ]) {
+        Object.assign(row, { disputeId, resolvedDisputeId });
+        await expect(issue()).rejects.toMatchObject(invalid);
+      }
+      expectOneEffect();
+    });
+
+    it('refuses to attribute an unnamed legacy command to the last resolved dispute', async () => {
+      const { issue, expectOneEffect } = await settledResolution({ named: false });
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expectOneEffect();
+    });
+
+    it('refuses foreign tenants before inspecting a settled resolution receipt', async () => {
+      const { issue, idempotencyKey, expectOneEffect } = await settledResolution();
+      await expect(issue({ ...caller, organizationId: 'ORG_OTHER' })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
+      expectOneEffect();
+    });
   }
 
   it('replays the exact original outcome after another decision and settlement', async () => {

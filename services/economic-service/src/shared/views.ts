@@ -431,7 +431,7 @@ function restoreDisputeFields(
 export function storedDisputeView(
   body: unknown,
   status: number | null,
-  row: Parameters<typeof toTransactionDetailView>[0],
+  row: Parameters<typeof toTransactionDetailView>[0] & { resolvedToPending: boolean },
   dto: DisputeTransactionDto | ResolveDisputeDto,
   verified = false,
 ): TransactionDetailView {
@@ -517,7 +517,10 @@ export function storedDisputeView(
       canonicalText(expected.disputeResolution) !== canonicalText(dto.resolution)
     )
       throw invalid();
-    const outcome = verified ? stored.status : live.status;
+    // A legacy response cannot establish which dispute an unnamed command decided.
+    const corroborated =
+      row.resolvedToPending && dto.disputeId !== undefined ? 'PENDING_SETTLEMENT' : live.status;
+    const outcome = verified ? stored.status : corroborated;
     if (outcome !== 'HELD' && outcome !== 'PENDING_SETTLEMENT') throw invalid();
     expected.status = outcome;
     expected.heldProven =
