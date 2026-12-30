@@ -9,6 +9,7 @@ import * as supplierFields from '@/lib/supplier-fields';
 import * as unconfirmed from '@/lib/unconfirmed-write';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { SupplierFormState } from './supplier-form-state';
+import { reviewRegistration } from './supplier-registration.fixture';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
 import type { WebSession } from '@/server/session';
@@ -160,6 +161,10 @@ describe('the forms, in every state', () => {
       for (const mock of Object.values(actions)) mock.mockResolvedValue(state);
       for (const element of draw(held)) {
         const { container, unmount } = render(element);
+        if (!held && element.type === forms.RegisterSupplierForm) {
+          await reviewRegistration(container);
+          expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+        }
         await act(async () => {
           container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true }));
         });

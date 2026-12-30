@@ -1,8 +1,8 @@
 'use client';
 
-import { useActionState, useState, type ReactNode } from 'react';
+import { startTransition, useActionState, useState, type ReactNode } from 'react';
 
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, Field, IsolatedText, controlClassName } from '@/ui';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -30,11 +30,14 @@ import {
   SUPPLIER_COMMAND_CONSEQUENCES,
   SUPPLIER_FORBIDDEN_MESSAGE,
   SUPPLIER_NOT_FOUND_MESSAGE,
+  parseRegisterForm,
+  registerFormValues,
   supplierFailureText,
   type ApproveField,
   type ApproveFormValues,
   type ReasonField,
   type ReasonFormValues,
+  type RegisterBody,
   type RegisterField,
   type RegisterFormValues,
   type RejectField,
@@ -60,8 +63,8 @@ import {
 import { IDLE_SUPPLIER_FORM, type SupplierFormState } from './supplier-form-state';
 
 /**
- * The six supplier commands, as plain `<form>`s around server actions so each
- * works before any bundle has loaded (docs/16 § ۱۶٫۲).
+ * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration
+ * first reviews a draft locally. Its first submit can never create a supplier.
  *
  * None of them names its supplier or qualification in a field. A command on an
  * existing supplier carries `baseline`, a token the page signed for this
@@ -220,25 +223,145 @@ function CapabilityBoxes({
 // Register
 // ---------------------------------------------------------------------------
 
-export function RegisterSupplierForm(identity: SupplierIdentity) {
-  const [state, action, pending] = useActionState<
-    SupplierFormState<RegisterFormValues, RegisterField>,
-    FormData
-  >(submitRegisterSupplier, IDLE_SUPPLIER_FORM);
+type RegisterReply = SupplierFormState<RegisterFormValues, RegisterField>;
 
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_REGISTER_FORM;
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+interface RegisterStep {
+  readonly reply: RegisterReply;
+  readonly submissionId: string;
+  readonly values: RegisterFormValues;
+  readonly errors: Partial<Record<RegisterField, string>>;
+  readonly review: RegisterBody | null;
+}
+
+function registrationEditor(reply: RegisterReply, minted: string): RegisterStep {
+  return {
+    reply,
+    submissionId: submissionOf(reply, minted),
+    values: reply.kind === 'INVALID' ? reply.values : EMPTY_REGISTER_FORM,
+    errors: reply.kind === 'INVALID' ? reply.fieldErrors : {},
+    review: null,
+  };
+}
+
+type RegisterIntent =
+  { from: RegisterStep; kind: 'EDIT' } | { from: RegisterStep; kind: 'SUBMIT'; form: FormData };
+
+export function RegisterSupplierForm(identity: SupplierIdentity): ReactNode {
+  // A new session-bound proof or a hold retires the entire draft, including any refusal.
+  const scope = JSON.stringify([identity.submissionId, identity.csrfToken, identity.held === true]);
+  return <RegistrationSteps key={scope} {...identity} />;
+}
+
+function RegistrationSteps(identity: SupplierIdentity): ReactNode {
+  function advance(
+    current: RegisterStep,
+    intent: RegisterIntent,
+  ): RegisterStep | Promise<RegisterStep> {
+    // React serializes actions. Two presses from one render must never advance two steps
+    // or replay a confirmation after the first request has returned.
+    if (intent.from !== current || blocked(identity, current.reply)) return current;
+    if (intent.kind === 'EDIT') return { ...current, review: null };
+
+    const { form } = intent;
+    const csrf = form.getAll(CSRF_FIELD);
+    if (csrf.length !== 1 || csrf[0] !== identity.csrfToken) {
+      return registrationEditor({ kind: 'REFUSED', reason: 'CSRF' }, identity.submissionId);
+    }
+    const submissions = form.getAll(SUBMISSION_FIELD);
+    if (submissions.length !== 1 || submissions[0] !== current.submissionId) {
+      return registrationEditor({ kind: 'REFUSED', reason: 'SUBMISSION' }, identity.submissionId);
+    }
+    if (!current.review) {
+      const normalized = registerFormValues(form);
+      const parsed = parseRegisterForm(normalized);
+      const rawName = form.get('displayName');
+      return {
+        reply: IDLE_SUPPLIER_FORM,
+        submissionId: current.submissionId,
+        values: { ...normalized, displayName: typeof rawName === 'string' ? rawName : '' },
+        errors: parsed.ok ? {} : parsed.fieldErrors,
+        review: parsed.ok ? parsed.body : null,
+      };
+    }
+
+    // Only the reviewed body and the original proofs go to the server. It validates
+    // the session, organization, permission, pending write and body again.
+    const request = new FormData();
+    request.set(CSRF_FIELD, identity.csrfToken);
+    request.set(SUBMISSION_FIELD, current.submissionId);
+    request.set('displayName', current.review.displayName);
+    for (const capability of current.review.capabilities)
+      request.append('capabilities', capability);
+    return submitRegisterSupplier(current.reply, request).then((reply) =>
+      registrationEditor(reply, identity.submissionId),
+    );
+  }
+
+  const [step, dispatch, pending] = useActionState(
+    advance,
+    registrationEditor(IDLE_SUPPLIER_FORM, identity.submissionId),
+  );
+  const { reply, values, errors, review } = step;
+  const disabled = pending || blocked(identity, reply);
+
+  function submit(form: FormData): void {
+    dispatch({ from: step, kind: 'SUBMIT', form });
+  }
+
+  if (review) {
+    return (
+      <form key="review" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+        <Hidden {...identity} submissionId={step.submissionId} />
+        <h3 ref={focusRegistrationStep} tabIndex={-1} className="font-bold">
+          بازبینی پرونده تأمین‌کننده
+        </h3>
+        <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
+          <div>
+            <dt className="text-sm text-content-muted">نام تأمین‌کننده</dt>
+            <dd className="font-bold [overflow-wrap:anywhere]">
+              <IsolatedText>{review.displayName}</IsolatedText>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-sm text-content-muted">دسته‌های فعالیت پیشنهادی</dt>
+            <dd>
+              <ul className="list-inside list-disc">
+                {review.capabilities.map((capability) => (
+                  <li key={capability}>{supplierCapabilityLabel(capability)}</li>
+                ))}
+              </ul>
+            </dd>
+          </div>
+        </dl>
+        <Consequence command="REGISTER" />
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => startTransition(() => dispatch({ from: step, kind: 'EDIT' }))}
+          >
+            ویرایش اطلاعات
+          </Button>
+          <Button type="submit" disabled={disabled}>
+            {pending ? 'کمی صبر کنید…' : 'ثبت پرونده تأمین‌کننده'}
+          </Button>
+        </div>
+      </form>
+    );
+  }
 
   return (
-    <form action={action} className="flex flex-col gap-4">
-      <Hidden {...identity} submissionId={submissionOf(state, identity.submissionId)} />
-      <Banner state={state} />
+    <form key="edit" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+      <Hidden {...identity} submissionId={step.submissionId} />
+      <Banner state={reply} />
       <Consequence command="REGISTER" />
 
       <Field label="نام تأمین‌کننده" required error={errors.displayName}>
         {(control) => (
           <input
             {...control}
+            ref={values === EMPTY_REGISTER_FORM ? undefined : focusRegistrationStep}
             name="displayName"
             defaultValue={values.displayName}
             maxLength={MAX_DISPLAY_NAME_LENGTH}
@@ -256,12 +379,16 @@ export function RegisterSupplierForm(identity: SupplierIdentity) {
       />
 
       <div>
-        <Button type="submit" disabled={pending || blocked(identity, state)}>
-          {pending ? 'در حال ثبت…' : 'ثبت پرونده تأمین‌کننده'}
+        <Button type="submit" disabled={disabled}>
+          بازبینی اطلاعات
         </Button>
       </div>
     </form>
   );
+}
+
+function focusRegistrationStep(node: HTMLElement | null): void {
+  node?.focus();
 }
 
 // ---------------------------------------------------------------------------
