@@ -546,6 +546,24 @@ describe('migration-gated policy writes over HTTP', () => {
     expect(snapshot()).toEqual(before);
   });
 
+  it.each(decisions)(
+    'denies $action to the platform author and a different platform submitter',
+    async ({ action, input }) => {
+      const path = root + '/' + (await createDraft(PLATFORM));
+      const submitter = 'second-reviewer';
+      await post(path + '/submit', submitKey, submitter)
+        .send(submit)
+        .expect(200);
+      const before = snapshot();
+      for (const actor of [PLATFORM, submitter]) {
+        await post(path + '/' + action, decisionKey, actor)
+          .send(input)
+          .expect(403);
+        expect(snapshot()).toEqual(before);
+      }
+    },
+  );
+
   it('requires independent approval even when the platform authored and submitted', async () => {
     const id = await submitDraft(PLATFORM);
     const before = snapshot();

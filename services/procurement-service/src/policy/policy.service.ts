@@ -32,10 +32,14 @@ export interface PolicyScope {
   readonly governed: boolean;
 }
 
-function fourEyes(policy: PolicyRecord, approver: ActorIdentity | null): void {
-  if (!approver || !policy.submittedBy) throw actorIdentityUnknown(RESOURCE);
-  assertDistinctActors(policy.author, approver, 'A policy author cannot approve it');
-  assertDistinctActors(policy.submittedBy, approver, 'A policy submitter cannot approve it');
+function fourEyes(policy: PolicyRecord, reviewer: ActorIdentity | null): void {
+  if (!reviewer || !policy.submittedBy) throw actorIdentityUnknown(RESOURCE);
+  assertDistinctActors(policy.author, reviewer, 'Policy authors cannot review their own policies');
+  assertDistinctActors(
+    policy.submittedBy,
+    reviewer,
+    'Reviewers cannot decide policies they submitted',
+  );
 }
 
 function transition(
@@ -246,6 +250,8 @@ export class PurchaseOrderPolicies {
   reject(policy: PolicyRecord, input: unknown, now: Date): PolicyRecord {
     const decidedBy = this.platform();
     const { expectedVersion, reason } = validate(policyRejection, input);
+    assertTransition(policy, 'REJECTED', expectedVersion);
+    fourEyes(policy, decidedBy);
     return transition(
       policy,
       'REJECTED',
