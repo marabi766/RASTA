@@ -494,7 +494,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
-  it('recovers successive partial refunds and offsets once on replay of the fully reversed settlement', async () => {
+  it('refuses voided refunds and offsets once on replay of valid cumulative refunds', async () => {
     const orderId = id('ORD');
     const transactionId = id('TXN');
     const settlementId = id('STL');
@@ -634,7 +634,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       // with the JSONB checkpoint committed by the preceding transaction.
       async function recover(
         status: 'PARTIALLY_REVERSED' | 'REVERSED',
-        history: readonly (typeof first)[],
+        history: readonly (typeof first & { counterEntryOwner?: string })[],
         verify: (
           handler: PurchasePostingSimulation,
           store: PurchasePostingFixtureStore,
@@ -664,13 +664,20 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
               settlementId,
               organizationId: foreign,
             });
-            for (const { reversalId, journalId, amount, fee } of history)
+            for (const { reversalId, journalId, amount, fee, counterEntryOwner } of history) {
               await applied(tx, amount, fee, {
                 transactionId,
                 settlementId,
                 reversalId,
                 journalId,
               });
+              if (counterEntryOwner) {
+                await tx.$executeRaw`
+                  INSERT INTO pg_temp.journal (id, organization_id, journal_type, reverses_id)
+                  VALUES (${id('JRN')}, ${counterEntryOwner}, 'REVERSAL', ${journalId})
+                `;
+              }
+            }
 
             const read = jest.fn(async () => null);
             const handler = new PurchasePostingSimulation(
@@ -751,7 +758,23 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       }
 
       const complete = [first, second, last];
-      await recover('REVERSED', complete, async (handler, store) => {
+      const voided = [first, { ...second, counterEntryOwner: buyer }, last];
+      // Even if dropping the voided case would leave exact coverage, the evidence is inconsistent.
+      for (const history of [voided, [...complete, { ...excess, counterEntryOwner: buyer }]]) {
+        await recover('REVERSED', history, async (handler, store) => {
+          const prior = store.checkpoint(purchase);
+          expect(prior?.offsets).toEqual([]);
+          for (const { event } of [last, second, last]) {
+            expect(await handler.deliver(event)).toBeNull();
+          }
+          expect(await handler.deliver(replay)).toBeNull();
+          expect(store.reversal(purchase)?.balance(purchase)).toEqual(opening);
+          expect(store.checkpoint(purchase)).toStrictEqual(prior);
+        });
+      }
+
+      const foreignCounter = [first, { ...second, counterEntryOwner: foreign }, last];
+      await recover('REVERSED', foreignCounter, async (handler, store) => {
         expect(store.reversal(purchase)?.balance(purchase)).toEqual(opening);
         // The last case is documented, but its event has not arrived yet.
         expect(await handler.deliver(replay)).toEqual({ addedPoints: 0 });
@@ -759,6 +782,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         expect(saved?.offsets).toEqual([{ grantId: saved?.grants[0]?.id, points: '-5' }]);
         expect(await handler.deliver(settled)).toEqual({ addedPoints: 0 });
         expect(await handler.compensate(buyer, first.reversalId)).toBe(0);
+        expect(store.checkpoint(purchase)).toStrictEqual(saved);
+      });
+      await recover('REVERSED', voided, async (handler, store) => {
+        const saved = store.checkpoint(purchase);
+        expect(saved?.offsets).toHaveLength(1);
+        expect(await handler.deliver(first.event)).toBeNull();
+        expect(await handler.deliver(replay)).toBeNull();
         expect(store.checkpoint(purchase)).toStrictEqual(saved);
       });
       await recover('REVERSED', complete, async (handler, store) => {

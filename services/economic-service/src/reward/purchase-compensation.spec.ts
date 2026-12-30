@@ -211,7 +211,7 @@ describe('recovery of posted purchase points', () => {
       expectNoEffect();
     });
 
-    it('rechecks the original posting on retry and refuses missing or unavailable evidence', async () => {
+    it('rechecks settlement and refund postings on retry and refuses missing or unavailable evidence', async () => {
       tx.$queryRaw
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([purchase])
@@ -236,6 +236,7 @@ describe('recovery of posted purchase points', () => {
         expect(query.sql).toContain(
           'reversal.organization_id = ? AND reversal.reverses_id = original.id',
         );
+        expect(query.sql).toContain('reversal.organization_id = ? AND reversal.reverses_id = j.id');
         expect(query.sql).toContain('AND t.original_posted');
         expect(query.values).toContain(organizationId);
       }
