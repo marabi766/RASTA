@@ -16,6 +16,18 @@ type Owner = Pick<Parameters<typeof previewIssuancePoints>[1], 'profile' | 'read
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
 const instant = insuranceIssuedEvidenceSchema.shape.issuedAt;
 export const issuanceReversalScope = insuranceIssuanceScopeSchema;
+export const issuanceHistoryDefaultLimit = 25;
+export const issuanceHistoryMaxLimit = 100;
+const pageSize = z.number().int().min(1).max(issuanceHistoryMaxLimit);
+export const issuanceHistoryRequest = z.strictObject({
+  limit: pageSize.optional(),
+  cursor: issuanceReversalScope.shape.issuanceId.optional(),
+});
+const reconciliationPage = issuanceReversalScope.omit({ issuanceId: true }).extend({
+  ...issuanceHistoryRequest.shape,
+  limit: pageSize.prefault(issuanceHistoryDefaultLimit),
+});
+const tenantReconciliationPage = reconciliationPage.omit({ beneficiaryUserId: true });
 const command = issuanceReversalScope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
 const delivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
 const identity = insuranceIssuedEvidenceSchema.pick({
@@ -47,7 +59,7 @@ export type ConfirmedRevocation = Readonly<
   Extract<z.infer<typeof evidence>, { status: 'REVOKED' }>
 >;
 type Offset = { issuanceId: string; ruleId: string; revokedAt: string; points: number };
-type Entry = { original: z.infer<typeof award>; offset?: Offset };
+type Entry = { original: z.infer<typeof award>; tenantPosition: number; offset?: Offset };
 type Result =
   | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' }
   | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number };
@@ -56,6 +68,25 @@ export type ResolveRevocation = (
   record: ConfirmedRevocation,
 ) => IssuanceReversalSimulation | 'RETAINED' | 'REPLAY' | null;
 type ReconciliationResult = Result | { status: 'ACTIVE'; addedPoints: 0 };
+type ReconciliationItem = { issuanceId: string } & ReconciliationResult;
+export interface IssuanceReconciliationPage {
+  readonly items: readonly ReconciliationItem[];
+  readonly nextCursor?: string;
+  readonly retryPage?: Pick<z.infer<typeof reconciliationPage>, 'cursor' | 'limit'>;
+}
+
+interface PostedIndex {
+  readonly ids: readonly string[];
+  get(issuanceId: string):
+    | {
+        readonly beneficiaryUserId: string;
+        readonly tenantPosition: number;
+        readonly beneficiaryPosition?: number;
+        readonly reversal: IssuanceReversalSimulation;
+      }
+    | undefined;
+}
+
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
 const compensationReferenceVersion = 'issuance-compensation-v1';
@@ -130,22 +161,25 @@ function parseOwnerRecord(
 export class IssuanceReversalSimulation {
   private constructor(
     private readonly owner: Owner,
+    private readonly organizationId: string,
     private readonly entries: ReadonlyMap<string, Entry>,
+    private readonly issuanceIds: readonly string[],
   ) {}
 
   static seed(owner: Owner, fixtures: unknown): IssuanceReversalSimulation | null {
     const rows = award.array().nonempty().safeParse(fixtures).data;
     if (!rows || !enabled(owner)) return null;
+    const { organizationId } = rows[0];
+    if (!canAccessPurchaseReservation(organizationId)) return null;
     const entries = new Map<string, Entry>();
+    const issuanceIds: string[] = [];
     for (const original of rows) {
-      if (
-        !canAccessPurchaseReservation(original.organizationId) ||
-        entries.has(original.issuanceId)
-      )
+      if (original.organizationId !== organizationId || entries.has(original.issuanceId))
         return null;
-      entries.set(original.issuanceId, { original });
+      entries.set(original.issuanceId, { original, tenantPosition: issuanceIds.length });
+      issuanceIds.push(original.issuanceId);
     }
-    return new IssuanceReversalSimulation(owner, entries);
+    return new IssuanceReversalSimulation(owner, organizationId, entries, issuanceIds);
   }
 
   /** Detached points-only fixture for trusted storage. Never accept event data as a checkpoint. */
@@ -208,6 +242,7 @@ export class IssuanceReversalSimulation {
   }
 
   private match({ organizationId, issuanceId, beneficiaryUserId }: Scope): Entry | undefined {
+    if (organizationId !== this.organizationId) return;
     const entry = this.entries.get(issuanceId);
     if (
       entry?.original.organizationId === organizationId &&
@@ -326,6 +361,101 @@ export class IssuanceReversalSimulation {
   async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult> {
     const scope = issuanceReversalScope.safeParse(input).data;
     return scope ? this.#resolve(scope, asOf, 'RECONCILE') : refused;
+  }
+
+  /** Recheck posted awards even when no delivery survived. Only frozen entries
+   * determine which issuance and beneficiary to ask the owner about. */
+  reconcileTenant(input: unknown, asOf: Date): Promise<IssuanceReconciliationPage | null> {
+    return IssuanceReversalSimulation.reconcilePostedPage(
+      this.owner,
+      'TENANT',
+      input,
+      asOf,
+      ({ organizationId }) => {
+        if (organizationId !== this.organizationId) return null;
+        return {
+          ids: this.issuanceIds,
+          get: (id) => {
+            const entry = this.entries.get(id);
+            return (
+              entry && {
+                beneficiaryUserId: entry.original.beneficiaryUserId,
+                tenantPosition: entry.tenantPosition,
+                reversal: this,
+              }
+            );
+          },
+        };
+      },
+    );
+  }
+
+  /** Both the reopened posting store and standalone fixtures use this scan.
+   * A missing beneficiary on a personal request must never widen its scope. */
+  static async reconcilePostedPage(
+    owner: Owner,
+    selection: 'TENANT' | 'BENEFICIARY',
+    input: unknown,
+    asOf: Date,
+    indexFor: (
+      scope: Pick<Scope, 'organizationId'> | Omit<Scope, 'issuanceId'>,
+    ) => PostedIndex | null,
+  ): Promise<IssuanceReconciliationPage | null> {
+    const schema = selection === 'TENANT' ? tenantReconciliationPage : reconciliationPage;
+    const page = schema.safeParse(input).data;
+    if (
+      !page ||
+      issuanceDeliveryRefusal(page.organizationId) ||
+      !enabled(owner) ||
+      !(asOf instanceof Date)
+    )
+      return null;
+    const cutoff = new Date(asOf.getTime());
+    if (!Number.isFinite(cutoff.getTime())) return null;
+    const index = indexFor(page);
+    if (!index) return null;
+    const { organizationId, cursor, limit } = page;
+    const beneficiary = 'beneficiaryUserId' in page ? page : undefined;
+    let start = 0;
+    if (cursor !== undefined) {
+      const previous = index.get(cursor);
+      if (
+        !previous ||
+        (beneficiary && previous.beneficiaryUserId !== beneficiary.beneficiaryUserId)
+      )
+        return null;
+      const position = beneficiary ? previous.beneficiaryPosition : previous.tenantPosition;
+      if (position === undefined || index.ids[position] !== cursor) return null;
+      start = position + 1;
+    }
+
+    // Snapshot the bounded range before the first await. Concurrent postings
+    // cannot extend this pass, and concurrent retries share each stored reversal.
+    const batch = index.ids.slice(start, start + limit);
+    const hasMore = start + batch.length < index.ids.length;
+    const items: ReconciliationItem[] = [];
+    for (const issuanceId of batch) {
+      const award = index.get(issuanceId);
+      if (
+        !award ||
+        award.reversal.owner !== owner ||
+        (beneficiary && award.beneficiaryUserId !== beneficiary.beneficiaryUserId)
+      )
+        return null;
+      const scope = { organizationId, beneficiaryUserId: award.beneficiaryUserId, issuanceId };
+      const result = await award.reversal.reconcile(scope, cutoff);
+      if (issuanceDeliveryRefusal(organizationId) || !enabled(owner)) return null;
+      items.push({ issuanceId, ...result });
+    }
+    const last = batch.at(-1);
+    const result = hasMore && last ? { items, nextCursor: last } : { items };
+    if (items.some((item) => item.status === 'REFUSED' && item.reason === 'UPSTREAM_UNAVAILABLE')) {
+      // Pin the original range even if new awards extend a short final page.
+      const retryPage =
+        cursor === undefined ? { limit: batch.length } : { cursor, limit: batch.length };
+      return { ...result, retryPage };
+    }
+    return result;
   }
 
   async #resolve(
