@@ -90,7 +90,8 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     $executeRaw: jest.fn(),
     $queryRaw: jest.fn(),
     transaction: { updateMany: jest.fn(), findFirst: jest.fn().mockResolvedValue(row) },
-    walletHold: { findFirst: jest.fn().mockResolvedValue(null) },
+    walletHold: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn() },
+    ledgerEntry: { findMany: jest.fn() },
     journal: { findFirst: jest.fn().mockResolvedValue(null) },
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
@@ -1494,12 +1495,34 @@ describe('settlement receipt', () => {
       id: purpose,
       organizationId: ledger.ownerOf(purpose, org),
     }));
-    ledger.post.mockResolvedValue({ id: journal.id });
+    // Uncommitted postings are visible only through the transaction client.
+    tx.walletHold.findMany.mockResolvedValue([fixture.release]);
+    tx.ledgerEntry.findMany.mockResolvedValue(fixture.funding);
+    ledger.post.mockImplementation((_tx, draft: { postedAt: Date }, postedBy: string) => {
+      tx.journal.findFirst.mockResolvedValue({ ...journal, postedBy, postedAt: draft.postedAt });
+      return { id: journal.id };
+    });
     tx.settlement.create.mockImplementation(({ data }: { data: SettlementRow }) => ({
       ...data,
       settledAt: new Date(data.settledAt),
     }));
-    setup.repository.transition.mockResolvedValue(1);
+    setup.repository.transition.mockImplementation(
+      (
+        _tx,
+        _id,
+        _from,
+        status,
+        fields: Pick<SettlementRow, 'settledAt' | 'netAmountMinor' | 'commissionAmountMinor'>,
+      ) => {
+        tx.transaction.findFirst.mockResolvedValue({
+          ...transaction,
+          status,
+          ...fields,
+          commission: { ...commission, appliedAt: fields.settledAt },
+        });
+        return 1;
+      },
+    );
     claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'claim-token' });
     Object.assign(transaction, {
       status: 'PENDING_SETTLEMENT',
@@ -1521,6 +1544,8 @@ describe('settlement receipt', () => {
       pendingBalanceMinor: 0n,
     });
     setup.walletRepository.findActiveHold.mockResolvedValue(null);
+    setup.tx.walletHold.findMany.mockResolvedValue([]);
+    fixture.journal.entries[0]!.account.purpose = 'WALLET';
     return fixture;
   }
 
@@ -1731,7 +1756,80 @@ describe('settlement receipt', () => {
       }),
     );
     expect(tx.settlement.create).toHaveBeenCalledTimes(1);
+    expect(tx.transaction.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id,
+          organizationId: payer,
+          counterpartyOrganizationId: payee,
+        }),
+      }),
+    );
+    expect(tx.journal.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: journal.id,
+          organizationId: payer,
+          transactionId: id,
+          journalType: 'SETTLEMENT',
+        }),
+      }),
+    );
+    expect(tx.ledgerEntry.findMany).toHaveBeenCalledTimes(1);
+    expect(setup.journal.findFirst).not.toHaveBeenCalled();
     expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, (fixture: ReturnType<typeof freshSettlement>) => void]>([
+    [
+      'balanced but misallocated credits',
+      ({ journal }) => {
+        journal.entries[1]!.amountMinor -= 1n;
+        journal.entries[2]!.amountMinor += 1n;
+      },
+    ],
+    [
+      'foreign payee account',
+      ({ journal }) => {
+        journal.entries[1]!.account.organizationId = 'ORG-OTHER';
+      },
+    ],
+    [
+      'different commission rule',
+      ({ commission }) => {
+        commission.ruleId = 'RULE_OTHER';
+      },
+    ],
+    [
+      'substituted release',
+      ({ release }) => {
+        release.id = 'HOLD_OTHER';
+      },
+    ],
+    [
+      'missing funding legs',
+      ({ setup }) => {
+        setup.tx.ledgerEntry.findMany.mockResolvedValue([]);
+      },
+    ],
+    [
+      'missing settled transaction',
+      ({ setup }) => {
+        setup.tx.transaction.findFirst.mockResolvedValueOnce(null);
+      },
+    ],
+  ])('refuses inconsistent first-write evidence (%s) before completion', async (_, corrupt) => {
+    const fixture = freshSettlement();
+    const { setup } = fixture;
+    corrupt(fixture);
+    await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(setup.wallets.markHoldReleased).toHaveBeenCalledTimes(1);
+    expect(setup.repository.transition).toHaveBeenCalledTimes(1);
+    expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+    expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(setup.release).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a different transaction under lock before posting', async () => {
