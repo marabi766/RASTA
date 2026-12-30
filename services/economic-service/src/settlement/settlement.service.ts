@@ -30,7 +30,7 @@ import {
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { visibleHistoryDimensions } from '../config/province-profile';
 import { transactionHistoryScope } from '../shared/history';
-import { readReturnReversal } from './return-reversal';
+import { readReturnReversal, type PostingReader, type ReversalPosting } from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
@@ -358,24 +358,32 @@ export class SettlementService {
     return { commission, counterpartyOrganizationId, settledAt };
   }
 
-  private async verifySettlementJournal(
+  private verifySettlementJournal(
     settlement: SettlementRow,
     invalid: () => RastaError,
   ): Promise<void> {
     // The caller can be a delegate. Read only the authorised payer's original journal,
     // including the payee and platform legs that a single tenant cannot see alone.
-    await runUnscoped('verify the authorised settlement across its counterparties', async () => {
-      const posting = await this.prisma.client.journal.findFirst({
-        where: settlementJournalWhere(settlement),
-        select: settlementJournalSelect,
-      });
-      const journal = this.requireSettlementJournal(settlement, posting, invalid);
-      const holds = await this.prisma.client.walletHold.findMany({
-        where: settlementHoldWhere(settlement),
-        select: settlementHoldSelect,
-      });
-      await this.verifySettlementPostings([{ row: settlement, journal, holds }], invalid);
+    return runUnscoped('verify the authorised settlement across its counterparties', () =>
+      this.verifyOriginalPosting(this.prisma.client, settlement, invalid),
+    );
+  }
+
+  private async verifyOriginalPosting(
+    db: PostingReader,
+    settlement: SettlementRow,
+    invalid: () => RastaError,
+  ): Promise<void> {
+    const posting = await db.journal.findFirst({
+      where: settlementJournalWhere(settlement),
+      select: settlementJournalSelect,
     });
+    const journal = this.requireSettlementJournal(settlement, posting, invalid);
+    const holds = await db.walletHold.findMany({
+      where: settlementHoldWhere(settlement),
+      select: settlementHoldSelect,
+    });
+    await this.verifySettlementPostings(db, [{ row: settlement, journal, holds }], invalid);
   }
 
   private requireSettlementJournal(
@@ -400,6 +408,7 @@ export class SettlementService {
   /** A release proves where escrow went. Its own placement must also prove
    * where the full amount came from, even after a later settlement reversal. */
   private async verifySettlementPostings(
+    db: PostingReader,
     postings: Iterable<SettlementPosting>,
     invalid: () => RastaError,
   ): Promise<void> {
@@ -415,7 +424,7 @@ export class SettlementService {
 
     // Load only the payer's legs for the exact placements on this page. Count
     // all legs on each journal so the payer filter cannot mask an extra leg.
-    const entries = await this.prisma.client.ledgerEntry.findMany({
+    const entries = await db.ledgerEntry.findMany({
       where: {
         OR: Array.from(funding, ([journalId, { row }]) => ({
           journalId,
@@ -475,8 +484,7 @@ export class SettlementService {
     holds: readonly SettlementHold[],
     invalid: () => RastaError,
   ): SettlementHold | undefined {
-    const { organizationId, payeeOrganizationId } = settlement;
-    const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
+    const { organizationId, grossAmountMinor, currency } = settlement;
     // A direct debit requires no resolution. A conflicting or second resolution
     // invalidates the posting even when another hold matches the exact terms.
     const resolutions = holds.filter((hold) => hold.resolvedJournalId === journal.id);
@@ -498,32 +506,99 @@ export class SettlementService {
     )
       throw invalid();
 
-    const { entries } = journal;
+    this.verifyPostingLegs(
+      settlement,
+      journal.entries,
+      { type: 'SETTLEMENT', debit: release ? 'ESCROW' : 'WALLET' },
+      invalid,
+    );
+    return release;
+  }
+
+  private verifyPostingLegs(
+    settlement: SettlementRow,
+    entries: readonly PostingLeg[],
+    posting:
+      | { type: 'SETTLEMENT'; debit: 'WALLET' | 'ESCROW' }
+      | ({ type: 'SETTLEMENT_REVERSAL' } & ReversalPosting),
+    invalid: () => RastaError,
+  ): void {
+    const { organizationId, payeeOrganizationId, currency } = settlement;
+    const reversal = posting.type === 'SETTLEMENT_REVERSAL';
+    const grossAmountMinor = reversal ? posting.grossMinor : settlement.grossAmountMinor;
+    const netAmountMinor = reversal ? posting.netMinor : settlement.netAmountMinor;
+    const commissionAmountMinor = reversal
+      ? posting.commissionMinor
+      : settlement.commissionAmountMinor;
+    const counterpartyDirection = reversal ? 'DEBIT' : 'CREDIT';
+    // Escrow has already been released. A return always restores the payer's wallet.
     const expectedCount = 1 + Number(netAmountMinor > 0n) + Number(commissionAmountMinor > 0n);
     if (
       entries?.length !== expectedCount ||
       !hasLeg(
         entries,
         currency,
-        'DEBIT',
-        release ? 'ESCROW' : 'WALLET',
+        reversal ? 'CREDIT' : 'DEBIT',
+        reversal ? 'WALLET' : posting.debit,
         organizationId,
         grossAmountMinor,
       ) ||
       (netAmountMinor > 0n &&
-        !hasLeg(entries, currency, 'CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
+        !hasLeg(
+          entries,
+          currency,
+          counterpartyDirection,
+          'WALLET',
+          payeeOrganizationId,
+          netAmountMinor,
+        )) ||
       (commissionAmountMinor > 0n &&
         !hasLeg(
           entries,
           currency,
-          'CREDIT',
+          counterpartyDirection,
           'COMMISSION_REVENUE',
           this.ledger.ownerOf('COMMISSION_REVENUE', organizationId),
           commissionAmountMinor,
         ))
     )
       throw invalid();
-    return release;
+  }
+
+  private async verifyReturnPostings(
+    tx: PostingReader,
+    settlement: SettlementRow,
+    reversal: ReversalPosting,
+    invalid: () => RastaError,
+  ): Promise<void> {
+    // Returns are payer-only. Keep the tenant guard on for every read in this snapshot.
+    await this.verifyOriginalPosting(tx, settlement, invalid);
+    const { organizationId, transactionId } = settlement;
+    const journal = await tx.journal.findFirst({
+      where: {
+        id: reversal.journalId,
+        organizationId,
+        transactionId,
+        journalType: 'SETTLEMENT_REVERSAL',
+      },
+      select: { ...settlementJournalSelect, reversedBy: { select: { id: true } } },
+    });
+    if (
+      !journal ||
+      journal.id !== reversal.journalId ||
+      journal.organizationId !== organizationId ||
+      journal.transactionId !== transactionId ||
+      journal.journalType !== 'SETTLEMENT_REVERSAL' ||
+      journal.reversesId !== null ||
+      journal.reversedBy !== null
+    )
+      throw invalid();
+    this.verifyPostingLegs(
+      settlement,
+      journal.entries,
+      { type: 'SETTLEMENT_REVERSAL', ...reversal },
+      invalid,
+    );
   }
 
   returnReversal(
@@ -538,6 +613,7 @@ export class SettlementService {
       organizationId,
       settlementId,
       returnRequestId,
+      this.verifyReturnPostings.bind(this),
     );
   }
 
@@ -1184,7 +1260,7 @@ export class SettlementService {
       if (!posting || hold.organizationId !== posting.row.organizationId) throw invalid();
       posting.holds.push(hold);
     }
-    await this.verifySettlementPostings(postings.values(), invalid);
+    await this.verifySettlementPostings(this.prisma.client, postings.values(), invalid);
   }
 
   /**
