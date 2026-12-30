@@ -173,6 +173,38 @@ test('a planner calling the review guard must supply the same exact evidence', a
   assert.equal(verify.mock.callCount(), 1);
   writeFileSync(review, report + '\n');
   assert.ok('error' in (await createReviewedPreviousProfile(plan, env, verify)));
+  assert.equal(verify.mock.callCount(), 1);
+});
+
+test('a tampered reference with the exact plan digest cannot trigger profile creation', async (t) => {
+  const { plan, env, review, report } = await fixture(t);
+  const verify = t.mock.fn(createPreviousProfile);
+  const lines = report.split('\n');
+  const referenceLine = 6;
+  const reference = lines[referenceLine];
+  assert.match(reference, /^[a-f0-9]{64}$/);
+  lines[referenceLine] = (reference[0] === '0' ? '1' : '0') + reference.slice(1);
+  const tampered = lines.join('\n');
+  assert.ok(tampered.includes(sha(plan)));
+  assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(report));
+  writeFileSync(review, tampered);
+  refused(plan, env);
+  assert.ok('error' in (await createReviewedPreviousProfile(plan, env, verify)));
+  assert.equal(verify.mock.callCount(), 0);
+});
+
+test('a review changed while verifying the backups still withholds the profile', async (t) => {
+  const { plan, env, review, report } = await fixture(t);
+  let verified = false;
+  const result = await createReviewedPreviousProfile(plan, env, async (raw, settings) => {
+    const previousProfile = await createPreviousProfile(raw, settings);
+    verified = 'profile' in previousProfile;
+    writeFileSync(review, report + '\n');
+    return previousProfile;
+  });
+  assert.ok(verified);
+  assert.ok('error' in result && result.error.startsWith('Previous profile withheld.'));
+  refused(plan, env);
 });
 
 test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
@@ -212,10 +244,17 @@ test('a changed destination still needs a new review after its manifest is regen
   destination.record();
   assert.deepEqual(await createPreviousProfile(plan, env), { profile: JSON.stringify(previous) });
   refused(plan, env);
+  const verify = t.mock.fn(createPreviousProfile);
+  assert.ok('error' in (await createReviewedPreviousProfile(plan, env, verify)));
+  assert.equal(verify.mock.callCount(), 0);
   writeFileSync(review, companion(plan, destination));
   assert.deepEqual(await createReviewedPreviousProfile(plan, env), {
     profile: JSON.stringify(previous),
   });
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env, verify), {
+    profile: JSON.stringify(previous),
+  });
+  assert.equal(verify.mock.callCount(), 1);
   const result = run(plan, env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, JSON.stringify(previous) + '\n');
@@ -343,6 +382,7 @@ test('partial, malformed or indirect reviews and non-exact plan bytes fail close
   for (const value of ['', report.slice(0, -1), report + '\nprivate-synthetic', 'x'.repeat(4097)]) {
     writeFileSync(review, value);
     assert.ok('error' in (await createReviewedPreviousProfile(plan, env)));
+    refused(plan, env);
   }
   writeFileSync(review, report);
   linkSync(review, join(root, 'hardlink'));
