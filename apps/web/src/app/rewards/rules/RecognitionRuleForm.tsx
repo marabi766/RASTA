@@ -1,7 +1,15 @@
 'use client';
 
 import { Label } from '@radix-ui/react-label';
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  useEffect,
+  useRef,
+  useState,
+  useTransition,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
@@ -288,8 +296,13 @@ const messages = {
 };
 
 export function RecognitionRuleForm(props: Props): ReactElement {
-  // Keep the version the administrator saw, even when the route refreshes during a retry.
-  const [{ csrf, submission }] = useState(props);
+  const router = useRouter();
+  const [refreshing, startRefresh] = useTransition();
+  // The page keys the editor by session, organization and actor. Keep edits only in
+  // these mounted controls and pin the original submission until recovery is explicit.
+  const [{ csrf, submission }, setBase] = useState(props);
+  const [conflictVersion, setConflictVersion] = useState<number | null>(null);
+  const [lostScope, setLostScope] = useState(false);
   const [outcome, setOutcome] = useState<RecognitionOutcome | 'UNRESOLVED' | null>(null);
   const [refusal, setRefusal] = useState<SessionRefusal | null>(null);
   const [pending, setPending] = useState(false);
@@ -301,28 +314,69 @@ export function RecognitionRuleForm(props: Props): ReactElement {
   );
   const basisControl = useRef<HTMLSelectElement>(null);
   const editing = useRef(false);
+  const version = submission.expectedCurrentVersion;
+  const currentVersion = props.submission.expectedCurrentVersion;
+  const versionChanged = currentVersion !== version;
+  const scopeChanged = lostScope || props.csrf !== csrf;
+  const denied =
+    scopeChanged ||
+    outcome === 'REFUSED' ||
+    (refusal !== null && refusal !== 'SESSION_UNAVAILABLE');
+  // An unresolved retry may also have been refused. Drop its private values
+  // without implying that the original write failed.
+  const hideDraft = denied || outcome === 'UNRESOLVED';
+  const retry = outcome === 'UNCONFIRMED';
+  const editable =
+    outcome === null || outcome === 'INVALID' || outcome === 'UNAVAILABLE' || outcome === 'STALE';
+  const stale =
+    !denied && editable && (outcome === 'STALE' || versionChanged || conflictVersion !== null);
+  const closed = denied || stale || (!editable && !retry);
+  const canResume =
+    stale &&
+    !pending &&
+    !refreshing &&
+    Number.isSafeInteger(currentVersion) &&
+    currentVersion > version &&
+    currentVersion >= (conflictVersion ?? version) &&
+    props.submission.id.length > 0 &&
+    props.submission.id !== submission.id &&
+    props.submission.replay.length > 0 &&
+    props.submission.replay !== submission.replay;
+
   useEffect(() => {
     if (!review && editing.current) {
       editing.current = false;
       basisControl.current?.focus();
     }
-  }, [review]);
-  const version = submission.expectedCurrentVersion;
-  const versionChanged = props.submission.expectedCurrentVersion !== version;
+  }, [review, version]);
   function discardPreview(): void {
     // Edits can happen while an earlier request is still in flight.
     previewRequest.current++;
     setPreview(null);
   }
   useEffect(() => {
-    if (versionChanged) discardPreview();
-  }, [versionChanged]);
-  const retry = outcome === 'UNCONFIRMED';
-  const stale = versionChanged && !retry && outcome !== 'UNRESOLVED';
-  const closed =
-    stale ||
-    (refusal !== null && refusal !== 'SESSION_UNAVAILABLE') ||
-    (outcome !== null && !retry && outcome !== 'INVALID' && outcome !== 'UNAVAILABLE');
+    // Out-of-order refreshes cannot revive an earlier confirmation.
+    if (versionChanged) setConflictVersion((seen) => Math.max(seen ?? version, currentVersion));
+    if (scopeChanged) setLostScope(true);
+  }, [currentVersion, version, versionChanged, scopeChanged]);
+  useEffect(() => {
+    if (stale || hideDraft) {
+      discardPreview();
+      // An in-flight write may still require an exact, signed retry.
+      if (!pending) setReview(null);
+    }
+  }, [stale, hideDraft, pending]);
+
+  function resumeDraft(): void {
+    if (!canResume || sending.current) return;
+    discardPreview();
+    editing.current = true;
+    setReview(null);
+    setOutcome(null);
+    setRefusal(null);
+    setConflictVersion(null);
+    setBase(props);
+  }
 
   async function previewDraft(form: HTMLFormElement | null): Promise<void> {
     if (sending.current || closed || review || preview === 'LOADING' || !form?.reportValidity())
@@ -408,14 +462,19 @@ export function RecognitionRuleForm(props: Props): ReactElement {
         نسخهٔ جدید وجود نخواهند داشت.
       </p>
       <fieldset
+        key={hideDraft ? 'closed' : 'editor'}
         disabled={pending || review !== null || closed}
         className="space-y-4"
         onChange={discardPreview}
       >
-        <input type="hidden" name={CSRF_FIELD} value={csrf} />
-        <input type="hidden" name={SUBMISSION_FIELD} value={submission.id} />
-        <input type="hidden" name={REPLAY_FIELD} value={submission.replay} />
-        <input type="hidden" name="expectedCurrentVersion" value={version} />
+        {!hideDraft && (
+          <>
+            <input type="hidden" name={CSRF_FIELD} value={csrf} />
+            <input type="hidden" name={SUBMISSION_FIELD} value={submission.id} />
+            <input type="hidden" name={REPLAY_FIELD} value={submission.replay} />
+            <input type="hidden" name="expectedCurrentVersion" value={version} />
+          </>
+        )}
         <div className="space-y-1">
           <Label id="recognition-basis-label" htmlFor="recognition-basis">
             مبنای ارزیابی
@@ -466,7 +525,11 @@ export function RecognitionRuleForm(props: Props): ReactElement {
         </div>
       )}
       {review && !closed && <Review review={review.details} version={version} />}
-      {pending ? (
+      {scopeChanged ? (
+        <p role="alert">
+          {versionChanged && messages.STALE} {messages.REFUSED}
+        </p>
+      ) : pending ? (
         <p role="status">{review ? 'در حال ارسال درخواست…' : 'در حال بررسی نسخهٔ جاری…'}</p>
       ) : outcome === 'CREATED' ? (
         <p role="status">ثبت نسخهٔ {toPersianDigits(String(version + 1))} تأیید شد.</p>
@@ -479,7 +542,33 @@ export function RecognitionRuleForm(props: Props): ReactElement {
           </p>
         )
       )}
-      {closed ? (
+      {stale ? (
+        !pending && (
+          <div className="space-y-3">
+            <p>
+              پیش‌نویس شما در همین صفحه نگه داشته شده است. پیش از ثبت، تغییرات و حذف‌ها را با نسخهٔ
+              جاری دوباره بازبینی کنید.
+            </p>
+            {canResume ? (
+              <>
+                <p role="status">نسخهٔ جاری {toPersianDigits(String(currentVersion))} است.</p>
+                <Button type="button" tone="secondary" onClick={resumeDraft}>
+                  ادامهٔ ویرایش پیش‌نویس
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                tone="secondary"
+                disabled={refreshing}
+                onClick={() => startRefresh(() => router.refresh())}
+              >
+                {refreshing ? 'در حال دریافت نسخهٔ جاری…' : 'دریافت نسخهٔ جاری'}
+              </Button>
+            )}
+          </div>
+        )
+      ) : closed ? (
         <Button type="button" tone="secondary" onClick={() => window.location.reload()}>
           بازخوانی نسخه‌ها
         </Button>
