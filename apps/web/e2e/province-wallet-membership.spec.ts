@@ -118,7 +118,7 @@ function walletGateway() {
     ['/v1/wallets/' + wallet.id + '/holds', empty],
     ['/v1/wallets/provider', { provider: 'mock', simulated: true }],
     ['/v1/payment-intents', { ...empty, items: [payment] }],
-    [paymentPath, payment],
+    [paymentPath, { ...payment, creditJournal: 'POSTED' }],
     ['/v1/transactions', { ...empty, items: [credit] }],
     [creditPath, credit],
   ]);

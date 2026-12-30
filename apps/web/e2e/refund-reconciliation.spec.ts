@@ -783,6 +783,21 @@ test('a refunded detail without journal proof reports the refund but cannot conf
   expectOnlyRequeue(portal);
 });
 
+test('a captured intent without a verified journal cannot prove a wallet credit', async ({
+  page,
+  portal,
+}) => {
+  await portal.signIn('admin');
+  portal.pinPayment('unknownWithoutCredit');
+  await page.goto(portal.origin + '/wallet');
+  const mark = portal.paymentReads.length;
+  await page.getByRole('link', { name: `مشاهدهٔ پرداخت ${payment}`, exact: true }).click();
+  await expect(page.getByText('ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.')).toBeVisible();
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath]);
+  assertNoCreditEvidence(await page.content());
+  expect(portal.writes).toEqual([]);
+});
+
 for (const access of ['denied', 'foreign'] as const) {
   test(`a ${access} transaction cannot substantiate the original wallet credit`, async ({
     page,
