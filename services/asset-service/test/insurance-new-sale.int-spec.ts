@@ -356,6 +356,77 @@ describe('durable fixture issuance', () => {
     return { seed, live, quotes, accepted, reviewed, alternative, ownershipBinding };
   }
 
+  it('persists only the still-authorized selection after one adapter switches to comparison only', async () => {
+    const { seed, quotes, accepted, reviewed, alternative, ownershipBinding } =
+      await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, where, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    const mixed = {
+      sampleA: {
+        adapterId: sampleA.adapterId,
+        quote: sampleA.quote,
+        capability: 'COMPARISON_ONLY' as const,
+      },
+      sampleB,
+    };
+    const live = saleServices(first, undefined, mixed).service;
+    const key = randomUUID();
+    const current = await asActor(actor, () =>
+      live.compareQuotes(assetId, undefined, undefined, true),
+    );
+    expect(current.offers).toEqual({ sampleA: alternative.offer, sampleB: reviewed.offer });
+    expect(current.saleBindings).toEqual({
+      sampleA: 'COMPARISON_ONLY',
+      sampleB: reviewed.adapterBinding,
+    });
+    await expect(
+      asActor(actor, () => live.simulateNewSale(assetId, key, alternative)),
+    ).rejects.toMatchObject({
+      status: 422,
+    });
+    await expect(asActor(actor, () => first.client.idempotencyKey.count({ where }))).resolves.toBe(
+      0,
+    );
+    expect(accepted).not.toHaveBeenCalled();
+
+    const result = await asActor(actor, () => live.simulateNewSale(assetId, key, reviewed));
+    expect(accepted).toHaveBeenCalledTimes(1);
+    const [{ reference }] = accepted.mock.calls[0]!;
+    expect(result).toEqual({ status: 'SIMULATED', reference: 'SIM-' + reference });
+
+    jest.setSystemTime(new Date(reviewed.window.validFrom));
+    const replica = saleServices(restarted, undefined, mixed).service;
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, randomUUID(), reviewed)),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed)),
+    ).resolves.toEqual(result);
+    await expect(asActor(actor, () => replica.recoverNewSale(assetId))).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: 'SIM-' + reference,
+      selection: reviewed,
+      ownershipBinding,
+    });
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(accepted).toHaveBeenCalledTimes(1);
+    const attempts = await asActor(actor, () =>
+      restarted.client.idempotencyKey.findMany({ where }),
+    );
+    expect(attempts).toMatchObject([
+      { key: hashRequest({ ...where, key }), state: 'COMPLETED', responseBody: result },
+    ]);
+    expectNotDisclosed(attempts, [
+      key,
+      reviewed.offer.premiumMinor,
+      reviewed.offer.deductibleMinor,
+      reviewed.adapterBinding,
+    ]);
+    await expectNoPolicyEffects();
+  });
+
   it('replays only the authorized local sale when the unselected quote fails during repricing', async () => {
     const { seed, live, quotes, accepted, reviewed, ownershipBinding } =
       await reviewLocalSale('ACKNOWLEDGE');

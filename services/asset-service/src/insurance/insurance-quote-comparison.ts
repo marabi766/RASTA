@@ -20,17 +20,57 @@ export interface NewSaleProvider {
 }
 
 type Sample = keyof InsuranceComparison['offers'];
+export const COMPARISON_ONLY = 'COMPARISON_ONLY';
+export const SIMULATION = 'SIMULATION';
 // Stable across restarts. A replacement must have its own server-configured ID.
-type SaleAdapter = NewSaleProvider & { readonly adapterId: string };
+type SaleAdapter = { readonly adapterId: string } & (
+  | (NewSaleProvider & { readonly capability?: typeof SIMULATION })
+  | { readonly capability: typeof COMPARISON_ONLY; simulate?: never; lookup?: never }
+);
 export type SaleAdapters = Readonly<Record<Sample, SaleAdapter>>;
 export type LocalQuoteAdapter = InsuranceProvider &
-  (SaleAdapter | { adapterId?: never; simulate?: never; lookup?: never });
+  (SaleAdapter | { adapterId?: never; capability?: never; simulate?: never; lookup?: never });
+
+// Only an entirely unconfigured pair may use the legacy fixture.
+export function simulationProvider(
+  adapters: SaleAdapters | undefined,
+  sample: Sample,
+): (NewSaleProvider & { readonly adapterId: string }) | undefined {
+  if (adapters === undefined) return undefined;
+  const provider = adapters[sample];
+  if (
+    !provider ||
+    provider.capability === COMPARISON_ONLY ||
+    typeof provider.simulate !== 'function' ||
+    typeof provider.lookup !== 'function'
+  ) {
+    throw RastaError.businessRule('Insurance offer changed or unavailable');
+  }
+  return provider;
+}
+
+export function saleCapabilities(
+  adapters?: SaleAdapters,
+): Record<Sample, typeof SIMULATION | typeof COMPARISON_ONLY> | undefined {
+  if (
+    adapters?.sampleA.capability !== COMPARISON_ONLY &&
+    adapters?.sampleB.capability !== COMPARISON_ONLY
+  ) {
+    return undefined;
+  }
+  return {
+    sampleA: adapters.sampleA.capability ?? SIMULATION,
+    sampleB: adapters.sampleB.capability ?? SIMULATION,
+  };
+}
 
 export function saleAdapterBinding(
   ownershipBinding: string,
   sample: Sample,
   adapter: SaleAdapter | undefined,
 ): string {
+  // This marker is never a valid selection binding.
+  if (adapter?.capability === COMPARISON_ONLY) return COMPARISON_ONLY;
   // The local fixture has no adapter ID. Keep its binding distinct from every configured ID.
   return createHash('sha256')
     .update(
@@ -138,13 +178,23 @@ function bindLocalQuoteAdapter(adapter: LocalQuoteAdapter): LocalQuoteAdapter {
   if (typeof quote !== 'function') {
     throw RastaError.validation([], 'Invalid local quote adapter');
   }
-  if (!('adapterId' in adapter || 'simulate' in adapter || 'lookup' in adapter)) {
+  if (!(
+    'adapterId' in adapter ||
+    'simulate' in adapter ||
+    'lookup' in adapter ||
+    'capability' in adapter
+  )) {
     return { quote: quote.bind(adapter) };
   }
-  const { adapterId, simulate, lookup } = adapter;
+  const { adapterId, simulate, lookup, capability } = adapter;
+  if (typeof adapterId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(adapterId)) {
+    throw RastaError.validation([], 'Invalid local sale adapter');
+  }
+  if (capability === COMPARISON_ONLY && !('simulate' in adapter || 'lookup' in adapter)) {
+    return Object.freeze({ quote: quote.bind(adapter), adapterId, capability });
+  }
   if (
-    typeof adapterId !== 'string' ||
-    !/^[a-zA-Z0-9_-]{1,64}$/.test(adapterId) ||
+    ('capability' in adapter && capability !== SIMULATION) ||
     typeof simulate !== 'function' ||
     typeof lookup !== 'function'
   ) {

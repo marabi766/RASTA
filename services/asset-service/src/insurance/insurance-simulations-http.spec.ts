@@ -1103,6 +1103,37 @@ describe('POST insurance-simulations', () => {
 
       const pair = () => ({ sampleA: offline('sampleA'), sampleB: offline('sampleB') });
 
+      it('keeps a comparison-only renewal visible and recovers only the selected simulator', async () => {
+        const { sampleA, sampleB } = pair();
+        const quotes = {
+          sampleA: {
+            adapterId: sampleA.adapterId,
+            quote: sampleA.quote,
+            capability: 'COMPARISON_ONLY' as const,
+          },
+          sampleB,
+        };
+        await restart(service(enabled, undefined, { quotes }));
+        const disabled = await review('sampleA');
+        await submit().send(disabled).expect(422);
+        await submit()
+          .send({ ...disabled, operation: 'RENEWAL_STATUS' })
+          .expect(422);
+        expect(attempts.createMany).not.toHaveBeenCalled();
+
+        const active = await review('sampleB');
+        await submit().send(active).expect(200, { status: 'UNVERIFIED' });
+        const { body } = await submit()
+          .send({ ...active, operation: 'RENEWAL_STATUS' })
+          .expect(200);
+        expect(body).toMatchObject({ status: 'SIMULATED', reference: `SIM-${sampleB.reference}` });
+        expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+        expect(sampleB.lookup).toHaveBeenCalledTimes(1);
+        expect(simulate).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(writePolicy).not.toHaveBeenCalled();
+      });
+
       it.each(['timed out', 'interrupted'])(
         'authenticates custom terms after renewal dispatch was %s',
         async (completion) => {
@@ -1957,6 +1988,68 @@ describe('POST insurance-simulations', () => {
         ],
       );
     }
+
+    it.each(['sampleA', 'sampleB'] as const)(
+      'compares identical prices but only simulates the authorized %s',
+      async (active) => {
+        const disabled = active === 'sampleA' ? 'sampleB' : 'sampleA';
+        const selected = { ...offline('local-simulator'), capability: 'SIMULATION' as const };
+        const comparison = {
+          adapterId: 'local-pricing',
+          quote: jest.fn(async () => ({ window, offer: first })),
+          capability: 'COMPARISON_ONLY' as const,
+        };
+        const quotes =
+          active === 'sampleA'
+            ? { sampleA: selected, sampleB: comparison }
+            : { sampleA: comparison, sampleB: selected };
+        await restart(service(enabled, undefined, { quotes }));
+        const review = await compareForSale();
+        expect(review.offers).toEqual({ sampleA: first, sampleB: first });
+        expect(review.saleCapabilities).toEqual({
+          [disabled]: 'COMPARISON_ONLY',
+          [active]: 'SIMULATION',
+        });
+        expect(review.bindings[disabled]).toBe('COMPARISON_ONLY');
+        expect(review.bindings[active]).toHaveLength(43);
+        const body = reviewedBody(review, active);
+        const forged = { ...body, selection: { ...body.selection, sample: disabled } };
+        await caller().send(forged).expect(422);
+        await caller()
+          .send({ ...forged, operation: 'NEW_SALE_STATUS' })
+          .expect(422);
+        await caller()
+          .send({ ...forged, selection: { ...forged.selection, adapterBinding: undefined } })
+          .expect(422);
+        await caller().send(reviewedBody(review, disabled)).expect(400);
+        await caller().set('test-role', 'DRIVER').send(body).expect(403);
+        await caller().set('test-org', 'org-b').send(body).expect(404);
+        expect(attempts.createMany).not.toHaveBeenCalled();
+        expect(selected.simulate).not.toHaveBeenCalled();
+
+        const response = await caller().send(body).expect(200);
+        expect(response.body).toMatchObject({ status: 'SIMULATED' });
+        await caller().send(body).expect(200, response.body);
+        expectSaleAudit('SIMULATED');
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+        expect(selected.simulate).toHaveBeenCalledTimes(1);
+        expect(simulate).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(writePolicy).not.toHaveBeenCalled();
+        expect(publish).not.toHaveBeenCalled();
+        expectNotDisclosed(
+          [response.body, audit.mock.calls],
+          [
+            first.premiumMinor,
+            first.deductibleMinor,
+            token,
+            review.bindings[active],
+            selected.adapterId,
+            comparison.adapterId,
+          ],
+        );
+      },
+    );
 
     it('withholds a same-ID replacement during pricing until a fresh authorized sale review', async () => {
       const { body, selected, sibling } = await reviewSale('sampleB', false);

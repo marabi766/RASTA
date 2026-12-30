@@ -7,6 +7,7 @@ import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { InsuranceService } from './insurance.service';
+import { COMPARISON_ONLY, simulationProvider } from './insurance-quote-comparison';
 import {
   NewSaleAttemptStore,
   recoveryTag,
@@ -91,6 +92,9 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
             : undefined;
           if (protectedOffer && !offer) return [];
           return (['sampleA', 'sampleB'] as const)
+            .filter(
+              (sample) => this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
+            )
             .map((sample): BoundReview => ({
               assetId,
               renewalPolicyId,
@@ -142,14 +146,15 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     operation: Operation,
   ): Promise<PreparedSimulation> {
     const { assetId, renewalPolicyId, selection } = review;
-    const provider = this.insurance.renewalAdapters?.[selection.sample];
+    const adapters = this.insurance.renewalAdapters;
+    const pinned = adapters?.[selection.sample];
     const ownership =
       'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration;
     const boundLookup = operation === 'lookup' && typeof ownership === 'string';
     // The signed review binds adapter IDs across requests. Within this request,
     // a replacement using the same ID cannot authorize the old adapter's reply.
     const checkAdapter = (): void => {
-      if (this.insurance.renewalAdapters?.[selection.sample] !== provider) {
+      if (this.insurance.renewalAdapters?.[selection.sample] !== pinned) {
         throw RastaError.notFound('Asset', assetId);
       }
     };
@@ -171,18 +176,22 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     // Pin it at the first authorized read for this attempt and all later retries.
     const receiptPurpose = boundLookup ? 'RECEIPT' : 'RECONCILE';
     const ownershipBinding = await checkPolicy(ownership, receiptPurpose);
+    const provider = simulationProvider(adapters, selection.sample);
     const requestHash = renewalHash(scope, userId, {
       ...review,
       ownershipBinding,
       ...('ownershipGeneration' in review && provider && { adapterId: provider.adapterId }),
     });
     const validateTerms = async (): Promise<void> => {
-      const current = await this.insurance.compareQuotes(
+      const { saleCapabilities, ...current } = await this.insurance.compareQuotes(
         assetId,
         renewalPolicyId,
         ownershipBinding,
       );
       checkAdapter();
+      if (saleCapabilities?.[selection.sample] === COMPARISON_ONLY) {
+        throw RastaError.businessRule('Insurance offer changed or unavailable');
+      }
       this.assertFresh(current, selection);
     };
     // Only explicit bound status can outlive policy eligibility. On a retry the

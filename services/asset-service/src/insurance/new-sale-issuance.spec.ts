@@ -313,6 +313,36 @@ describe('isolated new-sale simulation', () => {
     jest.useRealTimers();
   });
 
+  it('refuses malformed binding pairs before sale, lookup or recovery can fall back', async () => {
+    const { insurance, issue, status, recover, input, store, adapters, simulate, lookup } =
+      await pairedSale();
+    const access = await runWithContext(actor, () =>
+      insurance.newSaleStatusAccess(command.assetId),
+    );
+    const { saleBindings } = access;
+    const current = jest.spyOn(insurance, 'newSaleStatusAccess');
+    const claim = jest.spyOn(store, 'claim');
+    const policy = jest.spyOn(insurance, 'recordPolicy');
+    for (const invalid of [
+      { ...saleBindings, sampleB: 'bad' },
+      { ...saleBindings, sampleB: 'COMPARISON_ONLY' },
+      { ...saleBindings, sampleB: saleBindings.sampleA },
+      { ...saleBindings, extra: saleBindings.sampleB },
+      { sampleA: saleBindings.sampleA },
+    ]) {
+      current.mockResolvedValue({ ...access, saleBindings: invalid as typeof saleBindings });
+      await expect(issue(input)).rejects.toMatchObject({ status: 422 });
+      await expect(status(input)).rejects.toMatchObject({ status: 422 });
+      await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    }
+    expect(claim).not.toHaveBeenCalled();
+    for (const provider of [adapters.sampleA, adapters.sampleB, { simulate, lookup }]) {
+      expect(provider.simulate).not.toHaveBeenCalled();
+      expect(provider.lookup).not.toHaveBeenCalled();
+    }
+    expect(policy).not.toHaveBeenCalled();
+  });
+
   it('pins each sale adapter while pricing and permits a fresh review after replacement', async () => {
     const started = gate();
     const pending = gate();
