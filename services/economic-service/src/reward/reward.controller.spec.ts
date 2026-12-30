@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { rmSync } from 'node:fs';
 import { VersioningType } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test } from '@nestjs/testing';
 import { EnvValidationError, loadProvinceProfile } from '@rasta/config';
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
@@ -5163,6 +5164,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/rules'),
       await admin.get(root + '/participation-rules'),
       await admin.get(root + '/recognition-rules'),
+      await admin.post(root + '/recognition-rules/preview').send(recognition),
       await admin.post(root + '/rules').send(rule),
       await admin.post(root + '/participation-rules').send({
         expectedCurrentVersion: 0,
@@ -5304,6 +5306,304 @@ describe('reward module selection', () => {
       levels: [{ rank: 1, name: 'سطح نمونه', threshold: 1 }],
       badges: [badge],
     } as const;
+
+    describe('recognition rule preview', () => {
+      const path = root + '/recognition-rules/preview';
+      const author = { organizationId: tenantA, userId: 'USR_admin' };
+      const participationBasis = 'PARTICIPATION_SCORE';
+      const draft = { ...recognition, expectedCurrentVersion: ladder.version };
+      const preview = (actor = 'admin') => harness.api(actor).post(path);
+
+      beforeEach(async () => {
+        harness = await start(profile('rewards'));
+      });
+
+      afterEach(() => {
+        const { tx, enqueue, run, replay } = harness;
+        for (const write of [
+          tx.recognitionRule.create,
+          tx.participationRule.create,
+          tx.rewardRule.create,
+          tx.rewardRule.update,
+          tx.rewardRuleStatusHistory.create,
+          tx.reward.create,
+          tx.ledgerEntry.create,
+          tx.ledgerEntry.createMany,
+          tx.idempotencyKey.create,
+          tx.idempotencyKey.updateMany,
+          tx.idempotencyKey.deleteMany,
+          enqueue,
+          run,
+          replay,
+        ])
+          expect(write).not.toHaveBeenCalled();
+      });
+
+      it('publishes the strict versioned request and both outcomes in OpenAPI', () => {
+        const doc = SwaggerModule.createDocument(harness.app, new DocumentBuilder().build());
+        const operation = doc.paths[path]?.post;
+        expect(operation?.requestBody).toMatchObject({
+          content: {
+            'application/json': {
+              schema: {
+                additionalProperties: false,
+                required: ['expectedCurrentVersion', 'basis', 'levels', 'badges'],
+              },
+            },
+          },
+        });
+        expect(operation?.responses).toMatchObject({
+          200: {
+            content: {
+              'application/json': {
+                schema: {
+                  additionalProperties: false,
+                  required: expect.arrayContaining([
+                    'previewOnly',
+                    'currentVersion',
+                    'current',
+                    'proposed',
+                  ]),
+                },
+              },
+            },
+          },
+          409: expect.anything(),
+          503: expect.anything(),
+        });
+      });
+
+      it('compares own points with capped participation in a single scoped snapshot', async () => {
+        const { db, tx } = harness;
+        tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+        tx.rewardBalance.findUnique.mockResolvedValue({ ...author, totalPoints: points });
+        tx.participationRule.findFirst.mockResolvedValue({
+          ...scoring,
+          version: 4,
+          contributions: [{ triggerEvent, weight: 3, maxPerWindow: 2 }],
+        });
+        tx.$queryRaw
+          .mockResolvedValueOnce([{ now: asOf }])
+          .mockResolvedValueOnce([{ ...author, ...count }]);
+        const earned = { name: 'مشارکت', threshold: 6 };
+        const response = await preview()
+          .set('Idempotency-Key', key)
+          .send({
+            ...draft,
+            basis: participationBasis,
+            levels: [recognition.levels[0], earned],
+            badges: [{ ...badge, threshold: 7 }],
+          })
+          .expect(200);
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        expect(response.body).toEqual({
+          previewOnly: true,
+          ...author,
+          asOf: asOf.toISOString(),
+          currentVersion: ladder.version,
+          current: {
+            status: 'EVALUATED',
+            basis: { kind: ladder.basis, value: points, participationRuleVersion: null },
+            level: ladder.levels[0],
+            badges: [badge],
+          },
+          proposed: {
+            status: 'EVALUATED',
+            basis: { kind: participationBasis, value: 6, participationRuleVersion: 4 },
+            level: { ...earned, rank: 2 },
+            badges: [],
+          },
+        });
+        expect(db.$transaction).toHaveBeenCalledTimes(1);
+        expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+          isolationLevel: 'RepeatableRead',
+        });
+        expect(tx.rewardBalance.findUnique).toHaveBeenCalledWith({
+          where: { organizationId_userId: author },
+          select: { organizationId: true, userId: true, totalPoints: true },
+        });
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+        const [sql, ...parameters] = tx.$queryRaw.mock.calls[1];
+        expect(sql.join('?')).toMatch(/organization_id = \?\s+AND subject_user_id = \?/);
+        expect(parameters).toEqual([
+          tenantA,
+          author.userId,
+          new Date('2025-12-27T00:00:00Z'),
+          asOf,
+          [triggerEvent],
+        ]);
+      });
+
+      it('reads a shared basis once and treats a missing balance as zero', async () => {
+        const { tx } = harness;
+        tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+        const proposedBadge = { ...badge, threshold: 0 };
+        const response = await preview()
+          .send({ ...draft, badges: [proposedBadge] })
+          .expect(200);
+        const evaluated = { status: 'EVALUATED', basis: { value: 0 }, level: null };
+        expect(response.body).toMatchObject({
+          current: { ...evaluated, badges: [] },
+          proposed: { ...evaluated, badges: [proposedBadge] },
+        });
+        expect(tx.rewardBalance.findUnique).toHaveBeenCalledTimes(1);
+        expect(tx.participationRule.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('distinguishes no rule from unavailable participation even at threshold zero', async () => {
+        const response = await preview()
+          .send({
+            ...recognition,
+            basis: participationBasis,
+            levels: [{ name: 'آغاز', threshold: 0 }],
+          })
+          .expect(200);
+        expect(response.body).toMatchObject({
+          currentVersion: 0,
+          current: { status: 'NO_RULE', basis: null, level: null, badges: [] },
+          proposed: {
+            status: 'NO_BASIS',
+            basis: { kind: participationBasis, value: null, participationRuleVersion: null },
+            level: null,
+            badges: [],
+          },
+        });
+        expect(harness.tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      });
+
+      it('rejects a stale version before reading either basis', async () => {
+        const { tx } = harness;
+        tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+        const response = await preview()
+          .send({ ...recognition, basis: participationBasis })
+          .expect(409);
+        expect(response.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+        expect(tx.participationRule.findFirst).not.toHaveBeenCalled();
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+      });
+
+      it('fails closed without disclosing partial results or a storage error', async () => {
+        const { tx } = harness;
+        tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+        tx.rewardBalance.findUnique.mockResolvedValue({ ...author, totalPoints: points });
+        tx.participationRule.findFirst.mockRejectedValue(new Error(fact.sourceReference));
+        const response = await preview()
+          .send({ ...draft, basis: participationBasis })
+          .expect(503);
+        expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+        expectNotDisclosed(response.body, [
+          fact.sourceReference,
+          new RegExp(String(points)),
+          badge.name,
+        ]);
+      });
+
+      it('does not silently replace unverified current terms with a first version', async () => {
+        const { tx } = harness;
+        tx.recognitionRule.findFirst.mockResolvedValue({ ...ladder, basis: fact.sourceReference });
+        const response = await preview().send(recognition).expect(503);
+        expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+        expectNotDisclosed(response.body, [fact.sourceReference, badge.name, ladder.id]);
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      });
+
+      it.each([owner, { ...author, organizationId: tenantB }])(
+        'refuses a substituted preview for $organizationId / $userId before disclosure',
+        async (scope) => {
+          jest.spyOn(harness.app.get(RecognitionService), 'previewRule').mockResolvedValueOnce({
+            ...scope,
+            asOf,
+            currentVersion: 0,
+            current: { status: 'NO_RULE' },
+            proposed: {
+              status: 'EVALUATED',
+              basis: { basis: ladder.basis, value: points },
+              level: ladder.levels[0],
+              badges: [badge],
+            },
+          });
+          const response = await preview().send(recognition).expect(403);
+          expectNotDisclosed(response.body, [
+            new RegExp(String(points)),
+            badge.name,
+            ladder.levels[0].name,
+          ]);
+        },
+      );
+
+      it.each([owner, { ...author, organizationId: tenantB }])(
+        'refuses points and participation belonging to $organizationId / $userId',
+        async (scope) => {
+          const { tx } = harness;
+          tx.rewardBalance.findUnique.mockResolvedValue({ ...scope, totalPoints: points });
+          await preview().send(recognition).expect(403);
+          tx.participationRule.findFirst.mockResolvedValue(scoring);
+          tx.$queryRaw
+            .mockResolvedValueOnce([{ now: asOf }])
+            .mockResolvedValueOnce([{ ...scope, ...count }]);
+          await preview()
+            .send({ ...recognition, basis: participationBasis })
+            .expect(403);
+        },
+      );
+
+      it('requires an authenticated author in the selected tenant before storage', async () => {
+        await request(harness.app.getHttpServer()).post(path).send(recognition).expect(401);
+        for (const actor of ['driver', 'orgAdmin', 'unionAdmin', 'auditor', 'no-id']) {
+          await preview(actor).send(recognition).expect(403);
+        }
+        await preview().set('x-organization-id', tenantB).send(recognition).expect(403);
+        harness.revoked.add('admin');
+        await preview().send(recognition).expect(403);
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+
+      it('checks identity and role again for direct service callers', async () => {
+        const service = harness.app.get(RecognitionService);
+        const dto = createRecognitionRuleSchema.parse(recognition);
+        const context = {
+          ...author,
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          roles: ['SYSTEM_ADMIN'],
+          organizationIds: [tenantA],
+          authType: 'USER',
+          platformUserId: true,
+          startedAt: Date.now(),
+        } as const;
+        for (const [caller, code] of [
+          [{ ...context, roles: ['OPERATOR'] }, 'INSUFFICIENT_ROLE'],
+          [{ ...context, roles: ['SYSTEM_ADMIN', 'AUDITOR'] }, 'FORBIDDEN'],
+          [{ ...context, platformUserId: false }, 'FORBIDDEN'],
+          [{ ...context, authType: 'SERVICE' }, 'FORBIDDEN'],
+        ] as const) {
+          await expect(
+            runWithContext(caller, () => service.previewRule(dto)),
+          ).rejects.toMatchObject({ code });
+        }
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+
+      it('enforces authoring validation and refuses supplied scope or evidence before storage', async () => {
+        for (const override of [
+          { expectedCurrentVersion: undefined },
+          { expectedCurrentVersion: -1 },
+          { levels: [] },
+          { levels: [...recognition.levels, ...recognition.levels] },
+          { userId: owner.userId },
+          { organizationId: tenantB },
+          { points },
+          { score: points },
+          { asOf },
+        ])
+          await preview()
+            .send({ ...recognition, ...override })
+            .expect(400);
+        await preview().query(owner).send(recognition).expect(400);
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+    });
 
     async function denied(path: 'participation' | 'recognition'): Promise<void> {
       const response = await harness

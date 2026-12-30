@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertRolesAdmitted, getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
+import { assertNotAuditor, RULE_ADMIN_ROLES } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { assertOwnRewardRows, RewardService } from './reward.service';
 import { LedgerService } from '../ledger/ledger.service';
@@ -13,12 +14,41 @@ import { databaseNow } from '../shared/database-clock';
 import {
   parseRecognitionTerms,
   recognise,
+  recogniseTerms,
   type Recognition,
   type RecognitionBasisValue,
+  type RecognitionOutcome,
   type RecognitionRuleView,
 } from './recognition';
 import type { CreateRecognitionRuleDto } from './dto';
 import { lockReadCommitted } from '../prisma/read-committed-lock';
+
+export interface RecognitionPreview {
+  organizationId: string;
+  userId: string;
+  asOf: Date;
+  currentVersion: number;
+  current: RecognitionOutcome | { status: 'NO_RULE' };
+  proposed: RecognitionOutcome;
+}
+
+/** Rank the submitted levels identically for a preview and a new version. */
+function proposedTerms(dto: CreateRecognitionRuleDto) {
+  return {
+    basis: dto.basis,
+    levels: dto.levels.map((level, index) => ({
+      rank: index + 1,
+      name: level.name,
+      threshold: level.threshold,
+    })),
+    badges: dto.badges.map((badge) => ({
+      code: badge.code,
+      name: badge.name,
+      threshold: badge.threshold,
+    })),
+    label: dto.label ?? null,
+  };
+}
 
 /**
  * Levels and badges: their versions and what the caller holds (COM-012
@@ -79,6 +109,48 @@ export class RecognitionService {
     return { organizationId, userId, recognition };
   }
 
+  /** Compare the author's own standing in one snapshot. Submission still checks the version under lock. */
+  async previewRule(dto: CreateRecognitionRuleDto): Promise<RecognitionPreview> {
+    assertNotAuditor();
+    const { organizationId, userId } = this.rewards.standingReader();
+    const caller = getContext();
+    if (caller.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
+    assertRolesAdmitted(caller.roles, { required: RULE_ADMIN_ROLES });
+
+    try {
+      return await this.prisma.client.$transaction(
+        async (client): Promise<RecognitionPreview> => {
+          const tx = client as ExtendedPrismaClient;
+          const asOf = await databaseNow(tx);
+          const rule = await this.ruleInForce(tx);
+          const currentVersion = rule?.version ?? 0;
+          assertReplacing(currentVersion, dto.expectedCurrentVersion);
+
+          const proposed = proposedTerms(dto);
+          const currentBasis = rule
+            ? await this.basisValue(tx, rule, organizationId, userId, asOf)
+            : null;
+          const proposedBasis =
+            currentBasis?.basis === proposed.basis
+              ? currentBasis
+              : await this.basisValue(tx, proposed, organizationId, userId, asOf);
+          return {
+            organizationId,
+            userId,
+            asOf,
+            currentVersion,
+            current: rule ? recogniseTerms(rule, currentBasis) : { status: 'NO_RULE' },
+            proposed: recogniseTerms(proposed, proposedBasis),
+          };
+        },
+        { isolationLevel: 'RepeatableRead' },
+      );
+    } catch (error) {
+      if (error instanceof RastaError) throw error;
+      throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    }
+  }
+
   /**
    * A new version, in force from now, recorded with who created it
    * (`RECOGNITION_RULE_CHANGED`) and answered for its `Idempotency-Key`
@@ -104,18 +176,7 @@ export class RecognitionService {
         data: {
           id: `RCR_${ulid()}`,
           version: (previous?.version ?? 0) + 1,
-          basis: dto.basis,
-          levels: dto.levels.map((level, index) => ({
-            rank: index + 1,
-            name: level.name,
-            threshold: level.threshold,
-          })) as Prisma.InputJsonValue,
-          badges: dto.badges.map((badge) => ({
-            code: badge.code,
-            name: badge.name,
-            threshold: badge.threshold,
-          })) as Prisma.InputJsonValue,
-          label: dto.label ?? null,
+          ...proposedTerms(dto),
           createdBy: actor,
         },
       });
@@ -155,7 +216,7 @@ export class RecognitionService {
   /** The caller's value on the basis the version names, never on another. */
   private async basisValue(
     tx: ExtendedPrismaClient,
-    rule: RecognitionRuleView,
+    rule: Pick<RecognitionRuleView, 'basis'>,
     organizationId: string,
     userId: string,
     asOf: Date,
