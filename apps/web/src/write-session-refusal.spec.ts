@@ -25,6 +25,7 @@ import {
   directFormArgs,
   expectedSessionRefusal,
   ORDER_REWARD_READ,
+  PROVINCE_DESTINATION,
   PROVINCE_PLAN,
   REQUEUE_STATUS,
 } from './test/direct-form-actions';
@@ -106,6 +107,7 @@ const CASES = EXPORTS.filter(
 /** Reads with their own missing-session response must not disclose a private result. */
 const NO_SESSION_READS = new Map<string, unknown>([
   [PROVINCE_PLAN, false],
+  [PROVINCE_DESTINATION, null],
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
     actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),

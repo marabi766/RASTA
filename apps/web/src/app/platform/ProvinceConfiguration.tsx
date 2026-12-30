@@ -9,7 +9,7 @@ import type { ReactElement } from 'react';
 import type { PortalItem } from '@/app/nav';
 import { provinceProfile } from '@/server/province';
 import { StatusBadge } from '@/ui';
-import { checkProvincePlan } from './actions';
+import { checkProvincePlan, openProvinceDestination } from './actions';
 import { groups, plannerScope } from './planner-scope';
 import { ProvinceBackup } from './ProvinceBackup';
 import { ProvincePlanner, type ModuleOption, type NavigationFunction } from './ProvincePlanner';
@@ -47,16 +47,19 @@ export function ProvinceConfiguration({
   operatorScope,
   csrfToken,
   navigation = [],
+  visibleNavigation = [],
 }: {
   operatorScope?: string;
   csrfToken?: string;
   navigation?: readonly PortalItem[];
+  visibleNavigation?: readonly PortalItem[];
 } = {}): ReactElement {
   const profile = provinceProfile();
   const { enabled, dependencies, source, companions, scoped, plannerKey } = plannerScope(
     profile,
     operatorScope,
     navigation,
+    visibleNavigation,
   );
   const options: ModuleOption[] = dependencies.map(({ id, services }) => ({
     id,
@@ -65,11 +68,22 @@ export function ProvinceConfiguration({
     requires: PROVINCE_MODULE_REGISTRY[id],
     services: [...services].map((service) => ({ service, label: serviceLabels[service] })),
   }));
-  const permitted: NavigationFunction[] = scoped.map(({ label, providers, service }) => ({
-    label,
-    providers,
-    ...(service && { service: serviceLabels[service] }),
-  }));
+  const permitted: NavigationFunction[] = scoped.map(
+    ({ label, providers, service, entryKey, liveHref }) => ({
+      label,
+      providers,
+      ...(service && { service: serviceLabels[service] }),
+      ...(liveHref &&
+        operatorScope &&
+        csrfToken && {
+          openAction: openProvinceDestination.bind(null, {
+            reviewKey: plannerKey,
+            csrfToken,
+            entryKey,
+          }),
+        }),
+    }),
+  );
   return (
     <ProvincePlanner
       options={options}

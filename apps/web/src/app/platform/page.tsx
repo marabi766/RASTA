@@ -1,7 +1,11 @@
 import { Activity, LifeBuoy, ShieldCheck } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
-import { PortalSidebar, prospectivePortalNavigation } from '@/app/PortalSidebar';
+import {
+  PortalSidebar,
+  prospectivePortalNavigation,
+  visiblePortalNavigation,
+} from '@/app/PortalSidebar';
 import { Presentation } from '@/app/Presentation';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { roleLabel } from '@/lib/organization-fields';
@@ -43,6 +47,7 @@ export default async function PlatformPage(): Promise<React.JSX.Element> {
           operatorScope={operatorScope}
           csrfToken={session.csrfToken}
           navigation={prospectivePortalNavigation(session)}
+          visibleNavigation={visiblePortalNavigation(session)}
         />
       )}
       <ProvinceBoard data={board} />

@@ -1,19 +1,20 @@
 import { createHash } from 'node:crypto';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
-import { prospectivePortalNavigation } from '@/app/PortalSidebar';
+import { prospectivePortalNavigation, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { organizationProfile } from '@/test/tenant-identity';
 
-import { checkProvincePlan } from './actions';
+import { checkProvincePlan, openProvinceDestination } from './actions';
 import PlatformPage from './page';
 
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
   prospectivePortalNavigation: jest.fn(),
+  visiblePortalNavigation: jest.fn(),
 }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -40,6 +41,7 @@ const gateway = jest.mocked(callGateway);
 const current = jest.mocked(currentSession);
 const download = { name: 'دریافت فایل طرح', exact: true };
 const insurance = { name: 'بیمه', exact: true };
+const supplier = { name: 'باز کردن تأمین‌کنندگان در زبانهٔ جدید', exact: true };
 
 function session(
   organizationId = 'ORG-TEST-A',
@@ -87,6 +89,7 @@ beforeEach(() => {
   jest
     .mocked(prospectivePortalNavigation)
     .mockReturnValue([{ label: 'سفارش‌ها', href: '/orders' }]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([{ label: 'سفارش‌ها', href: '/orders' }]);
   directory();
 });
 
@@ -112,6 +115,13 @@ async function review(): Promise<HTMLAnchorElement[]> {
   return files;
 }
 
+function usePortalMenus(): void {
+  process.env.WEB_HAS_DISCOVERY_PAGES = 'true';
+  const menus = jest.requireActual<typeof import('@/app/PortalSidebar')>('@/app/PortalSidebar');
+  jest.mocked(prospectivePortalNavigation).mockImplementation(menus.prospectivePortalNavigation);
+  jest.mocked(visiblePortalNavigation).mockImplementation(menus.visiblePortalNavigation);
+}
+
 async function requestDownload(): Promise<void> {
   await act(async () => {
     fireEvent.click(screen.getByRole('button', download));
@@ -126,6 +136,114 @@ function expectReviewReads(): void {
   });
   expect(paths.sort()).toEqual(['/v1/organizations?limit=100', '/v1/users/me']);
 }
+
+it('opens a retained supplier page with a fresh check and keeps the reviewed draft intact', async () => {
+  usePortalMenus();
+  const links = await review();
+  expect(screen.getByRole('group', { name: 'گزینه‌های فعلی که در طرح می‌مانند' })).toHaveAttribute(
+    'dir',
+    'rtl',
+  );
+  const parts = screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' });
+  expect(screen.getByRole('button', { name: /باز کردن سفارش‌ها/ })).toBeEnabled();
+  // The platform role cannot use private discovery views, even in an enabled profile.
+  expect(
+    screen.queryAllByRole('button', {
+      name: /باز کردن (تجمیع نیازهای خرید|استعلام‌های خرید|دعوت‌نامه‌های استعلام قیمت)/,
+    }),
+  ).toHaveLength(0);
+  fireEvent.click(parts);
+  expect(screen.queryByRole('button', { name: /باز کردن سفارش‌ها/ })).toBeNull();
+  expect(document.body.innerHTML).not.toContain('/suppliers');
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', supplier));
+  });
+  expectReviewReads();
+  expect(links).toHaveLength(1);
+  expect(links[0]).toHaveAttribute('href', '/suppliers');
+  expect(links[0]).toHaveAttribute('target', '_blank');
+  expect(links[0]).toHaveAttribute('rel', 'noopener noreferrer');
+  expect(parts).not.toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  await requestDownload();
+  expect(decodeURIComponent(links[1]?.href ?? '')).toContain(
+    '"modules":["insurance","inventory","procurement","rfq"]',
+  );
+});
+
+it.each([
+  ['administrator role change', () => current.mockResolvedValue(session(undefined, []))],
+  [
+    'acting role restricted to auditor',
+    () =>
+      current.mockResolvedValue({
+        ...session(),
+        accessToken: actingAccessToken('ORG-TEST-A', ['AUDITOR'], {
+          sub: 'test-reader',
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      }),
+  ],
+  ['acting organization change', () => current.mockResolvedValue(session('ORG-TEST-B'))],
+  ['CSRF rotation', () => current.mockResolvedValue({ ...session(), csrfToken: 'test-new' })],
+  ['live menu revocation', () => jest.mocked(visiblePortalNavigation).mockReturnValue([])],
+  ['directory failure', () => gateway.mockRejectedValue(new Error('private-test-failure'))],
+])('refuses a retained destination after %s and keeps the draft for review', async (_, change) => {
+  usePortalMenus();
+  const links = await review();
+  change();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', supplier));
+  });
+  expect(links).toHaveLength(0);
+  expect(screen.getByRole('button', { name: 'بارگذاری دوبارهٔ صفحه' })).toBeVisible();
+  expect(screen.queryByRole('button', supplier)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(document.body.innerHTML).not.toMatch(/private-test|test-new|\/suppliers/);
+});
+
+it('shows a planned-only destination in the preview without making it available', async () => {
+  const future = { label: 'پاداش خریدهای تکمیل‌شده', href: '/rewards' };
+  jest.mocked(prospectivePortalNavigation).mockReturnValue([future]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([future]);
+  const links = await review();
+  fireEvent.click(screen.getByRole('checkbox', { name: 'پاداش‌ها' }));
+  expect(screen.getByRole('group', { name: 'اثر بر فهرست فعلی شما' })).toHaveTextContent(
+    future.label,
+  );
+  expect(screen.queryByRole('button', { name: /باز کردن پاداش/ })).toBeNull();
+  expect(links).toHaveLength(0);
+});
+
+it('uses only the freshly authorized discovery view and context', async () => {
+  const label = 'استعلام‌های خرید';
+  const buyer = { label, href: '/procurement/discovery?view=buyer&ctx=first' };
+  const other = { label, href: '/procurement/discovery?view=supplier&ctx=other' };
+  jest.mocked(prospectivePortalNavigation).mockReturnValue([buyer]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([buyer, other]);
+  const links = await review();
+  const currentHref = '/procurement/discovery?view=buyer&ctx=fresh';
+  jest.mocked(visiblePortalNavigation).mockReturnValue([{ label, href: currentHref }, other]);
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: /باز کردن استعلام‌های خرید/ }));
+  });
+  expect(links).toHaveLength(1);
+  expect(links[0]).toHaveAttribute('href', currentHref);
+  expect(document.body.innerHTML).not.toMatch(/ctx=|view=/);
+});
+
+it.each(['//suppliers', '/suppliers/unregistered', 'https://untrusted.test/suppliers'])(
+  'never offers an unregistered destination %s',
+  async (href) => {
+    const entry = { label: 'تأمین‌کنندگان', href };
+    jest.mocked(prospectivePortalNavigation).mockReturnValue([entry]);
+    jest.mocked(visiblePortalNavigation).mockReturnValue([entry]);
+    await review();
+    expect(screen.queryByRole('button', supplier)).toBeNull();
+    expect(document.body.innerHTML).not.toContain(href);
+  },
+);
 
 it('rechecks every click and preserves the exact canonical file across equivalent settings', async () => {
   const files = await review();
@@ -236,29 +354,32 @@ it.each<[string, () => void]>([
   await expectRefusedDownload(files);
 });
 
-it('discards an in-flight approval when the draft is edited, even if the change is undone', async () => {
-  const files = await review();
-  let resolve!: (session: WebSession) => void;
-  current.mockReturnValueOnce(
-    new Promise((done) => {
-      resolve = done;
-    }),
-  );
-  const button = screen.getByRole('button', download);
-  current.mockClear();
-  fireEvent.click(button);
-  expect(button).toBeDisabled();
-  fireEvent.click(button);
-  expect(current).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByRole('checkbox', insurance));
-  fireEvent.click(screen.getByRole('checkbox', insurance));
-  await act(async () => {
-    resolve(session());
-  });
-  expect(files).toHaveLength(0);
-  await requestDownload();
-  expect(files).toHaveLength(1);
-});
+it.each([download, { name: 'باز کردن سفارش‌ها در زبانهٔ جدید', exact: true }])(
+  'discards an in-flight $name approval when the draft is edited, even if the change is undone',
+  async (action) => {
+    const files = await review();
+    let resolve!: (session: WebSession) => void;
+    current.mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    const button = screen.getByRole('button', action);
+    current.mockClear();
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(current).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('checkbox', insurance));
+    fireEvent.click(screen.getByRole('checkbox', insurance));
+    await act(async () => {
+      resolve(session());
+    });
+    expect(files).toHaveLength(0);
+    await requestDownload();
+    expect(files).toHaveLength(1);
+  },
+);
 
 it('rejects forged CSRF, unknown fields and malformed review keys before directory access', async () => {
   gateway.mockClear();
@@ -270,6 +391,14 @@ it('rejects forged CSRF, unknown fields and malformed review keys before directo
     { ...input, reviewKey: 'x' },
   ]) {
     expect(await checkProvincePlan(payload)).toBe(false);
+  }
+  for (const payload of [
+    { ...input, entryKey: '//untrusted.test' },
+    { ...input, entryKey: input.reviewKey, href: '/orders' },
+    { ...input, entryKey: input.reviewKey, modules: [] },
+    { ...input, entryKey: input.reviewKey, csrfToken: 'test-other' },
+  ]) {
+    expect(await openProvinceDestination(payload)).toBeNull();
   }
   expect(gateway).not.toHaveBeenCalled();
 });
