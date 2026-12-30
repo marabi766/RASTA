@@ -1702,6 +1702,7 @@ describe('local recovery review checklist', () => {
   const reference = (text: string, targets = inventory): string =>
     hash(JSON.stringify(['rasta-recovery-review-v1', backup, targets, text]));
   const setPicker = 'انتخاب مجموعهٔ پشتیبان';
+  const repairPicker = 'جایگزینی فایل پشتیبان مبدأ';
   const download = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
   const reviewPicker = 'انتخاب چک‌لیست قبلی';
   const reviewMatch = /تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است/;
@@ -1843,6 +1844,59 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     compare();
     expect(contents()).toContain(reference(repeat));
+  });
+
+  it('keeps recovery blocked if a previously checked source sibling changes during repair', async () => {
+    const { input } = open();
+    select(await load(input), file(stopped));
+    const replacement = await screen.findByLabelText(replacementLabel);
+    const reads = files.map((item) => jest.spyOn(item, 'slice'));
+    const corrupt = new File([databases[1].toUpperCase()], files[1].name);
+    select(screen.getByLabelText(setPicker), ...files.slice(2).reverse(), corrupt, files[0]);
+    expect(await screen.findByLabelText(repairPicker)).toHaveAccessibleDescription(/ردیف ۲/);
+    expect(reads[0]).toHaveBeenCalledTimes(1);
+    expect(replacement).toBeDisabled();
+    expect(link()).toBeNull();
+
+    reads[0].mockReturnValueOnce(new Blob([databases[0].toUpperCase()]));
+    select(screen.getByLabelText(repairPicker), files[1]);
+    expect(await screen.findByLabelText(repairPicker)).toHaveAccessibleDescription(/ردیف ۱/);
+    expect(screen.getByText(/اندازهٔ فایل یکسان است، اما اثر انگشت/)).toBeVisible();
+    expect(replacement).toBeDisabled();
+    expect(link()).toBeNull();
+
+    const finish = selectPendingFile(screen.getByLabelText(repairPicker), files[0]);
+    expect(replacement).toBeDisabled();
+    expect(screen.getByLabelText(setPicker)).toBeDisabled();
+    await act(finish);
+    await waitFor(() => expect(replacement).toBeEnabled());
+    expect(reads[0]).toHaveBeenCalledTimes(3);
+    for (const read of reads.slice(1)) expect(read).toHaveBeenCalledTimes(1);
+    expect(link()).toBeNull();
+    select(replacement, file(repeat));
+    await screen.findByLabelText(expectedPin);
+    compare();
+    expect(contents()).toContain(reference(repeat));
+  });
+
+  it('discards an in-flight source repair even when the same manifest is selected again', async () => {
+    const { input } = open();
+    await load(input);
+    compare();
+    const corrupt = new File([databases[0].toUpperCase()], files[0].name);
+    select(screen.getByLabelText(setPicker), corrupt, ...files.slice(1));
+    const finish = selectPendingFile(await screen.findByLabelText(repairPicker), files[0]);
+    expect(link()).toBeNull();
+    const sibling = jest.spyOn(files[1], 'slice');
+    await load(input);
+    compare();
+    await act(finish);
+    expect(sibling).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText(repairPicker)).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    expect(link()).toBeNull();
+    await verifySet();
+    expect(contents()).toContain(reference(bound(province)));
   });
 
   it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {
@@ -1996,6 +2050,12 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     expect(await screen.findByText(/اندازهٔ فایل یکسان است، اما اثر انگشت/)).toBeVisible();
     expect(link()).toBeNull();
+    const finishRepair = selectPendingFile(screen.getByLabelText(repairPicker), files[0]);
+    expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    await act(finishRepair);
+    await screen.findByRole('link', download);
+    expect(contents()).toContain(reference(bound(province)));
   });
 
   it('requires both inventories again after replacements and clears the review on profile changes', async () => {

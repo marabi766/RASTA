@@ -36,6 +36,7 @@ const reportPicker = 'انتخاب گزارش تمرین';
 const dumpService = 'سرویس فایل پشتیبان';
 const dumpPicker = 'انتخاب فایل پشتیبان';
 const dumpSetPicker = 'انتخاب مجموعهٔ پشتیبان';
+const replaceSource = 'جایگزینی فایل پشتیبان مبدأ';
 
 function replace(label: string, ...files: unknown[]): void {
   fireEvent.change(screen.getByLabelText(label), { target: { files } });
@@ -581,6 +582,7 @@ describe('province recovery evidence', () => {
       await screen.findByText(/نام فایل تکراری است/);
       replace(dumpSetPicker, ...rest, new File([last], 'never-render.dump'));
       await screen.findByText(/نام فایل‌ها با فهرست پشتیبان هم‌خوان نیست/);
+      expect(screen.queryByLabelText(replaceSource)).toBeNull();
       replace(dumpSetPicker, ...rest, new File([bytes], last.name));
       await screen.findByText(/اندازهٔ فایل با اندازهٔ ثبت‌شده/);
       replace(dumpSetPicker, ...rest, { name: last.name, size: MAX_DUMP_BYTES + 1 });
@@ -589,6 +591,39 @@ describe('province recovery evidence', () => {
       expect(hashing).not.toHaveBeenCalled();
       expect(screen.queryByText(setVerified)).toBeNull();
       expect(container.innerHTML).not.toMatch(/never-render|rasta_/);
+    });
+
+    it('retains the source selection through invalid replacements and checks only local bytes', async () => {
+      const { select, container } = open(active);
+      select(file(inventory), file(setManifest));
+      await screen.findByLabelText(dumpSetPicker);
+      const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+      const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+      const store = jest.spyOn(Storage.prototype, 'setItem');
+      replace(dumpSetPicker, ...files.slice(1).reverse(), new File([bytes], files[0].name));
+      const picker = await screen.findByLabelText(replaceSource);
+      expect(picker).not.toHaveAttribute('multiple');
+      expect(picker).toHaveAttribute('accept', '.dump');
+      expect(picker).toHaveAccessibleDescription(/ردیف ۱/);
+      expect(await axe(container)).toHaveNoViolations();
+
+      replace(replaceSource, files[0], files[1]);
+      await screen.findByText(/فقط یک فایل پشتیبان انتخاب کنید/);
+      replace(replaceSource, new File([contents[0]], 'never-render.dump'));
+      await screen.findByText(/نام فایل با سرویس مشخص‌شده هم‌خوان نیست/);
+      expect(container.innerHTML).not.toMatch(/never-render|rasta_|[a-f0-9]{64}/);
+      replace(replaceSource, { name: files[0].name, size: MAX_DUMP_BYTES + 1 });
+      await screen.findByText(unsupported);
+      expect(read).not.toHaveBeenCalled();
+      expect(screen.queryByText(setVerified)).toBeNull();
+
+      replace(replaceSource, files[0]);
+      await screen.findByText(setVerified);
+      expect(read).toHaveBeenCalledTimes(files.length);
+      expect(screen.queryByLabelText(replaceSource)).toBeNull();
+      expect(fetchRequest).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(store).not.toHaveBeenCalled();
     });
 
     it('stops at the first unreadable dump and clears a completed check on backup replacement', async () => {
@@ -612,6 +647,12 @@ describe('province recovery evidence', () => {
       await screen.findByLabelText(dumpSetPicker);
       replace(dumpSetPicker, ...files);
       await screen.findByText(changed);
+      expect(screen.queryByText(setVerified)).toBeNull();
+      expect(screen.getByLabelText(replaceSource)).toBeEnabled();
+      replace(replaceBackup, file(setManifest));
+      expect(screen.queryByLabelText(replaceSource)).toBeNull();
+      await screen.findByLabelText(dumpSetPicker);
+      expect(screen.queryByLabelText(replaceSource)).toBeNull();
       expect(screen.queryByText(setVerified)).toBeNull();
     });
 

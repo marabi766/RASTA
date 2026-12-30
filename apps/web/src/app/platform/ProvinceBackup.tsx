@@ -29,9 +29,9 @@ import {
   type BackupTarget,
   type DestinationCheck,
   type DestinationInspection,
-  type DestinationRepair,
   type DumpCheck,
   type DumpEntry,
+  type DumpRepair,
   type DumpSetCheck,
   type InventoryPair,
 } from './province-backup';
@@ -422,6 +422,12 @@ function dumpSetMessage(status: DumpSetStatus, count: number): string {
     case 'reading':
       if (status.current === undefined) return 'در حال بررسی مشخصات فایل‌های پشتیبان…';
       return `در حال بررسی فایل ${fa.format(status.current)} از ${fa.format(count)}…`;
+    case 'repair': {
+      const { index, issue } = status.failed;
+      return `ردیف ${fa.format(index + 1)}، ${status.entries[index].label} — ${dumpMessages[issue]}`;
+    }
+    case 'unbound':
+      return 'فهرست پشتیبان تغییر کرده است. مجموعهٔ پشتیبان را دوباره انتخاب کنید.';
     case 'count-mismatch':
       return `دقیقاً ${fa.format(count)} فایل پشتیبان را با هم انتخاب کنید.`;
     case 'duplicate':
@@ -525,15 +531,19 @@ function DumpVerification({
     [],
   );
 
-  async function checkSet(files: readonly File[]): Promise<void> {
+  async function checkSet(files: readonly File[], repair?: DumpRepair): Promise<void> {
     if (reading) return;
     setSelected('');
     setStatus(null);
-    setBatch(null);
+    setBatch({ kind: 'reading' });
     const run = ++ticket.current;
     const isCurrent = (): boolean => run === ticket.current;
-    const result = await verifyDumpSet(files, entries, isCurrent, (current) =>
-      setBatch({ kind: 'reading', current }),
+    const result = await verifyDumpSet(
+      files,
+      entries,
+      isCurrent,
+      (current) => setBatch({ kind: 'reading', current }),
+      repair,
     );
     if (isCurrent()) setBatch(result);
   }
@@ -567,6 +577,15 @@ function DumpVerification({
       <p role="status" aria-atomic="true">
         {batch && dumpSetMessage(batch, entries.length)}
       </p>
+      {batch?.kind === 'repair' && (
+        <DumpPicker
+          label="جایگزینی فایل پشتیبان مبدأ"
+          count={entries.length}
+          replacementRow={batch.failed.index + 1}
+          disabled={reading}
+          onSelect={(files) => checkSet(files, batch)}
+        />
+      )}
       <p className="font-semibold">
         {target ? `بررسی دوبارهٔ پشتیبان سرویس ${target.label}` : 'تطبیق یک فایل پشتیبان با فهرست'}
       </p>
@@ -658,7 +677,7 @@ const destinationMatch =
 function destinationDumpMessage(batch: DestinationBatch | undefined, count: number): string {
   if (!batch) return 'فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند.';
   if (batch.kind === 'repair')
-    return `ردیف ${fa.format(batch.failed.index + 1)} — ${dumpMessages[batch.failed.issue]} در این بررسی ${fa.format(batch.verified.length)} فایل از ${fa.format(count)} فایل با فهرست هم‌خوان است.`;
+    return `ردیف ${fa.format(batch.failed.index + 1)} — ${dumpMessages[batch.failed.issue]} در این بررسی ${fa.format(batch.retained.length)} فایل از ${fa.format(count)} فایل با فهرست هم‌خوان است.`;
   if (batch.kind === 'unbound')
     return 'ساخت گزارش تطبیق برای این طرح ممکن نشد. مجموعهٔ پشتیبان مقصد را دوباره انتخاب کنید.';
   if (batch.kind === 'match' || batch.kind === 'linked') return destinationMatch;
@@ -743,7 +762,7 @@ function DestinationReviewView({
     if (attempt === ticket.current) setReview(result);
   }
 
-  async function checkSet(files: readonly File[], repair?: DestinationRepair): Promise<void> {
+  async function checkSet(files: readonly File[], repair?: DumpRepair): Promise<void> {
     if (review.kind !== 'listed' || batch?.kind === 'reading') return;
     const attempt = ++ticket.current;
     const isCurrent = (): boolean => attempt === ticket.current;
