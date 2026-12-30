@@ -368,12 +368,69 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       ),
     );
 
-  const authorise = (transactionId: string) =>
+  const requestAuthorisation = (transactionId: string, key = id('thd-authorise')) =>
     request(http)
       .post(`/v1/transactions/${transactionId}/authorise-settlement`)
       .set('authorization', asPayer())
-      .set('idempotency-key', id('thd-authorise'))
-      .expect(200);
+      .set('idempotency-key', key);
+
+  const authorise = (transactionId: string, key?: string) =>
+    requestAuthorisation(transactionId, key).expect(200);
+
+  const authorisationState = (transactionId: string) =>
+    asRuntime(async (client) => ({
+      transaction: await client.transaction.findUniqueOrThrow({
+        where: { id: transactionId, organizationId: payer },
+        select: {
+          status: true,
+          settlementAuthorisedAt: true,
+          settlementAuthorisedBy: true,
+          settlementAuthorisedService: true,
+          settlementAuthorisationKey: true,
+        },
+      }),
+      events: await client.outboxMessage.findMany({
+        where: { organizationId: payer, aggregateId: transactionId },
+        orderBy: { id: 'asc' },
+        select: { id: true, eventName: true, payload: true },
+      }),
+    }));
+
+  const expectRejectedAuthorisation = async (transactionId: string): Promise<void> => {
+    const key = id('thd-refused');
+    const before = await authorisationState(transactionId);
+    const balances = await money(transactionId);
+    const refused = await requestAuthorisation(transactionId, key).expect(422);
+    expect(refused.body.code).toBe('BUSINESS_RULE_VIOLATION');
+    expect(await authorisationState(transactionId)).toEqual(before);
+    expect(await money(transactionId)).toEqual(balances);
+    expect(
+      await asRuntime((client) =>
+        client.idempotencyKey.count({ where: { key, organizationId: payer } }),
+      ),
+    ).toBe(0);
+  };
+
+  // Retain settlement and reconciliation coverage for rows authorised before this guard.
+  const rejectAndSeedLegacyPending = async (transactionId: string): Promise<void> => {
+    await expectRejectedAuthorisation(transactionId);
+    await asRuntime((client) =>
+      client.transaction.update({
+        where: {
+          id: transactionId,
+          organizationId: payer,
+          status: 'HELD',
+          settlementAuthorisedAt: null,
+        },
+        data: {
+          status: 'PENDING_SETTLEMENT',
+          settlementAuthorisedAt: new Date(),
+          settlementAuthorisedBy: 'USR-THD',
+        },
+        select: { id: true },
+      }),
+    );
+  };
 
   /** Refused by the service and, behind it, by the database, with a balance that could pay it. */
   const expectPaysNothing = async (transactionId: string) => {
@@ -724,7 +781,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       expect(row!.decided_by).toBe(row!.session);
 
       // Not by the status either: authorised onward, it still debits nobody's spendable balance.
-      await authorise(transactionId);
+      await rejectAndSeedLegacyPending(transactionId);
       expect(await detail(transactionId)).toMatchObject({ status: 'PENDING_SETTLEMENT' });
       await expectPaysNothing(transactionId);
     });
@@ -764,7 +821,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         );
         const resolved = await resolveDispute(transactionId);
         expect(resolved.body).toMatchObject({ status: 'HELD', heldProven: false });
-        await authorise(transactionId);
+        await rejectAndSeedLegacyPending(transactionId);
         await expectPaysNothing(transactionId);
       },
     );
@@ -797,7 +854,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       await decide(transactionId, 'VOIDED');
       await hold(transactionId);
       expect(await provenEverywhere(transactionId)).toBe(false);
-      await authorise(transactionId);
+      await rejectAndSeedLegacyPending(transactionId);
       expect((await settle(transactionId)).status).toBe(409);
       await expect(releaseAsRuntime(transactionId)).rejects.toThrow(RELEASE_REFUSED);
       expect((await money(transactionId)).settlements).toBe(0);
@@ -849,16 +906,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
     });
 
     it.each([
-      [
-        'authorised since',
-        (transactionId: string) =>
-          request(http)
-            .post(`/v1/transactions/${transactionId}/authorise-settlement`)
-            .set('authorization', asPayer())
-            .set('idempotency-key', id('thd-moved-auth'))
-            .expect(200),
-        'PENDING_SETTLEMENT',
-      ],
+      ['authorised since', rejectAndSeedLegacyPending, 'PENDING_SETTLEMENT'],
       ['disputed since', (transactionId: string) => raiseDispute(transactionId), 'DISPUTED'],
     ])(
       'moving a row found HELD does not get CONFIRMED round its missing hold: %s',
@@ -1269,6 +1317,52 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         ),
       );
 
+    it('authorises a matching funded payer hold once, including a retry with the same key', async () => {
+      const transactionId = await escrowed();
+      const before = await authorisationState(transactionId);
+      const balances = await money(transactionId);
+      const key = id('thd-match-authorise');
+      const first = await authorise(transactionId, key);
+      expect(first.body).toMatchObject({ id: transactionId, status: 'PENDING_SETTLEMENT' });
+      const after = await authorisationState(transactionId);
+      expect(after.transaction).toMatchObject({
+        status: 'PENDING_SETTLEMENT',
+        settlementAuthorisedAt: expect.any(Date),
+        settlementAuthorisedBy: expect.any(String),
+        settlementAuthorisedService: null,
+        settlementAuthorisationKey: null,
+      });
+      expect(
+        after.events.filter((event) => !before.events.some((previous) => previous.id === event.id)),
+      ).toMatchObject([
+        {
+          eventName: ECONOMIC_EVENTS.TRANSACTION_STATUS_CHANGED,
+          payload: {
+            payload: {
+              action: 'AUTHORISE_SETTLEMENT',
+              fromStatus: 'HELD',
+              toStatus: 'PENDING_SETTLEMENT',
+              changedBy: after.transaction.settlementAuthorisedBy,
+              changedAt: after.transaction.settlementAuthorisedAt!.toISOString(),
+            },
+          },
+        },
+      ]);
+      expect((await authorise(transactionId, key)).body).toEqual(first.body);
+      await requestAuthorisation(transactionId).expect(409);
+      expect(await authorisationState(transactionId)).toEqual(after);
+      expect(await money(transactionId)).toEqual({ ...balances, status: 'PENDING_SETTLEMENT' });
+    });
+
+    it('refuses an orphan and a balanced hold short of the obligation without any effects', async () => {
+      const transactionId = await bare('HELD');
+      await expectRejectedAuthorisation(transactionId);
+      await fundedHold(transactionId, AMOUNT - 1n);
+      const [hold] = await holdIdsOf(transactionId);
+      expect(await scalar('wallet_hold_funded($1)', hold!.id)).toBe(true);
+      await expectRejectedAuthorisation(transactionId);
+    });
+
     it('control: the journal a row below changes one thing of is what funds a hold, and pays', async () => {
       const transactionId = await bare('HELD');
       await handHold(transactionId, AMOUNT, 'IRR', await journalFor(transactionId));
@@ -1334,7 +1428,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
             );
           }
 
-          await authorise(transactionId);
+          await rejectAndSeedLegacyPending(transactionId);
           if (listing !== 'on no list') await decide(transactionId, 'VOIDED');
           const before = await money(transactionId);
           expect(before.status).toBe('PENDING_SETTLEMENT');
@@ -1536,7 +1630,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       // Fail-first (FU-164): this paid from the spendable balance.
       it('HELD on no list with no hold, authorised: refused at settlement, by service and database', async () => {
         const transactionId = await bare('HELD');
-        await authorise(transactionId);
+        await rejectAndSeedLegacyPending(transactionId);
         expect((await detail(transactionId)).status).toBe('PENDING_SETTLEMENT');
         expect(await scalar('transaction_settlement_authorised($1, true)', transactionId)).toBe(
           true,
@@ -1558,7 +1652,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         ).rejects.toThrow(/where its settlement authority stands/);
         const resolved = await resolveDispute(transactionId);
         expect(resolved.body).toMatchObject({ status: 'HELD', heldProven: false });
-        await authorise(transactionId);
+        await rejectAndSeedLegacyPending(transactionId);
         await expectPaysNothing(transactionId);
       });
 

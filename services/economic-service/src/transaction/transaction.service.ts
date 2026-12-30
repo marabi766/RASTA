@@ -3,10 +3,15 @@ import { ulid } from 'ulid';
 import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import { assertTransactionRefundHold, WalletService } from '../wallet/wallet.service';
-import { WalletRepository } from '../wallet/wallet.repository';
+import {
+  assertTransactionRefundHold,
+  HOLD_NOT_FUNDED,
+  WalletService,
+} from '../wallet/wallet.service';
+import { WalletRepository, type LockedWallet } from '../wallet/wallet.repository';
 import {
   TransactionRepository,
+  type LockedTransaction,
   type SourceObligation,
   type TransactionFilter,
   type TransactionRow,
@@ -45,7 +50,13 @@ import {
 } from '../transaction/order-provider';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import { databaseNow } from '../shared/database-clock';
-import type { BusinessLine, Prisma, TransactionStatus, TransactionType } from '../generated/prisma';
+import type {
+  BusinessLine,
+  Prisma,
+  TransactionStatus,
+  TransactionType,
+  WalletHold,
+} from '../generated/prisma';
 import {
   BUSINESS_LINE_REQUIRED_MESSAGE,
   mayRecordSource,
@@ -643,44 +654,7 @@ export class TransactionService {
 
         const target = nextStatus(transactionId, transaction.status, 'REFUND');
 
-        const wallet = await this.walletRepository.findByOrganizationUnscoped(
-          tx,
-          transaction.organizationId,
-          transaction.currency,
-        );
-        if (!wallet) throw RastaError.notFound('Wallet', transaction.organizationId);
-
-        const [locked] = await this.walletRepository.lock(
-          tx,
-          [wallet.id],
-          transaction.organizationId,
-        );
-        if (
-          !locked ||
-          locked.id !== wallet.id ||
-          locked.organizationId !== transaction.organizationId ||
-          locked.currency !== transaction.currency
-        ) {
-          throw RastaError.internal('The locked wallet does not match the refund transaction');
-        }
-
-        const hold = await this.walletRepository.findActiveHold(tx, {
-          walletId: wallet.id,
-          organizationId: transaction.organizationId,
-          reference: transactionId,
-          referenceType: 'TRANSACTION',
-        });
-        // The payer's own hold exists and is not on this wallet: REFUNDED would
-        // strand its escrow, so nothing moves until a person has looked.
-        if (transaction.fundsHeld && !hold) {
-          throw RastaError.businessRule('The held funds are not on this transaction’s wallet', {
-            transactionId,
-            walletId: wallet.id,
-          });
-        }
-        if (hold) {
-          assertTransactionRefundHold(hold, locked, transaction.id, transaction.grossAmountMinor);
-        }
+        const { locked, hold } = await this.lockPayerHold(tx, transaction);
 
         // The wallet lock was the last lock this refund takes: ask the
         // hierarchy again, so a union administrator's authority is the one
@@ -757,6 +731,48 @@ export class TransactionService {
     );
   }
 
+  /** Both commands lock the transaction first, then its payer's wallet (ADR-031). */
+  private async lockPayerHold(
+    tx: ExtendedPrismaClient,
+    transaction: LockedTransaction,
+  ): Promise<{ locked: LockedWallet; hold: WalletHold | null }> {
+    const transactionId = transaction.id;
+    const wallet = await this.walletRepository.findByOrganizationUnscoped(
+      tx,
+      transaction.organizationId,
+      transaction.currency,
+    );
+    if (!wallet) throw RastaError.notFound('Wallet', transaction.organizationId);
+
+    const [locked] = await this.walletRepository.lock(tx, [wallet.id], transaction.organizationId);
+    if (
+      !locked ||
+      locked.id !== wallet.id ||
+      locked.organizationId !== transaction.organizationId ||
+      locked.currency !== transaction.currency
+    ) {
+      throw RastaError.internal('The locked wallet does not match the transaction');
+    }
+
+    const hold = await this.walletRepository.findActiveHold(tx, {
+      walletId: wallet.id,
+      organizationId: transaction.organizationId,
+      reference: transactionId,
+      referenceType: 'TRANSACTION',
+    });
+    // A hold on another wallet cannot back this transaction.
+    if (transaction.fundsHeld && !hold) {
+      throw RastaError.businessRule('The held funds are not on this transaction’s wallet', {
+        transactionId,
+        walletId: wallet.id,
+      });
+    }
+    if (hold) {
+      assertTransactionRefundHold(hold, locked, transaction.id, transaction.grossAmountMinor);
+    }
+    return { locked, hold };
+  }
+
   /**
    * One guarded state change, with no money movement.
    *
@@ -791,13 +807,11 @@ export class TransactionService {
   ): Promise<TransactionDetail> {
     const { detail, authority } = await this.prisma.transaction(async (tx) => {
       const transaction = await this.repository.lockForUpdate(tx, transactionId);
-      if (!transaction) throw RastaError.notFound('Transaction', transactionId);
-      // Judged here, under the row lock and in the transaction that commits the
-      // move, so the authority and the state it moves are read together; the
-      // hierarchy question, when there is one, is asked here too (Q-136). No
-      // lock is taken after the row's, so this answer is already the last
-      // thing read before the write — nothing to ask again (docs/23 D-054).
-      const authority = await this.authorizeAct(transaction, event);
+      if (!transaction || transaction.id !== transactionId) {
+        throw RastaError.notFound('Transaction', transactionId);
+      }
+      // Check visibility and authority on the locked row before reading the payer's wallet.
+      let authority = await this.authorizeAct(transaction, event);
 
       // A resolution goes where the transaction's recorded authority stands,
       // read with the lock above — never further (D-083, `resolvedStatus`).
@@ -814,6 +828,21 @@ export class TransactionService {
           target,
           'The transaction no longer holds the dispute this decision is about',
         );
+      }
+      // A never-held CREATED obligation needs no wallet. A missing hold must
+      // not downgrade a HELD or previously escrowed transaction to that path.
+      if (
+        event === 'AUTHORISE_SETTLEMENT' &&
+        (transaction.status === 'HELD' || transaction.fundsHeld || transaction.settlementBarred)
+      ) {
+        if (!transaction.fundsHeld)
+          throw RastaError.businessRule(HOLD_NOT_FUNDED, { transactionId });
+        const { hold } = await this.lockPayerHold(tx, transaction);
+        if (!hold?.placedJournalId || !(await this.walletRepository.isHoldFunded(tx, hold.id))) {
+          throw RastaError.businessRule(HOLD_NOT_FUNDED, { transactionId });
+        }
+        // The wallet lock can wait. Refresh delegated authority after it (docs/23 D-054).
+        authority = await reconfirmFinancialAuthority(authority, this.hierarchy);
       }
       const at = await databaseNow(tx);
       const moved = await this.repository.transition(
