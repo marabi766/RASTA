@@ -53,8 +53,10 @@ const serviceLabels: Record<ProvinceService, string> = {
 // It detects an outdated or mismatched plan, never authorizes a change.
 
 export function ProvinceConfiguration({
+  operatorScope,
   navigation = [],
 }: {
+  operatorScope?: string;
   navigation?: readonly PortalItem[];
 } = {}): ReactElement {
   const profile = provinceProfile();
@@ -88,11 +90,11 @@ export function ProvinceConfiguration({
       ...(gate.service && { service: serviceLabels[gate.service] }),
     });
   }
-  // Discard drafts and file reviews when effective access changes. Menu order and
-  // contextual URLs are irrelevant, and exported plans keep the canonical source.
+  // Remount the whole planner, including file reviews, on operator or access changes.
+  // Keep the scope out of the client props and the canonical export fingerprint.
   const permitted = scoped.map((item) => JSON.stringify(item)).sort();
   const plannerKey = createHash('sha256')
-    .update(JSON.stringify([source, [...companions].sort(), permitted]))
+    .update(JSON.stringify([operatorScope, source, [...companions].sort(), permitted]))
     .digest('hex');
   return (
     <ProvincePlanner
