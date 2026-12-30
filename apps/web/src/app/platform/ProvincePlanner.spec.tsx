@@ -3226,26 +3226,43 @@ function expectProjectedVisibility(profile: string, insurance: boolean): void {
   });
 }
 
-it.each([
+// Provision each CLI case in its own hook. Spawning the three manifest
+// processes must not consume the time budget for interactions and readback.
+function provisionPlannerBackup(env: { RASTA_PROVINCE_PROFILE: string }) {
+  let root: string | undefined;
+  let current: { services: string[]; databaseSettings: unknown };
+  let source: Record<string, string>;
+  beforeAll(async () => {
+    await expectLocalOnly(async () => {
+      current = JSON.parse(runPlannerCli([bundlePlan], Buffer.alloc(0), env));
+      root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
+      source = { ...env, ...syntheticBackup(root, current.services, env) };
+    });
+  });
+  afterAll(() => {
+    if (root) rmSync(root, { recursive: true, force: true });
+  });
+  return () => ({ env, current, source });
+}
+
+describe.each([
   { insurance: true, warning: 'ماژول‌های مقصد که فعال نیستند' },
   { insurance: false, warning: 'ماژول‌های فعال خارج از طرح' },
 ])(
   'projects the planner download through the CLI with insurance=$insurance',
-  async ({ insurance, warning }) => {
+  ({ insurance, warning }) => {
     const insured: ProvinceModule[] = ['insurance', ...targetModules];
     const modules = insurance ? targetModules : insured;
-    const { rerender, container } = boot(modules);
-    const env = { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }) };
-    const current: { services: string[]; databaseSettings: unknown } = JSON.parse(
-      runPlannerCli([bundlePlan], Buffer.alloc(0), env),
-    );
-    const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
-    try {
+    const prepared = provisionPlannerBackup({
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+    });
+    it('confirms only the projected profile and refuses a foreign source', async () => {
+      const { current, source } = prepared();
+      const { rerender, container } = boot(modules);
       await expectLocalOnly(async () => {
         toggle('بیمه');
         expect(getPlan()).not.toHaveAttribute('href');
         const input = Buffer.from(download(), 'utf8');
-        const source = { ...env, ...syntheticBackup(root, current.services, env) };
         const forward = { ...source, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };
         const foreign = { provinceId: 'other-test-province', modules };
         runPlannerCli(
@@ -3294,32 +3311,29 @@ it.each([
         expect(container.innerHTML).not.toContain(provinceId);
         expect(container.innerHTML).not.toContain(JSON.parse(proof).targetDigest);
       });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    });
   },
 );
 
 // Portal and gateway restart tests consume these same CLI outputs independently.
-it.each([
+describe.each([
   { target: 'withoutRfq', disable: ['rfq'], retireCandidates: [] },
   { target: 'withoutParts', disable: ['parts'], retireCandidates: ['marketplace'] },
   { target: 'partsOnly', disable: ['procurement', 'rfq'], retireCandidates: ['procurement'] },
 ] as const)(
   'exports $target and confirms removal only after a selective restart',
-  async ({ target, disable, retireCandidates }) => {
+  ({ target, disable, retireCandidates }) => {
     const labels = {
       parts: 'سفارش مستقیم قطعات',
       procurement: 'تجمیع تقاضاها',
       rfq: 'استعلام محرمانهٔ قیمت',
     };
-    const { rerender, container } = boot(targetModules);
-    const env = { RASTA_PROVINCE_PROFILE: JSON.stringify(activation.source) };
-    const current: { services: string[] } = JSON.parse(
-      runPlannerCli([bundlePlan], Buffer.alloc(0), env),
-    );
-    const root = mkdtempSync(join(webRoot, '.synthetic-planner-'));
-    try {
+    const prepared = provisionPlannerBackup({
+      RASTA_PROVINCE_PROFILE: JSON.stringify(activation.source),
+    });
+    it('checks the affected services and the restarted selection', async () => {
+      const { env, source } = prepared();
+      const { rerender, container } = boot(targetModules);
       await expectLocalOnly(async () => {
         // Remove dependent RFQ before grouped demands.
         for (const module of [...disable].reverse()) toggle(labels[module]);
@@ -3333,7 +3347,6 @@ it.each([
           rollbackBackup: 'unchecked',
           target: { modules: activation[target].modules },
         });
-        const source = { ...env, ...syntheticBackup(root, current.services, env) };
         const profile = runPlannerCli([changePlan], input, {
           ...source,
           RASTA_PROVINCE_CHANGE_OUTPUT: 'forward',
@@ -3374,9 +3387,7 @@ it.each([
         expect(container.innerHTML).not.toContain(provinceId);
         expect(container.innerHTML).not.toContain(JSON.parse(proof).targetDigest);
       });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    });
   },
 );
 
