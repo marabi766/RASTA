@@ -602,6 +602,11 @@ function verifiedPurchases(
           FROM settlement_reversal r
           LEFT JOIN journal j ON j.id = r.journal_id AND j.organization_id = ${organizationId}
            AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT_REVERSAL'
+           -- Keep a voided case in the aggregate so bool_and rejects the entire purchase.
+           AND NOT EXISTS (
+             SELECT 1 FROM journal reversal
+              WHERE reversal.organization_id = ${organizationId} AND reversal.reverses_id = j.id
+           )
          WHERE r.organization_id = ${organizationId}
            AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
         HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
