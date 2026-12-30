@@ -12,6 +12,7 @@ import {
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
+  PROCUREMENT_QUOTATION_EVENTS,
   PROCUREMENT_RFQ_EVENTS,
   purchaseOrderApprovalActionPayloadSchema,
   quotationSubmittedPayloadSchema,
@@ -952,6 +953,23 @@ const supplierReceipt = {
   excludedRoles: ['AUDITOR'],
 } as const;
 
+const rfqSupplierReceipt = {
+  ...supplierReceipt,
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.procurement,
+  subjectProducer: 'procurement-service',
+  schemaInput: 'envelope',
+  sourceIdentity: ({ rfqId }: { rfqId: string }) => ({
+    aggregateType: RFQ_AGGREGATE,
+    aggregateId: rfqId,
+    streamKey: rfqId,
+    requireSequence: true,
+  }),
+  contextAllowlist: [],
+  recipientRoles: ['SUPPLIER'],
+  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'],
+} as const;
+
 // Validate the full event before projecting only the fields needed for routing.
 const rfqInvitationEnvelope = z
   .object({
@@ -985,29 +1003,90 @@ const rfqInvitationEnvelope = z
 
 /** ADR-070 § 3. Only invited suppliers may learn that an RFQ was issued. */
 export const RFQ_ISSUED_RULE: NotificationRule<z.infer<typeof rfqInvitationEnvelope>> = {
-  ...supplierReceipt,
+  ...rfqSupplierReceipt,
   ruleKey: 'rfq.invited',
   eventName: PROCUREMENT_RFQ_EVENTS.RFQ_ISSUED,
-  eventVersion: 1,
-  topic: SOURCE_TOPICS.procurement,
-  subjectProducer: 'procurement-service',
-  schemaInput: 'envelope',
   payloadSchema: rfqInvitationEnvelope,
   organizationId: ({ organizationId }) => organizationId,
   recipientOrganizationIds: ({ invitedSupplierOrganizationIds }) => invitedSupplierOrganizationIds,
-  sourceIdentity: ({ rfqId }) => ({ aggregateId: rfqId, streamKey: rfqId, requireSequence: true }),
   subjectType: RFQ_AGGREGATE,
   subjectId: ({ rfqId }) => rfqId,
   dedupeBucket: ({ rfqVersion }) => String(rfqVersion),
-  contextAllowlist: [],
-  recipientRoles: ['SUPPLIER'],
-  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'],
   template: {
     key: 'rfq.invited.in-app',
     version: TEMPLATE_CATALOGUE_VERSION,
     requiredVariables: [],
     title: 'دعوت به استعلام قیمت محرمانه',
     body: 'سازمان شما برای ارائهٔ پیشنهاد قیمت دعوت شده است. جزئیات و مهلت ارسال را در «دعوت‌های تأمین‌کننده» ببینید.',
+    actionPath: '/procurement/discovery?view=supplier',
+  },
+};
+
+function privateMemberSubject(
+  organizationId: string,
+  sourcePartitionKey: string,
+  userId: string,
+): string {
+  return createHash('sha256')
+    .update([organizationId, sourcePartitionKey, userId].join('|'))
+    .digest('hex');
+}
+
+// ADR-070 §§ 4, 9. The buyer owns the stream. Only the submitting supplier
+// member may read the acknowledgement. Discard all receipt evidence at intake.
+const quotationSubmittedEnvelope = z
+  .object({
+    tenantId: organizationIdSchema,
+    actor: z.object({ type: z.literal('USER'), id: userIdSchema }),
+    anonymous: z.never().optional(),
+    occurredAt: z.string().check(isoDateTime()),
+    payload: quotationSubmittedPayloadSchema,
+  })
+  .refine(({ actor, payload }) => actor.id === payload.submittedBy, { path: ['actor'] })
+  .refine(({ payload }) => payload.organizationId !== payload.supplierOrganizationId, {
+    path: ['payload', 'supplierOrganizationId'],
+  })
+  .refine(({ occurredAt, payload }) => Date.parse(occurredAt) === Date.parse(payload.receivedAt), {
+    path: ['payload', 'receivedAt'],
+  })
+  .transform(({ payload: { organizationId, supplierOrganizationId, rfqId, submittedBy } }) => ({
+    organizationId,
+    supplierOrganizationId,
+    rfqId,
+    submittedBy,
+  }))
+  .pipe(
+    z.object({
+      organizationId: organizationIdSchema,
+      supplierOrganizationId: organizationIdSchema,
+      rfqId: quotationSubmittedPayloadSchema.shape.rfqId,
+      submittedBy: userIdSchema,
+    }),
+  );
+
+export const QUOTATION_SUBMITTED_RULE: NotificationRule<
+  z.infer<typeof quotationSubmittedEnvelope>
+> = {
+  ...rfqSupplierReceipt,
+  ruleKey: 'quotation.submitted',
+  eventName: PROCUREMENT_QUOTATION_EVENTS.QUOTATION_SUBMITTED,
+  payloadSchema: quotationSubmittedEnvelope,
+  organizationId: ({ organizationId }) => organizationId,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  subjectType: 'Quotation',
+  subjectId: ({ supplierOrganizationId, rfqId, submittedBy }) =>
+    privateMemberSubject(supplierOrganizationId, rfqId, submittedBy),
+  matchesRecipient: ({ organizationId, sourcePartitionKey, subjectId }, userId, roles) =>
+    roles.includes('SUPPLIER') &&
+    !rfqSupplierReceipt.excludedRoles.some((role) => roles.includes(role)) &&
+    privateMemberSubject(organizationId, sourcePartitionKey, userId) === subjectId,
+  dedupeBucket: () => 'submitted',
+  template: {
+    key: 'quotation.submitted.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'پیشنهاد قیمت شما دریافت شد',
+    body: 'برای بررسی رسید پیشنهاد محرمانهٔ خود، به بخش «دعوت‌های تأمین‌کننده» بروید.',
     actionPath: '/procurement/discovery?view=supplier',
   },
 };
@@ -2218,9 +2297,7 @@ function rewardSubject(
   userId: string,
 ): string {
   if (organizationId === null) throw new Error('A reward receipt requires a tenant');
-  return createHash('sha256')
-    .update([organizationId, sourcePartitionKey, userId].join('|'))
-    .digest('hex');
+  return privateMemberSubject(organizationId, sourcePartitionKey, userId);
 }
 
 const privateReward = {
@@ -3129,6 +3206,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
   [RFQ_ISSUED_RULE.eventName, RFQ_ISSUED_RULE as NotificationRule],
+  [QUOTATION_SUBMITTED_RULE.eventName, QUOTATION_SUBMITTED_RULE as NotificationRule],
   [PURCHASE_ORDER_ISSUED_RULE.eventName, PURCHASE_ORDER_ISSUED_RULE as NotificationRule],
   [STOCK_RESERVATION_EXPIRED_RULE.eventName, STOCK_RESERVATION_EXPIRED_RULE as NotificationRule],
 ]);
