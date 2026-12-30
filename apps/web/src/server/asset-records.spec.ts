@@ -18,19 +18,23 @@ import {
   fetchInsuranceQuotes,
   freshInsuranceComparisonHref,
   insuranceComparisonTarget,
+  parseClaimForm,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
   policyHistoryAnchor,
+  recordClaimFormValues,
   recordInspection,
   recordInspectionFormValues,
   recordInsurancePolicy,
   recoverInsuranceNewSale,
   recoverInsuranceRenewal,
   recordPolicyFormValues,
+  sealClaimBaseline,
   validityWindowOf,
   type InsurancePolicySummary,
 } from './asset-records';
 import { signPayload } from './signed-payload';
+import { mintSubmissionId } from './submission';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
 import { localDateFromIso } from './drivers';
@@ -38,6 +42,8 @@ import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/as
 import { readSource } from '@/test/service-source';
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { submitClaimRecord } from '@/app/assets/[id]/record-actions';
+import { IDLE_RECORD_FORM } from '@/app/assets/[id]/record-form-state';
 import {
   MAX_VERIFICATION_SELECTIONS,
   NEW_SALE_STATUS_FIELD,
@@ -4857,6 +4863,179 @@ describe('reading', () => {
       if (read?.kind !== 'OK') throw new Error('expected policy history');
       return read.data;
     }
+
+    describe('claim filing document selection', () => {
+      const root = `http://gateway.test:3000/v1/assets/${ASSET}`;
+      const claims = root + '/insurance-claims';
+      const asset = { id: ASSET, organizationId: manager.organizationId, status: 'ACTIVE' };
+      const report = {
+        id: 'ADR-REPORT',
+        documentId: 'DOC-REPORT',
+        kind: 'OTHER',
+        title: 'گزارش حادثه',
+        issuedAt: null,
+        expiresAt: null,
+      };
+      const photo = { ...report, id: 'ADR-PHOTO', documentId: 'DOC-PHOTO', title: 'تصویر خسارت' };
+      const dossier = { asset, documents: [report, photo] };
+      const incident = {
+        description: 'شرح حادثه\nآسیب به بدنهٔ خودرو',
+        claimNumber: 'TEST-123',
+        claimedAmountMinor: '9007199254740993',
+      };
+
+      beforeEach(() => {
+        jest.useFakeTimers({ now: new Date('2027-10-02T00:00:00Z') });
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      async function filingForm() {
+        const policies = await history([expired], manager);
+        const read = await withFetch(
+          (url) => answering(String(url) === root + '/dossier' ? dossier : []).impl(url),
+          () => fetchInsuranceClaims(manager, ASSET, policies, undefined, dossier.documents),
+        );
+        const [first, second] = read?.filingDocuments ?? [];
+        if (!first || !second) throw new Error('expected two verified dossier choices');
+        const submissionId = mintSubmissionId(manager);
+        const draft = {
+          ...incident,
+          baseline: sealClaimBaseline(manager, { assetId: ASSET, claimAnchor: null, submissionId }),
+          selection: policyHistoryAnchor(manager, ASSET, expired.id),
+          incidentAt: '2026-10-01T00:00',
+        };
+        const form = new FormData();
+        form.set(CSRF_FIELD, manager.csrfToken);
+        form.set(SUBMISSION_FIELD, submissionId);
+        for (const [name, value] of Object.entries(draft)) form.set(name, value);
+        form.set('description', draft.description.replace('\n', '\r\n'));
+        return { form, draft, submissionId, first: first.value, second: second.value };
+      }
+
+      function submit(form: FormData, gateway: typeof fetch) {
+        jest.mocked(currentSession).mockResolvedValueOnce(manager);
+        return withFetch(gateway, () => submitClaimRecord(ASSET, null, IDLE_RECORD_FORM, form));
+      }
+
+      it('keeps the incident draft but rejects every repeated choice before either write', async () => {
+        const { form, draft, first, second } = await filingForm();
+        const gateway = answering(null);
+        for (const choices of [
+          [first, second],
+          [first, first],
+          [first, ''],
+          ['', second],
+          ['', ''],
+        ]) {
+          form.delete('claimDocument');
+          for (const choice of choices) form.append('claimDocument', choice);
+          const values = recordClaimFormValues(form);
+          expect(values).toEqual({ ...draft, claimDocument: '' });
+          expect(parseClaimForm(values, null)).toEqual({
+            ok: false,
+            fieldErrors: { claimDocument: expect.any(String) },
+          });
+          expect(await submit(form, gateway.impl)).toEqual({
+            kind: 'REFUSED',
+            reason: 'SUBMISSION',
+          });
+        }
+        expect(gateway.urls).toEqual([]);
+      });
+
+      it('allows omission or a single blank but never echoes or drops a raw document ID', async () => {
+        const { form, draft } = await filingForm();
+        expect(recordClaimFormValues(form)).toEqual(draft);
+        form.set('claimDocument', '');
+        expect(recordClaimFormValues(form)).toEqual(draft);
+        expect(parseClaimForm(recordClaimFormValues(form), null).ok).toBe(true);
+        form.set('claimDocument', photo.documentId);
+        const gateway = answering(null);
+        expect(await submit(form, gateway.impl)).toMatchObject({
+          kind: 'INVALID',
+          values: { ...draft, claimDocument: '' },
+          fieldErrors: { claimDocument: expect.any(String) },
+        });
+        expect(gateway.urls).toEqual([]);
+      });
+
+      it.each([
+        ['missing', [report], 'NOT_FOUND'],
+        ['relinked', [report, { ...photo, id: 'ADR-REPLACED' }], 'NOT_FOUND'],
+        ['unverified', [report, { ...photo, verified: false }], 'INVALID'],
+        ['cross-asset', [report, { ...photo, assetId: 'AST-OTHER' }], 'INVALID'],
+        ['cross-tenant', [report, { ...photo, organizationId: 'ORG_2' }], 'INVALID'],
+      ] as const)('stops at the dossier read for a %s selection', async (_, documents, kind) => {
+        const { form, second } = await filingForm();
+        form.set('claimDocument', second);
+        const requests: string[] = [];
+        const result = await submit(form, (url, init) => {
+          requests.push(`${init?.method ?? 'GET'} ${String(url)}`);
+          return answering({ asset, documents }).impl(url);
+        });
+        expect(result).toMatchObject({ kind });
+        expect(requests).toEqual([`GET ${root}/dossier`]);
+      });
+
+      it('files once and attaches only the chosen verified document once with a separate key', async () => {
+        const { form, second, submissionId } = await filingForm();
+        form.set('claimDocument', second);
+        const body = { ...incident, policyId: expired.id, incidentAt: expired.validFrom };
+        const receipt = {
+          ...claim,
+          ...body,
+          submittedBy: manager.subject,
+          approvedAmountMinor: null,
+          decidedAt: null,
+          decidedBy: null,
+          decisionNotes: null,
+          settledAt: null,
+          settlementReference: null,
+          createdAt: claim.incidentAt,
+          updatedAt: claim.incidentAt,
+        };
+        const attachment = {
+          ...document,
+          documentId: photo.documentId,
+          attachedBy: manager.subject,
+          attachedAt: claim.incidentAt,
+        };
+        const writes: { url: string; method: string; key: string | null; body: unknown }[] = [];
+        await expect(
+          submit(form, (url, init) => {
+            const path = String(url);
+            const method = init?.method ?? 'GET';
+            if (method === 'GET') {
+              if (path === root + '/dossier') return answering(dossier).impl(url);
+              if (path === root + '/insurance-policies') return answering([expired]).impl(url);
+              if (path === claims) return answering([claim]).impl(url);
+              if (path === claims + '/' + claim.id)
+                return answering({ ...receipt, documents: [] }).impl(url);
+              throw new Error('unexpected claim read');
+            }
+            writes.push({
+              url: path,
+              method,
+              key: new Headers(init?.headers).get('Idempotency-Key'),
+              body: JSON.parse(String(init?.body)),
+            });
+            return answering(path === claims ? receipt : attachment, 201).impl(url);
+          }),
+        ).rejects.toThrow('NEXT_REDIRECT');
+        expect(writes).toEqual([
+          { url: claims, method: 'POST', key: submissionId, body },
+          {
+            url: `${claims}/${claim.id}/documents`,
+            method: 'POST',
+            key: expect.any(String),
+            body: { documentId: photo.documentId },
+          },
+        ]);
+        expect(writes[1]?.key).not.toBe(submissionId);
+      });
+    });
 
     it('matches only the recorded expired policy, including both endpoints to the millisecond', async () => {
       const policies = await history();
