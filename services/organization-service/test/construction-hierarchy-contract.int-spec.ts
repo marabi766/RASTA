@@ -46,11 +46,13 @@ const inertRelay = { start: () => undefined, stop: async () => undefined };
 interface TestClaims {
   sub: string;
   organizationId: string;
-  roles: string[];
+  // ADR-060 requires an organization role even for a platform administrator.
+  tenantRoles: string[];
+  realmRoles?: string[];
 }
 
 const bearer = (claims: TestClaims) =>
-  `test.${Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')}`;
+  `Bearer test.${Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')}`;
 
 function serviceToken(callerService: string, organizationId: string): Promise<string> {
   return mintTestInternalToken(
@@ -106,8 +108,10 @@ describe('GET /v1/organizations/:id for construction-service (Q-70 (7) contract)
                 rastaUserId: `USR-CONTRACT-${ulid().slice(-8)}`,
                 organizationId: claims.organizationId,
                 organizationIds: [claims.organizationId],
-                organizationRoles: claims.roles.map((role) => `${claims.organizationId}:${role}`),
-                roles: claims.roles,
+                organizationRoles: claims.tenantRoles.map(
+                  (role) => `${claims.organizationId}:${role}`,
+                ),
+                roles: claims.realmRoles ?? [],
                 username: 'contract-test',
                 expiresAt: Date.now() + 60_000,
               };
@@ -291,10 +295,13 @@ describe('GET /v1/organizations/:id for construction-service (Q-70 (7) contract)
     async (caller) => {
       const token = await serviceToken(caller, union);
       for (const id of [union, county, dehyari]) {
+        const correlation = ulid();
         const within = await http()
           .get(`/v1/organizations/${id}`)
           .set('x-internal-token', token)
-          .expect(200);
+          .set('x-correlation-id', correlation)
+          .expect(200)
+          .expect('x-correlation-id', correlation);
         expect(within.body).toEqual({ id, hierarchyVersion: expect.any(Number) });
       }
       const outside = await http()
@@ -333,12 +340,31 @@ describe('GET /v1/organizations/:id for construction-service (Q-70 (7) contract)
     }
   });
 
-  it('still gives a person the full record, unchanged', async () => {
+  it('rejects a global role without a tenant role in the active organization', async () => {
+    const token = bearer({
+      sub: 'sub-contract',
+      organizationId: union,
+      tenantRoles: [],
+      realmRoles: ['SYSTEM_ADMIN'],
+    });
+    const response = await http()
+      .get(`/v1/organizations/${dehyari}`)
+      .set('authorization', token)
+      .expect(403);
+    expect(response.body).toMatchObject({ code: 'TENANT_MISMATCH' });
+  });
+
+  it('returns the full record to a person with an active membership', async () => {
     const response = await http()
       .get(`/v1/organizations/${dehyari}`)
       .set(
         'authorization',
-        `Bearer ${bearer({ sub: 'sub-contract', organizationId: union, roles: ['SYSTEM_ADMIN'] })}`,
+        bearer({
+          sub: 'sub-contract',
+          organizationId: union,
+          tenantRoles: ['ORGANIZATION_ADMIN'],
+          realmRoles: ['SYSTEM_ADMIN'],
+        }),
       )
       .expect(200);
     expect(response.body).toMatchObject({ id: dehyari, name: 'دهیاری آزمون' });
