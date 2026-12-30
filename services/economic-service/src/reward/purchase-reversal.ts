@@ -502,6 +502,12 @@ function verifiedPurchases(
 ): Prisma.Sql {
   const detail = !('view' in lookup);
   const exact = 'reversalId' in lookup;
+  // Grants and reservations identify an order, even when compensation starts
+  // from a specific reversal. Only a pinned settlement can disambiguate a review.
+  const reliesOnOrder =
+    'reservation' in lookup ||
+    'grantId' in lookup ||
+    ('orderId' in lookup && lookup.settlementId === undefined);
   const caseScope =
     exact || (detail && lookup.caseView === 'pending')
       ? Prisma.sql`r.status IN ('APPLIED', 'OPEN', 'PROPOSED')`
@@ -629,6 +635,7 @@ function verifiedPurchases(
       ) evidence
       WHERE ${detail ? Prisma.sql`t.matches = 1 AND` : Prisma.empty} btrim(t.settlement_id) <> ''
         AND t.original_posted
+        ${reliesOnOrder ? Prisma.sql`AND ${noOtherSettlement(organizationId)}` : Prisma.empty}
         ${'grantId' in lookup ? Prisma.sql`AND t.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}` : Prisma.empty}
         AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
         AND evidence.commission <= t.commission_amount_minor
@@ -704,16 +711,14 @@ function appliedReversal(
   };
 }
 
-// An order cannot disambiguate a second settlement, even if only one
-// settlement passes the amount and reversal checks in verifiedPurchases.
+// Match purchase-settlement.ts. Count all tenant order links before checking
+// transaction type, business line, amounts or posting evidence on the candidate.
 function noOtherSettlement(organizationId: string): Prisma.Sql {
-  return Prisma.sql`NOT EXISTS (
-    SELECT 1 FROM "transaction" other
+  return Prisma.sql`1 = (
+    SELECT count(*) FROM "transaction" other
     JOIN settlement s ON s.organization_id = ${organizationId} AND s.transaction_id = other.id
     WHERE other.organization_id = ${organizationId} AND other.source_type = ${ORDER_SOURCE_TYPE}
-      AND other.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
-      AND other.source_reference = t.source_reference AND other.business_line = 'PARTS'
-      AND (other.id <> t.id OR s.id <> t.settlement_id)
+      AND other.source_reference = t.source_reference
   )`;
 }
 
@@ -824,7 +829,6 @@ function ownedEvaluationReversals(
     ${view === 'unposted' ? Prisma.empty : postedPurchaseEvidence(organizationId, view)}
     WHERE ${purchaseEvaluation(organizationId)} AND e.subject_user_id = ${userId}
       AND e.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}
-      AND ${noOtherSettlement(organizationId)}
       ${view === 'unposted' ? Prisma.sql`AND ${completeUnpostedReservation(organizationId)}` : Prisma.empty}
   `;
 }
