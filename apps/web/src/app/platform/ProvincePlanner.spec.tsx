@@ -1695,7 +1695,7 @@ describe('staging changes from a verified comparison', () => {
     expect(reverseLink()).toBeNull();
   });
 
-  it('exports the exact CLI reverse selection from the verified target back to the active modules', async () => {
+  it('offers an accessible, private reverse selection with the active modules', async () => {
     const { container } = boot(originalModules);
     await expectLocalOnly(async () => {
       const link = await reviewReverse();
@@ -1714,7 +1714,15 @@ describe('staging changes from a verified comparison', () => {
       for (const value of [provinceId, 'private-file-name']) {
         expect(container.innerHTML).not.toContain(value);
       }
+      expect(await axe(container)).toHaveNoViolations();
+    });
+  });
 
+  it('exports the exact CLI reverse selection from the verified target back to the active modules', async () => {
+    boot(originalModules);
+    await expectLocalOnly(async () => {
+      const link = await reviewReverse();
+      const reverse = decodeURIComponent(link.getAttribute('href')?.split(',')[1] ?? '');
       const env = {
         RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: originalModules }),
       };
@@ -1729,7 +1737,8 @@ describe('staging changes from a verified comparison', () => {
           ...backup,
           RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse',
         });
-        expect(cli).toBe(reverse + '\n');
+        // The local evidence binds the exact UTF-8 bytes including any trailing newline.
+        expect(Buffer.from(cli, 'utf8')).toEqual(Buffer.from(reverse, 'utf8'));
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -1743,7 +1752,6 @@ describe('staging changes from a verified comparison', () => {
         target: current,
         rollbackBackup: 'unchecked',
       });
-      expect(await axe(container)).toHaveNoViolations();
     });
   });
 

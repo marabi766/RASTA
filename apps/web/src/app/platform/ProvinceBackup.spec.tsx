@@ -712,17 +712,42 @@ describe('province recovery evidence', () => {
         );
       }
 
-      function destination(digest = recovery.profileDigest): React.ReactElement {
+      function destination(
+        digest = recovery.profileDigest,
+        plan: string | null = null,
+      ): React.ReactElement {
         return (
           <DestinationBackup
             source={digest}
             services={[...provinceServices(active)]}
             statusId="destination-review"
-          >
-            {null}
-          </DestinationBackup>
+            plan={plan}
+          />
         );
       }
+
+      it('discards the old report when the reverse selection changes for the same destination', async () => {
+        const source = recovery.profileDigest;
+        const selection = (modules: string[]) =>
+          JSON.stringify({ format: 'province-change-v1', source, modules });
+        const first = selection(['parts', 'procurement', 'rfq']);
+        const next = selection(['parts', 'procurement']);
+        const view = render(destination(source, first));
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        expect(downloadText(await screen.findByRole('link', report))).toContain(hash(first));
+        expect(downloadText(screen.getByRole('link', reverse))).toBe(first);
+
+        view.rerender(destination(source, next));
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.queryByText(confirmed)).toBeNull();
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
+        expect(downloadText(screen.getByRole('link', reverse))).toBe(next);
+        view.rerender(destination(source, first));
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(unchecked);
+      });
 
       async function openReverse() {
         const { container } = open();
