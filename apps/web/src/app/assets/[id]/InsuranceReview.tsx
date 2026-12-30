@@ -47,6 +47,7 @@ import {
   submitNewSaleRecovery,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedRenewalRecovery,
   type ComparisonState,
   type InsuranceRecoveryState,
   type InsuranceReviewState,
@@ -3510,6 +3511,7 @@ function ReadOnlyReceiptList({
 
 type LostReceiptProps = RenewalLinks & {
   review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
+  reviewedRenewal?: { sample: keyof Labels; reference: string } | undefined;
   samples: Labels;
   refresh: ReviewProps['refresh'];
   isCurrent: () => boolean;
@@ -3559,6 +3561,7 @@ function LostReceipt(props: LostReceiptProps): ReactElement {
 
 function LostReceiptLookup({
   review,
+  reviewedRenewal,
   samples,
   refresh,
   renewalHref,
@@ -3575,10 +3578,20 @@ function LostReceiptLookup({
 }: LostReceiptProps): ReactElement {
   const renewal = review.renewalPolicyId !== null;
   const [open, setOpen] = useState(false);
-  const [result, check, pending] = useActionState(async (): Promise<InsuranceRecoveryState> => {
+  const [response, check, pending] = useActionState(async (): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
+      if (reviewedRenewal) {
+        if (!review.renewalPolicyId || !isReference(reviewedRenewal.reference))
+          return { kind: 'UNVERIFIED' };
+        return await submitReviewedRenewalRecovery(
+          review.assetId,
+          review.renewalPolicyId,
+          reviewedRenewal.reference,
+          form,
+        );
+      }
       if (review.renewalPolicyId === null) {
         if (!isReference(review.recoveryKey)) return { kind: 'UNAVAILABLE' };
         return await submitNewSaleRecovery(review.assetId, review.recoveryKey, form);
@@ -3589,23 +3602,35 @@ function LostReceiptLookup({
       return { kind: 'UNAVAILABLE' };
     }
   }, null);
-  const label = renewal ? 'پیگیری تمدید بدون رسید' : 'پیگیری خرید بیمهٔ جدید بدون رسید';
-  const unverified = renewal
-    ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.'
-    : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
+  const result = pending ? null : response;
+  const label = reviewedRenewal
+    ? 'پیگیری تمدید با همین شرایط'
+    : renewal
+      ? 'پیگیری تمدید بدون رسید'
+      : 'پیگیری خرید بیمهٔ جدید بدون رسید';
+  const unverified = reviewedRenewal
+    ? 'درخواست یکتایی با این شرایط پیدا نشد. نتیجهٔ تمدید آزمایشی مشخص نیست. اگر رسید را دارید، وضعیت را با همان رسید بررسی کنید.'
+    : renewal
+      ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.' +
+        (onReturn
+          ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری تمدید با همین شرایط» را بزنید.'
+          : '')
+      : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
   const unavailable = renewal
     ? 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'
     : 'پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست.';
   const saleHistoryLinks =
-    !pending && result?.kind === 'SIMULATED' && pageContext && overlapCandidates
+    result?.kind === 'SIMULATED' && pageContext && overlapCandidates
       ? validatedSaleHistoryLinks(review.assetId, pageContext, overlapCandidates)
       : undefined;
   const lookup = (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       <p className="text-sm text-content-muted">
-        {renewal
-          ? 'اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.'
-          : 'اگر به رسید دسترسی ندارید، می‌توانید وضعیت درخواست قبلی خرید بیمه برای همین دارایی را بررسی کنید.'}{' '}
+        {reviewedRenewal
+          ? `فقط درخواست قبلی تمدید با پیشنهاد ${samples[reviewedRenewal.sample]}، همین دوره و همین مبالغ بررسی می‌شود.`
+          : renewal
+            ? 'اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.'
+            : 'اگر به رسید دسترسی ندارید، می‌توانید وضعیت درخواست قبلی خرید بیمه برای همین دارایی را بررسی کنید.'}{' '}
         درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود.
       </p>
       <Button
@@ -3621,7 +3646,7 @@ function LostReceiptLookup({
       >
         {pending ? 'در حال بررسی وضعیت…' : label}
       </Button>
-      {!pending && result?.kind === 'SIMULATED' ? (
+      {result?.kind === 'SIMULATED' ? (
         <>
           <OfferTerms
             state={result}
@@ -3650,16 +3675,21 @@ function LostReceiptLookup({
             freshSaleComparison
           )}
         </>
-      ) : !pending && result ? (
+      ) : result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
             ? reviewMessage(result)
-            : result.kind === 'UNVERIFIED'
-              ? unverified
-              : unavailable}
+            : {
+                UNVERIFIED: unverified,
+                EXPIRED: 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
+                TERMS_CHANGED:
+                  'شرایط یا مبالغ بیمه‌نامه تغییر کرده است. پیش از پیگیری، شرایط تازه را بررسی کنید.',
+                DENIED: 'اجازهٔ پیگیری این درخواست تمدید را ندارید.',
+                UNAVAILABLE: unavailable,
+              }[result.kind]}
         </Alert>
       ) : null}
-      {onReturn && result && !pending && (
+      {onReturn && result && (
         <Button type="button" tone="secondary" onClick={onReturn}>
           بازگشت به بررسی بیمه
         </Button>
@@ -4796,18 +4826,24 @@ function OfferReview({
       </Button>
     ) : null;
   }
+  const reviewedRenewal =
+    renewal && reviewed && state.confirmation && isReference(state.recoveryReference)
+      ? { sample: state.sample, reference: state.recoveryReference }
+      : undefined;
   const findReceipt =
     slot &&
     !pending &&
-    (recovering ||
+    (reviewedRenewal ||
+      recovering ||
       (state.kind === 'IDLE' && revision === 0 && (quote || canRecoverWithoutQuotes)) ||
       (renewal &&
         (state.kind === 'STORAGE_FAILED' ||
           state.kind === 'RECOVERY_FAILED' ||
           state.kind === 'RECEIPT_UNAVAILABLE'))) ? (
       <LostReceipt
-        key="receipt-recovery"
+        key={reviewedRenewal?.sample ?? 'receipt-recovery'}
         review={review}
+        reviewedRenewal={reviewedRenewal}
         samples={samples}
         refresh={refresh}
         renewalHref={renewalHref}
