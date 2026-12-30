@@ -904,6 +904,7 @@ describe('new sale after losing the tab receipt', () => {
     readPolicies
       .mockResolvedValueOnce({
         kind: 'POLICIES',
+        canResume: true,
         historyHref: '/assets/current?ctx=buyer#policies',
         policies: [
           {
@@ -930,6 +931,7 @@ describe('new sale after losing the tab receipt', () => {
     expect(readPolicies).not.toHaveBeenCalled();
     fireEvent.click(check);
     const link = await screen.findByRole('link', { name: /HISTORY-17/ });
+    expect(link).toHaveAccessibleName(/ادامهٔ بررسی در پرونده/);
     expect(link.closest('li')).toHaveTextContent('منقضی');
     expect(link.closest('li')).toHaveTextContent('مدرک معتبری برای بررسی صدور در دسترس نیست.');
     expect(screen.getByRole('link', policyHistory)).toBeVisible();
@@ -9874,6 +9876,8 @@ describe('saved renewal simulation against its source policy', () => {
     const first = within(await screen.findByRole('group', firstPeriod));
     fireEvent.click(first.getByRole('button', policyLookup));
     await first.findByRole('link', policyHistory);
+    expect(first.getByText(/بیمه‌نامهٔ موردنظر را با شمارهٔ آن انتخاب کنید/)).toBeVisible();
+    expect(first.queryByRole('link', { name: /ادامهٔ بررسی در پرونده/ })).toBeNull();
     expect(first.getAllByText(unavailableIssuance)).toHaveLength(4);
     expect(first.queryByText(issued)).toBeNull();
     expect(first.queryByRole('button', checkMatch)).toBeNull();

@@ -59,7 +59,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { DossierScreen } from './DossierScreen';
 import { UpdateAssetForm } from './UpdateAssetForm';
 import { LifecycleControls, type LifecycleToken } from './LifecycleControls';
-import { AssetRecords } from './AssetRecords';
+import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import {
   RecordClaimForm,
   RecordInspectionForm,
@@ -340,7 +340,8 @@ export default async function AssetDossierPage({
 
   // Resolve only the requested history row. A simulation receipt or a renewal
   // source is never proof of a new policy for the current beneficiary.
-  const issuance =
+  let issuance: AssetRecordsProps['issuance'];
+  if (
     quoteLinks &&
     !quoteLinks.requireSelection &&
     renewal === undefined &&
@@ -351,19 +352,25 @@ export default async function AssetDossierPage({
     quotes.kind !== 'NOT_FOUND' &&
     quotes.kind !== 'RECEIPT_ONLY' &&
     canReadPolicyIssuance(session, id)
-      ? {
-          session,
-          selected: policyFocus
-            ? await fetchPolicyIssuance(
-                session,
-                id,
-                policies,
-                policyFocus,
-                retrySelection.policyEvidence,
-              )
-            : undefined,
-        }
+  ) {
+    const { policyEvidence } = retrySelection;
+    const selected = policyFocus
+      ? await fetchPolicyIssuance(session, id, policies, policyFocus, policyEvidence)
       : undefined;
+    issuance = {
+      session,
+      selected,
+      missingReceiptPolicy: Boolean(policyEvidence && !selected),
+      receiptRetryHref:
+        policyEvidence && selected?.kind === 'UNAVAILABLE' && selected.retryable
+          ? pageHref(session, `/assets/${encodeURIComponent(id)}#${selected.historyAnchor}`, {
+              policyFocus: selected.historyAnchor,
+              policyEvidence,
+              policyRetry: query.policyRetry === '1' ? '2' : '1',
+            })
+          : undefined,
+    };
+  }
   const focusedClaim =
     claims?.kind === 'OK' ? claims.data.find(({ anchor }) => anchor === claimFocus) : undefined;
   const selectedDocument = focusedClaim?.attachmentOptions?.find(

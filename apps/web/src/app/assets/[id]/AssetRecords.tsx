@@ -84,7 +84,13 @@ import {
 export interface AssetRecordsProps {
   /** Private inputs for the server-rendered handoff only. */
   readonly issuance?:
-    { session: WebSession; selected: PolicyIssuanceSelection | undefined } | undefined;
+    | {
+        session: WebSession;
+        selected: PolicyIssuanceSelection | undefined;
+        missingReceiptPolicy?: boolean;
+        receiptRetryHref?: string | undefined;
+      }
+    | undefined;
   readonly claimForm?:
     | {
         readonly context: string;
@@ -635,8 +641,24 @@ function beneficiaryHandoff(
         بخوانید.
       </span>
     );
+  if (selected.kind === 'AMBIGUOUS')
+    return (
+      <span role="status">
+        چند بیمه‌نامه با پوشش و تاریخ‌های رسید پیدا شد. سوابق رسید را دوباره بخوانید و بیمه‌نامهٔ
+        موردنظر را انتخاب کنید.
+      </span>
+    );
   if (selected.kind !== 'CONFIRMED' || selected.evidence.issuance.status !== policy.issuance)
-    return <span role="status">مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.</span>;
+    return (
+      <>
+        <span role="status">مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.</span>
+        {selected.kind === 'UNAVAILABLE' && selected.retryable && issuance.receiptRetryHref && (
+          <a className="underline underline-offset-4" href={issuance.receiptRetryHref}>
+            ادامهٔ بررسی با بازخوانی سوابق
+          </a>
+        )}
+      </>
+    );
   return (
     <>
       {expired && (
@@ -739,6 +761,10 @@ function PolicyList({
       const claimHref = historyAnchor && claimPolicyLinks?.get(historyAnchor);
       const verification = policy.verification ? comparisonMessage(policy.verification) : undefined;
       const refresh = policyRefresh(policy, verificationAssetId);
+      const handoff =
+        historyAnchor && historyLinks?.has(policy.id)
+          ? beneficiaryHandoff(issuance, policy, verificationAssetId, window === 'EXPIRED')
+          : null;
       const item = (
         <VerificationRow
           token={refresh?.token}
@@ -811,16 +837,12 @@ function PolicyList({
                     historyAnchor && issuance ? historyLinks?.get(policy.id) : undefined
                   }
                 >
-                  {historyAnchor && historyLinks?.has(policy.id)
-                    ? beneficiaryHandoff(
-                        issuance,
-                        policy,
-                        verificationAssetId,
-                        window === 'EXPIRED',
-                      )
-                    : null}
+                  {handoff}
                 </IssuanceStatus>
               </Pair>
+            ) : null}
+            {handoff && (!policy.issuance || policy.issuance === 'UNAVAILABLE') ? (
+              <Pair term="پیگیری رسید">{handoff}</Pair>
             ) : null}
             {showRenewalDetails && reason ? (
               <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">{RENEWAL_REASON[reason]}</Pair>
@@ -1619,6 +1641,12 @@ export function AssetRecords({
               overlapCandidates={overlapCandidates}
               samples={samples}
             />
+          )}
+          {policies.kind === 'OK' && issuance?.missingReceiptPolicy && (
+            <Alert tone="info">
+              بیمه‌نامهٔ انتخاب‌شده در سوابق قابل بررسی مالک فعلی پیدا نشد. سوابق رسید را دوباره
+              بخوانید.
+            </Alert>
           )}
           {policies.kind === 'OK' ? (
             <PolicyList

@@ -511,6 +511,7 @@ function insuranceDigest(
     | 'claim-form'
     | 'claim-review'
     | 'receipt-policy'
+    | 'receipt-window'
     | 'renewal-source',
   session: WebSession,
   assetId: string,
@@ -2487,6 +2488,7 @@ function readPolicyList<T extends InsurancePolicySummary>(
 export type ReceiptPolicies = {
   kind: 'POLICIES';
   historyHref: string;
+  canResume?: true;
   policies: Array<
     Pick<
       InsurancePolicySummary,
@@ -2515,7 +2517,56 @@ const receiptBinding = z.strictObject({
   identity: opaqueBinding,
   terms: opaqueBinding,
 });
-const receiptSelection = receiptBinding.extend({ source: receiptBinding.optional() });
+const receiptWindow = z.strictObject({ exact: opaqueBinding, form: opaqueBinding.optional() });
+const receiptSelection = receiptBinding.extend({
+  source: receiptBinding.optional(),
+  uniqueWindow: receiptWindow.optional(),
+});
+
+function receiptPeriodDigest(
+  session: WebSession,
+  assetId: string,
+  coverage: string,
+  start: number,
+  end: number,
+): string {
+  return insuranceDigest(
+    'receipt-window',
+    session,
+    assetId,
+    JSON.stringify([coverage, start, end]),
+  ).toString('base64url');
+}
+
+// Count the same candidates at discovery and on every return. A missing or
+// revoked issuance must not make a second current-owner record disappear.
+function receiptMatches(
+  session: WebSession,
+  assetId: string,
+  policies: InsurancePolicySummary[],
+  sourceId: string | null,
+  window: z.infer<typeof receiptWindow>,
+): { row: InsurancePolicySummary; exact: boolean }[] {
+  return policies.flatMap((row) => {
+    if (
+      !row.verification ||
+      row.id === sourceId ||
+      !hasPolicyIdentity(row) ||
+      !policyId.safeParse(row.id).success ||
+      !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo }).success
+    )
+      return [];
+    const period = receiptPeriodDigest(
+      session,
+      assetId,
+      row.coverage,
+      Date.parse(row.validFrom),
+      Date.parse(row.validTo),
+    );
+    const exact = period === window.exact;
+    return exact || period === window.form ? [{ row, exact }] : [];
+  });
+}
 
 function receiptPolicyIdentity(
   session: WebSession,
@@ -2589,24 +2640,20 @@ export async function fetchReceiptPolicies(
   const path = `/assets/${encodeURIComponent(assetId)}`;
   const policyRetry = randomUUID();
   const canSelect = canReadPolicyIssuance(session, assetId);
+  const window = {
+    exact: receiptPeriodDigest(session, assetId, coverage, start, end),
+    form:
+      formStart !== undefined && formEnd !== undefined
+        ? receiptPeriodDigest(session, assetId, coverage, formStart, formEnd)
+        : undefined,
+  };
+  const matches = receiptMatches(session, assetId, result.data, renewalPolicyId, window);
+  const canResume = canSelect && matches.length === 1;
   return {
     kind: 'POLICIES',
     historyHref: pageHref(session, `${path}#policies`, { policyRetry }),
-    policies: result.data.flatMap((row): ReceiptPolicies['policies'] => {
-      // Only current ownership generations receive verification from the asset service.
-      if (
-        !row.verification ||
-        row.id === renewalPolicyId ||
-        !hasPolicyIdentity(row) ||
-        !policyId.safeParse(row.id).success ||
-        row.coverage !== coverage ||
-        !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo }).success
-      )
-        return [];
-      const from = Date.parse(row.validFrom);
-      const to = Date.parse(row.validTo);
-      const exact = from === start && to === end;
-      if (!exact && (from !== formStart || to !== formEnd)) return [];
+    ...(canResume && { canResume }),
+    policies: matches.map(({ row, exact }) => {
       const anchor = policyHistoryAnchor(session, assetId, row.id);
       const policyEvidence = canSelect
         ? signPayload(
@@ -2616,28 +2663,27 @@ export async function fetchReceiptPolicies(
               identity: receiptPolicyIdentity(session, assetId, row),
               terms: renewalSourceDigest(session, assetId, row),
               source: sourceBinding,
+              uniqueWindow: canResume ? window : undefined,
             },
             webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
           )
         : undefined;
-      return [
-        {
-          insurerName: row.insurerName,
-          policyNumber: row.policyNumber,
-          status: row.status,
-          issuance: row.issuance ?? 'UNAVAILABLE',
-          ...(row.verification.scope ? { comparison: comparisonMessage(row.verification) } : {}),
-          verificationRefresh: verificationRefresh(session, assetId, row, 'receipt'),
-          period: exact
-            ? { kind: 'EXACT' }
-            : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
-          href: pageHref(session, `${path}#${anchor}`, {
-            policyRetry,
-            policyFocus: anchor,
-            policyEvidence,
-          }),
-        },
-      ];
+      return {
+        insurerName: row.insurerName,
+        policyNumber: row.policyNumber,
+        status: row.status,
+        issuance: row.issuance ?? 'UNAVAILABLE',
+        ...(row.verification?.scope ? { comparison: comparisonMessage(row.verification) } : {}),
+        verificationRefresh: verificationRefresh(session, assetId, row, 'receipt'),
+        period: exact
+          ? { kind: 'EXACT' }
+          : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
+        href: pageHref(session, `${path}#${anchor}`, {
+          policyRetry,
+          policyFocus: anchor,
+          policyEvidence,
+        }),
+      };
     }),
   };
 }
@@ -2812,7 +2858,8 @@ export type PolicyIssuanceSelection = {
   historyAnchor: string;
 } & (
   | { kind: 'CONFIRMED'; evidence: OfflineIssuanceEvidence }
-  | { kind: 'DENIED' | 'UNAVAILABLE' | 'REPRICED' | 'STALE_LINK' }
+  | { kind: 'UNAVAILABLE'; retryable?: true }
+  | { kind: 'DENIED' | 'REPRICED' | 'STALE_LINK' | 'AMBIGUOUS' }
 );
 
 function policyIssuanceOwner(
@@ -2852,15 +2899,67 @@ export async function fetchPolicyIssuance(
   // snapshot of that exact row can be used to query the private endpoint.
   const matches = policies.data.filter((row) => row.historyAnchor === policyFocus);
   const [policy] = matches;
-  const refresh = policy?.verificationRefresh;
   if (
     !policy ||
     matches.length !== 1 ||
     uniquePolicy(policies, policy.id) !== policy ||
     !hasPolicyIdentity(policy) ||
     !policy.verification ||
-    (policy.issuance !== 'ISSUED' && policy.issuance !== 'REVOKED') ||
-    policyHistoryAnchor(session, assetId, policy.id) !== policyFocus ||
+    policyHistoryAnchor(session, assetId, policy.id) !== policyFocus
+  )
+    return;
+
+  const target = { assetId, policyId: policy.id, historyAnchor: policyFocus };
+  const unavailable = { ...target, kind: 'UNAVAILABLE' } as const;
+  let expectedKind: 'NEW_SALE' | 'RENEWAL' | undefined;
+  if (receiptHint !== undefined) {
+    const receipt = verifyPayload(
+      session,
+      RECEIPT_SELECTION_PURPOSE,
+      receiptHint,
+      receiptSelection,
+    );
+    if (!receipt) return { ...target, kind: 'STALE_LINK' };
+    if (receipt.identity !== receiptPolicyIdentity(session, assetId, policy)) return unavailable;
+    const binding = receipt.source;
+    let sourceId: string | null = null;
+    if (binding) {
+      const sources = policies.data.filter(
+        (row) =>
+          row.id !== policy.id &&
+          row.verification &&
+          receiptPolicyIdentity(session, assetId, row) === binding.identity,
+      );
+      const [source] = sources;
+      if (!source || sources.length !== 1 || !canRecoverRenewal(source, new Date()))
+        return unavailable;
+      if (renewalSourceDigest(session, assetId, source) !== binding.terms)
+        return { ...target, kind: 'REPRICED' };
+      sourceId = source.id;
+    }
+    if (receipt.terms !== renewalSourceDigest(session, assetId, policy))
+      return { ...target, kind: 'REPRICED' };
+    if (receipt.uniqueWindow) {
+      const candidates = receiptMatches(
+        session,
+        assetId,
+        policies.data,
+        sourceId,
+        receipt.uniqueWindow,
+      );
+      if (candidates.length > 1) return { ...target, kind: 'AMBIGUOUS' };
+      if (candidates[0]?.row !== policy) return unavailable;
+    }
+    expectedKind = receipt.source ? 'RENEWAL' : 'NEW_SALE';
+  }
+
+  // An interrupted receipt check can be resumed by reloading the history.
+  // It cannot supply the history signature or substitute for offline evidence.
+  const interrupted = expectedKind ? ({ ...unavailable, retryable: true } as const) : unavailable;
+  if (policy.issuance !== 'ISSUED' && policy.issuance !== 'REVOKED')
+    return expectedKind ? interrupted : undefined;
+  const refresh = policy.verificationRefresh;
+  if (
     !refresh ||
     refresh.assetId !== assetId ||
     refresh.policyId !== policy.id ||
@@ -2882,37 +2981,6 @@ export async function fetchPolicyIssuance(
   )
     return;
 
-  const target = { assetId, policyId: policy.id, historyAnchor: policyFocus };
-  const unavailable = { ...target, kind: 'UNAVAILABLE' } as const;
-  let expectedKind: 'NEW_SALE' | 'RENEWAL' | undefined;
-  if (receiptHint !== undefined) {
-    const receipt = verifyPayload(
-      session,
-      RECEIPT_SELECTION_PURPOSE,
-      receiptHint,
-      receiptSelection,
-    );
-    if (!receipt) return { ...target, kind: 'STALE_LINK' };
-    if (receipt.identity !== receiptPolicyIdentity(session, assetId, policy)) return unavailable;
-    const binding = receipt.source;
-    if (binding) {
-      const sources = policies.data.filter(
-        (row) =>
-          row.id !== policy.id &&
-          row.verification &&
-          receiptPolicyIdentity(session, assetId, row) === binding.identity,
-      );
-      const [source] = sources;
-      if (!source || sources.length !== 1 || !canRecoverRenewal(source, new Date()))
-        return unavailable;
-      if (renewalSourceDigest(session, assetId, source) !== binding.terms)
-        return { ...target, kind: 'REPRICED' };
-    }
-    if (receipt.terms !== renewalSourceDigest(session, assetId, policy))
-      return { ...target, kind: 'REPRICED' };
-    expectedKind = receipt.source ? 'RENEWAL' : 'NEW_SALE';
-  }
-
   const checkId = randomUUID();
   const issuanceCheck = createHmac('sha256', session.accessToken)
     .update(JSON.stringify(['rasta:insurance-issuance:v1', checkId, selection.snapshot]))
@@ -2933,7 +3001,9 @@ export async function fetchPolicyIssuance(
     ]),
   );
   if (reply.kind === 'FORBIDDEN') return { ...target, kind: 'DENIED' };
-  if (reply.kind !== 'OK' || !('issuance' in reply.data)) return unavailable;
+  if (reply.kind === 'UNAVAILABLE') return interrupted;
+  if (reply.kind !== 'OK') return unavailable;
+  if (!('issuance' in reply.data)) return interrupted;
   const { issuance } = reply.data;
   const effective = Date.parse(issuance.revokedAt ?? issuance.issuedAt);
   if (
