@@ -4752,6 +4752,103 @@ describe('new sale refusal at confirmation', () => {
     expect(sessionStorage.getItem(slot)).toBe(next.recoveryReference);
   });
 
+  const secondOnly = { sampleA: { status: 'UNAVAILABLE' }, sampleB: freshSecond.offer } as const;
+  const alternative = {
+    kind: 'COMPARISON',
+    quote: {
+      source: 'FIXTURE',
+      window: shiftedWindow,
+      offers: { sampleA: offer, sampleB: { status: 'UNAVAILABLE' } },
+    },
+    tokens: { sampleA: 'fresh-a' },
+  } as const;
+  const reviewFirst = { name: `بررسی پیشنهاد ${samples.sampleA}` };
+
+  it('requires selection, review and confirmation of a newly available alternative after withdrawal', async () => {
+    const first = {
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: shiftedWindow,
+      offer,
+      confirmation: 'new-a',
+      recoveryReference: 'status-a',
+    } as const;
+    action
+      .mockResolvedValueOnce(freshSecond)
+      .mockResolvedValueOnce({ kind: 'CHANGED', replacement: alternative })
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: first.confirmation });
+    const { container } = render(salePage(secondOnly, false, { sampleB: review.tokens.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(await screen.findByRole('button', confirm));
+    const only = await screen.findByRole('radio', { name: samples.sampleA });
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
+    expect(only).not.toBeChecked();
+    const previous = screen.getByRole('region', previousComparison);
+    expect(previous).toHaveTextContent(formatMoney(freshSecond.offer.premiumMinor));
+    expect(previous).toHaveTextContent(`پیشنهاد تازهٔ ${samples.sampleB} در دسترس نیست`);
+    expect(container).toHaveTextContent(formatMoney(offer.premiumMinor));
+    expect(container).toHaveTextContent(formatMoney(offer.deductibleMinor));
+    expect(screen.queryByRole('button', reviewFirst)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(only);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', reviewFirst));
+    const reconfirm = await screen.findByRole('button', confirm);
+    expect([...reviewCall(2)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, alternative.tokens.sampleA],
+    ]);
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    fireEvent.click(reconfirm);
+    expect(await screen.findByRole('button', lookup)).toBeEnabled();
+    expect([...reviewCall(3)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, first.confirmation],
+    ]);
+    expect(action).toHaveBeenCalledTimes(4);
+    expect(sessionStorage.getItem(slot)).toBe(first.recoveryReference);
+  });
+
+  it('shows a quote-only alternative after withdrawal with no sale controls until a fresh read', async () => {
+    action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
+      kind: 'CHANGED',
+      replacement: {
+        ...alternative,
+        quote: {
+          ...alternative.quote,
+          saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+        },
+        tokens: {},
+      },
+    });
+    refreshOffers.mockResolvedValueOnce(alternative);
+    const { container } = render(salePage(secondOnly, false, { sampleB: review.tokens.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(await screen.findByRole('button', confirm));
+    const label = await screen.findByText(/پیشنهاد تازهٔ بیمه‌گر نمونهٔ الف فقط برای مقایسه است/);
+    expect(label).toHaveTextContent(formatMoney(offer.premiumMinor));
+    expect(label).toHaveTextContent(formatMoney(offer.deductibleMinor));
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', reviewFirst)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+    expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(refreshOffers).toHaveBeenCalledTimes(1);
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
   it('offers only a fresh read when every offer was withdrawn at confirmation', async () => {
     action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
       kind: 'CHANGED',

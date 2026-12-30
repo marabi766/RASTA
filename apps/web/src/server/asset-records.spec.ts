@@ -4377,13 +4377,50 @@ describe('reading', () => {
         it.each([
           { ...repricedSale, coverageOverlap: true },
           { ...paired, coverageOverlap: true },
-          { ...comparison, saleBindings },
+          comparison,
         ])(
-          'requires fresh review before POST on changed terms or withdrawal %#',
+          'requires fresh review before POST on changed terms or an unbound withdrawal %#',
           async (changed) => {
             const form = await confirmationForm();
             const gateway = answering(changed);
             expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
+            expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
+          },
+        );
+
+        it.each([comparison, { ...comparison, coverageOverlap: true }])(
+          'requires fresh review before POST on withdrawal and scopes the alternative %#',
+          async (quote) => {
+            const form = await confirmationForm();
+            const gateway = answering({ ...quote, saleBindings });
+            await withFetch(gateway.impl, async () => {
+              const changed = await submit(form);
+              if (changed.kind !== 'CHANGED') throw new Error('Missing withdrawal');
+              const { replacement, ...recovery } = changed;
+              expectRecovery(recovery, 'CHANGED');
+              expect(replacement).toEqual({
+                kind: 'COMPARISON',
+                quote,
+                tokens: { sampleA: expect.any(String) },
+              });
+              if (!replacement?.tokens.sampleA) throw new Error('Missing alternative');
+              const baseline = new FormData();
+              baseline.set(BASELINE_FIELD, replacement.tokens.sampleA);
+              expect(await submit(baseline)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              baseline.set(CSRF_FIELD, manager.csrfToken);
+              const denied = { kind: 'UNAVAILABLE' };
+              expect(await submit(baseline, 'AST_01J00000000000000000000001')).toEqual(denied);
+              jest
+                .mocked(currentSession)
+                .mockResolvedValueOnce(SESSION)
+                .mockResolvedValueOnce({
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                });
+              expect(await submit(baseline)).toEqual(denied);
+              expect(await submit(baseline)).toEqual(denied);
+            });
             expect(gateway.urls).toEqual([`${endpoint}/insurance-quotes?includeOverlap=true`]);
           },
         );
@@ -4816,6 +4853,7 @@ describe('reading', () => {
           expect(newSaleTerms).toEqual(snapshot);
           form.delete(SUBMISSION_FIELD);
           const gateway = answering(repricedSale);
+          const withdrawn = answering({ ...comparison, saleBindings });
           for (const claims of [
             { ...legacy, newSaleTerms: { ...snapshot, coverageOverlap: true } },
             legacy,
@@ -4824,12 +4862,15 @@ describe('reading', () => {
               .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
               .encrypt(key);
             form.set(NEW_SALE_STATUS_FIELD, reference);
-            expect(await withFetch(gateway.impl, () => submit(form))).toEqual({
-              kind: 'STATUS_TERMS_CHANGED',
-              confirmation: reference,
-            });
+            for (const current of [gateway, withdrawn]) {
+              expect(await withFetch(current.impl, () => submit(form))).toEqual({
+                kind: 'STATUS_TERMS_CHANGED',
+                confirmation: reference,
+              });
+            }
           }
           expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+          expect(withdrawn.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
         });
 
         it('checks a lost reply using only the signed selection and key until a bound receipt arrives', async () => {
