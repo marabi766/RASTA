@@ -1,6 +1,6 @@
 // @ts-check
-// The rollback CLI imports the synthetic fixture adapter. Running this file
-// directly only checks a local review and exports the previous profile.
+// The rollback CLI imports the synthetic fixture adapter. Direct invocation
+// exports a reverse proposal or checks a local review for the previous profile.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -1157,11 +1157,18 @@ export async function offlineRecovery(root, profile, revision) {
   };
 }
 
-// Use the planner's two sets of trusted manifests and dumps, plus
+// With the original profile and its trusted manifests and dumps, keep stdout
+// in private storage only on exit 0. The review binds every byte of this file.
+// RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-offline-recovery.mjs < change.json > rasta-province-reverse.json
+// For previous, use the upgraded profile, both sets of trusted manifests and dumps, plus
 // RASTA_PROVINCE_REVERSE_REVIEW pointing to rasta-province-reverse-review.txt.
 // RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-offline-recovery.mjs < rasta-province-reverse.json
 // A local comparison supplies no authorization, proof of origin or restore.
 const REVIEW_LIMIT = 4096;
+const REVERSE_OUTPUT = 'reverse';
+const PREVIOUS_OUTPUT = 'previous';
+const REVERSE_ERROR =
+  'Reverse proposal withheld. Recheck the proposal and current province backup.';
 const REVIEW_DUMP_LIMIT = 32 * 1024 * 1024;
 const REVIEW_FORMAT = 'rasta-province-reverse-review-v1';
 const REVIEW_PLAN_LINE = 4;
@@ -1356,27 +1363,37 @@ export async function createReviewedPreviousProfile(raw, source, verifyPrevious)
   }
 }
 
-async function reviewedExport() {
+/** @param {string | undefined} output @param {{error: string}} refused */
+async function localExport(output, refused) {
   if (
     process.argv.length !== 2 ||
     process.stdin.isTTY ||
-    process.env.RASTA_PROVINCE_CHANGE_OUTPUT !== 'previous'
+    (output !== PREVIOUS_OUTPUT && output !== REVERSE_OUTPUT)
   )
-    return { error: REVIEW_ERROR };
+    return refused;
   const input = Buffer.alloc(REVIEW_LIMIT);
   let bytes = 0;
   for await (const chunk of process.stdin) {
     bytes += chunk.length;
-    if (bytes > REVIEW_LIMIT) return { error: REVIEW_ERROR };
+    if (bytes > REVIEW_LIMIT) return refused;
     input.set(chunk, bytes - chunk.length);
   }
-  return createReviewedPreviousProfile(input.toString('utf8', 0, bytes), process.env);
+  const raw = input.toString('utf8', 0, bytes);
+  if (output === REVERSE_OUTPUT) {
+    const { createReverseSelection } = await import('./province-change-plan.mjs');
+    return createReverseSelection(raw, process.env);
+  }
+  return createReviewedPreviousProfile(raw, process.env);
 }
 
 if (import.meta.main) {
-  const result = await reviewedExport().catch(() => ({ error: REVIEW_ERROR }));
+  const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
+  const refused = { error: output === REVERSE_OUTPUT ? REVERSE_ERROR : REVIEW_ERROR };
+  const result = await localExport(output, refused).catch(() => refused);
   if ('error' in result) {
     process.stderr.write(result.error + '\n');
     process.exitCode = 1;
+  } else if ('selection' in result) {
+    process.stdout.write(result.selection);
   } else process.stdout.write(result.profile + '\n');
 }

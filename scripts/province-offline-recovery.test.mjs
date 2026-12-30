@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -21,6 +23,7 @@ import { createPreviousProfile, createReverseSelection } from './province-change
 import { createReviewedPreviousProfile } from './province-offline-recovery.mjs';
 
 const script = fileURLToPath(new URL('./province-offline-recovery.mjs', import.meta.url));
+const planner = fileURLToPath(new URL('./province-change-plan.mjs', import.meta.url));
 const previous = { provinceId: 'private-province', modules: ['inventory', 'parts'] };
 const active = { ...previous, modules: ['parts', 'procurement', 'rfq'] };
 const privateFile = { mode: 0o600 };
@@ -107,11 +110,13 @@ async function fixture(t, before = previous) {
     source: original.profileDigest,
     modules: current.modules,
   });
-  const reverse = await createReverseSelection(forward, {
+  const reverseEnv = {
+    RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse',
     RASTA_PROVINCE_PROFILE: JSON.stringify(before),
     RASTA_PROVINCE_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_DUMPS: original.directory,
-  });
+  };
+  const reverse = await createReverseSelection(forward, reverseEnv);
   assert.ok('selection' in reverse);
   const plan = reverse.selection;
   const review = join(root, 'rasta-province-reverse-review.txt');
@@ -126,13 +131,18 @@ async function fixture(t, before = previous) {
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
   };
-  return { root, plan, report, review, env, original, destination };
+  return { root, forward, reverseEnv, plan, report, review, env, original, destination };
 }
 
-/** @param {string} input @param {NodeJS.ProcessEnv} env */
-function run(input, env) {
-  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', script], {
-    input,
+/**
+ * @param {string | number} input Text or an open input descriptor.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ command?: string, stdout?: number }} [options]
+ */
+function run(input, env, { command = script, stdout } = {}) {
+  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', command], {
+    input: typeof input === 'string' ? input : undefined,
+    stdio: [typeof input === 'number' ? input : 'pipe', stdout ?? 'pipe', 'pipe'],
     env,
     encoding: 'utf8',
     timeout: 15_000,
@@ -145,9 +155,14 @@ function run(input, env) {
 const reviewRefusal =
   /^Previous profile withheld\. Recheck the exact reverse plan and destination backup against the local review\.\n$/;
 
-/** @param {string} plan @param {NodeJS.ProcessEnv} env @param {RegExp} [diagnostic] */
-function refused(plan, env, diagnostic = reviewRefusal) {
-  const result = run(plan, env);
+/**
+ * @param {string} plan
+ * @param {NodeJS.ProcessEnv} env
+ * @param {RegExp} [diagnostic]
+ * @param {string} [command]
+ */
+function refused(plan, env, diagnostic = reviewRefusal, command = script) {
+  const result = run(plan, env, { command });
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   assert.match(result.stderr, diagnostic);
@@ -207,9 +222,11 @@ test('a review changed while verifying the backups still withholds the profile',
   refused(plan, env);
 });
 
-test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
+/** @param {import('node:test').TestContext} t */
+async function provinceBackupFixture(t) {
   const before = { provinceId: 'private-example', modules: ['parts'] };
-  const { plan, env, review, destination } = await fixture(t, before);
+  const data = await fixture(t, before);
+  const { plan, env, review, destination } = data;
   const { loadProvinceProfile, provinceServices } =
     await import('../packages/config/dist/index.js');
   // The browser fixture assigns the last byte in display order, not manifest order.
@@ -225,10 +242,67 @@ test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', 
     'fc0e345b80ad5ba1ac9f5bfb94e3f505f95c88bb9da735eaae1f6be8c9d00397',
   );
   writeFileSync(review, report);
+  return { ...data, before, report, staleReport: data.report };
+}
+
+test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
+  const { plan, env, before } = await provinceBackupFixture(t);
   const result = run(plan, env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, JSON.stringify(before) + '\n');
   assert.equal(result.stderr, '');
+});
+
+test('redirected offline reverse output passes the planner with the exact ProvinceBackup review', async (t) => {
+  const { root, forward, reverseEnv, plan, env, before, review, staleReport } =
+    await provinceBackupFixture(t);
+  const path = join(root, 'rasta-province-reverse.json');
+  const output = openSync(path, 'wx', privateFile.mode);
+  try {
+    const reverse = run(forward, reverseEnv, { stdout: output });
+    assert.equal(reverse.status, 0, reverse.stderr);
+    assert.equal(reverse.stderr, '');
+  } finally {
+    closeSync(output);
+  }
+  assert.deepEqual(readFileSync(path), Buffer.from(plan));
+
+  const input = openSync(path, 'r');
+  try {
+    const result = run(input, env, { command: planner });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, JSON.stringify(before) + '\n');
+    assert.equal(result.stderr, '');
+  } finally {
+    closeSync(input);
+  }
+
+  for (const altered of [plan + '\n', plan + '\r\n', plan.replace('{', '{ ')])
+    refused(altered, env, reviewRefusal, planner);
+
+  // A review of the same plan with the earlier dump set is still invalid.
+  assert.ok(staleReport.includes(sha(plan)));
+  writeFileSync(review, staleReport);
+  refused(plan, env, reviewRefusal, planner);
+});
+
+test('offline reverse export requires a matching profile and verified original backup', async (t) => {
+  const { forward, reverseEnv, original, env } = await fixture(t);
+  refused(forward, { ...reverseEnv, RASTA_PROVINCE_CHANGE_OUTPUT: undefined });
+  refused(
+    'x'.repeat(4097),
+    reverseEnv,
+    /^Reverse proposal withheld\. Recheck the proposal and current province backup\.\n$/,
+  );
+  refused(
+    forward,
+    { ...reverseEnv, RASTA_PROVINCE_PROFILE: env.RASTA_PROVINCE_PROFILE },
+    /^The proposal does not match this deployment selection\.\n$/,
+  );
+  const invalidBackup = /^Invalid or mismatched current province backup\.\n$/;
+  refused(forward, { ...reverseEnv, RASTA_PROVINCE_DUMPS: undefined }, invalidBackup);
+  writeFileSync(join(original.directory, original.targets[0] + '.dump'), 'private-synthetic');
+  refused(forward, reverseEnv, invalidBackup);
 });
 
 test('a changed destination still needs a new review after its manifest is regenerated', async (t) => {
