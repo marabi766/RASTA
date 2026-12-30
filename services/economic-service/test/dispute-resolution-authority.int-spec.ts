@@ -290,37 +290,43 @@ describe('a resolved dispute returns a transaction to where its settlement autho
     expect(await moneyOf(transactionId)).toStrictEqual(posted);
   });
 
-  it('an obligation with no escrow, authorised when recorded, comes back to the settlement queue', async () => {
-    const created = await request(http)
+  it('refuses logistics transactions outside the provincial profile', async () => {
+    await request(http)
       .post('/v1/transactions')
       .set('authorization', asPayer())
-      .set('idempotency-key', id('dra-unheld'))
+      .set('idempotency-key', id('dra-disabled-logistics'))
       .send({
         transactionType: 'LOGISTICS',
         counterpartyOrganizationId: payee,
         grossAmountMinor: '5000',
         currency: 'IRR',
       })
-      .expect(201);
+      .expect(403);
+  });
+
+  it('an obligation with no escrow, authorised when recorded, comes back to the settlement queue', async () => {
+    // Use a supported, owner-bound obligation for the positive D-083 case.
+    const orderId = `ORD_${ulid()}`;
+    const created = await sagaCall('/v1/transactions', id('dra-unheld'), {
+      transactionType: 'MARKETPLACE_ORDER',
+      counterpartyOrganizationId: payee,
+      grossAmountMinor: '5000',
+      currency: 'IRR',
+      sourceType: 'ORDER',
+      sourceReference: orderId,
+      holdFunds: false,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.status).toBe('CREATED');
     const transactionId = created.body.id as string;
-    await request(http)
-      .post(`/v1/transactions/${transactionId}/authorise-settlement`)
-      .set('authorization', asPayer())
-      .set('idempotency-key', id('dra-unheld-auth'))
-      .expect(200);
-    await request(http)
-      .post(`/v1/transactions/${transactionId}/dispute`)
-      .set('authorization', asPayer())
-      .set('idempotency-key', id('dra-unheld-dispute'))
-      .send({ reason: 'The invoice names another supplier.' })
-      .expect(200);
-    const resolved = await request(http)
-      .post(`/v1/transactions/${transactionId}/resolve-dispute`)
-      .set('authorization', asSystemAdmin())
-      .set('idempotency-key', id('dra-unheld-resolve'))
-      .send({ resolution: 'The supplier on the invoice is the right one.' })
-      .expect(200);
-    expect(resolved.body.status).toBe('PENDING_SETTLEMENT');
+    expect(await moneyOf(transactionId)).toMatchObject({ holds: [], settlements: 0 });
+    const authorised = await sagaCall(
+      `/v1/transactions/${transactionId}/authorise-settlement`,
+      `order:${orderId}:authorise`,
+    );
+    expect(authorised.status).toBe(200);
+    expect(authorised.body.status).toBe('PENDING_SETTLEMENT');
+    expect(await disputeAndResolve(orderId, transactionId)).toBe('PENDING_SETTLEMENT');
     expect(await moneyOf(transactionId)).toMatchObject({ holds: [], settlements: 0 });
   });
 });
