@@ -517,6 +517,7 @@ const RECEIPT_POLICIES_PURPOSE = 'insurance-receipt-policies';
 const RECEIPT_SELECTION_PURPOSE = 'insurance-receipt-selection';
 const RECOVERY_MAX_LENGTH = 2048;
 const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
+const MILLISECONDS_PER_SECOND = 1_000;
 
 // Separate both public identifiers from the server-only status encryption key.
 function insuranceDigest(
@@ -1547,6 +1548,7 @@ const renewalTerms = storedOffer.extend({
 type RestoredTerms = z.infer<typeof renewalTerms> | z.infer<typeof newSaleTerms>;
 // Older references only contain a digest and still require a matching quote.
 const recoverySelection = simulationSelection.extend({
+  exp: z.int().positive(),
   renewalTerms: renewalTerms.optional(),
   newSaleTerms: newSaleTerms.optional(),
 });
@@ -2101,7 +2103,7 @@ export async function reviewInsuranceQuote(
         }),
   })
     .setProtectedHeader(RECOVERY_HEADER)
-    .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
+    .setExpirationTime(Math.floor(Date.now() / MILLISECONDS_PER_SECOND) + ttl)
     .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId));
   return {
     ...reviewed,
@@ -2261,7 +2263,12 @@ async function recoverInsuranceReceipt(
     )
       return { kind: 'UNVERIFIED' };
   }
+  // Decryption checks expiry at entry. Neither the policy read nor the owner
+  // lookup may extend the lifetime of the authenticated review.
+  const expired = (): boolean =>
+    review !== undefined && Date.now() >= review.exp * MILLISECONDS_PER_SECOND;
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
+  if (expired()) return { kind: 'EXPIRED' };
   if (review && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
   const terms = review?.renewalTerms ?? review?.newSaleTerms;
@@ -2303,6 +2310,7 @@ async function recoverInsuranceReceipt(
     schema: recoveredReceipt,
     mapping: { paths: {} },
   });
+  if (expired()) return { kind: 'EXPIRED' };
   if (review && (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND'))
     return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };

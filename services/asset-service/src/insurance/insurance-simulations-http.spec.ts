@@ -32,7 +32,7 @@ import {
   insuranceQuoteResponseSchema,
 } from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
-import { NewSaleAttemptStore } from './new-sale-attempt-store';
+import { NewSaleAttemptStore, recoveryTag } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
@@ -1293,6 +1293,75 @@ describe('POST insurance-simulations', () => {
           ]);
         },
       );
+
+      it('requires intact ownership and price evidence after removing both renewal adapters', async () => {
+        const sampleA = offline('sampleA', 'retired-a', 'ACKNOWLEDGE');
+        const priced = { ...offers.sampleA, premiumMinor: '9007199254740993' };
+        sampleA.quote.mockImplementation(async (terms) => ({ window: terms, offer: priced }));
+        await restart(
+          service(enabled, undefined, { quotes: { sampleA, sampleB: offline('sampleB') } }),
+        );
+        const body = await review();
+        await submit().send(body).expect(200);
+        const target = recoverReview(body);
+        const where = { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' };
+        const [row] = await attempts.findMany({ where, orderBy: { key: 'asc' }, take: 1 });
+        if (!row) throw new Error('Missing saved renewal');
+        const exact = { ...target, review: { ...target.review, attemptReference: row.key } };
+        const [version, tag, price] = row.claimToken.split('.');
+        expect(version).toBe('v3');
+        if (!price || !tag) throw new Error('Missing protected renewal price');
+
+        // Even a valid outcome seal cannot replace missing ownership or price evidence.
+        const sealed = (binding: string, offer?: string) => {
+          const seal = hashRequest({
+            ...where,
+            key: row.key,
+            requestHash: row.requestHash,
+            recoveryTag: binding,
+            ...(offer && { offer }),
+            renewal: true,
+            responseStatus: 200,
+            outcome: row.responseBody,
+          });
+          return {
+            ...row,
+            claimToken: offer ? `v3.${binding}.${offer}.${seal}` : `v2.${binding}.${seal}`,
+          };
+        };
+        const legacy = sealed(
+          recoveryTag(row.key, 'user-sample', assetId, body.ownershipBinding, renewalPolicyId),
+          price,
+        );
+        const reads = jest.mocked(attempts.findFirst);
+        reads.mockResolvedValueOnce(legacy);
+        const receipt = {
+          status: 'RECOVERED',
+          reference: `SIM-${sampleA.reference}`,
+          selection: body.selection,
+        };
+        expect((await recover().send(exact).expect(200)).body).toMatchObject(receipt);
+
+        await restart(service(enabled));
+        const unknown = { status: 'UNVERIFIED' };
+        for (const damaged of [legacy, sealed(tag)]) {
+          reads.mockResolvedValueOnce(damaged);
+          await recover().send(exact).expect(200, unknown);
+        }
+        const altered = {
+          ...body.selection,
+          offer: { ...priced, premiumMinor: '9007199254740992' },
+        };
+        await recover()
+          .send({ ...exact, review: { ...exact.review, selection: altered } })
+          .expect(200, unknown);
+        expect((await recover().send(exact).expect(200)).body).toMatchObject(receipt);
+        expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+        expect(sampleA.lookup).not.toHaveBeenCalled();
+        expect(simulate).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      });
 
       it('keeps an acknowledged receipt readable after expiry with the same provider IDs', async () => {
         const sampleA = offline('sampleA', 'renewal-sampleA', 'ACKNOWLEDGE');

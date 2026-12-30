@@ -13,6 +13,7 @@ import {
   attemptReferenceSchema,
   recoveryTag,
   simulationSchema,
+  type RenewalTags,
   type Simulation,
 } from './new-sale-attempt-store';
 import {
@@ -50,6 +51,29 @@ const reviewedRenewal = boundRenewalSchema
   });
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
+type RenewalBindings = Awaited<ReturnType<InsuranceService['assertRenewalStatusAccess']>>;
+
+function renewalTags(
+  key: string,
+  userId: string,
+  assetId: string,
+  renewalPolicyId: string,
+  current: RenewalBindings,
+  reviewed = current.ownershipBinding,
+): RenewalTags {
+  const tag = recoveryTag(key, userId, assetId, reviewed, renewalPolicyId);
+  if (reviewed === current.receiptBinding) return { recoveryTag: tag };
+  // Seal both the adapter-bound review and the independent ownership history.
+  // Older paired claims only prove ownership while their original pair matches.
+  return {
+    recoveryTag: hashRequest({ tag, receiptBinding: current.receiptBinding }),
+    ...(reviewed === current.ownershipBinding && { legacyRecoveryTag: tag }),
+  };
+}
+
+function customOffer({ offer, sample }: BoundReview['selection']): boolean {
+  return hashRequest(offer) !== hashRequest(fixtureOffers[sample]);
+}
 
 function renewalHash(
   scope: string,
@@ -91,37 +115,23 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const target = reviewedRenewal.optional().safeParse(review);
     if (!target.success) throw RastaError.validation([], 'Invalid renewal review');
-    const { window, ownershipBinding } = await this.insurance.renewalReceiptContext(
-      assetId,
-      renewalPolicyId,
-    );
+    const context = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
+    const { window, ownershipBinding } = context;
+    if (target.data?.attemptReference) {
+      return this.recoverSaved(target.data.attemptReference, userId, context, {
+        assetId,
+        renewalPolicyId,
+        selection: target.data.selection,
+        ownershipBinding: target.data.ownershipBinding,
+      });
+    }
     if (target.data && target.data.ownershipBinding !== ownershipBinding)
       return { status: 'UNVERIFIED' };
-    if (target.data?.attemptReference) {
-      const { selection, attemptReference } = target.data;
-      if (
-        hashRequest(selection.window) !== hashRequest(window) ||
-        this.insurance.renewalAdapters?.[selection.sample]?.capability === COMPARISON_ONLY
-      )
-        return { status: 'UNVERIFIED' };
-      // The reference locates a row. Its sealed request must independently
-      // match this actor, asset, policy, ownership and original reviewed terms.
-      const prepared = await this.prepareReview(
-        attemptReference,
-        userId,
-        { assetId, renewalPolicyId, selection, ownershipBinding },
-        'lookup',
-      );
-      const receipt = await this.attempts.savedReceipt(prepared.request);
-      if (!receipt) return { status: 'UNVERIFIED' };
-      await prepared.recheckReceipt?.();
-      return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
-    }
     const selected = target.data && hashRequest(target.data.selection);
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
         kind: 'renewal',
-        tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding, renewalPolicyId),
+        tag: (key) => renewalTags(key, userId, assetId, renewalPolicyId, context),
         acceptsReview: (candidate) =>
           selected === undefined || hashRequest(candidate.selection) === selected,
         matches: ({ key, requestHash }, protectedOffer) => {
@@ -169,6 +179,41 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
+  private async recoverSaved(
+    key: string,
+    userId: string,
+    context: Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>,
+    review: BoundReview,
+  ): Promise<Recovery> {
+    const { assetId, renewalPolicyId, selection, ownershipBinding } = review;
+    if (hashRequest(selection.window) !== hashRequest(context.window))
+      return { status: 'UNVERIFIED' };
+    // The reference only locates a row. Verify its exact sealed review without
+    // preparing a dispatch, requesting a fresh price or consulting a provider.
+    const requestHash = renewalHash(key, userId, review);
+    const recheckRenewal = async (): Promise<void> => {
+      const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
+      if (
+        current.receiptBinding !== context.receiptBinding ||
+        hashRequest(current.window) !== hashRequest(context.window)
+      )
+        throw RastaError.notFound('Asset', assetId);
+    };
+    const receipt = await this.attempts.savedReceipt({
+      key,
+      requestHash,
+      ...renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
+      ...(ownershipBinding !== context.receiptBinding &&
+        customOffer(selection) && {
+          offer: offerProtection('renewal', selection.offer, ownershipBinding, requestHash),
+        }),
+      recheckRenewal,
+    });
+    if (!receipt) return { status: 'UNVERIFIED' };
+    await recheckRenewal();
+    return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
+  }
+
   protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
@@ -202,7 +247,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const checkPolicy = async (
       reviewed: number | string,
       purpose: 'RECEIPT' | 'RECONCILE',
-    ): Promise<string> => {
+    ): Promise<RenewalBindings> => {
       const binding = await this.insurance.assertRenewalStatusAccess(
         assetId,
         renewalPolicyId,
@@ -216,7 +261,8 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     // Generation-only clients cannot attest to the source before submission.
     // Pin it at the first authorized read for this attempt and all later retries.
     const receiptPurpose = boundLookup ? 'RECEIPT' : 'RECONCILE';
-    const ownershipBinding = await checkPolicy(ownership, receiptPurpose);
+    const bindings = await checkPolicy(ownership, receiptPurpose);
+    const { ownershipBinding } = bindings;
     const provider = simulationProvider(adapters, selection.sample);
     const requestHash = renewalHash(scope, userId, {
       ...review,
@@ -247,9 +293,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       : validateTerms;
     // Only paired adapters have identities bound to the policy review.
     // Quote-only custom terms still require the original key and full review.
-    const storeOffer =
-      provider !== undefined &&
-      hashRequest(selection.offer) !== hashRequest(fixtureOffers[selection.sample]);
+    const storeOffer = provider !== undefined && customOffer(selection);
     return {
       ...(provider && { provider }),
       request: {
@@ -259,13 +303,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           ...(storeOffer && {
             offer: offerProtection('renewal', selection.offer, ownershipBinding, requestHash),
           }),
-          recoveryTag: recoveryTag(
-            scope,
-            userId,
-            assetId,
-            review.ownershipBinding,
-            renewalPolicyId,
-          ),
+          ...renewalTags(scope, userId, assetId, renewalPolicyId, bindings),
         }),
         recheckRenewal: recheck,
       },

@@ -43,16 +43,17 @@ export type OfferProtection = Readonly<{
   protect: () => string;
   matches: (encoded: string) => boolean;
 }>;
+export type RenewalTags = Readonly<{ recoveryTag: string; legacyRecoveryTag?: string }>;
 export type AttemptKey = Readonly<
   { key: string; requestHash: string; recoveryTag?: string; offer?: OfferProtection } & (
-    | { recheckRenewal: () => Promise<void> }
+    | { recheckRenewal: () => Promise<void>; legacyRecoveryTag?: string }
     | { recheckNewSale: () => Promise<void>; unboundFixture?: true }
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
 type RecoverySearch<T> = {
-  tag: (key: string) => string;
+  tag: (key: string) => string | RenewalTags;
   acceptsReview?: (review: T) => boolean;
 } & (
   | {
@@ -96,9 +97,15 @@ function parseClaim(token: string): Claim | undefined {
   return { tag: priced?.[1] ?? tagged?.[1], value, offer: priced?.[2] };
 }
 
+function matchesTag(tag: string, expected: string | Partial<RenewalTags>): boolean {
+  return typeof expected === 'string'
+    ? tag === expected
+    : tag === expected.recoveryTag || tag === expected.legacyRecoveryTag;
+}
+
 function claimForRequest(request: AttemptKey, token: string): Claim | undefined {
   const claim = parseClaim(token);
-  if (!claim || (claim.tag !== undefined && claim.tag !== request.recoveryTag)) return undefined;
+  if (!claim || (claim.tag !== undefined && !matchesTag(claim.tag, request))) return undefined;
   // An interrupted insert has only a nonce. Authenticate its terms even on
   // direct status reads, which do not go through the recovery scan.
   if (claim.offer !== undefined && !request.offer?.matches(claim.offer)) return undefined;
@@ -189,7 +196,7 @@ export class NewSaleAttemptStore {
           after = key;
           const claim = parseClaim(claimToken);
           if (!claim) return undefined;
-          if (claim.tag !== undefined && claim.tag !== search.tag(key)) continue;
+          if (claim.tag !== undefined && !matchesTag(claim.tag, search.tag(key))) continue;
           const reviews = search.matches(row, claim.offer);
           if (!reviews) return undefined;
           // A priced new sale can seal UNVERIFIED only before dispatch. A lost
@@ -283,6 +290,12 @@ export class NewSaleAttemptStore {
     }
     const token = row.claimToken;
     const claim = claimForRequest(request, token);
+    if (
+      purpose === 'RECEIPT' &&
+      'recheckRenewal' in request &&
+      (!claim?.tag || (request.offer && !claim.offer))
+    )
+      return null;
     if (!claim) {
       throw RastaError.internal('Invalid insurance simulation record');
     }

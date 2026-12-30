@@ -3011,6 +3011,45 @@ describe('reading', () => {
               expect(attempts).toEqual(Array(3).fill(attempts[0]));
             });
 
+            it.each(['policy', 'receipt'])(
+              'stops saved recovery when the reference expires during the %s read',
+              async (stage) => {
+                const { recoveryReference } = await renewalConfirmation();
+                const calls: string[] = [];
+                const policies = endpoint + '/insurance-policies';
+                const receipts = endpoint + '/insurance-simulations';
+                const result = await withFetch(
+                  async (url, init) => {
+                    calls.push(String(url));
+                    const policy = String(url) === policies;
+                    if (stage === (policy ? 'policy' : 'receipt'))
+                      jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+                    if (policy) return answering([renewal]).impl(url, init);
+                    const { attemptReference } = JSON.parse(String(init?.body)).review;
+                    return answering({
+                      ...recovered,
+                      receiptProof: proof(
+                        new Headers(init?.headers),
+                        manager.subject,
+                        attemptReference,
+                        recovered,
+                      ),
+                    }).impl(url, init);
+                  },
+                  () =>
+                    recoverReviewedInsuranceRenewal(
+                      manager,
+                      ASSET,
+                      renewal.id,
+                      recoveryReference,
+                      'SAVED',
+                    ),
+                );
+                expect(result).toEqual({ kind: 'EXPIRED' });
+                expect(calls).toEqual(stage === 'policy' ? [policies] : [policies, receipts]);
+              },
+            );
+
             it('rejects altered, foreign, expired and non-renewal references before any read', async () => {
               const form = await renewalConfirmation();
               const reference = form.recoveryReference;
