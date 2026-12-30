@@ -2373,17 +2373,17 @@ async function recoverInsuranceReceipt(
   return verifiedReceipt(session, assetId, fresh.renewal, { sample, window, offer });
 }
 
-async function comparisonAfterSaleRefusal(
+function changedSaleComparison(
   session: WebSession,
   selection: z.infer<typeof simulationSelection>,
-): Promise<ReviewFailure> {
-  const { assetId } = selection;
-  // Only a new, scoped quote can replace the refused selection. A repeated
-  // snapshot or a failed read must not revive its confirmation.
-  const quotes = await readInsuranceQuotes(session, assetId);
+  quotes: ReadResult<InsuranceQuoteResponse> | undefined,
+): ReviewFailure {
+  // A repeated snapshot or a failed read must not revive a refused confirmation.
   if (quotes?.kind !== 'OK' || matchesReview(session, selection, quotes.data))
     return { kind: 'UNAVAILABLE' };
-  const replacement = comparisonForReview(presentInsuranceQuotes(session, assetId, quotes));
+  const replacement = comparisonForReview(
+    presentInsuranceQuotes(session, selection.assetId, quotes),
+  );
   return replacement ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
 }
 
@@ -2426,7 +2426,7 @@ export async function confirmInsuranceSimulation(
   if (typeof token !== 'string' || !canReviewInsurance(session, assetId) || !insuranceEnabled())
     return undefined;
   // A standalone confirmation may submit the reviewed terms. Only an explicit
-  // review action can start another comparison after the owner refuses them.
+  // review action can start another comparison when those terms are unavailable.
   const operation = reviewAction === undefined ? 'CONFIRM' : reviewAction;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
@@ -2501,6 +2501,15 @@ export async function confirmInsuranceSimulation(
     )
       return { kind: 'UNAVAILABLE' };
     if (quotes.kind !== 'OK') return readFailure;
+    // Reuse the scoped read that proved withdrawal before dispatch. The new
+    // tokens authorize review only, even when just one alternative remains.
+    if (
+      reviewAction === 'CONFIRM' &&
+      !renewal &&
+      quotes.data.saleBindings &&
+      quotes.data.offers[selection.sample].status === 'UNAVAILABLE'
+    )
+      return changedSaleComparison(session, selection, quotes);
     data = quotes.data;
   }
   const { sample, submissionId } = selection;
@@ -2599,7 +2608,11 @@ export async function confirmInsuranceSimulation(
       if (operation === 'CONFIRM' && !renewal) {
         if (result.message === SALE_RECEIPT_RETRY) return retry;
         if (reviewAction === 'CONFIRM' && result.message === STALE_SALE_REFUSAL)
-          return comparisonAfterSaleRefusal(session, selection);
+          return changedSaleComparison(
+            session,
+            selection,
+            await readInsuranceQuotes(session, assetId),
+          );
       }
       return { kind: 'UNAVAILABLE' };
     case 'UNAVAILABLE':
