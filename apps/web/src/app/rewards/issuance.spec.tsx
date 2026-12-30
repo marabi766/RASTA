@@ -540,7 +540,8 @@ describe('issuance during a purchase history outage', () => {
     const section = issuanceSection(await show({ params: {}, data: originalOnly }));
     expect(section).toContain('۱۲٬۳۴۵');
     expect(section).toContain('وضعیت ابطال مشخص نیست');
-    expect(section).not.toMatch(/−۲٬۰۰۱|name="issuanceReference"/);
+    expect(section).toContain('name="issuanceReference"');
+    expect(section).not.toMatch(/−۲٬۰۰۱|مشاهدهٔ رسید کسر امتیاز/);
   });
 
   it('keeps the first-page filter on a retry without a purchase scope', async () => {
@@ -699,7 +700,7 @@ it.each([
 );
 
 it.each(['retained', 'compensated'])(
-  'shows only verified postings without inferring a %s filter or enabling rechecks',
+  'keeps the %s filter unconfirmed and offers only an independent lookup for original postings',
   async (issuance) => {
     const session = member();
     const section = issuanceSection(
@@ -708,7 +709,11 @@ it.each(['retained', 'compensated'])(
     expect(section).toMatch(/صدور ۱<\/h4>.*۱۲٬۳۴۵.*صدور ۲<\/h4>.*۲٬۰۰۱/);
     expect(section.match(/اصلاح بابت ابطال<\/dt><dd>در دسترس نیست/g)).toHaveLength(2);
     expect(section.match(/امتیاز باقی‌مانده<\/dt><dd[^>]*>در دسترس نیست/g)).toHaveLength(2);
-    expect(section).not.toMatch(/جمع امتیاز|۱۴٬۳۴۶|باطل‌شده|فیلتر|<nav|<form|<button|<input/);
+    expect(section.match(/name="issuanceReference"/g)).toHaveLength(1);
+    expect(section).not.toMatch(
+      /جمع امتیاز|۱۴٬۳۴۶|باطل‌شده|فیلتر|<nav|type="checkbox"|مشاهدهٔ رسید کسر امتیاز/,
+    );
+    expect(section.split('<ol')[1]).not.toMatch(/<form|<button|<input/);
     expect(await fetchMyIssuance(session)).toStrictEqual({
       kind: 'ORIGINAL_ONLY',
       history: [{ originalPoints: 12345 }, { originalPoints: 2001 }],
@@ -959,6 +964,41 @@ describe('owner issuance compensation receipt', () => {
     gateway.mockClear();
     return result.recheckRef;
   }
+
+  it.each(['foreign scope', 'unavailable outcome', 'foreign outcome'])(
+    'keeps an original-only history unconfirmed on reopening a receipt with %s',
+    async (failure) => {
+      const issuanceRef = await compensatedReference();
+      const foreign = failure === 'foreign scope';
+      const session = foreign ? member('ORG-B') : member();
+      const outcome =
+        failure === 'unavailable outcome'
+          ? Response.json({}, { status: 503 })
+          : Response.json({
+              source: 'FIXTURE',
+              outcome: { ...reversedBreakdown, organizationId: 'ORG-B' },
+            });
+      const section = issuanceSection(
+        await render(
+          session,
+          originalOnly,
+          200,
+          { ctx: pageContext(session), issuanceRef },
+          { outcome },
+        ),
+      );
+      expect(section).toContain('وضعیت ابطال مشخص نیست');
+      expect(section).not.toContain(issuanceRef);
+      expect(section).not.toMatch(
+        /مشاهدهٔ رسید کسر امتیاز|−۲٬۰۰۱|رسید آزمایشی کسر امتیاز تأیید شد/,
+      );
+      expectOutcomes(
+        session,
+        foreign ? [] : [revoked.issuanceId],
+        gateway.mock.calls.filter(([, init]) => init.method !== 'GET'),
+      );
+    },
+  );
 
   it('only reads the selected receipt, even on duplicate requests and after rotation', async () => {
     const session = member();

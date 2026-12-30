@@ -1677,10 +1677,11 @@ export function issuanceRefresh(
   session: WebSession,
   result: IssuanceRead,
 ): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
-  if (result.kind === 'ORIGINAL_ONLY' || result.kind === 'STALE') return null;
-  const owner = rewardOwner(session);
-  if (!owner || !moduleEnabled('insurance') || personalReadDenied(result)) return null;
+  if (result.kind === 'STALE') return null;
+  const owner = issuanceOwner(session);
+  if (!owner || (result.kind !== 'ORIGINAL_ONLY' && personalReadDenied(result))) return null;
 
+  // Original postings can host an independent lookup but never establish a comparison baseline.
   // An unchanged response is still a new read. No totals go into the key or URL.
   return {
     scope: issuanceScope(session, owner),

@@ -854,7 +854,7 @@ function IssuanceDetails({
   if (result.kind === 'ORIGINAL_ONLY')
     return (
       <>
-        <p>فقط امتیاز اولیهٔ هر صدور در دسترس است. وضعیت ابطال مشخص نیست.</p>
+        <p>در این فهرست فقط امتیاز اولیهٔ هر صدور در دسترس است. وضعیت ابطال مشخص نیست.</p>
         <ol className="divide-y divide-border">
           {result.history.map(({ originalPoints }, index) => (
             <li key={index} className="space-y-2 py-3">
@@ -1298,8 +1298,10 @@ export default async function RewardsPage({
   const refresh = issuance && issuanceRefresh(session, issuance);
   const navigation = issuanceNavigation(session, issuance, params);
   const awards = issuance?.kind === 'OK' ? issuanceRows(issuance.data, navigation.issuance) : [];
-  // The statement authenticates separately. A failed history read is never proof of access.
-  const lookupRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
+  // An original posting proves no reversal. Only a separate owner lookup may offer its receipt.
+  const originalOnly = issuance?.kind === 'ORIGINAL_ONLY';
+  const revocationRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
+  const lookupRead = originalOnly ? refresh : revocationRead;
   const issuanceDetail =
     lookupRead && params.issuanceRef !== undefined
       ? await lookupIssuance(session, { recheckRef: params.issuanceRef })
@@ -1755,7 +1757,7 @@ export default async function RewardsPage({
           >
             {refresh ? (
               <IssuanceRefresh
-                key={refresh.scope}
+                key={originalOnly ? refresh.readId : refresh.scope}
                 readId={refresh.readId}
                 summary={refresh.summary}
                 cappedOnly={navigation.cappedOnly}
@@ -1786,12 +1788,12 @@ export default async function RewardsPage({
                 }))}
                 refreshHref={refreshHref}
               >
-                {lookupRead && (
+                {revocationRead && (
                   <IssuanceRevocations
-                    key={`revocations-${lookupRead.readId}`}
-                    scope={lookupRead.scope}
+                    key={`revocations-${revocationRead.readId}`}
+                    scope={revocationRead.scope}
                     restartHref={pageHref(session, '/rewards#issuance', {
-                      issuanceRetry: lookupRead.readId,
+                      issuanceRetry: revocationRead.readId,
                     })}
                     receiptLimit={ISSUANCE_OUTCOME_LIMIT}
                     csrf={session.csrfToken}
@@ -1803,7 +1805,7 @@ export default async function RewardsPage({
                     key={lookupRead.readId}
                     initialResult={issuanceDetail}
                     navigation={navigation}
-                    historyRetry={historyOutage ? lookupRead.readId : undefined}
+                    historyRetry={historyOutage || originalOnly ? lookupRead.readId : undefined}
                     csrf={session.csrfToken}
                     submission={mintSubmissionId(session)}
                   />

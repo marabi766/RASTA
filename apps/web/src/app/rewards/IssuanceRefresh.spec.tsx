@@ -2329,6 +2329,72 @@ it('looks up a missing reference, award and subsequent compensation while histor
   expect(view.container).not.toHaveTextContent(/۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱/);
 });
 
+it('confirms a late reversal separately from original-only history and refuses stale receipts', async () => {
+  const session = member();
+  const originalOnly = {
+    source: 'FIXTURE',
+    history: [{ issuanceId: revoked.issuanceId, originalPoints: revoked.originalPoints }],
+    summary: { originalPoints: reversedBreakdown.originalPoints },
+  };
+  const view = render(await page(originalOnly, session, 200, 'all'));
+  const region = within(issuanceRegion());
+  const input = region.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });
+  expect(input).toHaveAccessibleDescription(/جداگانه بررسی کنید/);
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  const receipt = { name: 'مشاهدهٔ رسید کسر امتیاز' };
+  const receiptRef = 'ab'.repeat(32);
+  const confirmed = { ...reversedBreakdown, receiptRef };
+  expect(region.queryByRole('button', receipt)).toBeNull();
+  expect(region.getByRole('listitem')).toHaveTextContent('اصلاح بابت ابطالدر دسترس نیست');
+  expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+  gateway
+    .mockClear()
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', outcome: beforeReversal }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', outcome: reversedBreakdown }))
+    .mockResolvedValueOnce(json({}, { status: 503 }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', receipt: confirmed }))
+    .mockResolvedValueOnce(
+      json({ source: 'FIXTURE', receipt: { ...confirmed, organizationId: 'ORG-B' } }),
+    );
+
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(lookup.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  expect(await lookup.findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۲٬۰۰۱');
+  expect(lookup.queryByRole('button', receipt)).toBeNull();
+  fireEvent.click(lookup.getByRole('button', { name: 'بررسی دوبارهٔ امتیاز همین صدور' }));
+  const read = await lookup.findByRole('button', receipt);
+  fireEvent.click(read);
+  fireEvent.click(read);
+  expect(await lookup.findByRole('alert')).toHaveTextContent('رسید کسر امتیاز تأیید نشد');
+  expect(lookup.queryByRole('status')).toBeNull();
+  fireEvent.click(lookup.getByRole('button', { name: 'تلاش دوباره برای دریافت رسید کسر امتیاز' }));
+  expect(await lookup.findByText(receiptRef)).toHaveAttribute('dir', 'ltr');
+  expect(lookup.getByRole('status')).toHaveTextContent('اصلاح بابت ابطال−۲٬۰۰۱');
+  expect(region.getByRole('listitem')).toHaveTextContent('امتیاز باقی‌ماندهدر دسترس نیست');
+  fireEvent.click(lookup.getByRole('button', receipt));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('رسید کسر امتیاز تأیید نشد');
+  expect(view.container.innerHTML).not.toContain(receiptRef);
+  expect(view.container).not.toHaveTextContent(/−۲٬۰۰۱|۵٬۰۰۰|۲٬۹۹۹/);
+  expect(window.location.href).not.toContain(revoked.issuanceId);
+  expect(window.location.href).not.toContain(receiptRef);
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(gateway).toHaveBeenCalledTimes(5);
+  gateway.mock.calls.forEach(([url, init], index) => {
+    expect(String(url)).toBe(issuanceUrl + (index < 2 ? '/outcome' : '/compensation-receipt'));
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: revoked.issuanceId }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+});
+
 const retryDetail = { name: 'دریافت دوبارهٔ جزئیات این صدور' };
 
 it('retries retained evidence privately and clears it on a fresh miss without changing points', async () => {
