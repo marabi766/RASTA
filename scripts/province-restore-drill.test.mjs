@@ -4264,6 +4264,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 const spawn = child.spawn;
 child.spawn = (command, args, options) => {
+  if (command === 'docker' && args.includes('down') && fs.existsSync('interrupt-cleanup'))
+    process.emit('SIGTERM');
   if (command === 'docker') return spawn(process.execPath, ['transport.cjs', ...args], options);
   if (command !== process.execPath || !args[0].endsWith('/province-bundle-plan.mjs')) throw Error();
   return spawn(command, args, options);
@@ -4699,7 +4701,11 @@ function verifySnapshotFailure({ report, status, stdout }, phase, database) {
   assert.equal(report.passed, false);
   assert.equal(report.province, undefined);
   assert.equal(JSON.parse(stdout).provinceInputs, undefined);
-  if (!database || !report.cleanup.passed) assert.equal(report.provinceInputs, undefined);
+  if (phase === 'rollback verification' && report.cleanup.passed && !report.interrupted) {
+    assert.deepEqual(report.provinceInputs.databases, databases);
+    assert.ok(!stdout.includes(report.provinceInputs.pin));
+    assert.ok(!stdout.includes(report.provinceInputs.candidate.pin));
+  } else if (!database || !report.cleanup.passed) assert.equal(report.provinceInputs, undefined);
   assert.deepEqual(JSON.parse(stdout).provinceFailure, report.provinceFailure);
   assert.equal(report.provinceFailure.phase, phase);
   assert.equal(report.provinceFailure.database, database);
@@ -4793,8 +4799,8 @@ for (const damage of [
   'change-restored-build',
   'swap-restored-quotes',
 ]) {
-  test(`guarded planned rollback withholds evidence after ${damage}`, (t) => {
-    const { root, execute } = guardedFixture(t, 'clean', true);
+  test(`guarded planned rollback withholds evidence after ${damage}`, async (t) => {
+    const { root, execute, trusted, bundle } = guardedFixture(t, 'clean', true);
     writeFileSync(join(root, damage), '');
     const result = execute(undefined, provinceOptions('planned-rollback'));
     const selections = readFileSync(join(root, 'boots'), 'utf8')
@@ -4820,6 +4826,26 @@ for (const damage of [
     if (damage === 'unhealthy-candidate') {
       verifyReadbacks(result.operations, 1);
       verifySnapshotFailure(result, 'rollback verification');
+      const retry = guardedAttempt(mkdtempSync(join(root, 'retry-')), trusted, bundle, true);
+      const clean = verifySnapshotRollback(t, 'planned-rollback', retry);
+      const { replaced, ...previous } = clean.province.recovery;
+      assert.deepEqual(result.report.provinceInputs, {
+        ...previous,
+        candidate: replaced,
+        action: 'planned-rollback',
+      });
+      const inspect = await platformValidator();
+      const digest = createHash('sha256').update(bundle.dumpManifest).digest('hex');
+      const source = digestProfile({ provinceId: 'آزمایش', modules });
+      const services = requiredRestores.map(({ service }) => ({ service, label: service }));
+      const failure = inspect(JSON.stringify(result.report), digest, source, services);
+      assert.equal(failure.kind, 'unfinished');
+      assert.ok(failure.recheck);
+      assert.equal(failure.recheck.target, null);
+      assert.equal(
+        inspect(JSON.stringify(clean), digest, source, services, failure.recheck).kind,
+        'planned',
+      );
     } else {
       verifySnapshotFailure(result, 'transaction check', 'rasta_procurement');
       assert.equal(result.operations.at(-1), 'transactions rasta_procurement');
@@ -4918,6 +4944,7 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   const failure = inspectDrillDetails(firstReport.toString('utf8'), manifestHash, source, services);
   assert.equal(failure.kind, 'unfinished');
   assert.ok(failure.recheck);
+  assert.ok(failure.recheck.target);
   assert.equal(failure.recheck.target.service, second.slice('rasta_'.length));
   assert.equal(
     inspectDrillDetails(JSON.stringify(clean), manifestHash, source, services, failure.recheck)
@@ -4945,6 +4972,21 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   assert.deepEqual(readFileSync(join(root, 'report.json')), firstReport);
   assert.deepEqual(readFileSync(join(mismatch.root, 'report.json')), secondReport);
 });
+
+for (const stop of ['leftover', 'interrupt-cleanup']) {
+  test(`a stopped rollback with ${stop} withholds private retry inputs`, (t) => {
+    const { root, execute } = guardedFixture(t, 'clean', true);
+    writeFileSync(join(root, 'unhealthy-candidate'), '');
+    writeFileSync(join(root, stop), '');
+    const result = execute(undefined, provinceOptions('planned-rollback'));
+    if (stop === 'leftover') assert.deepEqual(result.report.cleanup.leftovers, ['volume']);
+    else {
+      assert.equal(result.report.interrupted, true);
+      assert.deepEqual(result.report.signals, [{ signal: 'SIGTERM', duringCleanup: true }]);
+    }
+    verifySnapshotFailure(result, 'rollback verification');
+  });
+}
 
 test('a failed database check with leftover resources withholds private retry inputs', (t) => {
   const { root, execute } = guardedFixture(t, 'clean', true);
@@ -4986,6 +5028,7 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
       assert.equal(report.cleanup.passed, true);
       if (damage === 'change-build') {
         const steps = verifySnapshotFailure(result, 'rollback verification');
+        assert.equal(report.provinceInputs.action, fault);
         verifyReadbacks(operations, 1);
         assert.match(
           steps,

@@ -269,10 +269,15 @@ function writeReport({ durable = false, final = false } = {}) {
     if (province && !snapshot.passed) {
       if (final) {
         snapshot.provinceFailure = provinceFailure();
-        // Keep retry inputs in the final private report only. A partial import
-        // has no rollback readback and cannot carry a restart recommendation.
+        // A stopped rollback has no verified readback. Only a clean, uninterrupted
+        // stop can bind a full-set retry, and only in the final private report.
+        const stoppedRollback =
+          snapshot.provinceFailure &&
+          snapshot.provinceFailure.phase === provinceTools.ROLLBACK_VERIFICATION &&
+          snapshot.interrupted === false &&
+          snapshot.signals.length === 0;
         if (
-          snapshot.provinceFailure?.database &&
+          (snapshot.provinceFailure?.database || stoppedRollback) &&
           snapshot.cleanup.passed &&
           !snapshot.reportWriteFailures &&
           !snapshot.province &&

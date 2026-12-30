@@ -40,7 +40,7 @@ import {
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
-  type DatabaseRecheck,
+  type DrillRecheck,
   type DrillInspection,
   type EvidenceSection,
   type MatchedDrill,
@@ -508,7 +508,7 @@ function DumpVerification({
   entries: readonly DumpEntry[];
   batch: DumpSetStatus | null;
   setBatch: (next: DumpSetStatus | null, matched?: boolean) => void;
-  target?: BackupTarget;
+  target?: DrillRecheck['target'];
   locked: boolean;
 }): ReactElement {
   const picker = useId();
@@ -586,59 +586,66 @@ function DumpVerification({
           onSelect={(files) => checkSet(files, batch)}
         />
       )}
-      <p className="font-semibold">
-        {target ? `بررسی دوبارهٔ پشتیبان سرویس ${target.label}` : 'تطبیق یک فایل پشتیبان با فهرست'}
-      </p>
-      <p id={hint} className="text-content-muted">
-        {target
-          ? 'فایل اصلی همین سرویس را با نام ثبت‌شده و پسوند'
-          : 'سرویس و سپس فایل پشتیبان آن با پسوند'}{' '}
-        <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi>{' '}
-        فایل تا {fa.format(MAX_DUMP_BYTES)} بایت فقط در همین مرورگر بررسی می‌شود. فایل و نام آن
-        ارسال نمی‌شوند. این تطبیق اصالت فهرست یا موفقیت بازیابی را تأیید نمی‌کند.
-      </p>
-      <Field label="سرویس فایل پشتیبان">
-        {(control) => (
-          <select
-            {...control}
-            className={controlClassName}
-            value={selected}
-            disabled={reading || !!target}
-            onChange={(event) => {
-              if (reading || target) return;
-              setSelected(event.currentTarget.value);
-              setStatus(null);
-              setBatch(null);
-            }}
-          >
-            <option value="">سرویس را انتخاب کنید</option>
-            {entries.map(({ label }, index) => (
-              <option key={index} value={index}>
-                {label}
-              </option>
-            ))}
-          </select>
-        )}
-      </Field>
-      {entry && !oversized && (
-        <label htmlFor={picker} className={pickerStyle}>
-          <Files size={17} aria-hidden />
-          <span id={`${picker}-label`}>انتخاب فایل پشتیبان</span>
-          <input
-            id={picker}
-            type="file"
-            accept=".dump"
-            aria-labelledby={`${picker}-label`}
-            aria-describedby={hint}
-            disabled={reading}
-            className="sr-only"
-            onChange={check}
-          />
-        </label>
+      {target !== null && (
+        <>
+          <p className="font-semibold">
+            {target
+              ? `بررسی دوبارهٔ پشتیبان سرویس ${target.label}`
+              : 'تطبیق یک فایل پشتیبان با فهرست'}
+          </p>
+          <p id={hint} className="text-content-muted">
+            {target
+              ? 'فایل اصلی همین سرویس را با نام ثبت‌شده و پسوند'
+              : 'سرویس و سپس فایل پشتیبان آن با پسوند'}{' '}
+            <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر انگشت{' '}
+            <bdi dir="ltr">SHA-256</bdi> فایل تا {fa.format(MAX_DUMP_BYTES)} بایت فقط در همین مرورگر
+            بررسی می‌شود. فایل و نام آن ارسال نمی‌شوند. این تطبیق اصالت فهرست یا موفقیت بازیابی را
+            تأیید نمی‌کند.
+          </p>
+          <Field label="سرویس فایل پشتیبان">
+            {(control) => (
+              <select
+                {...control}
+                className={controlClassName}
+                value={selected}
+                disabled={reading || !!target}
+                onChange={(event) => {
+                  if (reading || target) return;
+                  setSelected(event.currentTarget.value);
+                  setStatus(null);
+                  setBatch(null);
+                }}
+              >
+                <option value="">سرویس را انتخاب کنید</option>
+                {entries.map(({ label }, index) => (
+                  <option key={index} value={index}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          {entry && !oversized && (
+            <label htmlFor={picker} className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              <span id={`${picker}-label`}>انتخاب فایل پشتیبان</span>
+              <input
+                id={picker}
+                type="file"
+                accept=".dump"
+                aria-labelledby={`${picker}-label`}
+                aria-describedby={hint}
+                disabled={reading}
+                className="sr-only"
+                onChange={check}
+              />
+            </label>
+          )}
+          <p role="status" aria-atomic="true">
+            {oversized ? dumpMessages.unsupported : status && dumpMessages[status]}
+          </p>
+        </>
       )}
-      <p role="status" aria-atomic="true">
-        {oversized ? dumpMessages.unsupported : status && dumpMessages[status]}
-      </p>
     </div>
   );
 }
@@ -886,7 +893,7 @@ function BackupView({ services, source }: Props): ReactElement {
       pair: InventoryPair;
       entries?: readonly DumpEntry[];
       batch?: DumpSetStatus | null;
-      recheck?: DatabaseRecheck;
+      recheck?: DrillRecheck;
       rechecked?: boolean;
       generation?: number;
     }>({
@@ -898,7 +905,7 @@ function BackupView({ services, source }: Props): ReactElement {
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
-  const blocked = !!recheck && !rechecked && batch?.kind !== 'match';
+  const blocked = !!recheck && batch?.kind !== 'match' && (!recheck.target || !rechecked);
   const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
     (raw) =>
       reportSource?.manifestHash
@@ -1101,8 +1108,10 @@ function BackupView({ services, source }: Props): ReactElement {
               {recheck && (
                 <p role="status" aria-atomic="true">
                   {blocked
-                    ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`
-                    : 'فایل با فهرست هم‌خوان است. تمرین را با همین ساخت‌ها و سناریو برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی از ابتدا تکرار کنید. فقط گزارش جدید تمرین موفق با پاک‌سازی کامل را انتخاب کنید.'}
+                    ? recheck.target
+                      ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`
+                      : 'تأیید بازگشت ناتمام مانده است. برای انتخاب گزارش جایگزین، ابتدا همهٔ فایل‌های پشتیبان را در همین صفحه دوباره بررسی کنید.'
+                    : `${recheck.target ? 'فایل با فهرست هم‌خوان است.' : 'همهٔ فایل‌ها با فهرست هم‌خوان هستند.'} تمرین را با همین ساخت‌ها و سناریو برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی از ابتدا تکرار کنید. فقط گزارش جدید تمرین موفق با پاک‌سازی کامل را انتخاب کنید.`}
                 </p>
               )}
               <p>
