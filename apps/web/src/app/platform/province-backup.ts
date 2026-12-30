@@ -113,6 +113,19 @@ function inspectList(
   return { key, missing: [...remaining.values()], entries };
 }
 
+function expectedDatabases(
+  source: string,
+  services: readonly BackupTarget[],
+): ReadonlyMap<string, string> | null {
+  if (!digest.test(source) || !services.length) return null;
+  const expected = new Map(services.map((target) => [databaseName(target), target.label]));
+  return expected.size === services.length ? expected : null;
+}
+
+function dumpBytes(entries: readonly DumpEntry[]): bigint {
+  return entries.reduce((sum, entry) => sum + BigInt(entry.bytes), 0n);
+}
+
 // Classify each list independently so that a bad first file cannot hide a valid
 // second one. A replacement must pass the same checks as a fresh two-file import.
 function inspectSelection(
@@ -124,10 +137,9 @@ function inspectSelection(
 ): Inspection {
   const invalid = { kind: 'invalid' } as const;
   const inputs = retained ? [retained, ...contents] : contents;
-  if (inputs.length < 1 || inputs.length > 2 || !digest.test(source) || !services.length)
-    return { result: invalid, pair: {} };
-  const expected = new Map(services.map((target) => [databaseName(target), target.label]));
-  if (expected.size !== services.length) return { result: invalid, pair: {} };
+  if (inputs.length < 1 || inputs.length > 2) return { result: invalid, pair: {} };
+  const expected = expectedDatabases(source, services);
+  if (!expected) return { result: invalid, pair: {} };
   const pair: InventoryPair = {};
   const missing = { targets: [] as string[], dumps: [] as string[] };
   let failure: Failure | undefined;
@@ -160,7 +172,7 @@ function inspectSelection(
   // A complete backup alone can verify a dump even while waiting for the restore list.
   if (picker === 'individual' && !pair.targets)
     return { result: { kind: 'waiting' }, pair, entries };
-  const bytes = entries.reduce((sum, entry) => sum + BigInt(entry.bytes), 0n);
+  const bytes = dumpBytes(entries);
   return {
     result: { kind: pair.targets ? 'listed' : 'dump', count: expected.size, bytes },
     pair,
@@ -181,36 +193,59 @@ export function inspectBackup(
   ).result;
 }
 
+export type DestinationPartner = { readonly role: Role; readonly file: File };
+type DestinationFailure = Failure['error'] | 'incomplete';
 export type DestinationInspection =
-  | { kind: 'invalid' | 'unreadable' | 'mismatch' | 'incomplete' }
+  | { kind: DestinationFailure; partner?: DestinationPartner }
   | { kind: 'listed'; entries: readonly DumpEntry[]; bytes: bigint };
 
-// Only a complete pair for the staged profile can supply expected dump bytes.
-// Keep the validated entries, without retaining raw files or creating a recovery reference.
+async function readDestinationList(
+  { file, size }: { file: File; size: number },
+  source: string,
+  expected: ReadonlyMap<string, string>,
+): Promise<{ key: Role; entries: DumpEntry[] } | { error: DestinationFailure }> {
+  try {
+    const bytes = await readExactBytes(file, size);
+    if (!bytes) return { error: 'unreadable' };
+    const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    const list = inspectList(raw, source, expected);
+    if ('error' in list) return list;
+    return list.missing.length ? { error: 'incomplete' } : list;
+  } catch {
+    return { error: 'unreadable' };
+  }
+}
+
+// Keep only a complete partner's File on failure. Reread both files on retry,
+// then release both handles before offering any destination dump checks.
 export async function inspectDestinationLists(
   files: readonly File[],
   source: string,
   services: readonly BackupTarget[],
+  partner?: DestinationPartner,
 ): Promise<DestinationInspection> {
   try {
-    if (files.length !== DESTINATION_LIST_COUNT) return { kind: 'invalid' };
-    const lists = files.map((file) => ({ file, size: file.size }));
+    const expected = expectedDatabases(source, services);
+    if (!expected) return { kind: 'invalid' };
+    if (files.length !== (partner ? 1 : DESTINATION_LIST_COUNT))
+      return { kind: 'invalid', partner };
+    const selected = partner ? [partner.file, ...files] : files;
+    const lists = selected.map((file) => ({ file, size: file.size }));
     if (lists.some(({ size }) => !Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES))
-      return { kind: 'invalid' };
-    const contents = await Promise.all(
-      lists.map(async ({ file, size }) => {
-        const bytes = await readExactBytes(file, size);
-        if (!bytes) return null;
-        const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-        return { raw, size };
-      }),
+      return { kind: 'invalid', partner };
+    const [first, second] = await Promise.all(
+      lists.map((list) => readDestinationList(list, source, expected)),
     );
-    if (!contents.every((input) => input !== null)) return { kind: 'unreadable' };
-    const { result, entries } = inspectSelection(contents, source, services);
-    if (result.kind === 'listed' && entries)
-      return { kind: 'listed', entries, bytes: result.bytes };
-    if (result.kind === 'mismatch' || result.kind === 'incomplete') return { kind: result.kind };
-    return { kind: 'invalid' };
+    if ('error' in first) {
+      if ('error' in second || second.key === partner?.role) return { kind: first.error };
+      return { kind: first.error, partner: { role: second.key, file: selected[1] } };
+    }
+    if (partner && first.key !== partner.role) return { kind: 'invalid' };
+    if ('error' in second)
+      return { kind: second.error, partner: { role: first.key, file: selected[0] } };
+    if (first.key === second.key) return { kind: 'invalid', partner };
+    const entries = first.key === 'dumps' ? first.entries : second.entries;
+    return { kind: 'listed', entries, bytes: dumpBytes(entries) };
   } catch {
     return { kind: 'unreadable' };
   }

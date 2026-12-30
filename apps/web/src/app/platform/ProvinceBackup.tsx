@@ -29,6 +29,7 @@ import {
   type BackupTarget,
   type DestinationCheck,
   type DestinationInspection,
+  type DestinationPartner,
   type DumpCheck,
   type DumpEntry,
   type DumpRepair,
@@ -658,10 +659,9 @@ interface Props {
 const destinationMessages = {
   unchecked: 'فهرست‌های پشتیبان مقصد بررسی نشده‌اند. می‌توانید طرح را برای بررسی بعدی دریافت کنید.',
   reading: 'در حال بررسی فهرست‌های مقصد…',
-  invalid: 'دو فهرست معتبر و متفاوت پشتیبان و بازیابی مقصد را با هم انتخاب کنید.',
-  unreadable: 'خواندن فهرست‌های مقصد ممکن نشد. فایل‌ها را دوباره انتخاب کنید.',
-  mismatch:
-    'اثر انگشت یکی از فهرست‌ها با نمایهٔ مقصد مطابقت ندارد. هر دو فایل را از بستهٔ مقصد انتخاب کنید.',
+  invalid: 'برای بررسی مقصد به دو فهرست معتبر و متفاوت پشتیبان و بازیابی نیاز است.',
+  unreadable: 'خواندن فهرست‌های مقصد ممکن نشد.',
+  mismatch: 'اثر انگشت یکی از فهرست‌ها با نمایهٔ مقصد مطابقت ندارد.',
   incomplete: 'فهرست‌ها همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند.',
   listed: 'اثر انگشت هر دو فهرست و پوشش پایگاه‌های داده با نمایهٔ مقصد مطابقت دارند.',
 };
@@ -743,6 +743,8 @@ function DestinationReviewView({
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const [review, setReview] = useState<DestinationReview>({ kind: 'unchecked' });
+  const partner = 'partner' in review ? review.partner : undefined;
+  const retryPicker = picker + '-retry';
   const batch = review.kind === 'listed' ? review.batch : undefined;
   const planning = review.kind === 'unchecked' || (review.kind === 'listed' && !batch);
   const summary =
@@ -757,14 +759,18 @@ function DestinationReviewView({
     [],
   );
 
-  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  async function select(
+    event: ChangeEvent<HTMLInputElement>,
+    retained?: DestinationPartner,
+  ): Promise<void> {
     const attempt = ++ticket.current;
-    const files = takeFiles(event.currentTarget, DESTINATION_LIST_COUNT);
+    const files = takeFiles(event.currentTarget, retained ? 1 : DESTINATION_LIST_COUNT);
     setReview({ kind: 'reading' });
     const result = await inspectDestinationLists(
       files,
       source,
       services.map((service) => ({ service, label: 'پشتیبان مقصد' })),
+      retained,
     );
     if (attempt === ticket.current) setReview(result);
   }
@@ -808,6 +814,25 @@ function DestinationReviewView({
             onChange={select}
           />
         </label>
+        {partner && (
+          <label htmlFor={retryPicker} className={pickerStyle}>
+            <Files size={17} aria-hidden />
+            <span id={retryPicker + '-label'}>
+              {partner.role === 'dumps'
+                ? 'جایگزینی فهرست بازیابی مقصد'
+                : 'جایگزینی فهرست پشتیبان مقصد'}
+            </span>
+            <input
+              id={retryPicker}
+              type="file"
+              accept=".json,application/json"
+              aria-labelledby={retryPicker + '-label'}
+              aria-describedby={retryPicker + '-hint'}
+              className="sr-only"
+              onChange={(event) => select(event, partner)}
+            />
+          </label>
+        )}
         {review.kind !== 'unchecked' && (
           <Button
             type="button"
@@ -832,6 +857,13 @@ function DestinationReviewView({
       )}
       <div id={statusId} role="status" aria-atomic="true">
         <p>{destinationMessages[review.kind]}</p>
+        {partner && (
+          <p id={retryPicker + '-hint'}>
+            {partner.role === 'dumps' ? 'فهرست پشتیبان مقصد' : 'فهرست بازیابی مقصد'} در این صفحه نگه
+            داشته شد. فقط فهرست دیگر را از همان بسته جایگزین کنید. هر دو فهرست دوباره بررسی می‌شوند.
+            سپس مجموعهٔ کامل فایل‌های پشتیبان را برای تطبیق دوباره انتخاب کنید.
+          </p>
+        )}
         {review.kind === 'listed' && <p>{destinationDumpMessage(batch, review.entries.length)}</p>}
         {planning && plan !== null && (
           <p>این طرح فقط برای برنامه‌ریزی است و گواه تطبیق فایل‌های پشتیبان نیست.</p>
