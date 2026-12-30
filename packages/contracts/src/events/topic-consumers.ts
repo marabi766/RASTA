@@ -104,6 +104,7 @@ export const TOPIC_CONSUMERS = Object.freeze({
       'rasta.insurance.v1',
       'rasta.maintenance.v1',
       'rasta.marketplace.v1',
+      'rasta.procurement.v1',
       'rasta.supplier.v1',
     ] as const),
     deadLetterTopic: 'rasta.notification.v1.dlq',
