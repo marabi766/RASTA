@@ -691,6 +691,13 @@ describe('province recovery evidence', () => {
       const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
       const repairPicker = 'جایگزینی فایل پشتیبان مقصد';
       const drillPicker = 'انتخاب گزارش تمرین بازیابی مقصد';
+      const drillPrevious = previousFile + ' در تمرین مقصد';
+      const drillCandidate = candidateFile + ' در تمرین مقصد';
+      const drillProfile = 'اثر انگشت مورد انتظار نمایهٔ پیشنهادی در تمرین مقصد';
+      const drillProfileFile = 'انتخاب فایل تطبیق مقصد در تمرین مقصد';
+      const candidateMatched = /شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/;
+      const drillProfileMatched =
+        /اثر انگشت نمایهٔ ساخت ردشده با اثر انگشت نمایهٔ پیشنهادی هم‌خوان است/;
       const drillMatched = /شواهد تمرین با فهرست پشتیبان، نمایه و سرویس‌های مقصد هم‌خوان است/;
       const drillMismatch = /شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/;
       const drillPending = /گزارش تمرین بازیابی مقصد هنوز بررسی نشده است/;
@@ -717,6 +724,24 @@ describe('province recovery evidence', () => {
           new File([inventory], 'never-render-targets.json'),
           new File([manifest], 'never-render-dumps.json'),
         );
+      }
+
+      async function matchDestinationRehearsal(): Promise<void> {
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        await screen.findByLabelText(drillPicker);
+        replace(drillPicker, file(rehearsal));
+        await screen.findByText(drillMatched);
+      }
+
+      function evidenceFile(targetDigest: string, modules: readonly string[]): File {
+        const evidence = JSON.stringify({
+          format: 'province-change-evidence-v1',
+          targetDigest,
+          modules,
+        });
+        return new File([evidence], 'never-render-plan.json');
       }
 
       function destination(
@@ -767,12 +792,7 @@ describe('province recovery evidence', () => {
         toggle('تجمیع تقاضاها');
         toggle('استعلام محرمانهٔ قیمت');
         const modules = [...active.modules].sort();
-        const evidence = JSON.stringify({
-          format: 'province-change-evidence-v1',
-          targetDigest: recovery.profileDigest,
-          modules,
-        });
-        replace('انتخاب فایل طرح', new File([evidence], 'never-render-plan.json'));
+        replace('انتخاب فایل طرح', evidenceFile(recovery.profileDigest, modules));
         const target = 'انتخاب نمایهٔ مقصد طرح';
         await screen.findByLabelText(target);
         const staged = JSON.stringify({ provinceId: active.provinceId, modules });
@@ -781,10 +801,14 @@ describe('province recovery evidence', () => {
         return { container, request, store, toggle, href };
       }
 
-      it('checks the exact destination manifest locally without changing either download or binding a checklist', async () => {
+      it('matches the exact destination manifest, build files and candidate profile locally without changing downloads or binding a checklist', async () => {
         const { container, request, store, href } = await openReverse();
         const padded = setManifest + '\n';
-        const reviewed = { ...recovery, dumpManifestSha256: hash(padded) };
+        const reviewed = {
+          ...recovery,
+          rejected: { ...recovery.rejected, profileDigest: source },
+          dumpManifestSha256: hash(padded),
+        };
         chooseLists(padded);
         await screen.findByLabelText(destinationPicker);
         expect(screen.queryByLabelText(drillPicker)).toBeNull();
@@ -794,6 +818,19 @@ describe('province recovery evidence', () => {
         replace(drillPicker, file(reportText({ recovery: reviewed })));
         expect(await screen.findByText(drillMatched)).toHaveTextContent(/پاسخ ۵۰۳/);
         expect(screen.queryByLabelText(expectedPin)).toBeNull();
+        replace(drillPrevious, digestFile(reviewed.pin));
+        replace(drillCandidate, digestFile(reviewed.rejected.pin));
+        replace(drillProfileFile, evidenceFile(source, ['parts']));
+        await waitFor(() => {
+          const matches = screen.getByText(pinMatched);
+          expect(matches).toHaveTextContent(candidateMatched);
+          expect(matches).toHaveTextContent(drillProfileMatched);
+        });
+        expect(screen.getByText(drillMatched)).toBeVisible();
+        expect(screen.queryByText(matched)).toBeNull();
+        expect(screen.queryByText(/برای دریافت یا تطبیق چک‌لیست/)).toBeNull();
+        expect(screen.queryByRole('link', { name: /چک‌لیست/ })).toBeNull();
+        expect(screen.queryByLabelText('انتخاب چک‌لیست قبلی')).toBeNull();
         expect(container.textContent).not.toMatch(
           /never-render|private-example|rasta_|[a-f0-9]{64}/,
         );
@@ -802,12 +839,62 @@ describe('province recovery evidence', () => {
 
         replace(drillPicker, file(rehearsal));
         expect(screen.queryByText(drillMatched)).toBeNull();
+        expect(screen.queryByText(pinMatched)).toBeNull();
         await screen.findByText(drillMismatch);
+        expect(screen.queryByLabelText(drillPrevious)).toBeNull();
         expect(downloadText(screen.getByRole('link', report))).toBe(before);
         expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
         expect(fetchRequest).not.toHaveBeenCalled();
         expect(request).not.toHaveBeenCalled();
         expect(store).not.toHaveBeenCalled();
+      });
+
+      it('requires confirmation for swapped build files and checks the candidate profile independently', async () => {
+        render(destination());
+        await matchDestinationRehearsal();
+        replace(drillPrevious, digestFile(recovery.rejected.pin));
+        replace(drillCandidate, digestFile(recovery.pin));
+        const confirm = await screen.findByRole('button', reassign);
+        expect(screen.getByText(reversedDigests)).toBeVisible();
+        expect(screen.queryByText(pinMatched)).toBeNull();
+        expect(screen.queryByText(candidateMatched)).toBeNull();
+        expect(screen.queryByText(drillMatched)).toBeNull();
+
+        const target = screen.getByLabelText(drillProfile);
+        fireEvent.change(target, { target: { value: recovery.profileDigest } });
+        fireEvent.click(confirm);
+        await waitFor(() =>
+          expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched),
+        );
+        expect(screen.queryByText(reversedDigests)).toBeNull();
+        expect(target).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.queryByText(drillMatched)).toBeNull();
+        fireEvent.change(target, { target: { value: recovery.rejected.profileDigest } });
+        expect(screen.getByText(drillProfileMatched)).toBeVisible();
+        expect(screen.getByText(drillMatched)).toBeVisible();
+        expect(screen.queryByText(matched)).toBeNull();
+      });
+
+      it('forgets comparisons and late file reads when switching destinations and returning', async () => {
+        const view = render(destination());
+        await matchDestinationRehearsal();
+        replace(drillPrevious, digestFile(recovery.pin));
+        await screen.findByText(pinMatched);
+        fireEvent.change(screen.getByLabelText(drillProfile), {
+          target: { value: recovery.rejected.profileDigest },
+        });
+        expect(screen.getByText(drillProfileMatched)).toBeVisible();
+        replace(drillCandidate, digestFile(recovery.rejected.pin));
+        expect(screen.getByText(/در حال بررسی فایل چکیدهٔ ساخت ردشده/)).toBeVisible();
+        view.rerender(destination(source));
+        expect(screen.queryByText(pinMatched)).toBeNull();
+        expect(screen.queryByLabelText(drillProfile)).toBeNull();
+        view.rerender(destination());
+        await matchDestinationRehearsal();
+        expect(screen.getByLabelText(drillProfile)).toHaveValue('');
+        expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+        expect(screen.getByText(/شناسهٔ ساخت ردشده هنوز بررسی نشده است/)).toBeVisible();
+        expect(screen.getByText(/اثر انگشت نمایهٔ پیشنهادی هنوز بررسی نشده است/)).toBeVisible();
       });
 
       it('rejects source evidence even with the reviewed digest and requires every destination service', async () => {
@@ -827,6 +914,7 @@ describe('province recovery evidence', () => {
         );
         await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
         expect(screen.queryByText(drillMatched)).toBeNull();
+        expect(screen.queryByLabelText(drillCandidate)).toBeNull();
         expect(screen.getByText(confirmed)).toBeVisible();
       });
 
@@ -888,12 +976,7 @@ describe('province recovery evidence', () => {
 
       it('forgets matched and in-flight rehearsals on dump replacement, including a one-file repair', async () => {
         render(destination());
-        chooseLists();
-        await screen.findByLabelText(destinationPicker);
-        replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
-        replace(drillPicker, file(rehearsal));
-        await screen.findByText(drillMatched);
+        await matchDestinationRehearsal();
 
         replace(destinationPicker, new File([contents[1]], files[0].name), ...files.slice(1));
         expect(screen.queryByText(drillMatched)).toBeNull();
