@@ -14,12 +14,12 @@ import {
   type IssuanceReversalSimulation,
 } from './issuance-reversal-simulation';
 
-const reference = issuanceReversalScope.extend({
+export const issuanceFixtureReference = issuanceReversalScope.extend({
   grantId: issuanceReversalScope.shape.issuanceId,
   ruleId: frozenIssuanceGrantSchema.shape.ruleId,
 });
 const fixtureTriggerPrefix = 'FIXTURE_ISSUANCE_';
-const storedGrant = reference.extend({
+const storedGrant = issuanceFixtureReference.extend({
   triggerEvent: z.string(),
   periodKey: z.string(),
   occurredAt: z.date(),
@@ -86,7 +86,7 @@ export async function recoverPostedIssuanceRevocation(
  * the visit and commit any append in the same transaction before returning. */
 export interface IssuanceFixtureStorage {
   withLockedGrant<T>(
-    key: Readonly<z.infer<typeof reference>>,
+    key: Readonly<z.infer<typeof issuanceFixtureReference>>,
     visit: (row: unknown, offsets: readonly unknown[], append: Append) => Promise<T>,
   ): Promise<T | null>;
 }
@@ -172,7 +172,7 @@ export class IssuanceFixtureRecovery {
   }
 
   constructor(
-    private readonly owner: IssuancePostingFixtureStore['owner'],
+    readonly owner: IssuancePostingFixtureStore['owner'],
     private readonly storage: IssuanceFixtureStorage,
   ) {}
 
@@ -207,7 +207,7 @@ export class IssuanceFixtureRecovery {
       append: Append,
     ) => T | null | Promise<T | null>,
   ): Promise<T | null> {
-    const key = reference.safeParse(input).data;
+    const key = issuanceFixtureReference.safeParse(input).data;
     const time = asOf instanceof Date ? asOf.getTime() : NaN;
     if (
       process.env.NODE_ENV !== 'test' ||

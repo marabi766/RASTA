@@ -75,16 +75,23 @@ export interface IssuanceReconciliationPage {
   readonly retryPage?: Pick<z.infer<typeof reconciliationPage>, 'cursor' | 'limit'>;
 }
 
+interface IndexedIssuance<T> {
+  readonly beneficiaryUserId: string;
+  readonly tenantPosition: number;
+  readonly beneficiaryPosition?: number;
+  readonly reversal: T;
+}
+
+export type IndexedFixtureGrant = IndexedIssuance<{
+  readonly fixtureOwner: Owner;
+  reconcile(scope: Scope, asOf: Date): Promise<ReconciliationResult>;
+}>;
+
 interface PostedIndex {
   readonly ids: readonly string[];
-  get(issuanceId: string):
-    | {
-        readonly beneficiaryUserId: string;
-        readonly tenantPosition: number;
-        readonly beneficiaryPosition?: number;
-        readonly reversal: IssuanceReversalSimulation;
-      }
-    | undefined;
+  get(
+    issuanceId: string,
+  ): IndexedIssuance<IssuanceReversalSimulation> | IndexedFixtureGrant | undefined;
 }
 
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
@@ -390,7 +397,7 @@ export class IssuanceReversalSimulation {
     );
   }
 
-  /** Both the reopened posting store and standalone fixtures use this scan.
+  /** Reopened posting stores, standalone fixtures and persisted grants share this scan.
    * A missing beneficiary on a personal request must never widen its scope. */
   static async reconcilePostedPage(
     owner: Owner,
@@ -436,14 +443,14 @@ export class IssuanceReversalSimulation {
     const items: ReconciliationItem[] = [];
     for (const issuanceId of batch) {
       const award = index.get(issuanceId);
-      if (
-        !award ||
-        award.reversal.owner !== owner ||
-        (beneficiary && award.beneficiaryUserId !== beneficiary.beneficiaryUserId)
-      )
+      if (!award || (beneficiary && award.beneficiaryUserId !== beneficiary.beneficiaryUserId))
         return null;
+      const { reversal } = award;
+      const source =
+        reversal instanceof IssuanceReversalSimulation ? reversal.owner : reversal.fixtureOwner;
+      if (source !== owner) return null;
       const scope = { organizationId, beneficiaryUserId: award.beneficiaryUserId, issuanceId };
-      const result = await award.reversal.reconcile(scope, cutoff);
+      const result = await reversal.reconcile(scope, cutoff);
       if (issuanceDeliveryRefusal(organizationId) || !enabled(owner)) return null;
       items.push({ issuanceId, ...result });
     }
