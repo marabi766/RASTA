@@ -7,6 +7,7 @@ import { pageContext } from '@/server/page-context';
 import * as approvalStatus from '@/server/rfq-approval-status';
 import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
+import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './page';
@@ -16,6 +17,7 @@ import {
   submitRfqApprovalRequest,
 } from './selection-actions';
 
+jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
 jest.mock('./selection-actions', () => ({
   submitRfqApprovalPreview: jest.fn(),
   submitRfqApprovalReceiptLookup: jest.fn(),
@@ -91,10 +93,10 @@ beforeEach(() => {
     OIDC_CLIENT_ID: 'rasta-web',
     WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
     WEB_SESSION_SECRET: 'synthetic-test-session-key-for-preview-only',
-    RASTA_PROVINCE_PROFILE: rfqProfile,
     WEB_PROCUREMENT_DEMAND_ROLES: 'ORGANIZATION_ADMIN,PROCUREMENT_USER',
     WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'ORGANIZATION_ADMIN',
   });
+  startDeployment(rfqProfile);
   read.mockReset();
   write.mockReset();
   jest.mocked(submitRfqApprovalPreview).mockReset();
@@ -181,7 +183,7 @@ afterEach(() => {
 });
 
 it('blocks approval deep links and direct reads when RFQs are disabled', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+  startDeployment(procurementProfile);
   await expect(page()).rejects.toThrow('not found');
   for (const detail of [rfq, awarded]) {
     expect(await approvalStatus.fetchRfqApprovalStatus(buyer, detail)).toEqual({

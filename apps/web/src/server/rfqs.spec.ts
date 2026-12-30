@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import DiscoveryPage from '@/app/procurement/discovery/page';
 import { currentSession } from './current-session';
 import { pageContext, type PageParams } from './page-context';
+import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
@@ -28,6 +29,7 @@ import {
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 
+jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
 jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
@@ -50,7 +52,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   delete process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES;
   delete process.env.WEB_PROCUREMENT_DEMAND_ROLES;
-  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  startDeployment(rfqProfile);
   // Each test represents a separate deployment with one validated startup snapshot.
   jest.mocked(webServerEnv).mockReturnValue(loadWebServerEnv());
 });
@@ -286,6 +288,24 @@ it('refuses direct RFQ reads before the gateway when disabled', async () => {
   expect(await fetchRfqs(session, 'SUPPLIER')).toEqual({ kind: 'FORBIDDEN' });
   expect(gateway).not.toHaveBeenCalled();
 });
+it.each([
+  ['RFQ opt-in', procurementProfile, rfqProfile],
+  ['RFQ withdrawal', rfqProfile, procurementProfile],
+  [
+    'province change',
+    rfqProfile,
+    JSON.stringify({ provinceId: 'other', modules: ['procurement', 'rfq'] }),
+  ],
+] as const)('rejects live %s without contacting the gateway', async (_, startup, live) => {
+  startDeployment(startup);
+  expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: startup === rfqProfile });
+  process.env.RASTA_PROVINCE_PROFILE = live;
+  const gateway = reply(rfq);
+  expect(provinceDiscoveryEnabled()).toEqual({ procurement: false, rfq: false });
+  expect(await fetchAggregations(session)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await fetchRfq(session, rfq.id)).toEqual({ kind: 'FORBIDDEN' });
+  expect(gateway).not.toHaveBeenCalled();
+});
 it('refuses unauthorized list, detail and linked reads before the gateway', async () => {
   const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   const gateway = reply(rfq);
@@ -408,10 +428,12 @@ it('restores a historical RFQ link on both reads when RFQ is re-enabled alongsid
     rfqId: rfq.id,
   };
   for (const enabled of [true, false, true]) {
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-      provinceId: 'test',
-      modules: enabled ? ['rewards', 'rfq', 'procurement'] : ['rewards', 'procurement'],
-    });
+    startDeployment(
+      JSON.stringify({
+        provinceId: 'test',
+        modules: enabled ? ['rewards', 'rfq', 'procurement'] : ['rewards', 'procurement'],
+      }),
+    );
     const projected = { ...issued, rfqId: enabled ? rfq.id : null };
     reply({ items: [projected], nextCursor: null });
     expect(await fetchAggregations(session)).toMatchObject({
@@ -426,10 +448,12 @@ it('restores a historical RFQ link on both reads when RFQ is re-enabled alongsid
   }
 });
 it('rejects a redacted or foreign issued window when the buyer can read RFQs', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-    provinceId: 'test',
-    modules: ['procurement', 'rfq', 'rewards'],
-  });
+  startDeployment(
+    JSON.stringify({
+      provinceId: 'test',
+      modules: ['procurement', 'rfq', 'rewards'],
+    }),
+  );
   const issued = { ...aggregation, status: 'RFQ_ISSUED', closedAt: aggregation.closesAt };
   for (const row of [issued, { ...issued, organizationId: 'ORG-B', rfqId: rfq.id }]) {
     reply({ items: [row], nextCursor: 'private' });
@@ -446,7 +470,7 @@ it('rejects a redacted or foreign issued window when the buyer can read RFQs', a
 it.each([rfq.id, null])(
   'withholds issued links on both reads without a buyer grant (upstream %s)',
   async (rfqId) => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     const issued = {
       ...aggregation,
       status: 'RFQ_ISSUED',
@@ -547,7 +571,7 @@ describe('aggregation readiness against the window snapshot', () => {
   });
 });
 it('rejects links on unissued windows even when RFQ is disabled', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+  startDeployment(procurementProfile);
   const invalid = {
     ...aggregation,
     status: 'READY',
@@ -560,7 +584,7 @@ it('rejects links on unissued windows even when RFQ is disabled', async () => {
   expect((await fetchDemandAggregation(session, rfq)).kind).toBe('MALFORMED');
 });
 it.each(profiles.accepted)('enables RFQ discovery for opaque profile %#', (selection) => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(selection);
+  startDeployment(JSON.stringify(selection));
   expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: true });
 });
 it.each([

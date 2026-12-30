@@ -19,6 +19,7 @@ import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import * as unresolved from '@/server/unresolved-request';
+import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { ErrorState } from '@/ui';
@@ -39,6 +40,7 @@ let mockGrantSnapshot: Partial<
     'WEB_PROCUREMENT_RFQ_ISSUER_ROLES' | 'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES'
   >
 >;
+jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
   return {
@@ -145,7 +147,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
   mockGrantSnapshot = {};
-  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  startDeployment(rfqProfile);
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
@@ -424,10 +426,12 @@ it('rechecks the invitation grant after login even when the organization is unch
 });
 
 it('rechecks configured grants, links and detail reads on a pin switch within one token', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-    provinceId: 'آزمایشی',
-    modules: ['parts', 'insurance', 'rfq', 'rewards', 'procurement'],
-  });
+  startDeployment(
+    JSON.stringify({
+      provinceId: 'آزمایشی',
+      modules: ['parts', 'insurance', 'rfq', 'rewards', 'procurement'],
+    }),
+  );
   mockDemandRoles = ' OPERATOR, FLEET_MANAGER ';
   process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = ' CONTRACTOR, WORKSHOP ';
   const accessToken = actingAccessToken('ORG-A', ['FLEET_MANAGER'], {
@@ -1271,7 +1275,7 @@ it.each([
     mockDemandRoles = 'FLEET_MANAGER';
     const actor = member('ORG-A', 'FLEET_MANAGER');
     session.mockResolvedValue(actor);
-    process.env.RASTA_PROVINCE_PROFILE = profile;
+    startDeployment(profile);
     jest.mocked(unresolved.readUnresolved).mockResolvedValueOnce({ kind: 'NONE' });
     answer({ items: [], nextCursor: null });
     const searchParams = Promise.resolve({ ctx: pageContext(actor), q });
@@ -1292,7 +1296,7 @@ describe('aggregation-only profile', () => {
   const hidden =
     /view=buyer|view=supplier|استعلام‌های سازمان|دعوت‌های تأمین‌کننده|مشاهده استعلام|صفحه استعلام|RFQ-1/;
   beforeEach(() => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
   });
 
   it('does not fall back to windows for a supplier without a demand grant', async () => {
@@ -1656,7 +1660,7 @@ describe('READY aggregation cancellation', () => {
   };
   beforeEach(() => {
     session.mockResolvedValue(issuer);
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'PROCUREMENT_USER';
   });
 
@@ -1813,7 +1817,7 @@ describe('READY aggregation cancellation', () => {
   });
 
   it('withholds issuer forms and signed baselines from a supplier with admin grants', async () => {
-    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    startDeployment(rfqProfile);
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'ORGANIZATION_ADMIN';
     const mixed = {
       ...issuer,
@@ -1835,7 +1839,7 @@ describe('READY aggregation cancellation', () => {
     const html = await aggregation();
     expect(html).toContain('cancel-aggregation');
     expect(html).not.toContain('issue-rfq');
-    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    startDeployment(rfqProfile);
     answer(ready);
     const both = await aggregation();
     expect(both).toContain('cancel-aggregation');
@@ -1866,7 +1870,7 @@ describe('READY aggregation cancellation', () => {
   ] as const)(
     'allows READY actions for %i hours and setting version %s',
     async (hours, version) => {
-      process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+      startDeployment(rfqProfile);
       const valid = snapshot(hours, version);
       answer({ items: [valid], nextCursor: null });
       expect(await list()).toContain('product-marker');
@@ -1890,7 +1894,7 @@ describe('READY aggregation cancellation', () => {
     { closedAt: ready.openedAt },
     { cancelReason: reason },
   ])('withholds issuer actions for an invalid READY response %j', async (fields) => {
-    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    startDeployment(rfqProfile);
     const invalid = { ...ready, ...fields };
     expect(mintRfqIssue(issuer, invalid)).toBeNull();
     expect(mintAggregationCancel(issuer, invalid)).toBeNull();
@@ -2203,7 +2207,7 @@ describe('organization aggregation settings', () => {
   const original = process.env[grant];
 
   beforeEach(() => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     delete process.env[grant];
     session.mockResolvedValue(writer);
   });
@@ -3549,7 +3553,7 @@ describe('provisional buyer evaluation', () => {
     },
   );
   it('blocks disabled RFQ before discovery', async () => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     await expect(detail(query())).rejects.toThrow('not found');
     expect(gateway).not.toHaveBeenCalled();
   });
