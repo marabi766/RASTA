@@ -269,21 +269,24 @@ function writeReport({ durable = false, final = false } = {}) {
     if (province && !snapshot.passed) {
       if (final) {
         snapshot.provinceFailure = provinceFailure();
-        // A stopped rollback has no verified readback. Only a clean, uninterrupted
-        // stop can bind a full-set retry, and only in the final private report.
-        const stoppedRollback =
-          snapshot.provinceFailure &&
-          snapshot.provinceFailure.phase === provinceTools.ROLLBACK_VERIFICATION &&
-          snapshot.interrupted === false &&
-          snapshot.signals.length === 0;
+        // Only the final private report can bind a retry. Keep verification
+        // inputs phase-specific and separate from any successful readback.
         if (
-          (snapshot.provinceFailure?.database || stoppedRollback) &&
+          snapshot.provinceFailure &&
           snapshot.cleanup.passed &&
           !snapshot.reportWriteFailures &&
           !snapshot.province &&
           provinceInputs
-        )
-          snapshot.provinceInputs = provinceInputs;
+        ) {
+          const { database, phase } = snapshot.provinceFailure;
+          if (database) snapshot.provinceInputs = provinceInputs;
+          else if (snapshot.interrupted === false && snapshot.signals.length === 0) {
+            if (phase === provinceTools.ROLLBACK_VERIFICATION)
+              snapshot.provinceInputs = provinceInputs;
+            if (phase === provinceTools.RECOVERY_VERIFICATION)
+              snapshot.provinceRecoveryInputs = provinceInputs;
+          }
+        }
       } else snapshot.provinceCheck = provinceCheck;
     }
     // A provisional report or failed cleanup must never suggest a restart.

@@ -4701,6 +4701,12 @@ function verifySnapshotFailure({ report, status, stdout }, phase, database) {
   assert.equal(report.passed, false);
   assert.equal(report.province, undefined);
   assert.equal(JSON.parse(stdout).provinceInputs, undefined);
+  assert.equal(JSON.parse(stdout).provinceRecoveryInputs, undefined);
+  if (phase === 'recovery verification' && report.cleanup.passed && !report.interrupted) {
+    assert.deepEqual(report.provinceRecoveryInputs.databases, databases);
+    assert.ok(!stdout.includes(report.provinceRecoveryInputs.pin));
+    assert.ok(!stdout.includes(report.provinceRecoveryInputs.candidate.pin));
+  } else assert.equal(report.provinceRecoveryInputs, undefined);
   if (phase === 'rollback verification' && report.cleanup.passed && !report.interrupted) {
     assert.deepEqual(report.provinceInputs.databases, databases);
     assert.ok(!stdout.includes(report.provinceInputs.pin));
@@ -4820,16 +4826,22 @@ for (const damage of [
       assert.deepEqual(selections, ['previous', 'candidate', 'previous']);
       verifyReadbacks(result.operations, 3);
       verifySnapshotFailure(result, 'recovery verification');
-      return;
-    }
-    assert.deepEqual(selections, ['previous', 'candidate']);
+    } else assert.deepEqual(selections, ['previous', 'candidate']);
     if (damage === 'unhealthy-candidate') {
       verifyReadbacks(result.operations, 1);
       verifySnapshotFailure(result, 'rollback verification');
+    }
+    if (damage === 'unhealthy-candidate' || damage === 'change-restored-build') {
       const retry = guardedAttempt(mkdtempSync(join(root, 'retry-')), trusted, bundle, true);
       const clean = verifySnapshotRollback(t, 'planned-rollback', retry);
+      assert.notEqual(clean.project, result.report.project);
+      assert.notEqual(clean.recoveryId, result.report.recoveryId);
       const { replaced, ...previous } = clean.province.recovery;
-      assert.deepEqual(result.report.provinceInputs, {
+      const inputs =
+        damage === 'change-restored-build'
+          ? result.report.provinceRecoveryInputs
+          : result.report.provinceInputs;
+      assert.deepEqual(inputs, {
         ...previous,
         candidate: replaced,
         action: 'planned-rollback',

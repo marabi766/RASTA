@@ -1139,6 +1139,9 @@ function BackupView({ services, source }: Props): ReactElement {
             <div id={reportHint} className="space-y-2 text-content-muted">
               {recheck && (
                 <p role="status" aria-atomic="true">
+                  {evidence?.kind === 'unfinished' &&
+                    evidence.stoppedAtRecovery &&
+                    'تمرین در مرحلهٔ بررسی بازیابی متوقف شد. برای تکرار تمرین، هم شناسهٔ پروژه و هم شناسهٔ بازیابی باید تازه باشند. '}
                   {blocked
                     ? recheck.target
                       ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`

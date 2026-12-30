@@ -60,6 +60,7 @@ const inputs = recoveryEvidence.extend({
   candidate: build,
 });
 const ROLLBACK_VERIFICATION = 'rollback verification';
+const RECOVERY_VERIFICATION = 'recovery verification';
 // Match the two independent run identifiers allocated by backup-restore-drill-main.
 const runIdentity = z.object({
   project: z.string().regex(/^restore-drill-[0-9a-f]{16}$/),
@@ -187,6 +188,7 @@ const envelope = z.object({
   restored: z.never().optional(),
   recovery: z.never().optional(),
   provinceInputs: z.never().optional(),
+  provinceRecoveryInputs: z.never().optional(),
   restartRecommendation: z.never().optional(),
 });
 const successful = envelope.extend({
@@ -249,6 +251,7 @@ const failure = unsuccessful.extend({
   cleanup: z.object({ passed: z.boolean() }),
   provinceCheck: z.never().optional(),
   provinceInputs: inputs.optional(),
+  provinceRecoveryInputs: inputs.optional(),
   provinceFailure: restoreCheck.extend({ steps: z.array(z.string()).min(1) }),
 });
 const report = z.union([successful, checkpoint, failure]);
@@ -266,7 +269,7 @@ export type MatchedDrill = PinChecks & {
   compareCandidateProfileDigest: DigestCheck;
 };
 export type DrillRecheck = {
-  // A stopped rollback or a gap in report coverage requires the entire dump set.
+  // A verification stop or a gap in report coverage requires the entire dump set.
   target: BackupTarget | null;
   accepts: (
     next: z.infer<typeof inputs>,
@@ -276,7 +279,7 @@ export type DrillRecheck = {
 export type DrillInspection =
   | MatchedDrill
   | { kind: 'unverified' | 'mismatch' }
-  | { kind: 'unfinished'; recheck?: DrillRecheck }
+  | { kind: 'unfinished'; recheck?: DrillRecheck; stoppedAtRecovery?: true }
   | {
       kind: 'incomplete';
       recheck?: DrillRecheck;
@@ -403,11 +406,19 @@ export function inspectDrillDetails(
     if (interrupted !== undefined && interrupted !== Boolean(signals.length)) return unverified;
     const expected = new Map(services.map((target) => [databaseName(target), target]));
     if (!expected.size || expected.size !== services.length) return unverified;
-    const stoppedAt = parsed.data.provinceCheck ?? parsed.data.provinceFailure;
+    const { provinceFailure: failure, provinceInputs, provinceRecoveryInputs } = parsed.data;
+    const stoppedAt = parsed.data.provinceCheck ?? failure;
     if (stoppedAt?.database && !expected.has(stoppedAt.database)) return mismatch;
+    // A relabelled rollback, a database checkpoint or mixed evidence cannot bind recovery.
+    if (
+      provinceRecoveryInputs &&
+      (provinceInputs || failure?.phase !== RECOVERY_VERIFICATION || failure.database !== undefined)
+    )
+      return unverified;
     // Early checkpoints have no dump binding. Never infer one from the current selection.
-    if (province && parsed.data.provinceInputs) return unverified;
-    const recovery = province ? rollbackInputs(province) : parsed.data.provinceInputs;
+    const reviewed = provinceRecoveryInputs ?? provinceInputs;
+    if (province && reviewed) return unverified;
+    const recovery = province ? rollbackInputs(province) : reviewed;
     if (!recovery) return { kind: 'unfinished' };
     const { candidate } = recovery;
     if (
@@ -437,20 +448,21 @@ export function inspectDrillDetails(
     }
     const missingOwners = missingTransactionOwners(services);
     if (!passed) {
-      const { project, recoveryId, provinceFailure: failure } = parsed.data;
+      const { project, recoveryId } = parsed.data;
       const target =
         failure?.database && databaseChecks.has(failure.phase)
           ? expected.get(failure.database)
           : undefined;
-      const stoppedRollback =
-        failure?.phase === ROLLBACK_VERIFICATION &&
-        failure.database === undefined &&
-        parsed.data.provinceInputs !== undefined &&
+      const stoppedVerification =
+        (provinceRecoveryInputs !== undefined ||
+          (failure?.phase === ROLLBACK_VERIFICATION &&
+            failure.database === undefined &&
+            provinceInputs !== undefined)) &&
         interrupted === false &&
         runIdentity.safeParse(parsed.data).success;
       if (
         !finishedAt ||
-        (!target && !stoppedRollback) ||
+        (!target && !stoppedVerification) ||
         !cleanExit.safeParse(value).success ||
         missingOwners.length ||
         coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
@@ -458,6 +470,7 @@ export function inspectDrillDetails(
         return { kind: 'unfinished' };
       return {
         kind: 'unfinished',
+        ...(provinceRecoveryInputs && { stoppedAtRecovery: true }),
         recheck: bindRecheck(
           target ?? null,
           recovery,
