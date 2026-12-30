@@ -14,6 +14,7 @@ import {
   TableScroll,
 } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import { formatQuantity } from '@/lib/inventory-fields';
 import {
   INVENTORY_CONSIGNEE_NOTE,
   INVENTORY_DONE_MESSAGES,
@@ -28,7 +29,9 @@ import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult, ShipmentSummary, ShipmentTracking } from '@/server/inventory';
 
 import { InventoryCommands, type OfferedInventoryCommand } from '../../InventoryCommands';
+import { IssueReservation } from '../../ShipmentReservation';
 import type { ShipmentPosition } from '../../shipment-navigation';
+import type { ShipmentHold } from './shipment-holds';
 
 const SHIPMENT_PATH = /^\/inventory\/shipments\/SHP_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -50,6 +53,7 @@ export interface ShipmentScreenProps {
   readonly canOperate: boolean;
   readonly consigneeOnly: boolean;
   readonly orderRole?: OrderListRole | null;
+  readonly holds?: readonly ShipmentHold[] | null;
   /** Signed only for a verified order reached from an inventory list position. */
   readonly orderOrigin?: string;
   readonly csrfToken: string;
@@ -71,6 +75,7 @@ export function ShipmentScreen({
   canOperate,
   consigneeOnly,
   orderRole,
+  holds,
   orderOrigin,
   csrfToken,
   binding,
@@ -196,6 +201,42 @@ export function ShipmentScreen({
           pageHref={pageHref}
         />
       </Section>
+
+      {holds && (
+        <Section headingId="shipment-holds" title="خروج از انبار مبدأ">
+          {holds.length ? (
+            <>
+              <p className="text-sm">
+                خروج هر رزرو را جداگانه تأیید کنید. ثبت ارسال محموله اقدام جداگانه‌ای است.
+              </p>
+              <ul dir="rtl" className="mt-3 flex flex-col gap-3">
+                {holds.map(({ id, name, quantity, select }) => (
+                  <li
+                    key={`${binding.session}.${data.id}.${data.version}.${id}`}
+                    className="flex flex-col gap-2 text-sm"
+                  >
+                    <p>
+                      <IsolatedText>{name}</IsolatedText>، {formatQuantity(quantity)} واحد · رزرو{' '}
+                      <Identifier>{id}</Identifier>
+                    </p>
+                    <IssueReservation
+                      csrfToken={csrfToken}
+                      select={select}
+                      id={id}
+                      quantity={quantity}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="text-sm">
+              در حال حاضر نمی‌توان رزروی را برای این سفارش تأیید کرد. رزروهای فعال را در انبار مبدأ
+              بررسی کنید.
+            </p>
+          )}
+        </Section>
+      )}
 
       <Section headingId="shipment-legs" title="مرحله‌های حمل">
         {data.legs.length === 0 ? (

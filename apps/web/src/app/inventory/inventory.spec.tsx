@@ -48,6 +48,11 @@ import { withContext } from '@/lib/page-context';
  */
 
 jest.mock('./inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/unresolved-request', () => ({

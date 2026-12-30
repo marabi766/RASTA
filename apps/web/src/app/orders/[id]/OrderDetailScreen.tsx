@@ -441,7 +441,7 @@ function WhatNext({
 }
 
 /** The supplier action comes from marketplace. Inventory checks its own operator role. */
-function shipmentOrderEligible(order: Order): boolean {
+export function shipmentOrderEligible(order: Order): boolean {
   return (
     RETURN_ORDER_ID_PATTERN.test(order.id) &&
     CONSIGNEE_PATTERN.test(order.buyerOrganizationId) &&

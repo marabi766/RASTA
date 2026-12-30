@@ -23,6 +23,8 @@ import { ShipmentScreen, type ShipmentScreenProps } from './ShipmentScreen';
  */
 
 jest.mock('../../inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
+jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
 
 jest.mock('next/link', () => ({
   __esModule: true,
