@@ -9,6 +9,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { SESSION_COOKIE, newCsrfToken, sealSession } from '../src/server/session';
 import { rfqProfile } from '../src/test/procurement/profiles';
 import { expect, test, type BrowserContext, type Locator, type Page, type Request } from './expect';
+import { localActionReply } from './fixtures/province-action';
 import { issuerServer } from './sealed-quotation.issuer';
 
 const rfqId = 'RFQ_01H00000000000000000000000';
@@ -322,17 +323,15 @@ test('provincial RFQ opening rejects a stale buyer membership before a second of
     };
     await confirmer.bringToFront();
     await expect(confirm).toBeEnabled();
-    const [staleAction] = await Promise.all([
+    // Observe the same POST and keep its original bytes across the rendered refusal.
+    const [, staleBody] = await Promise.all([
       confirmer.waitForRequest(isConfirmation, transitionTimeout),
-      confirm.click(),
+      localActionReply(confirm),
     ]);
-    const stale = await staleAction.response();
-    if (!stale) throw new Error('Missing opening refusal');
-    expect(stale.status()).toBe(200);
     await expect(confirmer.getByText(/بازگشایی تأیید نشد/)).toBeVisible();
     await expect(confirm).toHaveCount(0);
     const deniedFields = [...sealed, code, identities.supplier[0], 'product-marker', 'کیفیت کالا'];
-    expectNotDisclosed(await stale.text(), deniedFields);
+    expectNotDisclosed(staleBody, deniedFields);
     expectNotDisclosed(await confirmer.content(), [...sealed, code]);
     expectNotDisclosed(confirmer.url(), [...sealed, code]);
     expect(await inspect('opening')).toStrictEqual({ opened: [], evaluation: [] });

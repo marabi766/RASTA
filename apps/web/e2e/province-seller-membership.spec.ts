@@ -14,6 +14,7 @@ import type { SellerOffer, SellerProduct } from '../src/server/seller-offers';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { localActionReply } from './fixtures/province-action';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -386,20 +387,13 @@ async function rejectStale(page: Page, form: Locator): Promise<void> {
   await page.bringToFront();
   const url = page.url();
   await expect(form.getByRole('alert')).toHaveCount(0);
-  // The old tab already displayed the seller's offer. Inspect the new response separately.
-  await Promise.all([
-    page
-      .waitForRequest((request) => request.method() === 'POST' && request.url() === url)
-      .then(async (submission) => {
-        const response = await submission.response();
-        if (!response) throw new Error('Missing response to the stale edit');
-        expect(response.status()).toBe(200);
-        const body = await response.text();
-        expect(body.length).toBeGreaterThan(0);
-        checkNoOffer(body);
-      }),
-    saveButton(form).click(),
+  // Capture the real, single POST before Chromium discards the streamed body.
+  const [submission, body] = await Promise.all([
+    page.waitForRequest((request) => request.method() === 'POST' && request.url() === url),
+    localActionReply(saveButton(form)),
   ]);
+  expect(submission.url()).toBe(url);
+  checkNoOffer(body);
   await expect(
     form.getByRole('alert').getByText('صفحه را تازه کنید و دوباره تلاش کنید.', { exact: true }),
   ).toBeVisible();
