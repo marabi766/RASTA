@@ -290,6 +290,7 @@ export type DrillInspection =
   | {
       kind: 'unfinished';
       recheck?: DrillRecheck;
+      unreportedDatabases?: number;
       stoppedAtRecovery?: true;
       interruptedDuringCleanup?: true;
     }
@@ -386,7 +387,7 @@ function bindRecheck(
     target,
     // Keep run identifiers and reviewed builds private. Coverage comes only from the new report.
     accepts: (next, attempt) =>
-      (target !== null || runIdentity.safeParse(attempt).success) &&
+      runIdentity.safeParse(attempt).success &&
       Date.parse(attempt.startedAt) >= endedAt &&
       (!project || (!!attempt.project && attempt.project !== project)) &&
       (!recoveryId || (!!attempt.recoveryId && attempt.recoveryId !== recoveryId)) &&
@@ -448,9 +449,10 @@ export function inspectDrillDetails(
       requiredRestores.some(({ database, service }) => expected.get(database)?.service !== service)
     )
       return mismatch;
+    const drillDatabases = province?.databases ?? recovery.databases;
     const coverage: { section: EvidenceSection; seen: Set<string> }[] = [];
     for (const [section, list] of [
-      ['drill', province?.databases ?? recovery.databases],
+      ['drill', drillDatabases],
       ['recovery', recovery.databases],
       ['restart', requiredRestores.map((row) => row.database)],
     ] as const) {
@@ -489,12 +491,28 @@ export function inspectDrillDetails(
         !finishedAt ||
         (!target && !stoppedVerification && !interruptedDuringCleanup) ||
         !exit.safeParse(value).success ||
-        missingOwners.length ||
-        coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
+        missingOwners.length
       )
         return { kind: 'unfinished' };
+
+      // The planned inventory can be complete even when checks stopped early. Any
+      // shorter list must follow the active plan exactly through the named failure.
+      const partial = [drillDatabases, recovery.databases].filter(
+        (list) => list.length < expected.size,
+      );
+      if (partial.length) {
+        if (!target || !runIdentity.safeParse(parsed.data).success) return { kind: 'unfinished' };
+        const prefix = services.slice(0, services.indexOf(target) + 1).map(databaseName);
+        if (
+          partial.some(
+            (list) => list.length !== prefix.length || list.some((db, i) => db !== prefix[i]),
+          )
+        )
+          return { kind: 'unfinished' };
+      }
       return {
         kind: 'unfinished',
+        ...(partial.length > 0 && { unreportedDatabases: expected.size - partial[0].length }),
         ...(provinceRecoveryInputs && { stoppedAtRecovery: true }),
         ...(interruptedDuringCleanup && { interruptedDuringCleanup: true }),
         recheck: bindRecheck(
