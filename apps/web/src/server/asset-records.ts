@@ -2239,7 +2239,7 @@ export async function recoverInsuranceRenewal(
 }
 
 const renewalRecoveryMode = z.union([
-  z.enum(['REVIEW', 'SAVED', 'REVIEW_WITH_CHOICES']),
+  z.enum(['REVIEW', 'SAVED', 'REVIEW_WITH_CHOICES', 'RECONCILE_WITH_CHOICES']),
   z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) }),
 ]);
 export type RenewalRecoveryMode = z.infer<typeof renewalRecoveryMode>;
@@ -2260,6 +2260,10 @@ export async function recoverReviewedInsuranceRenewal(
       reference,
       mode: parsed.data === 'SAVED' ? 'SAVED' : 'REVIEW',
       ...(parsed.data === 'REVIEW_WITH_CHOICES' && { includeChoices: true }),
+      ...(parsed.data === 'RECONCILE_WITH_CHOICES' && {
+        includeChoices: true,
+        reconcileUnresolved: true,
+      }),
       ...(typeof parsed.data === 'object' && { choice: parsed.data.choice }),
     })) ?? { kind: 'DENIED' }
   );
@@ -2328,6 +2332,7 @@ async function recoverInsuranceReceipt(
         mode: 'REVIEW' | 'SAVED';
         choice?: unknown;
         includeChoices?: true;
+        reconcileUnresolved?: true;
       }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown }
     | {
@@ -2468,6 +2473,10 @@ async function recoverInsuranceReceipt(
     body: {
       operation: target.operation,
       ...('includeChoices' in target && target.includeChoices && { includeChoices: true }),
+      ...('reconcileUnresolved' in target &&
+        target.reconcileUnresolved && {
+          reconcileUnresolved: true,
+        }),
       ...(selected && { choice: selected.choice }),
       ...(renewal && { renewalPolicyId }),
       receipt: 'BOUND_V1',
@@ -2497,6 +2506,12 @@ async function recoverInsuranceReceipt(
     return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+  if (
+    'reconcileUnresolved' in target &&
+    target.reconcileUnresolved &&
+    result.data.status !== 'CHOICES'
+  )
+    return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'CHOICES') {
     if (
       selected ||

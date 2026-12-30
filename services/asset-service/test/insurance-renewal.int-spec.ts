@@ -1186,6 +1186,81 @@ describe('durable fixture renewal', () => {
     expect(simulate).toHaveBeenCalledTimes(2);
   });
 
+  it('reconciles one persisted lost reply beside a sealed renewal across replicas without redispatch', async () => {
+    const { actor, command, replicas, attempts, simulate, lookup, policy } = await setup('lost');
+    const { assetId, renewalPolicyId } = command;
+    const { ownershipBinding, window } = await asActor(actor, () =>
+      replicas[0].insurance.renewalReceiptContext(assetId, renewalPolicyId),
+    );
+    const review = {
+      ownershipBinding,
+      selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: fixtureOffers.sampleA },
+    } as const;
+    const issue = (index: number) =>
+      asActor(actor, () =>
+        replicas[index].adapter.issue({
+          assetId,
+          renewalPolicyId,
+          ...review,
+          idempotencyKey: randomUUID(),
+        }),
+      );
+    await expect(issue(0)).resolves.toEqual(unverified);
+    const sealed = await issue(1);
+    expect(sealed.status).toBe('SIMULATED');
+    const before = await attempts();
+    expect(before).toHaveLength(2);
+    const binding = simulate.mock.calls[0][0];
+    const lost = before.find((row) => row.requestHash === binding);
+    expect(lost).toEqual({ ...completedAttempt(binding), responseBody: { status: 'TIMED_OUT' } });
+    const group = () =>
+      asActor(actor, () =>
+        replicas[2].adapter.recover(assetId, renewalPolicyId, {
+          ...review,
+          includeChoices: true,
+          reconcileUnresolved: true,
+        }),
+      );
+    lookup.mockRejectedValueOnce(new Error('Fixture unavailable'));
+    await expect(group()).resolves.toEqual(unverified);
+    await expect(attempts()).resolves.toEqual(expect.arrayContaining(before));
+    const listing = await group();
+    if (listing.status !== 'CHOICES') throw new Error('Missing persisted renewal choices');
+    expect(listing.choices).toHaveLength(2);
+    expect(new Set(listing.choices).size).toBe(2);
+    await expect(group()).resolves.toEqual(listing);
+    const after = await attempts();
+    expect(after).toHaveLength(2);
+    expect(after).toContainEqual(before.find((row) => row.requestHash !== binding));
+    expect(after.find((row) => row.requestHash === binding)).toEqual({
+      ...completedAttempt(binding),
+      key: lost?.key,
+      responseBody: { status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) },
+    });
+    const receipts = after.map(({ responseBody }) =>
+      z.strictObject({ status: z.literal('SIMULATED'), reference: z.string() }).parse(responseBody),
+    );
+    const selected = await asActor(actor, () =>
+      Promise.all(
+        listing.choices.map((choice) =>
+          replicas[0].adapter.recover(assetId, renewalPolicyId, { ...review, choice }),
+        ),
+      ),
+    );
+    expect(selected).toEqual(
+      expect.arrayContaining(
+        receipts.map(({ reference }) => ({ status: 'RECOVERED', reference, ...review })),
+      ),
+    );
+    await asActor(actor, async () => {
+      const where = { organizationId: actor.organizationId };
+      await expect(restarted.client.insurancePolicy.findMany({ where })).resolves.toEqual([policy]);
+      await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
+    });
+    expect(lookup.mock.calls).toEqual([[binding], [binding]]);
+    expect(simulate).toHaveBeenCalledTimes(2);
+  });
+
   it('recovers the chosen persisted same-terms renewal across replicas until the set or owner changes', async () => {
     const { actor, org, command, replicas, attempts, simulate, lookup } = await setup('valid');
     const { assetId, renewalPolicyId } = command;

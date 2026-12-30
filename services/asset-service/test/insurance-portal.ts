@@ -109,7 +109,11 @@ export const portal = jest.requireActual<{
   >;
   recoverInsuranceRenewal: PortalAction<[string]>;
   recoverReviewedInsuranceRenewal: PortalAction<
-    [string, string, ('REVIEW' | 'SAVED' | 'REVIEW_WITH_CHOICES' | { choice: string })?]
+    [
+      string,
+      string,
+      ('REVIEW' | 'SAVED' | 'REVIEW_WITH_CHOICES' | 'RECONCILE_WITH_CHOICES' | { choice: string })?,
+    ]
   >;
 }>(join(web, 'server/asset-records'));
 

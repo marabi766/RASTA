@@ -786,6 +786,87 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     expectDispatches(1);
   });
 
+  it('rebuilds the whole ordered receipt list around an interrupted save after restart', async () => {
+    const original = { ...offer, premiumMinor: '9007199254740993' };
+    sampleB.quote.mockResolvedValue({ window, offer: original });
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const references: string[] = [];
+    for (const index of [0, 1, 2]) {
+      jest.setSystemTime(now.getTime() + index);
+      const { confirmation } = await review(selected.id, original);
+      if (index === 1) {
+        writes.mockRejectedValueOnce(new Error('interrupted'));
+        await expect(confirm(confirmation)).resolves.toEqual({ kind: 'RETRY', confirmation });
+      } else {
+        await expect(confirm(confirmation)).resolves.toEqual({ ...simulated, offer: original });
+      }
+      const dispatch = sampleB.simulate.mock.results[index];
+      if (dispatch?.type !== 'return') throw new Error('Missing fixture acknowledgement');
+      references.push(`SIM-${(await dispatch.value).reference}`);
+    }
+    const fresh = await review(selected.id, original);
+    await app.close();
+    await startApp();
+    sampleB.quote.mockClear().mockRejectedValue(new Error('Quotes unavailable'));
+    const group = () =>
+      portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        fresh.recoveryReference,
+        'RECONCILE_WITH_CHOICES',
+      );
+    const unknown = { kind: 'UNVERIFIED' };
+    await expect(
+      portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        fresh.recoveryReference,
+        'REVIEW_WITH_CHOICES',
+      ),
+    ).resolves.toEqual(unknown);
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    sampleB.lookup.mockRejectedValueOnce(new Error('Lookup unavailable'));
+    await expect(group()).resolves.toEqual(unknown);
+    expect(writes).toHaveBeenCalledTimes(3);
+
+    const list = await group();
+    const { choices } = z
+      .strictObject({
+        kind: z.literal('CHOICES'),
+        choices: z.tuple([z.string(), z.string(), z.string()]),
+      })
+      .parse(list);
+    expectNotDisclosed(list, references);
+    expect(posts.at(-1)?.body).toMatchObject({
+      operation: 'RENEWAL_REVIEW_RECOVERY',
+      includeChoices: true,
+      reconcileUnresolved: true,
+    });
+    for (const [index, choice] of choices.entries()) {
+      const picked = await portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        fresh.recoveryReference,
+        { choice },
+      );
+      expect(picked).toEqual({ ...simulated, offer: original });
+      expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference: references[index] });
+      expectNotDisclosed(picked, [...references, choice]);
+    }
+    expect(sampleB.lookup.mock.calls).toEqual([
+      sampleB.simulate.mock.calls[1],
+      sampleB.simulate.mock.calls[1],
+    ]);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(3);
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    expect(writes).toHaveBeenCalledTimes(4);
+    expect(writes.mock.calls[3]).toEqual(writes.mock.calls[1]);
+    expect(sampleB.quote).not.toHaveBeenCalled();
+  });
+
   it('finds only the reviewed price after a lost reply and keeps the successor scoped across rollover', async () => {
     const first = { ...offer, premiumMinor: '9007199254740992' };
     const second = { ...offer, premiumMinor: '9007199254740993' };
