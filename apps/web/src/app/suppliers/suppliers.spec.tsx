@@ -44,6 +44,11 @@ const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER');
  * evidence document by its id and label only, as the API returns it.
  */
 
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
+}));
+
 // A plain anchor: `next/link` prefetches through an intersection observer whose
 // state updates land outside `act` and drown the output in warnings.
 jest.mock('next/link', () => ({
@@ -740,6 +745,21 @@ describe('supplier reads from the response to the page', () => {
       expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
       expect(document.querySelector('form')).toBeNull();
     }
+
+    it('rechecks the session at the document read and refuses a switch to reviewer', async () => {
+      mockCurrentSession.mockResolvedValueOnce(owner).mockResolvedValueOnce(platform);
+      mockCallGateway
+        .mockResolvedValueOnce({ data: DETAIL_WIRE })
+        .mockResolvedValueOnce({ data: measured });
+      const page = await SupplierDetailPage({
+        params: Promise.resolve({ id: SUPPLIER.id }),
+        searchParams: Promise.resolve(boundQuery(owner, { pickEvidence: '1' })),
+      });
+      render(<>{page.props.children}</>);
+      expect(screen.getByText('دسترسی به فهرست اسناد برای شما مجاز نیست.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /انتخاب سند/ })).toBeNull();
+      expectOwnerReads(detailPath, performancePath);
+    });
 
     it('preserves a bound comparison with no explicit sort or quantity', async () => {
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
