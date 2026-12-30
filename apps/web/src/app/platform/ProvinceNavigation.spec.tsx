@@ -1,7 +1,7 @@
 import { createHash, randomBytes, webcrypto } from 'node:crypto';
 import { fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 
-import { visiblePortalNavigation } from '@/app/PortalSidebar';
+import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -40,7 +40,7 @@ function navigation(
   roles: string[],
   global: string[] = [],
   organizationId: string | null = 'ORG-A',
-): ReturnType<typeof visiblePortalNavigation> {
+): ReturnType<typeof prospectivePortalNavigation> {
   const session: WebSession = {
     subject: 'test-reader',
     username: 'test-reader',
@@ -51,7 +51,7 @@ function navigation(
     csrfToken: 'test-csrf',
     issuedAt: 1_900_000_000,
   };
-  return visiblePortalNavigation(session);
+  return prospectivePortalNavigation(session);
 }
 
 function openPlanner(menu = navigation(['PROCUREMENT_USER'])): RenderResult {
@@ -68,9 +68,11 @@ function choosePlan(modules: string[], fingerprint = source): ReturnType<typeof 
   return within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
 }
 
-async function compareDestination(provinceId: string): Promise<void> {
+async function compareDestination(
+  provinceId: string,
+  modules = ['procurement', 'rfq'],
+): Promise<void> {
   jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
-  const modules = ['procurement', 'rfq'];
   const targetDigest = digest({ provinceId, modules });
   const evidence = JSON.stringify({ format: 'province-change-evidence-v1', targetDigest, modules });
   fireEvent.change(screen.getByLabelText('انتخاب فایل طرح'), {
@@ -83,6 +85,17 @@ async function compareDestination(provinceId: string): Promise<void> {
     target: { files: [new File([destination], 'profile.json', { type: 'application/json' })] },
   });
 }
+
+it('projects an additions-only destination after verification without changing the draft', async () => {
+  openPlanner(navigation(['ORGANIZATION_ADMIN']));
+  await compareDestination(profile.provinceId, ['inventory', ...profile.modules]);
+  const reference = await screen.findByRole('group', fileImpact);
+  const added = within(reference).getByText('گزینه‌هایی که با اجرای طرح اضافه می‌شوند');
+  expect(added.nextElementSibling).toHaveTextContent('انبار');
+  expect(within(reference).queryByRole('link')).toBeNull();
+  expect(screen.queryByRole('group', impact)).toBeNull();
+  expect(provincePageEnabled('/inventory')).toBe(false);
+});
 
 it('projects an older plan only after source verification and keeps its removal reversible', async () => {
   jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
@@ -246,7 +259,7 @@ it('rechecks the replacement selection and never projects other discovery views 
   );
 });
 
-it('only reports current links, including grouped demand functions, and never predicts a grant', () => {
+it('reports grouped demand removals and skips modules with no eligible menu entry', () => {
   openPlanner();
   fireEvent.click(screen.getByRole('checkbox', { name: 'بیمه' }));
   expect(screen.getByRole('group', impact)).toHaveTextContent('هیچ گزینه‌ای');

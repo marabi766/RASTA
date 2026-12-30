@@ -1,7 +1,7 @@
 import { Activity, LifeBuoy, ShieldCheck } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
-import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
+import { PortalSidebar, prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { Presentation } from '@/app/Presentation';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { roleLabel } from '@/lib/organization-fields';
@@ -44,7 +44,7 @@ export default async function PlatformPage() {
         description="سازمان‌ها، حدود دسترسی و رویدادهای ثبت‌شدهٔ رستا."
       />
       {canViewConfiguration && identity.kind === 'USER' && identity.user.status === 'ACTIVE' && (
-        <ProvinceConfiguration navigation={visiblePortalNavigation(session)} />
+        <ProvinceConfiguration navigation={prospectivePortalNavigation(session)} />
       )}
       <ProvinceBoard data={board} />
       <div className="grid gap-4 lg:grid-cols-2">

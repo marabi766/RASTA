@@ -3,7 +3,7 @@ import { canReadSettlements } from '@/app/portal-nav';
 import { contextHref } from '@/lib/page-context';
 
 import { contextTagFor } from './context-tag';
-import { discoveryCapabilities } from './discovery-capabilities';
+import { discoveryCapabilities, discoveryNavigationForRoles } from './discovery-capabilities';
 import { webServerEnv, type WebServerEnv } from './env';
 import { inventoryReadAccess } from './inventory-access';
 import { provincePageEnabled } from './province';
@@ -214,12 +214,27 @@ export function hasSellerRole(roles: readonly string[]): boolean {
 export function portalNavForSession(
   session: Pick<WebSession, 'accessToken' | 'organizationId'>,
 ): readonly PortalItem[] {
+  return sessionNavigation(session, 'live').filter((item) => provincePageEnabled(item.href));
+}
+
+/** Server-side candidates for a plan. Never render these as live links. */
+export function portalNavForPlan(
+  session: Pick<WebSession, 'accessToken' | 'organizationId'>,
+): readonly PortalItem[] {
+  return sessionNavigation(session, 'plan');
+}
+
+function sessionNavigation(
+  session: Pick<WebSession, 'accessToken' | 'organizationId'>,
+  purpose: 'live' | 'plan',
+): readonly PortalItem[] {
   const authority = sessionAuthority(session);
   const read = authority?.roles ?? null;
   const roles = read ?? [];
   const env = webServerEnv();
   const inventory = inventoryReadAccess(roles, env);
-  const discovery = discoveryCapabilities(authority);
+  const discovery =
+    purpose === 'plan' ? discoveryNavigationForRoles(authority) : discoveryCapabilities(authority);
   const hasDiscovery =
     discovery.canReadDemands || discovery.canReadBuyerRfqs || discovery.canReadSupplierInvitations;
   const organization = authority?.organizationId;
@@ -227,7 +242,7 @@ export function portalNavForSession(
     !roles.includes('AUDITOR') &&
     roles.some((role) => REWARD_READERS.has(role)) &&
     tokenPerson(session.accessToken)?.actorId &&
-    rewardsEnabled();
+    (purpose === 'plan' || rewardsEnabled());
   return portalNavFor({
     canReadProjects: canReadProjects(roles, env),
     canReadTenders: canReadTenders(roles, env),
@@ -252,5 +267,5 @@ export function portalNavForSession(
     ...(process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && organization && hasDiscovery
       ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) }
       : {}),
-  }).filter((item) => provincePageEnabled(item.href));
+  });
 }

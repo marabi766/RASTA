@@ -76,7 +76,8 @@ export function ProvinceConfiguration({
     requires: PROVINCE_MODULE_REGISTRY[id],
     services: [...services].map((service) => ({ service, label: serviceLabels[service] })),
   }));
-  // Only project the already visible sidebar. Contextual URLs and role data stay on the server.
+  // Include role-permitted destinations before the live profile filter. Keep contextual URLs
+  // and role data on the server, including for modules that are currently disabled.
   const scoped: NavigationFunction[] = [];
   for (const item of navigation) {
     const gate = provincePageProviders(provinceNavigationHref(item), dependencies);

@@ -84,17 +84,13 @@ function pageAvailable(
   return 'module' in requirement ? hasModule(requirement.module) : hasService(requirement.service);
 }
 
-/** Project the live gate onto each module's services without changing the deployment profile. */
+/** Map a role-permitted route to its providers, including modules the plan could enable. */
 export function provincePageProviders(
   href: string,
   dependencies: readonly { id: ProvinceModule; services: ReadonlySet<ProvinceService> }[],
 ): { providers: ProvinceModule[]; service?: ProvinceService } | null {
   const requirement = provincePageRequirement(href);
-  if (
-    typeof requirement === 'boolean' ||
-    !pageAvailable(requirement, moduleEnabled, serviceEnabled)
-  )
-    return null;
+  if (typeof requirement === 'boolean') return null;
   const providers = dependencies
     .filter(({ id, services }) =>
       pageAvailable(

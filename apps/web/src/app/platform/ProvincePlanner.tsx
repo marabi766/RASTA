@@ -995,6 +995,7 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
   const closure = dependencyClosure(options, selected);
   return {
     ...selectionChanges(options, new Set(current.map((item) => item.id)), selected),
+    current,
     proposed,
     closure,
     missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
@@ -1146,6 +1147,16 @@ interface PlanImpactProps {
   readonly renderRetention?: ((item: ModuleOption) => ReactElement | null) | undefined;
 }
 
+function navigationChange(plan: PlanImpactProps['plan'], item: NavigationFunction) {
+  const provides = ({ id }: ModuleOption): boolean => item.providers.includes(id);
+  const remaining = plan.proposed.filter(provides);
+  return {
+    added: remaining.length > 0 && !plan.current.some(provides),
+    lost: plan.removed.filter(provides),
+    remaining,
+  };
+}
+
 function NavigationImpact({
   plan,
   navigation,
@@ -1153,13 +1164,15 @@ function NavigationImpact({
   fileComparison = false,
 }: PlanImpactProps & { fileComparison?: boolean }): ReactElement {
   const title = fileComparison ? 'اثر فایل بر فهرست فعلی شما' : 'اثر بر فهرست فعلی شما';
+  const added: string[] = [];
   const removed: string[] = [];
   const retained: string[] = [];
   const affected = new Map<ModuleOption, string[]>();
   for (const item of navigation) {
-    const lost = plan.removed.filter(({ id }) => item.providers.includes(id));
+    const change = navigationChange(plan, item);
+    if (change.added) added.push(item.label);
+    const { lost, remaining } = change;
     if (!lost.length) continue;
-    const remaining = plan.proposed.filter(({ id }) => item.providers.includes(id));
     if (!remaining.length) {
       removed.push(item.label);
       for (const provider of lost) {
@@ -1177,11 +1190,11 @@ function NavigationImpact({
         <p>این مقایسه بر اساس ماژول‌های فایل است. اثر ویرایش‌های پیش‌نویس را جداگانه بررسی کنید.</p>
       )}
       <p className="text-sm leading-7 text-content-muted">
-        فقط گزینه‌های قابل مشاهده با نقش و سازمان فعلی شما بررسی می‌شوند. این طرح دسترسی تازه‌ای
-        نمی‌دهد.
+        فقط گزینه‌های مجاز برای نقش و سازمان فعلی شما بررسی می‌شوند. این طرح دسترسی تازه‌ای نمی‌دهد.
       </p>
       {!removed.length && <p>با اجرای طرح، هیچ گزینه‌ای از فهرست فعلی شما حذف نمی‌شود.</p>}
       <dl>
+        {changes('گزینه‌هایی که با اجرای طرح اضافه می‌شوند', added)}
         {changes('گزینه‌هایی که با اجرای طرح حذف می‌شوند', removed)}
         {changes('گزینه‌هایی که با سرویس مشترک می‌مانند', retained)}
       </dl>
@@ -1587,12 +1600,15 @@ export function ProvincePlanner({
     compare(options, active).valid
       ? evidence.fingerprint
       : null;
-  // A destination that only drops modules still needs verification before projecting links.
+  // Only a verified target can show its navigation changes independently of the draft.
   const compareNavigation =
     validatedDraft &&
     comparison?.valid &&
     comparison.consistentCatalog &&
-    navigation.some((item) => comparison.removed.some(({ id }) => item.providers.includes(id)));
+    navigation.some((item) => {
+      const { added, lost } = navigationChange(comparison, item);
+      return added || lost.length > 0;
+    });
   const hasComparisonActions =
     !pending &&
     comparison &&
@@ -2487,7 +2503,13 @@ export function ProvincePlanner({
                       ? 'تغییرهای طرح تکمیل‌شده نسبت به وضعیت فعلی'
                       : 'طرح تکمیل‌شده با وضعیت فعلی یکسان می‌شود.'}
                   </p>
-                  <PlanImpact plan={completion} navigation={navigation} />
+                  {/* Until prerequisites are confirmed, only assess currently visible entries. */}
+                  <PlanImpact
+                    plan={completion}
+                    navigation={navigation.filter((item) =>
+                      item.providers.some((id) => active.has(id)),
+                    )}
+                  />
                   <div className="flex flex-wrap gap-2">
                     <Button type="button" tone="secondary" onClick={togglePrerequisitePreview}>
                       انصراف

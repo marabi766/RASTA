@@ -1,5 +1,6 @@
 /** @jest-environment node */
 
+import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
 import {
@@ -16,7 +17,11 @@ import { AppShell } from '@/ui';
 import HomePage from '../page';
 import PlatformPage from './page';
 
-jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null, visiblePortalNavigation: () => [] }));
+jest.mock('@/app/PortalSidebar', () => ({
+  PortalSidebar: () => null,
+  visiblePortalNavigation: jest.fn(() => []),
+  prospectivePortalNavigation: jest.fn(() => []),
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => {
   const key = jest.requireActual<typeof import('node:crypto')>('node:crypto').randomBytes(32).toString('hex');
@@ -46,7 +51,10 @@ function page(items: unknown[], nextCursor: string | null = null) {
   return { correlationId: 'test-page', data: { items, hasMore: nextCursor !== null, nextCursor } };
 }
 
-beforeEach(() => { gateway.mockReset(); });
+beforeEach(() => {
+  gateway.mockReset();
+  jest.mocked(prospectivePortalNavigation).mockClear();
+});
 
 function session(organizationId: string, realmRoles: string[]): WebSession {
   // A refreshed token can still name A as active while the session is pinned to B.
@@ -72,6 +80,7 @@ it('remounts the platform shell with the pinned organization and its Persian lab
   for (const organization of [first, second]) {
     jest.mocked(currentSession).mockResolvedValue(session(organization.id, ['SYSTEM_ADMIN']));
     gateway.mockClear();
+    jest.mocked(prospectivePortalNavigation).mockClear();
     gateway.mockImplementation(async ({ path }) => {
       const correlationId = 'test-platform';
       if (path === '/v1/organizations?limit=100') {
@@ -91,6 +100,7 @@ it('remounts the platform shell with the pinned organization and its Persian lab
     const { labels, html } = await renderTenantPage(shell);
     expect(labels).toEqual([organization.name]);
     expect(html.includes('پیکربندی استان')).toBe(organization.id === first.id);
+    expect(prospectivePortalNavigation).toHaveBeenCalledTimes(organization.id === first.id ? 1 : 0);
     expect(html).toContain('/platform/organizations/' + first.id + '/members');
     expect(html).toContain('href="/work-report"');
     expect(gateway).toHaveBeenCalledWith(
@@ -107,6 +117,7 @@ it('refuses an organization admin without a global admin role before any directo
   jest.mocked(currentSession).mockResolvedValue(session(first.id, []));
   await expect(PlatformPage()).rejects.toThrow('NEXT_NOT_FOUND');
   expect(gateway).not.toHaveBeenCalled();
+  expect(prospectivePortalNavigation).not.toHaveBeenCalled();
 });
 
 it('omits configuration and the platform report for admins acting with the auditor role', async () => {
@@ -126,6 +137,7 @@ it('omits configuration and the platform report for admins acting with the audit
   const { html } = await renderTenantPage(await PlatformPage());
   expect(html).not.toContain('href="/work-report"');
   expect(html).not.toContain('پیکربندی استان');
+  expect(prospectivePortalNavigation).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -161,6 +173,7 @@ it.each([
     const { html } = await renderTenantPage(await PlatformPage());
     expect(html).not.toContain('پیکربندی استان');
     expect(html).not.toContain('سفارش مستقیم قطعات');
+    expect(prospectivePortalNavigation).not.toHaveBeenCalled();
   },
 );
 
