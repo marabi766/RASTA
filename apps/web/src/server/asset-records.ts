@@ -43,6 +43,7 @@ import {
 } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
+import type { SessionRefusal } from '@/lib/session-refusal';
 import { MAX_VERIFICATION_SELECTIONS } from '@/app/assets/[id]/insurance-form-fields';
 
 import {
@@ -2783,7 +2784,9 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 export type WrittenRecord = { id: string };
 
 export type ClaimReviewFailure =
-  { kind: 'REFUSED' | 'INVALID'; message: string } | { kind: 'UNCONFIRMED'; correlationId: string };
+  | { kind: 'REFUSED'; message: string; reason?: SessionRefusal }
+  | { kind: 'INVALID'; message: string }
+  | { kind: 'UNCONFIRMED'; correlationId: string };
 
 type ReviewCommand =
   | { operation: 'review'; body: { notes?: string } }
