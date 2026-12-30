@@ -197,8 +197,10 @@ it('cannot enable a disabled deployment by changing the live discovery profile',
     const actions = await import('./demand-actions');
 
     process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
-    expect(await actions.submitDemandRequest(IDLE_DEMAND_FORM, form)).toMatchObject({
-      kind: 'NOT_CHECKED',
+    expect(deployment.procurementSelection()).toBeUndefined();
+    expect(await actions.submitDemandRequest(IDLE_DEMAND_FORM, form)).toEqual({
+      kind: 'REFUSED',
+      reason: 'SUBMISSION',
     });
     expect(await pending.readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
       kind: 'UNAVAILABLE',

@@ -11,6 +11,7 @@ import { mintRfqClose } from '@/server/rfq-close';
 import { mintQuotation, readQuotation, type QuotationReceipt } from '@/server/rfq-quotation';
 import { fetchRfq } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
+import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
@@ -24,6 +25,7 @@ import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
 import RfqPage from './page';
 
 let mockDemandRoles: string | undefined;
+jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
   return {
@@ -109,7 +111,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
-  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  startDeployment(rfqProfile);
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
@@ -1543,9 +1545,13 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     }
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
     expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
-    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
-    expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
+  });
+
+  it('keeps a READY aggregation visible without RFQ issuance on a procurement-only deployment', async () => {
+    startDeployment(procurementProfile);
+    const html = await aggregation();
+    expect(html).toContain(ready.productId);
+    expect(html).not.toContain('صدور استعلام محرمانه');
   });
 
   function lookup(form: FormData, cursor: string | null = null) {

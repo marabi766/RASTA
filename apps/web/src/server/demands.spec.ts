@@ -6,6 +6,7 @@ import {
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
 } from '@/lib/demand-commands';
+import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -26,6 +27,8 @@ import { provinceProfile } from './province';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
 
+jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
+
 /**
  * The demand reads and the submission against a fake gateway: what is asked,
  * the tenant wall (a record of another organization is never returned, whatever
@@ -34,7 +37,6 @@ import { UnresolvedSessionOrganization } from './session-organization';
  */
 
 Object.assign(process.env, {
-  RASTA_PROVINCE_PROFILE: rfqProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -43,14 +45,14 @@ Object.assign(process.env, {
 });
 
 // Validate the deployment before any test changes the live discovery grants.
-beforeAll(() => {
+beforeEach(() => {
+  startDeployment(rfqProfile);
   expect(provinceProfile().modules).toContain('procurement');
 });
 
 const realFetch = global.fetch;
 afterEach(() => {
   global.fetch = realFetch;
-  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
 });
 
 const session = (organizationId = 'ORG-BUYER'): WebSession => ({
@@ -358,7 +360,7 @@ describe('the list', () => {
 
 describe('one demand, and the aggregation it joined (tenant isolation)', () => {
   it('reads the demand and the aggregation it names with procurement alone', async () => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     const { seen } = gateway(ok(demand()), ok(aggregation()));
     const read = await fetchDemand(S, DEMAND_ID);
     expect(read).toEqual({ kind: 'OK', data: demand() });
@@ -374,7 +376,7 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
   });
 
   it('rejects a linked READY window below its snapshot even with RFQ disabled', async () => {
-    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    startDeployment(procurementProfile);
     gateway(ok(aggregation({ status: 'READY', closedAt: aggregation().closesAt })));
     expect(await fetchDemandAggregation(S, demand())).toStrictEqual({
       kind: 'MALFORMED',
