@@ -1380,6 +1380,68 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(policies).toEqual([]);
   });
 
+  it('recovers the chosen sealed price revision after losing the selection and crossing midnight', async () => {
+    const first = await review();
+    await expect(confirm(first.confirmation)).resolves.toEqual(simulated);
+    jest.setSystemTime(new Date(now.getTime() + 1000));
+    const revised = { ...highPremium, deductibleMinor: '1000001' };
+    sampleB.quote.mockResolvedValue({ window, offer: revised });
+    const second = await review(revised);
+    await expect(confirm(second.confirmation)).resolves.toEqual({ ...simulated, offer: revised });
+    const receipt = z.object({ reference: z.string().min(1) });
+    const earlier = receipt.parse(replies[0]);
+    const later = receipt.parse(replies[1]);
+    expect(earlier).not.toEqual(later);
+    const original = await attempts.findMany({ where: saleAttemptScope });
+    expect(original).toHaveLength(2);
+    const update = jest.spyOn(attempts, 'updateMany');
+    sampleB.quote.mockClear();
+    jest.setSystemTime(tomorrow);
+    await replace(sampleB);
+
+    const { recoveryKey } = first;
+    const list = await portal.recoverInsuranceNewSale(session, assetId, recoveryKey);
+    const { choices } = z
+      .strictObject({ kind: z.literal('CHOICES'), choices: z.tuple([z.string(), z.string()]) })
+      .parse(list);
+    expectNotDisclosed(
+      [list, replies.at(-1)],
+      [
+        earlier.reference,
+        later.reference,
+        offer.premiumMinor,
+        offer.deductibleMinor,
+        revised.premiumMinor,
+        revised.deductibleMinor,
+        ...bindings,
+      ],
+    );
+    const choose = (choice: string) =>
+      portal.recoverInsuranceSaleChoice(session, assetId, recoveryKey, choice, null);
+    await expect(choose(choices[1])).resolves.toEqual({ ...simulated, offer: revised });
+    expect(replies.at(-1)).toMatchObject({ ...later, selection: { window, offer: revised } });
+    await expect(choose(choices[0])).resolves.toEqual(simulated);
+    expect(replies.at(-1)).toMatchObject({ ...earlier, selection: { window, offer } });
+    await expect(
+      portal.recoverReviewedInsuranceNewSale(
+        session,
+        assetId,
+        recoveryKey,
+        first.recoveryReference,
+      ),
+    ).resolves.toEqual(simulated);
+    transferOnPost = true;
+    await expect(choose(choices[1])).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    expect(update).not.toHaveBeenCalled();
+    expect(await attempts.findMany({ where: saleAttemptScope })).toEqual(original);
+    expect(policies).toEqual([]);
+  });
+
   it('opens only the chosen sealed receipt after both local references are lost', async () => {
     sampleB.quote.mockImplementation(async (window) => ({ window, offer: highPremium }));
     const first = await review(highPremium);
@@ -1795,7 +1857,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       expect(posts[2]?.key).not.toBe(posts[0]?.key);
       expect(posts[2]).toEqual({
         key: expect.any(String),
-        body: { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' },
+        body: { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1', includePriceChoices: true },
         status: 200,
       });
       // The reference can disambiguate a stored offer but cannot supply a

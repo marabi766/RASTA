@@ -106,9 +106,10 @@ function setup(
     review?: Parameters<typeof adapter.recover>[1],
     context: Partial<RequestContext> = {},
     choice?: string,
+    includePriceChoices?: true,
   ) =>
     runWithContext({ ...actor, ...context }, () =>
-      adapter.recover(command.assetId, review, choice),
+      adapter.recover(command.assetId, review, choice, includePriceChoices),
     );
   return {
     issue,
@@ -1035,6 +1036,81 @@ describe('isolated new-sale simulation', () => {
     expect(compare).not.toHaveBeenCalled();
   });
 
+  it.each(['sealed', 'unsealed'])(
+    'invalidates stale price choices without reconciling a third %s revision',
+    async (state) => {
+      const {
+        issue,
+        input,
+        recover,
+        adapters,
+        idempotencyKey: attempts,
+        insurance,
+        compare,
+      } = await pairedSale();
+      const { sampleA, sampleB } = adapters;
+      const record = jest.spyOn(insurance, 'recordPolicy');
+      const purchase = (idempotencyKey: string, premiumMinor: string) => {
+        const offer = { ...input.selection.offer, premiumMinor };
+        sampleA.quote.mockResolvedValue({ window, offer });
+        return issue({ ...input, idempotencyKey, selection: { ...input.selection, offer } });
+      };
+      await expect(purchase('first-sale', '12000001')).resolves.toMatchObject({
+        status: 'SIMULATED',
+      });
+      await expect(purchase('second-sale', '12000002')).resolves.toMatchObject({
+        status: 'SIMULATED',
+      });
+      const recoverPrice = (choice?: string) => recover(undefined, {}, choice, true);
+      const refused = { status: 'UNVERIFIED' };
+      await expect(recover()).resolves.toEqual(refused);
+      const listed = await recoverPrice();
+      if (listed.status !== 'CHOICES') throw new Error('Missing price revision choices');
+      expect(listed.choices).toHaveLength(2);
+      await expect(recover(undefined, {}, listed.choices[0])).resolves.toEqual(refused);
+      if (state === 'unsealed') {
+        const dropped = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+        sampleA.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
+        await expect(purchase('lost-sale', '12000003')).resolves.toEqual(refused);
+      } else {
+        await expect(purchase('third-sale', '12000003')).resolves.toMatchObject({
+          status: 'SIMULATED',
+        });
+      }
+      const history = () =>
+        attempts.findMany({
+          where: {
+            organizationId: originalAsset.organizationId,
+            endpoint: 'insurance:new-sale:fixture:v1',
+          },
+          take: 4,
+        });
+      const before = await history();
+      expect(before).toHaveLength(3);
+      const update = jest.spyOn(attempts, 'updateMany');
+      compare.mockClear();
+      const refreshed = await recoverPrice();
+      if (state === 'unsealed') {
+        expect(refreshed).toEqual(refused);
+      } else {
+        if (refreshed.status !== 'CHOICES') throw new Error('Missing refreshed price choices');
+        expect(refreshed.choices).toHaveLength(3);
+        expect(new Set([...listed.choices, ...refreshed.choices]).size).toBe(5);
+      }
+      for (const choice of listed.choices) {
+        await expect(recoverPrice(choice)).resolves.toEqual(refused);
+      }
+      expect(compare).not.toHaveBeenCalled();
+      expect(sampleA.simulate).toHaveBeenCalledTimes(3);
+      expect(sampleA.lookup).not.toHaveBeenCalled();
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      await expect(history()).resolves.toEqual(before);
+    },
+  );
+
   it('withholds both choices and the intact receipt if its sibling is missing or substituted', async () => {
     const { issue, input, recover, adapters, idempotencyKey: attempts } = await pairedSale();
     await issue(input);
@@ -1090,6 +1166,12 @@ describe('isolated new-sale simulation', () => {
     await expect(restarted.recover(lost)).resolves.toEqual(receipt);
     await expect(restarted.recover(other)).resolves.toEqual(otherReceipt);
     await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(restarted.recover(undefined, {}, undefined, true)).resolves.toEqual({
+      status: 'UNVERIFIED',
+    });
+    await expect(restarted.recover(lost, {}, undefined, true)).rejects.toMatchObject({
+      status: 400,
+    });
     expect(sampleA.lookup.mock.calls).toEqual([[original.binding]]);
     expect(sampleA.simulate).toHaveBeenCalledTimes(2);
     expect(sampleB.simulate).not.toHaveBeenCalled();

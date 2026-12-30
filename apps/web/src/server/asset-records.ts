@@ -2472,6 +2472,7 @@ async function recoverInsuranceReceipt(
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
       operation: target.operation,
+      ...(target.operation === 'NEW_SALE_RECOVERY' && { includePriceChoices: true }),
       ...('includeChoices' in target && target.includeChoices && { includeChoices: true }),
       ...('reconcileUnresolved' in target &&
         target.reconcileUnresolved && {

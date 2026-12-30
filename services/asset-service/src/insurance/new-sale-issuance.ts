@@ -63,7 +63,7 @@ export type Recovered = {
 };
 export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
 // Never offer a truncated set. Bound both the response and the sealed reads
-// performed when several purchases share the very same reviewed terms.
+// performed when several purchases share a coverage window.
 const maxSaleChoices = 20;
 export const saleChoiceSchema = z.string().regex(/^sc1_[a-f0-9]{64}$/);
 export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxSaleChoices);
@@ -387,6 +387,14 @@ function matchesSaleWindow(selection: NewSaleSelection, createdAt: Date): boolea
   return hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window);
 }
 
+// Only choice discovery permits price revisions. Receipt verification, explicit
+// reviews and the choice snapshot always use the complete original selection.
+function saleChoiceContext(selection: NewSaleSelection, includePriceChoices?: true): string {
+  if (!includePriceChoices) return hashRequest(selection);
+  const { premiumMinor: _premium, deductibleMinor: _deductible, ...terms } = selection.offer;
+  return hashRequest({ ...selection, offer: terms });
+}
+
 // Both an explicit attempt reference and an exact keyed replay must prove
 // the original adapter, actor, ownership history, overlap, price and UTC day.
 function savedSaleRequest(
@@ -503,12 +511,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     assetId: string,
     review?: z.infer<typeof reviewedNewSale>,
     choice?: string,
+    includePriceChoices?: true,
   ): Promise<NewSaleRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const target = reviewedNewSale.optional().safeParse(review);
     if (
       !target.success ||
+      (includePriceChoices && target.data) ||
       (choice !== undefined &&
         (!saleChoiceSchema.safeParse(choice).success || target.data?.attemptReference))
     )
@@ -583,10 +593,12 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidates = await match();
     if (!candidates?.[0]) return unverified;
     const candidate = candidates[0];
-    const { key, review: selection } = candidate;
     if (candidates.length > 1) {
-      const terms = hashRequest(selection);
-      if (!selection.adapterBinding || candidates.some((row) => hashRequest(row.review) !== terms))
+      const context = saleChoiceContext(candidate.review, includePriceChoices);
+      if (
+        !candidate.review.adapterBinding ||
+        candidates.some((row) => saleChoiceContext(row.review, includePriceChoices) !== context)
+      )
         return unverified;
 
       // The scan is in key order. Preserve that order for same-time purchases.
@@ -594,9 +606,13 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       // an idempotency key supplied by the caller.
       const sealed = [];
       for (const row of candidates) {
-        const receipt = await readSealed(row.key, selection);
+        const receipt = await readSealed(row.key, row.review);
         if (!receipt || row.createdAtMs === undefined) return unverified;
-        sealed.push({ createdAtMs: row.createdAtMs, reference: receipt.reference });
+        sealed.push({
+          createdAtMs: row.createdAtMs,
+          reference: receipt.reference,
+          selection: row.review,
+        });
       }
       if (new Set(sealed.map((entry) => entry.reference)).size !== sealed.length) return unverified;
       const snapshot = hashRequest(candidates);
@@ -617,10 +633,16 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       if (choice === undefined) return { status: 'CHOICES', choices };
       const purchase = sealed[choices.indexOf(choice)];
       if (!purchase) return unverified;
-      return { status: 'RECOVERED', reference: purchase.reference, selection, ownershipBinding };
+      return {
+        status: 'RECOVERED',
+        reference: purchase.reference,
+        selection: purchase.selection,
+        ownershipBinding,
+      };
     }
     // A forged or stale selection must never fall back to reconciliation.
     if (choice !== undefined) return unverified;
+    const { key, review: selection } = candidate;
     const prepared = await this.prepareReview(
       key,
       userId,

@@ -2819,6 +2819,7 @@ describe('reading', () => {
               const request = {
                 operation,
                 receipt: 'BOUND_V1',
+                ...(!reviewed && { includePriceChoices: true }),
                 ...(reviewed && {
                   review: { selection: { ...selection, adapterBinding: saleBindings.sampleB } },
                 }),
@@ -2978,6 +2979,7 @@ describe('reading', () => {
                 expect(JSON.parse(String(init?.body))).toEqual({
                   operation: 'NEW_SALE_RECOVERY',
                   receipt: 'BOUND_V1',
+                  includePriceChoices: true,
                 });
                 const key = headers.get('Idempotency-Key');
                 if (!key) throw new Error('Missing receipt request id');
