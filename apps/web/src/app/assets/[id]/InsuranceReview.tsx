@@ -879,13 +879,23 @@ function OfferSession({
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
     // The failed confirmation already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
-    if (
-      replacement &&
-      request.origin === 'REVIEW' &&
-      renewalPolicyId === null &&
-      !replacement.current
-    ) {
-      setRead({ ...request, result: replacement, afterRefusal: true });
+    if (replacement && request.origin === 'REVIEW') {
+      const { previous } = request;
+      const updated = comparableOffer(replacement.quote, previous);
+      const scoped =
+        renewalPolicyId === null
+          ? !replacement.current
+          : preview &&
+            matchesRenewalTerms(preview, replacement) &&
+            updated &&
+            !sameAmounts(updated, previous.offer) &&
+            replacement.quote.saleCapabilities?.[previous.sample] !== 'COMPARISON_ONLY' &&
+            replacement.tokens[previous.sample];
+      setRead(
+        scoped
+          ? { ...request, result: replacement, afterRefusal: true }
+          : { ...request, result: { kind: 'UNAVAILABLE' } },
+      );
       return;
     }
     setRead(request);
@@ -4698,8 +4708,7 @@ async function submitWithRecovery(
     return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
   if (result.kind === 'UNVERIFIED' || result.kind === 'STATUS_TERMS_CHANGED')
     return { ...result, confirmation: reference };
-  const replacement =
-    sending && review.renewalPolicyId === null && result.kind === 'CHANGED' && result.replacement;
+  const replacement = sending && result.kind === 'CHANGED' && result.replacement;
   try {
     const finished = finishPending(slot, reference, result.kind === 'SIMULATED');
     if (replacement && !finished) return restore(slot);
@@ -5091,7 +5100,9 @@ function OfferReview({
       <div dir="rtl" className="flex flex-col gap-2">
         {choosing && refreshed?.afterRefusal && (
           <Alert tone="info">
-            پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود.{' '}
+            {review.renewalPolicyId
+              ? 'مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد. '
+              : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
             {choices.length
               ? 'برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره تأیید کنید.'
               : 'فعلاً پیشنهادی برای انتخاب نیست. می‌توانید پیشنهادها را دوباره دریافت کنید.'}

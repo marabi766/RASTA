@@ -4569,6 +4569,116 @@ it.each([
   },
 );
 
+describe('renewal repriced by the owner before claiming', () => {
+  const recoveryKey = 'renewal-repricing';
+  const slot = 'rasta:insurance:' + recoveryKey;
+  const page = (
+    <InsuranceReview
+      {...choiceProps}
+      requireSelection
+      review={{ ...review, recoveryKey, renewalPolicyId: policyId, preview }}
+    />
+  );
+  const next = {
+    ...freshSecond,
+    offer: { ...freshSecond.offer, premiumMinor: '510001', deductibleMinor: '35001' },
+    confirmation: 'renewal-next-confirm',
+    recoveryReference: 'renewal-next-status',
+  };
+  const replacement = {
+    kind: 'COMPARISON',
+    current: preview.current,
+    quote: {
+      source: 'FIXTURE',
+      window: coverageWindow,
+      offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: next.offer },
+    },
+    tokens: { sampleB: 'renewal-next-token' },
+  } as const;
+  const lookup = { name: 'بررسی وضعیت شبیه‌سازی' };
+
+  async function submitOriginal(): Promise<void> {
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const submit = await screen.findByRole('button', confirm);
+    await act(async () => {
+      fireEvent.click(submit);
+    });
+  }
+
+  it('compares both amounts, requires new consent and restores only the second status after a lost reply', async () => {
+    action
+      .mockResolvedValueOnce(freshSecond)
+      .mockResolvedValueOnce({ kind: 'CHANGED', replacement })
+      .mockResolvedValueOnce(next)
+      .mockRejectedValueOnce(new Error('lost acknowledgement'))
+      .mockResolvedValueOnce({ kind: 'RETRY', confirmation: next.recoveryReference });
+    const first = render(page);
+    await submitOriginal();
+    const only = await screen.findByRole('radio', { name: samples.sampleB });
+    expect(only).not.toBeChecked();
+    expect(screen.getByText(/مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد/)).toBeVisible();
+    const previous = screen.getByRole('region', previousComparison);
+    for (const value of ['۵۱۰٬۰۰۰', '۵۱۰٬۰۰۱', '۳۵٬۰۰۰', '۳۵٬۰۰۱'])
+      expect(previous).toHaveTextContent(value + ' ریال');
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).toHaveBeenCalledTimes(2);
+    fireEvent.click(only);
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const reconfirm = await screen.findByRole('button', confirm);
+    expect([...reviewCall(2)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, replacement.tokens.sampleB],
+    ]);
+    expect(action).toHaveBeenCalledTimes(3);
+    fireEvent.click(reconfirm);
+    expect(await screen.findByRole('button', lookup)).toBeEnabled();
+    expect([...reviewCall(3)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, next.confirmation],
+    ]);
+    expect(sessionStorage.getItem(slot)).toBe(next.recoveryReference);
+    first.unmount();
+    render(page);
+    const status = screen.getByRole('button', lookup);
+    expect(screen.getAllByRole('button')).toEqual([status]);
+    fireEvent.click(status);
+    await waitFor(() => expect(screen.getByRole('button', lookup)).toBeEnabled());
+    expect(action).toHaveBeenCalledTimes(5);
+    expect([...reviewCall(4)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [RENEWAL_STATUS_FIELD, next.recoveryReference],
+    ]);
+    expect(sessionStorage.getItem(slot)).toBe(next.recoveryReference);
+    expect(screen.queryByRole('radio')).toBeNull();
+  });
+
+  it.each([
+    ['current policy', { ...replacement, current: { ...preview.current, premiumMinor: '420001' } }],
+    ['period', { ...replacement, quote: { ...replacement.quote, window: shiftedWindow } }],
+    [
+      'unchanged price',
+      { ...replacement, quote: { ...replacement.quote, offers: preview.offers } },
+    ],
+    ['unsigned offer', { ...replacement, tokens: {} }],
+  ] as const)('rejects a mismatched replacement (%s)', async (_reason, invalid) => {
+    action
+      .mockResolvedValueOnce(freshSecond)
+      .mockResolvedValueOnce({ kind: 'CHANGED', replacement: invalid });
+    render(page);
+    await submitOriginal();
+    expect(await screen.findByRole('button', refreshComparison)).toBeEnabled();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByText(/۵۱۰٬۰۰۱/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(refreshOffers).not.toHaveBeenCalled();
+  });
+});
+
 describe('new sale refusal at confirmation', () => {
   const slot = 'rasta:insurance:sale-scope';
   const next = {
