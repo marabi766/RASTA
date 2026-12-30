@@ -28,6 +28,7 @@ import {
   returnRequestedPayloadSchema,
   returnResolvedPayloadSchema,
   RFQ_AGGREGATE,
+  rfqCancelledPayloadSchema,
   rfqIssuedPayloadSchema,
   type ReturnAuthorizedPayload,
   type ReturnCancelledPayload,
@@ -953,18 +954,20 @@ const supplierReceipt = {
   excludedRoles: ['AUDITOR'],
 } as const;
 
+const rfqSourceIdentity = ({ rfqId }: { rfqId: string }) => ({
+  aggregateType: RFQ_AGGREGATE,
+  aggregateId: rfqId,
+  streamKey: rfqId,
+  requireSequence: true,
+});
+
 const rfqSupplierReceipt = {
   ...supplierReceipt,
   eventVersion: 1,
   topic: SOURCE_TOPICS.procurement,
   subjectProducer: 'procurement-service',
   schemaInput: 'envelope',
-  sourceIdentity: ({ rfqId }: { rfqId: string }) => ({
-    aggregateType: RFQ_AGGREGATE,
-    aggregateId: rfqId,
-    streamKey: rfqId,
-    requireSequence: true,
-  }),
+  sourceIdentity: rfqSourceIdentity,
   contextAllowlist: [],
   recipientRoles: ['SUPPLIER'],
   excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'],
@@ -1187,6 +1190,59 @@ export const STOCK_RESERVATION_EXPIRED_RULE: NotificationRule<z.infer<typeof sto
   },
 };
 
+const procurementBuyerReceipt = {
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.procurement,
+  subjectProducer: 'procurement-service',
+  schemaInput: 'envelope',
+  organizationId: ({ organizationId }: { organizationId: string }) => organizationId,
+  // Explicit routing requires a matching service context even for same-tenant receipts.
+  recipientOrganizationId: ({ organizationId }: { organizationId: string }) => organizationId,
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'ORDERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER'],
+} as const;
+
+// Keep the payload owner for the intake tenant check. Cancellation details stay in procurement.
+const rfqCancelledEnvelope = z
+  .object({
+    tenantId: organizationIdSchema,
+    actor: z.object({ type: z.literal('USER'), id: userIdSchema }),
+    anonymous: z.never().optional(),
+    occurredAt: z.string().check(isoDateTime()),
+    payload: rfqCancelledPayloadSchema,
+  })
+  .refine(({ actor, payload }) => actor.id === payload.cancelledBy, { path: ['actor'] })
+  .refine(({ occurredAt, payload }) => Date.parse(occurredAt) === Date.parse(payload.cancelledAt), {
+    path: ['payload', 'cancelledAt'],
+  })
+  .transform(({ payload: { organizationId, rfqId } }) => ({ organizationId, rfqId }))
+  .pipe(rfqCancelledPayloadSchema.pick({ organizationId: true, rfqId: true }));
+
+export const RFQ_CANCELLED_RULE: NotificationRule<z.infer<typeof rfqCancelledEnvelope>> = {
+  ...procurementBuyerReceipt,
+  ruleKey: 'rfq.cancelled',
+  eventName: PROCUREMENT_RFQ_EVENTS.RFQ_CANCELLED,
+  payloadSchema: rfqCancelledEnvelope,
+  sourceIdentity: rfqSourceIdentity,
+  subjectType: RFQ_AGGREGATE,
+  subjectId: ({ rfqId }) => rfqId,
+  dedupeBucket: () => 'cancelled',
+  template: {
+    key: 'rfq.cancelled.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'استعلام قیمت لغو شد',
+    body: 'استعلام قیمت گروهی سازمان شما لغو شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+    actionPath: '/procurement/discovery?view=buyer',
+  },
+};
+
 // ADR-070 §§ 6, 9. The issuing buyer is the outbox tenant. Neither the
 // approving actor's organization nor the selected supplier is a destination.
 const purchaseOrderIdSchema = z.string().regex(/^PO_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
@@ -1221,16 +1277,10 @@ const purchaseOrderIssuedEnvelope = z
 export const PURCHASE_ORDER_ISSUED_RULE: NotificationRule<
   z.infer<typeof purchaseOrderIssuedEnvelope>
 > = {
+  ...procurementBuyerReceipt,
   ruleKey: 'purchase-order.issued',
   eventName: 'PURCHASE_ORDER_ISSUED',
-  eventVersion: 1,
-  topic: SOURCE_TOPICS.procurement,
-  subjectProducer: 'procurement-service',
-  schemaInput: 'envelope',
   payloadSchema: purchaseOrderIssuedEnvelope,
-  organizationId: ({ organizationId }) => organizationId,
-  // Explicit routing requires a matching service context even for this same-tenant receipt.
-  recipientOrganizationId: ({ organizationId }) => organizationId,
   sourceIdentity: ({ purchaseOrderId }) => ({
     aggregateId: purchaseOrderId,
     streamKey: purchaseOrderId,
@@ -1239,14 +1289,6 @@ export const PURCHASE_ORDER_ISSUED_RULE: NotificationRule<
   subjectType: 'PurchaseOrder',
   subjectId: ({ purchaseOrderId }) => purchaseOrderId,
   dedupeBucket: () => 'issued',
-  contextAllowlist: [],
-  severity: 'INFO',
-  classification: 'ROUTINE',
-  category: 'ORDERS',
-  requiresScopedOptIn: true,
-  mandatoryChannels: [],
-  recipientRoles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
-  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER'],
   template: {
     key: 'purchase-order.issued.in-app',
     version: TEMPLATE_CATALOGUE_VERSION,
@@ -3206,6 +3248,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
   [RFQ_ISSUED_RULE.eventName, RFQ_ISSUED_RULE as NotificationRule],
+  [RFQ_CANCELLED_RULE.eventName, RFQ_CANCELLED_RULE as NotificationRule],
   [QUOTATION_SUBMITTED_RULE.eventName, QUOTATION_SUBMITTED_RULE as NotificationRule],
   [PURCHASE_ORDER_ISSUED_RULE.eventName, PURCHASE_ORDER_ISSUED_RULE as NotificationRule],
   [STOCK_RESERVATION_EXPIRED_RULE.eventName, STOCK_RESERVATION_EXPIRED_RULE as NotificationRule],

@@ -8,6 +8,7 @@ import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { quotationEvidence, quotationSubmitted } from '../../test/quotation-submitted';
 import { reviewSubmitted } from '../../test/review-submitted';
+import { rfqCancelled } from '../../test/rfq-cancelled';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { walletOpened } from '../../test/wallet-opened';
@@ -80,7 +81,7 @@ import { RFQ_MAX_INVITEES_LIMIT, type EventEnvelope } from '@rasta/contracts';
 import { registry } from '@rasta/observability';
 import { refundEvents } from '../../test/refund-events';
 import { DispatcherConsumer } from './dispatcher.consumer';
-import { PoisonEventError } from './intake';
+import { POISON_REASONS, PoisonEventError } from './intake';
 import type {
   IngestOutcome,
   NotificationRepository,
@@ -413,6 +414,105 @@ describe('DispatcherConsumer.handle', () => {
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [...privateFields, outsider, '918273645']);
     });
+  });
+
+  describe('grouped RFQ cancellation', () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const event = rfqCancelled(buyer, supplier);
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const cancelled = { ...procurementDelivery, key: event.aggregateId };
+    const privateText = 'توضیحات خصوصی خریدار';
+    const privateFields = [
+      supplier,
+      privateText,
+      event.payload.reasonCode,
+      event.payload.cancelledBy,
+      event.payload.aggregationId,
+    ];
+
+    it('does not log buyer cancellation details on acceptance', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await runWithContext(source, () => consumer.handle(event, cancelled));
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expectNotDisclosed([ingest.mock.calls, logger.lines], privateFields);
+    });
+
+    it('requires procurement service authority and the correct RFQ partition key', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await expect(consumer.handle(event, cancelled)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const change of [
+        { callerService: 'other-service' },
+        { authType: 'USER' as const },
+        { roles: ['SUPPLIER'] },
+      ]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, cancelled)),
+        ).rejects.toMatchObject({ reason: POISON_REASONS.TENANT_MISMATCH });
+      }
+      await expect(
+        runWithContext(source, () => consumer.handle(event, { ...cancelled, key: supplier })),
+      ).rejects.toMatchObject({ reason: POISON_REASONS.PAYLOAD_INVALID });
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, privateFields);
+    });
+
+    it.each([
+      { tenantId: supplier, owner: buyer, caller: supplier },
+      { tenantId: buyer, owner: supplier, caller: buyer },
+      { tenantId: buyer, owner: buyer, caller: supplier },
+    ])('requires agreement between envelope, owner and service context %#', async (parties) => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      const message = {
+        ...event,
+        tenantId: parties.tenantId,
+        payload: { ...event.payload, organizationId: parties.owner },
+      };
+      await expect(
+        runWithContext({ ...source, organizationId: parties.caller }, () =>
+          consumer.handle(message, cancelled),
+        ),
+      ).rejects.toMatchObject({ reason: POISON_REASONS.TENANT_MISMATCH });
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, privateFields);
+    });
+
+    it.each([
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { eventId: 'invalid' },
+      { aggregateType: 'PurchaseOrder' },
+      { aggregateId: 'RFQ_' + ulid() },
+      { streamKey: 'RFQ_' + ulid() },
+      { streamSeq: undefined },
+      { anonymous: true as const },
+      { actor: { type: 'USER' as const, id: 'USR_' + ulid() } },
+      { occurredAt: '2026-10-24T08:00:00.000Z' },
+      ...[
+        { aggregationId: undefined },
+        { previousStatus: 'AWARDED' },
+        { reasonCode: privateText },
+        { cancelReason: privateText },
+        { invitedSupplierOrganizationIds: [supplier] },
+        { supplierOrganizationId: supplier },
+        { amountMinor: '918273645' },
+      ].map((change) => ({ payload: { ...event.payload, ...change } })),
+    ])(
+      'rejects invalid or over-disclosing cancellation evidence %# before ingest',
+      async (change) => {
+        const { consumer, ingest, logger } = setup('procurement', 'rfq');
+        const message = { ...event, ...change };
+        await expect(
+          runWithContext(source, () => consumer.handle(message, cancelled)),
+        ).rejects.toMatchObject({ reason: POISON_REASONS.PAYLOAD_INVALID });
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, [...privateFields, '918273645']);
+      },
+    );
   });
 
   describe('confidential quotation acknowledgements', () => {
