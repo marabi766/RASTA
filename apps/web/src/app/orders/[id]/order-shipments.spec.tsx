@@ -18,7 +18,12 @@ import { submissionBinding } from '@/server/submission';
 import ShipmentPage from '@/app/inventory/shipments/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import {
+  callGateway,
+  callGatewayWrite,
+  type GatewayCall,
+  GatewayRequestError,
+} from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
@@ -33,7 +38,18 @@ jest.mock('next/navigation', () => ({
     throw new Error('NEXT_REDIRECT:' + url);
   }),
 }));
-jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
+const mockCookies = new Map<string, string>();
+const mockSetCookie = jest.fn((name: string, value: string) => {
+  if (value) mockCookies.set(name, value);
+  else mockCookies.delete(name);
+});
+jest.mock('next/headers', () => ({
+  headers: async () => ({ get: () => null }),
+  cookies: async () => ({
+    get: (name: string) => ({ value: mockCookies.get(name) }),
+    set: mockSetCookie,
+  }),
+}));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
   missingSessionReason: jest.fn().mockResolvedValue('NO_SESSION'),
@@ -51,6 +67,7 @@ jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_PUBLIC_ORIGIN: 'http://portal.test',
+    WEB_COOKIE_SECURE: true,
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
     WEB_INVENTORY_IDEMPOTENCY_TTL_HOURS: 24,
@@ -215,6 +232,8 @@ afterAll(() => {
 let expectedWrites = 0;
 beforeEach(() => {
   expectedWrites = 0;
+  mockCookies.clear();
+  window.sessionStorage.clear();
   jest.clearAllMocks();
 });
 afterEach(() => {
@@ -1561,6 +1580,15 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     return { ...balance(id, units, 3), id: id.replace('PRD_', 'SKI_') };
   }
 
+  const quantity = 5;
+  const item = supplier.current.lines[0]!;
+  const totalAmountMinor = (BigInt(item.unitPriceMinor) * BigInt(quantity)).toString();
+  const oneItem = {
+    ...supplier.current,
+    lines: [{ ...item, quantity, lineTotalMinor: totalAmountMinor }],
+    totalAmountMinor,
+  };
+
   function accepted(items = lines, warehouseId = origin.id) {
     return {
       data: {
@@ -2016,16 +2044,215 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     }
   });
 
+  async function drawPreparation(link: HTMLAnchorElement): Promise<ReactNode> {
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    const result = await InventoryPage({
+      searchParams: Promise.resolve({ ...params, warehouse: origin.id }),
+    });
+    return (result.props as { children: ReactNode }).children;
+  }
+
+  it.each([
+    { units: 10, reload: false, loss: null },
+    { units: 10, reload: true, loss: new GatewayRequestError(504, 'lost') },
+    { units: 5, reload: true, loss: new Error('Connection lost') },
+  ])(
+    'recovers one receipt for a committed hold of 5 out of $units after losing the reply (reload: $reload)',
+    async ({ units, reload, loss }) => {
+      let reserved = 0;
+      const stock = (id: string): object =>
+        page([
+          {
+            ...balance(id, units - reserved, reserved),
+            updatedAt: reserved ? '2026-12-01T10:00:00.000Z' : order.createdAt,
+          },
+        ]);
+      const { link } = await startPreparation(stock, oneItem);
+      let view = render(<>{await drawPreparation(link)}</>);
+      const form = await within(view.container).findByRole('form', formName);
+      const receipts = new Map<string, ReturnType<typeof accepted>>();
+      const requestLines = [{ stockItemId: balance(productA, units).id, quantity }];
+      expectedWrites = 2;
+      const commit = async ({ idempotencyKey }: GatewayCall) => {
+        if (!idempotencyKey) throw new Error('Missing reservation key');
+        const receipt = receipts.get(idempotencyKey);
+        if (receipt) return receipt;
+        reserved += quantity;
+        receipts.set(idempotencyKey, accepted(requestLines));
+        if (loss) throw loss;
+        return { data: null, correlationId: 'lost' };
+      };
+      write.mockImplementationOnce(commit).mockImplementationOnce(commit);
+      fireEvent.submit(form);
+      expect(await within(view.container).findByRole('button', retryName)).toBeVisible();
+      expect(mockSetCookie).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        expect.objectContaining({
+          httpOnly: true,
+          secure: true,
+          sameSite: 'strict',
+          path: '/inventory',
+        }),
+      );
+      const marker = mockSetCookie.mock.calls[0]![0];
+      expect(window.sessionStorage.getItem(marker)).toBe('1');
+      if (reload) {
+        view.unmount();
+        view = render(<>{await drawPreparation(link)}</>);
+      }
+      const selected = within(view.container);
+      const retry = await selected.findByRole('button', retryName);
+      expect(selected.queryByRole('form', formName)).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+      fireEvent.click(retry);
+      expect(await selected.findByText('رسید ثبت رزرو اقلام سفارش')).toBeVisible();
+      expect(selected.getAllByText('SRV_01J0000000000000000000000A')).toHaveLength(1);
+      expect(receipts.size).toBe(1);
+      expect(reserved).toBe(quantity);
+      const first = write.mock.calls[0]![0];
+      expect(first.body).toEqual({
+        holderOrganizationId: SUPPLIER,
+        orderReference: ORDER_ID,
+        lines: requestLines,
+      });
+      expect(write.mock.calls[1]![0]).toMatchObject({
+        body: first.body,
+        idempotencyKey: first.idempotencyKey,
+        replayDeadline: first.replayDeadline,
+      });
+      expect(mockCookies.size).toBe(0);
+      expect(window.sessionStorage.getItem(marker)).toBeNull();
+    },
+  );
+
+  it('prevents a fresh send after reload even when the response carrying the proof is lost', async () => {
+    let reserved = 0;
+    const { link, session } = await startPreparation(
+      (id) => page([balance(id, 10 - reserved, reserved)]),
+      oneItem,
+    );
+    const view = render(<>{await drawPreparation(link)}</>);
+    const form = await within(view.container).findByRole('form', formName);
+    expectedWrites = 1;
+    let markerAtWrite: string | null = null;
+    write.mockImplementationOnce(async () => {
+      markerAtWrite = window.sessionStorage.key(0);
+      reserved = quantity;
+      return { data: null, correlationId: 'lost' };
+    });
+    fireEvent.submit(form);
+    expect(await within(view.container).findByRole('button', retryName)).toBeVisible();
+    expect(markerAtWrite).toBe(mockSetCookie.mock.calls[0]![0]);
+    expect(markerAtWrite).not.toContain(ORDER_ID);
+    expect(markerAtWrite).not.toContain(session.csrfToken);
+    view.unmount();
+    mockCookies.clear();
+    const selected = within(render(<>{await drawPreparation(link)}</>).container);
+    expect(await selected.findByText(/پیگیری از این فرم دیگر ممکن نیست/)).toBeVisible();
+    expect(selected.getByRole('link', { name: 'بررسی رزروهای انبار' })).toBeVisible();
+    expect(selected.queryByRole('form', formName)).toBeNull();
+    expect(selected.queryByRole('button', retryName)).toBeNull();
+    expect(selected.queryByText(/رسید ثبت رزرو/)).toBeNull();
+  });
+
+  it('does not send a new reservation when the tab cannot remember it', async () => {
+    const { selected, form } = await ready();
+    const set = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      fireEvent.submit(form);
+      expect(await selected.findByText(/درخواست رزرو ارسال نشد/)).toBeVisible();
+      expect(selected.queryByRole('button', retryName)).toBeNull();
+    } finally {
+      set.mockRestore();
+    }
+  });
+
+  it('rejects a stale first send even if the change looks exactly like its own hold', async () => {
+    let reserved = 0;
+    const { fields } = await ready((id) => page([balance(id, 10 - reserved, reserved)]), oneItem);
+    reserved = quantity;
+    expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    expect(mockCookies.size).toBe(0);
+  });
+
+  it('only accepts the attempted submission, with its intact proof and original authority', async () => {
+    let reserved = 0;
+    const { link, session } = await startPreparation(
+      (id) => page([balance(id, 10 - reserved, reserved)]),
+      oneItem,
+    );
+    const tab = async (): Promise<FormData> => {
+      const selected = within(render(<>{await drawPreparation(link)}</>).container);
+      return new FormData(await selected.findByRole<HTMLFormElement>('form', formName));
+    };
+    const original = await tab();
+    const other = await tab();
+    expect(original.get('replay')).not.toBe(other.get('replay'));
+    expectedWrites = 1;
+    write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+    expect(await submitShipmentReservation(original)).toMatchObject({ kind: 'UNCONFIRMED' });
+    // The second tab's preview is still current, but it would use another key.
+    expect(await submitShipmentReservation(other)).toMatchObject({ kind: 'REFUSED' });
+    reserved = quantity;
+    expect(await submitShipmentReservation(other)).toMatchObject({ kind: 'REFUSED' });
+    const [key, proof] = [...mockCookies][0]!;
+    mockCookies.set(key, proof + 'x');
+    expect(await submitShipmentReservation(original)).toMatchObject({ kind: 'REFUSED' });
+    mockCookies.set(key, proof);
+    gateway.mockClear();
+    for (const next of [
+      { ...session, csrfToken: 'changed-login' },
+      { ...session, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER']) },
+      {
+        ...session,
+        organizationId: STRANGER,
+        accessToken: actingAccessToken(STRANGER, supplier.roles),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(next);
+      expect(await submitShipmentReservation(original)).toMatchObject({ kind: 'REFUSED' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    expect(mockCookies.get(key)).toBe(proof);
+  });
+
+  it('honours Retry-After and never extends the original deadline on uncertainty', async () => {
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const { fields } = await ready();
+      const busy = new GatewayRequestError(409, 'busy', { code: 'CONFLICT', message: 'busy' }, 5);
+      expectedWrites = 2;
+      write
+        .mockRejectedValueOnce(busy)
+        .mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+      expect(await submitShipmentReservation(fields)).toEqual({
+        kind: 'UNCONFIRMED',
+        retryAfterSeconds: 5,
+      });
+      clock.mockReturnValue(now + 1000);
+      expect(await submitShipmentReservation(fields)).toEqual({
+        kind: 'UNCONFIRMED',
+        retryAfterSeconds: 4,
+      });
+      expect(write).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(now + 5000);
+      expect(await submitShipmentReservation(fields)).toEqual({ kind: 'UNCONFIRMED' });
+      const deadline = write.mock.calls[0]![0].replayDeadline!;
+      expect(write.mock.calls[1]![0].replayDeadline).toBe(deadline);
+      clock.mockReturnValue(deadline + 1);
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('keeps a pending retry across refreshed stamps, then drops it on a new supplier login', async () => {
     const { link, session } = await startPreparation((id) => page([available(id)]));
-    const params = Object.fromEntries(new URL(link.href).searchParams);
-    const draw = async (): Promise<ReactNode> => {
-      const result = await InventoryPage({
-        searchParams: Promise.resolve({ ...params, warehouse: origin.id }),
-      });
-      return (result.props as { children: ReactNode }).children;
-    };
-    const view = render(<>{await draw()}</>);
+    const view = render(<>{await drawPreparation(link)}</>);
     const selected = within(view.container);
     const form = await selected.findByRole('form', formName);
     expect(selected.getByText(/همان اقلام را دوباره رزرو کند/)).toBeVisible();
@@ -2035,11 +2262,11 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
     fireEvent.submit(form);
     expect(await selected.findByRole('button', retryName)).toBeVisible();
-    view.rerender(<>{await draw()}</>);
+    view.rerender(<>{await drawPreparation(link)}</>);
     expect(selected.getByRole('button', retryName)).toBeVisible();
     expect(selected.queryByRole('form', formName)).toBeNull();
     jest.mocked(currentSession).mockResolvedValue({ ...session, csrfToken: 'new-login' });
-    view.rerender(<>{await draw()}</>);
+    view.rerender(<>{await drawPreparation(link)}</>);
     const fresh = await selected.findByRole<HTMLFormElement>('form', formName);
     expect(new FormData(fresh).get('csrf')).toBe('new-login');
     expect(selected.queryByRole('button', retryName)).toBeNull();

@@ -25,6 +25,7 @@ import type { WebSession } from '@/server/session';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 
 import type { ReservationResult } from './reservation-form-state';
+import { shipmentReservationRetry } from './shipment-reservation-retry';
 import {
   matchesReopenedShipment,
   SHIPMENT_SELECTION,
@@ -112,24 +113,43 @@ export async function submitShipmentReservation(
   const session = await formSession(form);
   if (typeof session === 'string') return sessionRefused(session);
   if (!session || (receipt !== 'summary' && receipt !== 'selectable')) return refused;
-  const stamp = verifyPayload(session, SHIPMENT_RESERVATION, form.get(REPLAY_FIELD), target);
+  const replay = form.get(REPLAY_FIELD);
+  if (typeof replay !== 'string') return refused;
+  const stamp = verifyPayload(session, SHIPMENT_RESERVATION, replay, target);
   if (!stamp) return refused;
   const order = await readOrigin(session, stamp);
   if (!order) return refused;
+  const retry = await shipmentReservationRetry(session, order.id, stamp.warehouseId);
+  const { pending } = retry;
+  if (pending && pending.replay !== replay) return refused;
+  if (pending?.retryAfterSeconds)
+    return { kind: 'UNCONFIRMED', retryAfterSeconds: pending.retryAfterSeconds };
   const products = await readShipmentStock(session, stamp.warehouseId, order.lines);
   const snapshot = reservationLines(stamp.warehouseId, products);
-  if (!snapshot || snapshot.stockTag !== stamp.stockTag) return refused;
+  if (
+    !snapshot ||
+    (snapshot.stockTag !== stamp.stockTag && snapshot.balanceTag !== pending?.heldTag)
+  )
+    return refused;
 
   // A single atomic inventory command. Never reserve a subset or create a shipment here.
   const result = await reserveStock(
     session,
     { orderReference: order.id, lines: snapshot.lines },
     stamp.submission,
-  );
-  if (result.kind !== 'CREATED') return failure(result, refused);
+  ).catch(() => null);
+  if (
+    result?.kind !== 'CREATED' ||
+    result.data.reservations.some((row) => row.warehouseId !== stamp.warehouseId)
+  ) {
+    const outcome: Failure =
+      !result || result.kind === 'CREATED' ? { kind: 'UNCONFIRMED' } : failure(result, refused);
+    if (outcome.kind === 'UNCONFIRMED')
+      retry.remember(replay, pending?.heldTag ?? snapshot.heldTag, outcome.retryAfterSeconds);
+    return outcome;
+  }
+  if (pending) retry.clear();
   const { reservations } = result.data;
-  if (reservations.some((row) => row.warehouseId !== stamp.warehouseId))
-    return { kind: 'UNCONFIRMED' };
   revalidatePath('/inventory');
   // Even a replayed creation receipt may select a row for a read. It never authorizes a write.
   return {
