@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { amountMinorSchema, digitsToBigInt, numberInput } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  digitsToBigInt,
+  ID_PREFIXES,
+  numberInput,
+  prefixedIdSchema,
+  seedIdSchema,
+} from '@rasta/contracts';
 import { EVIDENCE_REFERENCE_PATTERN } from '../events/events';
 import { identifier } from '../shared/canonical';
 import { cursorQueryParameter } from '../shared/cursor';
@@ -44,6 +51,12 @@ export const topUpSchema = z
   .strict();
 
 export type TopUpDto = z.infer<typeof topUpSchema>;
+
+export const recheckPaymentIdSchema = prefixedIdSchema(ID_PREFIXES.payment);
+export const recheckPaymentSchema = z.strictObject({
+  walletId: identifier(seedIdSchema(ID_PREFIXES.wallet)),
+});
+export type RecheckPaymentDto = z.infer<typeof recheckPaymentSchema>;
 
 export const refundPaymentSchema = z
   .object({

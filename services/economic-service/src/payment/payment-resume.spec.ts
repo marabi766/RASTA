@@ -959,6 +959,8 @@ function freshTopUp(mock = new MockPaymentProvider()): ReturnType<typeof retry> 
 }
 
 describe('lost fixture capture reply', () => {
+  const checkKey = 'sub_00000000000000000000000002';
+
   async function lostReply() {
     const f = retry('purged', 'CREATED');
     f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
@@ -1016,8 +1018,174 @@ describe('lost fixture capture reply', () => {
         reason: 'fixture refund',
       });
     };
-    return { ...f, submit, reconcile, fixture, refund, refundCapture };
+    const history = new PaymentController(payments, f.store);
+    const recheck = (idempotencyKey = checkKey) =>
+      runWithContext(creator, () => history.recheck(f.intent.id, idempotencyKey, { walletId }));
+    return { ...f, recovery: payments, recheck, submit, reconcile, fixture, refund, refundCapture };
   }
+
+  describe('POST /v1/payment-intents/:id/recheck', () => {
+    let app: INestApplication<Server>;
+    let f: Awaited<ReturnType<typeof lostReply>>;
+    let caller = creator;
+    const payment = () => `/v1/payment-intents/${f.intent.id}`;
+    const post = (id = f.intent.id) =>
+      request(app.getHttpServer()).post(`/v1/payment-intents/${id}/recheck`);
+    const recheck = () => post().set('Idempotency-Key', checkKey).send({ walletId });
+
+    beforeEach(async () => {
+      f = await lostReply();
+      Object.assign(f.intent, { createdAt: new Date(0) });
+      caller = creator;
+      const moduleRef = await Test.createTestingModule({
+        controllers: [PaymentController],
+        providers: [
+          RolesGuard,
+          { provide: PaymentService, useValue: f.recovery },
+          { provide: IdempotencyStore, useValue: f.store },
+        ],
+      }).compile();
+      app = moduleRef.createNestApplication();
+      app.enableVersioning({ type: VersioningType.URI });
+      app.use((_req: Request, _res: Response, next: NextFunction) => runWithContext(caller, next));
+      app.useGlobalGuards(app.get(RolesGuard));
+      app.useGlobalFilters(
+        new AllExceptionsFilter({
+          error: jest.fn(),
+          warn: jest.fn(),
+          debug: jest.fn(),
+        } as unknown as Logger),
+      );
+      await app.init();
+    });
+
+    afterEach(async () => {
+      await app.close();
+    });
+
+    it.each(['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'] as const)(
+      'lets the original %s check by saved ID, then verifies posted evidence on duplicate',
+      async (role) => {
+        caller = { ...creator, roles: [role] };
+        const status = jest.spyOn(f.fixture, 'getStatus');
+        const saved = retainClaim(f.tx.idempotencyKey);
+        const read = await request(app.getHttpServer()).get(payment()).expect(200);
+        expect(read.body).toMatchObject({ status: 'AUTHORIZED', canRecheck: true });
+        expect(read.headers['cache-control']).toBe('private, no-store');
+        expect(read.text).not.toContain(key);
+        expect(read.text).not.toContain(creator.subject);
+        expect(status).not.toHaveBeenCalled();
+        const acknowledgement = { paymentIntentId: f.intent.id, simulated: true };
+        await recheck().expect(200, acknowledgement);
+        expect(saved.responseBody).toEqual(acknowledgement);
+        await recheck().expect(200, acknowledgement);
+        const updated = await request(app.getHttpServer()).get(payment()).expect(200);
+        expect(updated.body).not.toHaveProperty('canRecheck');
+        expect(updated.body).toMatchObject({
+          status: 'CAPTURED',
+          transactionId: f.intent.transactionId,
+        });
+        caller = { ...creator, subject: 'another-user' };
+        await recheck().expect(403);
+        caller = creator;
+        f.tx.journal.findMany.mockResolvedValueOnce([]);
+        await recheck().expect(500);
+        expect(status).toHaveBeenCalledTimes(1);
+        expect(f.credit).toHaveBeenCalledTimes(1);
+        expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
+        expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+        expect(f.refund).not.toHaveBeenCalled();
+      },
+    );
+
+    it('requires the same tenant, issuer, subject, wallet and role before any claim or lookup', async () => {
+      const run = jest.spyOn(f.store, 'run');
+      const status = jest.spyOn(f.fixture, 'getStatus');
+      for (const mismatch of [{ subject: 'other' }, { issuer: 'other' }]) {
+        caller = { ...creator, ...mismatch };
+        const read = await request(app.getHttpServer()).get(payment()).expect(200);
+        expect(read.body).not.toHaveProperty('canRecheck');
+        await recheck().expect(403);
+      }
+      caller = { ...creator, organizationId: 'ORG_2', organizationIds: ['ORG_2'] };
+      await recheck().expect(404);
+      caller = { ...creator, roles: ['AUDITOR', 'ORGANIZATION_ADMIN'] };
+      await recheck().expect(403);
+      caller = { ...creator, roles: ['AUDITOR'] };
+      await recheck().expect(403);
+      caller = creator;
+      await post()
+        .set('Idempotency-Key', checkKey)
+        .send({ walletId: 'WLT_00000000000000000000000002' })
+        .expect(403);
+      await post().send({ walletId }).expect(400);
+      await post('invalid').set('Idempotency-Key', checkKey).send({ walletId }).expect(400);
+      await post()
+        .set('Idempotency-Key', checkKey)
+        .send({ walletId, amountMinor: '2500' })
+        .expect(400);
+      expect(run).not.toHaveBeenCalled();
+      expect(status).not.toHaveBeenCalled();
+      expect(f.credit).not.toHaveBeenCalled();
+    });
+
+    it('leaves unavailable evidence unresolved and independently reconcilable', async () => {
+      jest
+        .spyOn(f.fixture, 'getStatus')
+        .mockResolvedValueOnce('UNKNOWN')
+        .mockRejectedValueOnce(new Error('offline'));
+      await recheck().expect(422);
+      await expect(f.recheck()).rejects.toMatchObject(unresolvedTopUp);
+      expect(f.intent.status).toBe('AUTHORIZED');
+      expect(f.credit).not.toHaveBeenCalled();
+      expect(f.tx.transaction.create).not.toHaveBeenCalled();
+      expect(f.refund).not.toHaveBeenCalled();
+      await expect(f.reconcile()).resolves.toMatchObject({ status: 'CAPTURED' });
+      expect(f.credit).toHaveBeenCalledTimes(1);
+      expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('checks the creator again under lock before posting from history', async () => {
+    const f = await lostReply();
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValueOnce({
+      ...f.intent,
+      createdBySubject: 'other',
+    });
+    await expect(f.recheck()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('cannot acknowledge a history recheck when the posting proof is missing', async () => {
+    const f = await lostReply();
+    f.tx.journal.findMany.mockResolvedValueOnce([]);
+    await expect(f.recheck()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.intent).toMatchObject({ status: 'AUTHORIZED', transactionId: null });
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.refund).not.toHaveBeenCalled();
+    await expect(f.reconcile()).resolves.toMatchObject({ status: 'CAPTURED' });
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the single posted credit when reconciliation wins during a history recheck', async () => {
+    const f = await lostReply();
+    jest.spyOn(f.fixture, 'getStatus').mockImplementationOnce(async () => {
+      await f.reconcile();
+      return 'CAPTURED';
+    });
+    const acknowledgement = { paymentIntentId: f.intent.id, simulated: true };
+    await expect(f.recheck()).resolves.toEqual(acknowledgement);
+    await expect(f.recheck('sub_00000000000000000000000003')).resolves.toEqual(acknowledgement);
+    expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
+    expect(f.tx.transaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ createdBy: PAYMENT_RECONCILER }) }),
+    );
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    expect(f.refund).not.toHaveBeenCalled();
+  });
 
   it.each(['owner', 'system'])('rechecks the locked result when %s wins', async (winner) => {
     const f = await lostReply();

@@ -21,6 +21,7 @@ import {
 import { assertSufficient, type Balances } from '../wallet/balances';
 import {
   bindCaptureNotification,
+  canCheckAuthorization,
   captureRequest,
   confirmsInterruptedCapture,
   markInterruptedCapture,
@@ -53,6 +54,7 @@ import {
   assertTopUpOutcome,
   captureEvidence,
   failedTopUpView,
+  isTopUpCreator,
   matchesPaymentWallet,
   matchesSimulatedProvider,
   samePaymentTarget,
@@ -372,20 +374,71 @@ export class PaymentService {
   async reconcileFixtureTopUp(input: unknown): Promise<TopUpResult> {
     const route = bindCaptureNotification(input, this.provider, this.env);
     const intent = await this.ownIntent(route.paymentIntentId);
+    if (
+      intent.organizationId !== route.organizationId ||
+      intent.providerReference !== route.providerReference
+    ) {
+      throw RastaError.forbidden();
+    }
+    const target = await this.persistedCaptureTarget(intent, 'reconciliation');
+    return this.recoverInterruptedCapture(intent, target, PAYMENT_RECONCILER);
+  }
+
+  /**
+   * Recover by intent after the original form and key are gone. Verify the
+   * creator before claiming a separate recheck key, then again under lock.
+   * Neither the original submission nor a provider command is reconstructed.
+   */
+  async prepareTopUpRecheck(
+    intentId: string,
+    walletId: string,
+  ): Promise<{
+    execute: (answer: IdempotentAnswer<TopUpResult>) => Promise<TopUpResult>;
+    replay: () => Promise<TopUpResult>;
+  }> {
+    const intent = await this.ownIntent(intentId);
+    if (intent.walletId !== walletId || !isTopUpCreator(intent)) throw RastaError.forbidden();
+    const actor = getContext().userId;
+    if (!actor) throw RastaError.unauthenticated();
+    const target = await this.persistedCaptureTarget(intent, 'owner-recheck');
+    if (!confirmsInterruptedCapture(this.provider, this.env, target, intent)) {
+      throw topUpUnresolved(intent.id, intent.status);
+    }
+    return {
+      execute: (answer) => this.recoverInterruptedCapture(intent, target, actor, answer),
+      // Replaying the acknowledgement can only read an already posted credit.
+      replay: () =>
+        this.prisma.transaction(async (tx) => {
+          const row = await this.lockCaptureIntent(tx, target, 'CAPTURED');
+          if (
+            row.transactionId !== intent.transactionId ||
+            !confirmsInterruptedCapture(this.provider, this.env, target, row)
+          ) {
+            throw topUpUnresolved(row.id, row.status);
+          }
+          return this.capturedView(tx, row, target);
+        }),
+    };
+  }
+
+  private async persistedCaptureTarget(
+    intent: PaymentIntent,
+    source: 'owner-recheck' | 'reconciliation',
+  ): Promise<CaptureTarget> {
     const wallet = await this.ownWallet(intent.walletId);
     if (
       !matchesPaymentWallet(intent, wallet) ||
       !refundTermsSchema.safeParse(intent).success ||
       !intent.requestHash ||
-      intent.providerReference !== route.providerReference
+      !isMockReference(intent.id, intent.providerReference)
     ) {
       throw RastaError.forbidden();
     }
     const target: CaptureTarget = {
-      source: 'reconciliation',
+      source,
       intentId: intent.id,
-      organizationId: route.organizationId,
-      providerReference: route.providerReference,
+      organizationId: intent.organizationId,
+      providerReference: intent.providerReference,
       walletId: wallet.id,
       ledgerAccountId: wallet.ledgerAccountId,
       requestHash: intent.requestHash,
@@ -394,7 +447,7 @@ export class PaymentService {
       currency: wallet.currency,
     };
     this.assertCaptureTarget(intent, target);
-    return this.recoverInterruptedCapture(intent, target, PAYMENT_RECONCILER);
+    return target;
   }
 
   private async recoverInterruptedCapture(
@@ -1847,12 +1900,24 @@ export class PaymentService {
 
   async get(intentId: string): Promise<{
     intent: PaymentIntent;
+    canRecheck?: true;
     refundJournal: RefundJournalStatus;
     refundJournalPostedAt: Date | null;
   }> {
     const intent = await this.ownIntent(intentId);
     if (intent.status !== 'REFUNDED') {
-      return { intent, refundJournal: null, refundJournalPostedAt: null };
+      const canRecheck =
+        canCheckAuthorization(this.provider, this.env, intent) &&
+        isTopUpCreator(intent) &&
+        matchesSimulatedProvider(intent, this.provider) &&
+        isMockReference(intent.id, intent.providerReference) &&
+        !!intent.requestHash;
+      return {
+        intent,
+        ...(canRecheck && { canRecheck: true as const }),
+        refundJournal: null,
+        refundJournalPostedAt: null,
+      };
     }
     const refundJournalPostedAt = await this.verifiedRefundPostedAt(intent);
     return {
