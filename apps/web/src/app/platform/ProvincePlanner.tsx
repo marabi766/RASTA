@@ -20,6 +20,7 @@ import {
 } from '@rasta/config';
 
 import { toPersianDigits } from '@/lib/format';
+import { provinceApiAvailable } from '@/lib/province-api';
 import { Alert, Button, Section } from '@/ui';
 import { DestinationBackup } from './ProvinceBackup';
 import { databaseName } from './province-backup';
@@ -29,7 +30,7 @@ export interface ModuleOption {
   readonly label: string;
   readonly selected: boolean;
   readonly requires: readonly ProvinceModule[];
-  readonly services: readonly string[];
+  readonly services: readonly { service: ProvinceService; label: string }[];
 }
 
 export interface NavigationFunction {
@@ -356,10 +357,12 @@ async function checkChangePreview(
     return 'mismatch';
   // The CLI sees only the explicit profile. The web catalog can additionally
   // contain installed companion services, whose databases this file omits.
+  const covers = (actual: ServiceMap, ids: readonly ProvinceService[]): boolean =>
+    actual.size === ids.length && ids.every((id) => actual.has(id));
   if (
-    plan.nextServices.size !== expected.target.services.length ||
-    plan.newServices.length !== expected.start.length ||
-    plan.retiredServices.length !== expected.retireCandidates.length
+    !covers(plan.nextServices, expected.target.services) ||
+    !covers(plan.newServices, expected.start) ||
+    !covers(plan.retiredServices, expected.retireCandidates)
   )
     return 'coverage';
   return rollbackBackup;
@@ -480,8 +483,85 @@ function missingPrerequisitesFor(
   return known.filter((option) => option.id !== item.id && !selected.has(option.id));
 }
 
-function serviceNames(items: readonly ModuleOption[]): Set<string> {
-  return new Set(items.flatMap((item) => item.services));
+type ServiceMap = ReadonlyMap<ProvinceService, string>;
+
+function servicesById(items: readonly ModuleOption[]): ServiceMap {
+  return new Map(
+    items.flatMap((item) => item.services.map(({ service, label }) => [service, label] as const)),
+  );
+}
+
+function serviceNames(services: ServiceMap): string[] {
+  return [...new Set(services.values())];
+}
+
+// Representative API paths only. No user identifiers, requests or role decisions.
+const operations = [
+  ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
+  ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
+  ['/v1/rfqs', 'procurement', 'بررسی استعلام محرمانهٔ قیمت'],
+  ['/v1/warehouses', 'inventory', 'مشاهدهٔ انبارها'],
+  ['/v1/return-shipments', 'inventory', 'پیگیری حمل مرجوعی قطعات'],
+  ['/v1/rewards/me', 'economic', 'مشاهدهٔ پاداش‌ها'],
+  ['/v1/suppliers', 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
+  ['/v1/wallets/me', 'economic', 'مشاهدهٔ کیف پول'],
+  ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
+  ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
+  ['/v1/assets/sample/insurance-claims', 'asset', 'پیگیری خسارت بیمه'],
+  ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
+] as const satisfies readonly [string, ProvinceService, string][];
+
+interface ApiImpact {
+  readonly blocked: string[];
+  readonly retained: string[];
+  readonly added: string[];
+}
+
+function reviewApiAccess(
+  source: string,
+  options: readonly ModuleOption[],
+  companions: readonly ProvinceService[],
+  active: ReadonlySet<ProvinceModule>,
+  selected: ReadonlySet<ProvinceModule>,
+): ApiImpact | null {
+  // Check each module separately. A shared service supplied by another module
+  // could otherwise hide a stale dependency, even with identical totals.
+  for (const { id, services } of options) {
+    if (!active.has(id) && !selected.has(id)) continue;
+    const expected = new Set([
+      ...provinceServices({ provinceId: source, modules: [id] }),
+      ...companions,
+    ]);
+    if (
+      services.length !== expected.size ||
+      !services.every(({ service }) => expected.delete(service))
+    )
+      return null;
+  }
+  function evaluate(modules: ReadonlySet<ProvinceModule>): Set<string> | null {
+    const services = provinceServices({ provinceId: source, modules: [...modules] });
+    const hasModule = (id: ProvinceModule | undefined): boolean =>
+      id === undefined || modules.has(id);
+    const hasService = (id: ProvinceService): boolean =>
+      services.has(id) || companions.includes(id);
+    const enabled = new Set<string>();
+    for (const [path, owner] of operations) {
+      if (!provinceApiAvailable(path, hasModule, hasService)) continue;
+      if (!hasService(owner)) return null;
+      enabled.add(path);
+    }
+    return enabled;
+  }
+  const before = evaluate(active);
+  const after = evaluate(selected);
+  if (!before || !after) return null;
+  const impact: ApiImpact = { blocked: [], retained: [], added: [] };
+  for (const [path, , label] of operations) {
+    if (before.has(path) && after.has(path)) impact.retained.push(label);
+    else if (before.has(path)) impact.blocked.push(label);
+    else if (after.has(path)) impact.added.push(label);
+  }
+  return impact;
 }
 
 type ModuleRenderer = (item: ModuleOption) => ReactElement;
@@ -910,8 +990,8 @@ function DraftEvidenceResult({
 function compare(options: readonly ModuleOption[], selected: ReadonlySet<ProvinceModule>) {
   const current = options.filter((item) => item.selected);
   const proposed = options.filter((item) => selected.has(item.id));
-  const currentServices = serviceNames(current);
-  const nextServices = serviceNames(proposed);
+  const currentServices = servicesById(current);
+  const nextServices = servicesById(proposed);
   const closure = dependencyClosure(options, selected);
   return {
     ...selectionChanges(options, new Set(current.map((item) => item.id)), selected),
@@ -920,8 +1000,9 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
     missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
     valid: proposed.length === selected.size && closure.size === selected.size && selected.size > 0,
     nextServices,
-    newServices: [...nextServices].filter((label) => !currentServices.has(label)),
-    retiredServices: [...currentServices].filter((label) => !nextServices.has(label)),
+    retainedServices: new Map([...nextServices].filter(([id]) => currentServices.has(id))),
+    newServices: new Map([...nextServices].filter(([id]) => !currentServices.has(id))),
+    retiredServices: new Map([...currentServices].filter(([id]) => !nextServices.has(id))),
   };
 }
 
@@ -1002,20 +1083,20 @@ function ChangePreview(props: ChangePreviewProps): ReactElement {
           <dl>
             {changes(
               'پایگاه‌های این سرویس‌ها را در جای خود حفظ کنید',
-              [...plan.nextServices].filter((label) => !plan.newServices.includes(label)),
+              serviceNames(plan.retainedServices),
             )}
             {changes(
               'ابتدا وجود این پایگاه‌ها را بررسی کنید و آن‌ها را بدون بازنویسی داده‌های موجود آماده کنید',
-              plan.newServices,
+              serviceNames(plan.newServices),
             )}
             {changes(
               status === 'verified'
                 ? 'فقط پس از تأیید مستقل پشتیبان، انتقال و آزمون عملکرد مقصد، توقف این سرویس‌ها را بررسی کنید'
                 : 'توقف این سرویس‌ها تا تأیید پشتیبان جاری ممنوع است',
-              plan.retiredServices,
+              serviceNames(plan.retiredServices),
             )}
           </dl>
-          {plan.retiredServices.length > 0 && (
+          {plan.retiredServices.size > 0 && (
             <p>
               پایگاه‌های سرویس‌های کنارگذاشته‌شده را نگه دارید و پیش از استفادهٔ دوباره اعتبارسنجی
               کنید.
@@ -1127,10 +1208,10 @@ function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): Rea
       <dl>
         {changes('فعال‌سازی', added)}
         {changes('غیرفعال‌سازی', removed)}
-        {valid && changes('سرویس‌های موردنیاز جدید', newServices)}
-        {valid && changes('سرویس‌هایی که دیگر لازم نیستند', retiredServices)}
+        {valid && changes('سرویس‌های موردنیاز جدید', serviceNames(newServices))}
+        {valid && changes('سرویس‌هایی که دیگر لازم نیستند', serviceNames(retiredServices))}
       </dl>
-      {valid && changed && !newServices.length && !retiredServices.length && (
+      {valid && changed && !newServices.size && !retiredServices.size && (
         <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
       )}
       {valid && changed && (
@@ -1141,7 +1222,9 @@ function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): Rea
           <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
             سرویس‌های موردنیاز ({count(nextServices.size)})
           </summary>
-          <p className="mt-2 leading-7 text-content-muted">{[...nextServices].join('، ')}</p>
+          <p className="mt-2 leading-7 text-content-muted">
+            {serviceNames(nextServices).join('، ')}
+          </p>
         </details>
       )}
     </>
@@ -1337,11 +1420,13 @@ function CleanupChoices({
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
+  companions = [],
   navigation = [],
   source,
   children,
 }: {
   options: readonly ModuleOption[];
+  companions?: readonly ProvinceService[];
   navigation?: readonly NavigationFunction[];
   source: string;
   children: ReactNode;
@@ -1481,7 +1566,11 @@ export function ProvincePlanner({
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
   const validatedDraft = !pending && valid ? selected : null;
-  const proposal = validatedDraft && changed ? encodePlan(source, validatedDraft) : null;
+  const access =
+    validatedDraft && changed
+      ? reviewApiAccess(source, options, companions, active, validatedDraft)
+      : null;
+  const proposal = validatedDraft && access ? encodePlan(source, validatedDraft) : null;
   const evidenceDiff =
     evidence && validatedDraft
       ? selectionChanges(options, validatedDraft, evidence.fileModules)
@@ -2426,8 +2515,25 @@ export function ProvincePlanner({
                   />
                 </>
               )}
-              {proposal && (
+              {validatedDraft && changed && !access && (
+                <Alert tone="warning" title="وابستگی سرویس‌ها با دسترسی عملیات سازگار نیست.">
+                  دریافت طرح متوقف شد. از مسئول استقرار بخواهید پیکربندی سرویس‌ها را بررسی کند.
+                </Alert>
+              )}
+              {proposal && access && (
                 <div className="space-y-3 border-t border-border pt-3">
+                  <div dir="rtl" role="group" aria-label="اثر طرح بر عملیات استان">
+                    <h3 className="font-semibold text-content">اثر طرح بر عملیات استان</h3>
+                    <p className="text-sm leading-6 text-content-muted">
+                      این نمونه‌ها فقط بر اساس تنظیمات استان بررسی شده‌اند. مجوز هر کاربر همچنان به
+                      نقش و سازمان او بستگی دارد.
+                    </p>
+                    <dl>
+                      {changes('عملیاتی که مسدود می‌شوند', access.blocked)}
+                      {changes('عملیاتی که فعال می‌مانند', access.retained)}
+                      {changes('عملیاتی که فعال می‌شوند', access.added)}
+                    </dl>
+                  </div>
                   <p className="flex items-center gap-2 text-sm text-accent-on-surface">
                     <Check size={17} aria-hidden />
                     پیش‌نیازهای ماژول‌ها کامل است.
