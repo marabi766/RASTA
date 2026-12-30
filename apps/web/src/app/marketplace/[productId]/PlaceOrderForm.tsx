@@ -103,7 +103,7 @@ function quantityIssue(offer: Offer, count: string): string | null {
   return null;
 }
 
-function sortedPage(scope: string, sort: string, count: string | null): string {
+function sortedPage(scope: string, sort: string | undefined, count: string | null): string {
   return fingerprintOf(JSON.stringify([scope, sort, count]));
 }
 
@@ -145,7 +145,7 @@ export function OfferSelection({
         checkout.quantity !== (catalogue.quantity ?? '')
       )
         return checkout.restore(undefined);
-    } else if (!saved || !sort || saved.page !== sortedPage(scope, sort, checkout.count)) {
+    } else if (!saved || saved.page !== sortedPage(scope, sort, checkout.count)) {
       return;
     }
     const { page, terms } = saved;
@@ -167,33 +167,37 @@ export function OfferSelection({
   );
 }
 
-export function OfferSortForm({
-  action,
-  sortName,
-  children,
-}: {
+type OfferComparisonFormProps = {
   action: string;
-  sortName: 'sort' | 'offerSort';
+  label: string;
   children: ReactNode;
-}): React.JSX.Element {
+} & ({ sortName: 'sort' | 'offerSort' } | { appliedSort: string | undefined });
+
+export function OfferComparisonForm(props: OfferComparisonFormProps): React.JSX.Element {
   const checkout = useContext(ActiveCheckout);
   return (
     <form
       method="get"
-      action={action}
+      action={props.action}
       rel="noreferrer"
       className="flex flex-wrap items-end gap-4"
-      aria-label="ترتیب پیشنهادها"
+      aria-label={props.label}
       onSubmit={(event) => {
         const choice = checkout?.choices.get(checkout.selected);
-        const sort = new FormData(event.currentTarget).get(sortName);
-        if (!checkout?.scope || !choice || typeof sort !== 'string') return saveSortedChoice(null);
+        if (!checkout?.scope || !choice) return saveSortedChoice(null);
         if (checkout.quantity !== '' && choice.total === null) return saveSortedChoice(null);
+        // A standing retry keeps the applied ordering, including the default,
+        // even if the buyer has edited the separate sort control.
+        const sort =
+          'sortName' in props
+            ? new FormData(event.currentTarget).get(props.sortName)
+            : props.appliedSort;
+        if (sort !== undefined && typeof sort !== 'string') return saveSortedChoice(null);
         const page = sortedPage(checkout.scope, sort, checkout.count);
         saveSortedChoice({ page, terms: reviewedOffer(page, choice.offer) });
       }}
     >
-      {children}
+      {props.children}
     </form>
   );
 }

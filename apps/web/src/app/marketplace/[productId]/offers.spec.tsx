@@ -1712,6 +1712,152 @@ describe('reading the offers page', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
+  describe('mixed standing refresh', () => {
+    const cheaper = {
+      ...CATALOGUE_OFFER,
+      id: 'OFR_2',
+      supplierOrganizationId: RIVAL.organizationId,
+      unitPriceMinor: '200000',
+    };
+    const unknown = { ...CATALOGUE_OFFER, id: 'OFR_3', supplierOrganizationId: 'ORG-MISSING' };
+
+    async function requestRefresh(
+      buyer: WebSession,
+      filters: Record<string, string> = {},
+    ): Promise<{ query: Record<string, string>; previous: FormData }> {
+      const origin = boundQuery(buyer, { ...filters, quantity: '2' });
+      mockReads(undefined, {
+        offers: [cheaper, CATALOGUE_OFFER, unknown],
+        suppliers: [SELLER, RIVAL],
+      });
+      const view = await readPage(buyer, PRODUCT.id, origin);
+      const form = comparisonForm(view, 'ثبت سفارش');
+      fireEvent.change(within(form).getByRole('combobox'), {
+        target: { value: CATALOGUE_OFFER.id },
+      });
+      fireEvent.change(within(form).getByRole('textbox'), { target: { value: '۰۰۷' } });
+      expect(form).toHaveTextContent(`جمع برآوردی: ${formatMoney(2100000n)}`);
+      const previous = new FormData(form);
+      const query = recheckQuery(comparisonForm(view, /تلاش دوباره/));
+      expect(query).toEqual({ ...origin, quantity: '7' });
+      expect(Object.values(window.sessionStorage)).toEqual([
+        expect.stringMatching(/^\d+:[a-z0-9]+\.[a-f0-9]{64}:[a-z0-9]+\.[a-f0-9]{64}$/),
+      ]);
+      view.unmount();
+      return { query, previous };
+    }
+
+    it.each([
+      ['default order', {}],
+      [
+        'separate offer sort',
+        { ...FILTERS, cursor: CURSOR, sort: 'LEAD_TIME_ASC', offerSort: 'PRICE_DESC' },
+      ],
+    ] as const)(
+      'submits only the reviewed seller and count after refresh with %s',
+      async (_, filters) => {
+        const buyer = buyerSession();
+        const { query, previous } = await requestRefresh(buyer, filters);
+        mockReads(undefined, {
+          offers: [CATALOGUE_OFFER, cheaper, unknown],
+          suppliers: [RIVAL, SELLER],
+        });
+        const fresh = await readPage(buyer, PRODUCT.id, query);
+        const form = comparisonForm(fresh, 'ثبت سفارش');
+        const checkout = within(form);
+        expect(window.sessionStorage).toHaveLength(0);
+        expect(checkout.getByRole('combobox')).toHaveValue(CATALOGUE_OFFER.id);
+        expect(checkout.getByRole('textbox')).toHaveValue('7');
+        const summary = checkout.getByRole('region', { name: 'خلاصهٔ سفارش' });
+        expect(summary).toHaveTextContent(SELLER.displayName);
+        expect(summary).toHaveTextContent(formatMoney(2100000n));
+        const refreshed = new FormData(form);
+        const submissionId = String(refreshed.get(SUBMISSION_FIELD));
+        expect(submissionId).not.toBe(previous.get(SUBMISSION_FIELD));
+        expect(isBoundSubmissionId(submissionId, buyer)).toBe(true);
+        const submit = jest.mocked(submitPlaceOrder);
+        expect(submit).not.toHaveBeenCalled();
+        submit.mockResolvedValueOnce({
+          kind: 'OFFER_CHANGED',
+          correlationId: 'COR_STALE',
+          reviewQuantity: '7',
+        });
+        fireEvent.click(checkout.getByRole('button', { name: 'ثبت سفارش' }));
+        expect(await fresh.findByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toBeVisible();
+        expect(submit).toHaveBeenCalledTimes(1);
+        const sent = submit.mock.calls[0]![1];
+        expect(sent.getAll('offerId')).toEqual([CATALOGUE_OFFER.id]);
+        expect(sent.getAll('quantity')).toEqual(['7']);
+        expect(sent.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+        expect(sent.get(SUBMISSION_FIELD)).toBe(submissionId);
+        const stamp = sent.get(offerStampField(CATALOGUE_OFFER.id));
+        expect(stamp).toBe(refreshed.get(offerStampField(CATALOGUE_OFFER.id)));
+        expect(drawnOffer(buyer, stamp, CATALOGUE_OFFER.id)).toMatchObject({
+          version: CATALOGUE_OFFER.version,
+        });
+        expect(drawnOffer(buyer, stamp, cheaper.id)).toBeNull();
+        expect(sent.has('unitPriceMinor')).toBe(false);
+      },
+    );
+
+    it.each(['organization', 'quantity'] as const)(
+      'does not restore a choice across a change of %s',
+      async (change) => {
+        const buyer = buyerSession();
+        const { query } = await requestRefresh(buyer);
+        const viewer = change === 'organization' ? buyerSession('ORG-OTHER') : buyer;
+        const search =
+          change === 'organization'
+            ? boundQuery(viewer, { quantity: '7' })
+            : { ...query, quantity: '8' };
+        mockReads(undefined, {
+          offers: [cheaper, CATALOGUE_OFFER, unknown],
+          suppliers: [SELLER, RIVAL],
+        });
+        const fresh = await readPage(viewer, PRODUCT.id, search);
+        const checkout = within(comparisonForm(fresh, 'ثبت سفارش'));
+        expect(checkout.getByRole('combobox')).toHaveValue('');
+        expect(checkout.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+        expect(window.sessionStorage).toHaveLength(0);
+        expect(submitPlaceOrder).not.toHaveBeenCalled();
+        expect(callGatewayWrite).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['withdrawn', [], SELLER],
+      ['short of stock', [{ ...CATALOGUE_OFFER, availableQuantity: 6 }], SELLER],
+      ['quoting a new price', [{ ...CATALOGUE_OFFER, unitPriceMinor: '300001' }], SELLER],
+      [
+        'unqualified in the catalogue',
+        [{ ...CATALOGUE_OFFER, supplierQualification: 'UNAVAILABLE' }],
+        SELLER,
+      ],
+      ['suspended in the directory', [CATALOGUE_OFFER], { ...SELLER, status: 'SUSPENDED' }],
+    ] as const)('requires a new choice when the seller is %s', async (_, offers, supplier) => {
+      const buyer = buyerSession();
+      const { query } = await requestRefresh(buyer);
+      mockReads(undefined, { offers: [cheaper, ...offers, unknown], suppliers: [supplier, RIVAL] });
+      const fresh = await readPage(buyer, PRODUCT.id, query);
+      const form = comparisonForm(fresh, 'ثبت سفارش');
+      const checkout = within(form);
+      expect(form).toHaveTextContent(/پیشنهاد انتخاب‌شده تغییر کرده/);
+      expect(checkout.getByRole('textbox')).toHaveValue('7');
+      const choice = checkout.getByRole('combobox');
+      expect(choice).toHaveValue('');
+      const confirm = checkout.getByRole('button', { name: 'ثبت سفارش' });
+      expect(confirm).toBeDisabled();
+      expect(fireEvent.submit(form)).toBe(false);
+      fireEvent.change(choice, { target: { value: cheaper.id } });
+      expect(confirm).toBeEnabled();
+      expect(checkout.getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+        RIVAL.displayName,
+      );
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(['product', 'offers'] as const)(
     'keeps offers hidden after a denied %s read',
     async (read) => {

@@ -41,9 +41,9 @@ import {
   CatalogueResultsLink,
   ChooseOffer,
   ComparisonQuantity,
+  OfferComparisonForm,
   OfferEstimate,
   OfferSelection,
-  OfferSortForm,
   PlaceOrderForm,
   type PlaceOrderFormProps,
   SortQuantity,
@@ -142,7 +142,7 @@ function SortControl({
   preservedQuantity?: string;
 }): React.JSX.Element {
   return (
-    <OfferSortForm action={action} sortName={sortName}>
+    <OfferComparisonForm action={action} sortName={sortName} label="ترتیب پیشنهادها">
       <ContextField context={context} />
       {filters}
       {preservedQuantity ? (
@@ -160,7 +160,7 @@ function SortControl({
       </label>
 
       <Button type="submit">اعمال</Button>
-    </OfferSortForm>
+    </OfferComparisonForm>
   );
 }
 
@@ -510,16 +510,8 @@ export function OffersScreen({
         )
       : null;
 
-  // Only a sort can remember a seller. Recheck the live count when available,
-  // or let the buyer edit it here when no checkout can supply one.
-  const recheckForm = (label: string): React.JSX.Element => (
-    <form
-      method="get"
-      action={comparisonPath}
-      rel="noreferrer"
-      aria-label={label}
-      className="flex flex-wrap items-end gap-4"
-    >
+  const recheckFields = (
+    <>
       <ContextField context={context} />
       {filters}
       {sort && <input type="hidden" name={sortName} value={sort} />}
@@ -548,13 +540,37 @@ export function OffersScreen({
           />
         </label>
       )}
+    </>
+  );
+  // A new quantity starts a fresh comparison. A standing retry can retain
+  // the exact choice if the refreshed checkout still accepts its terms.
+  const recheckQuantity = (
+    <form
+      method="get"
+      action={comparisonPath}
+      rel="noreferrer"
+      aria-label={RECHECK_QUANTITY}
+      className="flex flex-wrap items-end gap-4"
+    >
+      {recheckFields}
       <Button type="submit" tone="secondary">
-        {label}
+        {RECHECK_QUANTITY}
       </Button>
     </form>
   );
+  const retryStanding =
+    orderable.length > 0 ? (
+      <OfferComparisonForm action={comparisonPath} appliedSort={sort} label={RETRY_STANDING}>
+        {recheckFields}
+        <Button type="submit" tone="secondary">
+          {RETRY_STANDING}
+        </Button>
+      </OfferComparisonForm>
+    ) : (
+      retryLink(RETRY_STANDING)
+    );
   // Only the offer sort and edited quantity may change on this GET.
-  const sortScope =
+  const comparisonScope =
     ordering && orderable.length && product.kind === 'OK'
       ? fingerprintOf(
           JSON.stringify([
@@ -582,7 +598,7 @@ export function OffersScreen({
 
   return (
     <OfferSelection
-      scope={sortScope}
+      scope={comparisonScope}
       sort={sort}
       catalogue={pick === undefined ? undefined : { expectedChoice, quantity }}
     >
@@ -659,7 +675,7 @@ export function OffersScreen({
               tone="info"
               actions={
                 <>
-                  {recheckForm(RECHECK_QUANTITY)}
+                  {recheckQuantity}
                   <ButtonLink
                     href={contextHref(
                       context,
@@ -690,12 +706,7 @@ export function OffersScreen({
             )}
 
           {unknownStanding && (
-            <Alert
-              tone="info"
-              actions={
-                orderable.length > 0 ? recheckForm(RETRY_STANDING) : retryLink(RETRY_STANDING)
-              }
-            >
+            <Alert tone="info" actions={retryStanding}>
               وضعیت صلاحیت برخی تأمین‌کنندگان مشخص نیست. پیشنهادهای آن‌ها فقط برای مقایسه نمایش داده
               می‌شوند.
             </Alert>
