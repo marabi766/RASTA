@@ -121,6 +121,15 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
     ],
   ],
   [
+    actionKey(INSURANCE_ACTIONS, 'submitReviewedNewSaleRecovery'),
+    (form): Parameters<InsuranceActions['submitReviewedNewSaleRecovery']> => [
+      'AST_1',
+      'recovery-key',
+      'review-reference',
+      form,
+    ],
+  ],
+  [
     actionKey(INSURANCE_ACTIONS, 'refreshInsuranceComparison'),
     (form): Parameters<InsuranceActions['refreshInsuranceComparison']> => [
       'AST_1',

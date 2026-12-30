@@ -90,10 +90,16 @@ const ACTIONS: Record<string, Record<string, unknown>> = Object.fromEntries(
  */
 const EXPORTS = Object.entries(ACTIONS).flatMap(([route, module]) => runtimeExports(route, module));
 
-/** Keep automatic coverage for every submit action, plus exact direct form lookups. */
+const RULE_PREVIEW = actionKey(
+  'apps/web/src/app/rewards/rules/actions.ts',
+  'previewRecognitionRule',
+);
+
+/** Keep automatic coverage for every submit action, the guarded preview and direct lookups. */
 const CASES = EXPORTS.filter(
   ({ key, exported, value }) =>
-    (exported.startsWith('submit') || DIRECT_REFUSALS.has(key)) && typeof value === 'function',
+    (exported.startsWith('submit') || key === RULE_PREVIEW || DIRECT_REFUSALS.has(key)) &&
+    typeof value === 'function',
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
 /** Reads with their own missing-session response must not disclose a private result. */
@@ -178,6 +184,10 @@ const NO_SESSION_REDIRECTS = new Map<string, { args: () => unknown[]; to: string
   [
     actionKey('apps/web/src/app/drivers/actions.ts', 'releaseUnresolvedDriverCreation'),
     { args: () => [new FormData()], to: '/login?returnTo=/drivers' },
+  ],
+  [
+    actionKey('apps/web/src/app/wallet/actions.ts', 'recheckTopUp'),
+    { args: () => [new FormData()], to: '/login?returnTo=/wallet' },
   ],
   [
     actionKey('apps/web/src/app/wallet/actions.ts', 'releaseUnresolvedTopUp'),

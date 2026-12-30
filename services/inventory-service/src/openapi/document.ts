@@ -3,7 +3,15 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
 import { spawnSync } from 'node:child_process';
 import { z } from 'zod';
-import { INVENTORY_RETURN_EVENT_SCHEMAS } from '@rasta/contracts';
+import {
+  eventEnvelopeSchema,
+  isoDateTime,
+  INVENTORY_RETURN_EVENT_SCHEMAS,
+  INVENTORY_RETURN_EVENTS,
+  RETURN_SHIPMENT_AGGREGATE,
+  ULID_REGEX,
+} from '@rasta/contracts';
+import { SERVICE_NAME } from '../config/env';
 import {
   applyOperationSecurity,
   isOptionalField,
@@ -132,6 +140,28 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'POST /v1/return-shipments/{id}/inspection': { status: '200', schema: returnShipmentViewSchema },
   'POST /v1/return-shipments/{id}/resolution': { status: '200', schema: returnShipmentViewSchema },
   // Marketplace verifies the historical facts in the same shapes as the inventory events.
+  'GET /v1/internal/return-requests/{id}/receipt-evidence': {
+    status: '200',
+    schema: z.strictObject({
+      receipt: z
+        .strictObject({
+          dispatchedAt: z.string().check(isoDateTime({ offset: true })),
+          event: eventEnvelopeSchema
+            .extend({
+              eventId: z.string().regex(ULID_REGEX),
+              eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
+              eventVersion: z.literal(1),
+              producer: z.literal(SERVICE_NAME),
+              producerVersion: z.string().min(1),
+              aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
+              actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
+              payload: INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RECEIVED,
+            })
+            .strict(),
+        })
+        .nullable(),
+    }),
+  },
   'GET /v1/internal/return-requests/{id}/return-mirror': {
     status: '200',
     schema: z
@@ -159,6 +189,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
  * enforced in the service (`dispatch-fence.ts`) — and must match the decorators exactly.
  */
 export const SERVICE_ROUTES: Readonly<Record<string, ServiceRouteUsers>> = {
+  'GET /v1/internal/return-requests/{id}/receipt-evidence': 'users-refused',
   'GET /v1/internal/return-requests/{id}/return-mirror': 'users-refused',
   'GET /v1/internal/return-requests/{id}/return-shipment': 'users-refused',
   'POST /v1/internal/return-requests/{id}/dispatch-withdrawal': 'users-refused',

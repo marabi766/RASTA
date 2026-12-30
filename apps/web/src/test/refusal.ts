@@ -42,6 +42,7 @@ export async function refuse(...args: unknown[]): Promise<unknown> {
 export async function pickSubmitAndRead(
   container: HTMLElement,
   selectName: string,
+  submit?: (container: HTMLElement) => Promise<void>,
 ): Promise<{ picked: string; shownAfter: string }> {
   const select = () => container.querySelector(`select[name="${selectName}"]`) as HTMLSelectElement;
   const initial = select().value;
@@ -56,9 +57,14 @@ export async function pickSubmitAndRead(
   fireEvent.change(select(), { target: { value: picked } });
   expect(select().value).toBe(picked);
 
-  await act(async () => {
-    fireEvent.submit(select().form!);
-  });
+  if (submit) {
+    // A review step may replace the editor before the actual action is sent.
+    await submit(container);
+  } else {
+    await act(async () => {
+      fireEvent.submit(select().form!);
+    });
+  }
   await waitFor(() =>
     expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue(
       REFUSED_SUBMISSION,

@@ -219,14 +219,16 @@ describe('the committed OpenAPI document', () => {
         .map((entry) => entry.key)
         .sort(),
     ).toEqual([
+      'GET /v1/internal/return-requests/{id}/receipt-evidence',
       'GET /v1/internal/return-requests/{id}/return-mirror',
       'GET /v1/internal/return-requests/{id}/return-shipment',
       'POST /v1/internal/return-requests/{id}/dispatch-withdrawal',
     ]);
+    const proof = operation('GET /v1/internal/return-requests/{id}/receipt-evidence');
     const mirror = operation('GET /v1/internal/return-requests/{id}/return-mirror');
     const read = operation('GET /v1/internal/return-requests/{id}/return-shipment');
     const withdraw = operation('POST /v1/internal/return-requests/{id}/dispatch-withdrawal');
-    for (const internal of [mirror, read, withdraw]) {
+    for (const internal of [proof, mirror, read, withdraw]) {
       expect(internal.security).toEqual([{ internalToken: [] }]);
       expect(internal.parameters.filter((p) => p.in === 'header')).toEqual([]);
       expect(internal.responses['404']).toBeUndefined();
@@ -235,6 +237,21 @@ describe('the committed OpenAPI document', () => {
     const statuses = (op: Operation) => Object.keys(op.responses).sort();
     expect(statuses(read)).toEqual(['200', '400', '401', '403', '500']);
     expect(statuses(mirror)).toEqual(statuses(read));
+    expect(statuses(proof)).toEqual(statuses(read));
+    expect(proof.responses['200']?.content?.['application/json']?.schema).toMatchObject({
+      additionalProperties: false,
+      required: ['receipt'],
+      properties: {
+        receipt: {
+          nullable: true,
+          required: ['dispatchedAt', 'event'],
+          properties: {
+            dispatchedAt: { type: 'string', format: 'date-time' },
+            event: { properties: { payload: { properties: { lines: { type: 'array' } } } } },
+          },
+        },
+      },
+    });
     expect(mirror.responses['200']?.content?.['application/json']?.schema).toMatchObject({
       additionalProperties: false,
       required: ['receipt', 'resolution'],

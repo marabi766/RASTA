@@ -9,6 +9,7 @@ import { OrderReturnsController, ReturnController } from '../returns/return.cont
 import { ReturnService } from '../returns/return.service';
 import { ReturnDispatchSourceService } from '../returns/dispatch-source';
 import { InternalReturnController } from '../returns/internal-return.controller';
+import { ReturnMirrorConsumer } from '../returns/return-mirror.consumer';
 import { INTERNAL_TOKEN_SCHEME, enrichOpenApiDocument, publishOperationSecurity } from './document';
 
 /**
@@ -33,6 +34,7 @@ async function servedDocument(): Promise<OpenAPIObject> {
       { provide: ENV, useValue: {} },
       { provide: ReturnService, useValue: {} },
       { provide: ReturnDispatchSourceService, useValue: {} },
+      { provide: ReturnMirrorConsumer, useValue: {} },
       { provide: IdempotencyStore, useValue: {} },
     ],
   }).compile();
@@ -89,11 +91,12 @@ describe('the served return-request routes', () => {
     document = await servedDocument();
   });
 
-  it('publishes all six routes, and the three internal ones, under the parameter names the controllers use', () => {
+  it('publishes all six routes, and the four internal ones, under the parameter names the controllers use', () => {
     expect(Object.keys(document.paths).sort()).toEqual([
       '/v1/internal/orders/{id}/purchase-evidence',
       '/v1/internal/returns/{id}',
       '/v1/internal/returns/{id}/dispatch-reservation',
+      '/v1/internal/returns/{id}/receipt-reconciliation',
       '/v1/orders/{orderId}/returns',
       '/v1/returns',
       '/v1/returns/{id}',
@@ -222,7 +225,8 @@ describe('the served return-request routes', () => {
     expect(purchase.responses['404']?.description).toMatch(/signed buyer/);
     const read = operation('/v1/internal/returns/{id}', 'get');
     const reserve = operation('/v1/internal/returns/{id}/dispatch-reservation', 'post');
-    for (const internal of [read, reserve]) {
+    const receipt = operation('/v1/internal/returns/{id}/receipt-reconciliation', 'post');
+    for (const internal of [read, reserve, receipt]) {
       expect(internal.security).toEqual([{ [INTERNAL_TOKEN_SCHEME]: [] }]);
       expect(keyOf(internal)).toBeUndefined();
       expect(internal.responses['403']?.description).toMatch(/not the service this route answers/);
@@ -233,6 +237,11 @@ describe('the served return-request routes', () => {
     expect(reserve.requestBody).toBeUndefined();
     expect(successOf(reserve)).toEqual(['200']);
     expect(errorsOf(reserve)).toEqual(['401', '403', '404', '409', '422', '500']);
+    expect(receipt.requestBody).toBeUndefined();
+    expect(successOf(receipt)).toEqual(['204']);
+    expect(receipt.responses['204']).not.toHaveProperty('content');
+    expect(errorsOf(receipt)).toEqual(['400', '401', '403', '404', '422', '500', '503', '504']);
+    expect(receipt.responses['403']?.description).toMatch(/disabled/);
     // The user routes are described by the bearer scheme alone (FU-075: before, by none).
     expect(operation('/v1/returns/{id}', 'get').security).toEqual([{ bearer: [] }]);
   });

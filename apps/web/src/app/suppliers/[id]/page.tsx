@@ -6,6 +6,7 @@ import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { OFFER_SUPPLIER_CAPABILITY } from '@/lib/offer-supplier-standing';
+import { ownValue } from '@/lib/own-key';
 import { contextHref } from '@/lib/page-context';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
 import { readFlash } from '@/server/flash';
@@ -89,7 +90,7 @@ function pendingOrderOrigin(query: PageParams): { fromOrder: string } | undefine
 function isDirectorySelection(query: PageParams): boolean {
   const selection: PageParams = supplierDirectoryParams(query);
   return Object.entries(query).every(
-    ([key, value]) => typeof value === 'string' && selection[key] === value,
+    ([key, value]) => typeof value === 'string' && ownValue(selection, key) === value,
   );
 }
 
