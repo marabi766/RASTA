@@ -1,22 +1,31 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import type * as AssetRecordsModule from '@/server/asset-records';
 import {
+  claimHistoryAnchor,
   confirmInsuranceSimulation,
+  fetchInsuranceClaims,
+  fetchInsurancePolicies,
   freshInsuranceComparisonHref,
   insuranceComparisonTarget,
   recoverInsuranceRenewal,
+  reviewInsuranceClaim,
   reviewInsuranceQuote,
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
 import { AssetRecords } from './AssetRecords';
+import { ClaimReviewForm } from './ClaimReviewForm';
 import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
 import { VerificationProvider } from './InsuranceVerification';
+import { submitClaimReview } from './claim-review-actions';
 import type * as InsuranceActions from './insurance-actions';
 import {
   refreshInsuranceComparison,
@@ -42,18 +51,44 @@ jest.mock('./insurance-actions', () => ({
   submitReceiptPolicies: jest.fn(),
   submitRenewalRecovery: jest.fn(),
 }));
-jest.mock('@/server/asset-records', () => ({
-  ...jest.requireActual<typeof AssetRecordsModule>('@/server/asset-records'),
-  confirmInsuranceSimulation: jest.fn(),
-  recoverInsuranceRenewal: jest.fn(),
-  reviewInsuranceQuote: jest.fn(),
+jest.mock('@/server/asset-records', () => {
+  const actual = jest.requireActual<typeof AssetRecordsModule>('@/server/asset-records');
+  return {
+    ...actual,
+    confirmInsuranceSimulation: jest.fn(),
+    recoverInsuranceRenewal: jest.fn(),
+    reviewInsuranceClaim: jest.fn(actual.reviewInsuranceClaim),
+    reviewInsuranceQuote: jest.fn(),
+  };
+});
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual('next/navigation'),
+  redirect: jest.fn(() => {
+    throw new Error('test redirect');
+  }),
+}));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+jest.mock('@/server/province', () => ({ moduleEnabled: (name: string) => name === 'insurance' }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 'test-only'.repeat(5),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
 }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(async () => ({})),
   missingSessionReason: jest.fn(async () => 'NO_SESSION'),
 }));
 jest.mock('@/server/csrf', () => ({ verifyCsrf: jest.fn() }));
-jest.mock('@/server/page-context', () => ({ pageContext: jest.fn() }));
+jest.mock('@/server/page-context', () => ({
+  ...jest.requireActual('@/server/page-context'),
+  pageContext: jest.fn(),
+}));
 
 const action = jest.mocked(submitInsuranceReview);
 const readPolicies = jest.mocked(submitReceiptPolicies);
@@ -269,6 +304,218 @@ beforeEach(() => {
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
   sessionStorage.clear();
+});
+
+describe('claim review session at decision time', () => {
+  const assetId = 'AST-TEST';
+  const organizationId = 'ORG_1';
+  const manager = {
+    subject: 'USR_1',
+    username: 'operator',
+    organizationId,
+    accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const coveragePeriod = {
+    validFrom: '2026-01-01T00:00:00.000Z',
+    validTo: '2027-01-01T00:00:00.000Z',
+  };
+  const policy = {
+    ...coveragePeriod,
+    assetId,
+    organizationId,
+    id: 'INS-OLD',
+    policyNumber: 'POL-1',
+    insurerName: 'بیمه نمونه',
+    coverage: 'COMPREHENSIVE',
+    status: 'ACTIVE',
+    premiumMinor: '120000000',
+    insuredValueMinor: '10000000000000000',
+    daysUntilExpiry: 10,
+  };
+  const claim = {
+    id: 'CLM-TWO',
+    assetId,
+    organizationId,
+    policyId: policy.id,
+    incidentAt: '2026-06-01T00:00:00.000Z',
+    status: 'UNDER_REVIEW',
+  };
+  const file = { id: 'ADR-ONE', documentId: 'DOC-ONE', kind: 'OTHER', title: 'گزارش حادثه' };
+  const evidence = {
+    ...claim,
+    coveragePeriod,
+    documents: [
+      {
+        id: 'CLD-ONE',
+        documentId: file.documentId,
+        attachedBy: manager.subject,
+        attachedAt: claim.incidentAt,
+        state: 'ATTACHED',
+        documentRemovedAt: null,
+      },
+    ],
+    documentSetVersion: 'b'.repeat(43),
+    canDecide: true,
+    description: 'شرح محرمانهٔ حادثه',
+    claimNumber: 'PRIV-CLAIM-TEST',
+    claimedAmountMinor: '9007199254740993',
+    submittedBy: manager.subject,
+    approvedAmountMinor: null,
+    decidedAt: null,
+    decidedBy: null,
+    decisionNotes: null,
+    settledAt: null,
+    settlementReference: null,
+    createdAt: claim.incidentAt,
+    updatedAt: claim.incidentAt,
+  };
+  const root = `/v1/assets/${assetId}`;
+  const claimsPath = `${root}/insurance-claims`;
+  const detailPath = `${claimsPath}/${claim.id}`;
+  const focus = claimHistoryAnchor(manager, assetId, claim.id);
+  const notes = 'مستندات بررسی شد';
+  const decidedAt = '2026-06-02T00:00:00.000Z';
+  const approved = {
+    ...evidence,
+    status: 'APPROVED',
+    approvedAmountMinor: evidence.claimedAmountMinor,
+    decidedBy: manager.subject,
+    decidedAt,
+    updatedAt: decidedAt,
+    decisionNotes: notes,
+  };
+  const read = jest.mocked(callGateway);
+
+  function serveClaim(detail: typeof evidence | typeof approved): void {
+    const responses = new Map<string, unknown>([
+      [
+        `${root}/dossier`,
+        { asset: { id: assetId, organizationId, status: 'ACTIVE' }, documents: [file] },
+      ],
+      [`${root}/insurance-policies`, [policy]],
+      [claimsPath, [{ ...claim, status: detail.status }]],
+      [detailPath, detail],
+    ]);
+    read.mockImplementation(async ({ path }) => {
+      if (!responses.has(path)) throw new Error('Unexpected claim read');
+      return { data: responses.get(path), correlationId: 'read' };
+    });
+  }
+
+  async function focusedClaim(anchor: string | null): Promise<AssetRecordsModule.ClaimFollowUp> {
+    const policies = await fetchInsurancePolicies(manager, assetId);
+    if (policies?.kind !== 'OK') throw new Error('Expected the policy history');
+    const claims = await fetchInsuranceClaims(
+      manager,
+      assetId,
+      policies.data,
+      anchor,
+      undefined,
+      mintSubmissionId(manager),
+    );
+    if (claims?.kind !== 'OK' || !claims.data[0]) throw new Error('Expected the insured claim');
+    return claims.data[0];
+  }
+
+  async function decisionForm(): Promise<{ data: FormData; refreshHref: string }> {
+    serveClaim(evidence);
+    const form = (await focusedClaim(focus)).reviewForm;
+    if (!form) throw new Error('Expected a signed claim decision form');
+    render(<ClaimReviewForm form={form} />);
+    const decision = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت تصمیم دربارهٔ خسارت' });
+    expect(within(decision).getByText(evidence.description)).toBeVisible();
+    const data = new FormData(decision);
+    data.set('decision', 'APPROVED');
+    data.set('approvedAmountMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+    data.set('notes', notes);
+    read.mockClear();
+    return { data, refreshHref: form.refreshHref };
+  }
+
+  afterEach(() => {
+    read.mockReset();
+  });
+
+  it.each([
+    ['NO_SESSION', /نشست شما پایان یافته است/],
+    ['SESSION_UNAVAILABLE', /درخواست ارسال نشد\. چند لحظه بعد دوباره بفرستید/],
+    ['NO_ORGANIZATION', /هیچ سازمانی انتخاب نشده است/],
+  ] as const)('reports %s without dispatching the signed decision', async (reason, guidance) => {
+    const { data } = await decisionForm();
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
+    await expect(submitClaimReview(null, data)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason,
+      message: expect.stringMatching(guidance),
+    });
+    expect(missingSessionReason).toHaveBeenCalledTimes(1);
+    expect(reviewInsuranceClaim).not.toHaveBeenCalled();
+    expect(verifyCsrf).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the incident and documents before a single authorized decision and refreshes the evidence', async () => {
+    const { data, refreshHref } = await decisionForm();
+    jest.mocked(currentSession).mockResolvedValueOnce(manager);
+    jest
+      .mocked(verifyCsrf)
+      .mockImplementationOnce(
+        jest.requireActual<typeof import('@/server/csrf')>('@/server/csrf').verifyCsrf,
+      );
+    const write = jest.mocked(callGatewayWrite);
+    write.mockResolvedValueOnce({ correlationId: 'approved', data: approved });
+    await expect(submitClaimReview(null, data)).rejects.toThrow('test redirect');
+    expect(missingSessionReason).not.toHaveBeenCalled();
+    expect(reviewInsuranceClaim).toHaveBeenCalledTimes(1);
+    expect(verifyCsrf).toHaveBeenCalledWith(manager, data);
+    const credential = { accessToken: manager.accessToken, organizationId };
+    expect(read.mock.calls.map(([{ path }]) => path)).toEqual([
+      `${root}/dossier`,
+      `${root}/insurance-policies`,
+      claimsPath,
+      detailPath,
+    ]);
+    for (const [request] of read.mock.calls) expect(request.credential).toEqual(credential);
+    expect(read.mock.invocationCallOrder.at(-1)).toBeLessThan(write.mock.invocationCallOrder[0]!);
+    expect(write.mock.calls[0]?.[0]).toMatchObject({
+      path: `${detailPath}/decision`,
+      method: 'POST',
+      credential,
+    });
+    expect(write.mock.calls[0]?.[0].body).toEqual({
+      decision: 'APPROVED',
+      approvedAmountMinor: evidence.claimedAmountMinor,
+      notes,
+      documentSetVersion: evidence.documentSetVersion,
+    });
+    expect(redirect).toHaveBeenCalledTimes(1);
+    const previous = new URL(refreshHref, 'https://portal.test');
+    const target = new URL(jest.mocked(redirect).mock.calls[0]![0], previous.origin);
+    expect(target.pathname).toBe(`/assets/${assetId}`);
+    expect(target.searchParams.get('ctx')).toBeTruthy();
+    expect(target.searchParams.get('ctx')).toBe(previous.searchParams.get('ctx'));
+    expect(target.searchParams.get('claimFocus')).toBe(focus);
+    expect(target.searchParams.get('claimRetry')).toBeTruthy();
+    expect(target.searchParams.get('claimRetry')).not.toBe(previous.searchParams.get('claimRetry'));
+    expect(target.hash).toBe(`#${focus}`);
+    expect(target.href).not.toContain(claim.id);
+
+    serveClaim(approved);
+    const refreshed = await focusedClaim(target.searchParams.get('claimFocus'));
+    expect(refreshed).toMatchObject({
+      status: 'APPROVED',
+      evidence: { kind: 'OK', data: { attached: 1, removed: 0 } },
+    });
+    expect(refreshed.reviewForm).toBeUndefined();
+    expect(write).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('new sale after losing the tab receipt', () => {

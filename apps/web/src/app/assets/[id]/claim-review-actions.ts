@@ -1,8 +1,9 @@
 'use server';
 
 import { redirect } from 'next/navigation';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { reviewInsuranceClaim, type ClaimReviewFailure } from '@/server/asset-records';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 
 export async function submitClaimReview(
   _previous: ClaimReviewFailure | null,
@@ -10,7 +11,8 @@ export async function submitClaimReview(
 ): Promise<ClaimReviewFailure> {
   const session = await currentSession();
   if (!session) {
-    return { kind: 'REFUSED', message: 'برای بررسی پرونده دوباره وارد حساب خود شوید.' };
+    const reason = await missingSessionReason();
+    return { kind: 'REFUSED', reason, message: SESSION_REFUSAL_MESSAGES[reason] };
   }
   const result = await reviewInsuranceClaim(session, form);
   if (result.kind === 'UPDATED') redirect(result.href);

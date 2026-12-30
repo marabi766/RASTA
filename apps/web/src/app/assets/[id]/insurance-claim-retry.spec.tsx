@@ -39,7 +39,10 @@ jest.mock('next/navigation', () => ({
     throw new Error('test redirect');
   }),
 }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(async () => 'NO_SESSION'),
+}));
 jest.mock('@/server/asset-documents', () => ({
   ...jest.requireActual<typeof import('@/server/asset-documents')>('@/server/asset-documents'),
   uploadDocument: jest.fn(),
