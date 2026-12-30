@@ -32,7 +32,7 @@ import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
-import { issuanceDeliveryRefusal } from './issuance-reversal-simulation';
+import { issuanceDeliveryRefusal, issuanceReversalScope } from './issuance-reversal-simulation';
 import {
   completionRecord,
   dispatchVerifiedPurchase,
@@ -55,6 +55,10 @@ type PostedIssuanceRevocation = {
   owner: IssuanceFixture['owner'];
   postedBeneficiaryUserId: string;
 };
+
+export type PostedIssuanceConfirmation =
+  | { status: 'REPLAY'; addedPoints: 0; frozenPoints: number }
+  | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' };
 
 type PostingChange = { expected: string | null; record: string | null };
 type ReconcileRevocations = (
@@ -421,6 +425,64 @@ export class RewardFixtureJournal {
     }
   }
 
+  #issuanceScopeUnchanged(organizationId: string, provinceId: string, parts: boolean): boolean {
+    const current = this.env.RASTA_PROVINCE_PROFILE;
+    return (
+      this.#allowed(organizationId) &&
+      current.provinceId === provinceId &&
+      moduleSelected(current, 'insurance') &&
+      moduleSelected(current, 'parts') === parts
+    );
+  }
+
+  /** Confirm an existing award without dispatching a new grant or an offset.
+   * Bind both the beneficiary lookup and the final idle check to the same history. */
+  async confirmPostedIssuance(
+    input: unknown,
+    asOf: Date,
+    owner: IssuanceFixture['owner'],
+  ): Promise<PostedIssuanceConfirmation | null> {
+    try {
+      const scope = issuanceReversalScope.safeParse(input).data;
+      const cutoff = z.date().safeParse(asOf).data;
+      if (process.env.NODE_ENV !== 'test' || !scope || !cutoff) return null;
+      const { organizationId } = scope;
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!this.#allowed(organizationId) || !moduleSelected(profile, 'insurance')) return null;
+      const { provinceId } = profile;
+      assertWorkerActive();
+      const snapshot = this.store.readIdlePostings?.(organizationId);
+      if (!snapshot) return null;
+      const histories = this.#postingHistories(organizationId, provinceId, snapshot);
+      if (!histories?.issuances) return null;
+      const store = IssuancePostingFixtureStore.restore(
+        owner,
+        { organizationId },
+        histories.issuances.checkpoint,
+        cutoff,
+      );
+      if (!store?.matchesProvince(provinceId)) return null;
+      const reversal = store.reversal(scope);
+      if (!reversal) return null;
+
+      const result = await reversal.simulate({ ...scope, action: 'REPLAY_AWARD' }, cutoff);
+      const award = reversal.checkpoint(scope);
+      if (
+        !award ||
+        !store.matchesProvince(provinceId) ||
+        !this.#issuanceScopeUnchanged(organizationId, provinceId, histories.parts) ||
+        !this.#confirmReplay(organizationId, histories.matches)
+      )
+        return null;
+      if (result.status === 'REFUSED') return result;
+      if (result.status !== 'REPLAY' || award.offsets.length) return null;
+      return { status: 'REPLAY', addedPoints: 0, frozenPoints: award.original.frozenPoints };
+    } catch {
+      // Storage errors may include a private path or a posting.
+      return null;
+    }
+  }
+
   /** A direct delivery owns its retry until this returns a committed result.
    * Never run a tenant-wide recovery scan or publish an uncommitted simulation. */
   async dispatchIssuance(
@@ -474,15 +536,7 @@ export class RewardFixtureJournal {
         signal,
         instant,
       );
-      const current = this.env.RASTA_PROVINCE_PROFILE;
-      if (
-        !result ||
-        !this.#allowed(organizationId) ||
-        current.provinceId !== provinceId ||
-        !moduleSelected(current, 'insurance') ||
-        moduleSelected(current, 'parts') !== parts
-      )
-        return null;
+      if (!result || !this.#issuanceScopeUnchanged(organizationId, provinceId, parts)) return null;
 
       // Even a stale ISSUED signal can discover an authenticated revocation.
       // Keep that offset before reporting the refusal to the caller.
