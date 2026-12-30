@@ -686,6 +686,8 @@ describe('province recovery evidence', () => {
 
     describe('staged destination dump verification', () => {
       const listsPicker = 'انتخاب فهرست‌های پشتیبان و بازیابی مقصد';
+      const replaceRestore = 'جایگزینی فهرست بازیابی مقصد';
+      const replaceBackup = 'جایگزینی فهرست پشتیبان مقصد';
       const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
       const repairPicker = 'جایگزینی فایل پشتیبان مقصد';
       const unchecked = /فهرست‌های پشتیبان مقصد بررسی نشده‌اند/;
@@ -822,6 +824,125 @@ describe('province recovery evidence', () => {
         expect(fetchRequest).not.toHaveBeenCalled();
         expect(request).not.toHaveBeenCalled();
         expect(store).not.toHaveBeenCalled();
+      });
+
+      it('retries only the unreadable destination restore list and rechecks the pair and all dumps', async () => {
+        const { container, request, store, href } = await openReverse();
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        await screen.findByRole('link', report);
+
+        const backup = new File([setManifest], 'never-render-dumps.json');
+        const read = jest.spyOn(backup, 'slice');
+        replace(listsPicker, new File([Uint8Array.of(0xff)], 'never-render-bad.json'), backup);
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.queryByText(confirmed)).toBeNull();
+        await screen.findByText(/خواندن فهرست‌های مقصد ممکن نشد/);
+        const retry = screen.getByLabelText(replaceRestore);
+        expect(retry).not.toHaveAttribute('multiple');
+        expect(retry).toHaveAccessibleDescription(/فهرست پشتیبان مقصد/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(read).toHaveBeenCalledTimes(1);
+
+        replace(replaceRestore, new File([inventory], 'never-render-targets.json'));
+        await screen.findByText(unverified);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
+        expect(screen.queryByRole('link', report)).toBeNull();
+        replace(destinationPicker, new File([contents[1]], files[0].name), ...files.slice(1));
+        await screen.findByText(changed);
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        const reads = files.map((file) => jest.spyOn(file, 'slice'));
+        replace(repairPicker, files[0]);
+        await screen.findByText(confirmed);
+        for (const slice of reads) expect(slice).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
+        expect(screen.getByRole('link', report)).toBeVisible();
+        expect(container.textContent).not.toMatch(/never-render|rasta_|[a-f0-9]{64}/);
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('rejects mismatched, incomplete and wrong-role replacements without losing the restore list', async () => {
+        render(destination());
+        const restore = new File([inventory], 'never-render-targets.json');
+        const backup = new File([setManifest], 'never-render-dumps.json');
+        replace(listsPicker, restore, new File(['{'], 'never-render-invalid.json'));
+        await screen.findByLabelText(replaceBackup);
+        const other = setManifest.replace(recovery.profileDigest, hash('other-profile'));
+        replace(replaceBackup, new File([other], backup.name));
+        await screen.findByText(/با نمایهٔ مقصد مطابقت ندارد/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        const partial = JSON.stringify({ profileDigest: recovery.profileDigest, dumps: [] });
+        replace(replaceBackup, new File([partial], backup.name));
+        await screen.findByText(/همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        replace(replaceBackup, restore);
+        await screen.findByText(/دو فهرست معتبر و متفاوت/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        replace(replaceBackup, backup);
+        await screen.findByText(unverified);
+        expect(screen.queryByLabelText(replaceBackup)).toBeNull();
+      });
+
+      it('bounds destination retries and discards the old partner when a fresh pair fails', async () => {
+        const { container } = render(destination());
+        const backup = new File([setManifest], 'never-render-dumps.json');
+        const bad = new File(['{'], 'never-render-invalid.json');
+        replace(listsPicker, backup, bad);
+        await screen.findByLabelText(replaceRestore);
+        expect(await axe(container)).toHaveNoViolations();
+
+        const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+        const oversized = new File([new Uint8Array(MAX_LIST_BYTES + 1)], 'never-render-large.json');
+        replace(replaceRestore, oversized);
+        await screen.findByLabelText(replaceRestore);
+        replace(replaceRestore, backup, bad);
+        await screen.findByLabelText(replaceRestore);
+        expect(read).not.toHaveBeenCalled();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+
+        const partial = JSON.stringify({ profileDigest: recovery.profileDigest, targets: [] });
+        replace(listsPicker, new File([partial], 'never-render-partial.json'), bad);
+        await screen.findByText(/همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند/);
+        expect(screen.queryByLabelText(replaceBackup)).toBeNull();
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+      });
+
+      it('never trusts a stale partner or carries a destination retry across reset or profile changes', async () => {
+        const view = render(destination());
+        const backup = new File([setManifest], 'never-render-dumps.json');
+        const bad = new File([Uint8Array.of(0xff)], 'never-render-invalid.json');
+        replace(listsPicker, backup, bad);
+        await screen.findByLabelText(replaceRestore);
+        jest.spyOn(backup, 'slice').mockImplementationOnce(() => {
+          throw new Error('never-render-read-failure');
+        });
+        replace(replaceRestore, new File([inventory], 'never-render-targets.json'));
+        await screen.findByText(/خواندن فهرست‌های مقصد ممکن نشد/);
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(view.container.textContent).not.toContain('never-render');
+
+        replace(listsPicker, backup, bad);
+        await screen.findByLabelText(replaceRestore);
+        fireEvent.click(screen.getByRole('button', reset));
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(screen.getByLabelText(listsPicker)).toHaveFocus();
+        replace(listsPicker, bad, backup);
+        await screen.findByLabelText(replaceRestore);
+        view.rerender(destination(hash('another-profile')));
+        expect(screen.getByText(unchecked)).toBeVisible();
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        view.rerender(destination());
+        expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
       });
 
       it('repairs one corrupt dump in manifest order and rereads every retained file before handoff', async () => {
