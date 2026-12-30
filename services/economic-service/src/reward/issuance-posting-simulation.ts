@@ -12,7 +12,11 @@ import {
   type PostingEvidence,
   type PostingRange,
 } from './fixture-posting-evidence';
-import { evaluateIssuancePoints, previewIssuancePoints } from './issuance-preview';
+import {
+  evaluateIssuancePoints,
+  previewIssuancePoints,
+  previewIssuanceRule,
+} from './issuance-preview';
 import {
   canReadIssuanceHistory,
   type ConfirmedRevocation,
@@ -90,6 +94,13 @@ interface Period {
   readonly remaining: number;
 }
 
+interface Capacity {
+  readonly ruleKey: string;
+  readonly signature: string;
+  readonly bucket: string;
+  readonly period: Period;
+}
+
 interface RetainedRevocation {
   readonly record: ConfirmedRevocation;
   readonly beneficiaryPosition: number;
@@ -152,6 +163,15 @@ interface IssuanceSummary {
   readonly remainingPoints: bigint;
 }
 
+export const issuanceEligibilityRefusal = z.enum([
+  'SOURCE_UNCONFIRMED',
+  'UPSTREAM_UNAVAILABLE',
+  'NO_ELIGIBLE_RULE',
+  'ALREADY_EVALUATED',
+]);
+export type PersonalIssuanceEligibility =
+  | { eligible: true; points: string }
+  | { eligible: false; reason: z.infer<typeof issuanceEligibilityRefusal> };
 export type PersonalIssuanceStatement = Record<keyof IssuanceSummary, string>;
 export type PersonalIssuanceBreakdown = PersonalIssuanceStatement & {
   /** Points specified by the grant before applying the period cap. */
@@ -484,6 +504,60 @@ export class IssuancePostingFixtureStore {
         return { ids: ids ?? [], get: (id) => awards?.get(id) };
       },
     );
+  }
+
+  /** One beneficiary-bound read. Delivery and reconciliation can retain decisions
+   * or apply offsets, so neither is safe to call from an advisory preview. */
+  async myEligibility(
+    issuanceId: string,
+    provinceId: string,
+  ): Promise<PersonalIssuanceEligibility> {
+    const scope = this.personalScope(issuanceId);
+    if (!this.resolveFixture || !this.matchesProvince(provinceId)) throw RastaError.forbidden();
+    const { organizationId } = scope;
+    const cutoff = new Date().getTime();
+    const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' } as const;
+    const unavailableSource = { eligible: false, reason: 'UPSTREAM_UNAVAILABLE' } as const;
+    const noRule = { eligible: false, reason: 'NO_ELIGIBLE_RULE' } as const;
+    let record: ReturnType<typeof parseIssuanceEvidence>;
+    try {
+      const evidence = await this.owner.readIssuance(organizationId, issuanceId);
+      record = parseIssuanceEvidence(evidence, scope, cutoff);
+    } catch {
+      return unavailableSource;
+    }
+
+    // Read decisions and capacity together after the await. A concurrent award
+    // or a retained revocation takes precedence over stale ISSUED evidence.
+    if (
+      !isDeepStrictEqual(scope, this.personalScope(issuanceId)) ||
+      !this.matchesProvince(provinceId)
+    )
+      throw RastaError.forbidden();
+    if (record?.status !== 'ISSUED' || this.revokedBeforeAward.get(organizationId)?.has(issuanceId))
+      return unconfirmed;
+    const prior =
+      this.awardsByOrganization.get(organizationId)?.get(issuanceId)?.grant ??
+      this.excludedByOrganization.get(organizationId)?.get(issuanceId);
+    if (prior)
+      return sameIssuance(prior, record)
+        ? { eligible: false, reason: 'ALREADY_EVALUATED' }
+        : unconfirmed;
+
+    let terms: z.infer<typeof fixtureSchema> | undefined;
+    try {
+      terms = fixtureSchema.safeParse(this.resolveFixture(Object.freeze(record))).data;
+    } catch {
+      return unavailableSource;
+    }
+    if (!terms) return noRule;
+    const preview = previewIssuanceRule(record, terms);
+    if (!preview.eligible) return preview;
+    const grant = this.#grant(preview, terms);
+    const capacity = grant && this.#capacity(grant);
+    if (!capacity) return unconfirmed;
+    const points = Math.min(preview.points, capacity.period.remaining);
+    return points > 0 ? { eligible: true, points: String(points) } : noRule;
   }
 
   myStatement(issuanceId: string): PersonalIssuanceStatement | null {
@@ -893,9 +967,17 @@ export class IssuancePostingFixtureStore {
     preview: Extract<Preview, { eligible: true }>,
     terms: z.infer<typeof fixtureSchema>,
   ): SimulationResult {
+    const grant = this.#grant(preview, terms);
+    return grant ? this.#apply(grant) : conflict;
+  }
+
+  #grant(
+    preview: Extract<Preview, { eligible: true }>,
+    terms: z.infer<typeof fixtureSchema>,
+  ): FrozenGrant | undefined {
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
     const { validFrom, validTo, points, periodType, periodCap } = terms.rule;
-    const grant = frozenIssuanceGrantSchema.safeParse({
+    return frozenIssuanceGrantSchema.safeParse({
       ...preview.replayIdentity,
       ruleId,
       beneficiaryUserId,
@@ -909,32 +991,47 @@ export class IssuancePostingFixtureStore {
       periodCap,
       opening: terms.usage.usedPoints,
     }).data;
-    return grant ? this.#apply(grant) : conflict;
+  }
+
+  /** Inspect the same pinned terms and opening usage without allocating a bucket. */
+  #capacity(grant: FrozenGrant): Capacity | undefined {
+    const { organizationId, ruleId, beneficiaryUserId, periodKey, kind } = grant;
+    const ruleKey = JSON.stringify([organizationId, ruleId]);
+    const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
+    const { validFrom, points, periodType, periodCap, opening } = grant;
+    const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
+    const pinned = this.ruleTerms.get(ruleKey);
+    if (pinned !== undefined && pinned !== signature) return;
+    const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
+    if (period.opening !== opening) return;
+    return { ruleKey, signature, bucket, period };
   }
 
   #apply(
     grant: FrozenGrant,
     restored?: Pick<Award, 'reversal' | 'frozenPoints'>,
   ): SimulationResult {
-    const { organizationId, issuanceId, ruleId, beneficiaryUserId, periodKey, kind, issuedAt } =
-      grant;
+    const {
+      organizationId,
+      issuanceId,
+      ruleId,
+      beneficiaryUserId,
+      points,
+      opening,
+      kind,
+      issuedAt,
+    } = grant;
     // No await from the first state read through the award.
     const refusal = this.#refusal(grant);
     if (refusal) return refusal;
     const awards = this.awardsByOrganization.get(organizationId) ?? new Map<string, Award>();
-    const ruleKey = JSON.stringify([organizationId, ruleId]);
-    const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
+    const capacity = this.#capacity(grant);
+    if (!capacity) return conflict;
+    const { ruleKey, signature, bucket, period } = capacity;
     // Another delivery may have posted while the preview was in flight.
     const prior = awards.get(issuanceId);
     if (prior && prior.bucket !== bucket) return conflict;
 
-    const { validFrom, points, periodType, periodCap, opening } = grant;
-    const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
-    const pinned = this.ruleTerms.get(ruleKey);
-    if (pinned !== undefined && pinned !== signature) return conflict;
-
-    const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
-    if (period.opening !== opening) return conflict;
     const scope = { organizationId, issuanceId, beneficiaryUserId };
     if (prior) return replayAward(prior, { ...scope, kind, issuedAt });
 
@@ -1106,6 +1203,10 @@ export class IssuancePostingSimulation {
 
   reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     return this.store.reconcileTenant(input, asOf);
+  }
+
+  myEligibility(issuanceId: string, provinceId: string): Promise<PersonalIssuanceEligibility> {
+    return this.store.myEligibility(issuanceId, provinceId);
   }
 
   myStatement(issuanceId: string): PersonalIssuanceStatement | null {

@@ -64,6 +64,26 @@ type Preview =
 
 const refused = { eligible: false, reason: 'SOURCE_UNCONFIRMED' } as const;
 const noRule = { eligible: false, reason: 'NO_ELIGIBLE_RULE' } as const;
+const unavailable = { eligible: false, reason: 'RULE_UNAVAILABLE' } as const;
+type Terms = { rule: z.infer<typeof fixtureRule>; prior: z.infer<typeof usage> };
+
+function scopedTerms(
+  { organizationId, beneficiaryUserId }: z.infer<typeof scope>,
+  fixture: Pick<Dependencies, 'rule' | 'usage'>,
+): Terms | undefined {
+  const rule = fixtureRule.safeParse(fixture.rule).data;
+  const prior = usage.safeParse(fixture.usage).data;
+  if (
+    !rule ||
+    !prior ||
+    rule.organizationId !== organizationId ||
+    prior.organizationId !== organizationId ||
+    prior.beneficiaryUserId !== beneficiaryUserId ||
+    prior.ruleId !== rule.ruleId
+  )
+    return;
+  return { rule, prior };
+}
 
 /**
  * Advisory only. Repeat the same snapshot deterministically, but always recheck
@@ -83,7 +103,7 @@ export async function evaluateIssuancePoints(
   input: unknown,
   dependencies: Dependencies,
   asOf: Date,
-): Promise<Preview | { eligible: false; reason: 'RULE_UNAVAILABLE' }> {
+): Promise<Preview | typeof unavailable> {
   const request = scope.safeParse(input).data;
   if (!request || !canAccessPurchaseReservation(request.organizationId)) return refused;
   const { organizationId, issuanceId, beneficiaryUserId } = request;
@@ -91,17 +111,8 @@ export async function evaluateIssuancePoints(
   if (!moduleSelected(profile, 'insurance') || !moduleSelected(profile, 'rewards'))
     return { eligible: false, reason: 'DISABLED' };
 
-  const rule = fixtureRule.safeParse(dependencies.rule).data;
-  const prior = usage.safeParse(dependencies.usage).data;
-  if (
-    !rule ||
-    !prior ||
-    rule.organizationId !== organizationId ||
-    prior.organizationId !== organizationId ||
-    prior.beneficiaryUserId !== beneficiaryUserId ||
-    prior.ruleId !== rule.ruleId
-  )
-    return { eligible: false, reason: 'RULE_UNAVAILABLE' };
+  const terms = scopedTerms(request, dependencies);
+  if (!terms) return unavailable;
 
   const cutoff = asOf.getTime();
   let evidence: z.infer<typeof issuance> | undefined;
@@ -119,9 +130,29 @@ export async function evaluateIssuancePoints(
   )
     return refused;
 
+  return evaluateRule(evidence, terms);
+}
+
+/** Pure points calculation for the beneficiary store after its scoped owner read.
+ * Invalid terms cannot establish eligibility or create a delivery decision. */
+export function previewIssuanceRule(
+  evidence: z.infer<typeof issuance>,
+  fixture: Pick<Dependencies, 'rule' | 'usage'>,
+): Extract<Preview, { eligible: true }> | typeof noRule {
+  const terms = scopedTerms(evidence, fixture);
+  if (!terms) return noRule;
+  const result = evaluateRule(evidence, terms);
+  return result.eligible ? result : noRule;
+}
+
+function evaluateRule(
+  evidence: z.infer<typeof issuance>,
+  { rule, prior }: Terms,
+): Extract<Preview, { eligible: true }> | typeof noRule | typeof unavailable {
+  const { organizationId, issuanceId } = evidence;
   const at = new Date(evidence.issuedAt);
   const periodKey = periodKeyFor(rule.periodType, at);
-  if (prior.periodKey !== periodKey) return { eligible: false, reason: 'RULE_UNAVAILABLE' };
+  if (prior.periodKey !== periodKey) return unavailable;
   if (
     rule.kind !== evidence.kind ||
     !(Date.parse(rule.validFrom) <= at.getTime()) ||

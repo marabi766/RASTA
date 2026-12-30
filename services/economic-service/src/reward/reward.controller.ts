@@ -29,6 +29,7 @@ import { z } from 'zod';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   issuanceAwardStatus,
+  issuanceEligibilityRefusal,
   type IssuanceHistoryEntry,
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
@@ -195,6 +196,19 @@ const issuanceStatementBody = {
     issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
   },
 };
+const issuancePreviewFlags = { source: z.literal('FIXTURE'), previewOnly: z.literal(true) };
+const issuanceEligibilityApi = z.discriminatedUnion('eligible', [
+  z.strictObject({
+    ...issuancePreviewFlags,
+    eligible: z.literal(true),
+    points: z.string().regex(/^[1-9]\d*$/),
+  }),
+  z.strictObject({
+    ...issuancePreviewFlags,
+    eligible: z.literal(false),
+    reason: issuanceEligibilityRefusal,
+  }),
+]);
 const issuanceBatchRequest = z.strictObject({ issuanceIds: issuanceLookupIdsSchema });
 const issuanceBatchBody = {
   schema: {
@@ -1058,6 +1072,30 @@ export class RewardController {
   }
 
   // ---- The caller's own standing -------------------------------------------
+
+  @Post('me/issuance/eligibility')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Preview the caller’s eligibility for insurance issuance points',
+    description:
+      'Local fixture only. Rechecks the issuance with its owner and applies the configured rule and remaining period cap. Points are decimal strings. No reservation, award or spendable credit.',
+  })
+  @ApiBody({ schema: issuanceStatementBody })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance preview is unavailable.' })
+  @ApiOkResponse({ schema: rulePreviewApiSchema(issuanceEligibilityApi, 'output') })
+  async myIssuanceEligibility(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): Promise<z.infer<typeof issuanceEligibilityApi>> {
+    const eligibility = await this.rewards.myIssuanceEligibility(body.issuanceId);
+    return issuanceEligibilityApi.parse({ source: 'FIXTURE', previewOnly: true, ...eligibility });
+  }
 
   @Post('me/issuance/statement')
   @HttpCode(200)

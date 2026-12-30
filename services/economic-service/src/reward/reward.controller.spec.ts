@@ -997,6 +997,11 @@ describe('personal statements from restored posting fixtures', () => {
       .send({ issuanceId })
       .expect('Cache-Control', 'private, no-store')
       .expect(200, { source: 'FIXTURE', statement: issuance });
+    // A statement-only reader has no eligibility resolver.
+    await owner
+      .post(issuanceHistory + '/eligibility')
+      .send({ issuanceId })
+      .expect(403);
     await owner
       .post(purchaseHistory)
       .send({})
@@ -3292,13 +3297,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await harness.app.close();
   });
 
-  async function award(
-    target: typeof scope,
-    status: 'SIMULATED' | 'REPLAY' = 'SIMULATED',
-    points = 50,
-    ruleId = 'test-rule',
-  ): Promise<void> {
-    const simulation = harness.app.get(IssuancePostingSimulation);
+  const issuanceTerms = (target = scope, points = 50, ruleId = 'test-rule') => {
     const { organizationId, beneficiaryUserId } = target;
     const rule = {
       organizationId,
@@ -3319,6 +3318,18 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       periodKey: '2026-03',
       usedPoints: 0,
     };
+    return { rule, usage };
+  };
+
+  async function award(
+    target: typeof scope,
+    status: 'SIMULATED' | 'REPLAY' = 'SIMULATED',
+    points = 50,
+    ruleId = 'test-rule',
+  ): Promise<void> {
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    const { organizationId } = target;
+    const { rule, usage } = issuanceTerms(target, points, ruleId);
     readIssuance.mockResolvedValueOnce({ ...issued, ...target });
     await expect(
       runWithContext(principal(organizationId), () =>
@@ -3343,6 +3354,266 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       simulation.deliverRevocation({ organizationId: target.organizationId, issuanceId }, asOf),
     );
   }
+
+  describe('POST eligibility', () => {
+    const eligibility = path + '/eligibility';
+    const body = { issuanceId: scope.issuanceId };
+    const flags = { source: 'FIXTURE', previewOnly: true };
+    const refusal = (reason: string) => ({ ...flags, eligible: false, reason });
+    const eligible = (points: string) => ({ ...flags, eligible: true, points });
+    const resolve = jest.fn<ReturnType<typeof issuanceTerms> | null, [unknown]>();
+    const preview = (actor = 'buyer') => harness.api(actor).post(eligibility).send(body);
+
+    beforeEach(() => {
+      resolve.mockReset().mockReturnValue(issuanceTerms());
+    });
+
+    const setup = async (): Promise<void> => {
+      harness = await start(
+        enabled,
+        RewardService,
+        issuancePostingFixtureProvider(fixture, resolve),
+      );
+    };
+
+    it('rechecks the owner and opening cap without creating an award or consuming capacity', async () => {
+      await setup();
+      const terms = issuanceTerms();
+      terms.usage.usedPoints = 61;
+      resolve.mockReturnValue(terms);
+      readIssuance.mockResolvedValue(issued);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await preview().expect('Cache-Control', 'private, no-store').expect(200, eligible('19'));
+      }
+      expect(readIssuance.mock.calls).toEqual([
+        [tenantA, scope.issuanceId],
+        [tenantA, scope.issuanceId],
+      ]);
+      expect(resolve.mock.calls).toEqual([[issued], [issued]]);
+      await harness.api('buyer').post(statement).send(body).expect(200, {
+        source: 'FIXTURE',
+        statement: null,
+      });
+      terms.usage.usedPoints = terms.rule.periodCap;
+      await preview().expect(200, refusal('NO_ELIGIBLE_RULE'));
+      expect(harness.storage).not.toHaveBeenCalled();
+      expect(harness.db.$transaction).not.toHaveBeenCalled();
+      expect(harness.enqueue).not.toHaveBeenCalled();
+      expect(harness.run).not.toHaveBeenCalled();
+      expect(harness.replay).not.toHaveBeenCalled();
+    });
+
+    it('uses the live beneficiary bucket, including consumed capacity after an offset', async () => {
+      await setup();
+      readIssuance.mockResolvedValue(issued);
+      await award({ ...scope, organizationId: tenantB });
+      await award({ ...scope, issuanceId: 'peer', beneficiaryUserId: 'USR-OTHER' });
+      await preview().expect(200, eligible('50'));
+      await award({ ...scope, issuanceId: 'earlier' });
+      await preview().expect(200, eligible('30'));
+      await expect(revokeAward('earlier')).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -50,
+      });
+      await preview().expect(200, eligible('30'));
+      await award({ ...scope, issuanceId: 'last' });
+      await preview().expect(200, refusal('NO_ELIGIBLE_RULE'));
+    });
+
+    it('rechecks concurrent awards and rejects changed opening usage or pinned terms', async () => {
+      await setup();
+      readIssuance.mockImplementationOnce(async () => {
+        await award({ ...scope, issuanceId: 'concurrent' });
+        return issued;
+      });
+      await preview().expect(200, eligible('30'));
+      readIssuance.mockResolvedValue(issued);
+      const { rule, usage } = issuanceTerms();
+      resolve.mockReturnValueOnce({ rule, usage: { ...usage, usedPoints: 1 } });
+      await preview().expect(200, refusal('SOURCE_UNCONFIRMED'));
+      resolve.mockReturnValueOnce({ rule: { ...rule, periodCap: 500 }, usage });
+      await preview().expect(200, refusal('SOURCE_UNCONFIRMED'));
+      readIssuance.mockImplementationOnce(async () => {
+        await award(scope);
+        return issued;
+      });
+      await preview().expect(200, refusal('ALREADY_EVALUATED'));
+    });
+
+    it('rejects duplicate and late evidence without turning a preview into a decision', async () => {
+      await setup();
+      readIssuance.mockResolvedValue(issued);
+      await preview().expect(200, eligible('50'));
+      await award(scope);
+      await preview().expect(200, refusal('ALREADY_EVALUATED'));
+      readIssuance.mockResolvedValueOnce({
+        ...issued,
+        status: 'REVOKED',
+        revokedAt: '2026-04-01T00:00:00Z',
+      });
+      await preview().expect(200, refusal('SOURCE_UNCONFIRMED'));
+      // The advisory read must leave the entire offset to the actual delivery.
+      await expect(revokeAward(scope.issuanceId)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -50,
+      });
+      await preview().expect(200, refusal('ALREADY_EVALUATED'));
+      expect(resolve).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not reopen an exclusion after the configured rule changes', async () => {
+      await setup();
+      const simulation = harness.app.get(IssuancePostingSimulation);
+      readIssuance.mockResolvedValue(issued);
+      resolve.mockReturnValueOnce(null);
+      await expect(
+        runWithContext(principal(tenantA), () =>
+          simulation.deliverPendingIssuance({ organizationId: tenantA, ...body }, asOf),
+        ),
+      ).resolves.toStrictEqual({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' });
+      await preview().expect(200, refusal('ALREADY_EVALUATED'));
+      expect(resolve).toHaveBeenCalledTimes(1);
+    });
+
+    it('honors retained pre-award revocation even when the owner later serves stale evidence', async () => {
+      await setup();
+      await expect(revokeAward(scope.issuanceId)).resolves.toMatchObject({ status: 'RETAINED' });
+      readIssuance.mockResolvedValue(issued);
+      await preview().expect(200, refusal('SOURCE_UNCONFIRMED'));
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('does not disclose or evaluate revoked, foreign, missing or unverifiable evidence', async () => {
+      await setup();
+      for (const evidence of [
+        null,
+        { ...issued, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' },
+        { ...issued, beneficiaryUserId: 'USR-OTHER' },
+        { ...issued, organizationId: tenantB },
+        { ...issued, issuanceId: 'different' },
+        { ...issued, verified: false },
+        { ...issued, simulated: true },
+        { ...issued, issuedAt: '2099-01-01T00:00:00Z' },
+      ]) {
+        readIssuance.mockResolvedValueOnce(evidence);
+        await preview().expect(200, refusal('SOURCE_UNCONFIRMED'));
+      }
+      readIssuance.mockResolvedValue(issued);
+      await preview('operator').expect(200, refusal('SOURCE_UNCONFIRMED'));
+      await preview('buyer-foreign').expect(200, refusal('SOURCE_UNCONFIRMED'));
+      expect(readIssuance).toHaveBeenLastCalledWith(tenantB, scope.issuanceId);
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('fails closed on owner or rule outages and retries from the owner on every request', async () => {
+      await setup();
+      readIssuance
+        .mockRejectedValueOnce(new Error('private owner detail'))
+        .mockResolvedValue(issued);
+      resolve.mockImplementationOnce(() => {
+        throw new Error('private rule detail');
+      });
+      await preview().expect(200, refusal('UPSTREAM_UNAVAILABLE'));
+      expect(resolve).not.toHaveBeenCalled();
+      await preview().expect(200, refusal('UPSTREAM_UNAVAILABLE'));
+      await preview().expect(200, eligible('50'));
+      expect(readIssuance).toHaveBeenCalledTimes(3);
+    });
+
+    it('refuses missing rules and mismatched rule or usage snapshots', async () => {
+      await setup();
+      readIssuance.mockResolvedValue(issued);
+      const { rule, usage } = issuanceTerms();
+      for (const terms of [
+        null,
+        { rule: { ...rule, organizationId: tenantB }, usage },
+        { rule, usage: { ...usage, beneficiaryUserId: 'USR-OTHER' } },
+        { rule, usage: { ...usage, periodKey: '2026-04' } },
+        { rule, usage: { ...usage, usedPoints: -1 } },
+      ]) {
+        resolve.mockReturnValueOnce(terms);
+        await preview().expect(200, refusal('NO_ELIGIBLE_RULE'));
+      }
+      await preview().expect(200, eligible('50'));
+    });
+
+    it('binds every admitted role to its own beneficiary, including administrators', async () => {
+      await setup();
+      const actors = ['buyer', 'operator', 'admin', 'manager', 'unionAdmin', 'orgAdmin'];
+      for (const actor of actors) {
+        const target = { ...scope, beneficiaryUserId: 'USR-' + actor.toUpperCase() };
+        readIssuance.mockResolvedValueOnce({ ...issued, ...target });
+        resolve.mockReturnValueOnce(issuanceTerms(target));
+        await preview(actor).expect(200, eligible('50'));
+        readIssuance.mockResolvedValueOnce({ ...issued, beneficiaryUserId: 'USR-OTHER' });
+        await preview(actor).expect(200, refusal('SOURCE_UNCONFIRMED'));
+      }
+      expect(resolve).toHaveBeenCalledTimes(actors.length);
+    });
+
+    it('only accepts an issuance ID from an authorized platform user', async () => {
+      await setup();
+      await request(harness.app.getHttpServer()).post(eligibility).send(body).expect(401);
+      for (const actor of ['no-id', 'auditor', 'supplier']) await preview(actor).expect(403);
+      const buyer = harness.api('buyer');
+      for (const invalid of [
+        {},
+        { issuanceId: '../other' },
+        { ...body, amountMinor: '100' },
+        { ...body, points: 100 },
+        { ...body, organizationId: tenantB },
+        { ...body, beneficiaryUserId: 'USR-OTHER' },
+        { ...body, ...issuanceTerms() },
+      ]) {
+        await buyer.post(eligibility).send(invalid).expect(400);
+      }
+      await buyer.post(eligibility).query({ points: 100 }).send(body).expect(400);
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('requires an explicitly configured rule resolver', async () => {
+      harness = await start(enabled, RewardService, provider);
+      await preview().expect(403);
+      expect(readIssuance).not.toHaveBeenCalled();
+    });
+
+    it('rejects a fixture from another province before looking up the issuance', async () => {
+      const foreign = { ...fixture, profile: enabled.replace('test', 'other') };
+      harness = await start(
+        enabled,
+        RewardService,
+        issuancePostingFixtureProvider(foreign, resolve),
+      );
+      await preview().expect(403);
+      expect(readIssuance).not.toHaveBeenCalled();
+    });
+
+    it('rechecks the fixture modules after an in-flight owner read', async () => {
+      const modules = ['insurance', 'rewards'];
+      const adapter = { profile: { provinceId: 'test', modules }, readIssuance };
+      harness = await start(
+        enabled,
+        RewardService,
+        issuancePostingFixtureProvider(adapter, resolve),
+      );
+      readIssuance.mockImplementationOnce(async () => {
+        modules.pop();
+        return issued;
+      });
+      await preview().expect(403);
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it.each([profile('insurance'), profile('rewards')])(
+      'requires both modules for %s',
+      async (raw) => {
+        harness = await start(raw, RewardService, issuancePostingFixtureProvider(fixture, resolve));
+        await preview().expect(403);
+        expect(readIssuance).not.toHaveBeenCalled();
+      },
+    );
+  });
 
   it('pages only personal pre-award fixture rows without changing grants or balances', async () => {
     harness = await start(enabled, RewardService, provider);
