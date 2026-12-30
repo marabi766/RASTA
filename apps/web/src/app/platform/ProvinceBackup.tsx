@@ -39,6 +39,7 @@ import {
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
+  type DatabaseRecheck,
   type DrillInspection,
   type EvidenceSection,
   type MatchedDrill,
@@ -250,9 +251,10 @@ function Findings({ result }: { result: Result }): ReactElement | null {
   }
 }
 
-const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one', string> = {
+const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one' | 'name-mismatch', string> = {
   reading: 'در حال بررسی فایل پشتیبان…',
   'choose-one': 'فقط یک فایل پشتیبان انتخاب کنید.',
+  'name-mismatch': 'نام فایل با سرویس مشخص‌شده هم‌خوان نیست. فایل اصلی همان سرویس را انتخاب کنید.',
   match: 'اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس هم‌خوان است.',
   'size-mismatch': 'اندازهٔ فایل با اندازهٔ ثبت‌شده برای این سرویس هم‌خوان نیست.',
   'hash-mismatch': 'اندازهٔ فایل یکسان است، اما اثر انگشت آن با فهرست پشتیبان هم‌خوان نیست.',
@@ -479,19 +481,26 @@ function DumpVerification({
   entries,
   batch,
   setBatch,
+  target,
+  locked,
 }: {
   entries: readonly DumpEntry[];
   batch: DumpSetStatus | null;
-  setBatch: (next: DumpSetStatus | null) => void;
+  setBatch: (next: DumpSetStatus | null, matched?: boolean) => void;
+  target?: BackupTarget;
+  locked: boolean;
 }): ReactElement {
   const picker = useId();
   const hint = useId();
   const ticket = useRef(0);
-  const [selected, setSelected] = useState('');
+  const [choice, setSelected] = useState('');
+  const selected = target
+    ? String(entries.findIndex(({ database }) => database === databaseName(target)))
+    : choice;
   const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
   const entry = selected ? entries[Number(selected)] : undefined;
   const oversized = entry && entry.bytes > MAX_DUMP_BYTES;
-  const reading = status === 'reading' || batch?.kind === 'reading';
+  const reading = locked || status === 'reading' || batch?.kind === 'reading';
 
   // Replacing either inventory unmounts this verifier, even for an identical manifest.
   useEffect(
@@ -521,8 +530,14 @@ function DumpVerification({
     if (!entry || reading) return;
     setBatch(null);
     if (!file) return setStatus('choose-one');
+    if (target && file.name !== entry.database + '.dump') return setStatus('name-mismatch');
     setStatus('reading');
-    setStatus(await verifyDump(file, entry));
+    const run = ++ticket.current;
+    const isCurrent = (): boolean => run === ticket.current;
+    const result = await verifyDump(file, entry, isCurrent);
+    if (!isCurrent()) return;
+    setStatus(result);
+    if (target) setBatch(null, result === 'match');
   }
 
   return (
@@ -537,12 +552,16 @@ function DumpVerification({
       <p role="status" aria-atomic="true">
         {batch && dumpSetMessage(batch, entries.length)}
       </p>
-      <p className="font-semibold">تطبیق یک فایل پشتیبان با فهرست</p>
+      <p className="font-semibold">
+        {target ? `بررسی دوبارهٔ پشتیبان سرویس ${target.label}` : 'تطبیق یک فایل پشتیبان با فهرست'}
+      </p>
       <p id={hint} className="text-content-muted">
-        سرویس و سپس فایل پشتیبان آن با پسوند <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر
-        انگشت <bdi dir="ltr">SHA-256</bdi> فایل تا {fa.format(MAX_DUMP_BYTES)} بایت فقط در همین
-        مرورگر بررسی می‌شود. فایل و نام آن ارسال نمی‌شوند. این تطبیق اصالت فهرست یا موفقیت بازیابی
-        را تأیید نمی‌کند.
+        {target
+          ? 'فایل اصلی همین سرویس را با نام ثبت‌شده و پسوند'
+          : 'سرویس و سپس فایل پشتیبان آن با پسوند'}{' '}
+        <bdi dir="ltr">.dump</bdi> را انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi>{' '}
+        فایل تا {fa.format(MAX_DUMP_BYTES)} بایت فقط در همین مرورگر بررسی می‌شود. فایل و نام آن
+        ارسال نمی‌شوند. این تطبیق اصالت فهرست یا موفقیت بازیابی را تأیید نمی‌کند.
       </p>
       <Field label="سرویس فایل پشتیبان">
         {(control) => (
@@ -550,8 +569,9 @@ function DumpVerification({
             {...control}
             className={controlClassName}
             value={selected}
-            disabled={reading}
+            disabled={reading || !!target}
             onChange={(event) => {
+              if (reading || target) return;
               setSelected(event.currentTarget.value);
               setStatus(null);
               setBatch(null);
@@ -814,26 +834,50 @@ function BackupView({ services, source }: Props): ReactElement {
   const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
-  const [{ result, pair, entries, batch }, setSelection] = useState<{
-    result: Result;
-    pair: InventoryPair;
-    entries?: readonly DumpEntry[];
-    batch?: DumpSetStatus | null;
-  }>({
-    result: null,
-    pair: {},
-  });
+  const [{ result, pair, entries, batch, recheck, rechecked, generation }, setSelection] =
+    useState<{
+      result: Result;
+      pair: InventoryPair;
+      entries?: readonly DumpEntry[];
+      batch?: DumpSetStatus | null;
+      recheck?: DatabaseRecheck;
+      rechecked?: boolean;
+      generation?: number;
+    }>({
+      result: null,
+      pair: {},
+    });
   const reportSource = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const manifestSource = result?.kind === 'waiting' && pair.dumps ? result : reportSource;
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
+  const blocked = !!recheck && !rechecked && batch?.kind !== 'match';
   const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
     (raw) =>
       reportSource?.manifestHash
-        ? inspectDrillDetails(raw, reportSource.manifestHash, source, services)
+        ? inspectDrillDetails(raw, reportSource.manifestHash, source, services, recheck)
         : { kind: 'unverified' },
     reportSource?.kind === 'listed' ? pair : undefined,
+    {
+      blocked,
+      onInspected(inspection, selection) {
+        const next = inspection.kind === 'unfinished' ? inspection.recheck : undefined;
+        // A failed attempt voids even a matching set. Invalid replacements never lift the gate.
+        if (!next && !(recheck && 'compareCandidateProfileDigest' in inspection)) return;
+        setSelection((current) =>
+          current.entries === entries && current.recheck === recheck
+            ? {
+                ...current,
+                generation: selection,
+                recheck: next,
+                rechecked: false,
+                batch: next ? null : current.batch,
+              }
+            : current,
+        );
+      },
+    },
   );
 
   function reset(): void {
@@ -985,13 +1029,17 @@ function BackupView({ services, source }: Props): ReactElement {
         </div>
         {manifestSource?.manifestHash && entries && (
           <DumpVerification
-            key={manifestSource.manifestHash}
+            key={manifestSource.manifestHash + (generation ?? 0)}
             entries={entries}
             batch={batch ?? null}
-            setBatch={(next) =>
+            target={recheck?.target}
+            locked={!!recheck && evidence?.kind === 'reading'}
+            setBatch={(next, matched = false) =>
               // Even identical manifests get fresh entries on inventory replacement.
               setSelection((current) =>
-                current.entries === entries ? { ...current, batch: next } : current,
+                current.entries === entries && current.recheck === recheck
+                  ? { ...current, batch: next, rechecked: matched }
+                  : current,
               )
             }
           />
@@ -1003,16 +1051,31 @@ function BackupView({ services, source }: Props): ReactElement {
                 ? 'بررسی مستقل گزارش تمرین با فهرست پشتیبان'
                 : 'شواهد تمرین بازیابی و بازگشت'}
             </p>
-            <p id={reportHint} className="text-content-muted">
-              گزارش نهایی تمرین با داده‌های ساختگی را در قالب JSON تا ۶۴ کیلوبایت انتخاب کنید. این
-              مقایسه اصالت یا تازگی گزارش، سلامت پشتیبان یا بازیابی واقعی پایگاه داده را تأیید
-              نمی‌کند.
-            </p>
-            <label htmlFor={reportPicker} className={pickerStyle}>
+            <div id={reportHint} className="space-y-2 text-content-muted">
+              {recheck && (
+                <p role="status" aria-atomic="true">
+                  {blocked
+                    ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`
+                    : 'فایل با فهرست هم‌خوان است. تمرین را با همین ساخت‌ها و سناریو برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی از ابتدا تکرار کنید. فقط گزارش جدید تمرین موفق با پاک‌سازی کامل را انتخاب کنید.'}
+                </p>
+              )}
+              <p>
+                گزارش نهایی تمرین با داده‌های ساختگی را در قالب JSON تا ۶۴ کیلوبایت انتخاب کنید. این
+                مقایسه اصالت یا تازگی گزارش، سلامت پشتیبان یا بازیابی واقعی پایگاه داده را تأیید
+                نمی‌کند.
+              </p>
+            </div>
+            <label
+              htmlFor={reportPicker}
+              className={`${pickerStyle} ${blocked ? 'cursor-not-allowed opacity-60' : ''}`}
+            >
               <Files size={17} aria-hidden />
-              <span id={reportLabel}>انتخاب گزارش تمرین</span>
+              <span id={reportLabel}>
+                {recheck ? 'انتخاب گزارش تمرین جایگزین' : 'انتخاب گزارش تمرین'}
+              </span>
               <input
                 ref={reportControl}
+                disabled={blocked}
                 id={reportPicker}
                 type="file"
                 accept=".json,application/json"
@@ -1082,6 +1145,7 @@ function selectedBuild(
 function useReport<T extends DrillInspection | StandaloneRollback>(
   inspect: (raw: string) => T,
   inventories?: InventoryPair,
+  options?: { blocked: boolean; onInspected: (result: T, selection: number) => void },
 ): {
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
@@ -1122,6 +1186,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   }
 
   async function readReport(file: File | null): Promise<void> {
+    if (options?.blocked) return;
     const current = ++ticket.current;
     if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_LIST_BYTES) {
       setEvidence({ kind: 'unverified' });
@@ -1142,8 +1207,10 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
         inventories && 'compareCandidateProfileDigest' in result
           ? await recoveryReference(inventories, { raw, size: file.size })
           : null;
-      if (current === ticket.current)
+      if (current === ticket.current) {
+        options?.onInspected(result, current);
         setEvidence({ ...result, selection: current, reference, comparisons: {} });
+      }
     } catch {
       if (current === ticket.current) setEvidence({ kind: 'unverified' });
     }
@@ -1154,7 +1221,11 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     reportControl,
     selectReport,
     resetReport,
-    review: { build, compare, retry: evidence?.kind === 'unreadable' ? retryReport : null },
+    review: {
+      build,
+      compare,
+      retry: !options?.blocked && evidence?.kind === 'unreadable' ? retryReport : null,
+    },
   };
 }
 

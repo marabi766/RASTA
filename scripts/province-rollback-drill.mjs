@@ -333,7 +333,7 @@ function stageFixture(stage, app, slot) {
  * @typedef {{scope: 'isolated-rehearsal', slot: 'previous', requiredRestores: Restores}} Recommendation
  * @typedef {{tenants: number, purchasePostings: number, issuancePostings: number, pendingCompensations: number, resumed: number}} RewardReport
  * @typedef {object} RecoveryAdapter
- * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
+ * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan, candidate: Binding) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
  * @property {boolean} [rewardJournal] Test-only offline recovery with retained reward histories.
  * @property {boolean} [insuranceProfile] Include policy, claim, document and asset evidence in the previous profile.
  * @property {() => PaymentLinks} [readPaymentLinks] Read-only projection from the offline restore.
@@ -975,7 +975,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     // The restore adapter checks the source manifests and both tenants. Keep the
     // original runtime plan and its verified readback independent of mutable inputs.
     const request = structuredClone(plan);
-    const restored = await recovery?.restore(request);
+    const restored = await recovery?.restore(request, structuredClone(candidate.binding));
     if (
       recovery !== undefined &&
       (!restored ||

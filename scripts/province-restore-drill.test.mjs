@@ -4603,6 +4603,7 @@ function verifySnapshotRollback(t, action, attempt = guardedFixture(t, 'clean', 
   assert.equal(report.passed, true);
   assert.equal(report.provinceFailure, undefined);
   assert.equal(report.provinceCheck, undefined);
+  assert.equal(report.provinceInputs, undefined);
   const { recovery, disabled } = report.province;
   const planned = action === 'planned-rollback';
   const candidate = planned ? recovery.replaced : recovery.rejected;
@@ -4697,6 +4698,8 @@ function verifySnapshotFailure({ report, status, stdout }, phase, database) {
   assert.equal(status, 1);
   assert.equal(report.passed, false);
   assert.equal(report.province, undefined);
+  assert.equal(JSON.parse(stdout).provinceInputs, undefined);
+  if (!database || !report.cleanup.passed) assert.equal(report.provinceInputs, undefined);
   assert.deepEqual(JSON.parse(stdout).provinceFailure, report.provinceFailure);
   assert.equal(report.provinceFailure.phase, phase);
   assert.equal(report.provinceFailure.database, database);
@@ -4824,7 +4827,7 @@ for (const damage of [
   });
 }
 
-test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', (t) => {
+test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', async (t) => {
   const interrupted = guardedFixture(t, 'clean', true);
   const { root, trusted, bundle } = interrupted;
   const retry = (target = '') =>
@@ -4844,7 +4847,7 @@ test('interrupting the second restore blocks target reuse and requires a fully v
     assert.equal(report.cleanup.passed, true);
     const steps = verifySnapshotFailure(result, phase, database);
     assert.deepEqual(snapshot(), original);
-    return { project: report.project, operations, steps };
+    return { project: report.project, operations, steps, inputs: report.provinceInputs };
   }
 
   const partial = failedAttempt(interrupted, 'interrupt', 'archive restore', second);
@@ -4877,6 +4880,7 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   assert.deepEqual(checkpoint.provinceCheck, { phase: 'archive restore', database: second });
   assert.equal(checkpoint.passed, false);
   assert.equal(checkpoint.province, undefined);
+  assert.equal(checkpoint.provinceInputs, undefined);
   const pending = provinceRestoreFailure(checkpoint.provinceCheck).steps.join(' ');
   assert.match(
     pending,
@@ -4907,6 +4911,31 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   }
   const secondReport = readFileSync(join(mismatch.root, 'report.json'));
   const clean = verifySnapshotRollback(t, undefined, retry());
+  const inspectDrillDetails = await platformValidator();
+  const manifestHash = createHash('sha256').update(bundle.dumpManifest).digest('hex');
+  const source = digestProfile({ provinceId: 'آزمایش', modules });
+  const services = requiredRestores.map(({ service }) => ({ service, label: service }));
+  const failure = inspectDrillDetails(firstReport.toString('utf8'), manifestHash, source, services);
+  assert.equal(failure.kind, 'unfinished');
+  assert.ok(failure.recheck);
+  assert.equal(failure.recheck.target.service, second.slice('rasta_'.length));
+  assert.equal(
+    inspectDrillDetails(JSON.stringify(clean), manifestHash, source, services, failure.recheck)
+      .kind,
+    'misrouted',
+  );
+  const { pin, profileDigest, dumpManifestSha256 } = clean.province.recovery;
+  for (const { inputs } of [partial, swapped]) {
+    assert.deepEqual(inputs, {
+      action: 'misrouted',
+      candidate: clean.province.recovery.rejected,
+      pin,
+      profileDigest,
+      revision,
+      dumpManifestSha256,
+      databases,
+    });
+  }
   assert.equal(
     new Set([partial.project, refused.report.project, swapped.project, clean.project]).size,
     4,
@@ -4915,6 +4944,15 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   assert.deepEqual(snapshot(), original);
   assert.deepEqual(readFileSync(join(root, 'report.json')), firstReport);
   assert.deepEqual(readFileSync(join(mismatch.root, 'report.json')), secondReport);
+});
+
+test('a failed database check with leftover resources withholds private retry inputs', (t) => {
+  const { root, execute } = guardedFixture(t, 'clean', true);
+  writeFileSync(join(root, 'interrupt'), '');
+  writeFileSync(join(root, 'leftover'), '');
+  const result = execute(undefined, provinceOptions('planned-rollback'));
+  assert.deepEqual(result.report.cleanup.leftovers, ['volume']);
+  verifySnapshotFailure(result, 'archive restore', second);
 });
 
 test('guarded snapshot CLI reports recovery verification when the restored build changes after boot', (t) => {

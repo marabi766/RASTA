@@ -24,8 +24,9 @@ import { prepareBundle } from './province-bundle-plan.mjs';
  * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
  * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
  * @typedef {{phase: string, database?: string}} RestoreCheck
- * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>, onCheck?: (check: RestoreCheck) => void}} Drill
  * @typedef {{pin: string, profileDigest: string, revision: string}} Binding
+ * @typedef {Binding & {candidate: Binding, databases: string[], dumpManifestSha256: string}} RestoreInputs
+ * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>, onCheck?: (check: RestoreCheck) => void, onInputs?: (inputs: RestoreInputs) => void}} Drill
  * @typedef {{binding: Binding, requiredRestores: Target[]}} RecoveryPlan
  * @typedef {import('./province-rollback-drill.mjs').ProvinceFault | 'planned-rollback'} RestoreAction
  * @typedef {Record<string, string[][]>} Transactions
@@ -1286,7 +1287,7 @@ export async function restoreProvinceDrill(bundle, drill, action) {
     };
     try {
       const report = await rollbackProvinceDrill(undefined, action ?? 'misrouted', {
-        restore: (plan) => restoreProvinceFixtures(bundle, observed, plan),
+        restore: (plan, candidate) => restoreProvinceFixtures(bundle, observed, plan, candidate),
       });
       const planned = action === 'planned-rollback';
       if (
@@ -1315,12 +1316,14 @@ export async function restoreProvinceDrill(bundle, drill, action) {
  * @param {Bundle} bundle
  * @param {Drill} drill
  * @param {RecoveryPlan} [plan]
+ * @param {Binding} [candidate] Isolated build to compare on a fresh rehearsal.
  * @returns {Promise<{databases: string[], dumpManifestSha256: string, markerDigest: string, recheck: (scope?: 'insurance' | 'economic') => Promise<void>}>}
  */
 export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
-  { project, run, runPlanner, startFresh, onCheck },
+  { project, run, runPlanner, startFresh, onCheck, onInputs },
   plan,
+  candidate,
 ) {
   /** @type {RestoreCheck} */
   let current = { phase: 'preflight' };
@@ -1422,6 +1425,18 @@ export async function restoreProvinceFixtures(
     /** @type {Dump[]} */
     const dumps = JSON.parse(dumpManifest).dumps;
     if (dumps.reduce((sum, dump) => sum + dump.bytes, 0) > MAX_FIXTURE_BYTES) throw new Error();
+    const dumpManifestSha256 = createHash('sha256').update(dumpManifest).digest('hex');
+    // Both trusted inventories now agree with the pinned plan. These are inputs
+    // for a local recheck, never evidence that an archive passed or was restored.
+    if (binding && candidate)
+      onInputs?.({
+        candidate,
+        pin: binding.pin,
+        profileDigest: binding.profileDigest,
+        revision: binding.revision,
+        databases: targets.map(({ database }) => database),
+        dumpManifestSha256,
+      });
     const archives = [];
     for (const { database } of targets) {
       checking('preflight', database);
@@ -1558,7 +1573,7 @@ export async function restoreProvinceFixtures(
     if (plan) checking(ROLLBACK_VERIFICATION);
     return {
       databases: targets.map(({ database }) => database),
-      dumpManifestSha256: createHash('sha256').update(dumpManifest).digest('hex'),
+      dumpManifestSha256,
       markerDigest: createHash('sha256')
         .update(JSON.stringify([binding, markers]))
         .digest('hex'),
