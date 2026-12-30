@@ -1176,6 +1176,27 @@
     "decision": "platform-wide: Jest mock checks that issuance retry and replay within the cap perform no writes. No database access."
   },
   {
+    "file": "services/economic-service/src/reward/issuance-fixture-recovery.ts",
+    "line": 119,
+    "hash": "af30c7270c6cf1854eebfdefc47f8e073c50f61f46a69d9375ec6b73ed08ab53",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/economic-service/src/reward/issuance-fixture-recovery.ts",
+    "line": 138,
+    "hash": "e8d7336924d96cc84fb03e74c0062e5765a1c1f5ebede8db8e442132f2dd8298",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/economic-service/src/reward/issuance-fixture-recovery.ts",
+    "line": 145,
+    "hash": "34dca14036f017ee36bd98aa03f4f7aab559e31014c0300cd100e1e398e11fc7",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
     "file": "services/economic-service/src/reward/participation.service.ts",
     "line": 176,
     "hash": "7a6dda54f4734f2ab12a2ef14a441ec3b21b5560ab9d9b5b18af0234fc6471c0",
