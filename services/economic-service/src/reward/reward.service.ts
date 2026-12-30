@@ -75,6 +75,7 @@ import {
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceCompensationReceipt,
   type PersonalIssuanceCompensationReceiptItem,
+  type PersonalIssuanceEligibility,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceOutcome,
   type PersonalIssuanceOutcomePage,
@@ -1032,6 +1033,7 @@ type StatementFixtures = {
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
+    | 'myEligibility'
     | 'myStatement'
     | 'myBreakdown'
     | 'myOutcome'
@@ -1725,6 +1727,11 @@ export class RewardService {
     // Keep every decision and any later compensation on one authorized checkpoint.
     const purchases = this.personalFixture('parts');
     return ids.map((orderId) => ({ orderId, outcome: purchases.myOutcome(orderId) }));
+  }
+
+  myIssuanceEligibility(issuanceId: string): Promise<PersonalIssuanceEligibility> {
+    const fixture = this.personalFixture('insurance');
+    return fixture.myEligibility(issuanceId, this.env.RASTA_PROVINCE_PROFILE.provinceId);
   }
 
   myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {
