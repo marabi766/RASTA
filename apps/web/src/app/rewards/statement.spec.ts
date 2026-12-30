@@ -1828,7 +1828,7 @@ describe('personal posted purchase refunds', () => {
     }
   });
 
-  describe('single receipt from the verified posted grants', () => {
+  describe('purchase evidence from the verified posted grants', () => {
     const applied = { status: 'APPLIED', hasPendingCase: false };
     const rewards = detail.grants.map((row) => ({ ...row, sourceReference: orderId }));
     const history = {
@@ -1850,6 +1850,181 @@ describe('personal posted purchase refunds', () => {
       process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
     });
 
+    async function openStatement(): Promise<{
+      lookup: string;
+      statementHandle: string;
+      receiptHandle: string;
+    }> {
+      const { lookup } = await openPage(last);
+      gateway.mockResolvedValueOnce(Response.json(detail));
+      const result = await submitPostedRefund(refundForm(lookup));
+      if (result.kind !== 'detail' || !result.statementHandle || !result.receiptHandle)
+        throw new Error('Expected separate statement and receipt selections');
+      expect(gateway).toHaveBeenCalledTimes(2);
+      return {
+        lookup,
+        statementHandle: result.statementHandle,
+        receiptHandle: result.receiptHandle,
+      };
+    }
+
+    function statementForm(
+      { lookup, statementHandle }: { lookup: string; statementHandle: string },
+      session = member(),
+    ): FormData {
+      const form = refundForm(lookup, session);
+      form.set('statementHandle', statementHandle);
+      return form;
+    }
+
+    it('re-reads the exact purchase after partial compensation and retries without posting or confirming anything', async () => {
+      const selection = await openStatement();
+      const form = statementForm(selection);
+      for (const [response, expected] of [
+        [Response.json(breakdownFixture), { kind: 'found', totals: breakdownTotals }],
+        [Response.json({}, { status: 503 }), { kind: 'unavailable' }],
+        [Response.json({ source: 'FIXTURE', statement: null }), { kind: 'missing' }],
+        [Response.json({ source: 'FIXTURE', statement }), { kind: 'found', totals: settled }],
+        [
+          Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+          { kind: 'forbidden' },
+        ],
+      ] as const) {
+        gateway
+          .mockResolvedValueOnce(Response.json(detail))
+          .mockResolvedValueOnce(Response.json(history))
+          .mockResolvedValueOnce(response);
+        const before = gateway.mock.calls.length;
+        await expect(submitPurchaseStatementRefresh(form, 'posted')).resolves.toStrictEqual(
+          expected,
+        );
+        const calls = gateway.mock.calls.slice(before);
+        expect(
+          calls.map(([url, init]) => [
+            String(url),
+            init?.method ?? 'GET',
+            init?.body && JSON.parse(String(init.body)),
+          ]),
+        ).toEqual([
+          [endpoint + '?grantId=' + grantId + '&includeReservedPoints=true', 'GET', undefined],
+          [historyPath, 'GET', undefined],
+          [endpoint + '/breakdown', 'POST', { orderId, includeLineRefs: true }],
+        ]);
+        for (const [, init] of calls) {
+          const headers = new Headers(init?.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+          expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+          expect(headers.has('idempotency-key')).toBe(false);
+          expect(init?.cache).toBe('no-store');
+        }
+      }
+    });
+
+    it('stops at either owner read on denial or outage, even with a valid reference', async () => {
+      const form = statementForm(await openStatement());
+      for (const [status, kind] of [
+        [403, 'forbidden'],
+        [503, 'unavailable'],
+      ] as const) {
+        for (const step of [0, 1]) {
+          const before = gateway.mock.calls.length;
+          if (step) gateway.mockResolvedValueOnce(Response.json(detail));
+          const error = status === 403 ? { code: 'FORBIDDEN', message: orderId } : {};
+          gateway.mockResolvedValueOnce(Response.json(error, { status }));
+          await expect(submitPurchaseStatementRefresh(form, 'posted')).resolves.toStrictEqual({
+            kind,
+          });
+          expect(gateway).toHaveBeenCalledTimes(before + step + 1);
+        }
+      }
+    });
+
+    it('binds each posted statement to its selection, buyer, login, organization and form', async () => {
+      const selection = await openStatement();
+      const another = await openPage(last);
+      for (const session of [
+        member('ORG-B'),
+        { ...member(), issuedAt: member().issuedAt + 1 },
+        {
+          ...member(),
+          accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+            sub: 'subject',
+            rasta_uid: 'USR-B',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        await expect(
+          submitPurchaseStatementRefresh(statementForm(selection, session), 'posted'),
+        ).resolves.toEqual({ kind: 'invalid' });
+      }
+      for (const field of [
+        CSRF_FIELD,
+        SUBMISSION_FIELD,
+        'statementHandle',
+        'refundRef',
+        'orderId',
+        'grantHandle',
+      ]) {
+        const form = statementForm(selection);
+        form.append(field, 'extra');
+        const kind = field === CSRF_FIELD || field === SUBMISSION_FIELD ? 'forbidden' : 'invalid';
+        await expect(submitPurchaseStatementRefresh(form, 'posted')).resolves.toEqual({ kind });
+      }
+      const wrongToken = statementForm(selection);
+      wrongToken.set(CSRF_FIELD, 'wrong');
+      await expect(submitPurchaseStatementRefresh(wrongToken, 'posted')).resolves.toEqual({
+        kind: 'forbidden',
+      });
+      for (const changed of [
+        { lookup: another.lookup },
+        { statementHandle: selection.receiptHandle },
+        { statementHandle: selection.statementHandle + 'x' },
+      ])
+        await expect(
+          submitPurchaseStatementRefresh(statementForm({ ...selection, ...changed }), 'posted'),
+        ).resolves.toEqual({ kind: 'invalid' });
+      const auditor = member('ORG-A', ['AUDITOR']);
+      jest.mocked(currentSession).mockResolvedValueOnce(auditor);
+      await expect(
+        submitPurchaseStatementRefresh(statementForm(selection, auditor), 'posted'),
+      ).resolves.toEqual({ kind: 'forbidden' });
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+      await expect(
+        submitPurchaseStatementRefresh(statementForm(selection), 'posted'),
+      ).resolves.toEqual({ kind: 'forbidden' });
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+
+    it('stops at changed, foreign or duplicate evidence and refuses a different breakdown with equal totals', async () => {
+      const form = statementForm(await openStatement());
+      const refresh = () => submitPurchaseStatementRefresh(form, 'posted');
+      gateway.mockResolvedValueOnce(Response.json({ ...detail, reversal: applied }));
+      await expect(refresh()).resolves.toEqual({ kind: 'invalid' });
+      for (const rows of [
+        [],
+        rewards.map((row) => ({ ...row, organizationId: 'ORG-B' })),
+        rewards.map((row) => ({ ...row, userId: 'USR-B' })),
+        [...rewards, ...rewards],
+      ]) {
+        gateway
+          .mockResolvedValueOnce(Response.json(detail))
+          .mockResolvedValueOnce(Response.json({ ...history, rewards: rows }));
+        await expect(refresh()).resolves.toEqual({ kind: 'unavailable' });
+      }
+      expect(gateway).toHaveBeenCalledTimes(11);
+      gateway
+        .mockResolvedValueOnce(Response.json(detail))
+        .mockResolvedValueOnce(Response.json(history));
+      respond({
+        statement: {
+          ...breakdownTotals,
+          lines: [{ ...breakdownTotals, lineRef: firstLine.lineRef }],
+        },
+      });
+      await expect(refresh()).resolves.toEqual({ kind: 'unavailable' });
+    });
+
     async function openReceipt(): Promise<string> {
       const posted = grants.map((row) => ({ ...row, compensationPoints: -row.points }));
       gateway.mockResolvedValueOnce(
@@ -1869,6 +2044,7 @@ describe('personal posted purchase refunds', () => {
         reversal: applied,
         grants: grants.map(({ points }) => ({ points, grantedAt })),
         receiptHandle: expect.any(String),
+        statementHandle: expect.any(String),
       });
       if (result.kind !== 'detail' || !result.receiptHandle) throw new Error('Expected selection');
       const payload = Buffer.from(result.receiptHandle.split('.')[0] ?? '', 'base64url');
@@ -2063,8 +2239,7 @@ describe('personal posted purchase refunds', () => {
       expect(gateway).toHaveBeenCalledTimes(4);
     });
 
-    it('bounds large histories and resumes from a private cursor for the original buyer only', async () => {
-      const handle = await openReceipt();
+    function queueHistoryPages(): string | undefined {
       let cursor: string | undefined;
       for (let page = 0; page < 10; page++) {
         const rows = pageRows(page);
@@ -2073,6 +2248,36 @@ describe('personal posted purchase refunds', () => {
           Response.json({ ...history, rewards: rows, nextCursor: cursor }),
         );
       }
+      return cursor;
+    }
+
+    it('resumes the statement only with its private cursor and a fresh check of the selected grants', async () => {
+      const selection = await openStatement();
+      gateway.mockResolvedValueOnce(Response.json(detail));
+      const cursor = queueHistoryPages();
+      const result = await submitPurchaseStatementRefresh(statementForm(selection), 'posted');
+      expect(result).toEqual({ kind: 'more', recheckRef: expect.any(String) });
+      if (result.kind !== 'more') throw new Error('Expected a statement continuation');
+      expect(result.recheckRef).not.toContain(cursor);
+      await expect(submitPurchaseReceipt(formFor(result.recheckRef))).resolves.toEqual({
+        kind: 'invalid',
+      });
+      expect(gateway).toHaveBeenCalledTimes(13);
+      const resumed = statementForm({ ...selection, statementHandle: result.recheckRef });
+      gateway
+        .mockResolvedValueOnce(Response.json(detail))
+        .mockResolvedValueOnce(Response.json(history));
+      respond({ statement: breakdown });
+      await expect(submitPurchaseStatementRefresh(resumed, 'posted')).resolves.toStrictEqual({
+        kind: 'found',
+        totals: breakdownTotals,
+      });
+      expect(String(gateway.mock.calls.at(-2)?.[0])).toBe(historyPath + '&cursor=' + cursor);
+    });
+
+    it('bounds large histories and resumes from a private cursor for the original buyer only', async () => {
+      const handle = await openReceipt();
+      const cursor = queueHistoryPages();
       const result = await submitPurchaseReceipt(formFor(handle));
       expect(result).toEqual({ kind: 'more', recheckRef: expect.any(String) });
       if (result.kind !== 'more') throw new Error('Expected a scoped continuation');

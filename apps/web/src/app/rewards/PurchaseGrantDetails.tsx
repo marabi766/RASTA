@@ -81,18 +81,27 @@ export function PurchaseCompensationReceipt({
   reference,
   children,
   postedRefund = false,
+  renderStatement,
 }: {
   reference: string;
   children: React.ReactNode;
   postedRefund?: boolean;
+  renderStatement?: (onPending: (pending: boolean) => void) => React.ReactNode;
 }): React.JSX.Element {
   const [view, setView] = useState<ReceiptView>({ handle: reference });
+  const [readingStatement, setReadingStatement] = useState(false);
   const { handle, result } = view;
   const blocked = requiresReload(result);
   const loading = result?.kind === 'loading';
 
+  function statementPending(pending: boolean): void {
+    // Drop stale confirmation but keep the pinned receipt for its next independent check.
+    if (pending) setView((current) => ({ handle: current.handle }));
+    setReadingStatement(pending);
+  }
+
   async function check(source: HTMLFormElement): Promise<void> {
-    if (blocked || loading) return;
+    if (blocked || loading || readingStatement) return;
     const lookup = new FormData(source);
     const form = new FormData();
     for (const field of [CSRF_FIELD, SUBMISSION_FIELD])
@@ -117,6 +126,7 @@ export function PurchaseCompensationReceipt({
   return (
     <section aria-label="بررسی رسید کسر امتیاز خرید" className="space-y-3">
       {!blocked && children}
+      {!blocked && !loading && renderStatement?.(statementPending)}
       {result?.kind === 'confirmed' ? (
         <ReceiptConfirmation receiptRef={result.receiptRef}>
           <p>
@@ -138,13 +148,13 @@ export function PurchaseCompensationReceipt({
         <Button
           type="button"
           tone="secondary"
-          disabled={loading}
+          disabled={loading || readingStatement}
           onClick={(event) => {
             const form = event.currentTarget.form;
             if (form) void check(form);
           }}
         >
-          {result
+          {result || handle !== reference
             ? 'بررسی دوبارهٔ رسید کسر امتیاز'
             : postedRefund
               ? 'بررسی رسید کسر امتیاز'

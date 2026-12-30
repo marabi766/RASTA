@@ -20,6 +20,7 @@ import {
 } from './actions';
 import { PurchaseCompensationReceipt } from './PurchaseGrantDetails';
 import { points } from './PurchasePointsOverview';
+import { PurchaseStatementRefresh } from './PurchaseStatement';
 import { AppliedReversal, RefundPoints, ReversalResults } from './ReviewedPurchases';
 
 type Position = { token: string; offset: number };
@@ -295,13 +296,16 @@ export function PendingRefunds(props: Props): React.JSX.Element {
 
 function RefundDetail({
   result,
-  number,
+  selection,
+  onBlocked,
   csrf,
   submission,
 }: Pick<Props, 'csrf' | 'submission'> & {
   result: Extract<Result, { kind: 'detail' }>;
-  number: number | undefined;
+  selection: Request['selection'];
+  onBlocked: React.ComponentProps<typeof PurchaseStatementRefresh>['onBlocked'];
 }): React.JSX.Element {
+  const number = selection?.number;
   const detail = (
     <div role="status" className="space-y-2 rounded-lg bg-surface-base p-3">
       <h4 className="font-bold">بررسی خرید {number !== undefined && points(number)}</h4>
@@ -336,6 +340,7 @@ function RefundDetail({
     </div>
   );
   if (!('receiptHandle' in result) || !result.receiptHandle) return detail;
+  const { statementHandle } = result;
 
   return (
     <form onSubmit={(event) => event.preventDefault()}>
@@ -345,6 +350,22 @@ function RefundDetail({
         key={result.receiptHandle}
         reference={result.receiptHandle}
         postedRefund
+        renderStatement={
+          selection && statementHandle
+            ? (onPending) => (
+                <PurchaseStatementRefresh
+                  key={statementHandle}
+                  csrf={csrf}
+                  submission={submission}
+                  sourceField="refundRef"
+                  sourceHandle={selection.token}
+                  statementHandle={statementHandle}
+                  onBlocked={onBlocked}
+                  onPending={onPending}
+                />
+              )
+            : undefined
+        }
       >
         {detail}
         <p>
@@ -483,7 +504,20 @@ function RefundHistory({
       ) : result.kind === 'detail' ? (
         <RefundDetail
           result={result}
-          number={selection?.number}
+          selection={selection}
+          onBlocked={(failure) =>
+            setView((current) =>
+              current && current === view
+                ? {
+                    request: current.request,
+                    result:
+                      failure.kind === 'REFUSED'
+                        ? failure
+                        : { kind: failure.kind === 'invalid' ? 'stale' : 'forbidden' },
+                  }
+                : current,
+            )
+          }
           csrf={csrf}
           submission={submission}
         />
