@@ -92,10 +92,8 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const beginTransaction = jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx));
-  const prisma = {
-    client: { journal, walletHold, ledgerEntry, ...history },
-    transaction: beginTransaction,
-  } as never;
+  const client = { journal, walletHold, ledgerEntry, ...history, $queryRaw: jest.fn() };
+  const prisma = { client, transaction: beginTransaction } as never;
   const repository = {
     lockForUpdate: jest.fn(async () => row),
     findByIdForParty: jest.fn(async (): Promise<typeof row | null> => row),
@@ -181,9 +179,11 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     hierarchy as never,
   );
   const settle = () => controller.settle(key, { transactionId: id });
-  function expectNoEffects(): void {
+  function expectNoEffects(fundingHoldId?: string): void {
+    const { isHoldFunded, ...walletOperations } = walletRepository;
+    expect(isHoldFunded.mock.calls).toEqual(fundingHoldId ? [[client, fundingHoldId]] : []);
     for (const effect of [
-      ...Object.values(walletRepository),
+      ...Object.values(walletOperations),
       ...Object.values(wallets),
       ledger.post,
       ledger.enqueue,
@@ -199,6 +199,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   }
   return {
     service,
+    client,
     beginTransaction,
     hierarchy,
     settlements,
@@ -1828,11 +1829,11 @@ describe('transaction command replay', () => {
       const caller = human ? { ...admin(payer), userId: 'refreshed-subject' } : saga;
       return runWithContext(caller, () => setup.issue('authorise'));
     };
-    function expectReadOnly(): void {
+    function expectReadOnly(fundingHoldId?: string): void {
       expect(setup.repository.findByIdForParty.mock.calls).toEqual([[id], [id]]);
       expect(setup.repository.lockForUpdate).not.toHaveBeenCalled();
       expect(setup.release).not.toHaveBeenCalled();
-      setup.expectNoEffects();
+      setup.expectNoEffects(fundingHoldId);
     }
     return { ...setup, row, body, replay, expectReadOnly };
   }
@@ -2039,6 +2040,7 @@ describe('transaction command replay', () => {
     };
     setup.walletHold.findMany.mockResolvedValue([hold]);
     setup.journal.findMany.mockResolvedValue([journal]);
+    setup.client.$queryRaw.mockResolvedValue([{ funded: true }]);
     return { hold, journal, debit, credit };
   }
 
@@ -2058,7 +2060,7 @@ describe('transaction command replay', () => {
       organizationId: payer,
     }));
     ledger.post.mockResolvedValue({ id: 'JRN_REFUND' });
-    const { controller } = recordingStore(setup);
+    const { controller, idempotencyKey } = recordingStore(setup);
     const issue = () =>
       runWithContext({ ...admin(payee), issuer: 'issuer', subject: 'subject' }, () =>
         controller.refund(id, key, { reason: 'requested' }),
@@ -2067,6 +2069,14 @@ describe('transaction command replay', () => {
     expect(receipt.status).toBe('REFUNDED');
     refundEvidence(setup, admin(payee).userId);
     await expect(issue()).resolves.toStrictEqual(receipt);
+    expect(setup.walletRepository.isHoldFunded.mock.calls).toEqual([[setup.client, hold.id]]);
+
+    // The same key must not serve the receipt once the original deposit is unproven.
+    setup.client.$queryRaw.mockResolvedValueOnce([{ funded: false }]);
+    await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(setup.walletRepository.isHoldFunded).toHaveBeenNthCalledWith(2, setup.client, hold.id);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     expect(setup.walletHold.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
@@ -2145,18 +2155,34 @@ describe('transaction command replay', () => {
       return { ...setup, proof };
     }
 
-    async function expectRejected(setup: ReturnType<typeof terminalReplay>): Promise<void> {
+    async function expectRejected(
+      setup: ReturnType<typeof terminalReplay>,
+      fundingHoldId?: string,
+    ): Promise<void> {
       const result = setup.replay(setup.body);
       await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B|JRN_|HOLD_|9007199/);
-      setup.expectReadOnly();
+      setup.expectReadOnly(fundingHoldId);
     }
 
     it('replays the original saga response with the two payer legs in either order', async () => {
-      const { replay, body, expectReadOnly } = heldRefund();
+      const { replay, body, proof, expectReadOnly } = heldRefund();
       await expect(replay(body)).resolves.toStrictEqual(body);
-      expectReadOnly();
+      expectReadOnly(proof.hold.id);
     });
+
+    it.each([
+      ['unfunded', [{ funded: false }]],
+      ['missing', []],
+      ['indeterminate', [{ funded: null }]],
+    ] as const)(
+      'rejects balanced refund legs when the hold funding proof is %s',
+      async (_, rows) => {
+        const setup = heldRefund();
+        setup.client.$queryRaw.mockResolvedValue(rows);
+        await expectRejected(setup, setup.proof.hold.id);
+      },
+    );
 
     it('cannot treat missing evidence as an unheld refund once the row claimed escrow', async () => {
       await expectRejected(terminalReplay('refund', authorisedAt));
