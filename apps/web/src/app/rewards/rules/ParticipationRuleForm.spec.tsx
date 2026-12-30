@@ -1,15 +1,21 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { submitParticipationReview, submitParticipationRule } from './actions';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  submitParticipationPreview,
+  submitParticipationReview,
+  submitParticipationRule,
+} from './actions';
 import { ParticipationRuleForm } from './ParticipationRuleForm';
 
 jest.mock('./actions', () => ({
+  submitParticipationPreview: jest.fn(),
   submitParticipationReview: jest.fn(),
   submitParticipationRule: jest.fn(),
 }));
 const refresh = jest.fn();
 jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh }) }));
 
+const evaluate = jest.mocked(submitParticipationPreview);
 const review = jest.mocked(submitParticipationReview);
 const submit = jest.mocked(submitParticipationRule);
 const props = {
@@ -44,6 +50,7 @@ const storageKey = 'rewards.participation.v1.' + props.binding;
 beforeEach(() => {
   sessionStorage.clear();
   refresh.mockClear();
+  evaluate.mockReset();
   review.mockReset().mockResolvedValue({ ...ready, contributions: [...ready.contributions] });
   submit.mockReset();
 });
@@ -66,6 +73,185 @@ async function fill(): Promise<void> {
   fireEvent.click(screen.getByText(preview));
   await screen.findByText(confirm);
 }
+
+describe('personal participation preview', () => {
+  const action = 'پیش‌نمایش مشارکت من';
+  const heading = 'پیش‌نمایش شاخص مشارکت من';
+  const asOf = '2026-10-01T10:00:00.000Z';
+  const current = {
+    status: 'SCORED' as const,
+    window: { from: '2026-07-03T10:00:00.000Z', to: asOf },
+    score: 40,
+    breakdown: [
+      {
+        triggerEvent: 'USAGE_RECORDED' as const,
+        weight: 5,
+        maxPerWindow: null,
+        facts: 8,
+        counted: 8,
+        contribution: 40,
+      },
+    ],
+  };
+  const evidence = {
+    kind: 'PREVIEW' as const,
+    currentVersion: 3,
+    asOf,
+    current,
+    proposed: {
+      status: 'SCORED' as const,
+      window: { from: '2026-09-01T10:00:00.000Z', to: asOf },
+      score: 10,
+      breakdown: [{ ...ready.contributions[0], facts: 7, counted: 2, contribution: 10 }],
+    },
+  };
+
+  beforeEach(() => {
+    evaluate.mockResolvedValue(evidence);
+  });
+
+  it('shows both scoped windows and the cap without reviewing, saving or confirming the draft', async () => {
+    render(<ParticipationRuleForm {...props} />);
+    await enterDraft();
+    expect(screen.getByText(/فقط رویدادهای تأییدشدهٔ شما در سازمان جاری/)).toBeVisible();
+    fireEvent.click(screen.getByText(action));
+    const region = await screen.findByRole('region', { name: heading });
+    expect(region).toHaveTextContent('نسخهٔ جاری ۳');
+    expect(region).toHaveTextContent('شاخص مشارکت من ۴۰');
+    expect(region).toHaveTextContent('بازهٔ ۹۰ روزه');
+    expect(region).toHaveTextContent('نسخهٔ پیشنهادی');
+    expect(region).toHaveTextContent('شاخص مشارکت من ۱۰');
+    expect(region).toHaveTextContent('بازهٔ ۳۰ روزه');
+    expect(region).toHaveTextContent('از ۷ رویداد، ۲ مورد محاسبه شد. سهم در شاخص ۱۰');
+    expect(region).toHaveTextContent('قابل خرج کردن نیست');
+    expect(Array.from(region.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+      asOf,
+      current.window.from,
+      evidence.proposed.window.from,
+    ]);
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(review).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+    expect(screen.queryByText(confirm)).toBeNull();
+    fireEvent.click(screen.getByText(preview));
+    await screen.findByText(confirm);
+    expect(Object.fromEntries(evaluate.mock.calls[0]![1])).toEqual(
+      Object.fromEntries(review.mock.calls[0]![0]),
+    );
+    expect(screen.queryByText(heading)).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('ویرایش پیش از ثبت'));
+    expect(screen.queryByText(heading)).toBeNull();
+  });
+
+  it('distinguishes no active rule from a measured zero', async () => {
+    evaluate.mockResolvedValueOnce({
+      ...evidence,
+      currentVersion: 0,
+      current: { status: 'NO_RULE', score: null, window: null, breakdown: [] },
+      proposed: {
+        ...evidence.proposed,
+        score: 0,
+        breakdown: [{ ...ready.contributions[0], facts: 0, counted: 0, contribution: 0 }],
+      },
+    });
+    render(
+      <ParticipationRuleForm
+        {...props}
+        submission={{ ...props.submission, expectedCurrentVersion: 0 }}
+      />,
+    );
+    await enterDraft();
+    fireEvent.click(screen.getByText(action));
+    const region = await screen.findByRole('region', { name: heading });
+    expect(region).toHaveTextContent('هنوز قاعده‌ای برای مشارکت ثبت نشده است');
+    expect(within(region).getByText('شاخص مشارکت من ۰')).toBeVisible();
+  });
+
+  it('invalidates results for every draft edit and across permission or version changes', async () => {
+    const view = render(<ParticipationRuleForm {...props} />);
+    await enterDraft();
+    for (const [label, value, original] of [
+      [/طول بازه/, '۹۰', '۳۰'],
+      [/وزن هر رویداد ثبت کارکرد/, '۸', '۵'],
+      [/سقف تعداد ثبت کارکرد/, '۶', '۲'],
+      [/شمارش تکمیل تعمیر/, 'UNLIMITED', 'EXCLUDED'],
+    ] as const) {
+      fireEvent.click(screen.getByText(action));
+      await screen.findByText(heading);
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      expect(screen.queryByText(heading)).toBeNull();
+      fireEvent.change(screen.getByLabelText(label), { target: { value: original } });
+      expect(screen.queryByText(heading)).toBeNull();
+    }
+    fireEvent.click(screen.getByText(action));
+    await screen.findByText(heading);
+    view.rerender(<ParticipationRuleForm {...props} submission={null} />);
+    expect(screen.queryByText(action)).toBeNull();
+    view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+    expect(screen.queryByText(heading)).toBeNull();
+    expect(review).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late response even if the draft returns to the same values', async () => {
+    let finish!: (result: typeof evidence) => void;
+    evaluate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<ParticipationRuleForm {...props} />);
+    await enterDraft();
+    fireEvent.click(screen.getByText(action));
+    expect(screen.getByText(action)).toBeDisabled();
+    expect(screen.getByText(preview)).toBeDisabled();
+    fireEvent.submit(screen.getByRole('form'));
+    expect(review).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/طول بازه/), { target: { value: '۳۱' } });
+    fireEvent.change(screen.getByLabelText(/طول بازه/), { target: { value: '۳۰' } });
+    expect(screen.getByText(action)).toBeEnabled();
+    await act(async () => finish(evidence));
+    expect(screen.queryByText(heading)).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('keeps the draft on a missed response and closes on revoked access', async () => {
+    evaluate.mockRejectedValueOnce(new Error('private')).mockResolvedValueOnce({ kind: 'REFUSED' });
+    render(<ParticipationRuleForm {...props} />);
+    await enterDraft();
+    fireEvent.click(screen.getByText(action));
+    expect(await screen.findByRole('alert')).toHaveTextContent('پیش‌نمایش در دسترس نیست');
+    expect(screen.getByLabelText(/طول بازه/)).toHaveValue('۳۰');
+    fireEvent.click(screen.getByText(action));
+    await screen.findByText('نشست یا مجوز ثبت معتبر نیست.');
+    expect(screen.queryByText(action)).toBeNull();
+    expect(screen.queryByText(preview)).toBeNull();
+    expect(screen.queryByText(heading)).toBeNull();
+    expect(review).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('moves a stale draft to comparison without creating a sealed attempt', async () => {
+    evaluate.mockResolvedValueOnce({
+      kind: 'STALE',
+      draft: { windowDays: 30, contributions: [...ready.contributions] },
+    });
+    const view = render(<ParticipationRuleForm {...props} />);
+    await enterDraft();
+    fireEvent.click(screen.getByText(action));
+    await screen.findByText(/نسخهٔ جاری تغییر کرده است/);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(action)).toBeNull();
+    view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+    expect(await screen.findByText(resume)).toBeVisible();
+    expect(review).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+  });
+});
 
 it('keeps the draft for review and pins the same sealed confirmation through refresh outages', async () => {
   review.mockResolvedValueOnce(unavailable);
