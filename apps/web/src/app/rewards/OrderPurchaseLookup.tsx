@@ -11,5 +11,10 @@ export function OrderPurchaseLookup({
   order: PurchaseOrder;
 }): React.JSX.Element | null {
   const fields = orderPurchaseFields(session, order);
-  return fields && <OrderPurchaseForm csrfToken={session.csrfToken} {...fields} />;
+  // A refresh preserves client state. Only a fresh server proof can reset a blocked lookup.
+  return (
+    fields && (
+      <OrderPurchaseForm key={fields.orderProof} csrfToken={session.csrfToken} {...fields} />
+    )
+  );
 }

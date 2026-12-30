@@ -191,6 +191,37 @@ function expectPersonalRead(index: number, session: WebSession): void {
   expect(headers.has('idempotency-key')).toBe(false);
 }
 
+it.each(['stale', 'UNCONFIRMED'] as const)(
+  'keeps a %s lookup blocked and reauthorizes the owner on a fresh submission',
+  async (kind) => {
+    const old = renderedForm().form;
+    const previous: OrderPurchaseState =
+      kind === 'stale'
+        ? { kind }
+        : {
+            kind,
+            correlationId: 'test-unconfirmed',
+            submissionId: String(old.get(SUBMISSION_FIELD)),
+          };
+    expect(await submitOrderPurchaseLookup(previous, old)).toEqual(previous);
+    expect(gateway).not.toHaveBeenCalled();
+
+    const fresh = renderedForm().form;
+    expect(fresh.get(SUBMISSION_FIELD)).not.toBe(old.get(SUBMISSION_FIELD));
+    expect(fresh.get('orderProof')).not.toBe(old.get('orderProof'));
+    gateway.mockResolvedValueOnce(Response.json(completedOrder));
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
+    const url = await submit(fresh);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expectOrderRead(0, buyer);
+    expectPersonalRead(1, buyer);
+    const detail = url.searchParams.get('detail');
+    const schema = z.strictObject({ grantId: z.string() });
+    expect(verifyPayload(buyer, 'reward-purchase', detail, schema)).toEqual({ grantId });
+    expect(verifyPayload(switched, 'reward-purchase', detail, schema)).toBeNull();
+  },
+);
+
 async function rewardUnavailable(form: FormData): Promise<OrderPurchaseState> {
   gateway.mockResolvedValueOnce(Response.json(completedOrder));
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }, { status: 503 }));
