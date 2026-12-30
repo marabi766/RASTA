@@ -113,6 +113,10 @@ async function submit(
             ...((form.has('checkRequeue') ||
               form.has('checkResolution') ||
               (operation === 'requeue' && state.kind === 'UNAVAILABLE')) && { checked: true }),
+            // A mismatched key returns the previous state without a fresh read.
+            ...(state !== previous &&
+              state.kind === 'UNCONFIRMED' &&
+              state.retryAllowed && { retryAllowed: true }),
           },
   );
 }

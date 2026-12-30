@@ -42,13 +42,15 @@ function message(state: ReconciliationState, operation: Operation): string {
     case 'UNAVAILABLE':
       return 'بررسی درخواست ممکن نشد. کمی بعد صف را تازه کنید.';
     case 'UNCONFIRMED':
+      if (state.retryAllowed && operation !== 'requeue')
+        return 'در سابقهٔ فعلی، ثبت این درخواست دیده نشد. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید یا با تأیید خودتان همین درخواست را دوباره بفرستید.';
       if (state.checked && operation !== 'requeue')
         return 'ثبت این درخواست قابل تأیید نبود. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
       if (state.checked)
         return 'ثبت بازگرداندن به صف قابل تأیید نبود. نتیجه همچنان نامشخص است. کمی بعد وضعیت همین پرونده را دوباره بررسی کنید یا صف را تازه کنید.';
       if (operation === 'requeue')
         return 'نتیجهٔ درخواست مشخص نیست. می‌توانید بدون ارسال دوباره، سابقهٔ همین پرونده را بررسی کنید.';
-      return 'نتیجهٔ درخواست مشخص نیست. وضعیت را بررسی کنید. اگر لازم بود، همین درخواست را با همان دلیل دوباره بفرستید.';
+      return 'نتیجهٔ درخواست مشخص نیست. وضعیت همین پرونده را دوباره بررسی کنید.';
     case 'REFUSED':
       return isSessionRefusal(state.reason)
         ? SESSION_REFUSAL_MESSAGES[state.reason]
@@ -210,6 +212,13 @@ export function ReconciliationForm({
     return form;
   }
 
+  const [state, send, busy] = useActionState<ReconciliationState, FormData>(submitAndCheck, {
+    kind: 'IDLE',
+  });
+  const retry = state.kind === 'UNCONFIRMED';
+  const showForm = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
+  const canConfirm = !retry || (operation !== 'requeue' && state.checked && state.retryAllowed);
+
   async function submitOnce(
     previous: ReconciliationState,
     form: FormData,
@@ -218,34 +227,27 @@ export function ReconciliationForm({
       return await submit(previous, form);
     } catch {
       // The browser may also lose the server action's answer after dispatch.
-      return previous.kind === 'UNCONFIRMED'
-        ? { ...previous, checked: form.has('checkRequeue') || form.has('checkResolution') }
-        : { kind: 'UNCONFIRMED', correlationId: '-', submissionId };
+      return {
+        kind: 'UNCONFIRMED',
+        correlationId: previous.kind === 'UNCONFIRMED' ? previous.correlationId : '-',
+        submissionId: previous.kind === 'UNCONFIRMED' ? previous.submissionId : submissionId,
+        checked: form.has('checkRequeue') || form.has('checkResolution'),
+      };
     }
   }
 
-  const [state, send, busy] = useActionState<ReconciliationState, FormData>(
-    async (previous, form) => {
-      if (
-        operation === 'requeue' &&
-        (previous.kind === 'REQUEUE_RECORDED' || previous.kind === 'CONFIRMED')
-      )
-        return previous;
-      const result = await submitOnce(previous, form);
-      // Check once on the transition into uncertainty. Further reads are explicit.
-      if (
-        operation === 'requeue' &&
-        previous.kind !== 'UNCONFIRMED' &&
-        result.kind === 'UNCONFIRMED'
-      )
-        return submitOnce(result, statusForm());
-      return result;
-    },
-    { kind: 'IDLE' },
-  );
-  const retry = state.kind === 'UNCONFIRMED';
-  const showForm = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
-  const canConfirm = !retry || operation !== 'requeue';
+  async function submitAndCheck(
+    previous: ReconciliationState,
+    form: FormData,
+  ): Promise<ReconciliationState> {
+    // A second click queued from an older render is never a new confirmation.
+    if (previous !== state || !showForm) return previous;
+    if (form.has('checkRequeue') || form.has('checkResolution')) return submitOnce(previous, form);
+    if (!canConfirm) return previous;
+    const result = await submitOnce(previous, form);
+    // Read once per lost write. Checking the status can never dispatch a decision.
+    return result.kind === 'UNCONFIRMED' ? submitOnce(result, statusForm()) : result;
+  }
 
   function checkStatus(): void {
     startTransition(() => send(statusForm()));

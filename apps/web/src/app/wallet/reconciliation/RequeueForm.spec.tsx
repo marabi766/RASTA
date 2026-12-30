@@ -1,5 +1,5 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import { ReconciliationForm } from './RequeueForm';
@@ -13,28 +13,26 @@ jest.mock('./actions', () => ({
 
 const followUp = { name: 'پیگیری وضعیت بازپرداخت' };
 
-it.each([
+describe.each([
   ['propose', 'ثبت پیشنهاد بازپرداخت', 'پیشنهاد شما ثبت شده است.'],
   ['reject', 'رد پیشنهاد', 'رد پیشنهاد از سوی شما ثبت شده است.'],
-] as const)(
-  'checks a lost %s response with the original fields and no decision flag',
-  async (operation, label, message) => {
-    const submit = jest.mocked(operation === 'propose' ? submitProposal : submitRejection);
-    const submissionId = 'original-submission';
-    const recordedAt = '2026-02-01T10:01:00.000Z';
-    const reason = 'دلیل خصوصی\nبرای بررسی';
-    const check = { name: 'بررسی وضعیت بدون ارسال دوباره' };
-    const evidenceReference = 'private-evidence';
-    const providerOutcome = 'NOT_REACHED';
-    submit
-      .mockRejectedValueOnce(new Error('timeout'))
-      .mockResolvedValueOnce({
-        kind: 'UNCONFIRMED',
-        correlationId: '-',
-        submissionId,
-        checked: true,
-      })
-      .mockResolvedValueOnce({ kind: 'RESOLUTION_RECORDED', recordedAt });
+] as const)('lost %s response', (operation, label, message) => {
+  const submit = jest.mocked(operation === 'propose' ? submitProposal : submitRejection);
+  const submissionId = 'original-submission';
+  const recordedAt = '2026-02-01T10:01:00.000Z';
+  const reason = 'دلیل خصوصی\nبرای بررسی';
+  const check = { name: 'بررسی وضعیت بدون ارسال دوباره' };
+  const evidenceReference = 'private-evidence';
+  const providerOutcome = 'NOT_REACHED';
+  const lost = { kind: 'UNCONFIRMED', correlationId: '-', submissionId } as const;
+  const recorded = { kind: 'RESOLUTION_RECORDED', recordedAt } as const;
+  const retry = { name: 'ارسال دوبارهٔ همین درخواست' };
+
+  beforeEach(() => {
+    submit.mockReset();
+  });
+
+  function prepareDecision(): HTMLElement {
     const { container } = render(
       <ReconciliationForm
         operation={operation}
@@ -52,9 +50,20 @@ it.each([
     }
     fireEvent.change(screen.getByRole('textbox', { name: /دلیل/ }), { target: { value: reason } });
     fireEvent.click(screen.getByRole('checkbox'));
+    return container;
+  }
+
+  it('checks automatically with the original fields and allows only reads while unresolved', async () => {
+    submit
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ ...lost, checked: true })
+      .mockResolvedValueOnce(recorded);
+    const container = prepareDecision();
     fireEvent.click(screen.getByRole('button', { name: label }));
-    fireEvent.click(await screen.findByRole('button', check));
     await screen.findByText(/نتیجه همچنان نامشخص است/);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', retry)).toBeNull();
     expect(screen.queryByRole('status')).toBeNull();
     for (const field of screen.getAllByRole('textbox'))
       expect(field.hasAttribute('readonly')).toBe(true);
@@ -83,8 +92,57 @@ it.each([
         ...(operation === 'propose' && { providerOutcome, evidenceReference }),
       });
     }
-  },
-);
+  });
+
+  it('shows a committed decision after one automatic read and never repeats the command', async () => {
+    submit.mockResolvedValueOnce(lost).mockResolvedValueOnce(recorded);
+    const container = prepareDecision();
+    fireEvent.click(screen.getByRole('button', { name: label }));
+    const result = await screen.findByRole('status');
+    expect(result.textContent).toContain(message);
+    expect(result.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
+    expect(result.querySelector('time')?.dateTime).toBe(recordedAt);
+    expect(container.innerHTML).not.toContain(evidenceReference);
+    expect(container.innerHTML).not.toContain(reason);
+    expect(screen.queryByRole('form')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1]?.[1].get('checkResolution')).toBe('1');
+    expect(submit.mock.calls[1]?.[1].has('confirm')).toBe(false);
+  });
+
+  it('requires fresh consent after an unchanged case and checks a lost same-key retry only once', async () => {
+    submit
+      .mockResolvedValueOnce(lost)
+      .mockResolvedValueOnce({ ...lost, checked: true, retryAllowed: true })
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce(new Error('private-error'));
+    const container = prepareDecision();
+    const form = screen.getByRole('form');
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    const resend = await screen.findByRole('button', retry);
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.getByRole('checkbox', { checked: false })).toBeTruthy();
+    for (const field of screen.getAllByRole('textbox'))
+      expect(field.hasAttribute('readonly')).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(resend);
+    await screen.findByText(/ثبت این درخواست قابل تأیید نبود/);
+    expect(submit).toHaveBeenCalledTimes(4);
+    expect(Object.fromEntries(submit.mock.calls[2]![1])).toEqual(
+      Object.fromEntries(submit.mock.calls[0]![1]),
+    );
+    expect(submit.mock.calls[3]?.[1].get('checkResolution')).toBe('1');
+    expect(submit.mock.calls[3]?.[1].has('confirm')).toBe(false);
+    expect(container.innerHTML).not.toContain('private-error');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', retry)).toBeNull();
+    expect(screen.getByRole('button', check)).toBeTruthy();
+  });
+});
 
 it('automatically checks a lost requeue response and offers only reads after an inconclusive check', async () => {
   const submissionId = 'original-submission';
