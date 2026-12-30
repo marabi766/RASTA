@@ -319,16 +319,11 @@ describe('isolated new-sale simulation', () => {
     const original = offlineAdapter('offline-a', offers.sampleA);
     const replacement = offlineAdapter('offline-c', offers.sampleA);
     const sampleB = offlineAdapter('offline-b', offers.sampleB);
-    original.quote.mockImplementationOnce(async () => {
-      started.release();
-      await pending.wait;
-      return { window, offer: offers.sampleA };
-    });
-    const adapters = { sampleA: original, sampleB };
-    const { insurance } = setup(undefined, undefined, adapters);
+    const { insurance } = setup(undefined, undefined, { sampleA: original, sampleB });
     const quotes = insurance['quotes'];
-    if (!quotes) throw new Error('Missing fixture quotes');
+    if (!quotes?.newSaleAdapters) throw new Error('Missing fixture quotes');
     // Emulate a mutable registry while the original provider is still pricing.
+    const adapters = { ...quotes.newSaleAdapters };
     jest.replaceProperty(quotes, 'newSaleAdapters', adapters);
     const compare = (service: typeof insurance): Promise<InsuranceQuoteResponse> =>
       runWithContext(actor, () =>
@@ -337,12 +332,19 @@ describe('isolated new-sale simulation', () => {
     const before = await runWithContext(actor, () =>
       insurance.newSaleStatusAccess(command.assetId),
     );
+    const previous = await compare(insurance);
+    original.quote.mockImplementationOnce(async () => {
+      started.release();
+      await pending.wait;
+      return { window, offer: offers.sampleA };
+    });
     const comparing = compare(insurance);
     await started.wait;
     adapters.sampleA = replacement;
     pending.release();
     const review = await comparing;
     expect(review.saleBindings).toEqual(before.saleBindings);
+    expect(review.offers).toEqual({ sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB });
     const reviewed = (quote: InsuranceQuoteResponse, sample: NewSaleSelection['sample']) => {
       const offer = quote.offers[sample];
       if (!quote.saleBindings || offer.status !== 'AVAILABLE') throw new Error('Missing fixture');
@@ -358,10 +360,10 @@ describe('isolated new-sale simulation', () => {
         },
       };
     };
-    const current = setup(undefined, undefined, adapters);
+    const current = setup(undefined, undefined, { sampleA: replacement, sampleB });
     const claim = jest.spyOn(current.store, 'claim');
     const record = jest.spyOn(current.insurance, 'recordPolicy');
-    await expect(current.issue(reviewed(review, 'sampleA'))).rejects.toMatchObject({
+    await expect(current.issue(reviewed(previous, 'sampleA'))).rejects.toMatchObject({
       status: 422,
       code: 'BUSINESS_RULE_VIOLATION',
     });
@@ -382,6 +384,33 @@ describe('isolated new-sale simulation', () => {
     expect(replacement.simulate).toHaveBeenCalledTimes(1);
     expect(current.simulate).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it('withholds a same-ID swap during the final ownership read until the pinned adapter returns', async () => {
+    const { insurance, adapters, findFirst } = await pairedSale();
+    const quotes = insurance['quotes'];
+    if (!quotes?.newSaleAdapters) throw new Error('Missing fixture quotes');
+    const rechecking = gate();
+    const pending = gate();
+    findFirst.mockResolvedValueOnce(originalAsset).mockImplementationOnce(async () => {
+      rechecking.release();
+      await pending.wait;
+      return originalAsset;
+    });
+    const compare = () => runWithContext(actor, () => insurance.compareQuotes(command.assetId));
+    const comparing = compare();
+    await rechecking.wait;
+    const replacement = offlineAdapter(adapters.sampleA.adapterId, offers.sampleA);
+    const registry = jest.replaceProperty(quotes, 'newSaleAdapters', {
+      ...quotes.newSaleAdapters,
+      sampleA: replacement,
+    });
+    pending.release();
+    const review = await comparing;
+    expect(review.offers).toEqual({ sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB });
+    expect(replacement.quote).not.toHaveBeenCalled();
+    registry.restore();
+    await expect(compare()).resolves.toMatchObject({ offers });
   });
 
   it('coalesces concurrent and subsequent retries without disclosing the request', async () => {
