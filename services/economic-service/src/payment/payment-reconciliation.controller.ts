@@ -39,11 +39,22 @@ import {
   type ProposeResolutionDto,
 } from './dto';
 
-interface ResolutionRequest {
+interface ReconciliationRequest<T> {
   endpoint: string;
   key: string;
   body: unknown;
-  options: ReturnType<typeof reconciliationReceipt<ResolutionView>>;
+  options: ReturnType<typeof reconciliationReceipt<T>>;
+}
+
+interface RequeueCommandReceipt {
+  operation: 'requeue';
+  submissionId: string;
+  paymentIntentId: string;
+  requeueId: string;
+  taskId: string;
+  kind: ReconciliationTaskView['kind'];
+  taskCreatedAt: string;
+  escalatedAt: string | null;
 }
 
 const decisionEndpoints = {
@@ -156,18 +167,75 @@ export class PaymentReconciliationController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(requeueSchema)) dto: RequeueDto,
   ): Promise<ReconciliationTaskView> {
-    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    const { endpoint, key, body, options } = await this.requeueRequest(id, idempotencyKey, dto);
     const receipt = await this.idempotency.run<RequeueReceipt, RequeueReceipt>(
-      'POST /v1/payment-intents/:id/reconciliation/requeue',
+      endpoint,
       key,
-      targeted(id, boundTo(actor, dto)),
+      body,
       200,
       (answer) => this.operator.requeue(id, dto, answer),
-      reconciliationReceipt<RequeueReceipt>(actor, mayReplay, (stored) =>
-        this.operator.requeueEvidence(id, actor, dto, stored),
-      ),
+      options,
     );
     return receipt.task;
+  }
+
+  @Post(':id/reconciliation/requeue/receipt')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
+  @ApiOperation({
+    summary: 'Read the original requeue receipt without executing the command',
+    description:
+      'Requires the original Idempotency-Key, resolver and identical requeue body. ' +
+      'Confirms only that submission, regardless of later task activity or refund outcome.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Verified operation, submissionId, paymentIntentId, requeueId, taskId, kind, taskCreatedAt and escalatedAt only',
+  })
+  @ApiResponse({ status: 403, description: 'Current resolver access required' })
+  @ApiResponse({
+    status: 404,
+    description: 'No completed, verifiable receipt in this organization',
+  })
+  @ApiResponse({ status: 409, description: 'The key belongs to a different request or actor' })
+  async requeueReceipt(
+    @Param('id') id: string,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body(canonicalBodyPipe(requeueSchema)) dto: RequeueDto,
+  ): Promise<RequeueCommandReceipt> {
+    const { endpoint, key, body, options } = await this.requeueRequest(id, idempotencyKey, dto);
+    const { requeueId, task } = await this.idempotency.readBoundReceipt<
+      RequeueReceipt,
+      RequeueReceipt
+    >(endpoint, key, body, options);
+    return {
+      operation: 'requeue',
+      submissionId: key,
+      paymentIntentId: id,
+      requeueId,
+      taskId: task.id,
+      kind: task.kind,
+      taskCreatedAt: task.createdAt,
+      escalatedAt: task.escalatedAt,
+    };
+  }
+
+  private async requeueRequest(
+    id: string,
+    idempotencyKey: string | undefined,
+    dto: RequeueDto,
+  ): Promise<ReconciliationRequest<RequeueReceipt>> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    return {
+      endpoint: 'POST /v1/payment-intents/:id/reconciliation/requeue',
+      key,
+      body: targeted(id, boundTo(actor, dto)),
+      options: reconciliationReceipt<RequeueReceipt>(actor, mayReplay, (stored) =>
+        this.operator.requeueEvidence(id, actor, dto, stored),
+      ),
+    };
   }
 
   @Post(':id/reconciliation/resolutions')
@@ -238,7 +306,7 @@ export class PaymentReconciliationController {
     id: string,
     idempotencyKey: string | undefined,
     dto: ProposeResolutionDto,
-  ): Promise<ResolutionRequest> {
+  ): Promise<ReconciliationRequest<ResolutionView>> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
     return {
       endpoint: 'POST /v1/payment-intents/:id/reconciliation/resolutions',
@@ -401,7 +469,7 @@ export class PaymentReconciliationController {
     resolutionId: string,
     idempotencyKey: string | undefined,
     dto: OperatorDecisionDto,
-  ): Promise<ResolutionRequest> {
+  ): Promise<ReconciliationRequest<ResolutionView>> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
     return {
       endpoint: decisionEndpoints[operation],

@@ -69,8 +69,8 @@ async function attempt(
   } else if (form.get('confirm') !== operation || form.getAll('confirm').length !== 1)
     return { kind: 'INVALID' };
 
-  // Even a queued second confirmation must only read the held case. A missing
-  // record cannot distinguish a lagging read from a command that never arrived.
+  // Even a queued second confirmation can only look up the original receipt
+  // or its history. A missing record is never permission to requeue again.
   if (operation === 'requeue' && retry) {
     const record = await readRequeueRecord(session, ticket, submissionId, reason.data);
     return record ?? { kind: 'UNAVAILABLE' };
@@ -104,6 +104,7 @@ async function submit(
     () => attempt(form, operation, previous.kind === 'UNCONFIRMED'),
     (correlationId, state) =>
       state.kind === 'CONFIRMED' ||
+      state.kind === 'REQUEUE_CONFIRMED' ||
       state.kind === 'REQUEUE_RECORDED' ||
       state.kind === 'RESOLUTION_RECORDED'
         ? state

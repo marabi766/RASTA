@@ -21,8 +21,10 @@ function message(state: ReconciliationState, operation: Operation): string {
       return proposing
         ? 'پیشنهاد شما ثبت شده است. این به معنی تکمیل بازپرداخت نیست. برای دیدن وضعیت کنونی صف را تازه کنید.'
         : 'رد پیشنهاد از سوی شما ثبت شده است. این به معنی تکمیل بازپرداخت نیست.';
+    case 'REQUEUE_CONFIRMED':
+      return 'رسید درخواست اصلی شما برای بازگرداندن به صف تأیید شد. این به معنی تکمیل بازپرداخت نیست.';
     case 'REQUEUE_RECORDED':
-      return 'در سابقهٔ این پرونده، بازگرداندن به صف از سوی شما با همین دلیل ثبت شده است. این به معنی تکمیل بازپرداخت نیست.';
+      return 'در سابقهٔ این پرونده، بازگرداندن به صف از سوی شما با همین دلیل ثبت شده است. رسید درخواست اصلی هنوز تأیید نشده است. این به معنی تکمیل بازپرداخت نیست.';
     case 'CONFIRMED':
       if (proposing)
         return 'پیشنهاد ثبت شد و در انتظار تأیید بررسی‌کنندهٔ دیگری است. ثبت پیشنهاد موجودی و مسدودی را تغییر نمی‌دهد. صف را تازه کنید.';
@@ -49,7 +51,7 @@ function message(state: ReconciliationState, operation: Operation): string {
       if (state.checked)
         return 'ثبت بازگرداندن به صف قابل تأیید نبود. نتیجه همچنان نامشخص است. کمی بعد وضعیت همین پرونده را دوباره بررسی کنید یا صف را تازه کنید.';
       if (operation === 'requeue')
-        return 'نتیجهٔ درخواست مشخص نیست. می‌توانید بدون ارسال دوباره، سابقهٔ همین پرونده را بررسی کنید.';
+        return 'نتیجهٔ درخواست مشخص نیست. می‌توانید بدون ارسال دوباره، رسید درخواست و سابقهٔ همین پرونده را بررسی کنید.';
       return 'نتیجهٔ درخواست مشخص نیست. وضعیت همین پرونده را دوباره بررسی کنید.';
     case 'REFUSED':
       return isSessionRefusal(state.reason)
@@ -261,6 +263,7 @@ export function ReconciliationForm({
         <p
           role={
             state.kind === 'CONFIRMED' ||
+            state.kind === 'REQUEUE_CONFIRMED' ||
             state.kind === 'REQUEUE_RECORDED' ||
             state.kind === 'RESOLUTION_RECORDED'
               ? 'status'
@@ -283,7 +286,9 @@ export function ReconciliationForm({
         </Button>
       )}
       {operation === 'requeue' &&
-        (state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED') &&
+        (state.kind === 'CONFIRMED' ||
+          state.kind === 'REQUEUE_CONFIRMED' ||
+          state.kind === 'REQUEUE_RECORDED') &&
         state.statusTicket && (
           <RequeueFollowUp csrfToken={csrfToken} statusTicket={state.statusTicket} />
         )}
