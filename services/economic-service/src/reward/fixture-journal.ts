@@ -66,11 +66,17 @@ export type PostedIssuanceConfirmation =
 export type PostedPurchaseConfirmation =
   { status: 'REPLAY'; addedPoints: 0; frozenPoints: number } | PurchaseRefusal;
 
+export type PostedPurchaseReversalConfirmation =
+  | { status: 'REPLAY'; compensatedGrants: 0; receiptRef: string; compensationPoints: string }
+  | PurchaseRefusal;
+
+type PostedPurchase = NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>;
+
 /** Recheck the entire settlement, including the independent route, before
- * trusting a settled reversal state. Applied cases belong to reconciliation. */
+ * checking the reversal state against the persisted posting. */
 async function checkPurchaseOwner(
   owner: PostedPurchaseOwner,
-  { purchase, claim }: NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>,
+  { purchase, claim, offsets }: PostedPurchase,
 ): Promise<PurchaseRefusal | null> {
   const unconfirmed: PurchaseRefusal = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
   const { organizationId, settlementId } = purchase;
@@ -84,6 +90,16 @@ async function checkPurchaseOwner(
       return unconfirmed;
     assertWorkerActive();
     const reversal = owner.readReversal({ ...purchase });
+    // The local SETTLED projection can lag an offset. Only reconciliation
+    // against the applied case and grant snapshot can confirm that offset.
+    if (offsets.length && reversal?.status === 'REVERSED') {
+      const reversed = { ...purchase, status: 'REVERSED', fullyReversed: true };
+      return isDeepStrictEqual(reversal, { ...reversed, cases: ['APPLIED'] }) ||
+        isDeepStrictEqual(reversal, { ...reversed, cases: ['APPLIED', 'REJECTED'] }) ||
+        isDeepStrictEqual(reversal, { ...reversed, cases: ['REJECTED', 'APPLIED'] })
+        ? null
+        : unconfirmed;
+    }
     const settled = { ...purchase, status: 'SETTLED', fullyReversed: false };
     if (
       !isDeepStrictEqual(reversal, { ...settled, cases: [] }) &&
@@ -397,12 +413,65 @@ export class RewardFixtureJournal {
     );
   }
 
-  /** Confirm only a complete, uncompensated posting. A missing grant must
-   * never turn a lost acknowledgment into a new reservation or a partial replay. */
+  /** Confirm only a complete, uncompensated posting. */
   async confirmPostedPurchase(
     input: unknown,
     owner: PostedPurchaseOwner,
   ): Promise<PostedPurchaseConfirmation | null> {
+    return this.#confirmPostedPurchase<PostedPurchaseConfirmation>(
+      input,
+      owner,
+      async (_store, posting, frozenPoints) => {
+        if (posting.offsets.length) return null;
+        const refusal = await checkPurchaseOwner(owner, posting);
+        return refusal ?? { status: 'REPLAY', addedPoints: 0, frozenPoints };
+      },
+    );
+  }
+
+  async confirmPostedPurchaseReversal(
+    input: unknown,
+    owner: PostedPurchaseOwner,
+  ): Promise<PostedPurchaseReversalConfirmation | null> {
+    return this.#confirmPostedPurchase<PostedPurchaseReversalConfirmation>(
+      input,
+      owner,
+      async (store, posting) => {
+        const { purchase, compensationRef, offsets, grants } = posting;
+        // Restore validates each offset against its grant. Never let reconciliation
+        // fill a missing offset or mint a receipt for a legacy checkpoint.
+        if (!compensationRef || offsets.length !== grants.length) return null;
+        const refusal = await checkPurchaseOwner(owner, posting);
+        if (refusal) return refusal;
+        assertWorkerActive();
+        const reversal = store.reversal(purchase);
+        if (!reversal) return null;
+        let reason: PurchaseRefusal['reason'] = 'SOURCE_UNCONFIRMED';
+        const result = await reversal.reconcile(purchase, (failure) => {
+          reason = failure;
+        });
+        if (result?.status !== 'ALREADY_COMPENSATED') return { status: 'REFUSED', reason };
+        return {
+          status: 'REPLAY',
+          compensatedGrants: 0,
+          receiptRef: compensationRef,
+          compensationPoints: offsets.reduce((sum, row) => sum + BigInt(row.points), 0n).toString(),
+        };
+      },
+    );
+  }
+
+  /** Check one detached posting and only answer if the tenant's complete
+   * journal is still idle and unchanged after all owner reads. */
+  async #confirmPostedPurchase<T>(
+    input: unknown,
+    owner: PostedPurchaseOwner,
+    confirm: (
+      store: PurchasePostingFixtureStore,
+      posting: PostedPurchase,
+      frozenPoints: number,
+    ) => Promise<T | null>,
+  ): Promise<T | null> {
     try {
       const scope = postedPurchaseScope.safeParse(input).data;
       if (process.env.NODE_ENV !== 'test' || !scope) return null;
@@ -422,21 +491,21 @@ export class RewardFixtureJournal {
       );
       if (!store?.restoreRefunds(organizationId, histories.refunds)) return null;
       const posting = store.checkpoint(scope);
-      if (!posting || posting.offsets.length || posting.grants.length !== posting.details.length)
-        return null;
+      if (!posting || posting.grants.length !== posting.details.length) return null;
       const { grossAmountMinor, commissionAmountMinor, netAmountMinor } = posting.claim;
       if (BigInt(grossAmountMinor) !== BigInt(commissionAmountMinor) + BigInt(netAmountMinor))
         return null;
       const frozenPoints = posting.grants.reduce((total, grant) => total + grant.points, 0);
       if (!Number.isSafeInteger(frozenPoints) || frozenPoints <= 0) return null;
 
-      const refusal = await checkPurchaseOwner(owner, posting);
+      const result = await confirm(store, posting, frozenPoints);
       if (
+        !result ||
         !this.#purchaseScopeUnchanged(organizationId, provinceId, histories.insurance) ||
         !this.#confirmReplay(organizationId, histories.matches)
       )
         return null;
-      return refusal ?? { status: 'REPLAY', addedPoints: 0, frozenPoints };
+      return result;
     } catch {
       return null;
     }

@@ -19,7 +19,10 @@ import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { SourceFacts } from '../provenance/source-facts.client';
 import { RewardFixtureJournal } from '../reward/fixture-journal';
-import { recoverPostedPurchaseAward } from '../reward/fixture-recovery';
+import {
+  recoverPostedPurchaseAward,
+  recoverPostedPurchaseReversal,
+} from '../reward/fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from '../reward/fixture-store';
 import { RewardService } from '../reward/reward.service';
 import type { WalletService } from '../wallet/wallet.service';
@@ -126,6 +129,11 @@ function fixture(directory: string, facts = missedAwards()) {
     raceInsurancePosting,
     interrupt,
   };
+}
+
+function expectNoExternalWrites(f: ReturnType<typeof fixture>): void {
+  expect(f.facts.db.$executeRaw).not.toHaveBeenCalled();
+  expect(f.broker).not.toHaveBeenCalled();
 }
 
 // Supply the owner query's evidence independently of the journal's compensation.
@@ -338,6 +346,229 @@ describe('reward trigger local purchase delivery', () => {
       expect(runWithContext(owner, () => after.myStatement(orderId))).toStrictEqual(offset);
     }));
 
+  async function lostRefund() {
+    const frozen: NonNullable<Parameters<typeof missedAwards>[2]> = {
+      details: [
+        detail,
+        { ...detail, ruleId: 'RWR_00000000000000000000000002', points: points + 1 },
+      ],
+      grants: [],
+    };
+    const f = fixture(directory, missedAwards(new Set(), rows, frozen));
+    await f.restart().consumer.handlePurchase(completed);
+    const clearance = f.facts.purchaseFixture.readReversal(purchase);
+    const opening = f.restored().checkpoint(purchase);
+    if (opening?.grants.length !== 2) throw new Error('Missing posted grants');
+    frozen.grants = opening.grants;
+    await f.interrupt(refund, true);
+    const saved = f.restored().checkpoint(purchase);
+    if (!saved?.compensationRef) throw new Error('Missing compensation');
+    const worker = f.restart();
+    const save = jest.spyOn(worker.store, 'savePurchase');
+    const before = worker.store.readIdlePostings?.(organizationId);
+    f.facts.query.mockClear();
+    f.resolveSettlement.mockClear();
+    f.readFixture.mockClear().mockRejectedValue(new Error('Retired rules'));
+    const recover = (input: unknown = purchase) =>
+      recoverPostedPurchaseReversal(worker.journal, f.postedOwner, input);
+    const unchanged = () => {
+      expect(save).not.toHaveBeenCalled();
+      expect(f.readFixture).not.toHaveBeenCalled();
+      expectNoExternalWrites(f);
+      expect(f.restart().store.readIdlePostings?.(organizationId)).toStrictEqual(before);
+    };
+    return { f, saved, worker, before, clearance, recover, unchanged };
+  }
+
+  it('replays the original full compensation after a lost refund acknowledgement across restarts', () =>
+    runWithContext(system, async () => {
+      const { f, saved, recover, clearance, unchanged } = await lostRefund();
+      expect(saved.offsets).toStrictEqual(
+        saved.grants.map(({ id, points }) => ({ grantId: id, points: String(-points) })),
+      );
+      const receipt = {
+        status: 'REPLAY',
+        compensatedGrants: 0,
+        receiptRef: saved.compensationRef,
+        compensationPoints: String(-(points * 2 + 1)),
+      };
+      await expect(recover()).resolves.toStrictEqual(receipt);
+      // The provincial adapter may still see the pre-refund settlement.
+      expect(clearance?.status).toBe('SETTLED');
+      f.postedOwner.readReversal.mockReturnValueOnce(clearance);
+      await expect(
+        recoverPostedPurchaseReversal(f.restart().journal, f.postedOwner, purchase),
+      ).resolves.toStrictEqual(receipt);
+      const grantScope = expect.objectContaining({
+        values: expect.arrayContaining([organizationId, orderId, settlementId]),
+      });
+      const caseScope = expect.objectContaining({
+        values: expect.arrayContaining([organizationId, reversalId]),
+      });
+      const proof = [grantScope, caseScope, grantScope];
+      expect(f.facts.query.mock.calls.map(([, selection]) => selection)).toEqual([
+        ...proof,
+        ...proof,
+      ]);
+      expect(f.resolveSettlement.mock.calls).toEqual([
+        [organizationId, settlementId],
+        [organizationId, settlementId],
+      ]);
+      expect(f.postedOwner.readReversal.mock.calls).toEqual([[purchase], [purchase]]);
+      await expect(f.restart().consumer.handlePurchase(refund)).resolves.toBe('SKIPPED');
+      await expect(f.restart().consumer.handlePurchase(completed)).resolves.toBe('SKIPPED');
+      unchanged();
+      const restored = f.restored();
+      expect(restored.checkpoint(purchase)).toStrictEqual(saved);
+      expect(runWithContext(owner, () => restored.myCompensationReceipt(orderId))).toMatchObject({
+        receiptRef: receipt.receiptRef,
+        compensationPoints: receipt.compensationPoints,
+        netPoints: '0',
+      });
+    }));
+
+  it('cannot post a missing refund or repair incomplete, mismatched or unreceipted offsets', () =>
+    runWithContext(system, async () => {
+      const { f, worker, before, saved, recover, unchanged } = await lostRefund();
+      if (!before?.purchases) throw new Error('Missing purchase journal');
+      const record = JSON.parse(before.purchases.slice(before.purchases.indexOf('\n') + 1)) as {
+        checkpoint: { postings: (typeof saved)[] };
+      };
+      const [first, second] = saved.offsets;
+      const read = jest.spyOn(worker.store, 'readIdlePostings');
+      for (const changed of [
+        { offsets: [], compensationRef: undefined },
+        { offsets: [first] },
+        { offsets: [first, first] },
+        { offsets: [first, { ...second, points: first.points }] },
+        {
+          offsets: [
+            { ...first, points: second.points },
+            { ...second, points: first.points },
+          ],
+        },
+        { compensationRef: undefined },
+        { compensationRef: '0'.repeat(64) },
+      ]) {
+        record.checkpoint.postings[0] = { ...saved, ...changed };
+        const body = JSON.stringify(record);
+        const purchases = createHash('sha256').update(body).digest('hex') + '\n' + body;
+        read.mockReturnValue({ ...before, purchases });
+        await expect(recover()).resolves.toBeNull();
+      }
+      expect(f.resolveSettlement).not.toHaveBeenCalled();
+      expect(f.facts.query).not.toHaveBeenCalled();
+      unchanged();
+    }));
+
+  it('refuses foreign, partial or conflicting settlement and grant evidence without another offset', () =>
+    runWithContext(system, async () => {
+      const { f, saved, recover, clearance, unchanged } = await lostRefund();
+      await expect(runWithContext(owner, () => recover())).resolves.toBeNull();
+      await expect(
+        runWithContext({ ...system, organizationId: otherTenant }, () => recover()),
+      ).resolves.toBeNull();
+      await expect(recover({ ...purchase, userId: otherUser })).resolves.toBeNull();
+      await expect(recover({ ...purchase, reversalId })).resolves.toBeNull();
+      expect(f.resolveSettlement).not.toHaveBeenCalled();
+      const source = await f.facts.purchaseFixture.resolveSettlement(organizationId, settlementId);
+      if (!source) throw new Error('Missing settlement');
+      const refused = { status: 'REFUSED', ...unconfirmed };
+      const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+      for (const changed of [
+        null,
+        { ...source, organizationId: otherTenant },
+        { ...source, userId: otherUser },
+        { ...source, claim: { ...source.claim, commissionAmountMinor: '2', netAmountMinor: '98' } },
+        { ...source, claim: { ...source.claim, grossAmountMinor: '101', netAmountMinor: '100' } },
+      ]) {
+        f.resolveSettlement.mockResolvedValueOnce(changed);
+        await expect(recover()).resolves.toStrictEqual(refused);
+      }
+      f.resolveSettlement.mockRejectedValueOnce(new Error(privateValue));
+      await expect(recover()).resolves.toStrictEqual(unavailable);
+      expect(f.postedOwner.readReversal).not.toHaveBeenCalled();
+      const reversed = {
+        ...purchase,
+        status: 'REVERSED',
+        fullyReversed: true,
+        cases: ['APPLIED'],
+      } as const;
+      for (const changed of [
+        null,
+        { ...reversed, userId: otherUser },
+        { ...reversed, cases: ['APPLIED', 'OPEN'] },
+        { ...reversed, status: 'PARTIALLY_REVERSED', fullyReversed: false },
+        { ...reversed, status: 'SETTLED', fullyReversed: false },
+      ] as const) {
+        f.postedOwner.readReversal.mockReturnValueOnce(changed);
+        await expect(recover()).resolves.toStrictEqual(refused);
+      }
+      f.postedOwner.readReversal.mockImplementationOnce(() => {
+        throw new Error(privateValue);
+      });
+      await expect(recover()).resolves.toStrictEqual(unavailable);
+      expect(f.facts.query).not.toHaveBeenCalled();
+      const { query } = f.facts;
+      f.postedOwner.readReversal.mockReturnValueOnce(clearance);
+      query.mockResolvedValueOnce([]);
+      await expect(recover()).resolves.toStrictEqual(refused);
+      const applied = [{ reversalId, grossMinor: 100n }];
+      const target = { orderId, settlementId, reversalId, status: 'APPLIED' };
+      query
+        .mockResolvedValueOnce(applied)
+        .mockResolvedValueOnce([{ ...target, settlementId: rows[1].purchase.settlementId }]);
+      await expect(recover()).resolves.toStrictEqual(refused);
+      const grants = saved.grants.map((grant) => ({ ...grant, userId: purchase.userId }));
+      const rules = grants.map(({ ruleId, points }) => ({ ruleId, reservedPoints: points }));
+      const snapshot = {
+        status: 'REVERSED',
+        fullyReversed: true,
+        cases: ['APPLIED'],
+        grants,
+        evaluation: { userId: purchase.userId, rules },
+      };
+      for (const changed of [
+        { status: 'PARTIALLY_REVERSED', fullyReversed: false },
+        { cases: ['APPLIED', 'OPEN'] },
+        { grants: [grants[0], { ...grants[1], userId: otherUser }] },
+        { grants: [grants[0], { ...grants[1], points: grants[1].points + 1 }] },
+      ]) {
+        query
+          .mockResolvedValueOnce(applied)
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([{ ...snapshot, ...changed }]);
+        await expect(recover()).resolves.toStrictEqual(refused);
+      }
+      f.postedOwner.readReversal.mockReturnValueOnce(clearance);
+      query.mockRejectedValueOnce(new Error(privateValue));
+      await expect(recover()).resolves.toStrictEqual(unavailable);
+      query
+        .mockResolvedValueOnce(applied)
+        .mockResolvedValueOnce([target])
+        .mockRejectedValueOnce(new Error(privateValue));
+      await expect(recover()).resolves.toStrictEqual(unavailable);
+      await expect(recover()).resolves.toMatchObject({
+        status: 'REPLAY',
+        receiptRef: saved.compensationRef,
+      });
+      unchanged();
+    }));
+
+  it('discards a delayed reversal confirmation when the journal changes mid-read', () =>
+    runWithContext(system, async () => {
+      const { f, recover, saved } = await lostRefund();
+      f.resolveSettlement.mockImplementationOnce(async (...args) => {
+        const source = await f.facts.purchaseFixture.resolveSettlement(...args);
+        await fixture(directory).restart().consumer.handlePurchase(sibling);
+        return source;
+      });
+      await expect(recover()).resolves.toBeNull();
+      const restored = f.restored();
+      expect(restored.checkpoint(rows[1].purchase)).not.toBeNull();
+      expect(restored.checkpoint(purchase)).toStrictEqual(saved);
+    }));
+
   it('recovers the same owner receipt by reversal ID after refund and duplicate delivery', () =>
     runWithContext(system, async () => {
       const f = fixture(directory);
@@ -478,8 +709,7 @@ describe('reward trigger local purchase delivery', () => {
         expect(values).toContain(organizationId);
         expect(values).not.toContain(rows[1].purchase.orderId);
       }
-      expect(f.facts.db.$executeRaw).not.toHaveBeenCalled();
-      expect(f.broker).not.toHaveBeenCalled();
+      expectNoExternalWrites(f);
     }));
 
   it('rejects foreign tenants, untrusted callers and malformed records before any lookup', async () => {
@@ -1084,6 +1314,9 @@ describe('reward trigger local purchase delivery', () => {
       expect(store.readPurchases(organizationId)).toBe(observed);
       expect(runWithContext(owner, () => pending.myStatement(orderId))).toEqual(credited);
       expect(runWithContext(owner, () => pending.myCompensationReceipt(orderId))).toBeNull();
+      const recover = () =>
+        recoverPostedPurchaseReversal(f.restart().journal, f.postedOwner, purchase);
+      await expect(recover()).resolves.toBeNull();
       partial.clear();
       await expect(f.restart().consumer.handlePurchase(refund)).resolves.toBeUndefined();
       const saved = f.restored();
@@ -1091,6 +1324,12 @@ describe('reward trigger local purchase delivery', () => {
         pending.checkpoint(purchase)?.partialRefunds,
       );
       expect(runWithContext(owner, () => saved.myStatement(orderId))).toEqual(offset);
+      await expect(recover()).resolves.toStrictEqual({
+        status: 'REPLAY',
+        compensatedGrants: 0,
+        receiptRef: saved.checkpoint(purchase)?.compensationRef,
+        compensationPoints: offset.compensationPoints,
+      });
     }));
 
   it.each(['refund', 'completion'])(
