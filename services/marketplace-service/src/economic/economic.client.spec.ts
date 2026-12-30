@@ -422,7 +422,16 @@ describe('one deadline covers the response body too (#502 r1 F1)', () => {
     // The failed attempt was the only request: the client does not retry by itself.
     expect(sent).toHaveLength(1);
 
-    await expect(client.refund(refundInput)).resolves.toMatchObject({ id: 'TXN_1' });
+    // Keep the stalled first attempt on real time. A successful explicit
+    // retry has no network delay, regardless of CI scheduling between ticks.
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'],
+    });
+    try {
+      await expect(client.refund(refundInput)).resolves.toMatchObject({ id: 'TXN_1' });
+    } finally {
+      jest.useRealTimers();
+    }
     expect(sent).toHaveLength(2);
     expect(sent[0]!.key).toBeDefined();
     expect(sent[1]!.key).toBe(sent[0]!.key);
