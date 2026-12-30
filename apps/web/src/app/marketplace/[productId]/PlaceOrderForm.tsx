@@ -1,5 +1,7 @@
 'use client';
 
+import { ContextField } from '@/app/ContextField';
+
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import {
   createContext,
@@ -168,6 +170,7 @@ export function OfferSelection({
 }
 
 type OfferComparisonFormProps = {
+  context: string;
   action: string;
   label: string;
   children: ReactNode;
@@ -197,6 +200,7 @@ export function OfferComparisonForm(props: OfferComparisonFormProps): React.JSX.
         saveSortedChoice({ page, terms: reviewedOffer(page, choice.offer) });
       }}
     >
+      <ContextField context={props.context} />
       {props.children}
     </form>
   );

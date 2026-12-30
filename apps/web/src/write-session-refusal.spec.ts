@@ -20,7 +20,13 @@ import { join } from 'node:path';
 
 import { SESSION_COOKIE } from '@/server/session';
 
-import { DIRECT_REFUSALS, directFormArgs, REQUEUE_STATUS } from './test/direct-form-actions';
+import {
+  DIRECT_REFUSALS,
+  directFormArgs,
+  expectedSessionRefusal,
+  ORDER_REWARD_READ,
+  REQUEUE_STATUS,
+} from './test/direct-form-actions';
 import {
   actionKey,
   actionLabel,
@@ -209,6 +215,7 @@ const REDIRECT_CASES = EXPORTS.filter(
 /** Only stateful actions receive a previous state between their ids and the form. */
 function actionArgs(key: string, action: Action): unknown[] {
   const form = new FormData();
+  if (key === ORDER_REWARD_READ) return [{ kind: 'READY' }, form];
   const direct = directFormArgs(key, form);
   if (direct) return direct;
   if (action.length === 1) return [form];
@@ -547,10 +554,17 @@ it.each(['statement', 'breakdown'] as const)(
 describe.each(CASES)('$label', ({ key, action }) => {
   it('a request middleware marked "refresh unavailable": SESSION_UNAVAILABLE, not ended', async () => {
     forwarded.set(SESSION_STATE_HEADER, REFRESH_UNAVAILABLE);
-    expect(await call(key, action)).toEqual({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' });
+    expect(await call(key, action)).toEqual(expectedSessionRefusal(key, 'SESSION_UNAVAILABLE'));
   });
 
   it('any other request with no session: NO_SESSION', async () => {
-    expect(await call(key, action)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    // A receipt lookup redirects only on an ended session; an outage remains retryable.
+    if (key === ORDER_REWARD_READ) {
+      await expect(call(key, action)).rejects.toEqual(
+        new Error('NEXT_REDIRECT:/login?returnTo=/rewards'),
+      );
+      return;
+    }
+    expect(await call(key, action)).toEqual(expectedSessionRefusal(key, 'NO_SESSION'));
   });
 });

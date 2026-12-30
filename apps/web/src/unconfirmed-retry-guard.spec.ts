@@ -86,6 +86,7 @@ import { join } from 'node:path';
 
 import {
   DIRECT_REFUSALS,
+  expectedSessionRefusal,
   directFormArgs,
   INSURANCE_ACTIONS,
   REQUEUE_STATUS,
@@ -441,7 +442,7 @@ const DIRECT = new Map<string, unknown>([
   ],
   ...Array.from(
     DIRECT_REFUSALS.keys(),
-    (key) => [key, { kind: 'REFUSED', reason: 'NO_SESSION' }] as const,
+    (key) => [key, expectedSessionRefusal(key, 'NO_SESSION')] as const,
   ),
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
@@ -566,6 +567,7 @@ it.each(DIRECT_CASES)(
 it.each([
   ['submitReceiptPolicies', 'fetchReceiptPolicies'],
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
+  ['submitReviewedRenewalRecovery', 'recoverReviewedInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
   ['refreshInsuranceComparison', 'freshInsuranceComparison'],
 ] as const)(
@@ -585,6 +587,9 @@ it.each([
       recoverInsuranceRenewal: jest
         .spyOn(records, 'recoverInsuranceRenewal')
         .mockResolvedValue(undefined),
+      recoverReviewedInsuranceRenewal: jest
+        .spyOn(records, 'recoverReviewedInsuranceRenewal')
+        .mockResolvedValue({ kind: 'UNAVAILABLE' }),
       recoverInsuranceNewSale: jest
         .spyOn(records, 'recoverInsuranceNewSale')
         .mockResolvedValue(undefined),
@@ -753,7 +758,10 @@ const SHARED = CASES.filter(
     !PURCHASE_LOOKUPS.includes(entry) &&
     !DIRECT.has(entry.key),
 );
-const OWN_PREVIOUS = CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] === 'PREVIOUS_STATE');
+// The inventory module also exports a direct, signed form with no previous state.
+const OWN_PREVIOUS = CASES.filter(
+  ({ module, key }) => OWN_MECHANISM[module]?.[0] === 'PREVIOUS_STATE' && !DIRECT.has(key),
+);
 
 it('covers every export and holds unclassified actions to the shared rule', () => {
   expect(ACKNOWLEDGEMENTS).toHaveLength(1);

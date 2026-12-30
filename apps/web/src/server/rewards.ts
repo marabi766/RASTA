@@ -5337,15 +5337,13 @@ export async function fetchMyParticipation(
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
   const expanded = requestedLimit === EXPANDED_PARTICIPATION_LIMIT;
-  const path = '/v1/rewards/me/participation';
+  const path = expanded
+    ? `/v1/rewards/me/participation?limit=${EXPANDED_PARTICIPATION_LIMIT}`
+    : '/v1/rewards/me/participation';
   const schema = z
     .object({ ...owner, spendable: z.literal(false) })
     .and(z.discriminatedUnion('status', [noRule, expanded ? expandedScored : scored]));
-  const result = await readFromGateway(
-    session,
-    expanded ? `${path}?limit=${EXPANDED_PARTICIPATION_LIMIT}` : path,
-    schema,
-  );
+  const result = await readFromGateway(session, path, schema);
   if (result.kind !== 'OK') return result;
   if (result.data.status === 'NO_RULE') return { kind: 'OK', data: { status: 'NO_RULE' } };
   const { status, score, window, breakdown, recentFacts } = result.data;
