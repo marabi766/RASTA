@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { FLASH_PARAM } from '@/lib/form-fields';
+import { OFFER_SUPPLIER_CAPABILITY } from '@/lib/offer-supplier-standing';
 import { contextHref } from '@/lib/page-context';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
 import { readFlash } from '@/server/flash';
@@ -20,7 +21,7 @@ import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
 import { supplierOffersReturn } from '@/app/marketplace/offers/offer-navigation';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
-import { supplierDirectoryHref } from '../supplier-directory';
+import { supplierDirectoryHref, supplierDirectoryParams } from '../supplier-directory';
 import { verifiedBuyerOrderHref } from '../supplier-order-link';
 import {
   reviewedOfferTarget,
@@ -83,6 +84,15 @@ function pendingOrderOrigin(query: PageParams): { fromOrder: string } | undefine
   return origin;
 }
 
+// Only discard canonical directory filters and pagination when opening the
+// seller's workspace. Signed origins and mixed queries must pass unchanged.
+function isDirectorySelection(query: PageParams): boolean {
+  const selection: PageParams = supplierDirectoryParams(query);
+  return Object.entries(query).every(
+    ([key, value]) => typeof value === 'string' && selection[key] === value,
+  );
+}
+
 export default async function SupplierPage({
   params,
   searchParams,
@@ -138,9 +148,16 @@ export default async function SupplierPage({
   const retryStockOrigin = retryOrganizationId
     ? supplierStockReturn(session, query, { id, organizationId: retryOrganizationId })?.origin
     : undefined;
+  // An unfiltered offers return and a plain directory link share the same
+  // organization tag. Use the current private record to choose the action.
+  const activeOwner = ownerReview && result.data.status === 'ACTIVE';
+  const manageOffers =
+    activeOwner &&
+    result.data.qualifiedFor.includes(OFFER_SUPPLIER_CAPABILITY) &&
+    isDirectorySelection(query);
   const offers =
-    ownerReview || (retryRecord && query.fromOffers !== undefined)
-      ? supplierOffersReturn(session, query, id)
+    activeOwner || ((ownerReview || retryRecord) && query.fromOffers !== undefined)
+      ? supplierOffersReturn(session, manageOffers ? {} : query, id)
       : undefined;
   const comparison =
     (canReturn || retryRecord) &&
@@ -230,7 +247,11 @@ export default async function SupplierPage({
             origin: stock?.origin ?? retryStockOrigin ?? offers?.origin ?? comparison ?? retryOrder,
           }}
           performance={performance}
-          offersHref={ownerReview ? offers?.href : undefined}
+          offersLink={
+            ownerReview && offers
+              ? { href: offers.href, intent: manageOffers ? 'manage' : 'return' }
+              : undefined
+          }
           notice={readFlash(
             session,
             typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
