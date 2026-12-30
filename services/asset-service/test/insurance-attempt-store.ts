@@ -126,7 +126,12 @@ export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
       let count = 0;
       for (const row of Array.isArray(data) ? data : [data]) {
         if (rows.has(index(row))) continue;
-        rows.set(index(row), { responseBody: null, responseStatus: null, ...row });
+        rows.set(index(row), {
+          createdAt: new Date(),
+          responseBody: null,
+          responseStatus: null,
+          ...row,
+        });
         count += 1;
       }
       return { count };

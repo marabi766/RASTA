@@ -1186,6 +1186,87 @@ describe('durable fixture renewal', () => {
     expect(simulate).toHaveBeenCalledTimes(2);
   });
 
+  it('recovers the chosen persisted same-terms renewal across replicas until the set or owner changes', async () => {
+    const { actor, org, command, replicas, attempts, simulate, lookup } = await setup('valid');
+    const { assetId, renewalPolicyId } = command;
+    const { ownershipBinding, window } = await asActor(actor, () =>
+      replicas[0].insurance.renewalReceiptContext(assetId, renewalPolicyId),
+    );
+    const review = {
+      ownershipBinding,
+      selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: fixtureOffers.sampleA },
+    } as const;
+    const issue = (index: number) =>
+      asActor(actor, () =>
+        replicas[index].adapter.issue({
+          assetId,
+          renewalPolicyId,
+          ...review,
+          idempotencyKey: randomUUID(),
+        }),
+      );
+    const recover = (index: number, choice?: string) =>
+      replicas[index].adapter.recover(assetId, renewalPolicyId, {
+        ...review,
+        ...(choice ? { choice } : { includeChoices: true as const }),
+      });
+    const firstReceipt = await issue(0);
+    const secondReceipt = await issue(1);
+    const stored = await asActor(actor, () =>
+      restarted.client.idempotencyKey.findMany({
+        where: { organizationId: actor.organizationId, endpoint: 'insurance:renewal:fixture:v1' },
+        orderBy: [{ createdAt: 'asc' }, { key: 'asc' }],
+        select: { responseBody: true },
+      }),
+    );
+    const receipts = stored.map(({ responseBody }) =>
+      z.strictObject({ status: z.literal('SIMULATED'), reference: z.string() }).parse(responseBody),
+    );
+    expect(receipts).toHaveLength(2);
+    expect(receipts).toEqual(expect.arrayContaining([firstReceipt, secondReceipt]));
+    const listing = await asActor(actor, () => recover(2));
+    if (listing.status !== 'CHOICES') throw new Error('Missing persisted renewal choices');
+    expect(new Set(listing.choices).size).toBe(2);
+    await expect(asActor(actor, () => recover(0))).resolves.toEqual(listing);
+    for (const [index, choice] of listing.choices.entries()) {
+      const expected = { status: 'RECOVERED', reference: receipts[index].reference, ...review };
+      await expect(asActor(actor, () => recover(1, choice))).resolves.toEqual(expected);
+      await expect(asActor(actor, () => recover(2, choice))).resolves.toEqual(expected);
+    }
+    const select = () => recover(2, listing.choices[0]);
+    await expect(asActor({ ...actor, organizationId: org.b }, select)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, select)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, userId: 'USR-OTHER' }, select)).resolves.toEqual(unverified);
+    await issue(0);
+    await expect(asActor(actor, select)).resolves.toEqual(unverified);
+    const fresh = await asActor(actor, () => recover(2));
+    if (fresh.status !== 'CHOICES') throw new Error('Missing refreshed renewal choices');
+    expect(fresh.choices).toHaveLength(3);
+    const before = await attempts();
+    const { repository, assets } = replicas[0];
+    await repository.upsertOrganizationRef({
+      id: org.b,
+      name: 'سازمان آزمون',
+      type: 'DEHYARI',
+      status: 'ACTIVE',
+      sourceEvent: 'itest',
+    });
+    await asActor({ ...actor, roles: ['ORGANIZATION_ADMIN'] }, () =>
+      assets.transfer(assetId, { toOrganizationId: org.b, reason: 'آزمون انتقال' }),
+    );
+    await expect(asActor(actor, () => recover(2, fresh.choices[1]))).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(attempts()).resolves.toEqual(expect.arrayContaining(before));
+    expect(before).toHaveLength(3);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps the active policy and original attempt after incomplete HTTP renewal evidence', async () => {
     const { org, actor, policy, command, replicas, attempts } = await setup();
     expect(policy.status).toBe('ACTIVE');

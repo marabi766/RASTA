@@ -13,6 +13,7 @@ import {
   attemptReferenceSchema,
   recoveryTag,
   simulationSchema,
+  type Receipt,
   type RenewalTags,
   type Simulation,
 } from './new-sale-attempt-store';
@@ -33,7 +34,6 @@ import {
   type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
-  type Recovered,
   type Recovery,
 } from './new-sale-issuance';
 
@@ -51,6 +51,20 @@ const reviewedRenewal = boundRenewalSchema
   .extend({
     attemptReference: attemptReferenceSchema.optional(),
   });
+const maxRenewalChoices = 20;
+const renewalChoiceSchema = z.string().regex(/^rc1_[a-f0-9]{64}$/);
+const renewalChoiceFields = {
+  includeChoices: z.literal(true).optional(),
+  choice: renewalChoiceSchema.optional(),
+};
+const renewalLookup = reviewedRenewal
+  .extend(renewalChoiceFields)
+  .refine(
+    ({ attemptReference, includeChoices, choice }) =>
+      [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
+  );
+type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
+type ReceiptContext = Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>;
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
 type RenewalBindings = Awaited<ReturnType<InsuranceService['assertRenewalStatusAccess']>>;
@@ -111,16 +125,38 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
   async recover(
     assetId: string,
     renewalPolicyId: string,
-    review?: z.infer<typeof reviewedRenewal>,
-  ): Promise<Recovery> {
+    review?: z.infer<typeof renewalLookup>,
+  ): Promise<RenewalRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
-    const target = reviewedRenewal.optional().safeParse(review);
+    const target = renewalLookup.optional().safeParse(review);
     if (!target.success) throw RastaError.validation([], 'Invalid renewal review');
     const context = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
     const { window } = context;
+    const choice = target.data?.choice;
+    const allowChoices = target.data?.includeChoices || choice !== undefined;
+    const recheckRenewal = async (): Promise<void> => {
+      const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
+      if (
+        current.receiptBinding !== context.receiptBinding ||
+        (allowChoices && current.ownershipBinding !== context.ownershipBinding) ||
+        hashRequest(current.window) !== hashRequest(window)
+      )
+        throw RastaError.notFound('Asset', assetId);
+    };
+    const recoverSaved = async (
+      key: string,
+      matched: BoundReview,
+      stillUnique?: () => Promise<boolean>,
+    ): Promise<Recovery> => {
+      const receipt = await this.readSealed(key, userId, context, matched, recheckRenewal);
+      if (!receipt || (stillUnique && !(await stillUnique()))) return { status: 'UNVERIFIED' };
+      await recheckRenewal();
+      const { selection, ownershipBinding } = matched;
+      return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
+    };
     if (target.data?.attemptReference) {
-      return this.recoverSaved(target.data.attemptReference, userId, context, {
+      return recoverSaved(target.data.attemptReference, {
         assetId,
         renewalPolicyId,
         selection: target.data.selection,
@@ -141,47 +177,98 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       return { status: 'UNVERIFIED' };
     const selected = target.data && hashRequest(target.data.selection);
     const match = () =>
-      this.attempts.uniqueRecovery<BoundReview>({
-        kind: 'renewal',
-        tag: (key) => renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
-        acceptsReview: (candidate) =>
-          selected === undefined || hashRequest(candidate.selection) === selected,
-        matches: ({ key, requestHash }, protectedOffer) => {
-          // Legacy claims can only be reconstructed from known fixture terms.
-          // Never substitute a current quote for missing or damaged evidence.
-          if (protectedOffer && !this.insurance.renewalAdapters) return [];
-          const offer = protectedOffer
-            ? restoreOffer('renewal', protectedOffer, ownershipBinding, requestHash)
-            : undefined;
-          if (protectedOffer && !offer) return [];
-          return (['sampleA', 'sampleB'] as const)
-            .filter(
-              (sample) =>
-                savedOnly ||
-                this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
-            )
-            .map((sample): BoundReview => ({
-              assetId,
-              renewalPolicyId,
-              ownershipBinding,
-              selection: {
-                kind: 'REVIEWED',
-                sample,
-                window,
-                offer: offer ?? fixtureOffers[sample],
-              },
-            }))
-            .filter((review) => renewalHash(key, userId, review) === requestHash);
+      this.attempts.recoveryCandidates<BoundReview>(
+        {
+          kind: 'renewal',
+          tag: (key) =>
+            renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
+          acceptsReview: (candidate) =>
+            selected === undefined || hashRequest(candidate.selection) === selected,
+          matches: ({ key, requestHash }, protectedOffer) => {
+            // Legacy claims can only be reconstructed from known fixture terms.
+            // Never substitute a current quote for missing or damaged evidence.
+            if (protectedOffer && !this.insurance.renewalAdapters) return [];
+            const offer = protectedOffer
+              ? restoreOffer('renewal', protectedOffer, ownershipBinding, requestHash)
+              : undefined;
+            if (protectedOffer && !offer) return [];
+            return (['sampleA', 'sampleB'] as const)
+              .filter(
+                (sample) =>
+                  savedOnly ||
+                  this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
+              )
+              .map((sample): BoundReview => ({
+                assetId,
+                renewalPolicyId,
+                ownershipBinding,
+                selection: {
+                  kind: 'REVIEWED',
+                  sample,
+                  window,
+                  offer: offer ?? fixtureOffers[sample],
+                },
+              }))
+              .filter((review) => renewalHash(key, userId, review) === requestHash);
+          },
         },
-      });
-    const candidate = await match();
-    if (!candidate) return { status: 'UNVERIFIED' };
+        allowChoices ? maxRenewalChoices : 1,
+      );
+    const candidates = await match();
+    if (!candidates?.[0]) return { status: 'UNVERIFIED' };
+    const candidate = candidates[0];
     const { key, review: matched } = candidate;
+    if (candidates.length > 1) {
+      // Only offer the complete set of sealed receipts for the reviewed terms.
+      // Never resolve an uncertain dispatch or expose the stored key as a choice.
+      const sealed = [];
+      for (const row of candidates) {
+        const receipt = await this.readSealed(row.key, userId, context, row.review, recheckRenewal);
+        if (!receipt || row.createdAtMs === undefined) return { status: 'UNVERIFIED' };
+        sealed.push({ createdAtMs: row.createdAtMs, reference: receipt.reference });
+      }
+      if (new Set(sealed.map(({ reference }) => reference)).size !== sealed.length)
+        return { status: 'UNVERIFIED' };
+      const snapshot = hashRequest(candidates);
+      const current = await match();
+      if (!current || hashRequest(current) !== snapshot) return { status: 'UNVERIFIED' };
+      await recheckRenewal();
+      const scope = hashRequest({
+        purpose: 'rasta:insurance-renewal-choice:v1',
+        organizationId,
+        userId,
+        assetId,
+        renewalPolicyId,
+        ownershipBinding,
+        receiptBinding: context.receiptBinding,
+        currentBinding: context.ownershipBinding,
+        selected,
+        snapshot,
+      });
+      // The key-ordered scan breaks ties for attempts in the same millisecond.
+      sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
+      const choices = sealed.map(({ reference }) => `rc1_${hashRequest({ scope, reference })}`);
+      if (choice === undefined) return { status: 'CHOICES', choices };
+      const receipt = sealed[choices.indexOf(choice)];
+      if (!receipt) return { status: 'UNVERIFIED' };
+      return {
+        status: 'RECOVERED',
+        reference: receipt.reference,
+        selection: matched.selection,
+        ownershipBinding,
+      };
+    }
+    // A changed set must not silently select the last remaining receipt.
+    if (choice !== undefined) return { status: 'UNVERIFIED' };
     const stillUnique = async (): Promise<boolean> => {
       const current = await match();
-      return current?.key === key && current.requestHash === candidate.requestHash;
+      return (
+        current?.length === 1 &&
+        current[0]?.key === key &&
+        current[0].requestHash === candidate.requestHash
+      );
     };
-    if (savedOnly) return this.recoverSaved(key, userId, context, matched, stillUnique);
+    if (savedOnly) return recoverSaved(key, matched, stillUnique);
     const prepared = await this.prepareReview(key, userId, matched, 'lookup');
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
@@ -196,28 +283,19 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
-  private async recoverSaved(
+  private async readSealed(
     key: string,
     userId: string,
-    context: Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>,
+    context: ReceiptContext,
     review: BoundReview,
-    stillUnique?: () => Promise<boolean>,
-  ): Promise<Recovery> {
+    recheckRenewal: () => Promise<void>,
+  ): Promise<Receipt | null> {
     const { assetId, renewalPolicyId, selection, ownershipBinding } = review;
-    if (hashRequest(selection.window) !== hashRequest(context.window))
-      return { status: 'UNVERIFIED' };
+    if (hashRequest(selection.window) !== hashRequest(context.window)) return null;
     // The reference only locates a row. Verify its exact sealed review without
     // preparing a dispatch, requesting a fresh price or consulting a provider.
     const requestHash = renewalHash(key, userId, review);
-    const recheckRenewal = async (): Promise<void> => {
-      const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
-      if (
-        current.receiptBinding !== context.receiptBinding ||
-        hashRequest(current.window) !== hashRequest(context.window)
-      )
-        throw RastaError.notFound('Asset', assetId);
-    };
-    const receipt = await this.attempts.savedReceipt({
+    return this.attempts.savedReceipt({
       key,
       requestHash,
       ...renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
@@ -227,9 +305,6 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         }),
       recheckRenewal,
     });
-    if (!receipt || (stillUnique && !(await stillUnique()))) return { status: 'UNVERIFIED' };
-    await recheckRenewal();
-    return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
   }
 
   protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
@@ -378,12 +453,18 @@ export const simulationRequestSchema = z.union([
     renewalPolicyId: renewalSchema.shape.renewalPolicyId,
     receipt: z.literal('BOUND_V1'),
   }),
-  z.strictObject({
-    operation: z.literal('RENEWAL_REVIEW_RECOVERY'),
-    renewalPolicyId: renewalSchema.shape.renewalPolicyId,
-    review: reviewedRenewal.extend({ selection: renewalBody.shape.selection }),
-    receipt: z.literal('BOUND_V1'),
-  }),
+  z
+    .strictObject({
+      operation: z.literal('RENEWAL_REVIEW_RECOVERY'),
+      renewalPolicyId: renewalSchema.shape.renewalPolicyId,
+      review: reviewedRenewal.extend({ selection: renewalBody.shape.selection }),
+      ...renewalChoiceFields,
+      receipt: z.literal('BOUND_V1'),
+    })
+    .refine(
+      ({ review, includeChoices, choice }) =>
+        renewalLookup.safeParse({ ...review, includeChoices, choice }).success,
+    ),
   z
     .strictObject({
       operation: z.literal('NEW_SALE_REVIEW_RECOVERY'),
@@ -409,7 +490,10 @@ export const simulationResponseSchema = z.union([
   simulationSchema.options[0].extend({ receiptProof: receiptProofSchema }),
   z.strictObject({
     status: z.literal('CHOICES'),
-    choices: saleChoicesSchema,
+    choices: z.union([
+      saleChoicesSchema,
+      z.array(renewalChoiceSchema).min(2).max(maxRenewalChoices),
+    ]),
     choicesProof: receiptProofSchema,
   }),
   simulationSchema.options[0].extend({
@@ -479,20 +563,25 @@ export class InsuranceSimulations {
       if (
         !token ||
         'selection' in body ||
-        'renewalPolicyId' in body ||
+        body.operation === 'RENEWAL_RECOVERY' ||
+        (body.operation === 'RENEWAL_REVIEW_RECOVERY' && !body.includeChoices) ||
         body.choice ||
         ('review' in body && body.review.attemptReference)
       )
         throw RastaError.forbidden();
       const terms = 'review' in body ? body.review.selection : undefined;
+      const renewal = body.operation === 'RENEWAL_REVIEW_RECOVERY';
+      const sale =
+        body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review.selection : undefined;
       const choicesProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
-            'rasta:insurance-new-sale-choices:v1',
+            renewal ? 'rasta:insurance-renewal-choices:v1' : 'rasta:insurance-new-sale-choices:v1',
             body.operation,
             getOrganizationId(),
             getContext().userId,
             assetId,
+            ...(renewal ? [body.renewalPolicyId, body.review.ownershipBinding] : []),
             idempotencyKey,
             ...(terms
               ? [
@@ -503,8 +592,7 @@ export class InsuranceSimulations {
                   terms.offer.currency,
                   terms.offer.premiumMinor,
                   terms.offer.deductibleMinor,
-                  terms.adapterBinding,
-                  terms.coverageOverlap === true,
+                  ...(sale ? [sale.adapterBinding, sale.coverageOverlap === true] : []),
                 ]
               : []),
             result.choices,
@@ -608,10 +696,10 @@ export class InsuranceSimulations {
     assetId: string,
     idempotencyKey: string,
     body: Extract<SimulationRequest, { renewalPolicyId: string }>,
-  ): Promise<Simulation | Recovered> {
+  ): Promise<Simulation | RenewalRecovery> {
     const { operation, renewalPolicyId } = body;
     const { userId, organizationId, requestId, correlationId } = getContext();
-    let result: Simulation | Recovered | undefined;
+    let result: Simulation | RenewalRecovery | undefined;
     try {
       if (!this.renewals) throw RastaError.upstreamUnavailable('asset');
       if (operation === 'RENEWAL_RECOVERY') {
@@ -620,7 +708,11 @@ export class InsuranceSimulations {
       }
       if (operation === 'RENEWAL_REVIEW_RECOVERY') {
         if (!body.review) throw RastaError.validation([], 'Missing renewal review');
-        result = await this.renewals.recover(assetId, renewalPolicyId, body.review);
+        result = await this.renewals.recover(assetId, renewalPolicyId, {
+          ...body.review,
+          includeChoices: body.includeChoices,
+          choice: body.choice,
+        });
         return result;
       }
       const command = {

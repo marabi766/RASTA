@@ -977,6 +977,88 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
     });
 
+    it('binds explicit renewal choices to the complete sealed set, policy and current owner', async () => {
+      const body = await review();
+      const target = recoverReview(body);
+      const list = { ...target, includeChoices: true };
+      const unknown = { status: 'UNVERIFIED' };
+      const references: string[] = [];
+      for (const seconds of [0, 1]) {
+        jest.setSystemTime(new Date(now.getTime() + seconds * 1000));
+        const reply = await recover().send(body).expect(200);
+        const receipt = simulationResponseSchema.parse(reply.body);
+        if (receipt.status !== 'SIMULATED') throw new Error('Missing receipt');
+        references.push(receipt.reference);
+      }
+      await recover().send(target).expect(200, unknown);
+      const reply = await recover()
+        .send(list)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const listing = simulationResponseSchema.parse(reply.body);
+      if (listing.status !== 'CHOICES') throw new Error('Missing renewal choices');
+      expect(new Set(listing.choices).size).toBe(2);
+      expectNotDisclosed(reply.body, [...references, body.ownershipBinding]);
+      for (const [index, choice] of listing.choices.entries()) {
+        expect(choice).toMatch(/^rc1_[a-f0-9]{64}$/);
+        const result = await recover()
+          .send({ ...target, choice })
+          .expect(200);
+        expect(result.body).toEqual({
+          status: 'RECOVERED',
+          reference: references[index],
+          ...target.review,
+          receiptProof: expect.any(String),
+        });
+      }
+      const select = { ...target, choice: listing.choices[0] };
+      await post().send(select).expect(401);
+      await recover().set('test-role', 'DRIVER').send(select).expect(403);
+      await recover().set('test-org', 'org-b').send(select).expect(404);
+      await recover().set('test-user', 'another').send(select).expect(200, unknown);
+      await recover()
+        .send({ ...select, renewalPolicyId: 'INS_01J0000000000000000000000B' })
+        .expect(404);
+      await recover()
+        .send({ ...target, choice: 'rc1_' + '0'.repeat(64) })
+        .expect(200, unknown);
+      const exact = {
+        ...target.review,
+        attemptReference: hashRequest({ organizationId: 'org-a', key }),
+      };
+      for (const invalid of [
+        { ...select, includeChoices: true },
+        { ...select, review: exact },
+        { ...list, review: exact },
+        { ...select, choice: 'sc1_' + '0'.repeat(64) },
+        { ...select, choice: key },
+        { ...body, choice: select.choice },
+        { ...recovery, includeChoices: true },
+        { ...recovery, choice: select.choice },
+      ])
+        await recover().send(invalid).expect(400);
+      findFirst.mockResolvedValueOnce(returned);
+      await recover().send(select).expect(200, unknown);
+      findFirst.mockResolvedValueOnce(asset).mockResolvedValueOnce(returned);
+      await recover().send(select).expect(404);
+      // Neither a smaller candidate set nor a newly sealed sibling can authorize the old choice.
+      jest.mocked(attempts.count).mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+      await recover().send(select).expect(200, unknown);
+      await recover().send(body).expect(200);
+      await recover().send(select).expect(200, unknown);
+      jest.mocked(attempts.count).mockResolvedValueOnce(2).mockResolvedValueOnce(2);
+      await recover().send(list).expect(200, unknown);
+      expect(simulate).toHaveBeenCalledTimes(3);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(3);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(3);
+      expectNotDisclosed(audit.mock.calls, [
+        ...listing.choices,
+        ...references,
+        body.ownershipBinding,
+      ]);
+    });
+
     it('reads only the selected sealed renewal when an uncertain attempt has identical terms', async () => {
       const body = await loseReceipt();
       const savedKey = randomUUID();
@@ -994,6 +1076,9 @@ describe('POST insurance-simulations', () => {
       const exact = select(savedKey);
       const unknown = { status: 'UNVERIFIED' };
       await recover().send(target).expect(200, unknown);
+      await recover()
+        .send({ ...target, includeChoices: true })
+        .expect(200, unknown);
       jest.mocked(attempts.findMany).mockClear();
       await recover().send(select(key)).expect(200, unknown);
       await recover().send(select(randomUUID())).expect(200, unknown);
@@ -1292,6 +1377,10 @@ describe('POST insurance-simulations', () => {
         jest.mocked(attempts.count).mockResolvedValueOnce(1).mockResolvedValueOnce(1);
         await recover().send(target).expect(200, unknown);
         expect(reads).toHaveBeenCalledTimes(1);
+        // This provider reused one reference for both attempts. It cannot identify either one.
+        await recover()
+          .send({ ...target, includeChoices: true })
+          .expect(200, unknown);
         expect(quotes.sampleA.simulate).toHaveBeenCalledTimes(2);
         expect(quotes.sampleA.lookup).not.toHaveBeenCalled();
         expect(attempts.updateMany).toHaveBeenCalledTimes(2);
