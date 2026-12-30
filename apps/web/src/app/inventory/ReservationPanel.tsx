@@ -6,6 +6,7 @@ import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime } from '@/lib/format';
 import { QUANTITY_FIELD } from '@/lib/inventory-commands';
 import { formatQuantity } from '@/lib/inventory-fields';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Alert, Button, Field, Identifier, controlClassName } from '@/ui';
 
 import { submitStockReservation } from './inventory-actions';
@@ -283,7 +284,11 @@ export function ReservationPanel({
     >
       <legend className="px-1 text-base font-medium">رزرو موجودی انبار</legend>
       {pending ? <p role="status">در حال بررسی درخواست…</p> : null}
-      {result?.kind === 'REFUSED' ? <Alert tone="danger">{result.message}</Alert> : null}
+      {result?.kind === 'REFUSED' ? (
+        <Alert tone="danger">
+          {'reason' in result ? SESSION_REFUSAL_MESSAGES[result.reason] : result.message}
+        </Alert>
+      ) : null}
       {state?.retry ? (
         <Retry state={state} submit={submit} />
       ) : (
