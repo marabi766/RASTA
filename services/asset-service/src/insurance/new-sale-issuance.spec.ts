@@ -102,9 +102,14 @@ function setup(
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.status(input));
+  const recover = (
+    review?: Parameters<typeof adapter.recover>[1],
+    context: Partial<RequestContext> = {},
+  ) => runWithContext({ ...actor, ...context }, () => adapter.recover(command.assetId, review));
   return {
     issue,
     status,
+    recover,
     idempotencyKey,
     simulate,
     lookup,
@@ -181,14 +186,81 @@ async function competingSales(scenario?: FixtureDispatchScenario) {
   };
 }
 
-function offlineAdapter(adapterId: string, offer: typeof offers.sampleA) {
-  const provider = new FixtureNewSaleProvider();
+function offlineAdapter(
+  adapterId: string,
+  offer: typeof offers.sampleA,
+  provider = new FixtureNewSaleProvider(),
+) {
   return {
     adapterId,
     quote: jest.fn(async () => ({ window, offer })),
     simulate: jest.fn(provider.simulate.bind(provider)),
     lookup: jest.fn(provider.lookup.bind(provider)),
   };
+}
+
+async function twoPricedSales() {
+  const acknowledgements = new InMemoryFixtureAcknowledgements();
+  const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+  const dropped = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+  const sampleA = offlineAdapter(
+    'offline-a',
+    offers.sampleA,
+    new FixtureNewSaleProvider(acknowledgements),
+  );
+  const sampleB = offlineAdapter('offline-b', offers.sampleB);
+  const attempts = attemptDelegate();
+  const scope = {
+    organizationId: originalAsset.organizationId,
+    endpoint: 'insurance:new-sale:fixture:v1',
+  };
+  const history = () => attempts.findMany({ where: scope, take: 3 });
+  const restart = () => setup(undefined, undefined, { sampleA, sampleB }, attempts);
+  const { insurance, issue } = restart();
+  const review = async (premiumMinor: string) => {
+    const current = fixtureSaleWindow(new Date());
+    sampleA.quote.mockResolvedValue({
+      window: current,
+      offer: { ...offers.sampleA, premiumMinor },
+    });
+    sampleB.quote.mockResolvedValue({ window: current, offer: offers.sampleB });
+    const quote = await runWithContext(actor, () =>
+      insurance.compareQuotes(command.assetId, undefined, undefined, true, true),
+    );
+    if (
+      !quote.ownershipBinding ||
+      !quote.saleBindings ||
+      quote.offers.sampleA.status !== 'AVAILABLE'
+    ) {
+      throw new Error('Missing reviewed sale');
+    }
+    return {
+      ownershipBinding: quote.ownershipBinding,
+      selection: {
+        ...selection,
+        window: quote.window,
+        offer: quote.offers.sampleA,
+        adapterBinding: quote.saleBindings.sampleA,
+      },
+    };
+  };
+  const lost = await review('12000001');
+  sampleA.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
+  await expect(issue({ ...command, selection: lost.selection })).resolves.toEqual({
+    status: 'UNVERIFIED',
+  });
+  jest.setSystemTime(new Date(lost.selection.window.validFrom));
+  const other = await review('12000002');
+  const sealed = await issue({
+    ...command,
+    selection: other.selection,
+    idempotencyKey: 'next-day',
+  });
+  expect(sealed).toMatchObject({ status: 'SIMULATED' });
+  jest.setSystemTime(new Date(other.selection.window.validFrom));
+  sampleA.quote.mockClear();
+  sampleB.quote.mockClear();
+  return { restart, attempts, history, scope, sampleA, sampleB, accepted, lost, other, sealed };
 }
 
 async function pairedSale() {
@@ -667,6 +739,143 @@ describe('isolated new-sale simulation', () => {
     }
     expect(simulate).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it('recovers only the explicitly reviewed sale across two persisted price windows', async () => {
+    const { restart, history, sampleA, sampleB, accepted, lost, other, sealed } =
+      await twoPricedSales();
+    const { recover, insurance } = restart();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const before = await history();
+    expect(before).toHaveLength(2);
+    expect(lost.selection.window.validFrom).toBe('2028-02-29T00:00:00.000Z');
+    expect(other.selection.window.validFrom).toBe('2028-03-01T00:00:00.000Z');
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const otherReceipt = { ...sealed, status: 'RECOVERED', ...other };
+    await expect(recover(other)).resolves.toEqual(otherReceipt);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    await expect(history()).resolves.toEqual(before);
+
+    const original = accepted.mock.calls[0]![0];
+    const receipt = { status: 'RECOVERED', reference: `SIM-${original.reference}`, ...lost };
+    await expect(Promise.all([recover(lost), recover(lost)])).resolves.toEqual([receipt, receipt]);
+    const restarted = restart();
+    await expect(restarted.recover(lost)).resolves.toEqual(receipt);
+    await expect(restarted.recover(other)).resolves.toEqual(otherReceipt);
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(sampleA.lookup.mock.calls).toEqual([[original.binding]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    await expect(history()).resolves.toHaveLength(2);
+  });
+
+  it('refuses mixed windows, prices and other changes to the exact sale review', async () => {
+    const { restart, history, sampleA, sampleB, lost, other } = await twoPricedSales();
+    const { recover } = restart();
+    const before = await history();
+    const changes: Partial<NewSaleSelection>[] = [
+      { window: other.selection.window },
+      { offer: other.selection.offer },
+      { offer: { ...lost.selection.offer, deductibleMinor: '2000001' } },
+      { coverageOverlap: true },
+      { sample: 'sampleB' },
+      { adapterBinding: 'X'.repeat(43) },
+    ];
+    for (const change of changes) {
+      await expect(
+        recover({ ...lost, selection: { ...lost.selection, ...change } }),
+      ).resolves.toEqual({
+        status: 'UNVERIFIED',
+      });
+    }
+    const extra = { ...lost, idempotencyKey: command.idempotencyKey };
+    await expect(recover(extra)).rejects.toMatchObject({ status: 400 });
+    await expect(recover({ ...lost, ownershipBinding: '' })).rejects.toMatchObject({ status: 400 });
+    await expect(history()).resolves.toEqual(before);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an explicit review scoped to its actor, tenant and ownership episode', async () => {
+    const { restart, history, lost, sampleA } = await twoPricedSales();
+    const { recover, findFirst, insurance } = restart();
+    const before = await history();
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(recover(lost, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+    await expect(recover(lost, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
+    await expect(recover(lost, { organizationId: 'ORG-B' })).rejects.toMatchObject({ status: 404 });
+    const foreign = { userId: 'USR-OTHER' };
+    const withCurrentBindings = async (context: Partial<RequestContext>) => {
+      const { ownershipBinding, saleBindings } = await runWithContext(
+        { ...actor, ...context },
+        () => insurance.newSaleStatusAccess(command.assetId),
+      );
+      return recover(
+        {
+          ownershipBinding,
+          selection: { ...lost.selection, adapterBinding: saleBindings.sampleA },
+        },
+        context,
+      );
+    };
+    await expect(recover(lost, foreign)).resolves.toEqual(unverified);
+    await expect(withCurrentBindings(foreign)).resolves.toEqual(unverified);
+    await expect(recover({ ...lost, ownershipBinding: 'X'.repeat(43) })).resolves.toEqual(
+      unverified,
+    );
+    findFirst.mockResolvedValue(returnedAsset);
+    await expect(recover(lost)).resolves.toEqual(unverified);
+    await expect(withCurrentBindings({})).resolves.toEqual(unverified);
+    await expect(history()).resolves.toEqual(before);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+  });
+
+  it('cannot dismiss a damaged scoped claim as a different sale review', async () => {
+    const { attempts, history, scope, restart, sampleA, lost } = await twoPricedSales();
+    const later = (await history()).find(
+      (row) => row.createdAt.toISOString() === lost.selection.window.validFrom,
+    );
+    if (!later) throw new Error('Missing second claim');
+    const { key, requestHash, claimToken, state } = later;
+    await expect(
+      attempts.updateMany({
+        where: { ...scope, key, requestHash, claimToken, state },
+        data: { createdAt: now },
+      }),
+    ).resolves.toEqual({ count: 1 });
+    await expect(restart().recover(lost)).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+  });
+
+  it('withholds a reviewed receipt when another identical attempt arrives during lookup', async () => {
+    const { issue, recover, insurance, simulate, lookup, acknowledgements } = setup(
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.newSaleStatusAccess(command.assetId),
+    );
+    const review = { selection, ownershipBinding };
+    const unverified = { status: 'UNVERIFIED' };
+    await expect(issue()).resolves.toEqual(unverified);
+    await expect(
+      recover({ ...review, selection: { ...selection, coverageOverlap: true } }),
+    ).resolves.toEqual(unverified);
+    expect(lookup).not.toHaveBeenCalled();
+    lookup.mockImplementationOnce(async (binding) => {
+      await issue({ ...command, idempotencyKey: 'duplicate-review' });
+      return acknowledgements.lookup(binding);
+    });
+    await expect(recover(review)).resolves.toEqual(unverified);
+    await expect(recover(review)).resolves.toEqual(unverified);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(2);
   });
 
   it.each([
