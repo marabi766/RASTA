@@ -217,9 +217,19 @@ export function SupplierComparisonLink({
   );
 }
 
-function rankedButton(checkout: Checkout, offer: Offer, label: string): React.JSX.Element | null {
+const RANK_LABELS = {
+  both: 'انتخاب ارزان‌ترین و سریع‌ترین پیشنهاد',
+  cheapest: 'انتخاب ارزان‌ترین پیشنهاد',
+  fastest: 'انتخاب سریع‌ترین پیشنهاد',
+};
+
+function rankedButton(
+  checkout: Checkout,
+  offer: Offer,
+  rank: keyof typeof RANK_LABELS,
+): React.JSX.Element | null {
   const choice = checkout.choices.get(offer.id);
-  if (!choice || choice.total === null) return null;
+  if (!choice || choice.total === null || checkout.count === null) return null;
   const selected = checkout.selected === offer.id;
   return (
     <Button
@@ -229,14 +239,16 @@ function rankedButton(checkout: Checkout, offer: Offer, label: string): React.JS
       onClick={() => checkout.choose(offer.id)}
     >
       <span className="min-w-0 wrap-anywhere">
-        {label}
+        {RANK_LABELS[rank]}
         <span className="block font-normal">
           {choice.supplierName ? (
             <IsolatedText>{choice.supplierName}</IsolatedText>
           ) : (
             <Identifier>{offer.supplierOrganizationId}</Identifier>
           )}
-          {' — '}جمع برآوردی: {formatMoney(choice.total)}، تحویل در{' '}
+          {' — '}
+          {rank !== 'both' && `${formatMoney(choice.total)} برای `}
+          {toPersianDigits(checkout.count)} واحد، تحویل در{' '}
           {toPersianDigits(String(offer.leadTimeDays))} روز
         </span>
       </span>
@@ -306,11 +318,11 @@ export function ComparisonQuantity(): React.JSX.Element | null {
           className="mb-4 flex flex-wrap gap-2"
         >
           {leaders.cheapest.id === leaders.fastest.id ? (
-            rankedButton(checkout, leaders.cheapest, 'انتخاب ارزان‌ترین و سریع‌ترین پیشنهاد')
+            rankedButton(checkout, leaders.cheapest, 'both')
           ) : (
             <>
-              {rankedButton(checkout, leaders.cheapest, 'انتخاب ارزان‌ترین پیشنهاد')}
-              {rankedButton(checkout, leaders.fastest, 'انتخاب سریع‌ترین پیشنهاد')}
+              {rankedButton(checkout, leaders.cheapest, 'cheapest')}
+              {rankedButton(checkout, leaders.fastest, 'fastest')}
             </>
           )}
         </div>

@@ -626,6 +626,76 @@ describe('the order section', () => {
     },
   );
 
+  it.each([
+    { action: /انتخاب ارزان‌ترین پیشنهاد/, winner: cheapest },
+    { action: /انتخاب سریع‌ترین پیشنهاد/, winner: fastest },
+  ])(
+    'shows one estimate per eligible row and submits only the explicit $winner.id choice',
+    async ({ action, winner }) => {
+      const { env, session } = signedBuyer();
+      const submit = jest.mocked(submitPlaceOrder);
+      try {
+        jest.mocked(currentSession).mockResolvedValue(session);
+        const { view, checkout, comparison, rows, form } = await visit(
+          { ctx: pageContext(session), quantity: '5' },
+          { ...cheapest, availableQuantity: 4 },
+          fastest,
+        );
+        const confirm = checkout.getByRole('button');
+        const original = new FormData(form);
+        const total = formatMoney(5n * BigInt(fastest.unitPriceMinor));
+        expect(view.getAllByText(/جمع برآوردی:/)).toHaveLength(1);
+        expect(rows[1]).toHaveTextContent(`جمع برآوردی: ${total}`);
+        const shared = view.getByRole('button', { name: /انتخاب ارزان‌ترین و سریع‌ترین پیشنهاد/ });
+        expect(shared).not.toHaveTextContent(total);
+        expect(shared).toHaveTextContent('۵ واحد');
+        expect(within(rows[0]!).getByRole('button')).toBeDisabled();
+
+        fireEvent.change(comparison, { target: { value: '۴' } });
+        expect(view.getAllByText(/جمع برآوردی:/)).toHaveLength(2);
+        for (const [index, offer] of [cheapest, fastest].entries()) {
+          const estimate = formatMoney(4n * BigInt(offer.unitPriceMinor));
+          expect(rows[index]).toHaveTextContent(`جمع برآوردی: ${estimate}`);
+        }
+        expect(confirm).toBeDisabled();
+        const shortcut = view.getByRole('button', { name: action });
+        expect(shortcut).toHaveTextContent(
+          `${formatMoney(4n * BigInt(winner.unitPriceMinor))} برای ۴ واحد`,
+        );
+        fireEvent.click(shortcut);
+        expect(checkout.getByRole('combobox')).toHaveValue(winner.id);
+        expect(submit).not.toHaveBeenCalled();
+
+        fireEvent.change(comparison, { target: { value: '۱۶' } });
+        expect(view.queryByText(/جمع برآوردی:/)).toBeNull();
+        expect(confirm).toBeDisabled();
+        fireEvent.click(confirm);
+        expect(submit).not.toHaveBeenCalled();
+        fireEvent.change(comparison, { target: { value: '۴' } });
+        expect(confirm).toBeEnabled();
+        submit.mockResolvedValueOnce({
+          kind: 'OFFER_CHANGED',
+          correlationId: 'COR_STALE',
+          reviewQuantity: '4',
+        });
+        fireEvent.click(confirm);
+        expect(await view.findByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toBeVisible();
+        expect(submit).toHaveBeenCalledTimes(1);
+        const payload = submit.mock.calls[0]![1];
+        expect(payload.getAll('offerId')).toEqual([winner.id]);
+        expect(payload.getAll('quantity')).toEqual(['۴']);
+        expect(payload.get(CSRF_FIELD)).toBe(session.csrfToken);
+        expect(payload.get(SUBMISSION_FIELD)).toBe(original.get(SUBMISSION_FIELD));
+        const stamp = payload.get(offerStampField(winner.id));
+        expect(drawnOffer(session, stamp, winner.id)).toMatchObject({ version: winner.version });
+      } finally {
+        submit.mockReset();
+        window.sessionStorage.clear();
+        env.restore();
+      }
+    },
+  );
+
   it('carries repeat and edited counts through sorting and prices only the refreshed rows', async () => {
     const { env, session } = signedBuyer();
     try {
