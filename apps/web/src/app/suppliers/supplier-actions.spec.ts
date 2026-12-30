@@ -981,6 +981,18 @@ describe('REGISTER', () => {
     expect(sent()).toHaveLength(0);
   });
 
+  it('refuses a registration reviewed before the same login switched organizations', async () => {
+    const reviewed = registerForm();
+    currentSession.mockResolvedValue({
+      ...SESSION,
+      organizationId: 'ORG-OTHER',
+      accessToken: actingAccessToken('ORG-OTHER'),
+    });
+    expect(await submit(reviewed)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(sent()).toHaveLength(0);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
   it('keeps what was typed and names the fields when the form is invalid', async () => {
     const state = (await submit(registerForm({ displayName: 'ا' }))) as {
       kind: string;

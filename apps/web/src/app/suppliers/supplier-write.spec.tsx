@@ -24,6 +24,7 @@ import {
 } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
 import type { SupplierFormState } from './supplier-form-state';
+import { reviewRegistration } from './supplier-registration.fixture';
 import { pinnedOrganizationFor } from '@/server/session-organization';
 import { TEST_CONTEXT } from '@/test/page-context';
 
@@ -81,7 +82,14 @@ const BOUND = {
 };
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
 
-async function send(container: HTMLElement) {
+async function press(name: string): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name }));
+  });
+}
+
+async function send(container: HTMLElement): Promise<void> {
+  if (container.querySelector('[name="displayName"]')) await reviewRegistration(container);
   await act(async () => {
     fireEvent.submit(container.querySelector('form') as HTMLElement);
   });
@@ -148,7 +156,7 @@ describe.each(FORMS)('the $name form', (form) => {
     }
   });
 
-  it('is a plain form post to a server action, with no physical-direction utility', () => {
+  it('uses a form action with no physical-direction utility', () => {
     const { container } = form.render();
     expect(container.querySelector('form')?.getAttribute('action')).not.toBeNull();
     expect(container.innerHTML).not.toMatch(PHYSICAL_DIRECTION);
@@ -225,6 +233,135 @@ describe.each(FORMS)('the $name form', (form) => {
   });
 });
 
+describe('registration review', () => {
+  const identity = { csrfToken: CSRF, submissionId: SUBMISSION };
+  const confirm = 'ثبت پرونده تأمین‌کننده';
+
+  it('reviews normalized identity with the proposals, restores the draft and sends only the new review', async () => {
+    act_.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'corr-denied' });
+    const { container } = render(<RegisterSupplierForm {...identity} />);
+    const raw = '  \u0643ارگاه   عل\u064A  ';
+    fireEvent.change(field(container, 'displayName'), { target: { value: raw } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'تأمین کالا' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'پیمانکاری' }));
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    await press('بازبینی اطلاعات');
+
+    expect(screen.getByRole('heading', { name: 'بازبینی پرونده تأمین‌کننده' })).toHaveFocus();
+    expect(screen.getByText('کارگاه علی')).toHaveAttribute('dir', 'auto');
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      'تأمین کالا',
+      'پیمانکاری',
+    ]);
+    expect(screen.getByText(/ثبت‌نام هیچ صلاحیتی نمی‌دهد/)).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(container.innerHTML).not.toMatch(PHYSICAL_DIRECTION);
+    expect(await axe(container)).toHaveNoViolations();
+    const firstConfirm = screen.getByRole('button', { name: confirm });
+    await press('ویرایش اطلاعات');
+    expect(firstConfirm).not.toBeInTheDocument();
+    expect(field(container, 'displayName')).toHaveFocus();
+    expect(field(container, 'displayName')).toHaveValue(raw);
+    expect(screen.getByRole('checkbox', { name: 'تأمین کالا' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'پیمانکاری' })).toBeChecked();
+    fireEvent.change(field(container, 'displayName'), {
+      target: { value: '  شر\u0643ت   نمونه  ' },
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'پیمانکاری' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'خدمات تعمیرگاهی' }));
+    await press('بازبینی اطلاعات');
+    expect(screen.getByText('شرکت نمونه')).toBeInTheDocument();
+    expect(screen.queryByText('پیمانکاری')).toBeNull();
+    expect(screen.getByText('خدمات تعمیرگاهی')).toBeInTheDocument();
+    expect(act_).not.toHaveBeenCalled();
+
+    const form = container.querySelector('form')!;
+    for (const name of ['organizationId', 'displayName', 'capabilities']) {
+      form.append(Object.assign(document.createElement('input'), { name, value: 'unreviewed' }));
+    }
+    await press(confirm);
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(act_.mock.calls[0]![0]).toBe('register');
+    expect(Array.from(act_.mock.calls[0]![1].entries())).toEqual([
+      [CSRF_FIELD, CSRF],
+      [SUBMISSION_FIELD, SUBMISSION],
+      ['displayName', 'شرکت نمونه'],
+      ['capabilities', 'GOODS_SUPPLY'],
+      ['capabilities', 'WORKSHOP_SERVICE'],
+    ]);
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-denied');
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+  });
+
+  it.each([
+    ['organization-bound proof', { submissionId: 'sub_BBBBBBBBBBBBBBBBBBBB' }],
+    ['session', { csrfToken: 'changed-csrf' }],
+    ['unresolved write', { held: true }],
+  ] as const)('retires the review permanently on a change of %s', async (_label, change) => {
+    const { container, rerender } = render(<RegisterSupplierForm {...identity} />);
+    await reviewRegistration(container);
+    rerender(<RegisterSupplierForm {...identity} {...change} />);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(field(container, 'displayName')).toHaveValue('');
+    rerender(<RegisterSupplierForm {...identity} />);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'تأمین کالا' })).not.toBeChecked();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [CSRF_FIELD, 'changed'],
+    [SUBMISSION_FIELD, 'changed'],
+    [CSRF_FIELD, 'duplicate'],
+    [SUBMISSION_FIELD, 'duplicate'],
+  ])('refuses a %s proof that is %s at confirmation', async (name, change) => {
+    const { container } = render(<RegisterSupplierForm {...identity} />);
+    await reviewRegistration(container);
+    const proof = field(container, name);
+    if (change === 'duplicate') proof.after(proof.cloneNode());
+    else proof.value = 'changed';
+    await press(confirm);
+    expect(act_).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/معتبر شناخته نشد/);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+  });
+
+  it('discards a confirmation queued behind a return to editing', async () => {
+    const { container } = render(<RegisterSupplierForm {...identity} />);
+    await reviewRegistration(container);
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'ویرایش اطلاعات' }));
+      fireEvent.submit(form);
+    });
+    expect(act_).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(field(container, 'displayName')).toHaveValue('کارگاه نمونه');
+  });
+
+  it('neither skips review nor replays a write when two submits are queued together', async () => {
+    act_.mockResolvedValue({ kind: 'FAILED', status: 429, correlationId: 'corr-once' });
+    const { container } = render(<RegisterSupplierForm {...identity} />);
+    async function twice(): Promise<void> {
+      const form = container.querySelector('form')!;
+      await act(async () => {
+        fireEvent.submit(form);
+        fireEvent.submit(form);
+      });
+    }
+    fireEvent.change(field(container, 'displayName'), { target: { value: 'کارگاه نمونه' } });
+    await twice();
+    expect(screen.getByRole('alert')).toHaveTextContent('دست‌کم یک دسته را انتخاب کنید');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'تأمین کالا' }));
+    await twice();
+    expect(act_).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: confirm })).toBeEnabled();
+    await twice();
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-once');
+  });
+});
+
 describe('a refused form is drawn again as it was typed', () => {
   it('registration keeps the name and the ticked categories, and the corrected post carries them', async () => {
     act_.mockImplementationOnce(async (_name, sent) => ({
@@ -244,10 +381,15 @@ describe('a refused form is drawn again as it was typed', () => {
     fireEvent.change(field(container, 'displayName'), { target: { value: 'ا' } });
     fireEvent.click(screen.getByRole('checkbox', { name: 'خدمات تعمیرگاهی' }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'پیمانکاری' }));
+    await press('بازبینی اطلاعات');
+    expect(act_).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/نام دست‌کم/);
+    expect(field(container, 'displayName')).toHaveValue('ا');
+    fireEvent.change(field(container, 'displayName'), { target: { value: 'اب' } });
     await send(container);
     await screen.findByText('نام کوتاه است');
 
-    expect(field(container, 'displayName')).toHaveValue('ا');
+    expect(field(container, 'displayName')).toHaveValue('اب');
     expect(screen.getByRole('checkbox', { name: 'خدمات تعمیرگاهی' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'پیمانکاری' })).toBeChecked();
     expect(
