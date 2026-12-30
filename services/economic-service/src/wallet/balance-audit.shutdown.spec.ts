@@ -17,7 +17,7 @@ function setup(pages: Array<Promise<unknown[]>>) {
     },
     pageForAudit,
     findEscrowAccount: jest.fn(async () => null),
-    activeHoldTotal: jest.fn(async () => 0n),
+    auditActiveHolds: jest.fn(async () => ({ totalMatches: true, funded: true, termsMatch: true })),
   };
   const ledger = { balanceOf: jest.fn(async () => 0n) };
   const env = {

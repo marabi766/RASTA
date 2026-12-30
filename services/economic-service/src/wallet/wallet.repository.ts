@@ -442,6 +442,40 @@ export class WalletRepository {
     );
   }
 
+  /**
+   * All active holds count towards pending, including payment refunds. A
+   * transaction hold also needs its own unreversed funding journal and the
+   * payer's exact obligation. Keep a failed match in the sum and flag it:
+   * filtering it out could hide a bad reference or two offsetting errors.
+   * The transaction id is unique, so the join cannot multiply a hold.
+   */
+  async auditActiveHolds(
+    wallet: Pick<LockedWallet, 'id' | 'organizationId'>,
+    snapshot: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  ): Promise<HoldAudit | undefined> {
+    const [result] = await runUnscoped(
+      'the reconciliation checks one payer wallet from the read-only audit page',
+      () => snapshot.$queryRaw<HoldAudit[]>`
+        SELECT COALESCE(SUM(h.amount_minor), 0) = w.pending_balance_minor AS "totalMatches",
+               COUNT(*) FILTER (WHERE h.reference_type = 'TRANSACTION'
+                                  AND wallet_hold_funded(h.id) IS NOT TRUE) = 0 AS funded,
+               COUNT(*) FILTER (WHERE h.reference_type = 'TRANSACTION'
+                                  AND t.id IS NULL) = 0 AS "termsMatch"
+          FROM wallet w
+          LEFT JOIN wallet_hold h ON h.wallet_id = w.id AND h.status = 'ACTIVE'
+          LEFT JOIN "transaction" t ON h.reference_type = 'TRANSACTION'
+                                   AND t.id = h.reference
+                                   AND t.organization_id = w.organization_id
+                                   AND h.organization_id = w.organization_id
+                                   AND t.currency = w.currency AND h.currency = w.currency
+                                   AND t.gross_amount_minor = h.amount_minor AND h.amount_minor > 0
+         WHERE w.id = ${wallet.id} AND w.organization_id = ${wallet.organizationId}
+         GROUP BY w.id, w.pending_balance_minor
+      `,
+    );
+    return result;
+  }
+
   /** Σ of active holds on a wallet — the cross-check for `pendingBalance`. */
   async activeHoldTotal(
     walletId: string,
@@ -495,6 +529,12 @@ export interface LockedWallet {
   ledgerBalanceMinor: bigint;
   pendingBalanceMinor: bigint;
   availableBalanceMinor: bigint;
+}
+
+interface HoldAudit {
+  totalMatches: boolean;
+  funded: boolean;
+  termsMatch: boolean;
 }
 
 interface RawBalances {
