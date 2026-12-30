@@ -7,6 +7,7 @@ import { lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from '
 import { join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DATABASES_SQL, readRegularFile } from './backup-restore-drill-lib.mjs';
+import { assertPrivateDirectory } from './backup-restore-drill-recovery.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
 import {
   EMPTY_SQL,
@@ -1177,6 +1178,8 @@ const READ_REVIEW = {
 };
 const REVIEW_ERROR =
   'Previous profile withheld. Recheck the exact reverse plan and destination backup against the local review.';
+const CURRENT_BACKUP_ERROR = 'Invalid or mismatched current province backup.';
+const READ_REVIEW_MANIFEST = { ...READ_REVIEW, maxBytes: MAX_ROWS_BYTES };
 
 /**
  * Keep each input stable until both planner checks have finished.
@@ -1264,6 +1267,36 @@ function destinationReview(planDigest, dumps) {
 }
 
 /**
+ * Compare the complete companion before asking the planner for a profile.
+ * The manifest only supplies bounded comparison data here. The planner still
+ * has to verify both backups, including the actual bytes of every dump.
+ * @param {string} trusted
+ * @param {string} manifest
+ * @param {number} count
+ * @param {string} planDigest
+ */
+function reviewSnapshot(trusted, manifest, count, planDigest) {
+  if (assertPrivateDirectory(trusted, { what: 'manifest' }) !== resolve(trusted)) throw new Error();
+  const contents = readRegularFile(manifest, READ_REVIEW_MANIFEST);
+  /** @type {{dumps: Parameters<typeof destinationReview>[1]}} */
+  const { dumps } = JSON.parse(contents);
+  if (
+    !Array.isArray(dumps) ||
+    dumps.length !== count ||
+    dumps.some(
+      (row) =>
+        typeof row?.database !== 'string' ||
+        typeof row.sha256 !== 'string' ||
+        !Number.isSafeInteger(row.bytes) ||
+        row.bytes <= 0 ||
+        row.bytes > REVIEW_DUMP_LIMIT,
+    )
+  )
+    throw new Error();
+  return { contents, report: destinationReview(planDigest, dumps) };
+}
+
+/**
  * The change planner must pass its own createPreviousProfile when calling
  * from its top-level CLI. Importing that pending entry point would wait on
  * the very export it is trying to finish.
@@ -1298,6 +1331,13 @@ export async function createReviewedPreviousProfile(raw, source, verifyPrevious)
     const report = readRegularFile(review, READ_REVIEW);
     const planDigest = digest(raw);
     if (report.split('\n')[REVIEW_PLAN_LINE] !== planDigest) return refused;
+    let snapshot;
+    try {
+      snapshot = reviewSnapshot(trusted, manifest, active.plan.services.length, planDigest);
+    } catch {
+      return { error: CURRENT_BACKUP_ERROR };
+    }
+    if (report !== snapshot.report) return refused;
 
     // Let the planner report its precise proposal or backup error even if a
     // pin failed. A successful export still requires every original pin.
@@ -1307,10 +1347,8 @@ export async function createReviewedPreviousProfile(raw, source, verifyPrevious)
     const previous = await verify(raw, settings);
     if ('error' in previous) return previous;
     if (!original) return refused;
-    const verified = readRegularFile(manifest, READ_ROWS);
-    /** @type {{dumps: Parameters<typeof destinationReview>[1]}} */
-    const { dumps } = JSON.parse(verified);
-    if (report !== destinationReview(planDigest, dumps)) return refused;
+    if (readRegularFile(manifest, READ_REVIEW_MANIFEST) !== snapshot.contents) return refused;
+    if (readRegularFile(review, READ_REVIEW) !== report) return refused;
     if (![...unchanged, ...original].every((check) => check())) return refused;
     return previous;
   } catch {
