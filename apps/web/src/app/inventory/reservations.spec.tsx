@@ -4,7 +4,8 @@ import type { ReactElement } from 'react';
 
 import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
 import { QUANTITY_FIELD } from '@/lib/inventory-commands';
-import { currentSession } from '@/server/current-session';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   callGateway,
   callGatewayWrite,
@@ -23,7 +24,10 @@ import { submitStockReservation } from './inventory-actions';
 import { RESERVATION_ACTION_FIELD, RESERVATION_ID_FIELD } from './reservation-form-state';
 
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
@@ -81,6 +85,7 @@ beforeEach(() => {
     WEB_INVENTORY_REPLAY_MARGIN_SECONDS: '600',
   });
   jest.mocked(currentSession).mockResolvedValue(session);
+  jest.mocked(missingSessionReason).mockResolvedValue('NO_SESSION');
 });
 
 afterEach(() => {
@@ -177,6 +182,23 @@ function expectBalance(expected: string[]): void {
   ).toEqual(expected);
 }
 
+it.each(['NO_SESSION', 'SESSION_UNAVAILABLE', 'NO_ORGANIZATION'] as const)(
+  'shows the %s refusal for a signed reservation without reading or writing stock',
+  async (reason) => {
+    render(await view());
+    const form = reservationForm();
+    read.mockClear();
+    jest.mocked(currentSession).mockResolvedValue(null);
+    jest.mocked(missingSessionReason).mockResolvedValue(reason);
+
+    fireEvent.submit(form);
+    await screen.findByText(SESSION_REFUSAL_MESSAGES[reason]);
+    expect(read).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
+  },
+);
+
 it.each([
   ['issue', 'ثبت خروج کالای رزروشده', 'CONSUMED', 'خروج کالای رزروشده ثبت شده است.', 6, '۶'],
   ['release', 'آزادسازی رزرو', 'RELEASED', 'رزرو آزاد شده است.', 9, '۹'],
@@ -191,6 +213,8 @@ it.each([
     expectBalance(['۹', '۰', '۹']);
     fireEvent.submit(reservationForm());
     await screen.findByText(held.id);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(missingSessionReason).not.toHaveBeenCalled();
     expect(write.mock.calls[0]?.[0]).toMatchObject({
       path: '/v1/stock/reservations',
       body: {

@@ -24,6 +24,7 @@ import {
   type InventoryScope,
 } from '@/lib/inventory-commands';
 import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
+import type { SessionRefusal } from '@/lib/session-refusal';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
@@ -305,6 +306,8 @@ type ActiveReservationPage = {
   })[];
   next: string | null;
 };
+type StockReservationResult =
+  ReservationResult | ActiveReservationPage | { kind: 'REFUSED'; reason: SessionRefusal };
 const invalidReservationForm = {
   kind: 'REFUSED',
   message: 'دسترسی یا فرم رزرو معتبر نیست. صفحه را تازه کنید.',
@@ -412,12 +415,11 @@ async function selectReservation(session: WebSession, token: string): Promise<Re
 
 /** End commands take the adapter's signed hold and version only. The service
  * checks expiry under lock and can replay a committed operation after expiry. */
-export async function submitStockReservation(
-  form: FormData,
-): Promise<ReservationResult | ActiveReservationPage> {
+export async function submitStockReservation(form: FormData): Promise<StockReservationResult> {
   const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+
   if (
-    !session ||
     !(form instanceof FormData) ||
     !single(form, CSRF_FIELD) ||
     !verifyCsrf(session, form).ok ||

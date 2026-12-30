@@ -55,7 +55,7 @@ jest.mock('@/server/current-session', () => ({
 }));
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
 
-const { submitInventoryCommand } =
+const { submitInventoryCommand, submitStockReservation } =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   require('./inventory-actions') as typeof import('./inventory-actions');
 
@@ -203,7 +203,7 @@ const STOCK_CHANGE = {
 beforeEach(() => {
   sent = [];
   currentSession.mockResolvedValue(SESSION);
-  missingSessionReason.mockResolvedValue('NO_SESSION');
+  missingSessionReason.mockClear().mockResolvedValue('NO_SESSION');
   redirect.mockClear();
   answer = () => json(201, STOCK_CHANGE);
   jest.spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init: RequestInit) => {
@@ -226,6 +226,27 @@ const run = (scope: InventoryScope, data: FormData, previous = IDLE_INVENTORY_FO
 function landed(): URL {
   return new URL(redirect.mock.calls[0]![0], 'http://portal.test');
 }
+
+describe('stock reservation session checks', () => {
+  it.each(['NO_SESSION', 'SESSION_UNAVAILABLE', 'NO_ORGANIZATION'] as const)(
+    'reports %s before validating the reservation form',
+    async (reason) => {
+      currentSession.mockResolvedValue(null);
+      missingSessionReason.mockResolvedValue(reason);
+      expect(await submitStockReservation(new FormData())).toEqual({ kind: 'REFUSED', reason });
+      expect(sent).toHaveLength(0);
+    },
+  );
+
+  it('keeps an invalid form distinct from a missing session', async () => {
+    expect(await submitStockReservation(new FormData())).toEqual({
+      kind: 'REFUSED',
+      message: 'دسترسی یا فرم رزرو معتبر نیست. صفحه را تازه کنید.',
+    });
+    expect(missingSessionReason).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
+});
 
 describe('the order of checks — nothing is sent until every one passes', () => {
   it('no session: ended, or only unavailable for now', async () => {
