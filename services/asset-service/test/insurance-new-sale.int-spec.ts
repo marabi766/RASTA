@@ -329,7 +329,12 @@ describe('durable fixture issuance', () => {
     const { window, offers, ownershipBinding, saleBindings } = await asActor(seed.actor, () =>
       live.compareQuotes(seed.assetId, undefined, undefined, true, true),
     );
-    if (!saleBindings || !ownershipBinding || offers.sampleB.status !== 'AVAILABLE') {
+    if (
+      !saleBindings ||
+      !ownershipBinding ||
+      offers.sampleA.status !== 'AVAILABLE' ||
+      offers.sampleB.status !== 'AVAILABLE'
+    ) {
       throw new Error('Missing bound local offer');
     }
     // Both quotes start at the same price. Only the reviewed adapter may receive the sale.
@@ -342,7 +347,13 @@ describe('durable fixture issuance', () => {
       offer: offers.sampleB,
       adapterBinding: saleBindings.sampleB,
     } as const;
-    return { seed, live, quotes, accepted, reviewed, ownershipBinding };
+    const alternative = {
+      ...reviewed,
+      sample: 'sampleA',
+      offer: offers.sampleA,
+      adapterBinding: saleBindings.sampleA,
+    } as const;
+    return { seed, live, quotes, accepted, reviewed, alternative, ownershipBinding };
   }
 
   it('replays only the authorized local sale when the unselected quote fails during repricing', async () => {
@@ -449,6 +460,65 @@ describe('durable fixture issuance', () => {
       expect(local.simulate).not.toHaveBeenCalled();
       expect(local.lookup).not.toHaveBeenCalled();
     }
+    await expectNoPolicyEffects();
+  });
+
+  it('recovers the separately selected adapter after a durable refusal and lost reply', async () => {
+    const { seed, live, quotes, accepted, reviewed, alternative, ownershipBinding } =
+      await reviewLocalSale('LOSE_REPLY_AFTER_ACCEPTANCE');
+    const { actor, org, where, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    const { window, offer } = reviewed;
+    const key = randomUUID();
+    sampleB.quote
+      .mockResolvedValueOnce({ window, offer })
+      .mockRejectedValue(new Error('Pricing is offline'));
+    await expect(
+      asActor(actor, () => live.simulateNewSale(assetId, key, reviewed)),
+    ).rejects.toMatchObject({ status: 422, code: 'BUSINESS_RULE_VIOLATION' });
+    expect(accepted).not.toHaveBeenCalled();
+
+    const cold = saleServices(second, undefined, quotes).service;
+    await expect(
+      asActor(actor, () => cold.simulateNewSale(assetId, key, alternative)),
+    ).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+    await expect(
+      asActor(actor, () => cold.simulateNewSale(assetId, randomUUID(), alternative)),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(accepted).toHaveBeenCalledTimes(1);
+    const [{ binding, reference }] = accepted.mock.calls[0]!;
+    jest.setSystemTime(new Date(window.validFrom));
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const recover = () => replica.recoverNewSale(assetId);
+    await expect(asActor({ ...actor, organizationId: org.b }, recover)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, recover)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, userId: id('USR') }, recover)).resolves.toEqual({
+      status: 'UNVERIFIED',
+    });
+    await expect(asActor(actor, recover)).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: 'SIM-' + reference,
+      selection: alternative,
+      ownershipBinding,
+    });
+    expect(sampleA.simulate.mock.calls).toEqual([[binding]]);
+    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    const attempts = await asActor(actor, () =>
+      restarted.client.idempotencyKey.findMany({ where }),
+    );
+    expect(attempts).toHaveLength(2);
+    expectNotDisclosed(attempts, [
+      offer.premiumMinor,
+      offer.deductibleMinor,
+      reviewed.adapterBinding,
+      alternative.adapterBinding,
+    ]);
     await expectNoPolicyEffects();
   });
 

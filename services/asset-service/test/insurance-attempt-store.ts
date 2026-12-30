@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { IdempotencyKey, Prisma } from '../src/generated/prisma';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
@@ -65,6 +66,12 @@ export function attemptStore(): NewSaleAttemptStore {
 export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
   type Row = Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'> & Partial<IdempotencyKey>;
   type Scope = Pick<Row, 'organizationId' | 'endpoint'> & { key?: { gt: string } };
+  type CompletedScope = Scope & {
+    OR: Pick<IdempotencyKey, 'key' | 'requestHash' | 'claimToken'>[];
+    state: string;
+    responseStatus: number;
+    responseBody: { equals: Prisma.InputJsonValue };
+  };
   const rows = new Map<string, Row>();
   const index = (row: Row): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
   const scoped = (where: Scope): Row[] =>
@@ -75,8 +82,21 @@ export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
         (!where.key || row.key > where.key.gt),
     );
   const idempotencyKey = {
-    async count({ where }: { where: Scope }) {
-      return scoped(where).length;
+    async count({ where }: { where: Scope | CompletedScope }) {
+      const selected = scoped(where);
+      if (!('OR' in where)) return selected.length;
+      return selected.filter(
+        (row) =>
+          row.state === where.state &&
+          row.responseStatus === where.responseStatus &&
+          isDeepStrictEqual(row.responseBody, where.responseBody.equals) &&
+          where.OR.some(
+            (match) =>
+              row.key === match.key &&
+              row.requestHash === match.requestHash &&
+              row.claimToken === match.claimToken,
+          ),
+      ).length;
     },
     async findMany({
       where,

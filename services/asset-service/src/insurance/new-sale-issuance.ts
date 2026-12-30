@@ -7,6 +7,7 @@ import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
+  preDispatchRefusal,
   recheckAccess,
   recoveryTag,
   unresolvedDispatch,
@@ -257,7 +258,7 @@ export abstract class FixtureIssuanceAdapter<
           prepared.assertSaleWindow?.(new Date());
         } catch (error) {
           // Close a claim invalidated while waiting for the durable insert.
-          await this.attempts.finish(request, token, unverified);
+          await this.attempts.finish(request, token, preDispatchRefusal);
           throw error;
         }
         const receipt = await this.request(prepared, 'simulate');
@@ -432,7 +433,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
           const offer = protectedOffer
             ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)
             : undefined;
-          if (protectedOffer && !offer) return [];
+          if (protectedOffer && !offer) return undefined;
           const window = fixtureSaleWindow(createdAt);
           return (['sampleA', 'sampleB'] as const)
             .flatMap((sample): NewSaleSelection[] => {
