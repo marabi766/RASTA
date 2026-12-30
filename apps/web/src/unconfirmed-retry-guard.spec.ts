@@ -243,6 +243,8 @@ const SERVER_STORE: Readonly<
   'apps/web/src/app/wallet/actions.ts': {
     writes: ['submitTopUp'],
     exemptions: {
+      recheckTopUp:
+        'Signed reconciliation of an existing payment only. The owner may post a verified credit, but this never submits a new top-up or releases its hold. Retry and hold tests in app/wallet/payment-history.spec.tsx.',
       releaseUnresolvedTopUp: 'Explicit reconciliation; compare-and-delete, no domain write.',
     },
     tests: 'app/wallet/actions.spec.ts',
@@ -569,6 +571,7 @@ it.each([
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
   ['submitReviewedRenewalRecovery', 'recoverReviewedInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
+  ['submitReviewedNewSaleRecovery', 'recoverReviewedInsuranceNewSale'],
   ['refreshInsuranceComparison', 'freshInsuranceComparison'],
 ] as const)(
   '%s refuses invalid CSRF and write retry keys before any lookup',
@@ -593,6 +596,9 @@ it.each([
       recoverInsuranceNewSale: jest
         .spyOn(records, 'recoverInsuranceNewSale')
         .mockResolvedValue(undefined),
+      recoverReviewedInsuranceNewSale: jest
+        .spyOn(records, 'recoverReviewedInsuranceNewSale')
+        .mockResolvedValue({ kind: 'UNAVAILABLE' }),
       freshInsuranceComparison: jest
         .spyOn(records, 'freshInsuranceComparison')
         .mockResolvedValue(undefined),
@@ -614,7 +620,15 @@ it.each([
       // Positive control: only the CSRF-only form reaches its own read adapter.
       form.set(CSRF_FIELD, session.csrfToken);
       await expect(invoke()).resolves.toEqual({ kind: 'UNAVAILABLE' });
-      expect(reads[read]).toHaveBeenCalledWith(session, ...args(form).slice(0, -1));
+      const parameters = args(form).slice(0, -1);
+      if (
+        read === 'recoverReviewedInsuranceRenewal' ||
+        read === 'recoverReviewedInsuranceNewSale'
+      ) {
+        expect(reads[read]).toHaveBeenCalledWith(session, ...parameters, 'REVIEW');
+      } else {
+        expect(reads[read]).toHaveBeenCalledWith(session, ...parameters);
+      }
       for (const [name, spy] of Object.entries(reads)) {
         expect(spy).toHaveBeenCalledTimes(name === read ? 1 : 0);
       }
