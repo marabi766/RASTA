@@ -33,7 +33,12 @@ import {
   submitRewardRuleReview,
 } from './actions';
 import RewardRulesPage from './page';
+import { RewardRuleForm } from './RewardRuleForm';
 
+jest.mock('./RewardRuleForm', () => {
+  const actual = jest.requireActual<typeof import('./RewardRuleForm')>('./RewardRuleForm');
+  return { RewardRuleForm: jest.fn(actual.RewardRuleForm) };
+});
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
@@ -1613,6 +1618,65 @@ describe('inactive order rule creation', () => {
   const availableRules = (): Response =>
     Response.json({ items: [], orderRuleCreationAvailable: true });
 
+  it('passes only authorized purchase terms to review, including inactive rules hidden by the list filter', async () => {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    jest.mocked(RewardRuleForm).mockClear();
+    grants.mockResolvedValueOnce(
+      Response.json({
+        items: [
+          platform,
+          own,
+          { ...platform, triggerEvent: 'ORDER_COMPLETED' },
+          {
+            ...receipt,
+            updatedBy: 'USR-A',
+            updatedAt: own.validFrom,
+            label: 'private label',
+            condition: { private: true },
+          },
+        ],
+        grantsAvailable: false,
+        orderRuleCreationAvailable: true,
+      }),
+    );
+    await render({ trigger: 'ORDER_COMPLETED', validity: 'EFFECTIVE' });
+    expect(RewardRuleForm).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(RewardRuleForm).mock.calls[0]?.[0].existingRules).toStrictEqual([
+      {
+        platform: true,
+        status: 'ACTIVE',
+        points: 37,
+        periodCap: null,
+        periodType: null,
+        validFrom: platform.validFrom,
+        validTo: null,
+      },
+      {
+        platform: false,
+        status: 'INACTIVE',
+        points: 37,
+        periodCap: 500,
+        periodType: 'WEEK',
+        validFrom: own.validFrom,
+        validTo: own.validTo,
+      },
+    ]);
+    expect(grants).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds comparison when a purchase rule belongs to another organization', async () => {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    jest.mocked(RewardRuleForm).mockClear();
+    grants.mockResolvedValueOnce(
+      Response.json({
+        items: [request, { ...request, organizationId: 'ORG-B' }],
+        orderRuleCreationAvailable: true,
+      }),
+    );
+    await render();
+    expect(RewardRuleForm).not.toHaveBeenCalled();
+  });
+
   async function drawnForm(): Promise<FormData> {
     jest.mocked(currentSession).mockResolvedValue(admin);
     grants.mockResolvedValueOnce(availableRules());
@@ -1684,11 +1748,38 @@ describe('inactive order rule creation', () => {
     },
   );
 
+  it('normalizes uncapped open-ended review without a write and refuses a partial cap', async () => {
+    const form = await drawnForm();
+    form.set('periodCap', '');
+    expect(await submitRewardRuleReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.set('periodType', '');
+    form.set('validTo', '');
+    expect(await submitRewardRuleReview(form, null)).toMatchObject({
+      kind: 'READY',
+      draft: {
+        points: 37,
+        periodCap: null,
+        periodType: null,
+        validFrom: own.validFrom,
+        validTo: null,
+      },
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+
   it('recovers the original signed inactive rule after total response loss with no grant calls', async () => {
     const original = await drawnForm();
     const fresh = await drawnForm();
     const saved = await submitRewardRuleReview(original, null);
     if (saved.kind !== 'READY') throw new Error('Review failed');
+    expect(saved.draft).toEqual({
+      points: 37,
+      periodCap: 500,
+      periodType: 'WEEK',
+      validFrom: own.validFrom,
+      validTo: own.validTo,
+    });
     expect(saved.fields).not.toHaveProperty('csrf');
     expect(saved.token).not.toContain(saved.fields.submission);
     expect(gateway).not.toHaveBeenCalled();
