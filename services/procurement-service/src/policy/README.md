@@ -33,7 +33,8 @@ matches because its URL identifies only a policy ID.
   context. The store must supply trusted records, IDs, policy sequence and database time.
   Only `PolicyView` may be returned to a policy reader. Keep actor evidence private.
 - Only a union admin in scope or a platform admin can draft for a buyer. The author's
-  organization submits. Activation requires a platform admin distinct from both people.
+  organization submits. Approval and rejection require a platform admin distinct from
+  both the author and the submitter. Rejection also requires a reason.
   Replacing the active policy produces two changes for one buyer and workflow.
 - Apply `listScope()` before counting or paging. Match the workflow and either an authorized
   author organization or an authorized governed organization, each equal to the selected
