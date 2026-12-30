@@ -64,6 +64,7 @@ describe('TOPIC_CONSUMERS', () => {
         subscribes: [
           'rasta.economic.v1',
           'rasta.insurance.v1',
+          'rasta.inventory.v1',
           'rasta.maintenance.v1',
           'rasta.marketplace.v1',
           'rasta.procurement.v1',
@@ -168,6 +169,8 @@ describe('consumerDeclarationProblem', () => {
   const dispatcher = {
     groupId: 'notification-service.dispatcher',
     topics: [
+      'rasta.inventory.v1',
+      'rasta.inventory.v1.retry',
       'rasta.marketplace.v1',
       'rasta.marketplace.v1.retry',
       'rasta.procurement.v1',
@@ -178,7 +181,7 @@ describe('consumerDeclarationProblem', () => {
     deadLetterTopic: 'rasta.notification.v1.dlq',
   };
 
-  it('accepts marketplace, procurement and supplier deliveries and replays for the dispatcher', () => {
+  it('accepts inventory, marketplace, procurement and supplier deliveries and replays for the dispatcher', () => {
     expect(consumerDeclarationProblem('notification-service', dispatcher)).toBeUndefined();
   });
 
@@ -195,6 +198,8 @@ describe('consumerDeclarationProblem', () => {
   it.each([
     'rasta.organization.v1',
     'rasta.organization.v1.retry',
+    'rasta.inventory.v1.dlq',
+    'rasta.inventory.v1.retry.retry',
     'rasta.procurement.v1.dlq',
     'rasta.procurement.v1.retry.retry',
     'rasta.economic.v1.dlq',

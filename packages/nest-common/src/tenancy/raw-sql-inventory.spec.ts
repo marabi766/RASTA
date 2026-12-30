@@ -226,7 +226,7 @@ describe('marketplace and inventory Jest references', () => {
     const source = readFileSync(join(root, file), 'utf8');
     const reviewed = inventory.filter((row) => row.file === file);
     expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
-    expect(reviewed).toHaveLength(11);
+    expect(reviewed).toHaveLength(14);
     expect(source).toContain('const $queryRaw = jest.fn()');
     for (const row of reviewed) {
       expect(row.decision).toMatch(/^platform-wide: Jest mock binding .+\. No database access\.$/);
@@ -244,21 +244,21 @@ describe('asset insurance', () => {
   it.each([
     {
       name: 'claim.service.ts',
-      count: 1,
+      count: 2,
       record: 'id = ${claimId}',
-      tenant: 'organization_id = ${asset.organizationId}',
-      lock: 'FOR UPDATE',
+      tenant: 'organization_id = ${organizationId}',
+      locks: ['FOR UPDATE', 'FOR SHARE'],
     },
     {
       name: 'insurance.service.ts',
       count: 2,
       record: 'id = ${id}',
       tenant: 'organization_id = ${organizationId}',
-      lock: 'FOR SHARE',
+      locks: ['FOR SHARE', 'FOR SHARE'],
     },
   ])(
     'requires tenant, asset and record bindings on the transaction locks in $name',
-    ({ name, count, record, tenant, lock }) => {
+    ({ name, count, record, tenant, locks }) => {
       const file = insurance + name;
       const source = readFileSync(join(root, file), 'utf8');
       const reviewed = inventory.filter((row) => row.file === file);
@@ -267,13 +267,19 @@ describe('asset insurance', () => {
         Array(count).fill('has bound organization predicate'),
       );
 
-      // The policy and inspection locks must each lose their own review.
+      // A claim is locked for update while its evidence is locked for reading.
+      // Each individual lock must remain attached to the correct statement.
+      for (const lock of new Set(locks)) {
+        const withoutLock = sites(source.replaceAll(lock, ''), file);
+        expect(unclassified(withoutLock, reviewed)).toHaveLength(
+          locks.filter((value) => value === lock).length,
+        );
+      }
       for (const [guard, replacement] of [
         [tenant, 'TRUE'],
         [tenant, 'organization_id = ${assetId}'],
         ['asset_id = ${assetId}', 'TRUE'],
         [record, 'TRUE'],
-        [lock, ''],
         ['tx.$queryRaw', 'this.repository.client.$queryRaw'],
       ] as const) {
         const changed = sites(source.replaceAll(guard, replacement), file);
@@ -477,8 +483,8 @@ describe('economic purchase rewards', () => {
   it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 4],
-    ['purchase-compensation.spec.ts', allMockReferences, 19],
-    ['purchase-points.spec.ts', allMockReferences, 34],
+    ['purchase-compensation.spec.ts', allMockReferences, 22],
+    ['purchase-points.spec.ts', allMockReferences, 41],
     ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 55],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
@@ -582,6 +588,11 @@ describe('economic purchase rewards', () => {
     ],
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
+    ['purchase-settlement.ts', 'AND j.organization_id = ${organizationId}', ''],
+    ['purchase-settlement.ts', 'wallet_hold_funded(h.id)', 'TRUE'],
+    ['purchase-settlement.ts', 'AND candidate.source_reference = ${orderId}', ''],
+    ['purchase-settlement.ts', 'a.organization_id = s.payee_organization_id', 'TRUE'],
+    ['purchase-settlement.ts', 'a.organization_id = ${platform}', 'TRUE'],
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
     ['purchase-snapshot.ts', '${selection}', 'TRUE'],
     ['purchase-snapshot.ts', '${outstanding}', 'SELECT 0'],
@@ -789,7 +800,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
       {
         retainedDetail: '63bfcd19a1d2e7fcd7e87efc724bb45860854a06306fc63d8807d9f3301e6be5',
         'inspectPurchaseReservationInTransaction()':
-          'a9000349f1b75fb6265cfcc75812b34e534feffe8f5476bf0c19bc771206aad9',
+          'c729b867d86cb4a1af51d24f5ddc337fb7c168ab5047b1e5b69666fc0906ac84',
       },
     ],
     [
@@ -798,7 +809,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'lockedSnapshot()': 'd89e77ae1664e189f62b2f7c0777d4612784913947662da861a69d2bdc12b16d',
         'lockPurchaseSubject()': 'de418891ad1cff320b2792b0681c0d604dd036fc69a4bf2b06fdadd72abcaecb',
         'lockedPurchaseReader()':
-          '6422b9253d436dcc0bbe8b377c98fc521d3f60366781c7946884673d0f1c2a16',
+          '71ba9bda20f0ded08ae42b62f30a8bd4539aefd6c649f08595d9ed1db29cee8e',
       },
     ],
     [
@@ -812,7 +823,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
       reward + 'purchase-settlement.ts',
       {
         'purchaseSettlementReader()':
-          '436805f612d5bc4a5ad56e5b92e0bfc876bfadb732d5450af59e7b100ac79255',
+          'b93cc7cecba59973f63605cc7634b700e272d57fa1d40d036b37d364530c8534',
       },
     ],
     // Candidate rows and cursors must stay inside the SYSTEM payer's applied cases.
@@ -834,8 +845,8 @@ describe('interpolated SQL fragments and compensation guards', () => {
     [
       'services/marketplace-service/src/offer/catalogue.service.ts',
       {
-        'searchCursor()': 'd36d6fc7ff7ed436a9fb22ef1f1003cd149d7272be0e58d2aba3c6bcbe173431',
-        'searchProducts()': 'd32e5d2eb504f20dd56be12c08b25f7f3cd5d8eb0c5b8307ed99f99018ba61fc',
+        'searchCursor()': '2f2d237a9078a82e816e4d5e243ffbc58517bbb4b8a7a0170e57fde8835dd328',
+        'searchProducts()': '36bda0c2080cce5fbaa7fd596ace8ac209af15c40107e1fec107995ccc4be62c',
         'eligibleSuppliers()': '89d5d316fc83e746beae0298641e2dda552a114d29103c60fbb3e60c1c92fb7e',
       },
     ],
@@ -858,7 +869,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
     [
       reward + 'purchase-reversal.ts',
       {
-        'noOtherSettlement()': 'e0c2fb5ffc820ffbf477614a97c4a169e5d2a96b69c95f6bef1104218c806373',
+        'noOtherSettlement()': '844c975fd14e58cc7cadf5726957497e7077a36706ca94d7167c38f0fc9b71ee',
         'completeUnpostedReservation()':
           '5007250e3ce66e5000ee2e7f71374177476f2c08869dcb3272e554c63bcb1d9a',
         frozenRulePattern: 'f181d4b09a6d1af8b066aee76b1150c690e1b6fe08405207e2261f7503b8abca',
@@ -868,7 +879,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'postedPurchaseEvidence()':
           '2fab0b8b34e2bd31995c27702598752e6ac6a69cce63a4ed6694db5b41b5ff0d',
         'ownedEvaluationReversals()':
-          '0b385beab5a1d7162a2909a1a4ebac59bcecba8b25b91c269cf4a88d7bf62bd2',
+          '76a9a853119d201a745ab8cc73b612ff6a68617422e94914c2347b5f069c033e',
         'readOwnedReversalRows()':
           '1f69d640adb66ae10f53bbf537356556ca913f010fc48efd1405eccd440d6a90',
         'readOwnedPurchaseByReversal()':
@@ -910,7 +921,9 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'verifiedFrozenRulePurchases()':
           'a52849ad58af7bbb19b2f7c05d9398d5495d9bc548b6d13c7bda576940a66fb5',
         'frozenRuleIssue()': '6064464cd29272b3cd96e0d07958073148f1d0f0b852eda29158dc58c9757357',
-        'verifiedPurchases()': 'd85854dec29791ea86f5069c084fbfea3a73c3c5741e443ead281186407cca5d',
+        'originalPurchaseFunding()':
+          'a55aca25a24ba2c910f0a3eff7660ccd4454de45beb323c8177b0fb1f291dd3a',
+        'verifiedPurchases()': 'e7275e786d761db33c2bc45106092618d4d986aab7738464c4e95b4ec1d22b1a',
       },
     ],
     [
@@ -919,7 +932,8 @@ describe('interpolated SQL fragments and compensation guards', () => {
         // check() runs seed() and the transition together. The fixture uses
         // transaction-local ON COMMIT DROP tables, even on a successful commit.
         'check()': '758f4353b288011bc23f7bceb9f1f95e56cc11589578d574c8ef5d1ff0e2d8c3',
-        'seed()': 'e1381250385c681e2bf41e9dcc03cc3147a63d8436a0723afbfc63ed718a9591',
+        'seedEvidenceTables()': 'fd786d985cfaa8df368855e7fe48b364d99aff10c6dbac2c4de7a33f0e0c8d6c',
+        'seed()': '86e7271f1cc19dc2d2d19dc4457a238be31266d11cb51fef2c10e98d89d5ae8a',
       },
     ],
     [
@@ -1059,6 +1073,15 @@ describe('interpolated SQL fragments and compensation guards', () => {
       'r.transaction_id = t.id',
     ],
     ['verifiedPurchases()', 's.payer_organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 'original.organization_id = ${organizationId}', 'TRUE'],
+    ['verifiedPurchases()', 'AND t.original_posted', ''],
+    ['verifiedPurchases()', 'reversal.reverses_id = j.id', 'FALSE'],
+    ['verifiedPurchases()', '${originalPurchaseFunding(organizationId)}', 'TRUE'],
+    ['originalPurchaseFunding()', 'wallet_hold_funded(h.id)', 'TRUE'],
+    ['originalPurchaseFunding()', 'e.organization_id = ${organizationId}', 'TRUE'],
+    ['originalPurchaseFunding()', 'placement.transaction_id = t.id', 'TRUE'],
+    ['noOtherSettlement()', 'other.organization_id = ${organizationId}', 'TRUE'],
+    ['noOtherSettlement()', 'other.source_reference = t.source_reference', 'TRUE'],
     ['verifiedPurchases()', 't.organization_id = ${organizationId}', 'TRUE'],
     ['verifiedPurchases()', 'r.organization_id = ${organizationId}', 'TRUE'],
     ['verifiedPurchases()', 'r.matches = 1 AND ${validCaseAmounts}', '${validCaseAmounts}'],
@@ -1132,7 +1155,7 @@ describe('audit, notification and economic SQL boundaries', () => {
     [audit, [1, 2, 5]],
     [notification, [1, 2, 5, 6]],
     [ledger, [0]],
-    [wallet, [1, 3]],
+    [wallet, [1, 3, 4]],
     [payment, [0]],
     [reconciliation, [1, 4, 5, 6, 7, 8, 9, 10, 11]],
   ])('keeps tenant-bound calls distinct from platform operations in %s', (file, boundIndices) => {
@@ -1216,7 +1239,18 @@ describe('audit, notification and economic SQL boundaries', () => {
     [ledger, 'e.journal_id = j.id', 1],
     [wallet, 'id = ANY(${ordered}) ${scope}', 1],
     [wallet, 'a.organization_id = ${wallet.organizationId}', 1],
-    [wallet, 'w.id = ${wallet.id}', 1],
+    [wallet, 'w.id = ${wallet.id}', 2],
+    [wallet, 'w.id = ${wallet.id} AND w.organization_id = ${wallet.organizationId}', 1],
+    [wallet, 't.organization_id = w.organization_id', 1],
+    [wallet, 'h.organization_id = w.organization_id', 1],
+    [wallet, 'wallet_hold_funded(h.id)', 1],
+    [economic + 'transaction/transaction.service.ts', 'organization_id = ${organizationId}', 1],
+    [economic + 'transaction/transaction.service.ts', 'NOT transaction_settlement_barred(id)', 1],
+    [economic + 'transaction/transaction.service.ts', 'FOR SHARE', 1],
+    [economic + 'settlement/return-reversal.ts', 'j.organization_id = ${organizationId}', 1],
+    [economic + 'settlement/return-reversal.ts', 'j.transaction_id = ${transactionId}', 1],
+    [economic + 'settlement/return-reversal.ts', 'undo.organization_id = j.organization_id', 1],
+    [economic + 'settlement/return-reversal.ts', 'q.transaction_id = j.transaction_id', 1],
     [wallet, 'wallet_hold_funded(${holdId})', 1],
     [wallet, 'h.organization_id = ${organizationId}', 1],
     [wallet, 'h.wallet_id = ${walletId}', 1],
@@ -1235,6 +1269,29 @@ describe('audit, notification and economic SQL boundaries', () => {
     expect(unclassified(changed, inventory)).toHaveLength(count);
   });
 
+  it.each<[string, string, number]>([
+    ['services/asset-service/src/insurance/claim.service.spec.ts', 'client.$queryRaw', 1],
+    [economic + 'settlement/return-reversal.spec.ts', 'tx.$queryRaw', 7],
+    [economic + 'wallet/balance-audit.spec.ts', 'snapshot.$executeRawUnsafe', 1],
+  ])('confines %s to the reviewed mock references', (file, ref, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(count);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed)
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    const uses = source.split('\n').filter((line) => line.includes(ref));
+    expect(uses).toHaveLength(count);
+    for (const line of uses) {
+      expect(line.trim().replace(ref, 'method')).toMatch(
+        /^(?:queryRaw: method,$|expect\(method(?:\.mock\.calls)?\)\.(?:not\.)?to(?:HaveBeenCalled(?:Times)?|Equal)\(|method\.mockResolvedValue\(|for \(const \[sql, \.\.\.parameters\] of method\.mock\.calls\) \{$)/,
+      );
+    }
+    expect(unclassified(sites(source.replaceAll(ref, ref + '(sql)'), file), reviewed)).toHaveLength(
+      count,
+    );
+  });
+
   it('requires the current tenant guard before renewing a mail lease', () => {
     const source = readFileSync(join(root, notification), 'utf8');
     expect(source).toContain(
@@ -1246,7 +1303,7 @@ describe('audit, notification and economic SQL boundaries', () => {
     ['services/audit-service/src/audit/audit.repository.spec.ts', 6],
     [economic + 'commission/visibility.api.spec.ts', 5],
     [economic + 'shared/idempotent-routes.spec.ts', 1],
-    [economic + 'transaction/order-provider.spec.ts', 2],
+    [economic + 'transaction/order-provider.spec.ts', 17],
   ])('limits %s reviews to Jest setup and assertions', (file, count) => {
     const source = readFileSync(join(root, file), 'utf8');
     const reviewed = inventory.filter((row) => row.file === file);
@@ -1256,11 +1313,20 @@ describe('audit, notification and economic SQL boundaries', () => {
       expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
     }
     // A bare alias would hash exactly like the property in a mock assertion.
-    const reference = /tx\.\$(?:execute|query)Raw\b/g;
+    const provider = file === economic + 'transaction/order-provider.spec.ts';
+    const reference = provider
+      ? /(?:setup\.)?(?:tx|client)\.\$(?:execute|query)Raw\b/g
+      : /tx\.\$(?:execute|query)Raw\b/g;
     const uses = source.split('\n').filter((line) => line.search(reference) !== -1);
     expect(uses).toHaveLength(count);
     for (const use of uses) {
       const statement = use.trim().replace(reference, 'method');
+      if (provider) {
+        expect(statement).toMatch(
+          /^(?:(?:if \(!refund\) )?method\.mock(?:ResolvedValue(?:Once)?|RejectedValueOnce|Implementation)\(|expect\(method\)\.toHaveBeenCalled(?:With|Times)\(|method\.mock\.invocationCallOrder\[0\]!,?$)/,
+        );
+        continue;
+      }
       expect(statement).toMatch(
         /^(?:method\.mock(?:Reset|ResolvedValue(?:Once)?)\(|expect\(method(?:\.mock\.calls\[\d+\]\[0\]\[0\])?\)\.(?:not\.)?to(?:HaveBeenCalled(?:Times)?|Contain)\()/,
       );

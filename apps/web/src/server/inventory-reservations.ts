@@ -231,7 +231,7 @@ export function mintReservationSubmission(
   );
 }
 
-const mapping: FieldMapping<string> = {
+export const inventoryReservationMapping: FieldMapping<string> = {
   paths: {},
   byCode: {
     VALIDATION_FAILED: TEXT.VALIDATION,
@@ -307,7 +307,7 @@ export async function reserveStock(
     submissionId: stamp.submissionId,
     replayDeadline: stamp.replayDeadline,
     schema,
-    mapping,
+    mapping: inventoryReservationMapping,
   });
 }
 
@@ -341,7 +341,7 @@ async function endReservation(
     submissionId: stamp.submissionId,
     replayDeadline: stamp.replayDeadline,
     schema,
-    mapping,
+    mapping: inventoryReservationMapping,
   });
 }
 

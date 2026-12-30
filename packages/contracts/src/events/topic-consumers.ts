@@ -102,6 +102,7 @@ export const TOPIC_CONSUMERS = Object.freeze({
     subscribes: Object.freeze([
       'rasta.economic.v1',
       'rasta.insurance.v1',
+      'rasta.inventory.v1',
       'rasta.maintenance.v1',
       'rasta.marketplace.v1',
       'rasta.procurement.v1',

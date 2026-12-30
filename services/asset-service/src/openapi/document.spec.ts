@@ -501,9 +501,22 @@ describe('every validated input is published from its validator (FU-078)', () =>
     return operation;
   }
 
-  it('finds every validated input of the real controllers (16 bodies, 6 queries)', () => {
+  it('finds every validated input of the real controllers (16 bodies, 7 queries)', () => {
     expect(validated.filter((input) => input.kind === 'body')).toHaveLength(16);
-    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(6);
+    expect(
+      validated
+        .filter((input) => input.kind === 'query')
+        .map(({ handler }) => handler)
+        .sort(),
+    ).toEqual([
+      'AssetController_beneficiaryIssuance',
+      'AssetController_insuranceQuotes',
+      'AssetController_list',
+      'AssetController_nearby',
+      'AssetController_policies',
+      'AssetController_simulateInsurance',
+      'AssetController_timeline',
+    ]);
   });
 
   it('publishes every validated body as its validator, converted', () => {

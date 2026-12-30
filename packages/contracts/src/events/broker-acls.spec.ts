@@ -66,20 +66,30 @@ describe.each(PROFILES)('brokerAcls(%s)', (profile) => {
     }
   });
 
-  it('grants the dispatcher read-only access to marketplace, economic and supplier deliveries', () => {
+  it('grants the dispatcher only read access to the named sources and their retries', () => {
     const topics = where(acls, { principal: 'notification-service', resourceType: 'TOPIC' });
     for (const acl of topics) expect(acl.patternType).toBe('LITERAL');
-    for (const resourceName of [
-      'rasta.marketplace.v1',
-      'rasta.marketplace.v1.retry',
+    const sources = [
       'rasta.economic.v1',
-      'rasta.economic.v1.retry',
+      'rasta.insurance.v1',
+      'rasta.inventory.v1',
+      'rasta.maintenance.v1',
+      'rasta.marketplace.v1',
+      'rasta.procurement.v1',
       'rasta.supplier.v1',
-      'rasta.supplier.v1.retry',
-    ]) {
+    ];
+    const reads = sources.flatMap((source) => [source, source + '.retry']);
+    expect(
+      where(topics, { operation: 'READ' })
+        .map((acl) => acl.resourceName)
+        .sort(),
+    ).toEqual(reads);
+    for (const resourceName of reads) {
       expect(where(topics, { resourceName }).map((acl) => acl.operation)).toEqual(['READ']);
     }
-    expect(where(topics, { resourceName: 'rasta.supplier.v1.dlq' })).toEqual([]);
+    for (const source of sources) {
+      expect(where(topics, { resourceName: source + '.dlq' })).toEqual([]);
+    }
     expect(
       where(topics, { operation: 'WRITE' })
         .map((acl) => acl.resourceName)
@@ -373,10 +383,14 @@ describe('the committed bootstrap files', () => {
       'rasta.economic.v1.retry',
       'rasta.insurance.v1',
       'rasta.insurance.v1.retry',
+      'rasta.inventory.v1',
+      'rasta.inventory.v1.retry',
       'rasta.maintenance.v1',
       'rasta.maintenance.v1.retry',
       'rasta.marketplace.v1',
       'rasta.marketplace.v1.retry',
+      'rasta.procurement.v1',
+      'rasta.procurement.v1.retry',
       'rasta.supplier.v1',
       'rasta.supplier.v1.retry',
     ]);

@@ -102,6 +102,7 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
       'CommissionController.createRule',
       'CommissionController.updateRule',
       'PaymentController.refund',
+      'PaymentReconciliationController.approvalReceipt',
       'PaymentReconciliationController.approve',
       'PaymentReconciliationController.proposalReceipt',
       'PaymentReconciliationController.propose',
