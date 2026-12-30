@@ -600,6 +600,7 @@ it.each([
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
   ['submitReviewedRenewalRecovery', 'recoverReviewedInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
+  ['submitNewSaleChoice', 'recoverInsuranceSaleChoice'],
   ['submitReviewedNewSaleRecovery', 'recoverReviewedInsuranceNewSale'],
   ['refreshInsuranceComparison', 'freshInsuranceComparison'],
 ] as const)(
@@ -624,6 +625,9 @@ it.each([
         .mockResolvedValue({ kind: 'UNAVAILABLE' }),
       recoverInsuranceNewSale: jest
         .spyOn(records, 'recoverInsuranceNewSale')
+        .mockResolvedValue(undefined),
+      recoverInsuranceSaleChoice: jest
+        .spyOn(records, 'recoverInsuranceSaleChoice')
         .mockResolvedValue(undefined),
       recoverReviewedInsuranceNewSale: jest
         .spyOn(records, 'recoverReviewedInsuranceNewSale')
