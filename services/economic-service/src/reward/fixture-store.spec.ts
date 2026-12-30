@@ -74,6 +74,9 @@ describe('isolated reward fixture storage', () => {
       expect(store.savePostings(organizationId, record, postings)).toBe(true);
     });
     runWithContext({ ...system, organizationId: other }, () => {
+      const matches = jest.fn(() => true);
+      expect(store.confirmPromotion?.(organizationId, 'previous', record, matches)).toBe(false);
+      expect(matches).not.toHaveBeenCalled();
       expect(store.read(organizationId)).toBeNull();
       expect(store.readPurchases(organizationId)).toBeUndefined();
       expect(store.readIssuances(organizationId)).toBeUndefined();
@@ -118,6 +121,7 @@ describe('isolated reward fixture storage', () => {
       expect(store.readPurchases(organizationId)).toBeUndefined();
       expect(store.readIssuances(organizationId)).toBeUndefined();
       expect(store.readIdlePostings?.(organizationId)).toBeNull();
+      expect(store.confirmPromotion?.(organizationId, 'previous', 'row', () => true)).toBe(false);
       expect(store.savePostings(organizationId, 'row', postings)).toBe(false);
       expect(store.replace(organizationId, 'row', 'other')).toBe(false);
       expect(store.remove(organizationId, 'row')).toBe(false);
@@ -320,6 +324,9 @@ describe('isolated reward fixture storage', () => {
         expect(store.readPurchases(organizationId)).toBeUndefined();
         expect(store.readIssuances(organizationId)).toBeUndefined();
         expect(store.readIdlePostings?.(organizationId)).toBeNull();
+        expect(store.confirmPromotion?.(organizationId, 'previous', 'first', () => true)).toBe(
+          false,
+        );
         expect(store.savePostings(organizationId, 'first', postings)).toBe(false);
         expect(store.remove(organizationId, raw.toString())).toBe(false);
         expect(store.create(organizationId, 'replacement')).toBe(false);

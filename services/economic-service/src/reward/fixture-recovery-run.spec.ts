@@ -845,6 +845,12 @@ describe('durable retained delivery and bounded compensation', () => {
     return { ...start, purchases: [batch.purchases[index]], issuances: [batch.issuances[index]] };
   }
 
+  function firstDelivery(
+    batch: Fixture['batch'],
+  ): Pick<Fixture['batch'], 'organizationId' | 'purchases' | 'issuances'> {
+    return { organizationId, purchases: [batch.purchases[0]], issuances: [batch.issuances[0]] };
+  }
+
   function withId(
     purchase: Fixture['batch']['purchases'][number],
     id: string,
@@ -1816,6 +1822,46 @@ describe('durable retained delivery and bounded compensation', () => {
       }
     }));
 
+  it('follows a committed transfer after a lost reply and replays the partial refund once', () =>
+    runWithContext(system, async () => {
+      const [{ purchase: first }, { purchase: second }] = rows;
+      const partial = new Set([first.orderId]);
+      const fixture = missedAwards(partial);
+      const { batch, recovery, resolveSettlement } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(delivery(batch, 0), asOf)).toBe(true);
+      expect(await recovery.runJournal(journal, organizationId, 1)).toBe('RETRY');
+      expect(journal.stage(delivery(batch, 1), asOf)).toBe(true);
+      const receipts = fixture.purchases.reversal(first)?.partialRefundReceipts(first);
+      expect(receipts).toHaveLength(1);
+
+      const candidate = store.recoveryCandidate(organizationId, env, false);
+      if (!candidate) throw new Error('Missing pending recovery');
+      const save = store.savePostings;
+      const writes = jest.spyOn(store, 'savePostings').mockImplementationOnce((...args) => {
+        if (!save(...args)) return false;
+        throw new Error('Lost transfer reply');
+      });
+      expect(await recovery.runJournal(candidate.journal, organizationId, 2)).toBe(
+        'BUDGET_EXHAUSTED',
+      );
+      // Transfer, initial checkpoint of the promoted delivery, then its first page.
+      expect(writes).toHaveBeenCalledTimes(3);
+      expect(writes.mock.results[0]?.type).toBe('throw');
+      expect(writes.mock.calls[1][1]).toBe(writes.mock.calls[0][2].replacePending);
+      expect(writes.mock.calls[2][1]).toBe(writes.mock.calls[1][2].replacePending);
+      expect(resolveSettlement).toHaveBeenCalledTimes(2);
+      expect((await resumeWorker(fixture, 1)).stopReason).toBe('RETRY');
+      expect(fixture.purchases.reversal(second)?.balance(second)?.netPoints).toBe(0n);
+      expect(fixture.purchases.reversal(first)?.balance(first)?.netPoints).toBe(BigInt(points));
+      partial.clear();
+      expect((await resumeWorker(fixture, 2)).stopReason).toBe('EXHAUSTED');
+      const restored = reopenHistories(fixture);
+      expect(restored.purchases.reversal(first)?.partialRefundReceipts(first)).toEqual(receipts);
+      expectCompensatedOnce(restored);
+    }));
+
   it('pins pending, unavailable, foreign or conflicting evidence before handing a retry to a queued scan', () =>
     runWithContext(system, async () => {
       const [{ purchase: first }, { purchase: second }] = rows;
@@ -2433,6 +2479,106 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(resolveSettlement).toHaveBeenCalledTimes(2);
       expectCompensatedOnce(fixture);
     }));
+
+  it('acknowledges a durable promotion after a negative reply and restarts at its successor', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const { batch, recovery, resolveSettlement } = fixture;
+      const store = open();
+      const first = firstDelivery(batch);
+      const second = delivery(batch, 1);
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(first, asOf)).toBe(true);
+      expect(journal.stage(second, asOf)).toBe(true);
+      const savePostings = jest.fn(store.savePostings).mockImplementationOnce((...args) => {
+        store.savePostings(...args);
+        return false;
+      });
+      const interrupted = new RewardFixtureJournal({ ...store, savePostings }, env);
+      expect(await interrupted.resume(tenant, recovery)).toMatchObject({
+        purchases: [{ addedPoints: points }],
+        issuances: [{ addedPoints: points }],
+        retry: false,
+        acknowledged: true,
+        queued: 1,
+      });
+      expect(savePostings).toHaveBeenCalledTimes(1);
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(journal.stage(first, asOf)).toBe(false);
+      expect(journal.stage(second, asOf)).toBe(false);
+      const restored = reopenHistories(fixture);
+      expect(await restart(restored, 2)).toMatchObject({
+        delivery: { purchases: [{ addedPoints: points }], issuances: [{ addedPoints: points }] },
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+      expectCompensatedOnce(restored);
+    }));
+
+  it('refuses a lost reply when a concurrent arrival has replaced the promoted revision', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards(new Set(), backlog);
+      const { batch, recovery, resolveSettlement } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(firstDelivery(batch), asOf)).toBe(true);
+      expect(journal.stage(delivery(batch, 1), asOf)).toBe(true);
+      const arrival = jest.fn(() => journal.stage(delivery(batch, 2), asOf));
+      const stale = new RewardFixtureJournal(
+        {
+          ...store,
+          savePostings(...args) {
+            if (!store.savePostings(...args)) return false;
+            arrival();
+            throw new Error('Lost promotion reply');
+          },
+        },
+        env,
+      );
+      expect(await stale.resume(tenant, recovery)).toBeNull();
+      expect(arrival).toHaveReturnedWith(true);
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      const restored = reopenHistories(fixture);
+      expect(await restart(restored, 5)).toMatchObject({
+        completed: [{ scan: { stopReason: 'EXHAUSTED' } }],
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+      expect(resolveSettlement).toHaveBeenCalledTimes(backlog.length);
+      expectRecovered(restored);
+      expect(store.read(organizationId)).toBeNull();
+    }));
+
+  it.each(['purchases', 'issuances', 'refunds'] as const)(
+    'refuses an exact successor with different durable %s evidence',
+    (stream) =>
+      runWithContext(system, async () => {
+        const { batch, recovery, resolveSettlement } = missedAwards();
+        const store = open();
+        const staging = new RewardFixtureJournal(store, env);
+        expect(staging.stage(firstDelivery(batch), asOf)).toBe(true);
+        expect(staging.stage(delivery(batch, 1), asOf)).toBe(true);
+        const committed = jest.fn(store.savePostings);
+        const journal = new RewardFixtureJournal(
+          {
+            ...store,
+            savePostings(id, head, changes) {
+              const posting = changes[stream];
+              if (!posting) return false;
+              // Keep the same counts and valid checksum, or introduce a hold where none was saved.
+              const original = posting.record;
+              const body = original ? original.slice(original.indexOf('\n') + 1) + ' ' : '{}';
+              const record = createHash('sha256').update(body).digest('hex') + '\n' + body;
+              committed(id, head, { ...changes, [stream]: { ...posting, record } });
+              return false;
+            },
+          },
+          env,
+        );
+        expect(await journal.resume(tenant, recovery)).toMatchObject({ acknowledged: false });
+        expect(committed).toHaveReturnedWith(true);
+        expect(store.read(organizationId)).toBe(committed.mock.calls[0]?.[2].replacePending);
+        expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      }),
+  );
 
   it('stops before dispatch if an arrival replaces the committed promotion between scans', () =>
     runWithContext(system, async () => {
