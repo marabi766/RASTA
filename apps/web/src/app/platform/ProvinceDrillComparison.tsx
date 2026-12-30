@@ -1,0 +1,91 @@
+import type { ReactElement } from 'react';
+import type { BackupTarget } from './province-backup';
+import type { BoundDrill, RollbackDifference, StandaloneRollback } from './province-drill';
+
+const differenceLabels: Record<RollbackDifference, string> = {
+  scenario: 'سناریوی بازگشت',
+  revision: 'نسخهٔ کد',
+  previousPin: 'شناسهٔ ساخت قبلی',
+  candidatePin: 'شناسهٔ ساخت پیشنهادی',
+  source: 'نمایهٔ مبدأ',
+  target: 'نمایهٔ مقصد',
+};
+const fa = new Intl.NumberFormat('fa-IR');
+
+type Props = {
+  rollback: StandaloneRollback;
+  drill: BoundDrill | null;
+  services: readonly BackupTarget[];
+  blocked: boolean;
+};
+
+export function ProvinceDrillComparison({
+  rollback,
+  drill,
+  services,
+  blocked,
+}: Props): ReactElement {
+  const comparison = drill?.compareRollback(rollback);
+  const labels = new Map(services.map(({ service, label }) => [service, label]));
+  const names = (ids: string[]): string => ids.map((id) => labels.get(id) ?? id).join('، ');
+  const incomplete = drill?.kind === 'incomplete';
+  return (
+    <div
+      dir="rtl"
+      role="status"
+      aria-label="تطبیق دو گزارش تمرین"
+      aria-atomic="true"
+      className="space-y-1 break-words rounded-md border border-border p-3"
+    >
+      <p className="font-semibold">تطبیق گزارش مستقل با تمرین محلی</p>
+      {!comparison ? (
+        <p>
+          در بخش «بررسی پوشش پشتیبان»، فهرست پشتیبان و گزارش نهایی نسخهٔ ۵ مربوط به همان فهرست را
+          انتخاب کنید.
+        </p>
+      ) : (
+        <>
+          {comparison.differences.length > 0 && (
+            <p>
+              دو گزارش در {comparison.differences.map((key) => differenceLabels[key]).join('، ')}{' '}
+              تفاوت دارند. گزارش‌های مربوط به همان سناریو، نمایه‌ها و دو ساخت را از سوابق همان نسخهٔ
+              کد انتخاب کنید.
+            </p>
+          )}
+          {comparison.missing.length > 0 && (
+            <p>
+              در پیشنهاد راه‌اندازی دوبارهٔ تمرین محلی، بازیابی{' '}
+              <bdi>{names(comparison.missing)}</bdi> ثبت نشده است.
+            </p>
+          )}
+          {comparison.extra.length > 0 && (
+            <p>
+              گزارش مستقل بازیابی <bdi>{names(comparison.extra)}</bdi> را پوشش نمی‌دهد.
+            </p>
+          )}
+          {(incomplete || comparison.missing.length > 0 || comparison.extra.length > 0) && (
+            <p>
+              پوشش سرویس‌ها را در «بررسی پوشش پشتیبان» بازبینی کنید و گزارش کامل همان مجموعهٔ
+              سرویس‌ها را انتخاب کنید.
+            </p>
+          )}
+          {blocked && <p>ابتدا بررسی شناسه‌ها و فایل‌های انتخابی را در هر دو بخش تکمیل کنید.</p>}
+          {!blocked &&
+            !incomplete &&
+            !comparison.differences.length &&
+            !comparison.missing.length &&
+            !comparison.extra.length && (
+              <p>
+                نسخهٔ کد، شناسه‌های هر دو ساخت، نمایه‌ها، سناریو و نیازهای بازیابی هر{' '}
+                {fa.format(rollback.requiredRestores.length)} سرویس در دو گزارش یکسان است.
+              </p>
+            )}
+        </>
+      )}
+      <p className="text-content-muted">
+        این تطبیق فقط محتوای دو گزارش را بررسی می‌کند. اصالت فایل‌ها یا آمادگی بازیابی را تأیید
+        نمی‌کند و هیچ بازیابی‌ای اجرا نمی‌شود.
+      </p>
+    </div>
+  );
+}

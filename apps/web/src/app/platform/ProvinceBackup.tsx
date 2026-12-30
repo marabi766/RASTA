@@ -2,7 +2,6 @@
 
 import { CheckCircle2, Download, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import {
-  Fragment,
   useEffect,
   useId,
   useRef,
@@ -41,6 +40,7 @@ import {
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
+  type BoundDrill,
   type DigestCheck,
   type DrillRecheck,
   type DrillInspection,
@@ -50,6 +50,7 @@ import {
   type StandaloneRollback,
   type TransactionOwner,
 } from './province-drill';
+import { ProvinceDrillComparison } from './ProvinceDrillComparison';
 
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
@@ -57,7 +58,7 @@ const replacements = [
   { keep: 'dumps', choose: 'انتخاب فهرست بازیابی', replace: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
 ] as const;
-type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
+type ComparisonKey = 'comparePreviousPin' | 'compareCandidatePin' | 'compareCandidateProfileDigest';
 type DigestComparison = PinComparison | 'matches-other-build';
 type BuildFileComparison = Exclude<DigestComparison, 'match'> | 'build-file-match';
 type Comparison = DigestComparison | BuildFileComparison | 'reading' | 'invalid-file' | null;
@@ -993,12 +994,7 @@ function DestinationReviewView({
 
 export function ProvinceBackup(props: Props): ReactElement {
   const key = JSON.stringify([props.source, props.services.map(databaseName)]);
-  return (
-    <Fragment key={key}>
-      <BackupView {...props} />
-      <StandaloneReview />
-    </Fragment>
-  );
+  return <BackupView key={key} {...props} />;
 }
 
 function BackupView({ services, source }: Props): ReactElement {
@@ -1123,7 +1119,7 @@ function BackupView({ services, source }: Props): ReactElement {
     }
   }
 
-  return (
+  const backup = (
     <details
       dir="rtl"
       className="min-w-0 border-t border-border pt-3"
@@ -1386,6 +1382,15 @@ function BackupView({ services, source }: Props): ReactElement {
       </div>
     </details>
   );
+  return (
+    <>
+      {backup}
+      <StandaloneReview
+        services={services}
+        drill={evidence && 'requiredRestores' in evidence ? evidence : null}
+      />
+    </>
+  );
 }
 
 function selectedBuild(
@@ -1540,7 +1545,19 @@ const standaloneMessages: Record<ReportResult<StandaloneRollback>['kind'], strin
     'طبق گزارش مستقل، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد. پس از بازگشت به ساخت قبلی، دو مستأجر آزمایشی دوباره بررسی شدند.',
 };
 
-function StandaloneReview(): ReactElement {
+function comparisonBlocked({ comparisons }: Selection): boolean {
+  return Object.values(comparisons).some(
+    (value) => value != null && value !== 'match' && value !== 'build-file-match',
+  );
+}
+
+function StandaloneReview({
+  drill,
+  services,
+}: {
+  drill: (BoundDrill & Selection) | null;
+  services: readonly BackupTarget[];
+}): ReactElement {
   const hint = useId();
   const picker = useId();
   const label = useId();
@@ -1599,6 +1616,14 @@ function StandaloneReview(): ReactElement {
         <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش مستقل بازگشت">
           {evidence && !('comparePreviousPin' in evidence) && standaloneMessages[evidence.kind]}
         </ReportReview>
+        {evidence && 'requiredRestores' in evidence && (
+          <ProvinceDrillComparison
+            rollback={evidence}
+            drill={drill}
+            services={services}
+            blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
+          />
+        )}
       </div>
     </details>
   );

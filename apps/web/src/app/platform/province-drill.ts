@@ -127,11 +127,12 @@ function rollbackInputs(province: z.infer<typeof rollback>): z.infer<typeof inpu
   };
 }
 // Only successful cleanup releases this field. The strict rollback shapes above forbid it.
+const restoreTarget = z.strictObject({ service: z.string(), database: z.string() });
 const recommendation = {
   restartRecommendation: z.strictObject({
     scope: z.literal('isolated-rehearsal'),
     slot: z.literal('previous'),
-    requiredRestores: z.array(z.strictObject({ service: z.string(), database: z.string() })),
+    requiredRestores: z.array(restoreTarget),
   }),
 };
 
@@ -270,11 +271,29 @@ type PinChecks = {
   comparePreviousPin: DigestCheck;
   compareCandidatePin: DigestCheck;
 };
-export type StandaloneRollback = PinChecks & { kind: z.infer<typeof standalone>['mode'] };
-export type MatchedDrill = PinChecks & {
-  kind: 'planned' | 'misrouted' | 'exposed' | '503';
-  compareCandidateProfileDigest: DigestCheck;
+type RestoreSet = {
+  readonly requiredRestores: readonly Readonly<z.infer<typeof restoreTarget>>[];
 };
+export type StandaloneRollback = PinChecks &
+  RestoreSet & {
+    kind: z.infer<typeof standalone>['mode'];
+    matchesRevision: (revision: string) => boolean;
+  };
+export type RollbackDifference =
+  'scenario' | 'revision' | 'previousPin' | 'candidatePin' | 'source' | 'target';
+type RestoreComparison = {
+  differences: RollbackDifference[];
+  missing: string[];
+  extra: string[];
+};
+type BoundRestores = RestoreSet & {
+  compareRollback: (rollback: StandaloneRollback) => RestoreComparison;
+};
+export type MatchedDrill = PinChecks &
+  BoundRestores & {
+    kind: 'planned' | 'misrouted' | 'exposed' | '503';
+    compareCandidateProfileDigest: DigestCheck;
+  };
 export type DrillRecheck = {
   // A verification stop or a gap in report coverage requires the entire dump set.
   target: BackupTarget | null;
@@ -294,12 +313,13 @@ export type DrillInspection =
       stoppedAtRecovery?: true;
       interruptedDuringCleanup?: true;
     }
-  | {
+  | (BoundRestores & {
       kind: 'incomplete';
       recheck?: DrillRecheck;
       missingOwners: TransactionOwner[];
       missing: { label: string; sections: EvidenceSection[] }[];
-    };
+    });
+export type BoundDrill = Extract<DrillInspection, BoundRestores>;
 export type Evidence = DrillInspection['kind'];
 
 // Expose comparisons only. Neither build pins nor the target digest should prefill the view.
@@ -353,10 +373,49 @@ export function inspectStandaloneRollback(
     )
       return unverified;
   }
+  const { revision } = recovery;
   return {
     kind: mode,
+    requiredRestores,
+    matchesRevision: (value) => value === revision,
     comparePreviousPin: digestCheck(recovery.pin),
     compareCandidatePin: digestCheck(candidate.pin),
+  };
+}
+
+function absentRestores(
+  expected: RestoreSet['requiredRestores'],
+  actual: RestoreSet['requiredRestores'],
+): string[] {
+  const databasesByService = new Map(actual.map(({ service, database }) => [service, database]));
+  return expected
+    .filter(({ service, database }) => databasesByService.get(service) !== database)
+    .map(({ service }) => service);
+}
+
+// Only a versioned report bound to the selected manifest can compare against the
+// independent fixture. Its comparison never supplies a build check or a dump match.
+function bindRestores(
+  requiredRestores: RestoreSet['requiredRestores'],
+  { action, revision, pin, profileDigest, candidate }: z.infer<typeof inputs>,
+): BoundRestores {
+  return {
+    requiredRestores,
+    compareRollback(rollback): RestoreComparison {
+      const differences: RollbackDifference[] = [];
+      const scenario = rollback.kind === 'offline-rollback' ? 'planned-rollback' : 'misrouted';
+      if (action !== scenario) differences.push('scenario');
+      if (!rollback.matchesRevision(revision)) differences.push('revision');
+      if (rollback.comparePreviousPin(pin) !== 'match') differences.push('previousPin');
+      if (rollback.compareCandidatePin(candidate.pin) !== 'match') differences.push('candidatePin');
+      if (profileDigest !== fixturePrevious) differences.push('source');
+      if (candidate.profileDigest !== fixtureCandidate) differences.push('target');
+      return {
+        differences,
+        missing: absentRestores(rollback.requiredRestores, requiredRestores),
+        extra: absentRestores(requiredRestores, rollback.requiredRestores),
+      };
+    },
   };
 }
 
@@ -532,8 +591,9 @@ export function inspectDrillDetails(
         .map(({ section }) => section);
       if (sections.length) missing.push({ label, sections });
     }
+    const restores = bindRestores(requiredRestores, recovery);
     if (missing.length || missingOwners.length) {
-      const gaps = { kind: 'incomplete', missing, missingOwners } as const;
+      const gaps = { kind: 'incomplete', missing, missingOwners, ...restores } as const;
       // Repeating a run cannot supply absent owners or prove freshness without both IDs.
       if (missingOwners.length || !runIdentity.safeParse(parsed.data).success) return gaps;
       return { ...gaps, recheck: bindRecheck(null, recovery, parsed.data, recheck) };
@@ -545,6 +605,7 @@ export function inspectDrillDetails(
     };
     return {
       kind: recovery.action === 'planned-rollback' ? 'planned' : recovery.action,
+      ...restores,
       ...checks,
     };
   } catch {
