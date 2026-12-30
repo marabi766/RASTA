@@ -794,7 +794,9 @@ function ClaimFields({
   const banner =
     state.kind === 'NOT_FOUND' ? (
       <Alert tone="danger">
-        دارایی، بیمه‌نامه، پرونده یا مدرک مورد نظر در دسترس نیست. کد پیگیری: {state.correlationId}
+        دارایی، بیمه‌نامه، پرونده یا مدرک مورد نظر در دسترس نیست.{' '}
+        {!filing && 'صفحه را تازه کنید و مدرک را دوباره انتخاب کنید. '}
+        کد پیگیری: {state.correlationId}
       </Alert>
     ) : (
       <Banner state={state} forbidden="اجازهٔ ثبت یا تکمیل این پروندهٔ خسارت را ندارید." />
@@ -856,6 +858,11 @@ function ClaimFields({
               label={filing ? 'بیمه‌نامهٔ زمان حادثه' : 'مدرک از پروندهٔ همین دارایی'}
               required
               error={errors.selection}
+              hint={
+                filing
+                  ? undefined
+                  : 'برای تشخیص مدارک هم‌نام، نوع و تاریخ‌های صدور و انقضا را بررسی کنید. مدارک با مشخصات یکسان نمایش داده نمی‌شوند.'
+              }
             >
               {(control) => (
                 <select
