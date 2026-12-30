@@ -448,10 +448,17 @@ function PaymentCase({
       return <NoAccessState />;
     case 'STALE':
       return (
-        <EmptyState
-          title="پیوند پروندهٔ بازپرداخت دیگر معتبر نیست"
-          description="از سوابق کیف پول، پرداخت را دوباره انتخاب کنید."
-        />
+        <div id={DETAIL_HEADING} dir="rtl">
+          <EmptyState
+            title="پیوند پروندهٔ بازپرداخت دیگر معتبر نیست"
+            description="از سوابق کیف پول، پرداخت را دوباره انتخاب کنید. شناسه و زمان درخواست را در همان ردیف بررسی کنید."
+            action={
+              <ButtonLink href={walletReviewHref(context)} referrerPolicy="no-referrer">
+                انتخاب دوبارهٔ پرداخت از سوابق
+              </ButtonLink>
+            }
+          />
+        </div>
       );
     case 'MISSING':
       return (
@@ -577,7 +584,7 @@ export default async function ReconciliationPage({
         title={fromPayment ? 'پروندهٔ بازپرداخت' : TITLE}
         description="ارجاع برای بررسی به معنی تکمیل بازپرداخت نیست."
         actions={
-          <ButtonLink tone="secondary" href={walletHref}>
+          <ButtonLink tone="secondary" href={walletHref} referrerPolicy="no-referrer">
             بازگشت به کیف پول
           </ButtonLink>
         }
