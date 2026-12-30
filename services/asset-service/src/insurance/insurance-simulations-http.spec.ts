@@ -2846,6 +2846,71 @@ describe('POST insurance-simulations', () => {
       }
     });
 
+    it('returns the original bound receipt when a simulator becomes comparison-only', async () => {
+      const { body, selected, sibling } = await reviewSale('sampleB', false);
+      const issued = simulationResponseSchema.parse((await caller().send(body).expect(200)).body);
+      if (issued.status !== 'SIMULATED') throw new Error('Missing sale receipt');
+      jest.setSystemTime(new Date(window.validFrom));
+      salePolicies = [];
+      selected.quote.mockClear();
+      sibling.quote.mockClear();
+      const quotes = {
+        sampleA: sibling,
+        sampleB: {
+          adapterId: selected.adapterId,
+          quote: selected.quote,
+          capability: 'COMPARISON_ONLY' as const,
+        },
+      };
+      await restart(service(enabled, undefined, { quotes }));
+      audit.mockClear();
+      const status = { ...body, operation: 'NEW_SALE_STATUS' };
+      await post().send(status).expect(401);
+      await caller().set('test-role', 'DRIVER').send(status).expect(403);
+      await caller().set('test-org', 'org-b').send(status).expect(404);
+      await caller().set('test-user', 'another').send(status).expect(422);
+      await caller().set('Idempotency-Key', randomUUID()).send(body).expect(422);
+      await caller()
+        .send({ ...status, selection: { ...body.selection, offer: second } })
+        .expect(422);
+      expectSaleAudit('FAILED');
+      for (const command of [status, body]) {
+        await caller()
+          .send(command)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, issued);
+      }
+      expectSaleAudit('SIMULATED');
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: 'NEW_SALE_STATUS', status: 'SIMULATED' }),
+      );
+      expectNotDisclosed(
+        [issued, audit.mock.calls],
+        [
+          key,
+          token,
+          body.selection.adapterBinding,
+          first.premiumMinor,
+          first.deductibleMinor,
+          second.premiumMinor,
+          selected.adapterId,
+        ],
+      );
+      expectNotDisclosed(audit.mock.calls, [issued.reference]);
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      for (const adapter of [selected, sibling]) {
+        expect(adapter.quote).not.toHaveBeenCalled();
+        expect(adapter.lookup).not.toHaveBeenCalled();
+        expect(adapter.simulate).toHaveBeenCalledTimes(adapter === selected ? 1 : 0);
+      }
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(writePolicy).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    });
+
     it('reads only the authenticated saved sale after UTC rollover and adapter retirement', async () => {
       const { body, selected, sibling } = await reviewSale('sampleB', false);
       const issued = simulationResponseSchema.parse((await caller().send(body).expect(200)).body);
