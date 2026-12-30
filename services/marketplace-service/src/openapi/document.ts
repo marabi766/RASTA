@@ -195,6 +195,7 @@ const READ_ONE = [...COMMON, 404] as const;
 const WRITE = [...COMMON, 400, 404, 409, 422] as const;
 
 const PURCHASE_EVIDENCE = 'GET /v1/internal/orders/{id}/purchase-evidence';
+const RECEIPT_RECONCILIATION = 'POST /v1/internal/returns/{id}/receipt-reconciliation';
 
 const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/orders': COMMON,
@@ -226,6 +227,7 @@ const ERRORS: Record<string, readonly number[]> = {
   [PURCHASE_EVIDENCE]: READ_ONE,
   'GET /v1/internal/returns/{id}': READ_ONE,
   'POST /v1/internal/returns/{id}/dispatch-reservation': [...COMMON, 404, 409, 422],
+  [RECEIPT_RECONCILIATION]: [...COMMON, 400, 404, 422, 503, 504],
 };
 
 export { INTERNAL_TOKEN_SCHEME };
@@ -240,6 +242,7 @@ export const SERVICE_ROUTES: Readonly<Record<string, ServiceRouteUsers>> = {
   [PURCHASE_EVIDENCE]: 'users-refused',
   'GET /v1/internal/returns/{id}': 'users-refused',
   'POST /v1/internal/returns/{id}/dispatch-reservation': 'users-refused',
+  [RECEIPT_RECONCILIATION]: 'users-refused',
 };
 
 /**
@@ -323,7 +326,14 @@ export function enrichOpenApiDocument(
       const internalStatus: Record<number, string> =
         key === PURCHASE_EVIDENCE
           ? { ...INTERNAL_STATUS_TEXT, 404: 'No verified purchase for the signed buyer.' }
-          : INTERNAL_STATUS_TEXT;
+          : key === RECEIPT_RECONCILIATION
+            ? {
+                ...INTERNAL_STATUS_TEXT,
+                403:
+                  INTERNAL_STATUS_TEXT[403] +
+                  ' This route also refuses calls when receipt reconciliation is disabled.',
+              }
+            : INTERNAL_STATUS_TEXT;
 
       const body = REQUEST_BODIES[key];
       if (body) {
@@ -371,10 +381,13 @@ export function enrichOpenApiDocument(
           : method.toUpperCase() === 'POST' && !body
             ? '200'
             : successStatus(method);
-      operation.responses[success] = {
-        description: 'Success',
-        content: { 'application/json': { schema: SUCCESS_SCHEMAS[key] ?? {} } },
-      };
+      operation.responses[success] =
+        success === '204'
+          ? { description: 'No content' }
+          : {
+              description: 'Success',
+              content: { 'application/json': { schema: SUCCESS_SCHEMAS[key] ?? {} } },
+            };
 
       const partsRoute =
         path === '/v1/orders' ||
