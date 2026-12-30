@@ -550,7 +550,12 @@ function claimFollowUps(
               ثبت درخواست اصلاح‌شده
             </Link>
           ),
-          draft: { anchor: claim.anchor, policy: anchor, incidentAt },
+          draft: {
+            anchor: claim.anchor,
+            policy: anchor,
+            incidentAt,
+            documents: claim.correctionDocuments ?? null,
+          },
         });
       }
     }
