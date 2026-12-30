@@ -211,6 +211,29 @@ async function sha256(bytes: BufferSource): Promise<string> {
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// A repeatable local reference, never a signature. The matched report already binds
+// both builds and profiles to the manifest. Include the separate restore list too.
+export async function recoveryReference(
+  { dumps, targets }: InventoryPair,
+  report: Inventory,
+): Promise<string | null> {
+  if (!dumps || !targets) return null;
+  try {
+    const encoder = new TextEncoder();
+    const inputs = [dumps, targets, report];
+    // File.text() can strip a BOM or replace malformed UTF-8.
+    if (
+      inputs.some(({ raw, size }) => raw.includes('\uFFFD') || encoder.encode(raw).length !== size)
+    )
+      return null;
+    const bundle = JSON.stringify(['rasta-recovery-review-v1', ...inputs.map(({ raw }) => raw)]);
+    const reference = await sha256(encoder.encode(bundle));
+    return digest.test(reference) ? reference : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readExactBytes(file: File, expected: number): Promise<ArrayBuffer | null> {
   if (file.size !== expected) return null;
   const part = file.slice(0, expected + 1);

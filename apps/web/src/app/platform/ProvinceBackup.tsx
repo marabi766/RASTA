@@ -1,6 +1,6 @@
 'use client';
 
-import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Download, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import {
   Fragment,
   useEffect,
@@ -21,6 +21,7 @@ import {
   MAX_DUMP_BYTES,
   MAX_LIST_BYTES,
   readExactBytes,
+  recoveryReference,
   verifyDump,
   verifyDumpSet,
   type BackupTarget,
@@ -64,6 +65,7 @@ type ComparisonField = {
 };
 type Selection = {
   selection: number;
+  reference: string | null;
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
 };
 type ReportResult<T> =
@@ -82,9 +84,17 @@ function matchingEvidence(outcome: string): string {
   return `شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش تمرین، ${outcome}. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.`;
 }
 
-function rejectionEvidence(reason: string): string {
-  return matchingEvidence(`ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد`);
+function rejectionOutcome(reason: string): string {
+  return `ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد`;
 }
+
+const outcomes: Record<MatchedDrill['kind'], string> = {
+  planned:
+    'ساخت پیشنهادی بررسی سلامت را گذراند و در بازگشت برنامه‌ریزی‌شده، ساخت قبلی بازگردانده شد',
+  misrouted: rejectionOutcome('خطای مسیر پاداش'),
+  exposed: rejectionOutcome('باز بودن غیرمجاز مسیر انبارها'),
+  '503': rejectionOutcome('پاسخ ۵۰۳ در بررسی سلامت'),
+};
 
 const messages: Record<ReportResult<DrillInspection>['kind'], string> = {
   reading: 'در حال بررسی گزارش تمرین…',
@@ -97,12 +107,10 @@ const messages: Record<ReportResult<DrillInspection>['kind'], string> = {
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
   incomplete:
     'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید و گزارش نهایی را دوباره انتخاب کنید.',
-  planned: matchingEvidence(
-    'ساخت پیشنهادی بررسی سلامت را گذراند و در بازگشت برنامه‌ریزی‌شده، ساخت قبلی بازگردانده شد',
-  ),
-  misrouted: rejectionEvidence('خطای مسیر پاداش'),
-  exposed: rejectionEvidence('باز بودن غیرمجاز مسیر انبارها'),
-  '503': rejectionEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
+  planned: matchingEvidence(outcomes.planned),
+  misrouted: matchingEvidence(outcomes.misrouted),
+  exposed: matchingEvidence(outcomes.exposed),
+  '503': matchingEvidence(outcomes['503']),
 };
 
 function buildPinField(
@@ -249,6 +257,91 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one', string> = {
   unreadable: 'خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد. فایل را دوباره انتخاب کنید.',
 };
 
+const reviewOnly =
+  'این چک‌لیست فقط برای بازبینی شواهد تمرین آفلاین است و مجوز بازیابی، راه‌اندازی یا استقرار نیست.';
+
+function RecoveryChecklist({
+  drill: { kind, reference, comparisons },
+  count,
+  complete,
+}: {
+  drill: MatchedDrill & Selection;
+  count: number | null;
+  complete: boolean;
+}): ReactElement {
+  const hint = useId();
+  const pending: string[] = [];
+  if (count === null) pending.push('فهرست بازیابی همین بسته را هم انتخاب کنید.');
+  else if (!reference)
+    pending.push(
+      'شناسهٔ بسته محاسبه نشد. هر دو فهرست و گزارش اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
+    );
+  if (!complete) pending.push('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.');
+  if (comparisons.comparePreviousPin !== 'match') pending.push('شناسهٔ ساخت قبلی را تطبیق دهید.');
+  if (comparisons.compareCandidatePin !== 'match')
+    pending.push('شناسهٔ ساخت پیشنهادی را تطبیق دهید.');
+  if (comparisons.compareCandidateProfileDigest !== 'match')
+    pending.push('اثر انگشت نمایهٔ مقصد را تطبیق دهید.');
+  if (pending.length || count === null || !reference)
+    return (
+      <div role="status" className="space-y-1">
+        <p className="font-semibold">موارد باقی‌مانده برای دریافت چک‌لیست بازبینی</p>
+        <ul className="list-inside list-disc">
+          {pending.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      </div>
+    );
+
+  // Only closed outcome text, a verified count and an opaque bundle reference leave the page.
+  const contents = [
+    'چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۱',
+    reviewOnly,
+    'شناسهٔ بسته برای مقایسه پس از بررسی دوبارهٔ همین فایل‌ها (SHA-256)',
+    reference,
+    '',
+    'تطبیق‌های محلی',
+    `هر دو فهرست با نمایهٔ فعال و هر ${fa.format(count)} پایگاه داده هم‌خوان‌اند. اندازه و اثر انگشت SHA-256 همهٔ فایل‌های پشتیبان با فهرست مطابقت دارد.`,
+    'شناسه‌های ساخت قبلی و پیشنهادی و اثر انگشت نمایهٔ مقصد با مقادیر ارائه‌شده مطابقت دارند.',
+    '',
+    'طبق گزارش تمرین با داده‌های ساختگی',
+    'پوشش پایگاه‌های داده در تمرین، بازگشت و فهرست بازیابی پیش از راه‌اندازی کامل است. پاک‌سازی پایان یافته است.',
+    'مسیرهای سفارش مستقیم قطعه، تقاضای گروهی و استعلام محرمانه در ساخت قبلی بررسی شده‌اند.',
+    outcomes[kind] + '.',
+    '',
+    'موارد باز پیش از ادامه',
+    '□ هنگام ادامه، هر دو فهرست، گزارش، فایل‌های پشتیبان، شناسه‌های ساخت و نمایهٔ مقصد را دوباره بررسی کنید. اگر شناسهٔ بسته متفاوت است، ادامه ندهید.',
+    ...(kind === 'planned'
+      ? []
+      : ['□ ساخت ردشده را به کار نبرید. پس از رفع علت رد، تمرین را تکرار کنید.']),
+    '□ اصالت و تازگی فایل‌ها، نسخهٔ کد و مجوزها را با سوابق مستقل بررسی کنید.',
+    '□ سازگاری ساخت قبلی با داده‌های جاری را بررسی کنید. پشتیبان قدیمی را روی داده‌های جاری ننویسید.',
+    '□ بازیابی همهٔ فایل‌های اصلی را در محیط جداگانه و خالی بیازمایید. پیشنهاد راه‌اندازی فقط برای ساخت قبلی در همان محیط تمرین است.',
+    '□ نتیجه را برای تصمیم‌گیری به مسئول مجاز تحویل دهید. بازیابی واقعی در این بررسی انجام نشده است.',
+  ].join('\n');
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <p id={hint}>
+        {reviewOnly} برای ادامه، همین فایل‌ها را دوباره بررسی و شناسهٔ بسته را با چک‌لیست قبلی
+        مقایسه کنید.
+      </p>
+      <p className="break-all text-content-muted">
+        شناسهٔ بسته <bdi dir="ltr">{reference}</bdi>
+      </p>
+      <a
+        className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
+        download="rasta-province-recovery-review.txt"
+        aria-describedby={hint}
+      >
+        <Download size={17} aria-hidden />
+        دریافت چک‌لیست بازبینی بازیابی
+      </a>
+    </div>
+  );
+}
+
 type DumpSetStatus = DumpSetCheck | { kind: 'reading'; current: number };
 
 function dumpSetMessage(status: DumpSetStatus, count: number): string {
@@ -267,14 +360,21 @@ function dumpSetMessage(status: DumpSetStatus, count: number): string {
   }
 }
 
-function DumpVerification({ entries }: { entries: readonly DumpEntry[] }): ReactElement {
+function DumpVerification({
+  entries,
+  batch,
+  setBatch,
+}: {
+  entries: readonly DumpEntry[];
+  batch: DumpSetStatus | null;
+  setBatch: (next: DumpSetStatus | null) => void;
+}): ReactElement {
   const picker = useId();
   const hint = useId();
   const setPicker = useId();
   const ticket = useRef(0);
   const [selected, setSelected] = useState('');
   const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
-  const [batch, setBatch] = useState<DumpSetStatus | null>(null);
   const entry = selected ? entries[Number(selected)] : undefined;
   const oversized = entry && entry.bytes > MAX_DUMP_BYTES;
   const reading = status === 'reading' || batch?.kind === 'reading';
@@ -544,10 +644,11 @@ function BackupView({ services, source }: Props): ReactElement {
   const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
-  const [{ result, pair, entries }, setSelection] = useState<{
+  const [{ result, pair, entries, batch }, setSelection] = useState<{
     result: Result;
     pair: InventoryPair;
     entries?: readonly DumpEntry[];
+    batch?: DumpSetStatus | null;
   }>({
     result: null,
     pair: {},
@@ -562,6 +663,7 @@ function BackupView({ services, source }: Props): ReactElement {
       reportSource?.manifestHash
         ? inspectDrillDetails(raw, reportSource.manifestHash, source, services)
         : { kind: 'unverified' },
+    reportSource?.kind === 'listed' ? pair : undefined,
   );
 
   function reset(): void {
@@ -712,7 +814,17 @@ function BackupView({ services, source }: Props): ReactElement {
           )}
         </div>
         {manifestSource?.manifestHash && entries && (
-          <DumpVerification key={manifestSource.manifestHash} entries={entries} />
+          <DumpVerification
+            key={manifestSource.manifestHash}
+            entries={entries}
+            batch={batch ?? null}
+            setBatch={(next) =>
+              // Even identical manifests get fresh entries on inventory replacement.
+              setSelection((current) =>
+                current.entries === entries ? { ...current, batch: next } : current,
+              )
+            }
+          />
         )}
         {reportSource?.manifestHash && (
           <div className="space-y-2 border-t border-border pt-3">
@@ -777,6 +889,13 @@ function BackupView({ services, source }: Props): ReactElement {
                 </ul>
               )}
             </ReportReview>
+            {evidence && 'compareCandidateProfileDigest' in evidence && (
+              <RecoveryChecklist
+                drill={evidence}
+                count={reportSource.kind === 'listed' ? reportSource.count : null}
+                complete={batch?.kind === 'match'}
+              />
+            )}
           </div>
         )}
       </div>
@@ -792,6 +911,7 @@ function selectedBuild(
 
 function useReport<T extends DrillInspection | StandaloneRollback>(
   inspect: (raw: string) => T,
+  inventories?: InventoryPair,
 ): {
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
@@ -847,9 +967,15 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     }
     if (current !== ticket.current) return;
     try {
-      setEvidence({ ...inspect(raw), selection: current, comparisons: {} });
+      const result = inspect(raw);
+      const reference =
+        inventories && 'compareCandidateProfileDigest' in result
+          ? await recoveryReference(inventories, { raw, size: file.size })
+          : null;
+      if (current === ticket.current)
+        setEvidence({ ...result, selection: current, reference, comparisons: {} });
     } catch {
-      setEvidence({ kind: 'unverified' });
+      if (current === ticket.current) setEvidence({ kind: 'unverified' });
     }
   }
 
