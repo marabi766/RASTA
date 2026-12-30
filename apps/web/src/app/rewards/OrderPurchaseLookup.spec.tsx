@@ -5,16 +5,20 @@ import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type * as CredentialFetchModule from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
-import { findPurchasePoints } from './actions';
+import { submitOrderPurchaseLookup, type OrderPurchaseState } from './order-purchase-action';
+import { OrderPurchaseForm } from './OrderPurchaseForm';
 import { OrderPurchaseLookup } from './OrderPurchaseLookup';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -63,6 +67,7 @@ function member(roles = ['DRIVER'], organizationId = owner.organizationId): WebS
 
 const buyer = member();
 const switched = member(['DRIVER'], 'ORG-B');
+const ready = { kind: 'READY' } as const;
 
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
@@ -70,6 +75,7 @@ beforeEach(() => {
     modules: ['parts', 'rewards'],
   });
   jest.mocked(currentSession).mockReset().mockResolvedValue(buyer);
+  jest.mocked(missingSessionReason).mockReset().mockResolvedValue('NO_SESSION');
   gateway.mockReset();
 });
 
@@ -80,7 +86,12 @@ afterEach(() => {
 
 function renderedForm(): { html: string; form: FormData } {
   const element = OrderPurchaseLookup({ session: buyer, order });
-  expect(element).toMatchObject({ type: 'form', props: { action: findPurchasePoints } });
+  expect(element?.type).toBe(OrderPurchaseForm);
+  expect(element?.props).toEqual({
+    orderId: order.id,
+    csrfToken: buyer.csrfToken,
+    submissionId: expect.any(String),
+  });
   const html = renderToStaticMarkup(element);
   const form = new FormData();
   for (const [, name, value] of html.matchAll(
@@ -91,9 +102,18 @@ function renderedForm(): { html: string; form: FormData } {
   return { html, form };
 }
 
-async function submit(form: FormData): Promise<URL> {
+async function unavailable(form: FormData): Promise<OrderPurchaseState> {
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+  const state = await submitOrderPurchaseLookup(ready, form);
+  expect(state).toEqual({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' });
+  expect(gateway).not.toHaveBeenCalled();
+  return state;
+}
+
+async function submit(form: FormData, previous: OrderPurchaseState = ready): Promise<URL> {
   try {
-    await findPurchasePoints(form);
+    await submitOrderPurchaseLookup(previous, form);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('/rewards?')) {
       return new URL(error.message, 'http://portal.test');
@@ -125,10 +145,13 @@ it('renders a fresh protected form without displaying the reference or claiming 
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('posts only the completed order reference and opens a signed detail for its owner', async () => {
+it('retries the same form with the refreshed session and opens a signed detail for its owner', async () => {
   const { form } = renderedForm();
+  const previous = await unavailable(form);
+  const refreshed = member(['OPERATOR']);
+  jest.mocked(currentSession).mockResolvedValueOnce(refreshed);
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
-  const url = await submit(form);
+  const url = await submit(form, previous);
   expect(gateway).toHaveBeenCalledTimes(1);
   const request = gateway.mock.calls[0];
   expect(String(request?.[0])).toBe(
@@ -139,18 +162,18 @@ it('posts only the completed order reference and opens a signed detail for its o
     body: JSON.stringify({ orderId: order.id }),
   });
   const headers = new Headers(request?.[1].headers);
-  expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+  expect(headers.get('authorization')).toBe('Bearer ' + refreshed.accessToken);
   expect(headers.get('x-organization-id')).toBe(owner.organizationId);
   expect(headers.has('idempotency-key')).toBe(false);
   expect(url.pathname + url.hash).toBe('/rewards#recent-grants');
   const detail = url.searchParams.get('detail');
   expect(Object.fromEntries(url.searchParams)).toEqual({
-    ctx: pageContext(buyer),
+    ctx: pageContext(refreshed),
     history: 'purchases',
     detail,
   });
   const schema = z.strictObject({ grantId: z.string() });
-  expect(verifyPayload(buyer, 'reward-purchase', detail, schema)).toEqual({ grantId });
+  expect(verifyPayload(refreshed, 'reward-purchase', detail, schema)).toEqual({ grantId });
   expect(verifyPayload(switched, 'reward-purchase', detail, schema)).toBeNull();
   expectNotDisclosed(url.href, [
     order.id,
@@ -192,10 +215,27 @@ it.each(['parts', 'rewards'])('requires both modules when only %s is enabled', a
   });
 });
 
-it('refuses a form carried across organizations even with the same login and CSRF token', async () => {
+it('redirects a signed-out retry to login without sending the order reference', async () => {
   const { form } = renderedForm();
-  jest.mocked(currentSession).mockResolvedValue(switched);
-  expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+  const previous = await unavailable(form);
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  await expect(submitOrderPurchaseLookup(previous, form)).rejects.toThrow(
+    new Error('/login?returnTo=/rewards'),
+  );
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('rejects a retry across organizations even with the same login and CSRF token', async () => {
+  const { form } = renderedForm();
+  const previous = await unavailable(form);
+  jest.mocked(currentSession).mockResolvedValueOnce(switched);
+  const url = await submit(form, previous);
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    ctx: pageContext(switched),
+    history: 'purchases',
+    lookup: 'stale',
+  });
+  expectNotDisclosed(url.href, [order.id, grantId, owner.organizationId, owner.userId]);
   expect(gateway).not.toHaveBeenCalled();
 });
 
@@ -219,6 +259,14 @@ it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderId'])(
   },
 );
 
+it.each(['recheck', 'purchaseReturn'])('rejects an injected %s on retry', async (field) => {
+  const { form } = renderedForm();
+  const previous = await unavailable(form);
+  form.append(field, 'other');
+  expect((await submit(form, previous)).searchParams.get('lookup')).toBe('stale');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it('returns no detail for a completed order with no award', async () => {
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
   const url = await submit(renderedForm().form);
@@ -233,8 +281,10 @@ it.each([
   { ...owner, organizationId: 'ORG-B' },
   { ...owner, userId: 'USR-B' },
 ])('withholds a result belonging to another owner (%j)', async (foreign) => {
+  const { form } = renderedForm();
+  const previous = await unavailable(form);
   gateway.mockResolvedValueOnce(Response.json({ ...foreign, grantId }));
-  const url = await submit(renderedForm().form);
+  const url = await submit(form, previous);
   expect(gateway).toHaveBeenCalledTimes(1);
   expect(Object.fromEntries(url.searchParams)).toEqual({
     ctx: pageContext(buyer),
