@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import type { ReactElement, ReactNode } from 'react';
 
 import { AppShell, PageHeader, TopBar } from '@/ui';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import type { WebSession } from '@/server/session';
 import { fetchSuppliers, type SupplierPage } from '@/server/suppliers';
@@ -15,7 +16,7 @@ import { ownSupplierPath } from '@/app/marketplace/offers/SellerOffersView';
 
 import { RegisterSupplierForm } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
-import { supplierDirectoryParams, type SupplierDirectoryQuery } from './supplier-directory';
+import { supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordScope, type SupplierRecordScope } from './supplier-record-link';
 import { actingScope } from '@/server/session-organization';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
@@ -37,15 +38,11 @@ export const dynamic = 'force-dynamic';
 // Two rows suffice to detect ambiguity. The detail page alone reads private performance.
 const SUPPLIER_MATCH_LIMIT = 2;
 
-async function offPageSupplierPath(
+async function lookupOwnerPath(
   session: WebSession,
   owner: { organizationId: string; scope: SupplierRecordScope },
-  query: SupplierDirectoryQuery,
   page: SupplierPage,
 ): Promise<string | null> {
-  if (!query.status && !query.capability && !query.cursor && !page.hasMore) return null;
-  if (page.items.some((row) => row.organizationId === owner.organizationId)) return null;
-
   // Use only the acting organization, independent of the directory filters and cursor.
   const result = await fetchSuppliers(session, {
     organizationIds: [owner.organizationId],
@@ -55,7 +52,16 @@ async function offPageSupplierPath(
   const { items, hasMore, nextCursor } = result.data;
   if (hasMore || nextCursor !== null || items.length !== 1) return null;
   const supplier = items[0];
-  if (!supplier?.displayName.trim() || page.items.some((row) => row.id === supplier.id))
+  if (!supplier?.displayName.trim()) return null;
+
+  // A visible row can corroborate the scoped read, never replace or contradict it.
+  const related = page.items.filter(
+    (row) => row.id === supplier.id || row.organizationId === owner.organizationId,
+  );
+  if (
+    related.length > 1 ||
+    related.some((row) => row.id !== supplier.id || row.organizationId !== owner.organizationId)
+  )
     return null;
   return ownSupplierPath(owner, supplier);
 }
@@ -78,18 +84,27 @@ export default async function SuppliersPage({
   ]);
   const actor = supplierActor(session);
   const scope = supplierRecordScope(session);
+  const context = pageContext(session);
+  const offPage =
+    result.kind === 'OK' &&
+    (query.status || query.capability || query.cursor || result.data.hasMore) &&
+    !result.data.items.some((row) => row.organizationId === actor?.organizationId);
+  // An older session cookie may have held a registration for a different organization.
+  const reviewRegistration = unresolved.kind === 'PENDING' && !unresolved.request.former;
   const ownerPath =
     result.kind === 'OK' &&
+    (offPage || reviewRegistration) &&
     scope &&
     actor?.organizationId &&
     canActAsSupplier(actor, actor.organizationId)
-      ? await offPageSupplierPath(
-          session,
-          { organizationId: actor.organizationId, scope },
-          query,
-          result.data,
-        )
+      ? await lookupOwnerPath(session, { organizationId: actor.organizationId, scope }, result.data)
       : null;
+  const registrationReview = reviewRegistration
+    ? {
+        recordHref: ownerPath ? contextHref(context, ownerPath, query, { bindPath: true }) : null,
+        retryHref: contextHref(context, '/suppliers', query, { bindPath: true }),
+      }
+    : null;
 
   return (
     <AppShell
@@ -109,10 +124,10 @@ export default async function SuppliersPage({
       <div className="mt-4">
         <SuppliersScreen
           result={result}
-          query={{ ...query, context: pageContext(session) }}
+          query={{ ...query, context }}
           ownOrganizationId={actor?.organizationId ?? null}
           supplierScope={scope}
-          ownerPath={ownerPath}
+          ownerPath={offPage ? ownerPath : null}
           register={
             actor && canRegisterSupplier(actor) ? (
               <div className="flex flex-col gap-4">
@@ -121,6 +136,7 @@ export default async function SuppliersPage({
                   pending={unresolved}
                   supplierId={null}
                   query={params}
+                  registrationReview={registrationReview}
                 />
                 <RegisterSupplierForm
                   key={unresolved.kind === 'NONE' ? 'open' : 'held'}
