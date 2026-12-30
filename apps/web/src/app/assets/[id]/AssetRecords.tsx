@@ -588,7 +588,9 @@ function policyRefresh(
 ): InsurancePolicySummary['verificationRefresh'] {
   const refresh = policy.verificationRefresh;
   return policy.verification &&
-    (policy.verification.result === 'UNAVAILABLE' || policy.issuance) &&
+    (policy.verification.result === 'UNAVAILABLE' ||
+      policy.verification.result === 'MISMATCH' ||
+      policy.issuance) &&
     refresh &&
     refresh.assetId === assetId &&
     refresh.policyId === policy.id

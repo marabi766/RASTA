@@ -3115,7 +3115,9 @@ export async function fetchInsurancePolicies(
       ...(canReview &&
       organizationId &&
       row.verification &&
-      (row.verification.result === 'UNAVAILABLE' || issuance) &&
+      (row.verification.result === 'UNAVAILABLE' ||
+        row.verification.result === 'MISMATCH' ||
+        issuance) &&
       policyId.safeParse(row.id).success
         ? {
             ...(issuance ? { issuance } : {}),

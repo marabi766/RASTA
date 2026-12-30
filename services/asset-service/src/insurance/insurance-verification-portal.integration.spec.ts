@@ -1,8 +1,9 @@
 import { Logger, type INestApplication } from '@nestjs/common';
 import { z } from 'zod';
-import { loadProvinceProfile } from '@rasta/config';
+import * as configModule from '@rasta/config';
 import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
+import { exerciseMismatchRecovery } from '../../test/insurance-mismatch';
 import {
   connectInsurancePortal,
   createInsurancePortalApp,
@@ -24,7 +25,7 @@ import { fixtureVerification, type PolicyVerificationAdapter } from './policy-ve
 // The portal normally reads the insurance-only test deployment. Exercise both
 // sides with the same validated profile without changing the worker environment.
 jest.mock('@rasta/config', () => {
-  const config = jest.requireActual<typeof import('@rasta/config')>('@rasta/config');
+  const config = jest.requireActual<typeof configModule>('@rasta/config');
   return {
     ...config,
     loadProvinceProfile: () =>
@@ -36,7 +37,7 @@ jest.mock('@rasta/config', () => {
 
 const session = portalSession('ORG-DEH-0001', 'FLEET_MANAGER', 'USR-BUYER');
 const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
-  JSON.stringify(loadProvinceProfile()),
+  JSON.stringify(configModule.loadProvinceProfile()),
 );
 const assetId = 'AST-SEED-0001';
 const now = new Date('2028-02-28T23:59:30Z');
@@ -223,6 +224,31 @@ describe('portal policy verification through the asset service', () => {
   async function historySelection(): Promise<z.infer<typeof target>> {
     return (await historySelections())[0];
   }
+
+  it('rechecks a saved mismatch without issuance only while the same owner holds the policy', async () => {
+    const simulate = jest.spyOn(renewalProvider, 'simulate');
+    afterPolicies.mockImplementationOnce(() => {
+      issuance.lookupPolicy.mockClear();
+      policies.reverse();
+    });
+    const refresh = await exerciseMismatchRecovery(
+      app,
+      session,
+      selected,
+      sibling.policyNumber,
+      verification,
+    );
+    generation += 1;
+    await expect(refresh()).resolves.toStrictEqual([]);
+    expect(verification.lookup).toHaveBeenCalledTimes(2);
+    const issuanceScope = { ...owner, policyId: selected.id };
+    expect(issuance.lookupPolicy.mock.calls).toEqual([[issuanceScope], [issuanceScope]]);
+    expectNotDisclosed(reads.slice(1), [sibling.id, sibling.policyNumber, selected.documentId]);
+    expect(privateReads).toHaveLength(0);
+    expect(posts).toHaveLength(0);
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
 
   it('recovers only the signed policy after reordering even when both sibling adapters stall', async () => {
     const selection = await historySelection();

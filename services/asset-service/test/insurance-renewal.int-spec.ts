@@ -21,6 +21,7 @@ import {
   recoveryHistorySize,
   seedRecoveryHistory,
 } from './insurance-attempt-store';
+import { exerciseMismatchRecovery } from './insurance-mismatch';
 import {
   connectInsurancePortal,
   createInsurancePortalApp,
@@ -837,8 +838,52 @@ describe('durable fixture renewal', () => {
         await expect(second.client.outboxMessage.count({ where })).resolves.toBe(0);
       });
     };
-    return { policy, target, replicas, record, expectStored };
+    return { actor, policy, target, replicas, record, expectStored };
   }
+
+  it('rechecks a stored mismatch only for its original owner without issuing or renewing', async () => {
+    const { actor, policy, target, replicas, expectStored } = await storedPortalPolicies();
+    const { repository } = replicas[0];
+    const session = portalSession(target.organizationId);
+    const verification: jest.Mocked<PolicyVerificationAdapter> = { lookup: jest.fn() };
+    const provider = new FixtureNewSaleProvider();
+    const app = await startRenewalPortal(repository, provider, verification);
+    try {
+      const simulate = jest.spyOn(provider, 'simulate');
+      const { posts, reads } = observePortalRenewal(
+        repository,
+        session,
+        target,
+        policy.id,
+        () => app,
+      );
+      const refresh = await exerciseMismatchRecovery(
+        app,
+        session,
+        target,
+        policy.policyNumber,
+        verification,
+      );
+      // The same tenant holds the asset again, but the saved selection predates the transfer.
+      const { organizationId, assetId, ownershipGeneration } = target;
+      const transfer = await asActor(actor, () =>
+        second.client.asset.updateMany({
+          where: { organizationId, id: assetId, ownershipGeneration },
+          data: { ownershipGeneration: { increment: 2 }, updatedBy: actor.userId },
+        }),
+      );
+      expect(transfer.count).toBe(1);
+      await expect(refresh()).resolves.toStrictEqual([]);
+      expect(verification.lookup).toHaveBeenCalledTimes(2);
+      expect(posts).toHaveLength(0);
+      expect(simulate).not.toHaveBeenCalled();
+      expect(reads).toEqual(Array(4).fill('private, no-store'));
+      await expectStored(0);
+    } finally {
+      jest.restoreAllMocks();
+      await app.close();
+    }
+  });
 
   it('dispatches concurrent signed renewals once and recovers only the selected policy after restart without the original key', async () => {
     const { policy, target, replicas, expectStored } = await storedPortalPolicies();
