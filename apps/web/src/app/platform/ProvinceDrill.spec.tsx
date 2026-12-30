@@ -529,6 +529,25 @@ it.each([
   }
 });
 
+it('offers only a private manifest comparison for a local drill with a different backup', () => {
+  const inspect = (text: string) =>
+    inspectDrillDetails(text, hash(manifest.trimEnd()), source, services);
+  const result = inspect(raw);
+  expect(result.kind).toBe('mismatch');
+  if (result.kind !== 'mismatch') return;
+  expect(result.compareManifest?.(hash(manifest))).toBe('match');
+  expect(result.compareManifest?.(hash(manifest.trimEnd()))).toBe('mismatch');
+  expect(result.compareManifest?.('')).toBe('invalid');
+  expect(JSON.stringify(result)).toBe(JSON.stringify({ kind: 'mismatch' }));
+  for (const text of [
+    raw.replace(source, hash('foreign')),
+    raw.replace(candidate.pin, previous.pin),
+    withProvince({ databases: [...databases, 'foreign'] }),
+  ]) {
+    expect(inspect(text)).not.toHaveProperty('compareManifest');
+  }
+});
+
 it('checks the restored build against the active profile and distinguishes the rejected build', () => {
   expect(check(raw)).toBe('misrouted');
   for (const change of [
@@ -2025,6 +2044,152 @@ describe('local recovery review checklist', () => {
     cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [] } },
   };
   const repeat = JSON.stringify({ ...later, province: rerunEvidence });
+  const recheckReport = { name: 'بررسی دوبارهٔ گزارش تمرین' };
+  const replaceBackup = 'جایگزینی فهرست پشتیبان';
+  const mismatch = async (input: HTMLElement, text = bound(province)) => {
+    select(input, file(inventory), file(backup + '\n'));
+    const reportFile = { ...file(text), text: jest.fn(async () => text) };
+    select(await screen.findByLabelText(reportLabel), reportFile);
+    await screen.findByText(/شواهد با فهرست/);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    return reportFile;
+  };
+
+  it('explicitly rechecks a retained report against the corrected pair with fresh evidence', async () => {
+    const { input, container } = open();
+    await load(input);
+    await verifySet();
+    compare();
+    const saved = reviewFile(contents());
+    select(screen.getByLabelText(reviewPicker), saved);
+    await screen.findByText(reviewMatch);
+    const retained = await mismatch(input);
+    expect(link()).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    await verifySet();
+    const correctedTargets = inventory + '\n';
+    select(input, file(backup), file(correctedTargets));
+    const button = await screen.findByRole('button', recheckReport);
+    expect(retained.text).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(matching)).toBeNull();
+    expect(screen.queryByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeNull();
+    expect(link()).toBeNull();
+    for (const secret of [source, hash(backup), previous.pin, retained.name, report.recoveryId]) {
+      expect(container.innerHTML).not.toContain(secret);
+    }
+    expect(await axe(container)).toHaveNoViolations();
+    await verifySet();
+    fireEvent.click(button);
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(screen.getByLabelText(reportLabel)).toHaveFocus();
+    expect(retained.text).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText(rejectedPin)).toHaveValue('');
+    expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.getByText(profilePending)).toBeVisible();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(rejectedMatched)).toBeNull();
+    expect(screen.queryByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    compare();
+    expect(link()).toBeNull();
+    await verifySet();
+    expect(contents()).toContain(reference(bound(province), correctedTargets));
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMismatch)).toBeVisible();
+  });
+
+  it('withholds the retained report for foreign or still mismatched manifests and foreign reports', async () => {
+    const { input } = open();
+    const retained = await mismatch(input);
+    select(screen.getByLabelText(replaceBackup), file(backup.replace(source, hash('foreign'))));
+    await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.queryByLabelText(reportLabel)).toBeNull();
+    select(input, file(inventory.replace(source, hash('foreign'))), file(backup));
+    await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.queryByLabelText(reportLabel)).toBeNull();
+    select(input, file(inventory), file(backup + ' '));
+    await screen.findByLabelText(reportLabel);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    select(screen.getByLabelText(replaceBackup), file(backup));
+    await screen.findByRole('button', recheckReport);
+    expect(retained.text).toHaveBeenCalledTimes(1);
+    select(
+      screen.getByLabelText(reportLabel),
+      file(bound(province).replace(source, hash('other'))),
+    );
+    await screen.findByText(/شواهد با فهرست/);
+    select(input, file(inventory), file(backup));
+    await screen.findByLabelText(reportLabel);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+  });
+
+  it('revalidates the file contents and forgets the retained report when cleared', async () => {
+    const { input } = open();
+    const retained = await mismatch(input);
+    select(screen.getByLabelText(replaceBackup), file(backup));
+    retained.text.mockResolvedValueOnce(bound(province).replace(source, hash('foreign')));
+    fireEvent.click(await screen.findByRole('button', recheckReport));
+    await screen.findByText(/شواهد با فهرست/);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+
+    await mismatch(input);
+    fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
+    select(input, file(inventory), file(backup));
+    await screen.findByLabelText(reportLabel);
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  });
+
+  it('ignores a stale retained file read after a new manifest selection and report', async () => {
+    const { input } = open();
+    const retained = await mismatch(input);
+    select(screen.getByLabelText(replaceBackup), file(backup));
+    let finish!: (value: string) => void;
+    retained.text.mockImplementationOnce(() => new Promise<string>((done) => (finish = done)));
+    fireEvent.click(await screen.findByRole('button', recheckReport));
+    expect(retained.text).toHaveBeenCalledTimes(2);
+    select(input, file(inventory), file(backup));
+    select(await screen.findByLabelText(reportLabel), file(bound(planned)));
+    await screen.findByLabelText(replacedPin);
+    await act(async () => finish(bound(province)));
+    expect(screen.queryByLabelText(rejectedPin)).toBeNull();
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    compare(replacedPin);
+    await verifySet();
+    expect(contents()).toContain(reference(bound(planned)));
+  });
+
+  it('requires fresh dumps and a new run after rechecking a retained stopped report', async () => {
+    const { input } = open();
+    await mismatch(input, JSON.stringify(stoppedRecovery));
+    select(screen.getByLabelText(replaceBackup), file(backup));
+    const button = await screen.findByRole('button', recheckReport);
+    await verifySet();
+    fireEvent.click(button);
+    const replacement = await screen.findByLabelText(replacementLabel);
+    expect(replacement).toBeDisabled();
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    expect(link()).toBeNull();
+    await verifySet();
+    select(replacement, file(bound(province)));
+    await screen.findByText(/شواهد با فهرست/);
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByRole('button', recheckReport)).toBeNull();
+    select(replacement, file(repeat));
+    await screen.findByLabelText(expectedPin);
+    expect(link()).toBeNull();
+    compare();
+    expect(contents()).toContain(reference(repeat));
+  });
 
   it.each([
     ['unbound', { ...failedAttempt, provinceInputs: undefined }, unfinished],

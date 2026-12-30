@@ -265,7 +265,7 @@ const report = z.union([successful, checkpoint, failure]);
 
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type PinComparison = 'invalid' | 'mismatch' | 'match';
-type DigestCheck = (expected: string) => PinComparison;
+export type DigestCheck = (expected: string) => PinComparison;
 type PinChecks = {
   comparePreviousPin: DigestCheck;
   compareCandidatePin: DigestCheck;
@@ -285,7 +285,8 @@ export type DrillRecheck = {
 };
 export type DrillInspection =
   | MatchedDrill
-  | { kind: 'unverified' | 'mismatch' }
+  | { kind: 'unverified' }
+  | { kind: 'mismatch'; compareManifest?: DigestCheck }
   | {
       kind: 'unfinished';
       recheck?: DrillRecheck;
@@ -434,7 +435,6 @@ export function inspectDrillDetails(
     if (!recovery) return { kind: 'unfinished' };
     const { candidate } = recovery;
     if (
-      recovery.dumpManifestSha256 !== manifestHash ||
       recovery.profileDigest !== source ||
       candidate.profileDigest === source ||
       candidate.pin === recovery.pin ||
@@ -459,6 +459,12 @@ export function inspectDrillDetails(
       coverage.push({ section, seen });
     }
     const missingOwners = missingTransactionOwners(services);
+    if (recovery.dumpManifestSha256 !== manifestHash) {
+      // Only offer another read for a local manifest mismatch. Never carry a replacement
+      // across a stopped run's binding or expose the report's digest to the view.
+      if (recheck || missingOwners.length) return mismatch;
+      return { ...mismatch, compareManifest: digestCheck(recovery.dumpManifestSha256) };
+    }
     if (!passed) {
       const { project, recoveryId } = parsed.data;
       const target =

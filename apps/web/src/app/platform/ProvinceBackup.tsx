@@ -41,6 +41,7 @@ import {
   inspectDrillDetails,
   inspectStandaloneRollback,
   missingTransactionOwners,
+  type DigestCheck,
   type DrillRecheck,
   type DrillInspection,
   type EvidenceSection,
@@ -933,11 +934,15 @@ function BackupView({ services, source }: Props): ReactElement {
   const singlePicker = useId();
   const label = useId();
   const replacementHint = useId();
+  const retainedHint = useId();
   const reportHint = useId();
   const reportPicker = useId();
   const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
+  const [retained, setRetained] = useState<{ file: File; compareManifest: DigestCheck } | null>(
+    null,
+  );
   const [{ result, pair, entries, batch, recheck, rechecked, generation }, setSelection] =
     useState<{
       result: Result;
@@ -957,7 +962,7 @@ function BackupView({ services, source }: Props): ReactElement {
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
   const blocked = !!recheck && batch?.kind !== 'match' && (!recheck.target || !rechecked);
-  const { evidence, reportControl, selectReport, resetReport, review } = useReport<DrillInspection>(
+  const report = useReport<DrillInspection>(
     (raw) =>
       reportSource?.manifestHash
         ? inspectDrillDetails(raw, reportSource.manifestHash, source, services, recheck)
@@ -965,7 +970,11 @@ function BackupView({ services, source }: Props): ReactElement {
     reportSource?.kind === 'listed' ? pair : undefined,
     {
       blocked,
-      onInspected(inspection, selection) {
+      onRead: () => setRetained(null),
+      onInspected(inspection, selection, file) {
+        if (inspection.kind === 'mismatch' && inspection.compareManifest) {
+          setRetained({ file, compareManifest: inspection.compareManifest });
+        }
         const next = 'recheck' in inspection ? inspection.recheck : undefined;
         // A stopped or incomplete run voids any earlier dump match. Invalid replacements cannot lift the gate.
         if (!next && !(recheck && 'compareCandidateProfileDigest' in inspection)) return;
@@ -983,10 +992,33 @@ function BackupView({ services, source }: Props): ReactElement {
       },
     },
   );
+  const { evidence, reportControl, selectReport, resetReport, review } = report;
+  const reportToRecheck =
+    retained &&
+    !recheck &&
+    reportSource?.kind === 'listed' &&
+    reportSource.manifestHash &&
+    retained.compareManifest(reportSource.manifestHash) === 'match'
+      ? retained.file
+      : null;
+
+  function recheckReport(): void {
+    if (!reportToRecheck) return;
+    reportControl.current?.focus();
+    // Discard both single-file and batch checks, including reads still in flight.
+    setSelection((current) => ({
+      ...current,
+      batch: null,
+      rechecked: false,
+      generation: (current.generation ?? 0) + 1,
+    }));
+    void report.readReport(reportToRecheck);
+  }
 
   function reset(): void {
     ticket.current++;
     setSelection({ result: null, pair: {} });
+    setRetained(null);
     resetReport();
   }
   async function select(
@@ -1095,7 +1127,10 @@ function BackupView({ services, source }: Props): ReactElement {
               {!pair.dumps && 'فهرست بازیابی در این صفحه نگه داشته شد. '}
               {choosingPartner
                 ? 'پس از انتخاب فهرست دوم، هر دو با نمایهٔ فعال سنجیده می‌شوند.'
-                : 'با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند. برای بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد را دوباره بسنجید.'}
+                : 'با جایگزینی یک فایل JSON، فهرست دیگر حفظ می‌شود و هر دو دوباره بررسی می‌شوند.'}
+              {!choosingPartner &&
+                !retained &&
+                ' برای بررسی شواهد، گزارش تمرین را دوباره انتخاب کنید و شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد را دوباره بسنجید.'}
             </p>
             <div className="flex flex-wrap items-center gap-3">
               {replacements.map(({ keep, choose, replace }) => {
@@ -1124,6 +1159,14 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
+          {retained && (
+            <p id={retainedHint}>
+              گزارش تمرین فقط در حافظهٔ این صفحه نگه داشته شده است.{' '}
+              {reportToRecheck
+                ? 'اکنون می‌توانید همان گزارش را با این دو فهرست بسنجید. فایل‌های پشتیبان، شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد باید از نو بررسی شوند.'
+                : 'برای بررسی دوبارهٔ گزارش، هر دو فهرست پشتیبان و بازیابی مربوط به همان تمرین را انتخاب کنید.'}
+            </p>
+          )}
           {manifestSource && !manifestSource.manifestHash && (
             <p>
               محاسبهٔ اثر انگشت فهرست ممکن نشد. برای تطبیق فایل یا بررسی گزارش، فایل اصلی را در
@@ -1141,7 +1184,9 @@ function BackupView({ services, source }: Props): ReactElement {
             setBatch={(next, matched = false) =>
               // Even identical manifests get fresh entries on inventory replacement.
               setSelection((current) =>
-                current.entries === entries && current.recheck === recheck
+                current.entries === entries &&
+                current.recheck === recheck &&
+                current.generation === generation
                   ? { ...current, batch: next, rechecked: matched }
                   : current,
               )
@@ -1200,6 +1245,16 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
+            {reportToRecheck && (
+              <Button
+                type="button"
+                tone="secondary"
+                aria-describedby={retainedHint}
+                onClick={recheckReport}
+              >
+                <RotateCcw size={16} aria-hidden /> بررسی دوبارهٔ گزارش تمرین
+              </Button>
+            )}
             <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش تمرین">
               {evidence && !('comparePreviousPin' in evidence) && (
                 <p>
@@ -1260,12 +1315,17 @@ function selectedBuild(
 function useReport<T extends DrillInspection | StandaloneRollback>(
   inspect: (raw: string) => T,
   inventories?: InventoryPair,
-  options?: { blocked: boolean; onInspected: (result: T, selection: number) => void },
+  options?: {
+    blocked: boolean;
+    onRead: () => void;
+    onInspected: (result: T, selection: number, file: File) => void;
+  },
 ): {
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
   review: ReviewProps;
   selectReport: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
+  readReport: (file: File) => Promise<void>;
   resetReport: () => void;
 } {
   const ticket = useRef(0);
@@ -1328,6 +1388,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
 
   async function readReport(file: File | null): Promise<void> {
     if (options?.blocked) return;
+    options?.onRead();
     const current = ++ticket.current;
     if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_LIST_BYTES) {
       setEvidence({ kind: 'unverified' });
@@ -1349,7 +1410,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
           ? await recoveryReference(inventories, { raw, size: file.size })
           : null;
       if (current === ticket.current) {
-        options?.onInspected(result, current);
+        options?.onInspected(result, current, file);
         setEvidence({
           ...result,
           selection: current,
@@ -1367,6 +1428,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     evidence,
     reportControl,
     selectReport,
+    readReport,
     resetReport,
     review: {
       build,
