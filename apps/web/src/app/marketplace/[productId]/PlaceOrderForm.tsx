@@ -11,7 +11,16 @@ import {
   type ReactNode,
 } from 'react';
 
-import { Alert, Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import {
+  Alert,
+  Button,
+  ButtonLink,
+  EmptyState,
+  Field,
+  Identifier,
+  IsolatedText,
+  controlClassName,
+} from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import type { SupplierComparison } from '@/app/suppliers/supplier-record-link';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -98,8 +107,12 @@ function sortedPage(scope: string, sort: string, count: string | null): string {
   return fingerprintOf(JSON.stringify([scope, sort, count]));
 }
 
+// A definitive refusal can carry a count into a fresh comparison without
+// exposing the old terms to selection, estimates or sort restoration.
+type Comparison = (Checkout & { kind: 'editable' }) | { kind: 'review'; count: string | null };
+const RegisterComparison = createContext<((comparison: Comparison | null) => void) | null>(null);
 const ActiveCheckout = createContext<(Checkout & { scope?: string }) | null>(null);
-const RegisterCheckout = createContext<((checkout: Checkout | null) => void) | null>(null);
+const ComparisonCount = createContext<string | null | undefined>(undefined);
 
 export function OfferSelection({
   children,
@@ -112,7 +125,8 @@ export function OfferSelection({
   sort?: string;
   catalogue?: { expectedChoice: SortChoice | null; quantity?: string };
 }): React.JSX.Element {
-  const [checkout, register] = useState<Checkout | null>(null);
+  const [comparison, register] = useState<Comparison | null>(null);
+  const checkout = comparison?.kind === 'editable' ? comparison : null;
   const arrival = useRef<{ saved: SortChoice | null } | null | undefined>(undefined);
   useLayoutEffect(() => {
     // Consume on arrival, including on an unavailable page. The checkout
@@ -143,11 +157,13 @@ export function OfferSelection({
   }, [scope, sort, catalogue, checkout]);
 
   return (
-    <RegisterCheckout.Provider value={register}>
-      <ActiveCheckout.Provider value={checkout && { ...checkout, scope }}>
-        {children}
-      </ActiveCheckout.Provider>
-    </RegisterCheckout.Provider>
+    <RegisterComparison.Provider value={register}>
+      <ComparisonCount.Provider value={comparison?.count}>
+        <ActiveCheckout.Provider value={checkout && { ...checkout, scope }}>
+          {children}
+        </ActiveCheckout.Provider>
+      </ComparisonCount.Provider>
+    </RegisterComparison.Provider>
   );
 }
 
@@ -182,11 +198,35 @@ export function OfferSortForm({
   );
 }
 
-// Only the canonical count from an editable checkout may travel in the sort URL.
+// No registration keeps the page's applied filter. An invalid or cleared
+// edit explicitly drops it, even when the page arrived with a quantity.
+function useComparisonQuantity(original?: string): string | undefined {
+  const count = useContext(ComparisonCount);
+  return count === undefined ? original : (count ?? undefined);
+}
+
 export function SortQuantity(): React.JSX.Element | null {
-  const checkout = useContext(ActiveCheckout);
-  if (!checkout?.choices.size || checkout.count === null) return null;
-  return <input type="hidden" name="quantity" value={checkout.count} />;
+  const quantity = useComparisonQuantity();
+  return quantity ? <input type="hidden" name="quantity" value={quantity} /> : null;
+}
+
+export function CatalogueResultsLink({
+  context,
+  selection,
+}: {
+  context: string;
+  selection: Readonly<Record<string, string | undefined>>;
+}): React.JSX.Element {
+  const quantity = useComparisonQuantity(selection.quantity);
+  return (
+    <ButtonLink
+      href={contextHref(context, '/marketplace', { ...selection, quantity })}
+      tone="quiet"
+      referrerPolicy="no-referrer"
+    >
+      بازگشت به نتایج جست‌وجو
+    </ButtonLink>
+  );
 }
 
 export interface SupplierReview {
@@ -201,9 +241,7 @@ export function SupplierComparisonLink({
   comparison,
   children,
 }: SupplierReview & { children: ReactNode }): React.JSX.Element {
-  const checkout = useContext(ActiveCheckout);
-  // A cleared or invalid edit must also clear the count from the original URL.
-  const quantity = checkout?.choices.size ? checkout.count : comparison?.quantity;
+  const quantity = useComparisonQuantity(comparison?.quantity);
   return (
     <a
       href={contextHref(context, href, comparison ? { ...comparison, quantity } : {}, {
@@ -592,18 +630,14 @@ function OrderForm({
     );
   }
 
-  if (state.kind === 'OFFER_CHANGED') {
-    const reviewHref = context?.trim()
-      ? contextHref(
-          context,
-          newOrderHref,
-          { ...reviewParams, quantity: state.reviewQuantity },
-          {
-            bindPath: true,
-          },
-        )
+  function reviewHref(quantity: string | null): string | null {
+    return context?.trim()
+      ? contextHref(context, newOrderHref, { ...reviewParams, quantity }, { bindPath: true })
       : null;
-    return <OfferChanged state={state} reviewHref={reviewHref} />;
+  }
+
+  if (state.kind === 'OFFER_CHANGED') {
+    return <OfferChanged state={state} reviewHref={reviewHref(state.reviewQuantity)} />;
   }
 
   // An empty catalogue rules out a fresh order, never a replay of a prior send.
@@ -635,7 +669,7 @@ function OrderForm({
       errors={errors}
       missing={missing}
       ordersLink={ordersLink}
-      newOrderHref={newOrderHref}
+      reviewHref={reviewParams ? reviewHref : () => newOrderHref}
       offers={offers}
       offerStamps={offerStamps}
       product={product}
@@ -655,7 +689,7 @@ function OrderEntry({
   errors,
   missing,
   ordersLink,
-  newOrderHref,
+  reviewHref,
   offers,
   offerStamps,
   product,
@@ -671,7 +705,7 @@ function OrderEntry({
   errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
   missing: ReadonlySet<string>;
   ordersLink: ReactNode;
-  newOrderHref: string;
+  reviewHref: (quantity: string | null) => string | null;
   offers: readonly Offer[];
   offerStamps: Readonly<Record<string, string>>;
   product?: PlaceOrderFormProps['product'];
@@ -691,6 +725,7 @@ function OrderEntry({
   // Stock can change without a new price version. A refusal without a field
   // gives us no verified replacement limits (and can also mean a used key).
   const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
+  const refreshHref = needsRefresh || state.kind === 'NOT_FOUND' ? reviewHref(count) : null;
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
   const inRange = !unavailable && count !== null && quantityIssue(offer, count) === null;
   const rangeHint =
@@ -706,10 +741,14 @@ function OrderEntry({
   const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
   const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
-  const register = useContext(RegisterCheckout);
+  const register = useContext(RegisterComparison);
   const selectRef = useRef<HTMLSelectElement>(null);
   useLayoutEffect(() => {
-    if (!register || pending || needsRefresh) return;
+    if (!register || pending) return;
+    if (needsRefresh) {
+      register({ kind: 'review', count });
+      return () => register(null);
+    }
     const choices = new Map<string, Choice>();
     for (const item of offers) {
       const signed = ownText(offerStamps, item.id);
@@ -730,6 +769,7 @@ function OrderEntry({
       }
     }
     register({
+      kind: 'editable',
       choices,
       quantity,
       count,
@@ -793,14 +833,16 @@ function OrderEntry({
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       {/* What the page drew, per offer: the action sends the chosen offer's version from it. */}
-      {offers.map((offer) => (
-        <input
-          key={offer.id}
-          type="hidden"
-          name={offerStampField(offer.id)}
-          value={ownText(offerStamps, offer.id) ?? ''}
-        />
-      ))}
+      {offers
+        .filter((offer) => !needsRefresh && !missing.has(offer.id))
+        .map((offer) => (
+          <input
+            key={offer.id}
+            type="hidden"
+            name={offerStampField(offer.id)}
+            value={ownText(offerStamps, offer.id) ?? ''}
+          />
+        ))}
 
       <h3 id="place-order-heading" className="text-base font-medium">
         ثبت سفارش
@@ -822,10 +864,10 @@ function OrderEntry({
       {mismatched ? (
         <Alert tone="warning">اطلاعات فرم با خلاصهٔ سفارش یکسان نیست. درخواست ارسال نشد.</Alert>
       ) : null}
-      {needsRefresh || state.kind === 'NOT_FOUND' ? (
+      {refreshHref ? (
         <div className="flex flex-wrap gap-4 text-sm">
           {needsRefresh ? ordersLink : null}
-          <a href={newOrderHref} className="underline">
+          <a href={refreshHref} referrerPolicy="no-referrer" className="underline">
             دیدن دوبارهٔ پیشنهادها
           </a>
         </div>
@@ -1043,6 +1085,13 @@ function OfferChanged({
   state: Extract<PlaceOrderFormState, { kind: 'OFFER_CHANGED' }>;
   reviewHref: string | null;
 }): React.JSX.Element {
+  const register = useContext(RegisterComparison);
+  useLayoutEffect(() => {
+    if (!register) return;
+    register({ kind: 'review', count: state.reviewQuantity });
+    return () => register(null);
+  }, [register, state.reviewQuantity]);
+
   return (
     <section aria-labelledby="place-order-heading" className="flex flex-col gap-4">
       <h3 id="place-order-heading" className="text-base font-medium">

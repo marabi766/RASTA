@@ -37,6 +37,7 @@ import type { SupplierSummary } from '@/server/suppliers';
 import type { SELLER_PREVIEW } from '../seller-preview';
 
 import {
+  CatalogueResultsLink,
   ChooseOffer,
   ComparisonQuantity,
   OfferEstimate,
@@ -409,15 +410,7 @@ export function OffersScreen({
       {cursor && catalogue.sort && <input type="hidden" name="sort" value={catalogue.sort} />}
     </>
   );
-  const backToResults = (
-    <ButtonLink
-      href={contextHref(context, '/marketplace', selection)}
-      tone="quiet"
-      referrerPolicy="no-referrer"
-    >
-      بازگشت به نتایج جست‌وجو
-    </ButtonLink>
-  );
+  const backToResults = <CatalogueResultsLink context={context} selection={selection} />;
   const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
   const reviewParams = sellerPreview ? { ...comparison, ...sellerPreview } : comparison;
   const retryParams =
