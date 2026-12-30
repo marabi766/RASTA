@@ -4,6 +4,7 @@ import { render, screen, within, type BoundFunctions, type queries } from '@test
 import { axe } from 'jest-axe';
 
 import { submitInventoryCommand } from '@/app/inventory/inventory-actions';
+import { supplierOfferOrigin } from '@/app/marketplace/offers/offer-navigation';
 import { GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
@@ -822,6 +823,146 @@ describe('supplier reads from the response to the page', () => {
       expectNoPrivateRecord();
       expectOwnerReads();
       expect(mockReadUnresolved).not.toHaveBeenCalled();
+    });
+
+    describe('seller offer management from the directory', () => {
+      const seller: SupplierSummary = {
+        ...SUPPLIER,
+        capabilities: ['GOODS_SUPPLY'],
+        qualifiedFor: ['GOODS_SUPPLY'],
+      };
+      const detail = {
+        ...DETAIL_WIRE,
+        ...seller,
+        qualifications: [{ ...QUALIFICATION_WIRE, capability: 'GOODS_SUPPLY' }],
+        suspensions: [],
+      };
+      const selected = 'status=ACTIVE&capability=GOODS_SUPPLY&cursor=SUP_prev-1';
+      const manageLabel = 'مدیریت پیشنهادهای فروش';
+
+      function recordLink(viewer = owner, state = selected): string {
+        return `/suppliers/${seller.id}?ctx=${pageContext(viewer)}${state ? `&${state}` : ''}`;
+      }
+
+      function expectNoOffersLink(): void {
+        expect(document.querySelector('a[href^="/marketplace/offers"]')).toBeNull();
+      }
+
+      it.each(['', selected])(
+        'opens the owner’s offers directly from directory state "%s"',
+        async (state) => {
+          const search = state ? `?${state}&ctx=${pageContext(owner)}` : '';
+          queueDirectory([seller]);
+          const directory = render(await readDirectory(`/suppliers${search}`));
+          const record = screen.getByRole<HTMLAnchorElement>('link', { name: seller.displayName });
+          directory.unmount();
+
+          mockCallGateway
+            .mockResolvedValueOnce({ data: detail })
+            .mockResolvedValueOnce({ data: measured });
+          render(await readPage(record.href));
+          const manage = screen.getByRole('link', { name: manageLabel });
+          expect(manage).toHaveAttribute(
+            'href',
+            `/marketplace/offers?ctx=${pageContext(owner)}#seller-offers`,
+          );
+          expect(manage).toHaveAttribute('referrerpolicy', 'no-referrer');
+          expect(screen.queryByRole('link', { name: 'بازگشت به پیشنهادهای فروش' })).toBeNull();
+          expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+            'href',
+            `/suppliers${search}`,
+          );
+          expectOwnerReads(
+            state ? `${directoryPath}&${state}` : directoryPath,
+            detailPath,
+            performancePath,
+          );
+        },
+      );
+
+      it('keeps a signed offers selection as a return for the same qualified owner', async () => {
+        const origin = supplierOfferOrigin(owner, seller.id, { filters: { productId: 'PRD_1' } });
+        mockCallGateway
+          .mockResolvedValueOnce({ data: detail })
+          .mockResolvedValueOnce({ data: measured });
+        render(await readPage(recordLink(owner, `fromOffers=${origin?.fromOffers}`)));
+        expect(screen.getByRole('link', { name: 'بازگشت به پیشنهادهای فروش' })).toHaveAttribute(
+          'href',
+          `/marketplace/offers?productId=PRD_1&ctx=${pageContext(owner)}#seller-offers`,
+        );
+        expect(screen.queryByRole('link', { name: manageLabel })).toBeNull();
+        expectOwnerReads(detailPath, performancePath);
+      });
+
+      it.each([
+        [
+          'a suspended seller',
+          { ...detail, status: 'SUSPENDED', suspensions: [SUSPENSION_WIRE] },
+          '',
+        ],
+        [
+          'a suspension after listing',
+          { ...detail, status: 'SUSPENDED', suspensions: [SUSPENSION_WIRE] },
+          selected,
+        ],
+        [
+          'a declared capability without qualification',
+          { ...detail, qualifiedFor: [], qualifications: [] },
+          selected,
+        ],
+        ['an invalid offers origin', detail, 'fromOffers=invalid'],
+        ['a mixed offers origin', detail, `${selected}&fromOffers=invalid`],
+        ['an unrelated return target', detail, `${selected}&returnTo=//invalid.test`],
+      ] as const)('does not expose offer management for %s', async (_reason, record, state) => {
+        mockCallGateway
+          .mockResolvedValueOnce({ data: record })
+          .mockResolvedValueOnce({ data: measured });
+        render(await readPage(recordLink(owner, state)));
+        expectNoOffersLink();
+        expectOwnerReads(detailPath, performancePath);
+      });
+
+      it.each([
+        ['an unrelated buyer', ['PROCUREMENT_USER'], owner.organizationId],
+        ['an auditor with a seller role', ['AUDITOR', 'SUPPLIER'], owner.organizationId],
+        [
+          'a seller reading another organization as an administrator',
+          ['UNION_ADMIN', 'SUPPLIER'],
+          switched.organizationId,
+        ],
+      ] as const)(
+        'does not offer seller navigation to %s',
+        async (_reason, roles, organizationId) => {
+          const viewer = { ...owner, accessToken: actingAccessToken(owner.organizationId, roles) };
+          mockCallGateway.mockResolvedValueOnce({ data: { ...detail, organizationId } });
+          render(await readPage(recordLink(viewer), viewer));
+          expectNoOffersLink();
+          expectOwnerReads(detailPath);
+        },
+      );
+
+      it('does not expose offer management when the owner review is denied', async () => {
+        mockCallGateway
+          .mockResolvedValueOnce({ data: detail })
+          .mockRejectedValueOnce(new GatewayRequestError(403, 'corr-denied'));
+        render(await readPage(recordLink()));
+        expectNoOffersLink();
+        expectOwnerReads(detailPath, performancePath);
+      });
+
+      it('respects the provincial offers switch for qualified owners', async () => {
+        await jest.mocked(provincePageEnabled).withImplementation(
+          (path) => path !== '/marketplace/offers',
+          async () => {
+            mockCallGateway
+              .mockResolvedValueOnce({ data: detail })
+              .mockResolvedValueOnce({ data: measured });
+            render(await readPage(recordLink()));
+            expectNoOffersLink();
+            expectOwnerReads(detailPath, performancePath);
+          },
+        );
+      });
     });
 
     it('round-trips an authorized filtered directory and resets only the empty page cursor', async () => {
