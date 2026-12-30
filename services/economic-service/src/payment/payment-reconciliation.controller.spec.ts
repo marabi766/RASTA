@@ -143,8 +143,25 @@ function fixture(
     requestKey = key,
     submittedReason = reason,
     userId = 'user-sample',
-  }: { role?: Role; requestKey?: string; submittedReason?: string; userId?: string } = {}) =>
-    asResolver(role, userId, () => {
+    expectedTaskId = reviewed.expectedTaskId,
+    expectedEscalatedAt = reviewed.expectedEscalatedAt,
+  }: {
+    role?: Role;
+    requestKey?: string;
+    submittedReason?: string;
+    userId?: string;
+    expectedTaskId?: string;
+    expectedEscalatedAt?: string;
+  } = {}): Promise<unknown> =>
+    asResolver<unknown>(role, userId, () => {
+      if (route === 'requeue') {
+        return controller.requeueReceipt(id, requestKey, {
+          ...reviewed,
+          expectedTaskId,
+          expectedEscalatedAt,
+          reason: submittedReason,
+        });
+      }
       if (route === 'propose') {
         return controller.proposalReceipt(id, requestKey, {
           ...reviewedProposal,
@@ -478,9 +495,7 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
   return { ...test, original, replay };
 }
 
-const receiptRoutes = ['propose', 'approve', 'reject'] as const;
-
-async function lostResponse(route: (typeof receiptRoutes)[number], fourEyes = true) {
+async function lostResponse(route: (typeof routes)[number], fourEyes = true) {
   const test = await committed(route, fourEyes);
   const { claim, replay, client } = test;
   const [endpoint, , body] = claim.mock.calls[0]!;
@@ -506,44 +521,121 @@ async function lostResponse(route: (typeof receiptRoutes)[number], fourEyes = tr
     expect(test.release).not.toHaveBeenCalled();
     expect(test.apply).toHaveBeenCalledTimes(route === 'approve' ? 1 : 0);
     expect(test.enqueue).toHaveBeenCalledTimes(route === 'approve' ? 0 : 1);
+    expect(test.requeue).toHaveBeenCalledTimes(route === 'requeue' ? 1 : 0);
+    expect(client.paymentReconciliationRequeue.create).toHaveBeenCalledTimes(
+      route === 'requeue' ? 1 : 0,
+    );
   }
   return { ...test, row, endpoint, expectNoRepeat };
 }
 
-describe.each(receiptRoutes)('%s read-only receipt lookup', (route) => {
-  it('recovers only the original receipt under the tenant, endpoint and key', async () => {
-    const f = await lostResponse(route);
-    if (route === 'propose') {
-      Object.assign(f.record, {
-        status: 'REJECTED',
-        decidedAt: new Date(),
-        decidedBy: 'later-reviewer',
-        decisionReason: 'private later decision',
-      });
-    }
-    const proof = {
-      operation: route,
-      submissionId: key,
-      paymentIntentId: id,
-      resolutionId: f.row.responseBody.id,
-      recordedAt:
-        route === 'propose' ? f.row.responseBody.proposedAt : f.row.responseBody.decidedAt,
-    };
-    await expect(f.receipt()).resolves.toStrictEqual(proof);
-    await expect(f.receipt()).resolves.toStrictEqual(proof);
-    expect(f.client.idempotencyKey.findUnique).toHaveBeenCalledWith({
-      where: { organizationId_endpoint_key: { organizationId, endpoint: f.endpoint, key } },
-    });
-    expect(f.readResolution).toHaveBeenCalledWith({
+it('reads the original requeue after a later escalation and completion without exposing current state', async () => {
+  const f = await lostResponse('requeue');
+  const proof = {
+    operation: 'requeue',
+    submissionId: key,
+    paymentIntentId: id,
+    requeueId: f.record.id,
+    taskId: reviewed.expectedTaskId,
+    kind: f.task.kind,
+    taskCreatedAt: f.task.createdAt.toISOString(),
+    escalatedAt: reviewed.expectedEscalatedAt,
+  };
+  const later = new Date('2026-02-01T00:00:00.000Z');
+  Object.assign(f.task, {
+    status: 'ESCALATED',
+    escalatedAt: later,
+    attempts: 4,
+    nextAttemptAt: later,
+  });
+  await expect(f.receipt()).resolves.toStrictEqual(proof);
+  Object.assign(f.task, { status: 'DONE', doneAt: later, resolution: 'REFUNDED' });
+  await expect(f.receipt()).resolves.toStrictEqual(proof);
+  expect(f.client.idempotencyKey.findUnique).toHaveBeenCalledWith({
+    where: {
+      organizationId_endpoint_key: {
+        organizationId,
+        endpoint: 'POST /v1/payment-intents/:id/reconciliation/requeue',
+        key,
+      },
+    },
+  });
+  expect(f.client.paymentReconciliationRequeue.findFirst).toHaveBeenCalledWith(
+    expect.objectContaining({
       where: {
-        ...resolution,
-        id: proof.resolutionId,
+        id: f.record.id,
+        organizationId,
+        paymentIntentId: id,
+        taskId: f.task.id,
         task: { organizationId, paymentIntentId: id },
       },
-    });
-    f.expectNoRepeat();
-  });
+    }),
+  );
+  f.expectNoRepeat();
+});
 
+it('rejects a different reviewed requeue or substituted requeue evidence', async () => {
+  const f = await lostResponse('requeue');
+  for (const mismatch of [
+    { expectedTaskId: 'PRT_' + '1'.repeat(26) },
+    { expectedEscalatedAt: '2026-01-01T00:00:00.001Z' },
+  ]) {
+    await expect(f.receipt(mismatch)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+  }
+  for (const row of [
+    null,
+    { ...f.record, id: 'later-requeue' },
+    { ...f.record, organizationId: 'other-organization' },
+    { ...f.record, paymentIntentId: 'other-intent' },
+    { ...f.record, requestedBy: 'other-resolver' },
+    { ...f.record, requestedByIssuer: 'https://other.test' },
+    { ...f.record, reason: 'different reason' },
+  ]) {
+    f.client.paymentReconciliationRequeue.findFirst.mockResolvedValueOnce(row);
+    await expect(f.receipt()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  }
+  f.expectNoRepeat();
+});
+
+describe.each(['propose', 'approve', 'reject'] as const)(
+  '%s resolution receipt lookup',
+  (route) => {
+    it('recovers only the original receipt under the tenant, endpoint and key', async () => {
+      const f = await lostResponse(route);
+      if (route === 'propose') {
+        Object.assign(f.record, {
+          status: 'REJECTED',
+          decidedAt: new Date(),
+          decidedBy: 'later-reviewer',
+          decisionReason: 'private later decision',
+        });
+      }
+      const proof = {
+        operation: route,
+        submissionId: key,
+        paymentIntentId: id,
+        resolutionId: f.row.responseBody.id,
+        recordedAt:
+          route === 'propose' ? f.row.responseBody.proposedAt : f.row.responseBody.decidedAt,
+      };
+      await expect(f.receipt()).resolves.toStrictEqual(proof);
+      await expect(f.receipt()).resolves.toStrictEqual(proof);
+      expect(f.client.idempotencyKey.findUnique).toHaveBeenCalledWith({
+        where: { organizationId_endpoint_key: { organizationId, endpoint: f.endpoint, key } },
+      });
+      expect(f.readResolution).toHaveBeenCalledWith({
+        where: {
+          ...resolution,
+          id: proof.resolutionId,
+          task: { organizationId, paymentIntentId: id },
+        },
+      });
+      f.expectNoRepeat();
+    });
+  },
+);
+
+describe.each(routes)('%s read-only receipt lookup', (route) => {
   it('rechecks current resolver access and tenant ownership before touching a key', async () => {
     const denied = fixture(route, 'fresh');
     await expect(denied.receipt({ role: 'UNION_ADMIN' })).rejects.toMatchObject({
@@ -579,12 +671,19 @@ describe.each(receiptRoutes)('%s read-only receipt lookup', (route) => {
     await expect(f.receipt({ submittedReason: 'another decision' })).rejects.toMatchObject(
       conflict,
     );
+    await expect(f.receipt({ userId: 'other-user' })).rejects.toMatchObject(conflict);
     await expect(f.receipt({ requestKey: 'copied-to-another-key' })).rejects.toMatchObject(invalid);
     for (const actorHash of [null, hashRequestBody({ subject: 'another' })]) {
       f.client.idempotencyKey.findUnique.mockResolvedValueOnce({ ...f.row, actorHash });
       await expect(f.receipt()).rejects.toMatchObject(conflict);
     }
-    f.record[route === 'propose' ? 'proposedBySubject' : 'decidedBySubject'] = 'another';
+    const subjectField = {
+      propose: 'proposedBySubject',
+      approve: 'decidedBySubject',
+      reject: 'decidedBySubject',
+      requeue: 'requestedBySubject',
+    };
+    f.record[subjectField[route]] = 'another';
     await expect(f.receipt()).rejects.toMatchObject(invalid);
     f.expectNoRepeat();
   });

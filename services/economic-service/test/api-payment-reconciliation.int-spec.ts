@@ -625,6 +625,59 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const post = (path: string, token: string, key: string, body: object) =>
     request(http).post(path).set('authorization', as(token)).set('idempotency-key', key).send(body);
 
+  it('recovers only the original requeue receipt after another resolver requeues the task', async () => {
+    const intentId = await escalated();
+    const command = `${base(intentId)}/requeue`;
+    const path = `${command}/receipt`;
+    const key = id('recon-status-requeue');
+    const body = { ...(await reviewed(intentId)), reason: 'Provider records available again' };
+    const detail = () =>
+      request(http).get(base(intentId)).set('authorization', as(alice)).expect(200);
+
+    await post(path, alice, key, body).expect(404);
+    await post(command, alice, key, body).expect(200);
+    const { task, requeues } = (await detail()).body;
+    expect(requeues).toHaveLength(1);
+    await escalate(org, intentId, new Date(Date.parse(body.expectedEscalatedAt) + 1));
+    const later = { ...(await reviewed(intentId, bob)), reason: body.reason };
+    await post(command, bob, id('later-requeue'), later).expect(200);
+    const before = (await detail()).body;
+    expect(before.requeues).toHaveLength(2);
+
+    await request(http).post(path).send(body).expect(401);
+    await request(http).post(path).set('authorization', as(alice)).send(body).expect(400);
+    await post(path, alice, key, { ...body, organizationId: other }).expect(400);
+    await post(path, alice, key, later).expect(409);
+    await post(path, alice, key, { ...body, reason: 'Different request' }).expect(409);
+    await post(path, alice, id('unrelated-key'), body).expect(404);
+    for (const [token, status] of [
+      [bob, 409],
+      [refunder, 403],
+      [auditor(org), 403],
+      [mallory, 404],
+    ] as const) {
+      const denied = await post(path, token, key, body).expect(status);
+      for (const value of [key, body.reason, requeues[0].id]) {
+        expect(JSON.stringify(denied.body)).not.toContain(value);
+      }
+    }
+
+    const proof = await post(path, alice, key, body).expect(200);
+    expect(proof.headers['cache-control']).toContain('no-store');
+    expect(proof.body).toStrictEqual({
+      operation: 'requeue',
+      submissionId: key,
+      paymentIntentId: intentId,
+      requeueId: requeues[0].id,
+      taskId: body.expectedTaskId,
+      kind: task.kind,
+      taskCreatedAt: task.createdAt,
+      escalatedAt: body.expectedEscalatedAt,
+    });
+    await post(path, alice, key, body).expect(200, proof.body);
+    expect((await detail()).body).toStrictEqual(before);
+  });
+
   it('checks lost proposal and rejection responses without creating either decision on a miss', async () => {
     const intentId = await escalated();
     const proposal = await reviewedProposal(intentId);
