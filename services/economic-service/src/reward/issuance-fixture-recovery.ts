@@ -59,9 +59,8 @@ export async function recoverPostedIssuanceAward(
   return request ? journal.confirmPostedIssuance(request.scope, request.cutoff, owner) : null;
 }
 
-/** Retry against the beneficiary's frozen award, even after its rule is disabled.
- * The journal checks the posting and owner evidence before a write or replay.
- * A lost acknowledgment (null) requires reopening the journal and retrying. */
+/** Confirm a durable offset against the owner before retrying a missed write.
+ * Unreadable history or unconfirmed evidence must never trigger dispatch. */
 export async function recoverPostedIssuanceRevocation(
   journal: RewardFixtureJournal,
   owner: IssuancePostingFixtureStore['owner'],
@@ -71,6 +70,8 @@ export async function recoverPostedIssuanceRevocation(
   const request = postedRequest(input, asOf);
   if (!request) return null;
   const { scope, cutoff } = request;
+  const confirmation = await journal.confirmPostedIssuanceRevocation(scope, cutoff, owner);
+  if (confirmation?.status !== 'UNCOMPENSATED') return confirmation;
   const { organizationId, issuanceId } = scope;
   return journal.dispatchIssuance({ organizationId, issuanceId, status: 'REVOKED' }, cutoff, {
     owner,

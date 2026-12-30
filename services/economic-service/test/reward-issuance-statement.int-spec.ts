@@ -37,6 +37,7 @@ import { ENV } from '../src/tokens';
 import { WalletService } from '../src/wallet/wallet.service';
 import {
   asOf,
+  detail,
   fixtureEnv,
   missedAwards,
   organizationId,
@@ -204,18 +205,133 @@ describe('persisted insurance reward delivery to the authenticated member statem
     return fixture;
   }
 
-  it('confirms one frozen award after losing the ISSUED acknowledgment and reopening twice', async () => {
-    const { open, snapshot, issue, confirm, recover, owner, readIssuance, resolveFixture } =
-      awardFixture();
-    const durable = open();
+  function interruptAfterCommit(durable: ReturnType<typeof openPendingFixtureStore>) {
     const saveIssuance = jest.fn(
       (...args: Parameters<NonNullable<typeof durable.saveIssuance>>) => {
         if (!durable.saveIssuance?.(...args)) return false;
         throw new Error('Interrupted after commit');
       },
     );
-    await expect(issue(issuanceId, { ...durable, saveIssuance })).resolves.toBeNull();
-    expect(saveIssuance.mock.results[0].type).toBe('throw');
+    return { ...durable, saveIssuance };
+  }
+
+  async function loseRevocationAcknowledgment() {
+    const fixture = await postCappedAward();
+    const { open, recover, readIssuance, snapshot } = fixture;
+    const granted = snapshot();
+    expect(typeof granted).toBe('string');
+    const interrupted = interruptAfterCommit(open());
+    await expect(recover(interrupted)).resolves.toBeNull();
+    expect(interrupted.saveIssuance).toHaveBeenCalledTimes(1);
+    expect(interrupted.saveIssuance.mock.results[0].type).toBe('throw');
+    const compensated = snapshot();
+    expect(typeof compensated).toBe('string');
+    expect(compensated).not.toBe(granted);
+    readIssuance.mockClear();
+    return { ...fixture, granted, compensated };
+  }
+
+  it('confirms a lost REVOKED acknowledgment across restarts without dispatching a second debit', async () => {
+    const { open, snapshot, owner, readIssuance, resolveFixture, compensated } =
+      await loseRevocationAcknowledgment();
+    await runWithContext(system, async () => {
+      for (const store of [open(), { ...open(), saveIssuance: undefined }]) {
+        const journal = new RewardFixtureJournal(store, fixtureEnv);
+        const dispatch = jest.spyOn(journal, 'dispatchIssuance');
+        await expect(
+          recoverPostedIssuanceRevocation(journal, owner, award, asOf),
+        ).resolves.toStrictEqual({
+          status: 'REPLAY',
+          addedPoints: 0,
+        });
+        expect(dispatch).not.toHaveBeenCalled();
+        const restored = journal.restoreIssuances({ organizationId }, owner, asOf);
+        expect(restored?.reversal(award)?.balance(award)).toStrictEqual({
+          netPoints: 0,
+          offsets: [
+            { issuanceId, ruleId: detail.ruleId, revokedAt: revokedEvidence.revokedAt, points: -3 },
+          ],
+        });
+        expect(snapshot()).toBe(compensated);
+      }
+    });
+    expect(readIssuance.mock.calls).toStrictEqual(Array(2).fill([organizationId, issuanceId]));
+    expect(resolveFixture).toHaveBeenCalledTimes(1);
+  });
+
+  it('never redispatches a posted offset for foreign scope or changed, late or unavailable evidence', async () => {
+    const { open, snapshot, owner, readIssuance, compensated } =
+      await loseRevocationAcknowledgment();
+    const journal = new RewardFixtureJournal(open(), fixtureEnv);
+    const dispatch = jest.spyOn(journal, 'dispatchIssuance');
+    const retry = (scope = award) => recoverPostedIssuanceRevocation(journal, owner, scope, asOf);
+    await expect(retry()).resolves.toBeNull();
+    await expect(
+      runWithContext({ ...system, callerService: 'insurance-service' }, () => retry()),
+    ).resolves.toBeNull();
+    await runWithContext(system, async () => {
+      await expect(retry({ ...award, organizationId: foreignTenant })).resolves.toBeNull();
+      await expect(retry({ ...award, beneficiaryUserId: peerId })).resolves.toBeNull();
+      await expect(retry(rows[1].award)).resolves.toBeNull();
+      expect(readIssuance).not.toHaveBeenCalled();
+      readIssuance.mockRejectedValueOnce(new Error('Owner unavailable'));
+      await expect(retry()).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      const mismatches = [
+        issuedEvidence,
+        { ...revokedEvidence, kind: 'RENEWAL' },
+        { ...revokedEvidence, verified: false },
+        { ...revokedEvidence, simulated: true },
+        { ...revokedEvidence, organizationId: foreignTenant },
+        { ...revokedEvidence, beneficiaryUserId: peerId },
+        { ...revokedEvidence, issuanceId: rows[1].award.issuanceId },
+        { ...revokedEvidence, issuedAt: '2026-03-31T23:59:58Z' },
+        { ...revokedEvidence, revokedAt: '2026-04-01T00:00:01Z' },
+        { ...revokedEvidence, revokedAt: '2026-04-02T00:00:01Z' },
+      ];
+      for (const evidence of mismatches) {
+        readIssuance.mockResolvedValueOnce(evidence);
+        await expect(retry()).resolves.toStrictEqual({
+          status: 'REFUSED',
+          reason: 'SOURCE_UNCONFIRMED',
+        });
+      }
+      expect(readIssuance.mock.calls).toStrictEqual(
+        Array(mismatches.length + 1).fill([organizationId, issuanceId]),
+      );
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(snapshot()).toBe(compensated);
+  });
+
+  it('withholds a revocation acknowledgment if the idle journal is unavailable or changes during confirmation', async () => {
+    const { open, snapshot, owner, readIssuance, granted, compensated } =
+      await loseRevocationAcknowledgment();
+    const readIdlePostings = jest
+      .fn()
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce({ purchases: null, issuances: compensated })
+      .mockReturnValueOnce({ purchases: null, issuances: granted });
+    const journal = new RewardFixtureJournal({ ...open(), readIdlePostings }, fixtureEnv);
+    const dispatch = jest.spyOn(journal, 'dispatchIssuance');
+    const retry = () =>
+      runWithContext(system, () => recoverPostedIssuanceRevocation(journal, owner, award, asOf));
+    await expect(retry()).resolves.toBeNull();
+    expect(readIssuance).not.toHaveBeenCalled();
+    await expect(retry()).resolves.toBeNull();
+    expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(snapshot()).toBe(compensated);
+  });
+
+  it('confirms one frozen award after losing the ISSUED acknowledgment and reopening twice', async () => {
+    const { open, snapshot, issue, confirm, recover, owner, readIssuance, resolveFixture } =
+      awardFixture();
+    const interrupted = interruptAfterCommit(open());
+    await expect(issue(issuanceId, interrupted)).resolves.toBeNull();
+    expect(interrupted.saveIssuance.mock.results[0].type).toBe('throw');
     const granted = snapshot();
     expect(typeof granted).toBe('string');
     resolveFixture.mockReturnValue(null);
