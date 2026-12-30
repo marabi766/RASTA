@@ -225,7 +225,12 @@ function RefundCaseLink({
 }): JSX.Element | null {
   if (!href) return null;
   return (
-    <ButtonLink tone="secondary" href={href} aria-label={`مشاهدهٔ پروندهٔ بازپرداخت ${paymentId}`}>
+    <ButtonLink
+      tone="secondary"
+      href={href}
+      referrerPolicy="no-referrer"
+      aria-label={`مشاهدهٔ پروندهٔ بازپرداخت ${paymentId}`}
+    >
       مشاهدهٔ پروندهٔ بازپرداخت
     </ButtonLink>
   );
@@ -304,7 +309,7 @@ function PaymentDetailView({
                   مشاهدهٔ تراکنش اصلی افزایش موجودی
                 </ButtonLink>
                 {row.refundJournal === 'POSTED' && reversal && (
-                  <ButtonLink tone="secondary" href={reversal.href}>
+                  <ButtonLink tone="secondary" href={reversal.href} referrerPolicy="no-referrer">
                     {reversal.open ? 'بستن جزئیات سند برگشت' : 'مشاهدهٔ سند برگشت'}
                   </ButtonLink>
                 )}
@@ -372,6 +377,12 @@ function Rows({
   openHref: (id: string) => string;
 }): JSX.Element {
   const detail = selectedDetail(selected);
+  function caseHrefFor(id: string): string | undefined {
+    // A listed row cannot substitute for a failed owner check on this selection.
+    if (selected?.id === id && !detail) return undefined;
+    return caseLinks?.get(id);
+  }
+
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -391,6 +402,12 @@ function Rows({
       return (
         <TableScroll label="سوابق افزایش موجودی کیف پول">
           <table dir="rtl" className="w-full text-start text-sm">
+            {result.data.items.some(({ id }) => caseHrefFor(id)) && (
+              <caption className="p-3 text-start text-content-muted">
+                برای باز کردن پروندهٔ بازپرداخت، شناسه و زمان درخواست را بررسی کنید و از پیوند همان
+                ردیف استفاده کنید.
+              </caption>
+            )}
             <thead>
               <tr>
                 {['شناسهٔ پرداخت', 'زمان درخواست', 'مبلغ', 'وضعیت در فهرست', 'پیگیری'].map(
@@ -404,7 +421,7 @@ function Rows({
             </thead>
             <tbody>
               {result.data.items.map((row) => {
-                const caseHref = caseLinks?.get(row.id);
+                const caseHref = caseHrefFor(row.id);
                 return (
                   <tr key={row.id} className="border-t border-border">
                     <td className="p-3">
@@ -423,6 +440,7 @@ function Rows({
                         <ButtonLink
                           tone="secondary"
                           href={openHref(row.id)}
+                          referrerPolicy="no-referrer"
                           aria-current={selected?.id === row.id ? 'true' : undefined}
                           aria-label={`مشاهدهٔ پرداخت ${row.id}`}
                         >
@@ -580,7 +598,7 @@ export function PaymentHistory({
       actions={
         <div className="flex flex-wrap gap-2">
           {review && (
-            <ButtonLink tone="secondary" href={review.returnHref}>
+            <ButtonLink tone="secondary" href={review.returnHref} referrerPolicy="no-referrer">
               بازگشت به پروندهٔ بازپرداخت
             </ButtonLink>
           )}
@@ -604,7 +622,7 @@ export function PaymentHistory({
           </ButtonLink>
           {!recheckPosting && refreshForm}
           {!page && review ? (
-            <ButtonLink tone="secondary" href={HISTORY}>
+            <ButtonLink tone="secondary" href={HISTORY} referrerPolicy="no-referrer">
               نمایش سوابق از ابتدا
             </ButtonLink>
           ) : (

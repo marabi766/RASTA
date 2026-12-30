@@ -1008,6 +1008,7 @@ describe('payment from a reconciliation case', () => {
       resolutions: [],
     };
     const label = 'مشاهدهٔ پروندهٔ بازپرداخت';
+    const reselectLabel = 'انتخاب دوبارهٔ پرداخت از سوابق';
     const refreshLabel = 'به‌روزرسانی وضعیت پرونده';
     const refreshPayment = 'به‌روزرسانی وضعیت پرداخت';
     const retryPayment = 'تلاش دوباره برای دریافت وضعیت پرداخت';
@@ -1032,6 +1033,12 @@ describe('payment from a reconciliation case', () => {
 
     async function fromWallet(): Promise<Record<string, string>> {
       return follow(await wallet({}), label, '/wallet/reconciliation#refund-detail');
+    }
+
+    function afterCaseExpiry(target: Record<string, string>): number {
+      const body = Buffer.from(target.refundCase!.split('.')[0]!, 'base64url').toString('utf8');
+      const { exp } = JSON.parse(body) as { exp: number };
+      return exp * 1000 + 1;
     }
 
     describe('review the exact escalation from a wallet credit', () => {
@@ -2399,6 +2406,111 @@ describe('payment from a reconciliation case', () => {
         }
       }
 
+      it('reselects after expiry and opens the reversal only after fresh owner verification', async () => {
+        const { origin, third } = await laterCase();
+        detailResponse = done;
+        paymentResponse = () => Response.json(refunded);
+        creditResponse = () => Response.json(originalCredit(refunded));
+        expect(await render(origin)).toContain(posted);
+        const time = jest.spyOn(Date, 'now').mockReturnValue(afterCaseExpiry(origin));
+        try {
+          const reads = walletReads.length;
+          const expired = await render(origin);
+          expectRefusedCase(expired, origin, stale);
+          expect(expired).not.toMatch(/مشاهدهٔ سند برگشت|payment-reversal|private-|TXN-/);
+          expect(expired).not.toContain(posted);
+          expect(expired).not.toContain(formatMoney(refunded.amountMinor));
+          expect(expired).not.toContain(third.paymentTrail!);
+          expect(walletReads).toHaveLength(reads);
+          expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+          const restart = follow(expired, reselectLabel, historyPath);
+          expect(restart).toEqual({});
+          expect(expired).toMatch(/<a\b[^>]*referrerPolicy="no-referrer"[^>]*>انتخاب دوباره/i);
+
+          paymentRows = [refunded];
+          useUnpostedRefund();
+          const history = await wallet(restart);
+          expect(history).not.toContain(origin.refundCase!);
+          expect(history).not.toMatch(/aria-current="true"|مشاهدهٔ سند برگشت|بازپرداخت تکمیل شد/);
+          expect(history).toContain('برای باز کردن پروندهٔ بازپرداخت');
+          const row = history
+            .match(/<a\b[^>]*>.*?<\/a>/gs)
+            ?.find((link) => link.includes('مشاهدهٔ پرداخت ' + payment.id));
+          expect(row).toMatch(/referrerPolicy="no-referrer"/i);
+          const href = row?.match(/href="([^"]+)"/)?.[1];
+          if (!href) throw new Error('Missing payment history selection');
+          const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
+          expect(url.pathname + url.hash).toBe(historyPath);
+          const selection = Object.fromEntries(url.searchParams);
+          expect(selection).toEqual({ ctx: pageContext(actor), paymentId: payment.id });
+          const selected = await wallet(selection);
+          expect(selected).toContain(unverified);
+          expect(selected).not.toContain(origin.refundCase!);
+          expect(selected.match(/refundCase=/g)).toHaveLength(1);
+          const fresh = follow(
+            selected,
+            label + ' ' + payment.id,
+            '/wallet/reconciliation#refund-detail',
+          );
+          expect(Object.keys(fresh).sort()).toEqual(['ctx', 'refundCase']);
+          expect(fresh.refundCase).not.toBe(origin.refundCase);
+          const pending = await render(fresh);
+          expect(pending).toContain(unverified);
+          expect(pending).not.toMatch(/مشاهدهٔ سند برگشت|payment-reversal/);
+          const refresh = getFormFields(pending, refreshPayment);
+          expect(refresh).toEqual(fresh);
+
+          paymentResponse = () => Response.json(refunded);
+          const verified = await render(refresh);
+          expect(verified).toContain(posted);
+          const target = reversalFromCase(verified);
+          expect(target).toEqual({ ...fresh, paymentView: 'reversal' });
+          const opened = await wallet(target);
+          const reversal = opened.match(
+            /<section\b[^>]*id="payment-reversal"[^>]*>.*?<\/section>/s,
+          )?.[0];
+          expect(reversal).toContain(formatMoney(refunded.amountMinor));
+          expect(reversal).toContain(formatJalaliDateTime(refunded.refundJournalPostedAt));
+          expect(back(opened)).toEqual(fresh);
+          expect(opened).not.toContain(origin.refundCase!);
+          expectRefusedCase(await render(origin), origin, stale);
+          expect(
+            [...requests, ...walletReads].every(
+              ({ init }) => init.method === 'GET' && init.body === undefined,
+            ),
+          ).toBe(true);
+        } finally {
+          time.mockRestore();
+        }
+      });
+
+      it.each(mismatchedPayments)(
+        'withholds a listed case when reselected payment details conflict (%j)',
+        async (mismatch) => {
+          paymentRows = [refunded, { ...refund, id: 'PAY-SECOND', transactionId: 'TXN-SECOND' }];
+          paymentResponse = () => Response.json({ ...refunded, ...mismatch });
+          const history = await wallet({ ctx: pageContext(actor), paymentId: payment.id });
+          expect(history).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+          expect(history).not.toContain(label + ' ' + payment.id);
+          expect(history).toContain(label + ' PAY-SECOND');
+          expect(history).not.toMatch(
+            /ORG-B|WLT-B|PAY-OTHER|private-|مشاهدهٔ سند برگشت|بازپرداخت تکمیل شد/,
+          );
+          expect(walletReads.some(({ url }) => url.pathname === creditPath)).toBe(false);
+          expect(requests).toEqual([]);
+        },
+      );
+
+      it('offers no case or evidence for a foreign payment in the new history', async () => {
+        paymentRows = [{ ...refunded, organizationId: 'ORG-B', id: 'PAY-OTHER' }];
+        const history = await wallet({});
+        expect(history).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+        expect(history).not.toMatch(/refundCase=|ORG-B|PAY-OTHER|private-|مشاهدهٔ سند برگشت/);
+        expect(history).not.toContain(formatMoney(refunded.amountMinor));
+        expect(history).not.toContain('برای باز کردن پروندهٔ بازپرداخت');
+        expect(requests).toEqual([]);
+      });
+
       it('opens the exact off-page reversal on repeated GETs and returns to the same case', async () => {
         const origin = await selectCase();
         paymentRows = [];
@@ -2850,10 +2962,7 @@ describe('payment from a reconciliation case', () => {
       disclosure = {};
       const retry = disclosureRetry(await render(target), target);
       disclosure = { simulated: true };
-      const body = Buffer.from(target.refundCase!.split('.')[0]!, 'base64url').toString('utf8');
-      const { exp } = JSON.parse(body) as { exp: number };
-      const afterExpiry = exp * 1000 + 1;
-      const time = jest.spyOn(Date, 'now').mockReturnValue(afterExpiry);
+      const time = jest.spyOn(Date, 'now').mockReturnValue(afterCaseExpiry(target));
       try {
         expectRefusedCase(await render(retry), retry, stale);
         expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
@@ -2866,7 +2975,9 @@ describe('payment from a reconciliation case', () => {
       const target = await fromWallet();
       actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
       expect(await wallet({})).not.toContain(label);
-      expect(await render(target)).toContain('دسترسی ندارید');
+      const denied = await render(target);
+      expect(denied).toContain('دسترسی ندارید');
+      expect(denied).not.toContain(reselectLabel);
       expect(requests).toEqual([]);
     });
 
