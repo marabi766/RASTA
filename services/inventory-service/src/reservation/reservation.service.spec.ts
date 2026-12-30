@@ -6,6 +6,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
 import { StockRepository, type StockItemRow } from '../stock/stock.repository';
 import {
+  listReservationsQuerySchema,
   reserveStockSchema,
   type EndReservationDto,
   type ReservationBatchView,
@@ -52,11 +53,16 @@ function setup(rows: StockItemRow[]) {
     $queryRaw: jest.fn().mockResolvedValue([]),
     $queryRawUnsafe: jest.fn().mockResolvedValue([{ now }]),
   };
+  const findMany = jest.fn();
   const prisma = {
+    client: { stockReservation: { findMany } },
     transaction: (work: (client: typeof tx) => Promise<unknown>) => work(tx),
   } as unknown as PrismaService;
   const env = { INVENTORY_LOCK_TIMEOUT_MS: 1000 } as InventoryEnv;
-  const access = { assertOperator: () => acting } as InventoryAccess;
+  const access = {
+    assertOperator: () => acting,
+    assertReader: () => ({ organizationId: acting.organizationId }),
+  } as InventoryAccess;
   const stock = new StockRepository(prisma);
   const reservations = new ReservationRepository(prisma);
   const publisher = new EventPublisher(env);
@@ -123,6 +129,8 @@ function setup(rows: StockItemRow[]) {
     runWithContext(context, () => service.reserve(request, { fence, keyHash: 'test-hash' }));
   return {
     service,
+    access,
+    findMany,
     reservations,
     stock,
     reserve,
@@ -202,6 +210,110 @@ const held = {
 };
 const otherWarehouse = 'WHS_00000000000000000000000002';
 const notFound = { status: 404, code: 'NOT_FOUND', message: 'StockReservation not found' };
+
+describe('list reservations by exact order reference', () => {
+  const orderReference = 'ORD_00000000000000000000000001';
+  const otherOrder = 'PO_00000000000000000000000001';
+  const filter = { stockItemId: first.id, status: 'ACTIVE', limit: '20' };
+
+  it('refuses a denied reader before querying for an order', async () => {
+    const { service, access, findMany } = setup([]);
+    const denied = new Error('Reader access denied');
+    jest.spyOn(access, 'assertReader').mockImplementation(() => {
+      throw denied;
+    });
+    await expect(service.list(listReservationsQuerySchema.parse({ orderReference }))).rejects.toBe(
+      denied,
+    );
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('finds both holds behind five pages of other orders and seeks within the matches', async () => {
+    const { service, findMany } = setup([]);
+    const id = (n: number): string => `SRV_${String(n).padStart(26, '0')}`;
+    const pageCount = 5;
+    const unrelated = pageCount * Number(filter.limit);
+    const rows = [
+      {
+        ...active,
+        id: id(unrelated + 3),
+        orderReference,
+        organizationId: 'ORG-B',
+        holderOrganizationId: 'ORG-B',
+      },
+      ...Array.from({ length: unrelated }, (_, i) => ({
+        ...active,
+        id: id(unrelated + 2 - i),
+        orderReference: otherOrder,
+      })),
+      { ...active, id: id(2), orderReference },
+      { ...active, id: id(1), orderReference },
+    ];
+    type Where = { organizationId: string; orderReference?: string; id?: { lt: string } };
+    findMany.mockImplementation(({ where, take }: { where: Where; take: number }) =>
+      rows
+        .filter(
+          (row) =>
+            row.organizationId === where.organizationId &&
+            (where.orderReference === undefined || row.orderReference === where.orderReference) &&
+            (!where.id || row.id < where.id.lt),
+        )
+        .slice(0, take),
+    );
+    const list = (query: unknown) => service.list(listReservationsQuerySchema.parse(query));
+    let cursor: string | null = null;
+    for (let page = 0; page < pageCount; page++) {
+      const result = await list({ ...filter, cursor: cursor ?? undefined });
+      expect(result.items).toHaveLength(Number(filter.limit));
+      expect(result.items.every((row) => row.orderReference === otherOrder)).toBe(true);
+      expect(result.hasMore).toBe(true);
+      cursor = result.nextCursor;
+    }
+
+    const query = { ...filter, orderReference, limit: '1' };
+    const match = await list(query);
+    const where = {
+      organizationId: acting.organizationId,
+      stockItemId: first.id,
+      status: 'ACTIVE',
+      orderReference,
+    };
+    expect(findMany).toHaveBeenLastCalledWith({ where, orderBy: { id: 'desc' }, take: 2 });
+    expect(match).toMatchObject({
+      items: [{ id: id(2), orderReference }],
+      hasMore: true,
+      nextCursor: id(2),
+    });
+    const rest = await list({ ...query, cursor: match.nextCursor });
+    expect(findMany).toHaveBeenLastCalledWith({
+      where: { ...where, id: { lt: id(2) } },
+      orderBy: { id: 'desc' },
+      take: 2,
+    });
+    expect(rest).toMatchObject({
+      items: [{ id: id(1), orderReference }],
+      hasMore: false,
+      nextCursor: null,
+    });
+  });
+
+  it('accepts purchase order references and rejects ambiguous or invalid filters', () => {
+    expect(listReservationsQuerySchema.parse({ orderReference: otherOrder })).toMatchObject({
+      orderReference: otherOrder,
+    });
+    for (const value of [
+      '',
+      orderReference.slice(0, -1),
+      orderReference.toLowerCase(),
+      [orderReference, otherOrder],
+    ]) {
+      expect(listReservationsQuerySchema.safeParse({ orderReference: value }).success).toBe(false);
+    }
+    expect(
+      listReservationsQuerySchema.safeParse({ orderReference, organizationId: 'ORG-B' }).success,
+    ).toBe(false);
+  });
+});
 
 function setupEnd(kind: 'release' | 'issue') {
   const p = setup([held, second]);

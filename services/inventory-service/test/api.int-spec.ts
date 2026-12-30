@@ -233,6 +233,62 @@ describe('the inventory API (real application, real PostgreSQL)', () => {
     expect(warehouses.body.items.length + next.body.items.length).toBe(3);
   });
 
+  it('pages only exact order matches for the active owner, even with a shared reference', async () => {
+    const a = org();
+    const b = org();
+    const owner = client(api, orgAdmin(a));
+    const other = client(api, orgAdmin(b));
+    const { stockItemId } = await seedStock(api, a, 5);
+    const foreign = await seedStock(api, b, 1);
+    const orderReference = newOrderReference();
+    const lines = [{ stockItemId, quantity: 1 }];
+    const first = await owner.reserve(lines, { orderReference }).expect(201);
+    const second = await owner.reserve(lines, { orderReference }).expect(201);
+    await owner.reserve(lines, { orderReference: newOrderReference() }).expect(201);
+    await owner.reserve(lines).expect(201);
+    const path = '/v1/stock/reservations';
+    const filter = { stockItemId, status: 'ACTIVE', orderReference, limit: 1 };
+    const ids = [first, second]
+      .map((response) => response.body.reservations[0].id as string)
+      .sort()
+      .reverse();
+    const page = await owner.get(path).query(filter).expect(200);
+    expect(page.body).toMatchObject({
+      items: [{ id: ids[0], organizationId: a, orderReference }],
+      hasMore: true,
+      nextCursor: ids[0],
+    });
+    const rest = await owner
+      .get(path)
+      .query({ ...filter, cursor: page.body.nextCursor })
+      .expect(200);
+    expect(rest.body).toMatchObject({
+      items: [{ id: ids[1], organizationId: a, orderReference }],
+      hasMore: false,
+      nextCursor: null,
+    });
+
+    // Omit the stock item so a globally unique stock ID cannot conceal a missing tenant predicate.
+    const none = await other.get(path).query({ orderReference }).expect(200);
+    expect(none.body).toMatchObject({ items: [], hasMore: false, nextCursor: null });
+    const own = await other
+      .reserve([{ stockItemId: foreign.stockItemId, quantity: 1 }], { orderReference })
+      .expect(201);
+    const matches = await other.get(path).query({ orderReference }).expect(200);
+    expect(matches.body.items).toMatchObject([
+      {
+        id: own.body.reservations[0].id,
+        organizationId: b,
+        orderReference,
+      },
+    ]);
+    const invalid = await owner
+      .get(path)
+      .query({ orderReference: orderReference.slice(0, -1) })
+      .expect(400);
+    expect(invalid.body.code).toBe('VALIDATION_FAILED');
+  });
+
   describe('refusals', () => {
     it('requires an Idempotency-Key on every command (400), and does nothing without one', async () => {
       const a = org();

@@ -526,6 +526,16 @@
               "minLength": 1,
               "maxLength": 64
             }
+          },
+          {
+            "name": "orderReference",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$",
+              "description": "Exact `ORD_` or `PO_` reference, applied before pagination."
+            }
           }
         ],
         "responses": {
