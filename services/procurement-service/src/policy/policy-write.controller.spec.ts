@@ -3,17 +3,22 @@ import { randomBytes } from 'node:crypto';
 import { VersioningType } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import { InternalTokenService } from '@rasta/nest-common';
+import { InternalTokenService, runWithContext } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
+import { ProcurementAccess } from '../access/access';
 import { AppModule } from '../app.module';
 import type { ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
-import type { PrismaService } from '../prisma/prisma.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { prepareApprovalPolicy } from '../purchase-order/approval-policy';
 import { useProcurementBodyParser } from '../shared/body-parser';
+import { ENV } from '../tokens';
 import { IsolatedPolicyModule } from './isolated-policy.module';
 import { PolicyReadController } from './policy-read.controller';
 import { PolicyWriteController } from './policy-write.controller';
+import { PolicyRepository } from './policy.repository';
+import { PurchaseOrderPolicies } from './policy.service';
 import { PLATFORM, UNION, WORKFLOW } from './policy.state-machine';
 
 const root = '/v1/purchase-order-policies';
@@ -36,6 +41,8 @@ const pending = 'PENDING_PLATFORM_APPROVAL';
 const reviewerOrg = 'ORG-OTHER';
 const decisionKey = 'decision-key';
 const approval = { expectedVersion: 2 };
+const retirement = { expectedVersion: 3 };
+const retireKey = 'retire-key';
 const reason = 'دلیل محرمانه رد سیاست';
 const rejection = { ...approval, reason };
 const decisions = [
@@ -179,6 +186,44 @@ describe('migration-gated policy writes over HTTP', () => {
       .send(submit)
       .expect(200, { id, version: 2 });
     return id;
+  }
+
+  async function activatePolicy(): Promise<string> {
+    const id = await submitDraft();
+    await post(root + '/' + id + '/approve', decisionKey, PLATFORM)
+      .send(approval)
+      .expect(200, { id, version: 3 });
+    return id;
+  }
+
+  function selectForBuyer() {
+    return runWithContext(
+      {
+        requestId: 'selection-request',
+        correlationId: 'selection-correlation',
+        startedAt: 0,
+        authType: 'USER',
+        platformUserId: true,
+        userId: 'USR-' + buyerAdmin,
+        issuer: 'test-realm',
+        subject: buyerAdmin,
+        organizationId: buyer,
+        organizationIds: [buyer],
+        roles: [buyerAdmin],
+      },
+      async () => {
+        const db = app.get(PrismaService);
+        const bind = await prepareApprovalPolicy({
+          access: app.get(ProcurementAccess),
+          env: app.get(ENV),
+          prisma: db,
+          repository: app.get(PolicyRepository),
+          policies: app.get(PurchaseOrderPolicies),
+        });
+        // A separate transaction client sees the same disposable rows.
+        return bind({ ...db.client }, { organizationId: buyer });
+      },
+    );
   }
 
   function snapshot() {
@@ -495,10 +540,109 @@ describe('migration-gated policy writes over HTTP', () => {
     },
   );
 
-  it.each(decisions)(
+  it.each([
+    { token: UNION, actorOrganizationId: author, other: 'colleague' },
+    { token: PLATFORM, actorOrganizationId: reviewerOrg, other: 'second-reviewer' },
+  ])(
+    'retires once as $token and closes selection for new orders',
+    async ({ token, actorOrganizationId, other }) => {
+      const id = await activatePolicy();
+      const detail = root + '/' + id;
+      const path = detail + '/retire';
+      const previous = await selectForBuyer();
+      expect(previous).toMatchObject({ policyId: id, organizationId: buyer, policyVersion: 1 });
+      const receipt = { id, version: 4 };
+      const retire = () =>
+        post(path, retireKey, token)
+          .send(retirement)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, receipt);
+      await retire();
+      const committed = snapshot();
+      await retire();
+      expect(snapshot()).toEqual(committed);
+      await get(root + '?status=ACTIVE', buyerAdmin).expect(200, { items: [], nextCursor: null });
+      const retired = await get(detail, buyerAdmin).expect(200);
+      expect(retired.body).toMatchObject({ ...receipt, status: 'RETIRED' });
+      await expect(selectForBuyer()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        details: [{ path: 'purchaseOrder', code: 'APPROVAL_POLICY_REQUIRED' }],
+      });
+      expect(previous.steps).toEqual([{ ...step, stepOrder: 1 }]);
+      const change = { policyId: id, organizationId: buyer, version: 4, status: 'RETIRED' };
+      expect(audit.rows.filter((row) => row.action === 'retire')).toMatchObject([
+        {
+          ...change,
+          actorOrganizationId,
+          actorId: 'USR-' + token,
+          correlationId: expect.any(String),
+        },
+      ]);
+      expect(claims.rows.at(-1)).toMatchObject({
+        organizationId: actorOrganizationId,
+        endpoint: 'purchase-order-policy.retire',
+        state: 'COMPLETED',
+        responseBody: receipt,
+      });
+      expect(outbox.rows).toHaveLength(4);
+      expect(enqueue.mock.calls.at(-1)?.[1].payload).toEqual({
+        ...change,
+        policyVersion: 1,
+        hierarchyVersion: 7,
+      });
+      expectNotDisclosed(outbox.rows, [threshold, step.label], { input: draft });
+      for (const [actor, input] of [
+        [other, retirement],
+        [token, { expectedVersion: 4 }],
+      ] as const) {
+        const conflict = await post(path, retireKey, actor).send(input).expect(409);
+        expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      }
+      profile.modules = ['procurement'];
+      await post(path, retireKey, token).send(retirement).expect(403);
+      expect(snapshot()).toEqual(committed);
+    },
+  );
+
+  it('refuses stale, unauthorized and cross-tenant retirement without changing the active policy', async () => {
+    const id = await activatePolicy();
+    const path = root + '/' + id + '/retire';
+    const before = snapshot();
+    await request(app.getHttpServer())
+      .post(path)
+      .set('Idempotency-Key', retireKey)
+      .send(retirement)
+      .expect(401);
+    for (const token of [buyerAdmin, 'SUPPLIER', 'AUDITOR', 'unlinked', 'unlinked-reviewer']) {
+      await post(path, retireKey, token).send(retirement).expect(403);
+    }
+    const foreign = await post(path, retireKey, 'foreign').send(retirement).expect(404);
+    const spoof = await post(path, retireKey, 'foreign')
+      .set('X-Organization-Id', author)
+      .send(retirement)
+      .expect(403);
+    expect(spoof.body.code).toBe('TENANT_MISMATCH');
+    const stale = await post(path, retireKey).send(approval).expect(409);
+    expect(stale.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+    expectNotDisclosed([foreign.body, spoof.body, stale.body], [threshold, step.label], {
+      input: draft,
+    });
+    expect(snapshot()).toEqual(before);
+    await expect(selectForBuyer()).resolves.toMatchObject({ policyId: id });
+  });
+
+  it('refuses retirement before platform approval', async () => {
+    const path = root + '/' + (await submitDraft()) + '/retire';
+    const before = snapshot();
+    const response = await post(path, retireKey, PLATFORM).send(approval).expect(409);
+    expect(response.body.code).toBe('INVALID_STATE_TRANSITION');
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each([...decisions, { action: 'retire', input: retirement }])(
     'fails closed on forged or ambiguous $action targets',
     async ({ action, input }) => {
-      const id = await submitDraft();
+      const id = action === 'retire' ? await activatePolicy() : await submitDraft();
       const path = root + '/' + id + '/' + action;
       const before = snapshot();
       await post(path, decisionKey, PLATFORM)

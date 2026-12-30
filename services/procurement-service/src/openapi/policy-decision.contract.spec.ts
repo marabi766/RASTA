@@ -58,6 +58,10 @@ const pending: PolicyRecord = {
 // Run the real decision and receipt projection without registering any HTTP routes.
 describe('planned policy decision responses', () => {
   let module: TestingModule;
+  let stored: PolicyRecord;
+  beforeEach(() => {
+    stored = pending;
+  });
   beforeAll(async () => {
     module = await Test.createTestingModule({
       providers: [
@@ -81,11 +85,13 @@ describe('planned policy decision responses', () => {
         {
           provide: PolicyRepository,
           useValue: {
-            detail: () => pending,
-            get: () => pending,
+            detail: () => stored,
+            get: () => stored,
             active: () => null,
             lock: jest.fn(),
-            update: jest.fn(),
+            update(_tx: unknown, _before: PolicyRecord, after: PolicyRecord): void {
+              stored = after;
+            },
           },
         },
         {
@@ -121,7 +127,8 @@ describe('planned policy decision responses', () => {
     expect(schema.required?.slice().sort()).toEqual(['id', 'version']);
   });
 
-  it.each(['approve', 'reject'] as const)('%s returns only the command receipt', async (action) => {
+  const actions = ['approve', 'reject', 'retire'] as const;
+  it.each(actions)('%s returns only the command receipt', async (action) => {
     const path = '/v1/purchase-order-policies/{id}/' + action;
     expect(published.paths[path]).toBeUndefined();
     const operation = planned.paths[path]!.post!;
@@ -153,12 +160,19 @@ describe('planned policy decision responses', () => {
         correlationId: 'sample-correlation',
         startedAt: now.getTime(),
       },
-      () =>
-        action === 'approve'
-          ? controller.approve(id, input, headers, {})
-          : controller.reject(id, { ...input, reason }, headers, {}),
+      async () => {
+        if (action === 'reject') return controller.reject(id, { ...input, reason }, headers, {});
+        const approved = await controller.approve(
+          id,
+          input,
+          { 'idempotency-key': 'sample-decision-approve' },
+          {},
+        );
+        if (action === 'approve') return approved;
+        return controller.retire(id, { expectedVersion: approved.version }, headers, {});
+      },
     );
-    expect(receipt).toStrictEqual({ id, version: 3 });
+    expect(receipt).toStrictEqual({ id, version: action === 'retire' ? 4 : 3 });
 
     const schema = responseSchemaOf(planned, 'post', path, 200);
     expect(schema).toEqual({ $ref: '#/components/schemas/PolicyCommandReceipt' });

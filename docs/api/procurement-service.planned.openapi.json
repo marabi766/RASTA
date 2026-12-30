@@ -1218,11 +1218,11 @@
         },
         "responses": {
           "200": {
-            "description": "The policy",
+            "description": "Retirement receipt. An authorized replay returns the original receipt. Use the scoped GET for the current policy.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Policy"
+                  "$ref": "#/components/schemas/PolicyCommandReceipt"
                 }
               }
             }

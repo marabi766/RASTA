@@ -85,10 +85,23 @@ export class PolicyWriteController {
     return this.executeForPolicy(id, { action: 'reject', input }, headers);
   }
 
+  @Post(':id/retire')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({ operationId: 'retirePurchaseOrderPolicy' })
+  retire(
+    @Param('id', zodPipe(policyId)) id: string,
+    @Body(zodPipe(policyCommand)) input: z.infer<typeof policyCommand>,
+    @Headers() headers: IdempotencyHeaders,
+    @Query(zodPipe(noDecisionQuery)) _query: unknown,
+  ): ReturnType<PolicyCommands['execute']> {
+    return this.executeForPolicy(id, { action: 'retire', input }, headers);
+  }
+
   private async executeForPolicy(
     id: string,
     command:
-      | { action: 'submit' | 'approve'; input: z.infer<typeof policyCommand> }
+      | { action: 'submit' | 'approve' | 'retire'; input: z.infer<typeof policyCommand> }
       | { action: 'reject'; input: z.infer<typeof policyRejection> },
     headers: IdempotencyHeaders,
   ): ReturnType<PolicyCommands['execute']> {

@@ -9,7 +9,7 @@ Policy activation does not issue or approve a purchase order.
 ## Isolated HTTP execution
 
 `IsolatedPolicyModule.register` composes the three GET routes with draft, submit,
-approve and reject commands. The caller supplies disposable storage, authentication,
+approve, reject and retire commands. The caller supplies disposable storage, authentication,
 configuration, logging and a local transport for the signed organization lookup.
 The module starts no order approval flow or outbox relay. The HTTP tests use the
 same in-memory rows for commands, scoped reads, idempotency, audit and outbox.
@@ -36,6 +36,9 @@ matches because its URL identifies only a policy ID.
   organization submits. Approval and rejection require a platform admin distinct from
   both the author and the submitter. Rejection also requires a reason.
   Replacing the active policy produces two changes for one buyer and workflow.
+- A union admin in the author organization or a platform admin can retire the active
+  policy at its current row version. New approval rounds then fail with
+  `APPROVAL_POLICY_REQUIRED` until another policy is active. Earlier snapshots keep their steps.
 - Apply `listScope()` before counting or paging. Match the workflow and either an authorized
   author organization or an authorized governed organization, each equal to the selected
   organization. Only the platform queue spans organizations, limited to pending policies.
