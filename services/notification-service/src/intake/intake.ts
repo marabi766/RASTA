@@ -147,9 +147,14 @@ export function decideIntake(
       : candidate;
   const source = rule.sourceIdentity?.(payload) ?? additional?.sourceIdentity?.(payload);
   const sourceTopic = originalDelivery(delivery).topic;
+  // Envelope-routed receipts also bind the original event ID when there is
+  // just one destination and no derived receipt ID.
+  const envelopeRecipient =
+    rule.schemaInput === 'envelope' && rule.recipientOrganizationId !== undefined;
   if (
     sourceTopic !== rule.topic ||
-    ((candidate || rule.recipientOrganizationIds) && !ULID_REGEX.test(envelope.eventId)) ||
+    ((candidate || rule.recipientOrganizationIds || envelopeRecipient) &&
+      !ULID_REGEX.test(envelope.eventId)) ||
     ((rule.recipientOrganizationId || rule.recipientOrganizationIds || additional) &&
       (!rule.subjectProducer ||
         !rule.eventVersion ||

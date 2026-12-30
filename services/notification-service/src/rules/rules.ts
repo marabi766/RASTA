@@ -6,12 +6,15 @@ import {
   businessLineSchema,
   currencySchema,
   ID_PREFIXES,
+  isoDateTime,
   keptTextWithin,
   orderReviewReceiptSchema,
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
   PROCUREMENT_RFQ_EVENTS,
+  purchaseOrderApprovalActionPayloadSchema,
+  quotationSubmittedPayloadSchema,
   referenceId,
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
@@ -1002,6 +1005,76 @@ export const RFQ_ISSUED_RULE: NotificationRule<z.infer<typeof rfqInvitationEnvel
     title: 'دعوت به استعلام قیمت محرمانه',
     body: 'سازمان شما برای ارائهٔ پیشنهاد قیمت دعوت شده است. جزئیات و مهلت ارسال را در «دعوت‌های تأمین‌کننده» ببینید.',
     actionPath: '/procurement/discovery?view=supplier',
+  },
+};
+
+// ADR-070 §§ 6, 9. The issuing buyer is the outbox tenant. Neither the
+// approving actor's organization nor the selected supplier is a destination.
+const purchaseOrderIdSchema = z.string().regex(/^PO_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+const purchaseOrderIssuedEnvelope = z
+  .object({
+    tenantId: organizationIdSchema,
+    actor: z.object({ type: z.literal('USER'), id: userIdSchema }),
+    anonymous: z.never().optional(),
+    occurredAt: z.string().check(isoDateTime()),
+    payload: z.strictObject({
+      purchaseOrderId: purchaseOrderIdSchema,
+      rfqId: quotationSubmittedPayloadSchema.shape.rfqId,
+      quotationId: quotationSubmittedPayloadSchema.shape.quotationId,
+      supplierOrganizationId: quotationSubmittedPayloadSchema.shape.supplierOrganizationId,
+      quantity: rfqIssuedPayloadSchema.shape.totalQuantity,
+      approvalRequestId: purchaseOrderApprovalActionPayloadSchema.shape.approvalId,
+      issuedAt: z.string().check(isoDateTime()),
+    }),
+  })
+  .refine(({ tenantId, payload }) => tenantId !== payload.supplierOrganizationId, {
+    path: ['payload', 'supplierOrganizationId'],
+  })
+  .refine(({ occurredAt, payload }) => Date.parse(occurredAt) === Date.parse(payload.issuedAt), {
+    path: ['payload', 'issuedAt'],
+  })
+  .transform(({ tenantId, payload }) => ({
+    organizationId: tenantId,
+    purchaseOrderId: payload.purchaseOrderId,
+  }))
+  .pipe(z.object({ organizationId: organizationIdSchema, purchaseOrderId: purchaseOrderIdSchema }));
+
+export const PURCHASE_ORDER_ISSUED_RULE: NotificationRule<
+  z.infer<typeof purchaseOrderIssuedEnvelope>
+> = {
+  ruleKey: 'purchase-order.issued',
+  eventName: 'PURCHASE_ORDER_ISSUED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.procurement,
+  subjectProducer: 'procurement-service',
+  schemaInput: 'envelope',
+  payloadSchema: purchaseOrderIssuedEnvelope,
+  organizationId: ({ organizationId }) => organizationId,
+  // Explicit routing requires a matching service context even for this same-tenant receipt.
+  recipientOrganizationId: ({ organizationId }) => organizationId,
+  sourceIdentity: ({ purchaseOrderId }) => ({
+    aggregateId: purchaseOrderId,
+    streamKey: purchaseOrderId,
+    requireSequence: true,
+  }),
+  subjectType: 'PurchaseOrder',
+  subjectId: ({ purchaseOrderId }) => purchaseOrderId,
+  dedupeBucket: () => 'issued',
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'ORDERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER'],
+  template: {
+    key: 'purchase-order.issued.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'سفارش خرید صادر شد',
+    body: 'سفارش خرید سازمان شما صادر شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+    actionPath: '/procurement/discovery?view=buyer',
   },
 };
 
@@ -2956,6 +3029,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
   [RFQ_ISSUED_RULE.eventName, RFQ_ISSUED_RULE as NotificationRule],
+  [PURCHASE_ORDER_ISSUED_RULE.eventName, PURCHASE_ORDER_ISSUED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
