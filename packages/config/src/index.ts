@@ -132,6 +132,7 @@ export {
   PROVINCE_MODULE_REGISTRY,
   PROVINCE_SERVICE_NAMES,
   loadProvinceProfile,
+  missingInstalledOperationModules,
   parseProvinceProfile,
   provinceApiModule,
   provinceAssetOperation,

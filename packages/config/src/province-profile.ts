@@ -41,11 +41,21 @@ const profileSchema = z.strictObject({
 // The marker is not part of the JSON shared with plans or portal clients.
 const existingOperations = Symbol('installed-operations');
 const operations: readonly ProvinceService[] = [
-  'fleet', 'maintenance', 'analytics', 'construction', 'contract',
+  'fleet',
+  'maintenance',
+  'analytics',
+  'construction',
+  'contract',
+];
+const operationModules: readonly ProvinceModule[] = [
+  'parts',
+  ...PROVINCE_MODULE_REGISTRY.rfq,
+  'rfq',
+  'inventory',
 ];
 
 export interface ProvinceProfile {
-  readonly [existingOperations]?: true;
+  readonly [existingOperations]?: string;
   readonly provinceId: string;
   readonly modules: readonly ProvinceModule[];
 }
@@ -92,11 +102,29 @@ const MODULE_SERVICES: Record<ProvinceModule, readonly ProvinceService[]> = {
   insurance: ['asset'],
 };
 
+/** Check a selection for an existing installation. A complete selection grants no access. */
+export function missingInstalledOperationModules(
+  modules: readonly ProvinceModule[],
+): readonly ProvinceModule[] {
+  return operationModules.filter((id) => !modules.includes(id));
+}
+
+function compatibleInstallation(
+  profile: ProvinceProfile,
+  installedFor: string | undefined,
+): boolean {
+  return (
+    installedFor !== undefined &&
+    installedFor === profile.provinceId &&
+    missingInstalledOperationModules(profile.modules).length === 0
+  );
+}
+
 export function provinceServices(profile: ProvinceProfile): ReadonlySet<ProvinceService> {
   return new Set([
     ...SHARED_SERVICES,
     ...profile.modules.flatMap((m) => MODULE_SERVICES[m]),
-    ...(profile[existingOperations] === true ? operations : []),
+    ...(compatibleInstallation(profile, profile[existingOperations]) ? operations : []),
   ]);
 }
 
@@ -190,17 +218,12 @@ export function loadProvinceProfile(
   if (installedFor === undefined) return profile;
   // Do not infer installation from URLs. Bind to the exact province and require
   // the existing procurement + stock paths on which these companion pages rely.
-  if (
-    installedFor !== profile.provinceId ||
-    !profile.modules.includes('parts') ||
-    !profile.modules.includes('rfq') ||
-    !profile.modules.includes('inventory')
-  ) {
+  if (!compatibleInstallation(profile, installedFor)) {
     throw new EnvValidationError([
       { path: 'RASTA_INSTALLED_OPERATIONS_FOR', message: 'Incompatible companion deployment' },
     ]);
   }
-  return Object.freeze({ ...profile, [existingOperations]: true as const });
+  return Object.freeze({ ...profile, [existingOperations]: installedFor });
 }
 
 /** Classify a v1 pathname before either proxy sends a request. Queries carry no authority. */

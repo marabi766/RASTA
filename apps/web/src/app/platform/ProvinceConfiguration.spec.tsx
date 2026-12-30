@@ -237,21 +237,32 @@ describe('planner scope within the same province and modules', () => {
       }),
     );
     const { rerender } = render(<ProvinceConfiguration navigation={[buyer]} />);
-    const href = draftWithoutRfq();
+    const insurance = { name: 'بیمه' };
+    openPlanner();
+    fireEvent.click(screen.getByRole('checkbox', insurance));
+    const href = screen.getByRole('link', download).getAttribute('href') ?? '';
     const source = createHash('sha256')
       .update(JSON.stringify([provinceId, [...profile.modules].sort()]))
       .digest('hex');
     expect(JSON.parse(decodeURIComponent(href.split(',')[1] ?? ''))).toEqual({
       format: 'province-change-v1',
       source,
-      modules: ['inventory', 'parts', 'procurement'],
+      modules: ['insurance', 'inventory', 'parts', 'procurement', 'rfq'],
     });
 
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
     rerender(<ProvinceConfiguration navigation={[buyer]} />);
     expectFreshPlanner();
-    fireEvent.click(screen.getByRole('checkbox', rfq));
+    fireEvent.click(screen.getByRole('checkbox', insurance));
     expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+    fireEvent.click(screen.getByRole('checkbox', insurance));
+    fireEvent.click(screen.getByRole('checkbox', rfq));
+    const standalone = screen.getByRole('link', download).getAttribute('href') ?? '';
+    expect(JSON.parse(decodeURIComponent(standalone.split(',')[1] ?? ''))).toEqual({
+      format: 'province-change-v1',
+      source,
+      modules: ['inventory', 'parts', 'procurement'],
+    });
   });
 
   it('retains the draft for equivalent modules and permitted navigation', () => {
