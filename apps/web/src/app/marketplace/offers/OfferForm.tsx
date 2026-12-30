@@ -1,7 +1,15 @@
 'use client';
 
 import { digitsToBigInt, MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { useActionState, useEffect, useId, useRef, useState, type ReactElement } from 'react';
+import {
+  useActionState,
+  useEffect,
+  useId,
+  useReducer,
+  useRef,
+  useState,
+  type ReactElement,
+} from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
@@ -15,6 +23,52 @@ import { submitSellerOffer, type OfferState } from './actions';
 const MAX_DECLARED_QUANTITY = 10_000_000;
 const MAX_PRICE_DIGITS = 30;
 
+interface OfferValues {
+  unitPriceMinor: string;
+  availableQuantity: string;
+  minimumQuantity: string;
+  leadTimeDays: string;
+}
+
+interface OfferDraft {
+  productId: string;
+  values: OfferValues;
+  otherProducts: ReadonlyMap<string, OfferValues>;
+}
+
+function initialValues(offer: SellerOffer | null): OfferValues {
+  return {
+    unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
+    availableQuantity: toPersianDigits(offer ? String(offer.availableQuantity) : ''),
+    minimumQuantity: '۱',
+    leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
+  };
+}
+
+export function initialOfferDraft(offer: SellerOffer | null): OfferDraft {
+  return {
+    productId: offer?.productId ?? '',
+    values: initialValues(offer),
+    otherProducts: new Map(),
+  };
+}
+
+export function changeOfferDraft(
+  draft: OfferDraft,
+  change: { productId: string } | { name: keyof OfferValues; value: string },
+): OfferDraft {
+  if ('name' in change) {
+    return { ...draft, values: { ...draft.values, [change.name]: change.value } };
+  }
+  // Only the active product's fields belong in the form. Keep the others in memory
+  // for the lifetime of this signed submission, including validation failures.
+  const otherProducts = new Map(draft.otherProducts);
+  if (draft.productId) otherProducts.set(draft.productId, draft.values);
+  const values = otherProducts.get(change.productId) ?? initialValues(null);
+  otherProducts.delete(change.productId);
+  return { productId: change.productId, values, otherProducts };
+}
+
 function declaredQuantity(raw: string, saved?: number): number | null {
   const digits = toLatinDigits(raw.trim());
   if (saved !== undefined && digits === String(saved)) return saved;
@@ -27,10 +81,7 @@ function quantityLabel(count: number): string {
   return toPersianDigits(groupDigits(String(count)));
 }
 
-function orderGuidance(
-  values: { availableQuantity: string; minimumQuantity: string; unitPriceMinor: string },
-  offer: SellerOffer | null,
-): string | null {
+function orderGuidance(values: OfferValues, offer: SellerOffer | null): string | null {
   const minimum = offer?.minimumQuantity ?? declaredQuantity(values.minimumQuantity);
   if (!minimum) return null;
   const stock = declaredQuantity(values.availableQuantity, offer?.availableQuantity);
@@ -109,13 +160,11 @@ export function OfferForm({
   const [state, action, pending] = useActionState(submitSellerOffer, { kind: 'IDLE' });
   const choiceId = useId();
   const selectedProduct = useRef<HTMLInputElement>(null);
-  const [productId, setProductId] = useState('');
-  const [values, setValues] = useState({
-    unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
-    availableQuantity: toPersianDigits(offer ? String(offer.availableQuantity) : ''),
-    minimumQuantity: '۱',
-    leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
-  });
+  const [{ productId, values }, changeDraft] = useReducer(
+    changeOfferDraft,
+    offer,
+    initialOfferDraft,
+  );
   const visibilityId = useId();
   const receiptId = useId();
   const receiptLabel = 'افزودن کالای دریافتی به موجودی';
@@ -170,12 +219,14 @@ export function OfferForm({
             name={name}
             dir="ltr"
             required
-            disabled={withdraw}
+            disabled={withdraw || (!offer && !productId)}
             readOnly={locked}
             inputMode="numeric"
             className={controlClassName}
             value={values[name]}
-            onChange={(event) => setValues({ ...values, [name]: event.target.value })}
+            onChange={(event) => {
+              if (!locked) changeDraft({ name, value: event.target.value });
+            }}
           />
         )}
       </Field>
@@ -195,6 +246,12 @@ export function OfferForm({
       {!offer && (
         <fieldset disabled={locked} className="grid min-w-0 gap-2">
           <legend className="mb-2 font-medium">کالا یا خدمت را با بررسی کد آن انتخاب کنید</legend>
+          {products.length > 1 && (
+            <p className="text-sm text-content-muted">
+              تا وقتی این فرم باز است، مقادیر هر گزینه جداگانه نگه داشته می‌شود. فقط مقادیر گزینهٔ
+              انتخاب‌شده ارسال می‌شود.
+            </p>
+          )}
           {products.map((product) => (
             <label
               key={product.id}
@@ -210,7 +267,9 @@ export function OfferForm({
                 value={product.id}
                 required
                 checked={productId === product.id}
-                onChange={() => setProductId(product.id)}
+                onChange={() => {
+                  if (!locked) changeDraft({ productId: product.id });
+                }}
               />
               <span
                 id={`${choiceId}-text-${product.id}`}
