@@ -12,6 +12,7 @@ import {
 import { useRouter } from 'next/navigation';
 import {
   Fragment,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -37,7 +38,8 @@ import {
   provinceTransactionRules,
   provinceTransactionScope,
 } from '@/lib/province-api';
-import { Alert, Button, Section } from '@/ui';
+import { Alert, Button, Field, Section, controlClassName } from '@/ui';
+import type { RequiredDestination } from './actions';
 import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 import { DestinationBackup } from './ProvinceBackup';
 import { databaseName } from './province-backup';
@@ -54,7 +56,7 @@ export interface NavigationFunction {
   readonly label: string;
   readonly providers: readonly ProvinceModule[];
   readonly service?: string;
-  readonly openAction?: () => Promise<string | null>;
+  readonly openAction?: (purpose?: 'retain') => Promise<string | RequiredDestination | null>;
 }
 
 const undoMessages = {
@@ -1273,7 +1275,8 @@ function RetainedDestinations({
     setPending(true);
     let href: string | null = null;
     try {
-      href = await item.openAction();
+      const result = await item.openAction();
+      if (typeof result === 'string') href = result;
     } catch {
       // An expired action or an unavailable server also requires a fresh review.
     }
@@ -1601,10 +1604,39 @@ interface PlannerProps {
   options: readonly ModuleOption[];
   companions?: readonly ProvinceService[];
   navigation?: readonly NavigationFunction[];
-  checkDownloadAction?: () => Promise<boolean>;
+  checkDownloadAction?: (destinationKey?: string) => Promise<boolean | DestinationReview>;
   source: string;
   editorKey?: string;
   children: ReactNode;
+}
+
+interface DestinationReview {
+  destination: RequiredDestination | null;
+}
+
+// Only an explicit fresh review can drop a destination that is no longer authorized.
+async function checkReview(
+  action: PlannerProps['checkDownloadAction'],
+  key?: string,
+): Promise<DestinationReview | null> {
+  if (!action) return null;
+  if (!key) return (await action()) === true ? { destination: null } : null;
+  const result = await action(key);
+  if (!result || typeof result !== 'object') return null;
+  return result.destination === null || result.destination.key === key ? result : null;
+}
+
+function supportsDestination(
+  destination: RequiredDestination,
+  options: readonly ModuleOption[],
+  modules: ReadonlySet<ProvinceModule>,
+): boolean {
+  return options.some(
+    (item) =>
+      destination.providers.includes(item.id) &&
+      modules.has(item.id) &&
+      missingPrerequisitesFor(options, modules, item)?.length === 0,
+  );
 }
 
 interface RetainedEdits {
@@ -1612,6 +1644,7 @@ interface RetainedEdits {
   readonly removed: readonly ModuleOption[];
   readonly automatic: ReadonlySet<ProvinceModule>;
   readonly requiredOperations: ReadonlySet<OperationId>;
+  readonly destinationKey: string | undefined;
 }
 
 function RefreshButton({ onRefresh }: { onRefresh: (refresh: () => void) => void }): ReactElement {
@@ -1638,32 +1671,32 @@ function FreshModuleReview({
   companions: readonly ProvinceService[];
   checkDownloadAction: PlannerProps['checkDownloadAction'];
   onRetry: (refresh: () => void) => void;
-  onResolve: (draft: DraftSelection | null) => void;
+  onResolve: (draft: DraftSelection | null, destination?: RequiredDestination | null) => void;
 }): ReactElement {
   const [result, setResult] = useState<{
     action: PlannerProps['checkDownloadAction'];
-    confirmed: boolean;
+    review: DestinationReview | null;
   } | null>(null);
   useEffect(() => {
     let active = true;
     async function validate(): Promise<void> {
-      let confirmed = false;
+      let review: DestinationReview | null = null;
       try {
-        confirmed = (await checkDownloadAction?.()) === true;
+        review = await checkReview(checkDownloadAction, edits.destinationKey);
       } catch {
         // A failed check cannot authorize a comparison or expose retained selections.
       }
-      if (active) setResult({ action: checkDownloadAction, confirmed });
+      if (active) setResult({ action: checkDownloadAction, review });
     }
     void validate();
     return () => {
       active = false;
     };
-  }, [checkDownloadAction]);
+  }, [checkDownloadAction, edits.destinationKey]);
 
   if (!result || result.action !== checkDownloadAction)
     return <p role="status">در حال بررسی دسترسی و تنظیمات استان…</p>;
-  if (!result.confirmed)
+  if (!result.review)
     return (
       <Alert tone="warning" title="تأیید دسترسی و تنظیمات تازه ممکن نشد.">
         <RefreshButton onRefresh={onRetry} />
@@ -1671,6 +1704,8 @@ function FreshModuleReview({
     );
 
   // Replay only the operator's changes. Untouched modules follow the fresh source.
+  const { destination } = result.review;
+  const invalidDestination = edits.destinationKey && !destination;
   const selected = new Set(options.filter((item) => item.selected).map((item) => item.id));
   for (const { id } of edits.added) selected.add(id);
   for (const { id } of edits.removed) selected.delete(id);
@@ -1705,6 +1740,17 @@ function FreshModuleReview({
           )}
           {changes('ماژول‌های خارج از فهرست تازه', unavailable)}
         </dl>
+        {invalidDestination ? (
+          <Alert tone="warning" title="مقصد قبلی با دسترسی فعلی قابل تأیید نیست.">
+            در صورت ادامه، مقصد ضروری را دوباره انتخاب کنید.
+          </Alert>
+        ) : destination ? (
+          <p>
+            مقصد ضروری شما «{destination.label}» است.
+            {!supportsDestination(destination, options, selected) &&
+              ' برای دریافت طرح، یکی از ماژول‌های پشتیبان این مقصد را به پیش‌نویس بازگردانید.'}
+          </p>
+        ) : null}
         {unavailable.length ? (
           <Alert tone="warning" title="انتقال این تغییرات به فهرست تازه ممکن نیست.">
             برای شروع از تنظیمات تازه، تغییرات قبلی را کنار بگذارید.
@@ -1729,8 +1775,10 @@ function FreshModuleReview({
         ) : null}
         <div className="flex flex-wrap gap-2">
           {!unavailable.length && (
-            <Button type="button" onClick={() => onResolve({ selected, automatic })}>
-              ادامهٔ ویرایش با این انتخاب‌ها
+            <Button type="button" onClick={() => onResolve({ selected, automatic }, destination)}>
+              {invalidDestination
+                ? 'ادامهٔ ویرایش بدون مقصد قبلی'
+                : 'ادامهٔ ویرایش با این انتخاب‌ها'}
             </Button>
           )}
           <Button type="button" tone="secondary" onClick={() => onResolve(null)}>
@@ -1783,6 +1831,13 @@ function PlannerEditor({
 }): ReactElement {
   const [open, setOpen] = useState(false);
   const [reviewRequired, setReviewRequired] = useState(false);
+  const [destination, setDestination] = useState<RequiredDestination | null>(null);
+  const [choosing, setChoosing] = useState(false);
+  const destinations = navigation.filter((entry) => entry.openAction);
+  const checkExport = useCallback(async (): Promise<boolean> => {
+    const checked = await checkReview(checkDownloadAction, destination?.key);
+    return checked !== null && (!destination || checked.destination !== null);
+  }, [checkDownloadAction, destination]);
   const reviewNotice = useRef<HTMLDivElement>(null);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationId>>(
@@ -1948,8 +2003,12 @@ function PlannerEditor({
     ? reviewed.plan.canReview && reviewed.next
     : filePlan?.canReview && incoming?.selected;
   const fileAccess = fileTarget && requiredOperations.size ? reviewTarget(fileTarget) : null;
+  const supportingModules = options.filter(({ id }) => destination?.providers.includes(id));
+  const missingDestination = destination && !supportsDestination(destination, options, proposed);
   const proposal =
-    validatedDraft && access && !access.missing.length ? encodePlan(source, validatedDraft) : null;
+    validatedDraft && access && !access.missing.length && !choosing && !missingDestination
+      ? encodePlan(source, validatedDraft)
+      : null;
   const evidenceDiff =
     evidence && validatedDraft
       ? selectionChanges(options, validatedDraft, evidence.fileModules)
@@ -2013,16 +2072,46 @@ function PlannerEditor({
         companions={companions}
         checkDownloadAction={checkDownloadAction}
         onRetry={(refresh) => requestReview(retained, refresh)}
-        onResolve={(selection) => {
+        onResolve={(selection, retainedDestination) => {
           if (selection) {
             setDraft(selection);
             setRequiredOperations(retained.requiredOperations);
+            setDestination(retainedDestination ?? null);
             setOpen(true);
           }
           finishReview();
         }}
       />
     );
+  }
+
+  function refreshDraft(refresh: () => void): void {
+    requestReview(
+      {
+        ...selectionChanges(options, active, selected),
+        automatic,
+        requiredOperations,
+        destinationKey: destination?.key,
+      },
+      refresh,
+    );
+  }
+
+  async function retainDestination(control: HTMLSelectElement): Promise<void> {
+    if (!control.value) return;
+    const entry = destinations[Number(control.value)];
+    if (choosing || !entry?.openAction) return;
+    setChoosing(true);
+    try {
+      const result = await entry.openAction('retain');
+      if (!control.isConnected) return;
+      if (result && typeof result === 'object') setDestination(result);
+      else setReviewRequired(true);
+    } catch {
+      if (control.isConnected) setReviewRequired(true);
+    } finally {
+      setChoosing(false);
+    }
   }
 
   function clearReview(): void {
@@ -2073,7 +2162,7 @@ function PlannerEditor({
 
   function renderDraftAddition(
     item: ModuleOption,
-    intent: 'retain' | 'add' | 'history',
+    intent: 'retain' | 'add' | 'history' | 'destination',
   ): ReactElement | null {
     // Only the current row supplies prerequisites, even when comparing a file.
     const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
@@ -2082,6 +2171,7 @@ function PlannerEditor({
       retain: 'حفظ «' + item.label + '» در پیش‌نویس',
       add: 'افزودن «' + item.label + '» به پیش‌نویس',
       history: 'بازگرداندن «' + item.label + '» برای حفظ سوابق کیف پول',
+      destination: 'بازگرداندن «' + item.label + '» برای مقصد ضروری',
     };
     return (
       <Button
@@ -2347,22 +2437,71 @@ function PlannerEditor({
               <div ref={reviewNotice} tabIndex={-1} className="lg:col-span-2">
                 <Alert tone="warning" title="طرح به بازبینی دوباره نیاز دارد.">
                   <p>
-                    تأیید تنظیمات استان و دسترسی شما ممکن نشد. برای بازبینی، فقط تغییرات ماژول‌ها و
-                    انتخاب عملیات ضروری در همین صفحه نگه داشته می‌شوند.
+                    تأیید تنظیمات استان و دسترسی شما ممکن نشد. تغییرات ماژول‌ها و انتخاب عملیات
+                    ضروری در همین صفحه می‌مانند. دسترسی به مقصد انتخابی دوباره بررسی می‌شود.
                   </p>
-                  <RefreshButton
-                    onRefresh={(refresh) =>
-                      requestReview(
-                        {
-                          ...selectionChanges(options, active, selected),
-                          automatic,
-                          requiredOperations,
-                        },
-                        refresh,
-                      )
-                    }
-                  />
+                  <RefreshButton onRefresh={refreshDraft} />
                 </Alert>
+              </div>
+            )}
+            {!reviewRequired && checkDownloadAction && (destination || destinations.length > 0) && (
+              <div className="min-w-0 space-y-3 rounded-lg border border-border p-4 lg:col-span-2">
+                {destination ? (
+                  <>
+                    <p role="status" className="font-semibold text-content">
+                      مقصد ضروری شما «{destination.label}» است.
+                    </p>
+                    <p className="text-sm leading-6 text-content-muted">
+                      برای حفظ این مقصد، «
+                      {supportingModules.map(({ label }) => label).join('» یا «')}» را با
+                      پیش‌نیازهایش در پیش‌نویس نگه دارید.
+                    </p>
+                    {missingDestination && (
+                      <Alert tone="warning" title="مقصد ضروری در پیشنهاد شما در دسترس نیست.">
+                        <p>برای دریافت طرح، ماژول پشتیبان را به پیش‌نویس بازگردانید.</p>
+                        {canEditPrerequisites && (!review || verified) && (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {supportingModules.map((item) =>
+                              renderDraftAddition(item, 'destination'),
+                            )}
+                          </div>
+                        )}
+                      </Alert>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <Button type="button" tone="secondary" onClick={() => setDestination(null)}>
+                        برداشتن الزام حفظ مقصد
+                      </Button>
+                      {canEditPrerequisites && !review && (
+                        <RefreshButton onRefresh={refreshDraft} />
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <Field
+                    label="مقصد ضروری استان"
+                    hint="می‌توانید یکی از صفحه‌های در دسترس خود را برای طرح ضروری کنید. این انتخاب فقط در همین صفحه می‌ماند و دسترسی شما را تغییر نمی‌دهد."
+                  >
+                    {(props) => (
+                      <select
+                        {...props}
+                        className={controlClassName}
+                        value=""
+                        disabled={choosing}
+                        onChange={(event) => void retainDestination(event.currentTarget)}
+                      >
+                        <option value="">
+                          {choosing ? 'در حال بررسی دسترسی…' : 'انتخاب مقصد'}
+                        </option>
+                        {destinations.map(({ label }, index) => (
+                          <option key={index} value={index}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </Field>
+                )}
               </div>
             )}
             {activeAccess && (activeAccess.size > 0 || requiredOperations.size > 0) && (
@@ -2573,6 +2712,19 @@ function PlannerEditor({
                   </Alert>
                 </section>
               )}
+              {fileTarget &&
+                destination &&
+                !reviewRequired &&
+                !supportsDestination(destination, options, fileTarget) && (
+                  <Alert
+                    tone="warning"
+                    title="با اعمال این فایل، مقصد ضروری از دسترس خارج می‌شود."
+                    className="mt-3"
+                  >
+                    برای حفظ «{destination.label}»، ماژول پشتیبان را حفظ کنید یا به پیش‌نویس
+                    بازگردانید.
+                  </Alert>
+                )}
               {fileAccess && fileAccess.missing.length > 0 && (
                 <Alert
                   tone="warning"
@@ -3046,7 +3198,7 @@ function PlannerEditor({
                         <Fragment key={proposal}>
                           <ReviewedPlanDownload
                             contents={proposal}
-                            checkDownloadAction={checkDownloadAction}
+                            checkDownloadAction={checkDownloadAction ? checkExport : undefined}
                             onRefusal={() => setReviewRequired(true)}
                           />
                           <RetainedDestinations
@@ -3065,7 +3217,7 @@ function PlannerEditor({
                         plan={plan}
                       />
                     </>
-                  ) : (
+                  ) : access.missing.length > 0 ? (
                     <Alert tone="warning" title="عملیات ضروری در پیش‌نویس مسدود می‌شوند.">
                       برای دریافت طرح، ماژول‌های لازم را به پیش‌نویس بازگردانید.
                       <ul>
@@ -3089,7 +3241,7 @@ function PlannerEditor({
                         })}
                       </ul>
                     </Alert>
-                  )}
+                  ) : null}
                 </div>
               )}
             </section>
