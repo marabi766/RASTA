@@ -45,6 +45,7 @@ import {
 import {
   earlyRefund,
   type EarlyRefund,
+  purchaseHistoryDefaultLimit,
   PurchasePostingFixtureStore,
 } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
@@ -1016,12 +1017,22 @@ export class RewardFixtureJournal {
     expected: string,
     recovery: RewardFixtureRecovery,
     persist: Persist,
+    transferPurchases = false,
   ): { promoted: string | null } | null {
     const [next, ...remaining] = saved.queued;
-    if (!next) return persist(expected, { clearPending: true }) ? { promoted: null } : null;
-    const evidence = recovery.deliveryEvidence(next.batch, next.cutoff, this.env);
-    if (!evidence) return null;
-    const record = pendingRecord(saved.provinceId, { ...next, evidence }, remaining);
+    if (!next)
+      return !transferPurchases && persist(expected, { clearPending: true })
+        ? { promoted: null }
+        : null;
+    // Every promoted head scans the tenant's complete purchase history.
+    // Persist an explicit limit so delivery-only resume cannot drop that duty.
+    const batch =
+      transferPurchases && next.batch.purchaseLimit === undefined
+        ? { ...next.batch, purchaseLimit: purchaseHistoryDefaultLimit }
+        : next.batch;
+    const evidence = recovery.deliveryEvidence(batch, next.cutoff, this.env);
+    if (!evidence || (transferPurchases && evidence.purchases === null)) return null;
+    const record = pendingRecord(saved.provinceId, { ...next, batch, evidence }, remaining);
     return record && persist(expected, { replacePending: record }) ? { promoted: record } : null;
   }
 
@@ -1099,17 +1110,18 @@ export class RewardFixtureJournal {
     if (!persist) return null;
     let expected = saved.record;
     let promoted: string | null = null;
-    const save: SaveProgress = (next) => {
+    const save: SaveProgress = (next, deferredOnly) => {
       if (
         !this.#allowed(organizationId) ||
         this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
       )
         return false;
-      if (!next) {
-        const finished = this.#finish(saved, expected, recovery, persist);
+      const transfer = deferredOnly === true && queued.length > 0;
+      if (!next || transfer) {
+        const finished = this.#finish(saved, expected, recovery, persist, transfer);
         if (!finished) return false;
         promoted = finished.promoted;
-        return true;
+        return transfer ? 'TRANSFERRED' : true;
       }
       const checkpoint = recovery.checkpoint(next);
       if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
