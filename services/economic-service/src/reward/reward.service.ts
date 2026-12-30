@@ -279,6 +279,19 @@ const purchaseEvaluation = {
 
 export type RuleUpdateScope = 'purchase-draft' | 'legacy';
 
+export interface PurchaseDraftPreview {
+  previewOnly: true;
+  proposed: Pick<
+    CreateRewardRuleDto,
+    'points' | 'condition' | 'periodCap' | 'periodType' | 'validFrom' | 'validTo' | 'label'
+  > & {
+    organizationId: string;
+    triggerEvent: typeof PURCHASE_TRIGGER;
+    rewardType: 'POINTS';
+    status: 'INACTIVE';
+  };
+}
+
 export function isPurchaseDraft(row: RewardRuleRow, organizationId: string): boolean {
   return (
     row.organizationId === organizationId &&
@@ -1323,27 +1336,26 @@ export class RewardService {
     return this.purchaseTriggerAvailable;
   }
 
-  private assertPurchaseDraftAdmin(key?: string): void {
+  private assertPurchaseDraftAdmin(): void {
     assertNotAuditor();
     const actor = getContext();
-    if (
-      !this.orderRuleCreationAvailable ||
-      actor.authType !== 'USER' ||
-      !actor.userId ||
-      !RULE_ADMIN_ROLES.some((role) => actor.roles.includes(role)) ||
-      !key
-    ) {
+    if (!this.orderRuleCreationAvailable || actor.authType !== 'USER' || !actor.userId) {
       throw RastaError.forbidden('ویرایش پیش‌نویس پاداش خرید مجاز نیست.');
     }
+    assertRolesAdmitted(actor.roles, { required: RULE_ADMIN_ROLES });
   }
 
-  // Check before receipt lookup and again at the write boundary. A draft can
-  // never inherit the platform-wide scope or ACTIVE default of a legacy rule.
-  assertRuleCreationAllowed(dto: CreateRewardRuleDto, key?: string): void {
-    if (dto.triggerEvent !== PURCHASE_TRIGGER) return this.assertAwardsAvailable();
+  private assertPurchaseDraftWrite(key?: string): void {
+    this.assertPurchaseDraftAdmin();
+    if (!key) throw RastaError.forbidden('ویرایش پیش‌نویس پاداش خرید مجاز نیست.');
+  }
 
-    this.assertPurchaseDraftAdmin(key);
+  // A draft can never inherit a legacy trigger, platform-wide scope or ACTIVE default.
+  private assertPurchaseDraftTerms(
+    dto: CreateRewardRuleDto,
+  ): asserts dto is PurchaseDraftPreview['proposed'] {
     if (
+      dto.triggerEvent !== PURCHASE_TRIGGER ||
       !dto.organizationId ||
       dto.organizationId !== getOrganizationId() ||
       dto.status !== 'INACTIVE' ||
@@ -1356,6 +1368,22 @@ export class RewardService {
     }
   }
 
+  previewRule(dto: CreateRewardRuleDto): PurchaseDraftPreview {
+    this.assertPurchaseDraftAdmin();
+    if (getContext().platformUserId !== true) throw RastaError.forbidden();
+    this.assertPurchaseDraftTerms(dto);
+    // Keep an omitted start open until submission. No creation time or ID exists yet.
+    return { previewOnly: true, proposed: dto };
+  }
+
+  // Check before receipt lookup and again at the write boundary.
+  assertRuleCreationAllowed(dto: CreateRewardRuleDto, key?: string): void {
+    if (dto.triggerEvent !== PURCHASE_TRIGGER) return this.assertAwardsAvailable();
+
+    this.assertPurchaseDraftWrite(key);
+    this.assertPurchaseDraftTerms(dto);
+  }
+
   ruleUpdateScope(dto: UpdateRewardRuleDto, key?: string): RuleUpdateScope {
     if (this.grantsEnabled) return 'legacy';
     if (dto.status !== undefined || (dto.label === undefined && dto.validTo === undefined)) {
@@ -1363,7 +1391,7 @@ export class RewardService {
         'تا زمان تأیید رویدادهای مجاز، فقط اصلاح عنوان و پایان اعتبار پیش‌نویس پاداش خرید مجاز است.',
       );
     }
-    this.assertPurchaseDraftAdmin(key);
+    this.assertPurchaseDraftWrite(key);
     return 'purchase-draft';
   }
 

@@ -5164,6 +5164,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/rules'),
       await admin.get(root + '/participation-rules'),
       await admin.get(root + '/recognition-rules'),
+      await admin.post(root + '/rules/preview').send(orderDraft),
       await admin.post(root + '/participation-rules/preview').send(participation),
       await admin.post(root + '/recognition-rules/preview').send(recognition),
       await admin.post(root + '/rules').send(rule),
@@ -5281,7 +5282,7 @@ describe('reward module selection', () => {
     }
   });
 
-  describe('private participation and recognition', () => {
+  describe('private rule previews, participation and recognition', () => {
     const owner = { organizationId: tenantA, userId: 'USR_driver' };
     const crossed = [
       ['user', { ...owner, userId: 'USR_admin' }],
@@ -5374,6 +5375,131 @@ describe('reward module selection', () => {
         expect(harness.storage).not.toHaveBeenCalled();
       });
     }
+
+    describe('purchase rule preview', () => {
+      const path = root + '/rules/preview';
+      const preview = (actor = 'admin') => harness.api(actor).post(path);
+
+      checkReadOnlyPreview(path, orderDraft, async () =>
+        harness.app.get(RewardService).previewRule(createRewardRuleSchema.parse(orderDraft)),
+      );
+
+      afterEach(() => {
+        expect(harness.storage).not.toHaveBeenCalled();
+        expect(harness.db.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('returns only normalized, resubmittable terms without reserving a key or granting', async () => {
+        const grant = jest.spyOn(harness.app.get(RewardService), 'grantFor');
+        const terms = { ...orderDraft, periodCap: 100, periodType: 'MONTH', label: 'خرید قطعه' };
+        const condition = (value: string) => ({ all: [{ field: 'hours', op: 'gte', value }] });
+        await preview()
+          .send({
+            ...terms,
+            rewardType: undefined,
+            label: '  خرید قطعه  ',
+            validFrom: '2026-04-04T10:00Z',
+            condition: condition('007.50'),
+          })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, {
+            previewOnly: true,
+            proposed: { ...terms, condition: condition('7.5') },
+          });
+        // A preview never fixes the creation time or consumes a submission key.
+        const { validFrom: _start, ...undated } = orderDraft;
+        for (const points of [20, 40]) {
+          const proposed = { ...undated, points };
+          await preview()
+            .set('Idempotency-Key', key)
+            .send(proposed)
+            .expect(200, { previewOnly: true, proposed });
+        }
+        expect(grant).not.toHaveBeenCalled();
+      });
+
+      it('binds the proposal to the current organization in both directions', async () => {
+        const proposed = { ...orderDraft, organizationId: tenantB };
+        await preview('other').send(proposed).expect(200, { previewOnly: true, proposed });
+        await preview('other').send(orderDraft).expect(403);
+        const label = 'پیش‌نویس سازمان دیگر';
+        const denied = await preview()
+          .send({ ...proposed, label })
+          .expect(403);
+        expectNotDisclosed(denied.body, [tenantB, label]);
+        await preview()
+          .send({ ...orderDraft, organizationId: undefined })
+          .expect(403);
+      });
+
+      it('rejects invalid creation terms and unknown fields or query overrides', async () => {
+        for (const change of [
+          { periodType: 'DAY' },
+          { periodCap: 10 },
+          { periodType: 'DAY', periodCap: 0 },
+          { periodType: 'MONTH', periodCap: 1.5 },
+          { periodType: 'WEEK', periodCap: 10_000_001 },
+          { periodType: 'YEAR', periodCap: 50 },
+          { points: 0 },
+          { condition: { field: 'hours', op: 'gte', value: 7 } },
+          { activate: true },
+          { creditPerPointMinor: 10 },
+        ]) {
+          await preview()
+            .send({ ...orderDraft, ...change })
+            .expect(400);
+        }
+        await preview().query({ status: 'ACTIVE' }).send(orderDraft).expect(400);
+      });
+
+      it('refuses active, monetary and legacy proposals even if legacy awards resume', async () => {
+        jest.spyOn(harness.app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(true);
+        const label = 'پیش‌نویس خصوصی';
+        const credit = '987654321';
+        for (const change of [
+          { triggerEvent: 'USAGE_RECORDED' },
+          { triggerEvent: 'MAINTENANCE_COMPLETED' },
+          { status: 'ACTIVE' },
+          { status: undefined },
+          { rewardType: 'CASHBACK' },
+          { creditPerPointMinor: credit },
+        ]) {
+          const response = await preview()
+            .send({ ...orderDraft, label, ...change })
+            .expect(403);
+          expectNotDisclosed(response.body, [label, credit]);
+        }
+      });
+
+      it('documents the scoped points-only request and preview response', () => {
+        const doc = SwaggerModule.createDocument(harness.app, new DocumentBuilder().build());
+        const operation = doc.paths[path]?.post;
+        expect(operation?.requestBody).toMatchObject({
+          content: {
+            'application/json': {
+              schema: {
+                additionalProperties: false,
+                required: expect.arrayContaining([
+                  'organizationId',
+                  'triggerEvent',
+                  'status',
+                  'points',
+                ]),
+                properties: {
+                  triggerEvent: { enum: ['ORDER_COMPLETED'] },
+                  status: { enum: ['INACTIVE'] },
+                  rewardType: { enum: ['POINTS'] },
+                },
+              },
+            },
+          },
+        });
+        expect(JSON.stringify(operation?.requestBody)).not.toContain('creditPerPointMinor');
+        expect(operation?.responses[200]).toMatchObject({
+          content: { 'application/json': { schema: { required: ['previewOnly', 'proposed'] } } },
+        });
+      });
+    });
 
     describe('participation rule preview', () => {
       const path = root + '/participation-rules/preview';
@@ -9940,7 +10066,14 @@ describe('reward module selection', () => {
       api(actor)
         .post(root + '/rules')
         .set('Idempotency-Key', key);
-    const first = await post().send(orderDraft).expect(201);
+    const preview = await api('admin')
+      .post(root + '/rules/preview')
+      .set('Idempotency-Key', key)
+      .send({ ...orderDraft, rewardType: undefined })
+      .expect(200, { previewOnly: true, proposed: orderDraft });
+    expect(db.rewardRule.create).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    const first = await post().send(preview.body.proposed).expect(201);
     expect(first.body).toMatchObject({
       ...orderDraft,
       creditPerPointMinor: null,
