@@ -13,7 +13,7 @@ import { readFlash } from '@/server/flash';
 import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
-import { supplierActor } from '@/server/supplier-commands';
+import { isOwnCase, supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -22,6 +22,7 @@ import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
 import { supplierOffersReturn } from '@/app/marketplace/offers/offer-navigation';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
+import { reviewOrigin, reviewsHref, supplierReviewsAvailable } from '../reviews/review-navigation';
 import { supplierDirectoryHref, supplierDirectoryParams } from '../supplier-directory';
 import { verifiedBuyerOrderHref } from '../supplier-order-link';
 import {
@@ -38,7 +39,7 @@ import { pageContext, pageParamsWithContext, type PageParams } from '@/server/pa
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
  *
- * **No role check on the read.** Whether this caller may see this supplier's
+ * Whether this caller may see this supplier's
  * private record is supplier-service's answer, against the record: another
  * organization's supplier is `404` and is rendered as absent, exactly like an
  * id that does not exist (`access.ts`: a `403` would confirm the profile
@@ -105,10 +106,17 @@ export default async function SupplierPage({
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  const scope = supplierRecordScope(session);
+  // A queue link must still belong to a reviewer. It never grants access to
+  // the record, proves its status or authorizes a decision.
+  const review =
+    query.fromReview !== undefined && scope?.kind === 'PLATFORM' && supplierReviewsAvailable()
+      ? reviewOrigin.safeParse(query).data
+      : undefined;
 
   // An old link must not select a record or a pending write in a new organization.
   const [record, unresolved] =
-    kind === 'rejected'
+    kind === 'rejected' || (query.fromReview !== undefined && !review)
       ? ([{ kind: 'NOT_FOUND' }, null] as const)
       : await Promise.all([
           fetchSupplier(session, id),
@@ -117,7 +125,6 @@ export default async function SupplierPage({
 
   // Before drawing private fields or commands, match the response to the
   // selection and the same organization or platform scope as the directory.
-  const scope = supplierRecordScope(session);
   const result =
     record.kind === 'OK' &&
     (record.data.id !== id ||
@@ -125,6 +132,7 @@ export default async function SupplierPage({
       (scope.kind === 'ORGANIZATION' && record.data.organizationId !== scope.organizationId))
       ? ({ kind: 'NOT_FOUND' } as const)
       : record;
+  const actor = result.kind === 'OK' ? supplierActor(session) : null;
   const showPending =
     result.kind !== 'FORBIDDEN' &&
     result.kind !== 'NOT_FOUND' &&
@@ -188,6 +196,7 @@ export default async function SupplierPage({
     : undefined;
   // Never reuse another screen's selection as a supplier directory cursor.
   const directoryLink =
+    query.fromReview === undefined &&
     query.fromStock === undefined &&
     query.fromOffers === undefined &&
     query.fromOrder === undefined &&
@@ -211,6 +220,11 @@ export default async function SupplierPage({
     >
       <PageHeader title="پرونده‌ی تأمین‌کننده" description="صلاحیت‌ها، وضعیت و تاریخچه‌ی تعلیق." />
       <div className="mt-2 flex flex-wrap gap-2">
+        {review && (canReturn || retryRecord) ? (
+          <ButtonLink href={reviewsHref(context, review)} tone="quiet" referrerPolicy="no-referrer">
+            بازگشت به صف بررسی صلاحیت‌ها
+          </ButtonLink>
+        ) : null}
         {stock ? (
           <ButtonLink href={stock.href} tone="quiet" referrerPolicy="no-referrer">
             بازگشت به موجودی محصول
@@ -242,6 +256,10 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
+          review={review}
+          ownReview={Boolean(
+            review && actor && result.kind === 'OK' && isOwnCase(actor, result.data.organizationId),
+          )}
           retry={{
             id,
             context,
@@ -261,12 +279,7 @@ export default async function SupplierPage({
           )}
           commands={
             result.kind === 'OK'
-              ? supplierCommandsFor(
-                  session,
-                  result.data,
-                  unresolved?.kind !== 'NONE',
-                  supplierActor(session),
-                )
+              ? supplierCommandsFor(session, result.data, unresolved?.kind !== 'NONE', actor)
               : NO_COMMANDS
           }
         />
