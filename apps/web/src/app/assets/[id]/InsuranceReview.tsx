@@ -261,12 +261,12 @@ type RefreshRequest =
     };
 type RefreshedComparison = RefreshRequest & {
   result: ComparisonState;
-  afterRefusal?: 'REVIEW' | 'CONFIRM';
+  afterRefusal?: 'REVIEW' | 'CONFIRM' | 'STATUS';
 };
 type RefreshOffers = (
   request: RefreshRequest,
   replacement?: Extract<ComparisonState, { kind: 'COMPARISON' }>,
-  stage?: 'REVIEW' | 'CONFIRM',
+  stage?: RefreshedComparison['afterRefusal'],
 ) => Promise<void>;
 type SavedChoice = {
   references: string[];
@@ -882,7 +882,7 @@ function OfferSession({
     select(undefined);
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    // The failed review or confirmation already read the replacement under the active session.
+    // The server already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
     if (replacement && request.origin === 'REVIEW') {
       const { previous } = request;
@@ -4841,19 +4841,21 @@ async function submitWithRecovery(
   }
   let result: InsuranceReviewState;
   try {
-    result = await submit();
+    result =
+      !sending && review.renewalPolicyId === null
+        ? await submitInsuranceReview(review.assetId, null, { kind: 'IDLE' }, form, 'COMPARE')
+        : await submit();
   } catch {
     return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
   }
   // Lost access can make a lookup unavailable without settling the original request.
-  if (!sending && result.kind === 'UNAVAILABLE') {
+  if (!sending && (result.kind === 'UNAVAILABLE' || result.kind === 'CHANGED')) {
     if (!isActive()) return previous;
     const replacement = changedPending(slot, reference);
     if (replacement) return replacement;
     if (isReference(reference)) return { kind: 'STATUS_UNAVAILABLE', confirmation: reference };
   }
-  // Only a refused confirmation proves dispatch never started. A refused lookup
-  // leaves the original request unresolved and must keep its status reference.
+  // Refusing access to a lookup says nothing about dispatch.
   if (result.kind === 'REFUSED' && !sending)
     return { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
   if (
@@ -4863,6 +4865,29 @@ async function submitWithRecovery(
     return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
   if (result.kind === 'UNVERIFIED' || result.kind === 'STATUS_TERMS_CHANGED')
     return { ...result, confirmation: reference };
+  if (result.kind === 'PRE_DISPATCH_REFUSED') {
+    // A verified, exact-key refusal can retire only its own pending sale.
+    // Never save it as a receipt or carry consent into the new selection.
+    if (!isActive()) return previous;
+    if (
+      sending ||
+      review.renewalPolicyId !== null ||
+      result.replacement.current ||
+      !isReference(reference)
+    )
+      return { kind: 'STATUS_UNAVAILABLE', confirmation: reference };
+    try {
+      if (!finishPending(slot, reference, false)) return restore(slot);
+    } catch {
+      return restore(slot);
+    }
+    await refreshOffers(
+      { origin: 'REVIEW', previous: displayedTerms(result.previousTerms) },
+      result.replacement,
+      'STATUS',
+    );
+    return { kind: 'IDLE' };
+  }
   const replacement = sending && result.kind === 'CHANGED' && result.replacement;
   try {
     const finished = finishPending(slot, reference, result.kind === 'SIMULATED');
@@ -5269,7 +5294,9 @@ function OfferReview({
               ? 'مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد. '
               : refreshed.afterRefusal === 'REVIEW'
                 ? 'پیشنهاد انتخابی هنگام بررسی دیگر در دسترس نبود. '
-                : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
+                : refreshed.afterRefusal === 'STATUS'
+                  ? 'بررسی وضعیت نشان داد درخواست قبلی پیش از ارسال به شبیه‌ساز رد شد. '
+                  : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
             {choices.length
               ? 'برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره تأیید کنید.'
               : 'فعلاً پیشنهادی برای انتخاب نیست. می‌توانید پیشنهادها را دوباره دریافت کنید.'}
