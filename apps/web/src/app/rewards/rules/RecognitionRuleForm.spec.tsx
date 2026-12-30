@@ -4,6 +4,8 @@ import type { RecognitionPreview, RecognitionReview } from '@/server/rewards-rul
 import { previewRecognitionRule, submitRecognitionRule } from './actions';
 import { RecognitionRuleForm } from './RecognitionRuleForm';
 
+const refresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh }) }));
 jest.mock('./actions', () => ({
   previewRecognitionRule: jest.fn(),
   submitRecognitionRule: jest.fn(),
@@ -55,6 +57,7 @@ function fill(): RenderResult {
 }
 
 beforeEach(() => {
+  refresh.mockReset();
   submit.mockReset();
   preview.mockReset().mockResolvedValue(personal);
   reviewDraft.mockReset().mockResolvedValue(details);
@@ -289,6 +292,192 @@ it('keeps entered terms when a row is removed and sends explicit empty badges', 
   expect(screen.queryByRole('button', { name: 'ثبت نسخه برای همهٔ سازمان‌ها' })).toBeNull();
 });
 
+describe('recognition draft recovery', () => {
+  const fresh = { id: 'fresh', replay: 'new-stamp', expectedCurrentVersion: 4 };
+  const resume = 'ادامهٔ ویرایش پیش‌نویس';
+  const confirm = 'ثبت نسخه برای همهٔ سازمان‌ها';
+  const compare = 'بازبینی پیش از ثبت نسخه برای همهٔ سازمان‌ها';
+
+  it('keeps raw edits after a competing write and requires a fresh comparison and explicit confirmation', async () => {
+    const view = fill();
+    fireEvent.click(screen.getByText('افزودن نشان'));
+    fireEvent.change(screen.getByLabelText('نام نشان ۱'), { target: { value: 'پویا' } });
+    fireEvent.change(screen.getByLabelText('کد نشان ۱'), { target: { value: 'ACTIVE_2' } });
+    fireEvent.change(screen.getByLabelText('حد نصاب نشان ۱'), { target: { value: '١٢' } });
+    const badge = { name: 'پویا', code: 'ACTIVE_2', threshold: 12 };
+    reviewDraft.mockResolvedValueOnce({
+      ...details,
+      badges: { items: [{ ...badge, previous: null }], removed: [] },
+    });
+    submit.mockResolvedValueOnce('STALE').mockResolvedValueOnce('CREATED');
+    await review();
+    fireEvent.click(screen.getByText(confirm));
+    expect(await screen.findByRole('alert')).toHaveTextContent('نسخهٔ جاری تغییر کرده است');
+    expect(screen.queryByRole('region')).toBeNull();
+    expect(screen.queryByText(confirm)).toBeNull();
+    fireEvent.click(screen.getByText('دریافت نسخهٔ جاری'));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(resume)).toBeNull();
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    expect(screen.getByLabelText('کد نشان ۱')).toBeDisabled();
+    fireEvent.submit(screen.getByRole('form'));
+    fireEvent.click(screen.getByText(resume));
+    expect(screen.getByRole('combobox')).toHaveFocus();
+    expect(screen.getByRole('combobox')).toHaveValue('REWARD_POINTS_CUMULATIVE');
+    expect(screen.getByLabelText('حد نصاب سطح ۱')).toHaveValue('۵');
+    expect(screen.getByLabelText('نام نشان ۱')).toHaveValue('پویا');
+    expect(screen.getByLabelText('کد نشان ۱')).toHaveValue('ACTIVE_2');
+    expect(screen.getByLabelText('حد نصاب نشان ۱')).toHaveValue('١٢');
+    expect(screen.queryByText(confirm)).toBeNull();
+    expect(reviewDraft).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(preview).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('حد نصاب سطح ۱'), { target: { value: '۶' } });
+    reviewDraft.mockResolvedValueOnce({
+      ...details,
+      token: 'reviewed-again',
+      levels: {
+        items: [{ name: 'همراه', threshold: 6, previous: { name: 'همراه', threshold: 4 } }],
+        removed: [{ name: 'تازه‌وارد', threshold: 2 }],
+      },
+      badges: { items: [{ ...badge, previous: { name: 'فعال', threshold: 9 } }], removed: [] },
+    });
+    fireEvent.click(screen.getByText(compare));
+    const impact = await screen.findByRole('region');
+    expect(impact).toHaveTextContent('نسخهٔ پیشنهادی ۵ جایگزین نسخهٔ جاری ۴');
+    expect(impact).toHaveTextContent('در نسخهٔ جاری، همراه با حد نصاب ۴');
+    expect(impact).toHaveTextContent('تازه‌وارد با حد نصاب ۲');
+    expect(impact).toHaveTextContent('در نسخهٔ جاری، فعال با حد نصاب ۹');
+    const request = reviewDraft.mock.calls[1]![0];
+    expect(Object.fromEntries(request)).toEqual({
+      ...Object.fromEntries(submit.mock.calls[0]![0]),
+      submission: fresh.id,
+      replay: fresh.replay,
+      expectedCurrentVersion: '4',
+      'levels.0.threshold': '۶',
+    });
+    fireEvent.submit(screen.getByRole('form'));
+    expect(submit).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText(confirm));
+    expect(await screen.findByText('ثبت نسخهٔ ۵ تأیید شد.')).toBeVisible();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1]![0]).toBe(request);
+    expect(submit.mock.calls[1]![1]).toBe('reviewed-again');
+  });
+
+  it('never restores a superseded review or accepts older or partially recycled stamps', async () => {
+    const view = fill();
+    await review();
+    for (const candidate of [
+      { ...fresh, id: submission.id },
+      { ...fresh, replay: submission.replay },
+      { ...fresh, id: '' },
+      { ...fresh, replay: '' },
+      submission,
+      { ...fresh, expectedCurrentVersion: 2 },
+    ]) {
+      view.rerender(<RecognitionRuleForm csrf="csrf" submission={candidate} />);
+      expect(screen.queryByText(resume)).toBeNull();
+      expect(screen.queryByText(confirm)).toBeNull();
+      fireEvent.submit(screen.getByRole('form'));
+    }
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    fireEvent.click(screen.getByText(resume));
+    expect(screen.queryByRole('region')).toBeNull();
+    expect(reviewDraft).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('keeps partially edited rows but drops a late personal preview across refreshes', async () => {
+    const view = fill();
+    let finish!: () => void;
+    preview.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve(personal);
+      }),
+    );
+    fireEvent.click(screen.getByText('پیش‌نمایش برای من'));
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    fireEvent.click(screen.getByText(resume));
+    await act(async () => finish());
+    expect(screen.queryByText('۴۱')).toBeNull();
+    expect(preview).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('افزودن نشان'));
+    fireEvent.change(screen.getByLabelText('نام نشان ۱'), { target: { value: 'ناتمام' } });
+    const newer = { id: 'later', replay: 'later-stamp', expectedCurrentVersion: 5 };
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={newer} />);
+    fireEvent.click(screen.getByText(resume));
+    expect(screen.getByLabelText('نام نشان ۱')).toHaveValue('ناتمام');
+    expect(screen.getByLabelText('کد نشان ۱')).toBeInvalid();
+    fireEvent.click(screen.getByText(compare));
+    expect(submitRecognitionRule).not.toHaveBeenCalled();
+  });
+
+  it('does not expose a late review when another edit wins during recovery', async () => {
+    const view = fill();
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    fireEvent.click(screen.getByText(resume));
+    let finish!: () => void;
+    reviewDraft.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve(details);
+      }),
+    );
+    fireEvent.click(screen.getByText(compare));
+    const newer = { id: 'latest', replay: 'latest-stamp', expectedCurrentVersion: 5 };
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={newer} />);
+    expect(screen.queryByText(resume)).toBeNull();
+    await act(async () => finish());
+    expect(screen.queryByText(confirm)).toBeNull();
+    fireEvent.click(screen.getByText(resume));
+    expect(screen.getByLabelText('نام سطح ۱')).toHaveValue('همراه');
+    expect(screen.queryByRole('region')).toBeNull();
+    expect(reviewDraft).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('drops the draft on a changed login even if the old props return', () => {
+    const view = fill();
+    view.rerender(<RecognitionRuleForm csrf="another-login" submission={fresh} />);
+    expect(screen.queryByDisplayValue('همراه')).toBeNull();
+    expect(screen.queryByDisplayValue(submission.replay)).toBeNull();
+    expect(screen.queryByText(resume)).toBeNull();
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    expect(screen.queryByText(resume)).toBeNull();
+    expect(screen.getByRole('combobox')).toBeDisabled();
+    expect(submitRecognitionRule).not.toHaveBeenCalled();
+  });
+
+  it('never restores drafts into a replacement actor or organization scope', () => {
+    const view = fill();
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    expect(screen.getByText(resume)).toBeVisible();
+    view.rerender(
+      <RecognitionRuleForm key="another-actor-or-org" csrf="csrf" submission={fresh} />,
+    );
+    expect(screen.getByRole('combobox')).toHaveValue('');
+    expect(screen.queryByLabelText('نام سطح ۱')).toBeNull();
+    expect(screen.queryByText(resume)).toBeNull();
+    expect(submitRecognitionRule).not.toHaveBeenCalled();
+  });
+
+  it('closes recovery on role loss even if later props carry a newer submission', async () => {
+    const view = fill();
+    reviewDraft.mockResolvedValueOnce('REFUSED');
+    fireEvent.click(screen.getByText(compare));
+    expect(await screen.findByRole('alert')).toHaveTextContent('دسترسی');
+    view.rerender(<RecognitionRuleForm csrf="csrf" submission={fresh} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('دسترسی');
+    expect(screen.queryByDisplayValue('همراه')).toBeNull();
+    expect(screen.queryByText(resume)).toBeNull();
+    expect(screen.queryByText(compare)).toBeNull();
+    fireEvent.submit(screen.getByRole('form'));
+    expect(reviewDraft).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+  });
+});
+
 it('keeps the signed draft through a refresh outage but closes on logout', async () => {
   submit
     .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
@@ -365,13 +554,24 @@ it.each(['REFUSED', 'STALE'] as const)(
   'does not turn a %s retry into a definitive outcome',
   async (reason) => {
     submit.mockResolvedValueOnce('UNCONFIRMED').mockResolvedValueOnce(reason);
-    fill();
+    const view = fill();
     await review();
     fireEvent.click(screen.getByText('ثبت نسخه برای همهٔ سازمان‌ها'));
+    view.rerender(
+      <RecognitionRuleForm
+        csrf="csrf"
+        submission={{ id: 'fresh', replay: 'new', expectedCurrentVersion: 4 }}
+      />,
+    );
+    expect(screen.queryByText('ادامهٔ ویرایش پیش‌نویس')).toBeNull();
     fireEvent.click(await screen.findByText('ارسال دوبارهٔ همین درخواست'));
     expect(await screen.findByText(/نتیجهٔ درخواست قبلی همچنان مشخص نیست/)).toBeVisible();
     expect(screen.getByRole('combobox')).toBeDisabled();
     expect(screen.queryByText('ارسال دوبارهٔ همین درخواست')).toBeNull();
     expect(screen.queryByText(/ثبت نسخهٔ ۴ تأیید شد/)).toBeNull();
+    expect(screen.queryByText('ادامهٔ ویرایش پیش‌نویس')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(submit.mock.calls[1]?.[0]).toBe(submit.mock.calls[0]?.[0]);
+    if (reason === 'REFUSED') expect(screen.queryByDisplayValue('همراه')).toBeNull();
   },
 );
