@@ -2,7 +2,12 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { EnvValidationError } from '@rasta/config';
-import { ID_PREFIXES, prefixedIdSchema, ULID_REGEX } from '@rasta/contracts';
+import {
+  ID_PREFIXES,
+  insuranceIssuanceEvidenceSchema,
+  prefixedIdSchema,
+  ULID_REGEX,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { verifyCsrf } from './csrf';
@@ -786,6 +791,27 @@ function issuanceOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   if (!owner || !moduleEnabled('insurance') || !tokenPerson(session.accessToken)?.platformUser)
     return null;
   return owner;
+}
+
+const offlineIssuance = z.strictObject({
+  source: z.literal('OFFLINE'),
+  issuance: insuranceIssuanceEvidenceSchema,
+});
+export type OfflineIssuanceEvidence = z.infer<typeof offlineIssuance>;
+
+// Only the authenticated insurance resolver can establish the policy link. Its
+// evidence selects a read target, never a posting, compensation or receipt.
+export function issuanceHandoffRef(session: WebSession, evidence: unknown): string | null {
+  const owner = issuanceOwner(session);
+  if (!owner) return null;
+  const { data } = offlineIssuance.safeParse(evidence);
+  if (!data) return null;
+  const { organizationId, beneficiaryUserId, issuanceId, issuedAt, revokedAt } = data.issuance;
+  if (organizationId !== owner.organizationId.value || beneficiaryUserId !== owner.userId.value)
+    return null;
+  const effective = Date.parse(revokedAt ?? issuedAt);
+  if (!(Date.parse(issuedAt) <= effective && effective <= Date.now())) return null;
+  return issuanceRecheckRef(session, owner.userId.value, issuanceId);
 }
 
 function issuanceRoles(session: WebSession): string[] {

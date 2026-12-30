@@ -87,9 +87,8 @@ function canRetry(result: Result | null): boolean {
   );
 }
 
-type IssuanceLookupProps = {
-  csrf: string;
-  submission: string;
+type HistoryLookup = {
+  handoffRef?: never;
   navigation?: IssuanceNavigation;
   historyRetry?: string | undefined;
   initialResult?: IssuanceReview | undefined;
@@ -107,6 +106,20 @@ type IssuanceLookupProps = {
   };
 };
 
+type IssuanceLookupProps = {
+  csrf: string;
+  submission: string;
+} & (
+  | HistoryLookup
+  | {
+      handoffRef: string;
+      navigation?: never;
+      historyRetry?: never;
+      initialResult?: never;
+      row?: never;
+    }
+);
+
 export function IssuanceLookup(props: IssuanceLookupProps): React.JSX.Element {
   // Lists already key each row by its source. Its proof rotates on successful reads.
   if (props.row) return <IssuanceLookupForm {...props} />;
@@ -121,6 +134,7 @@ export function IssuanceLookup(props: IssuanceLookupProps): React.JSX.Element {
     navigation?.issuance,
     navigation?.issuancePage,
     source,
+    props.handoffRef,
   ]);
   return <IssuanceLookupForm key={key} {...props} />;
 }
@@ -132,6 +146,7 @@ function IssuanceLookupForm({
   historyRetry,
   initialResult,
   row,
+  handoffRef,
 }: IssuanceLookupProps): React.JSX.Element {
   const [lastResult, setResult] = useState<IssuanceReview | null>(initialResult ?? null);
   const [pending, setPending] = useState<'lookup' | 'receipt' | 'statement' | null>(null);
@@ -140,9 +155,10 @@ function IssuanceLookupForm({
   const result = refreshing ? null : lastResult;
   const busy = pending !== null || refreshing;
   // The protected reference rotates on success. Keep its baseline local across retries.
-  const [target, setTarget] = useState<RecheckTarget | null>(() =>
-    initialResult && !canRetry(initialResult) ? recheckTarget(initialResult) : (row ?? null),
-  );
+  const [target, setTarget] = useState<RecheckTarget | null>(() => {
+    if (handoffRef) return { recheckRef: handoffRef };
+    return initialResult && !canRetry(initialResult) ? recheckTarget(initialResult) : (row ?? null);
+  });
 
   async function lookup(request?: HTMLFormElement | 'receipt' | 'statement'): Promise<void> {
     if (busy) return;
@@ -173,7 +189,14 @@ function IssuanceLookupForm({
         if (outcome && (response.kind === 'unavailable' || response.kind === 'receiptUnavailable'))
           return onFailure({ kind: 'unavailable' });
       }
-      if (response.kind !== 'statement' && !canRetry(response)) setTarget(recheckTarget(response));
+      if (response.kind !== 'statement' && !canRetry(response)) {
+        // A posting may arrive later. A miss retains only the original read target.
+        setTarget(
+          handoffRef && response.kind === 'missing'
+            ? { recheckRef: handoffRef }
+            : recheckTarget(response),
+        );
+      }
       let offsetChanged: boolean | undefined;
       if (response.kind === 'receiptConfirmed') offsetChanged = lastResult?.offsetChanged;
       else if (response.kind === 'statement')
@@ -236,7 +259,7 @@ function IssuanceLookupForm({
               : 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.'}
           </p>
         )}
-        {(row || result.offsetChanged) && (
+        {!handoffRef && (row || result.offsetChanged) && (
           <p className="text-sm text-content-muted">
             این بررسی فقط برای همین صدور است. برای دیدن تغییرات در فهرست و جمع امتیازها،
             «به‌روزرسانی سابقهٔ صدور» را بزنید.
@@ -269,13 +292,41 @@ function IssuanceLookupForm({
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : messages[result.kind]}
         </p>
-        {links.detail && !row?.listing && (
+        {links.detail && !handoffRef && !row?.listing && (
           <ButtonLink href={links.detail} tone="quiet" referrerPolicy="no-referrer">
             دریافت دوبارهٔ جزئیات این صدور
           </ButtonLink>
         )}
       </>
     ) : null;
+  if (handoffRef) {
+    return (
+      <form
+        dir="rtl"
+        method="post"
+        className="space-y-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void lookup();
+        }}
+      >
+        <p className="text-sm text-content-muted">
+          صدور بیمه‌نامه، ثبت امتیاز را تضمین نمی‌کند. امتیازها آزمایشی‌اند و اعتبار قابل خرج ایجاد
+          نمی‌کنند.
+        </p>
+        {target && (
+          <Button type="submit" tone="secondary" disabled={busy}>
+            {busy
+              ? 'در حال بررسی…'
+              : result
+                ? 'بررسی دوبارهٔ امتیاز این صدور'
+                : 'بررسی امتیاز این صدور'}
+          </Button>
+        )}
+        {feedback}
+      </form>
+    );
+  }
   const rowAction = row?.listing
     ? row.listing.allIssuances
       ? 'بررسی دوبارهٔ نتیجهٔ صدور'
