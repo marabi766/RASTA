@@ -5,6 +5,7 @@ import {
   startTransition,
   useActionState,
   useContext,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -456,10 +457,23 @@ interface QualificationStep {
   readonly values: SubmitFormValues;
   readonly errors: Partial<Record<SubmitField, string>>;
   readonly review: SubmitBody | null;
+  /** An empty string is a request to return to the category placeholder. */
+  readonly switchTo: string | null;
 }
 
-function qualificationEditor(reply: QualificationReply, submissionId: string): QualificationStep {
-  return { reply, submissionId, values: EMPTY_SUBMIT_FORM, errors: {}, review: null };
+function qualificationEditor(
+  reply: QualificationReply,
+  submissionId: string,
+  values: SubmitFormValues = EMPTY_SUBMIT_FORM,
+): QualificationStep {
+  return { reply, submissionId, values, errors: {}, review: null, switchTo: null };
+}
+
+function emptyCategory(submissionId: string, capability: string): QualificationStep {
+  return qualificationEditor(IDLE_SUPPLIER_FORM, submissionId, {
+    ...EMPTY_SUBMIT_FORM,
+    capability,
+  });
 }
 
 /** The command trims text and compacts evidence. Keep the editor's exact rows for corrections. */
@@ -499,6 +513,7 @@ function QualificationSteps({
   ...identity
 }: QualificationProps): ReactNode {
   const [rows, setRows] = useState(INITIAL_EVIDENCE_ROWS);
+  const editorRef = useRef<HTMLFormElement>(null);
 
   function correctionFor(capability: string): QualificationCorrection | undefined {
     return corrections.find((item) => item.capability === capability);
@@ -508,37 +523,54 @@ function QualificationSteps({
     current: QualificationStep,
     intent:
       | ReviewIntent<QualificationStep>
-      | { kind: 'SELECT'; from: QualificationStep; capability: string },
+      | { kind: 'SELECT'; from: QualificationStep; capability: string; draft: SubmitFormValues }
+      | { kind: 'CANCEL_SWITCH'; from: QualificationStep }
+      | { kind: 'DISCARD'; from: QualificationStep },
   ): QualificationStep | Promise<QualificationStep> {
     // A queued second press cannot confirm a new review or repeat a completed attempt.
     if (intent.from !== current || blocked(identity, current.reply)) return current;
+    if (intent.kind === 'CANCEL_SWITCH' || intent.kind === 'DISCARD') {
+      if (current.switchTo === null) return current;
+      return intent.kind === 'CANCEL_SWITCH'
+        ? { ...current, switchTo: null }
+        : emptyCategory(current.submissionId, current.switchTo);
+    }
+    if (current.switchTo !== null) return current;
     if (intent.kind === 'EDIT') return { ...current, reply: IDLE_SUPPLIER_FORM, review: null };
     if (intent.kind === 'SELECT') {
+      const { capability, draft } = intent;
+      const original = current.values.capability;
       if (
         current.review ||
-        (intent.capability && !capabilities.some((c) => c === intent.capability))
+        capability === original ||
+        (capability && !capabilities.some((c) => c === capability))
       ) {
         return current;
       }
-      return {
-        ...qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId),
-        values: { ...EMPTY_SUBMIT_FORM, capability: intent.capability },
-      };
+      if (!correctionFor(original) && !correctionFor(capability)) {
+        return { ...current, values: { ...current.values, capability } };
+      }
+      if (draft.statement || draft.evidence.some(({ documentId, label }) => documentId || label)) {
+        // The select already shows the destination. The live text and rows still belong to the source.
+        return { ...current, values: { ...draft, capability: original }, switchTo: capability };
+      }
+      return emptyCategory(current.submissionId, capability);
     }
 
     const { form } = intent;
     const reason = proofRefusal(form, identity, current.submissionId);
     if (reason) return qualificationEditor({ kind: 'REFUSED', reason }, identity.submissionId);
     if (!current.review) {
+      const draft = qualificationDraft(form, rows);
+      const source = correctionFor(current.values.capability);
+      if (correctionFor(draft.capability) !== source) {
+        return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
+      }
       const parsed = parseSubmitForm(submitFormValues(form));
-      const editor = {
-        ...qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId),
-        values: qualificationDraft(form, rows),
-      };
+      const editor = qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId, draft);
       if (!parsed.ok) return { ...editor, errors: parsed.fieldErrors };
       const { capability, evidence } = parsed.body;
-      const source = correctionFor(current.values.capability);
-      if (!capabilities.includes(capability) || correctionFor(capability) !== source) {
+      if (!capabilities.includes(capability)) {
         return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
       }
       if (
@@ -599,7 +631,7 @@ function QualificationSteps({
     advance,
     qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId),
   );
-  const { reply, values, errors, review } = step;
+  const { reply, values, errors, review, switchTo } = step;
   const disabled = pending || blocked(identity, reply);
   const correction = correctionFor(values.capability);
   const correctionNotice = correction ? (
@@ -614,7 +646,9 @@ function QualificationSteps({
   ) : null;
 
   function selectCategory(capability: string): void {
-    startTransition(() => dispatch({ from: step, kind: 'SELECT', capability }));
+    if (disabled || !editorRef.current) return;
+    const draft = qualificationDraft(new FormData(editorRef.current), rows);
+    startTransition(() => dispatch({ from: step, kind: 'SELECT', capability, draft }));
   }
 
   function withHistory(form: ReactNode): ReactNode {
@@ -623,7 +657,7 @@ function QualificationSteps({
       <>
         <CorrectionContext.Provider
           value={
-            disabled || review
+            disabled || review || switchTo !== null
               ? null
               : {
                   corrections: corrections.filter((item) => item !== correction),
@@ -643,6 +677,39 @@ function QualificationSteps({
 
   function submit(form: FormData): void {
     dispatch({ from: step, kind: 'SUBMIT', form });
+  }
+
+  if (switchTo !== null) {
+    return withHistory(
+      <div className="flex flex-col gap-4">
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          تغییر دسته درخواست صلاحیت
+        </h3>
+        <Alert tone="warning">
+          {switchTo
+            ? `با انتخاب دسته «${supplierCapabilityLabel(switchTo)}»`
+            : 'با برداشتن انتخاب دسته'}{' '}
+          توضیح، شناسه‌ها و برچسب‌های اسناد پیش‌نویس فعلی پاک می‌شوند.
+        </Alert>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Button
+            type="button"
+            disabled={disabled}
+            onClick={() => startTransition(() => dispatch({ from: step, kind: 'CANCEL_SWITCH' }))}
+          >
+            انصراف از تغییر دسته
+          </Button>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => startTransition(() => dispatch({ from: step, kind: 'DISCARD' }))}
+          >
+            حذف پیش‌نویس و تغییر دسته
+          </Button>
+        </div>
+      </div>,
+    );
   }
 
   if (review) {
@@ -704,6 +771,7 @@ function QualificationSteps({
   return withHistory(
     <form
       key={correction ? `edit-${correction.id}` : 'edit'}
+      ref={editorRef}
       action={submit}
       aria-busy={pending}
       className="flex flex-col gap-4"
@@ -724,8 +792,7 @@ function QualificationSteps({
             disabled={disabled}
             defaultValue={values.capability}
             onChange={(event) => {
-              const capability = event.currentTarget.value;
-              if (correction || correctionFor(capability)) selectCategory(capability);
+              if (corrections.length > 0) selectCategory(event.currentTarget.value);
             }}
             className={controlClassName}
           >

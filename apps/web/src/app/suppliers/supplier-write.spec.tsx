@@ -994,7 +994,136 @@ describe('what a decided qualification shows (Codex review of PR 366, findings 1
   const correct = 'اصلاح درخواست تأمین کالا';
   const review = 'بازبینی درخواست صلاحیت';
   const confirm = 'ارسال درخواست صلاحیت';
+  const cancel = 'انصراف از تغییر دسته';
+  const discard = 'حذف پیش‌نویس و تغییر دسته';
   const publicReason = 'پروانه کسب منقضی شده است';
+
+  async function selectCategory(container: HTMLElement, value: string): Promise<void> {
+    await act(async () => {
+      fireEvent.change(field(container, 'capability'), { target: { value } });
+    });
+  }
+
+  it('cancels a history shortcut and reviews the latest edits in their original category', async () => {
+    const { container } = drawn(REJECTED({}), SUPPLIER_ORG, ['SUPPLIER']);
+    await selectCategory(container, 'CONTRACTING');
+    await press('افزودن سند');
+    fireEvent.change(field(container, 'statement'), { target: { value: 'متن اولیه' } });
+    await press(review);
+    await press('ویرایش درخواست');
+    const edits = {
+      statement: '  توضیح ویرایش شده  ',
+      evidenceDocumentId_3: ' DOC_DRAFT ',
+      evidenceLabel_3: '  مدرک پیمانکاری  ',
+    };
+    for (const [name, value] of Object.entries(edits)) {
+      fireEvent.change(field(container, name), { target: { value } });
+    }
+
+    await press(correct);
+    expect(screen.getByRole('heading', { name: 'تغییر دسته درخواست صلاحیت' })).toHaveFocus();
+    expect(screen.getByRole('alert')).toHaveTextContent('تأمین کالا');
+    expect(screen.queryByRole('button', { name: review })).toBeNull();
+    expect(screen.queryByRole('button', { name: correct })).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+    await press(cancel);
+    expect(field(container, 'capability')).toHaveValue('CONTRACTING');
+    expect(field(container, 'capability')).toHaveFocus();
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue('');
+    for (const [name, value] of Object.entries(edits)) {
+      expect(field(container, name)).toHaveValue(value);
+    }
+    await press(review);
+    const preview = container.querySelector('form')!;
+    expect(preview).toHaveTextContent('پیمانکاری');
+    expect(preview).toHaveTextContent(edits.statement.trim());
+    expect(preview).not.toHaveTextContent(publicReason);
+    expect(within(preview).getByRole('listitem')).toHaveTextContent('DOC_DRAFT');
+    expect(within(preview).getByRole('listitem')).toHaveTextContent(edits.evidenceLabel_3.trim());
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it('discards only by choice between corrections and holds the new reviewed command if unresolved', async () => {
+    const goods = REJECTED({});
+    const contracting = REJECTED({
+      id: 'QUA_CONTRACT',
+      capability: 'CONTRACTING',
+      rejectionReason: 'سند پیمانکاری ناقص است',
+      evidence: [{ documentId: 'DOC_CONTRACT_OLD', label: null }],
+      evidenceCount: 1,
+    });
+    const { container } = drawn(
+      { ...goods, qualifications: [...goods.qualifications, ...contracting.qualifications] },
+      SUPPLIER_ORG,
+      ['SUPPLIER'],
+    );
+    const submission = field(container, SUBMISSION_FIELD).value;
+    const baseline = field(container, BASELINE_FIELD).value;
+    await press(correct);
+    fireEvent.change(field(container, 'statement'), { target: { value: 'فقط برای کالا' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_GOODS' } });
+    fireEvent.change(field(container, 'evidenceLabel_1'), { target: { value: 'سند کالا' } });
+    await selectCategory(container, 'CONTRACTING');
+    expect(screen.getByRole('alert')).toHaveTextContent('پیمانکاری');
+    expect(screen.queryByRole('button', { name: 'اصلاح درخواست پیمانکاری' })).toBeNull();
+    await press(discard);
+    expect(field(container, 'capability')).toHaveValue('CONTRACTING');
+    expect(field(container, 'statement')).toHaveValue('');
+    expect(field(container, 'evidenceDocumentId_1')).toHaveValue('');
+    expect(field(container, 'evidenceLabel_1')).toHaveValue('');
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), {
+      target: { value: 'DOC_CONTRACT' },
+    });
+    await press(review);
+    const preview = container.querySelector('form')!;
+    expect(preview).toHaveTextContent('سند پیمانکاری ناقص است');
+    expect(preview).toHaveTextContent('DOC_CONTRACT');
+    expect(preview).not.toHaveTextContent(/DOC_GOODS|فقط برای کالا|سند کالا/);
+    expect(act_).not.toHaveBeenCalled();
+    act_.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'corr-switch' });
+    await press(confirm);
+    expect(container).toHaveTextContent('corr-switch');
+    expect(screen.getByRole('button', { name: confirm })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'ویرایش درخواست' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: correct })).toBeNull();
+    await send(container);
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(Array.from(act_.mock.calls[0]![1].entries())).toEqual([
+      [CSRF_FIELD, CSRF],
+      [SUBMISSION_FIELD, submission],
+      [BASELINE_FIELD, baseline],
+      ['capability', 'CONTRACTING'],
+      ['evidenceDocumentId_0', 'DOC_CONTRACT'],
+    ]);
+  });
+
+  it.each(['statement', 'evidenceDocumentId_0', 'evidenceLabel_2'])(
+    'protects a partial %s even before selecting a category',
+    async (name) => {
+      const { container } = drawn(REJECTED({}), SUPPLIER_ORG, ['SUPPLIER']);
+      fireEvent.change(field(container, name), { target: { value: '  پیش‌نویس  ' } });
+      await selectCategory(container, 'GOODS_SUPPLY');
+      await press(cancel);
+      expect(field(container, 'capability')).toHaveValue('');
+      expect(field(container, name)).toHaveValue('  پیش‌نویس  ');
+      expect(act_).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a category changed outside the switch even when the evidence is invalid', async () => {
+    const { container } = drawn(REJECTED({}), SUPPLIER_ORG, ['SUPPLIER']);
+    await press(correct);
+    fireEvent.change(field(container, 'evidenceLabel_0'), { target: { value: 'فقط برای کالا' } });
+    field(container, 'capability').value = 'CONTRACTING';
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/منقضی شده است/);
+    expect(field(container, 'capability')).toHaveValue('');
+    expect(field(container, 'evidenceLabel_0')).toHaveValue('');
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(act_).not.toHaveBeenCalled();
+  });
 
   it('starts a clean correction from the rejection and sends only the confirmed new evidence', async () => {
     act_.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'corr-denied' });
@@ -1066,12 +1195,7 @@ describe('what a decided qualification shows (Codex review of PR 366, findings 1
     expect(screen.getByRole('button', { name: correct }).closest('li')).toHaveTextContent(
       publicReason,
     );
-    const select = async (value: string): Promise<void> => {
-      await act(async () => {
-        fireEvent.change(field(container, 'capability'), { target: { value } });
-      });
-    };
-    await select('GOODS_SUPPLY');
+    await selectCategory(container, 'GOODS_SUPPLY');
     expect(container.querySelector('form')).toHaveTextContent(publicReason);
     fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_NEW' } });
     fireEvent.change(field(container, 'evidenceDocumentId_1'), {
@@ -1079,7 +1203,13 @@ describe('what a decided qualification shows (Codex review of PR 366, findings 1
     });
     await press(review);
     expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
-    await select('CONTRACTING');
+    await selectCategory(container, '');
+    await press(cancel);
+    expect(field(container, 'capability')).toHaveValue('GOODS_SUPPLY');
+    expect(field(container, 'evidenceDocumentId_1')).toHaveValue('DOC_EARLIER');
+    expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
+    await selectCategory(container, 'CONTRACTING');
+    await press(discard);
     expect(container.querySelector('form')).not.toHaveTextContent(publicReason);
     expect(field(container, 'evidenceDocumentId_0')).toHaveValue('');
     expect(field(container, 'evidenceDocumentId_1')).toHaveValue('');
@@ -1101,6 +1231,21 @@ describe('what a decided qualification shows (Codex review of PR 366, findings 1
     const { container, rerender } = render(view(true));
     expect(screen.queryByRole('button', { name: correct })).toBeNull();
     expect(screen.getByRole('button', { name: review })).toBeDisabled();
+    rerender(view(false));
+    await selectCategory(container, 'CONTRACTING');
+    fireEvent.change(field(container, 'statement'), { target: { value: 'پیش‌نویس پیمانکاری' } });
+    await press(correct);
+    await press(cancel);
+    expect(field(container, 'capability')).toHaveValue('CONTRACTING');
+    expect(field(container, 'statement')).toHaveValue('پیش‌نویس پیمانکاری');
+    await press(correct);
+    expect(screen.getByRole('button', { name: discard })).toBeEnabled();
+    rerender(view(true));
+    expect(screen.queryByRole('button', { name: discard })).toBeNull();
+    expect(screen.queryByRole('button', { name: cancel })).toBeNull();
+    expect(screen.getByRole('button', { name: review })).toBeDisabled();
+    expect(field(container, 'statement')).toHaveValue('');
+    expect(act_).not.toHaveBeenCalled();
     rerender(view(false));
     act_.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'corr-pending' });
     await press(correct);
