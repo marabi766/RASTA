@@ -28,6 +28,12 @@ const messages = {
   unavailable: 'دریافت این صفحه از سابقهٔ خرید انجام نشد.',
 };
 
+const batchRefusalMessages = {
+  ...SESSION_REFUSAL_MESSAGES,
+  forbidden:
+    'دسترسی به سابقهٔ آزمایشی خرید تأیید نشد. پس از برقراری دسترسی، «نمایش از ابتدا» را بزنید.',
+};
+
 function points(value: string): string {
   return value.startsWith('-')
     ? MINUS_SIGN + toPersianDigits(groupDigits(value.slice(1)))
@@ -54,8 +60,10 @@ type LoadedPage = Omit<HistoryPage, 'items'> & {
 };
 type HistoryState =
   | LoadedPage
+  | { kind: 'loading' }
   | { kind: 'unavailable'; trail: HistoryTrail; continuation?: string }
-  | { kind: 'loading' | 'stale' | 'forbidden' | SessionRefusal };
+  | { kind: 'batchRefused'; reason: 'forbidden' | SessionRefusal }
+  | { kind: 'stale' | 'forbidden' | SessionRefusal };
 
 function checkStatus({ checking, items }: LoadedPage): string {
   if (checking === 'row') return 'در حال بررسی یک سفارش…';
@@ -343,10 +351,8 @@ export function PurchaseHistory({
       };
     });
     // Keep progressive page checks, but submit the entire selection in one read.
-    const groups =
-      checking === 'selection' || checking === 'outcomes'
-        ? [targets]
-        : targets.map((item) => [item]);
+    const batch = checking === 'selection' || checking === 'outcomes';
+    const groups = batch ? [targets] : targets.map((item) => [item]);
     for (const group of groups) {
       setResult({ ...page, items, checking, lookup: null });
       const refs = group.map((item) => item.refreshRef);
@@ -364,7 +370,11 @@ export function PurchaseHistory({
       ) {
         active.current = null;
         const reason = response.kind === 'REFUSED' ? response.reason : response.kind;
-        setResult({ kind: reason === 'invalid' ? 'stale' : reason });
+        if (batch && reason !== 'invalid') {
+          // A restart must not replay signed rows or a saved award return path.
+          lastAwardTrail = [];
+          setResult({ kind: 'batchRefused', reason });
+        } else setResult({ kind: reason === 'invalid' ? 'stale' : reason });
         return;
       }
       const results =
@@ -455,9 +465,12 @@ export function PurchaseHistory({
     : 'بررسی هم‌زمان';
   const next = page?.next;
   const currentTrail = result?.kind === 'unavailable' ? result.trail : page?.trail;
-  const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
+  const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result : null;
   const canRead =
-    !error || error === 'stale' || error === 'unavailable' || error === 'SESSION_UNAVAILABLE';
+    !error ||
+    error.kind === 'stale' ||
+    error.kind === 'unavailable' ||
+    error.kind === 'SESSION_UNAVAILABLE';
   return (
     <section
       dir="rtl"
@@ -499,7 +512,13 @@ export function PurchaseHistory({
       )}
 
       {result?.kind === 'loading' && <p role="status">در حال دریافت سابقهٔ خرید…</p>}
-      {error && <p role="alert">{messages[error]}</p>}
+      {error && (
+        <p role="alert">
+          {error.kind === 'batchRefused'
+            ? batchRefusalMessages[error.reason]
+            : messages[error.kind]}
+        </p>
+      )}
       {page && (
         <>
           <p role="status">
@@ -583,7 +602,7 @@ export function PurchaseHistory({
           {page.trail.length > 0 && <p>برای دیدن خریدهای تازه، «نمایش از ابتدا» را بزنید.</p>}
         </>
       )}
-      {result?.kind !== 'loading' && canRead && (
+      {result?.kind !== 'loading' && (canRead || result?.kind === 'batchRefused') && (
         <div className="flex flex-wrap gap-2">
           {page && page.trail.length > 0 && page.trail.at(-2) !== null && (
             <Button
