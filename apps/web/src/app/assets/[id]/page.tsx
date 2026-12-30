@@ -7,6 +7,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDossier, type AssetSummary, type ReadResult } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
 import {
+  CLAIM_FORM_ID,
   canRecordAssetCompliance,
   claimFormKey,
   claimPolicyOptions,
@@ -17,6 +18,7 @@ import {
   fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
+  filingDocumentReturn,
   insuranceComparisonTarget,
   policyDocumentOptions,
   sealAssetRecordBaseline,
@@ -71,7 +73,6 @@ import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-cont
 
 // Only carry a canonical SHA-256 anchor. It is a selection hint, never a gateway ID.
 const ANCHOR_DIGEST = /^[A-Za-z0-9_-]{43}$/;
-const CLAIM_FORM_ID = 'insurance-claim-form';
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const RETRYABLE_READ_ERRORS = new Set([408, 429]);
 
@@ -327,12 +328,48 @@ export default async function AssetDossierPage({
     query.claimPolicy === undefined
       ? undefined
       : (policyOptions.find(({ value }) => value === requestedPolicy)?.value ?? null);
+  const notice = readFlash(
+    session,
+    typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
+    id,
+    [
+      'created',
+      'updated',
+      'conflict',
+      'activated',
+      'statusChanged',
+      'decommissioned',
+      'lifecycleConflict',
+      ...RECORD_NOTICES.filter((notice) => insuranceEnabled || notice !== 'policyRecorded'),
+      ...DOCUMENT_NOTICES,
+      ...AVAILABILITY_NOTICES,
+    ],
+  );
+  // The service rechecks both the role and the asset at registration.
+  const documentForm =
+    roles !== null &&
+    canAttachAssetDocuments(roles) &&
+    result.kind === 'OK' &&
+    result.data.asset.status !== 'DECOMMISSIONED';
+  const attachDocument = (submissionId: string, claimReturn?: string): JSX.Element => (
+    <AttachDocumentForm
+      insuranceEnabled={insuranceEnabled}
+      claimReturn={claimReturn}
+      assetId={id}
+      csrfToken={session.csrfToken}
+      submissionId={submissionId}
+      baseline={sealAssetDocumentBaseline(session, { assetId: id })}
+    />
+  );
   const claimForm = (
     claimAnchor: string | null,
     options: readonly ClaimOption[],
   ): JSX.Element | undefined => {
     if (!insuranceEnabled || !recordForms || claims?.kind !== 'OK' || !options.length) return;
     const submissionId = mintSubmissionId(session);
+    // Keep this upload distinct from the dossier form targeting an existing claim.
+    const uploadId = claimAnchor === null && documentForm ? mintSubmissionId(session) : undefined;
+    const filingKey = uploadId && claimFormKey(session, id, null, uploadId);
     return (
       <RecordClaimForm
         key={claimFormKey(session, id, claimAnchor)}
@@ -346,6 +383,21 @@ export default async function AssetDossierPage({
         claimAnchor={claimAnchor}
         options={options}
         documentOptions={claimAnchor === null ? claims.filingDocuments : undefined}
+        registration={
+          uploadId && filingKey
+            ? {
+                filingKey,
+                form: attachDocument(uploadId, sealClaimDocumentReturn(session, id, { filingKey })),
+              }
+            : undefined
+        }
+        filingReturn={
+          claimAnchor === null && notice === 'documentAttached'
+            ? query.claimFocus === CLAIM_FORM_ID
+              ? filingDocumentReturn(session, query.claimDocument, claims.filingDocuments ?? [])
+              : null
+            : undefined
+        }
         initialSelection={claimAnchor ? selectedDocument : selectedPolicy}
         csrfToken={session.csrfToken}
         submissionId={submissionId}
@@ -366,14 +418,6 @@ export default async function AssetDossierPage({
         ]),
       )
     : undefined;
-
-  // The attach form: a role asset-service admits for the POST, on a machine that
-  // is still a live record. UX as everywhere — the service decides again.
-  const documentForm =
-    roles !== null &&
-    canAttachAssetDocuments(roles) &&
-    result.kind === 'OK' &&
-    result.data.asset.status !== 'DECOMMISSIONED';
 
   // The availability forms: a role fleet-service admits for both POSTs, on a
   // machine that is still a live record **and that fleet-service knows** — a
@@ -404,23 +448,7 @@ export default async function AssetDossierPage({
         assetId={id}
         dossierRetryHref={dossierRetryHref}
         demoMode={demoMode}
-        notice={readFlash(
-          session,
-          typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
-          id,
-          [
-            'created',
-            'updated',
-            'conflict',
-            'activated',
-            'statusChanged',
-            'decommissioned',
-            'lifecycleConflict',
-            ...RECORD_NOTICES.filter((notice) => insuranceEnabled || notice !== 'policyRecorded'),
-            ...DOCUMENT_NOTICES,
-            ...AVAILABILITY_NOTICES,
-          ],
-        )}
+        notice={notice}
         records={
           <AssetRecords
             policies={policies}
@@ -497,20 +525,14 @@ export default async function AssetDossierPage({
             documents={result.kind === 'OK' ? result.data.documents : []}
             now={now}
             attachForm={
-              documentForm ? (
-                <AttachDocumentForm
-                  insuranceEnabled={insuranceEnabled}
-                  claimReturn={
+              documentForm
+                ? attachDocument(
+                    mintSubmissionId(session),
                     focusedClaim?.attachmentOptions
                       ? sealClaimDocumentReturn(session, id, focusedClaim.anchor)
-                      : undefined
-                  }
-                  assetId={id}
-                  csrfToken={session.csrfToken}
-                  submissionId={mintSubmissionId(session)}
-                  baseline={sealAssetDocumentBaseline(session, { assetId: id })}
-                />
-              ) : undefined
+                      : undefined,
+                  )
+                : undefined
             }
           />
         }

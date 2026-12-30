@@ -296,6 +296,13 @@ function documentLinkMessage(link?: PolicyHistoryCheck['documentLink']): string 
 }
 
 const subscribeNever = (): (() => void) => () => {};
+function useHydrated(): boolean {
+  return useSyncExternalStore(
+    subscribeNever,
+    () => true,
+    () => false,
+  );
+}
 type DraftCheck = {
   baseline: string;
   result?: Awaited<ReturnType<typeof preflightPolicy>>;
@@ -328,11 +335,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
   const documentId =
     !retry && selection?.source === state ? selection.id : (values.documentId ?? '');
   const missingRequest = retry && (!state.submissionId || !state.values);
-  const hydrated = useSyncExternalStore(
-    subscribeNever,
-    () => true,
-    () => false,
-  );
+  const hydrated = useHydrated();
   const [check, setCheck] = useState<DraftCheck>();
   const draft = !retry && !pending && check?.baseline === identity.baseline ? check : undefined;
   const result = draft?.result;
@@ -668,9 +671,14 @@ interface ClaimFormProps extends RecordIdentity {
   claimAnchor: string | null;
   options: readonly ClaimOption[];
   documentOptions?: readonly ClaimOption[] | undefined;
+  registration?: { filingKey: string; form: ReactNode } | undefined;
+  filingReturn?: { filingKey: string; value: string } | null | undefined;
   // A rejected policy link (null) must open a blank form, unlike an ordinary visit.
   initialSelection?: string | null | undefined;
 }
+
+// Never a valid document token. Require an explicit replacement or opt-out.
+const UNAVAILABLE_DOCUMENT = 'unavailable';
 
 export function RecordClaimForm({
   refreshKey,
@@ -699,6 +707,8 @@ function ClaimFields({
   claimAnchor,
   options,
   documentOptions = [],
+  registration,
+  filingReturn,
   initialSelection,
   ...identity
 }: ClaimFormProps): ReactNode {
@@ -708,6 +718,7 @@ function ClaimFields({
   >(submitClaimRecord.bind(null, identity.assetId, claimAnchor), IDLE_RECORD_FORM);
 
   const filing = claimAnchor === null;
+  const hydrated = useHydrated();
   // The page keys this form by actor, login, organization and asset. Within
   // that scope only the claim number belongs to the selected policy.
   const [choice, setChoice] = useState({
@@ -717,10 +728,39 @@ function ClaimFields({
   });
   const [submission, setSubmission] = useState({ current: choice, previous: choice });
   const [documentChoice, setDocumentChoice] = useState({ draft: choice.draft, value: '' });
+  const [registering, setRegistering] = useState<ClaimFormProps['registration']>();
+  const [returned, setReturned] = useState(false);
+  const hasPolicy = filing && options.some(({ value }) => value === choice.value);
+  const missingPolicy = returned && !hasPolicy;
   const selectedDocument = documentChoice.draft === choice.draft ? documentChoice.value : '';
   const missingDocument =
     selectedDocument !== '' && !documentOptions.some(({ value }) => value === selectedDocument);
-  if (choice.link !== initialSelection) {
+  // Only consume the return for the upload opened here. Reloading a link or
+  // opening a second upload must never overwrite a later manual selection.
+  if (
+    registering &&
+    registration?.filingKey !== registering.filingKey &&
+    filingReturn !== undefined
+  ) {
+    setRegistering(undefined);
+    setReturned(true);
+    setDocumentChoice({
+      draft: choice.draft,
+      value:
+        filingReturn?.filingKey === registering.filingKey
+          ? filingReturn.value
+          : UNAVAILABLE_DOCUMENT,
+    });
+    // The upload redirect drops the original policy link. Keep the actual
+    // dropdown choice and the mounted incident fields, including any edits.
+    setChoice({
+      ...choice,
+      link: initialSelection,
+      value: hasPolicy ? choice.value : '',
+    });
+  } else if (choice.link !== initialSelection) {
+    setRegistering(undefined);
+    setReturned(false);
     setChoice({
       link: initialSelection,
       value: initialSelection ?? '',
@@ -729,11 +769,20 @@ function ClaimFields({
     });
   }
   const form = useRef<HTMLFormElement>(null);
+  const upload = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const details = upload.current?.querySelector('details');
+    if (registering && details) {
+      details.open = true;
+      details.querySelector('summary')?.focus();
+    }
+  }, [registering]);
   useEffect(() => {
     // A history link also reopens a manually collapsed draft.
     const disclosure = form.current?.closest('details');
-    if (filing && initialSelection !== undefined && disclosure) disclosure.open = true;
-  }, [filing, initialSelection]);
+    if (filing && (initialSelection !== undefined || returned) && disclosure)
+      disclosure.open = true;
+  }, [filing, initialSelection, returned]);
 
   // While a new request is pending, useActionState still holds the previous
   // response. Keep validation with its choice, even on a round trip. An
@@ -789,6 +838,8 @@ function ClaimFields({
     );
   }
   const retry = state.kind === 'UNCONFIRMED';
+  const submissionBlocked =
+    !!registering || pending || (!retry && (missingDocument || missingPolicy));
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const banner =
@@ -807,12 +858,19 @@ function ClaimFields({
     <Disclosure
       key={choice.draft}
       summary={title + '…'}
-      open={response.kind !== 'IDLE' || initialSelection !== undefined}
+      open={response.kind !== 'IDLE' || initialSelection !== undefined || returned}
     >
       <form
         ref={form}
         action={action}
-        onSubmit={() => setSubmission({ current: choice, previous: submission.current })}
+        inert={!!registering}
+        onSubmit={(event) => {
+          if (submissionBlocked) {
+            event.preventDefault();
+            return;
+          }
+          setSubmission({ current: choice, previous: submission.current });
+        }}
         aria-label={title}
         className="flex flex-col gap-4"
         dir="rtl"
@@ -857,7 +915,11 @@ function ClaimFields({
             <Field
               label={filing ? 'بیمه‌نامهٔ زمان حادثه' : 'مدرک از پروندهٔ همین دارایی'}
               required
-              error={errors.selection}
+              error={
+                missingPolicy
+                  ? 'بیمه‌نامهٔ انتخاب‌شده در دسترس نیست. بیمه‌نامهٔ زمان حادثه را از فهرست انتخاب کنید.'
+                  : errors.selection
+              }
               hint={
                 filing
                   ? undefined
@@ -981,14 +1043,41 @@ function ClaimFields({
                     )}
                   </Field>
                 )}
+                {hydrated && registration && hasPolicy && (
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    disabled={pending || !!registering}
+                    onClick={() => setRegistering(registration)}
+                  >
+                    ثبت مدرک تازه برای این درخواست
+                  </Button>
+                )}
               </>
             )}
-            <Button type="submit" disabled={pending || missingDocument}>
+            <Button type="submit" disabled={submissionBlocked}>
               {title}
             </Button>
           </>
         )}
       </form>
+      {registering && (
+        <section
+          ref={upload}
+          aria-label="ثبت مدرک برای درخواست تازه"
+          className="flex flex-col gap-4"
+          dir="rtl"
+        >
+          <p className="text-sm">
+            پیش‌نویس شما در همین صفحه می‌ماند. پس از ثبت مدرک، پیوست را بررسی کنید و درخواست خسارت
+            را جداگانه بفرستید.
+          </p>
+          {registering.form}
+          <Button type="button" tone="secondary" onClick={() => setRegistering(undefined)}>
+            بازگشت به پیش‌نویس خسارت
+          </Button>
+        </section>
+      )}
     </Disclosure>
   );
 }

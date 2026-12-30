@@ -756,13 +756,27 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const updated = { dossier: [doc, registered], evidence: [] };
     const linked = { ...attachment, documentId: registered.documentId };
 
-    function registrationForm(): FormData {
-      fireEvent.click(screen.getByText('پیوست مدرک…'));
-      const form = screen.getByRole<HTMLFormElement>('form', { name: 'پیوست مدرک' });
+    function registrationForm(parent?: HTMLElement): FormData {
+      if (!parent) fireEvent.click(screen.getByText('پیوست مدرک…'));
+      const form = (parent ? within(parent) : screen).getByRole<HTMLFormElement>('form', {
+        name: 'پیوست مدرک',
+      });
       const data = new FormData(form);
       data.set('kind', registered.kind);
       data.set('title', registered.title);
       data.set(FILE_FIELD, new File(['%PDF-1.7'], 'scan.pdf', { type: 'application/pdf' }));
+      return data;
+    }
+
+    function startRegistration(form: HTMLFormElement): FormData {
+      fireEvent.click(within(form).getByRole('button', { name: 'ثبت مدرک تازه برای این درخواست' }));
+      expect(within(form).getByRole('button', { name: title })).toBeDisabled();
+      const section = screen.getByRole('region', { name: 'ثبت مدرک برای درخواست تازه' });
+      expect(form).not.toContainElement(section);
+      const data = registrationForm(section);
+      expect(data.get(CLAIM_RETURN_FIELD)).toBeTruthy();
+      expect(data.get('submission')).not.toBe(new FormData(form).get('submission'));
+      expect(data.has('description')).toBe(false);
       return data;
     }
 
@@ -793,6 +807,238 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(decodeURIComponent(url)).not.toMatch(/CLM-TWO|INS-OLD|DOC_|ADR_|صورت‌جلسه|scan\.pdf/);
       return target;
     }
+
+    it('returns to the edited policy and private draft, then files once with the newly checked document only on explicit submit', async () => {
+      answer(200, [other], [policy, secondPolicy], 200, { dossier: [], evidence: [] });
+      const view = render(
+        await dossier({
+          ctx: focused.ctx,
+          claimPolicy: policyHistoryAnchor(manager, assetId, secondPolicy.id),
+        }),
+      );
+      const form = screen.getByRole<HTMLFormElement>('form', { name: title });
+      fireEvent.change(within(form).getByRole('combobox'), {
+        target: { value: policyHistoryAnchor(manager, assetId, policy.id) },
+      });
+      fillIncident(form);
+      const before = new FormData(form);
+      const target = await register(startRegistration(form));
+      expect(target.hash).toBe('#insurance-claim-form');
+      expect(target.searchParams.has('claimRetry')).toBe(false);
+      const encoded = String(target.searchParams.get('claimDocument')).split('.')[0] ?? '';
+      expect(JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))).toEqual({
+        filingKey: expect.stringMatching(/^[\w-]{43}$/),
+        value: expect.stringMatching(/^[\w-]{43}$/),
+        exp: expect.any(Number),
+      });
+      expect(decodeURIComponent(target.href)).not.toMatch(
+        /PRIV-CLAIM-TEST|محرمانه|9007199254740993|2026-06-01|۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳|INS-SECOND/,
+      );
+      expect(target.href).not.toContain(String(before.get('submission')));
+      answer(200, [other], [secondPolicy, policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const resumed = screen.getByRole<HTMLFormElement>('form', { name: title });
+      expect(within(resumed).getByRole('listbox')).toHaveDisplayValue(registered.title);
+      const data = new FormData(resumed);
+      for (const [field, value] of before) expect(data.get(field)).toBe(value);
+      expect(sent).toHaveBeenCalledTimes(1);
+      answer(200, [other, selected], [policy, secondPolicy], 200, { ...updated, detail: receipt });
+      sent
+        .mockResolvedValueOnce({ data: receipt, correlationId: 'filed' })
+        .mockResolvedValueOnce({ data: linked, correlationId: 'attached' });
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+        `/v1/assets/${assetId}/documents`,
+        claimsPath,
+        claimsPath + '/' + selected.id + '/documents',
+      ]);
+      expect(sent.mock.calls[1]?.[0]).toMatchObject({
+        method: 'POST',
+        idempotencyKey: before.get('submission'),
+        body: filingBody,
+        credential: { accessToken: manager.accessToken, organizationId },
+      });
+      expect(sent.mock.calls[2]?.[0].body).toEqual({ documentId: registered.documentId });
+      refresh();
+    });
+
+    it('files only on click and retries only the registered attachment after a lost response', async () => {
+      const view = render(await dossier());
+      const form = selectFirstOption(title);
+      fillIncident(form);
+      const target = await register(startRegistration(form));
+      answer(200, [selected], [policy], 200, { ...updated, detail: receipt });
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      expect(sent).toHaveBeenCalledTimes(1);
+      const lost = new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT');
+      sent
+        .mockResolvedValueOnce({ data: receipt, correlationId: 'filed' })
+        .mockRejectedValueOnce(lost)
+        .mockRejectedValueOnce(lost);
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name: title }));
+      });
+      expect(screen.queryByRole('form', { name: title })).toBeNull();
+      expect(sent.mock.calls[1]?.[0].body).toEqual(filingBody);
+      expect(sent.mock.calls[2]?.[0].body).toEqual({ documentId: registered.documentId });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره فقط برای پیوست مدرک' }));
+      });
+      const attachmentPath = claimsPath + '/' + selected.id + '/documents';
+      expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+        `/v1/assets/${assetId}/documents`,
+        claimsPath,
+        attachmentPath,
+        attachmentPath,
+      ]);
+      expect(sent.mock.calls[3]?.[0]).toEqual(sent.mock.calls[2]?.[0]);
+      expect(redirect).toHaveBeenCalledTimes(1);
+    });
+
+    it('never substitutes another policy when the selected policy disappears during registration', async () => {
+      const view = render(await dossier());
+      const form = selectFirstOption(title);
+      fillIncident(form);
+      const before = new FormData(form);
+      const target = await register(startRegistration(form));
+      answer(200, [], [secondPolicy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const ui = within(form);
+      expect(ui.getByText(/بیمه‌نامهٔ انتخاب‌شده در دسترس نیست/)).toBeVisible();
+      expect(ui.getByRole('combobox')).toBeInvalid();
+      expect(ui.getByRole('button', { name: title })).toBeDisabled();
+      expect(ui.getByRole('listbox')).toHaveDisplayValue(registered.title);
+      const resumed = new FormData(form);
+      expect(resumed.get('selection')).toBe('');
+      expect(resumed.get('claimNumber')).toBe('');
+      for (const field of ['incidentAt', 'description', 'claimedAmountMinor', 'submission']) {
+        expect(resumed.get(field)).toBe(before.get(field));
+      }
+      fireEvent.change(ui.getByRole('combobox'), {
+        target: { value: policyHistoryAnchor(manager, assetId, secondPolicy.id) },
+      });
+      expect(ui.getByRole('button', { name: title })).toBeEnabled();
+      expect(ui.getByRole('listbox')).toHaveDisplayValue(registered.title);
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['removed', [doc]],
+      ['ambiguous title', [registered, { ...doc, title: registered.title }]],
+      ['foreign organization', [doc, { ...registered, organizationId: 'ORG_2' }]],
+      ['foreign asset', [doc, { ...registered, assetId: 'AST-FOREIGN' }]],
+      ['changed reference', [doc, { ...registered, id: 'ADR-STALE' }]],
+      ['changed content', [doc, { ...registered, documentId: 'DOC-STALE' }]],
+      ['changed title', [doc, { ...registered, title: 'مدرک دیگر' }]],
+    ] as const)(
+      'requires a new choice after returning with a %s document',
+      async (_label, documents) => {
+        const view = render(await dossier(focused));
+        const form = selectFirstOption(title);
+        fillIncident(form);
+        const target = await register(startRegistration(form));
+        answer(200, [selected], [policy], 200, { ...updated, dossier: documents });
+        const query = Object.fromEntries(target.searchParams);
+        view.rerender(await dossier(query));
+        const resumed = screen.getByRole<HTMLFormElement>('form', { name: title });
+        const ui = within(resumed);
+        expect(new FormData(resumed).get('description')).toBe(filingBody.description);
+        expect(ui.getByText('مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.')).toBeVisible();
+        expect(ui.getByRole('button', { name: title })).toBeDisabled();
+        fireEvent.change(ui.getByRole('listbox'), { target: { value: '' } });
+        view.rerender(await dossier(query));
+        expect(ui.getByRole('button', { name: title })).toBeEnabled();
+        // A rejected dossier leaves no picker once the stale choice is cleared.
+        expect(new FormData(resumed).get('claimDocument') ?? '').toBe('');
+        expect(sent).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ['removed', [], 'NOT_FOUND'],
+      ['foreign asset', [{ ...registered, assetId: 'AST-FOREIGN' }], 'INVALID'],
+      ['foreign tenant', [{ ...registered, organizationId: 'ORG_2' }], 'INVALID'],
+      ['replaced', [{ ...registered, documentId: 'DOC-CHANGED' }], 'NOT_FOUND'],
+    ] as const)(
+      'rechecks a returned reference at submit and refuses a %s document before filing',
+      async (_label, documents, rejection) => {
+        const view = render(await dossier());
+        const form = selectFirstOption(title);
+        fillIncident(form);
+        const target = await register(startRegistration(form));
+        answer(200, [selected], [policy], 200, updated);
+        view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+        const resumed = screen.getByRole<HTMLFormElement>('form', { name: title });
+        expect(within(resumed).getByRole('listbox')).toHaveDisplayValue(registered.title);
+        answer(200, [selected], [policy], 200, { ...updated, dossier: documents });
+        const outcome = await submitClaimRecord(
+          assetId,
+          null,
+          IDLE_RECORD_FORM,
+          new FormData(resumed),
+        );
+        expect(outcome.kind).toBe(rejection);
+        expect(gateway.mock.calls.some(([request]) => request.path.endsWith('/dossier'))).toBe(
+          true,
+        );
+        expect(sent).toHaveBeenCalledTimes(1);
+        expect(redirect).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('keeps the draft on cancel and ignores a late return even if another claim was open', async () => {
+      const view = render(await dossier(focused));
+      const form = selectFirstOption(title);
+      fillIncident(form);
+      const before = new FormData(form);
+      const upload = startRegistration(form);
+      fireEvent.click(screen.getByRole('button', { name: 'بازگشت به پیش‌نویس خسارت' }));
+      expect(within(form).getByRole('button', { name: title })).toBeEnabled();
+      expect([...new FormData(form)]).toEqual([...before]);
+      expect(sent).not.toHaveBeenCalled();
+      const target = await register(upload);
+      answer(200, [selected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      expect(within(form).getByRole('listbox')).toHaveValue('');
+      expect(new FormData(form).get('description')).toBe(filingBody.description);
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['missing target', 'tampered', 'duplicate', 'another draft'])(
+      'does not adopt a document from a %s return',
+      async (kind) => {
+        let unrelated: string | undefined;
+        if (kind === 'another draft') {
+          const previous = render(await dossier());
+          const target = startRegistration(selectFirstOption(title)).get(CLAIM_RETURN_FIELD);
+          unrelated = claimDocumentReturn(manager, assetId, target, registered)?.claimDocument;
+          expect(unrelated).toBeTruthy();
+          previous.unmount();
+        }
+        const view = render(await dossier());
+        const form = selectFirstOption(title);
+        fillIncident(form);
+        const upload = startRegistration(form);
+        if (kind === 'missing target') upload.delete(CLAIM_RETURN_FIELD);
+        const target = await register(upload);
+        const query: Record<string, string | string[]> = Object.fromEntries(target.searchParams);
+        const token = String(query.claimDocument);
+        if (kind === 'tampered') query.claimDocument = token + 'x';
+        if (kind === 'duplicate') query.claimDocument = [token, token];
+        if (unrelated) query.claimDocument = unrelated;
+        answer(200, [selected], [policy], 200, updated);
+        view.rerender(await dossier(query));
+        expect(screen.queryByRole('region', { name: 'ثبت مدرک برای درخواست تازه' })).toBeNull();
+        expect(new FormData(form).get('description')).toBe(filingBody.description);
+        expect(
+          within(form).getByText('مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.'),
+        ).toBeVisible();
+        expect(within(form).getByRole('button', { name: title })).toBeDisabled();
+        expect(sent).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('preselects the new document, then requires an explicit attachment and reuses its key after a lost response', async () => {
       const view = render(await dossier(focused));
@@ -949,19 +1195,24 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('binds the return to the same login, role, organization and asset', async () => {
-      render(await dossier(focused));
-      const token = registrationForm().get(CLAIM_RETURN_FIELD);
-      const foreign = {
-        ...manager,
-        organizationId: 'ORG_2',
-        accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
-      };
-      for (const identity of [foreign, session, { ...manager, csrfToken: 'rotated' }]) {
-        expect(claimDocumentReturn(identity, assetId, token, registered)).toBeUndefined();
-      }
-      expect(claimDocumentReturn(manager, 'AST-FOREIGN', token, registered)).toBeUndefined();
-    });
+    it.each(['existing', 'new'])(
+      'binds the %s claim return to the same login, role, organization and asset',
+      async (kind) => {
+        render(await dossier(focused));
+        const form =
+          kind === 'new' ? startRegistration(selectFirstOption(title)) : registrationForm();
+        const token = form.get(CLAIM_RETURN_FIELD);
+        const foreign = {
+          ...manager,
+          organizationId: 'ORG_2',
+          accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        };
+        for (const identity of [foreign, session, { ...manager, csrfToken: 'rotated' }]) {
+          expect(claimDocumentReturn(identity, assetId, token, registered)).toBeUndefined();
+        }
+        expect(claimDocumentReturn(manager, 'AST-FOREIGN', token, registered)).toBeUndefined();
+      },
+    );
 
     it('does not open the form for a raw or ambiguous document choice', async () => {
       const view = render(await dossier(focused));
