@@ -1,6 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
+import { expectNotDisclosed, instant } from '@rasta/testing';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { walletBalanceLimit } from '../src/wallet/wallet.repository';
@@ -794,7 +795,20 @@ describe('payment reconciliation operator routes (HTTP)', () => {
           },
           orderBy: { id: 'asc' },
         });
-        return { intent, resolutions, keys, resolved, journals, entries };
+        const holds = await db.walletHold.findMany({
+          where: { organizationId },
+          select: {
+            id: true,
+            reference: true,
+            referenceType: true,
+            amountMinor: true,
+            currency: true,
+            status: true,
+            placedJournalId: true,
+            resolvedJournalId: true,
+          },
+        });
+        return { intent, resolutions, keys, resolved, journals, entries, holds };
       });
 
     const pending = await snapshot();
@@ -810,7 +824,29 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       ],
       keys: [],
       resolved: 0,
-      journals: [{ journalType: 'WALLET_TOP_UP', reversesId: null }],
+      holds: [
+        {
+          reference: intentId,
+          referenceType: 'PAYMENT_REFUND',
+          amountMinor: 700n,
+          currency: 'IRR',
+          status: 'ACTIVE',
+          resolvedJournalId: null,
+        },
+      ],
+    });
+    // A refund reserves the credited balance while the second decision is pending.
+    // Identify each journal by its posting, not the lexicographic order of IDs.
+    expect(pending.journals).toHaveLength(2);
+    const original = pending.journals.find((row) => row.journalType === 'WALLET_TOP_UP')!;
+    const placed = pending.journals.find((row) => row.journalType === 'FUNDS_HELD')!;
+    expect(pending.intent.transactionId).toEqual(expect.any(String));
+    const transactionId = pending.intent.transactionId;
+    expect(original).toMatchObject({ transactionId, reversesId: null });
+    expect(placed).toMatchObject({
+      transactionId,
+      reversesId: null,
+      id: pending.holds[0]!.placedJournalId,
     });
     await post(receipt, approver, key, decision).expect(404);
     await post(receipt, mallory, key, decision).expect(404);
@@ -849,29 +885,54 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       { organizationId, key, state: 'COMPLETED', responseStatus: 200 },
     ]);
     expect(committed.resolved).toBe(1);
-    expect(committed.journals).toHaveLength(2);
-    const original = pending.journals[0]!;
-    expect(original.transactionId).toBe(committed.intent.transactionId);
+    expect(committed.journals).toHaveLength(4);
+    expect(committed.intent.transactionId).toBe(transactionId);
     expect(committed.journals).toContainEqual(original);
-    const reversal = committed.journals.find((journal) => journal.reversesId === original.id);
-    expect(reversal).toMatchObject({
-      journalType: 'REVERSAL',
-      transactionId: original.transactionId,
-    });
-    const terms = { journalId: original.id, amountMinor: 700n, currency: 'IRR' };
-    expect(pending.entries).toHaveLength(2);
-    expect(pending.entries).toEqual(
+    expect(committed.journals).toContainEqual(placed);
+    const reversal = committed.journals.find((row) => row.reversesId === original.id)!;
+    expect(reversal).toMatchObject({ journalType: 'REVERSAL', transactionId });
+    const returned = committed.journals.find((row) => row.journalType === 'FUNDS_REFUNDED')!;
+    expect(returned).toMatchObject({ transactionId, reversesId: null });
+    expect(committed.holds).toStrictEqual([
+      { ...pending.holds[0]!, status: 'REFUNDED', resolvedJournalId: returned.id },
+    ]);
+
+    const terms = { amountMinor: 700n, currency: 'IRR' };
+    expect(pending.entries).toHaveLength(4);
+    const initial = pending.entries.filter((row) => row.journalId === original.id);
+    const escrow = pending.entries.filter((row) => row.journalId === placed.id);
+    expect(initial).toHaveLength(2);
+    expect(escrow).toHaveLength(2);
+    expect(initial).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ ...terms, organizationId: clearing, direction: 'DEBIT' }),
         expect.objectContaining({ ...terms, organizationId, direction: 'CREDIT' }),
       ]),
     );
-    expect(committed.entries).toHaveLength(4);
+    const credited = initial.find((row) => row.direction === 'CREDIT')!.accountId;
+    expect(escrow).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ...terms,
+          organizationId,
+          accountId: credited,
+          direction: 'DEBIT',
+        }),
+        expect.objectContaining({
+          ...terms,
+          organizationId,
+          accountId: expect.any(String),
+          direction: 'CREDIT',
+        }),
+      ]),
+    );
+    expect(escrow.find((row) => row.direction === 'CREDIT')!.accountId).not.toBe(credited);
+    expect(committed.entries).toHaveLength(8);
     for (const entry of pending.entries) {
       expect(committed.entries).toContainEqual(entry);
       expect(committed.entries).toContainEqual(
         expect.objectContaining({
-          journalId: reversal!.id,
+          journalId: entry.journalId === original.id ? reversal.id : returned.id,
           accountId: entry.accountId,
           organizationId: entry.organizationId,
           amountMinor: entry.amountMinor,
@@ -895,23 +956,29 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       [admin(organizationId, ['UNION_ADMIN']), key, 403],
       [auditor(organizationId), key, 403],
     ] as const) {
+      const requestedAt = Date.now();
       const denied = await post(receipt, token, lookupKey, decision).expect(status);
-      for (const value of [
-        key,
-        missingKey,
-        proposal.evidenceReference,
-        proposal.reason,
-        decision.reason,
-        approverId,
-        recordedAt,
-        'APPROVED',
-        'REFUNDED',
-        '"submissionId"',
-        '"resolutionId"',
-        '"amountMinor"',
-      ]) {
-        expect(denied.text).not.toContain(value);
-      }
+      // A denial has its own timestamp. Verify only that field against the
+      // request window and check every other key and value for disclosure.
+      expectNotDisclosed(
+        denied.body,
+        [
+          key,
+          missingKey,
+          proposal.evidenceReference,
+          proposal.reason,
+          decision.reason,
+          approverId,
+          recordedAt,
+          '"recordedAt"',
+          'APPROVED',
+          'REFUNDED',
+          '"submissionId"',
+          '"resolutionId"',
+          '"amountMinor"',
+        ],
+        { metadata: { timestamp: instant([requestedAt, Date.now()]) } },
+      );
     }
     const proof = await post(receipt, approver, key, decision).expect(200);
     expect(proof.headers['cache-control']).toContain('no-store');
