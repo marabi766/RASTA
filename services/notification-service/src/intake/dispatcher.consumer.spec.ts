@@ -5,6 +5,7 @@ import { createSystemContext, getOrganizationId, runWithContext } from '@rasta/n
 import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
 import { offerPublished, offerUpdated } from '../../test/offer-published';
+import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { walletOpened } from '../../test/wallet-opened';
@@ -181,6 +182,123 @@ describe('DispatcherConsumer.handle', () => {
       consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
     };
   }
+
+  describe('buyer purchase order receipts', () => {
+    const buyer = 'ORG-BUYER';
+    const supplier = 'ORG-SUPPLIER';
+    const outsider = 'ORG-OUTSIDER';
+    const event = purchaseOrderIssued(buyer, supplier);
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const issued = { ...procurementDelivery, key: event.aggregateId };
+    const retry = { ...issued, topic: issued.topic + '.retry' };
+    const privateFields = [
+      supplier,
+      event.payload.rfqId,
+      event.payload.quotationId,
+      event.payload.approvalRequestId,
+    ];
+
+    it('binds retries to one buyer receipt and drops the underlying quotation', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      const markers = new Set<string>();
+      const receipts = new Set<string>();
+      ingest.mockImplementation(async (intent) => {
+        expect(getOrganizationId()).toBe(buyer);
+        if (markers.has(intent.sourceEventId)) return { kind: 'DUPLICATE_EVENT' };
+        markers.add(intent.sourceEventId);
+        if (receipts.has(intent.dedupeKey)) return { kind: 'DEDUPED', seenCount: 2 };
+        receipts.add(intent.dedupeKey);
+        return { kind: 'CREATED' };
+      });
+      await runWithContext(source, async () => {
+        await expect(consumer.handle(event, issued)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
+          'SKIPPED',
+        );
+      });
+      expect(markers.size).toBe(2);
+      expect(receipts.size).toBe(1);
+      expect(ingest).toHaveBeenCalledTimes(3);
+      for (const [{ sourceStreamSeq, ...intent }] of ingest.mock.calls) {
+        expect(sourceStreamSeq).toBe(1n);
+        expect(intent).toMatchObject({
+          organizationId: buyer,
+          sourceTopic: issued.topic,
+          sourcePartitionKey: event.aggregateId,
+          subjectType: 'PurchaseOrder',
+          subjectId: event.payload.purchaseOrderId,
+          ruleKey: 'purchase-order.issued',
+          contextData: {},
+          correlationId: event.correlationId,
+        });
+        expectNotDisclosed(intent, privateFields);
+      }
+      expectNotDisclosed(logger.lines, privateFields);
+    });
+
+    it('requires the procurement service context for this buyer and the PO partition', async () => {
+      const { consumer, ingest } = setup('procurement', 'rfq');
+      await expect(consumer.handle(event, issued)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const change of [
+        { organizationId: supplier },
+        { organizationId: outsider },
+        { callerService: 'other-service' },
+        { authType: 'USER' as const },
+        { roles: ['PROCUREMENT_USER'] },
+      ]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, issued)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      for (const change of [{ key: null }, { key: 'PO_' + ulid() }, { topic: delivery.topic }]) {
+        await expect(
+          runWithContext(source, () => consumer.handle(event, { ...issued, ...change })),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { tenantId: undefined },
+      { tenantId: outsider },
+      { tenantId: supplier },
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { eventId: 'invalid' },
+      { aggregateType: 'Order' },
+      { aggregateId: 'PO_' + ulid() },
+      { streamKey: undefined },
+      { streamKey: 'PO_' + ulid() },
+      { streamSeq: 0 },
+      { streamSeq: undefined },
+      { anonymous: true as const },
+      { actor: undefined },
+      ...[
+        { purchaseOrderId: 'PO_' + ulid() },
+        { purchaseOrderId: event.payload.approvalRequestId },
+        { supplierOrganizationId: buyer },
+        { organizationId: outsider },
+        { quantity: 0 },
+        { issuedAt: '2026-11-02T09:00:00.000Z' },
+        { amountMinor: '918273645' },
+      ].map((change) => ({ payload: { ...event.payload, ...change } })),
+    ])('refuses invalid purchase order evidence %# before ingest', async (change) => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      const message = { ...event, ...change };
+      await expect(
+        runWithContext({ ...source, callerService: message.producer }, () =>
+          consumer.handle(message, retry),
+        ),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [...privateFields, outsider, '918273645']);
+    });
+  });
 
   describe('confidential RFQ invitations', () => {
     const buyer = 'ORG-BUYER';

@@ -57,6 +57,7 @@ import {
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
+  PURCHASE_ORDER_ISSUED_RULE,
   RETURN_AUTHORIZED_RULE,
   RETURN_AUTHORIZED_SUPPLIER_RULE,
   RETURN_CANCELLED_RULE,
@@ -196,6 +197,7 @@ const RULES = [
   RETURN_RESOLVED_SUPPLIER_RULE,
   REVIEW_SUBMITTED_RULE,
   RFQ_ISSUED_RULE,
+  PURCHASE_ORDER_ISSUED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -259,6 +261,7 @@ describe('rule catalogue', () => {
     RETURN_RESOLVED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     RFQ_ISSUED_RULE,
+    PURCHASE_ORDER_ISSUED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
@@ -290,7 +293,8 @@ describe('rule catalogue', () => {
     expect(preferenceInputSchema.parse(category)).toEqual(category);
     expect(allowed([])).toBe(false);
     expect(allowed([enabled])).toBe(false);
-    expect(allowed([{ ...category, scopeKey: 'ORDERS' }])).toBe(false);
+    const unrelated = rule.category === 'ORDERS' ? 'SUPPLIERS' : 'ORDERS';
+    expect(allowed([{ ...category, scopeKey: unrelated }])).toBe(false);
     expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
     expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
     expect(allowed([category])).toBe(true);
@@ -605,6 +609,7 @@ describe('rule catalogue', () => {
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
+      'PURCHASE_ORDER_ISSUED',
       'RECOGNITION_RULE_CHANGED',
       'RETURN_AUTHORIZED',
       'RETURN_CANCELLED',
@@ -665,7 +670,7 @@ describe('rule catalogue', () => {
     },
     {
       modules: ['procurement', 'rfq'],
-      events: [...financeEvents, ...supplierEvents, 'RFQ_ISSUED'],
+      events: [...financeEvents, ...supplierEvents, 'RFQ_ISSUED', 'PURCHASE_ORDER_ISSUED'],
     },
     {
       modules: ['rewards'],

@@ -6,6 +6,7 @@ import {
   orderFundsHeld,
   orderReceiptConfirmed,
 } from '../../test/order-fulfilled';
+import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { randomBytes } from 'node:crypto';
@@ -293,6 +294,47 @@ describe('policy recording at dispatch', () => {
     expect(repo.suppressed).toEqual([]);
     expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
     expect(logger.lines.join(' ')).not.toContain('private upstream content');
+  });
+});
+
+describe('purchase order recipients', () => {
+  it('only resolves current buyer roles and renders a private in-app receipt', async () => {
+    const buyer = 'ORG-BUYER';
+    const event = purchaseOrderIssued(buyer, 'ORG-SUPPLIER');
+    const decision = decideIntake(event, procurementDelivery, RULES_BY_EVENT);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a buyer receipt');
+    const repo = fakeRepository([intent(decision.intent)]);
+    const roles = ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'];
+    const excludedRoles = ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER'];
+    const directory = port(async () => ({
+      recipients: [
+        ...roles.map((role) => ({ userId: 'USR-' + role, role, email: 'buyer@example.invalid' })),
+        { userId: 'USR-OTHER', role: 'FLEET_MANAGER', email: null },
+        ...excludedRoles.flatMap((role) => [
+          { userId: role, role: 'PROCUREMENT_USER', email: null },
+          { userId: role, role, email: null },
+        ]),
+      ],
+      truncated: false,
+    }));
+    await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
+    expect(repo.contextsSeen).toEqual([buyer]);
+    expect(directory.queries).toMatchObject([
+      { organizationId: buyer, roles, excludedRoles, fresh: true },
+    ]);
+    expect(repo.dispatched).toMatchObject([
+      {
+        intent: { organizationId: buyer, contextData: {} },
+        recipients: roles.map((role) => ({ userId: 'USR-' + role, role, email: null })),
+        emailTemplate: null,
+        rule: { requiresScopedOptIn: true, category: 'ORDERS' },
+        rendered: {
+          title: 'سفارش خرید صادر شد',
+          body: 'سفارش خرید سازمان شما صادر شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+          actionPath: '/procurement/discovery?view=buyer',
+        },
+      },
+    ]);
   });
 });
 

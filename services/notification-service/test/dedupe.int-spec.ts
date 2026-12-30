@@ -6,6 +6,7 @@ import { NotificationRepository } from '../src/notification/notification.reposit
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
 import { procurementDelivery, rfqIssued } from './rfq-issued';
+import { purchaseOrderIssued } from './purchase-order-issued';
 import { insuranceExpired } from './insurance-expired';
 import {
   orderCancelled,
@@ -223,6 +224,92 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     // Supplier administrators also need scoped consent before delivery.
     expect(seller.inApp).toHaveLength(0);
+  });
+
+  it('keeps one issued purchase order in the consenting buyer’s inbox across both replay layers', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const outsider = 'ORG_' + ulid();
+    organizations.push(buyer, supplier, outsider);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const event = purchaseOrderIssued(buyer, supplier);
+    const { topic } = procurementDelivery;
+    const userId = newUserId();
+    const inbox = new InAppRepository(
+      w.prisma,
+      { enqueue: jest.fn() } as unknown as EventPublisher,
+      rules,
+    );
+    for (const organizationId of [buyer, supplier, outsider]) {
+      current.recipients.answers.set(organizationId, [{ userId, role: 'PROCUREMENT_USER' }]);
+    }
+    const id = 'NPF_' + ulid();
+    await asUser(buyer, userId, () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id,
+          organizationId: buyer,
+          userId,
+          scope: 'RULE',
+          scopeKey: 'purchase-order.issued',
+          channel: 'IN_APP',
+          enabled: true,
+          updatedBy: userId,
+        },
+      }),
+    );
+    try {
+      await deliver(current, event, topic);
+      await current.worker.tick();
+      for (const replay of [event, { ...event, eventId: ulid() }]) {
+        await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+      }
+      await current.worker.tick();
+      const rows = await rowsFor(w.prisma, buyer);
+      expect(rows.intents).toMatchObject([
+        { organizationId: buyer, contextData: {}, subjectId: event.aggregateId },
+      ]);
+      expect(rows.inApp).toMatchObject([
+        {
+          organizationId: buyer,
+          userId,
+          ruleKey: 'purchase-order.issued',
+          title: 'سفارش خرید صادر شد',
+          actionPath: '/procurement/discovery?view=buyer',
+        },
+      ]);
+      expect(rows.emailDeliveries).toMatchObject([{ status: 'SUPPRESSED', attemptCount: 0 }]);
+      const [notice] = rows.inApp;
+      if (!notice) throw new Error('Missing purchase order notice');
+      const now = new Date();
+      await asUser(buyer, userId, async () => {
+        expect(
+          await inbox.findOwned({ organizationId: buyer, userId }, notice.id, now),
+        ).toMatchObject({
+          id: notice.id,
+        });
+      });
+      for (const organizationId of [supplier, outsider]) {
+        expect(await rowsFor(w.prisma, organizationId)).toMatchObject({
+          intents: [],
+          inApp: [],
+          deliveries: [],
+          emailDeliveries: [],
+        });
+        await asUser(organizationId, userId, async () => {
+          expect(await inbox.findOwned({ organizationId, userId }, notice.id, now)).toBeNull();
+        });
+      }
+    } finally {
+      await asUser(buyer, userId, () =>
+        w.prisma.client.notificationPreference.deleteMany({
+          where: { organizationId: buyer, userId, id },
+        }),
+      );
+    }
   });
 
   it('delivers an RFQ invitation once to each consenting supplier in its own inbox', async () => {

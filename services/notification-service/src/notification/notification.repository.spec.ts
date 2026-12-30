@@ -17,6 +17,7 @@ import { insuranceRecorded } from '../../test/insurance-recorded';
 import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
+import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { policyWorker } from '../../test/policy-worker';
 import {
@@ -748,6 +749,78 @@ describe('notification dedupe window', () => {
         expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
         expect(create).toHaveBeenCalledTimes(2);
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('dispatches one buyer inbox entry on issuance and replay even with email opt-in', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const buyer = 'ORG_' + ulid();
+      const event = purchaseOrderIssued(buyer, 'ORG_' + ulid());
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
+      );
+      const rows: Prisma.NotificationIntentCreateInput[] = [];
+      const { repository } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          rows.push(row);
+          return row;
+        },
+      );
+      const ingest = async (envelope: EventEnvelope): Promise<string> => {
+        const delivery = { ...procurementDelivery, key: envelope.aggregateId };
+        const decision = decideIntake(envelope, delivery, rules);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a purchase order intent');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      expect(await ingest(event)).toBe('CREATED');
+      expect(await ingest(event)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
+      expect(rows).toHaveLength(1);
+
+      const h = dispatchFixtures().fixture({ module: 'rfq' });
+      Object.assign(h.intent, rows[0]);
+      for (const recipient of h.recipients) recipient.role = 'PROCUREMENT_USER';
+      const optIn = {
+        scope: 'RULE',
+        scopeKey: 'purchase-order.issued',
+        channel: 'IN_APP',
+        enabled: true,
+      };
+      h.preferences.length = 0;
+      h.preferences.push(
+        { ...optIn, userId: 'one' },
+        { ...optIn, userId: 'one', channel: 'EMAIL' },
+        { ...optIn, userId: 'two', enabled: false },
+        { ...optIn, userId: 'three', scope: 'GLOBAL', scopeKey: null },
+      );
+      await h.run();
+      expect(h.findPreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { organizationId: buyer, userId: { in: ['one', 'two', 'three'] } },
+        }),
+      );
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            organizationId: buyer,
+            userId: 'one',
+            ruleKey: 'purchase-order.issued',
+            subjectId: event.aggregateId,
+            title: 'سفارش خرید صادر شد',
+            actionPath: '/procurement/discovery?view=buyer',
+          }),
+        ],
+      });
+      expect(h.writes.deliveryAttempt).toBe(1);
+      expect(h.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+      );
     } finally {
       db.close();
     }
