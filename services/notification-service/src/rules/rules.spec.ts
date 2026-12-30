@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
 import { z } from 'zod';
+import { inventoryOperatorRoles } from '../config/inventory-roles';
 import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { decideIntake, PoisonEventError } from '../intake/intake';
@@ -90,6 +91,7 @@ import {
   SETTLEMENT_COMPLETED_PAYEE_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
+  STOCK_RESERVATION_EXPIRED_RULE,
   subscribedTopics,
   SUPPLIER_QUALIFIED_RULE,
   SUPPLIER_REJECTED_RULE,
@@ -198,6 +200,7 @@ const RULES = [
   REVIEW_SUBMITTED_RULE,
   RFQ_ISSUED_RULE,
   PURCHASE_ORDER_ISSUED_RULE,
+  STOCK_RESERVATION_EXPIRED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -238,6 +241,19 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
+  it('uses the owner operator role policy and rejects invalid or oversight roles', () => {
+    expect(inventoryOperatorRoles({})).toEqual(['ORGANIZATION_ADMIN']);
+    expect(
+      inventoryOperatorRoles({ INVENTORY_OPERATOR_ROLES: ' UNION_ADMIN, UNION_ADMIN ' }),
+    ).toEqual(['UNION_ADMIN']);
+    for (const role of ['', 'UNKNOWN', 'AUDITOR', 'SYSTEM_ADMIN']) {
+      const configured = role ? 'ORGANIZATION_ADMIN,' + role : role;
+      expect(() => inventoryOperatorRoles({ INVENTORY_OPERATOR_ROLES: configured })).toThrow(
+        'Invalid INVENTORY_OPERATOR_ROLES',
+      );
+    }
+  });
+
   it.each([
     ORDER_CANCELLED_SUPPLIER_RULE,
     ORDER_COMPLETED_SUPPLIER_RULE,
@@ -262,6 +278,7 @@ describe('rule catalogue', () => {
     REVIEW_SUBMITTED_RULE,
     RFQ_ISSUED_RULE,
     PURCHASE_ORDER_ISSUED_RULE,
+    STOCK_RESERVATION_EXPIRED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
@@ -295,7 +312,7 @@ describe('rule catalogue', () => {
     expect(allowed([enabled])).toBe(false);
     const unrelated = rule.category === 'ORDERS' ? 'SUPPLIERS' : 'ORDERS';
     expect(allowed([{ ...category, scopeKey: unrelated }])).toBe(false);
-    expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
+    expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(rule.category === 'EXPIRY');
     expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
     expect(allowed([category])).toBe(true);
     expect(allowed([specific])).toBe(true);
@@ -626,6 +643,7 @@ describe('rule catalogue', () => {
       'RFQ_ISSUED',
       'SETTLEMENT_COMPLETED',
       'SETTLEMENT_REFUSED',
+      'STOCK_RELEASED',
       'SUPPLIER_QUALIFIED',
       'SUPPLIER_REINSTATED',
       'SUPPLIER_REJECTED',
@@ -638,6 +656,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    { modules: ['inventory'], events: ['INSPECTION_EXPIRING', 'STOCK_RELEASED'] },
     {
       modules: ['parts'],
       events: [
@@ -770,6 +789,7 @@ describe('rule catalogue', () => {
     if (modules.includes('parts') || modules.includes('procurement'))
       topics.push('rasta.supplier.v1');
     if (modules.includes('rfq')) topics.push('rasta.procurement.v1');
+    if (modules.includes('inventory')) topics.push('rasta.inventory.v1');
     expect(subscribedTopics(rules)).toEqual(topics);
     expect(ruleForKey('maintenance.due')).toBe(MAINTENANCE_DUE_RULE);
   });
@@ -1235,16 +1255,25 @@ describe('the producers still declare the fields the catalogue reads', () => {
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
     const fields = (block[2] as string).replace(
-      /\.\.\.(orderParties|offerTerms),/,
+      /\.\.\.(orderParties|offerTerms|stockItemFacts|reservationFacts),/g,
       (_, name: string) => {
         const shared = source.match(new RegExp('const ' + name + ' = \\{([\\s\\S]*?)\\};'));
         if (!shared) throw new Error(name + ' not found in producer source');
-        return shared[1] as string;
+        return (shared[1] as string).replace(/^/gm, block[1] as string);
       },
     );
     const field = new RegExp(`^${block[1]}  (\\w+)[:,]`, 'gm');
     return [...fields.matchAll(field)].map((match) => match[1] as string);
   }
+
+  it('matches the complete stock release payload including both shared fact sets', () => {
+    const source = producerSource('inventory-service/src/events/events.ts');
+    const payload = declaredObject(STOCK_RESERVATION_EXPIRED_RULE, 'in').shape['payload'];
+    if (!(payload instanceof z.ZodObject)) throw new Error('Missing stock release payload');
+    expect(Object.keys(payload.shape).sort()).toEqual(
+      fieldsOf(source, 'stockReleasedPayload').sort(),
+    );
+  });
 
   it.each([
     ['supplierQualifiedPayload', SUPPLIER_QUALIFIED_RULE],

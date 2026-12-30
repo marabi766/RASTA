@@ -8,6 +8,7 @@ import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
+import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { walletOpened } from '../../test/wallet-opened';
 import {
   disputeResolutions,
@@ -182,6 +183,119 @@ describe('DispatcherConsumer.handle', () => {
       consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
     };
   }
+
+  describe('inventory reservation expiry', () => {
+    const owner = 'ORG_' + ulid();
+    const foreign = 'ORG_' + ulid();
+    const event = stockReleased(owner);
+    const source = createSystemContext({
+      organizationId: owner,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const released = { ...inventoryDelivery, key: event.aggregateId };
+    const privateFields = [
+      event.payload.productId,
+      event.payload.warehouseId,
+      event.payload.movementId,
+      String(event.payload.orderReference),
+    ];
+
+    it('routes a private reservation intent under the owner on the original item stream', async () => {
+      const { consumer, ingest, logger } = setup('inventory');
+      ingest.mockImplementation(async (intent) => {
+        expect(getOrganizationId()).toBe(owner);
+        expect(intent).toMatchObject({
+          organizationId: owner,
+          sourceEventId: event.eventId,
+          sourceTopic: released.topic,
+          sourcePartitionKey: event.aggregateId,
+          sourceStreamSeq: 5n,
+          subjectType: 'StockReservation',
+          subjectId: event.payload.reservationId,
+          ruleKey: 'stock-reservation.expired',
+          contextData: {},
+        });
+        expectNotDisclosed({ ...intent, sourceStreamSeq: undefined }, privateFields);
+        return { kind: 'CREATED' };
+      });
+      const retry = { ...released, topic: released.topic + '.retry' };
+      await expect(
+        runWithContext(source, () => consumer.handle(event, retry)),
+      ).resolves.toBeUndefined();
+      expect(ingest).toHaveBeenCalledTimes(1);
+      expectNotDisclosed(logger.lines, privateFields);
+    });
+
+    it('ignores manual releases and leaves profiles without inventory unsubscribed', async () => {
+      const enabled = setup('inventory');
+      const disabled = setup('parts');
+      const user = 'USR_' + ulid();
+      const manual = {
+        ...event,
+        actor: { type: 'USER' as const, id: user },
+        payload: { ...event.payload, reason: 'RELEASED', releasedBy: user },
+      };
+      await runWithContext(source, async () => {
+        await expect(enabled.consumer.handle(manual, released)).resolves.toBe('SKIPPED');
+        await expect(disabled.consumer.handle(event, released)).resolves.toBe('SKIPPED');
+      });
+      expect(enabled.ingest).not.toHaveBeenCalled();
+      expect(disabled.ingest).not.toHaveBeenCalled();
+    });
+
+    it('rejects foreign tenants, holders and caller contexts before ingest', async () => {
+      const { consumer, ingest, logger } = setup('inventory');
+      for (const change of [{ organizationId: foreign }, { callerService: 'other-service' }]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, released)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      for (const change of [
+        { tenantId: foreign },
+        { payload: { ...event.payload, holderOrganizationId: foreign } },
+        { payload: { ...event.payload, organizationId: foreign, holderOrganizationId: foreign } },
+      ]) {
+        await expect(
+          runWithContext(source, () => consumer.handle({ ...event, ...change }, released)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [...privateFields, foreign]);
+    });
+
+    it('requires an authentic system expiry on the original stock item stream', async () => {
+      const { consumer, ingest, logger } = setup('inventory');
+      const user = 'USR_' + ulid();
+      const wrongItem = 'SKI_' + ulid();
+      const invalid: Partial<EventEnvelope>[] = [
+        { producer: 'other-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'StockReservation' },
+        { aggregateId: wrongItem },
+        { streamKey: wrongItem },
+        { streamSeq: 0 },
+        { actor: { type: 'USER', id: user } },
+        { actor: { type: 'SERVICE', id: 'other-service' } },
+        { payload: { ...event.payload, releasedBy: user } },
+        { payload: { ...event.payload, releasedAt: '2026-11-02T09:00:00.000Z' } },
+        { payload: { ...event.payload, reason: 'UNKNOWN' } },
+        { payload: { ...event.payload, reservationId: event.aggregateId } },
+      ];
+      await runWithContext(source, async () => {
+        for (const change of invalid) {
+          await expect(consumer.handle({ ...event, ...change }, released)).rejects.toBeInstanceOf(
+            PoisonEventError,
+          );
+        }
+        await expect(
+          consumer.handle(event, { ...released, key: wrongItem }),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      });
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [...privateFields, user, wrongItem]);
+    });
+  });
 
   describe('buyer purchase order receipts', () => {
     const buyer = 'ORG-BUYER';
