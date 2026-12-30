@@ -457,6 +457,22 @@ function shipmentOrderEligible(order: Order): boolean {
   );
 }
 
+/** Only a complete scan can identify a single shipment. Its page rechecks the allowed move. */
+function shipmentContinuation(shipments: OrderShipments): { href: string; label: string } | null {
+  const [shipment] = shipments.items;
+  if (!shipments.complete || shipments.items.length !== 1 || !shipment) return null;
+  switch (shipment.status) {
+    case 'CREATED':
+      return { href: `${shipment.href}#shipment-next`, label: 'ادامه برای ثبت ارسال محموله' };
+    case 'DISPATCHED':
+      return { href: `${shipment.href}#shipment-next`, label: 'ادامه برای ثبت تحویل محموله' };
+    case 'DELIVERED':
+      return { href: `${shipment.href}#shipment-tracking`, label: 'بررسی محمولهٔ تحویل‌شده' };
+    default:
+      return null;
+  }
+}
+
 /** Bind navigation to the original confirmation without putting buyer data in a URL. */
 export function shipmentOrderTag(order: Order): string {
   return contextTagFor(
@@ -579,6 +595,8 @@ export function OrderDetailScreen({
     completedAt: recordedTime(order.completedAt),
   };
   const branch = ownValue(BRANCH_EXPLANATIONS, order.status);
+  const canPrepare = !isBuyer && canPrepareShipment && shipmentOrderEligible(order);
+  const continuation = canPrepare && shipments ? shipmentContinuation(shipments) : null;
   // The bounded order scan has no continuation token. Start the same party's
   // inventory list at its first page, without suggesting it is filtered by order.
   const shipmentListHref =
@@ -727,24 +745,10 @@ export function OrderDetailScreen({
             این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. تغییر وضعیت محموله، وضعیت سفارش را
             تغییر نمی‌دهد.
           </p>
-          {!isBuyer && canPrepareShipment && shipmentOrderEligible(order) && (
-            <div className="mt-3">
-              <ButtonLink
-                href={contextHref(
-                  contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.supplierOrganizationId),
-                  '/inventory',
-                  { shipmentOrder: order.id, shipmentContext: shipmentOrderTag(order) },
-                )}
-                referrerPolicy="no-referrer"
-              >
-                انتخاب انبار برای ایجاد محموله
-              </ButtonLink>
-            </div>
-          )}
-          {!isBuyer && shipments.items.length > 0 && (
+          {!isBuyer && !continuation && shipments.items.length > 0 && (
             <p className="mt-2 text-sm">
-              برای ثبت ارسال یا تحویل، صفحهٔ محموله را باز کنید. گزینه‌های هر محموله به وضعیت آن و
-              مجوز شما بستگی دارد.
+              برای ثبت ارسال یا تحویل، محمولهٔ مورد نظر را از فهرست انتخاب کنید. گزینه‌های هر محموله
+              به وضعیت آن و مجوز شما بستگی دارد.
             </p>
           )}
           {!shipments.complete ? (
@@ -778,6 +782,28 @@ export function OrderDetailScreen({
                 </li>
               ))}
             </ul>
+          )}
+          {canPrepare && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {continuation && (
+                <ButtonLink href={continuation.href} referrerPolicy="no-referrer">
+                  {continuation.label}
+                </ButtonLink>
+              )}
+              <ButtonLink
+                href={contextHref(
+                  contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.supplierOrganizationId),
+                  '/inventory',
+                  { shipmentOrder: order.id, shipmentContext: shipmentOrderTag(order) },
+                )}
+                tone={shipments.complete && shipments.items.length === 0 ? 'primary' : 'secondary'}
+                referrerPolicy="no-referrer"
+              >
+                {shipments.items.length > 0
+                  ? 'انتخاب انبار برای ایجاد محمولهٔ دیگر'
+                  : 'انتخاب انبار برای ایجاد محموله'}
+              </ButtonLink>
+            </div>
           )}
           {shipments.items.some(({ status }) =>
             progress.receiptConfirmedAt
