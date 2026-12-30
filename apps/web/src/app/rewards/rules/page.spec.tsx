@@ -14,10 +14,10 @@ import {
   fetchParticipationRules,
   fetchRecognitionRules,
   fetchRewardRules,
-  recognitionFormScope,
+  rewardRuleFormScope,
   type RecognitionReview,
 } from '@/server/rewards-rules';
-import type { WebSession } from '@/server/session';
+import { seal, type WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
 import { mintSubmissionId } from '@/server/submission';
@@ -25,6 +25,7 @@ import {
   previewRecognitionRule,
   submitOrderRuleEdit,
   submitOrderRuleEditReview,
+  submitParticipationPreview,
   submitParticipationReview,
   submitParticipationRule,
   submitRecognitionRule,
@@ -69,6 +70,7 @@ const recognitionUrl = 'http://gateway.test:3000/v1/rewards/recognition-rules';
 const ruleUrls = [versionsUrl, recognitionUrl, rulesUrl];
 const grants = jest.fn<Promise<Response>, []>();
 const versions = jest.fn<Promise<Response>, []>();
+const participationPreview = jest.fn<Promise<Response>, []>();
 const recognition = jest.fn<Promise<Response>, []>();
 const recognitionPreview = jest.fn<Promise<Response>, []>();
 const recognitionWrite = jest.fn<Promise<Response>, []>();
@@ -102,9 +104,12 @@ beforeEach(() => {
     read.mockReset().mockImplementation(async () => Response.json({ items: [] }));
   recognitionWrite.mockReset();
   recognitionPreview.mockReset();
+  participationPreview.mockReset();
   gateway.mockReset().mockImplementation(async (url, init) => {
     if (String(url) === rulesUrl) return grants();
     if (String(url) === versionsUrl) return versions();
+    if (String(url) === versionsUrl + '/preview' && init.method === 'POST')
+      return participationPreview();
     if (String(url) === recognitionUrl + '/preview' && init.method === 'POST')
       return recognitionPreview();
     if (String(url) === recognitionUrl)
@@ -2292,12 +2297,12 @@ describe('platform recognition configuration', () => {
     });
 
     it('retains the editor only for the same login, organization and platform user', () => {
-      const key = recognitionFormScope(admin);
+      const key = rewardRuleFormScope(admin);
       expect(key).not.toContain('USR-A');
-      expect(recognitionFormScope(member(['DRIVER'], system))).toBe(key);
-      expect(recognitionFormScope({ ...admin, csrfToken: 'changed' })).not.toBe(key);
-      expect(recognitionFormScope(anotherPerson)).not.toBe(key);
-      expect(recognitionFormScope(anotherOrganization)).not.toBe(key);
+      expect(rewardRuleFormScope(member(['DRIVER'], system))).toBe(key);
+      expect(rewardRuleFormScope({ ...admin, csrfToken: 'changed' })).not.toBe(key);
+      expect(rewardRuleFormScope(anotherPerson)).not.toBe(key);
+      expect(rewardRuleFormScope(anotherOrganization)).not.toBe(key);
     });
 
     it('refuses missing sessions, changed principals and insufficient authority before any gateway access', async () => {
@@ -2816,6 +2821,361 @@ describe('platform participation rule review and confirmation', () => {
     if (review.kind !== 'READY') throw new Error(review.kind);
     return review.token;
   }
+
+  describe('private participation preview', () => {
+    const idle = { kind: 'IDLE' } as const;
+    const asOf = '2026-10-01T10:00:00.000Z';
+    const definition = {
+      windowDays: 30,
+      contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 5 }, latest.contributions[1]],
+    };
+    const current = {
+      status: 'SCORED',
+      window: { from: '2026-07-03T10:00:00.000Z', to: asOf },
+      score: 40,
+      breakdown: [{ ...usage, facts: 8, counted: 8, contribution: 40 }],
+    };
+    const work = { ...usage, facts: 4, counted: 4, contribution: 20 };
+    const maintenance = { ...latest.contributions[1], facts: 7, counted: 2, contribution: 24 };
+    const proposed = {
+      status: 'SCORED',
+      window: { from: '2026-09-01T10:00:00.000Z', to: asOf },
+      score: 44,
+      breakdown: [work, maintenance],
+    };
+    const absent = { status: 'NO_RULE', score: null, window: null, breakdown: [] };
+    const evidence = {
+      previewOnly: true,
+      spendable: false,
+      organizationId: 'ORG-A',
+      userId: 'USR-A',
+      currentVersion: previous.version,
+      asOf,
+      current,
+      proposed,
+    };
+    const stale = { kind: 'STALE', draft: definition };
+
+    beforeEach(() => {
+      versions.mockImplementation(async () => Response.json({ items: [previous] }));
+      participationPreview.mockImplementation(async () => Response.json(evidence));
+    });
+
+    afterEach(() => {
+      expect(revalidatePath).not.toHaveBeenCalled();
+      for (const [url] of writes()) expect(String(url)).toBe(versionsUrl + '/preview');
+    });
+
+    it('sends the normalized draft privately in active scope without a write key or approval', async () => {
+      const form = await draft();
+      const result = await submitParticipationPreview(idle, form);
+      expect(result).toStrictEqual({ kind: 'PREVIEW', asOf, currentVersion: 2, current, proposed });
+      expect(writes()).toHaveLength(1);
+      const [, init] = writes()[0]!;
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.has('idempotency-key')).toBe(false);
+      expect(headers.has('idempotency-replay-deadline')).toBe(false);
+      expect(init.cache).toBe('no-store');
+      expect(JSON.parse(String(init.body))).toStrictEqual({
+        expectedCurrentVersion: 2,
+        ...definition,
+      });
+      expect(await submitParticipationRule(approval(), JSON.stringify(result))).toEqual({
+        kind: 'REFUSED',
+      });
+      expect(await submitParticipationReview(form, null)).toMatchObject({
+        kind: 'READY',
+        expectedCurrentVersion: 2,
+        ...definition,
+      });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each([
+      ['۹۰', current.window.from, 8, true],
+      ['۹۰', current.window.from, 9, false],
+      ['۱۲۰', '2026-06-03T10:00:00.000Z', 9, true],
+      ['۱۲۰', '2026-06-03T10:00:00.000Z', 7, false],
+    ] as const)(
+      'checks a %s-day window from %s with %i shared facts despite a new cap',
+      async (days, from, facts, valid) => {
+        const form = await draft();
+        form.set('windowDays', days);
+        form.set('usage', 'CAPPED');
+        form.set('usageCap', '۴');
+        const capped = {
+          ...proposed,
+          window: { from, to: asOf },
+          breakdown: [{ ...work, facts, maxPerWindow: 4 }, maintenance],
+        };
+        participationPreview.mockResolvedValueOnce(
+          Response.json({ ...evidence, proposed: capped }),
+        );
+        expect(await submitParticipationPreview(idle, form)).toStrictEqual(
+          valid
+            ? { kind: 'PREVIEW', asOf, currentVersion: 2, current, proposed: capped }
+            : { kind: 'UNAVAILABLE' },
+        );
+      },
+    );
+
+    it('keeps a missing first rule distinct from zero counted events', async () => {
+      versions.mockImplementation(async () => Response.json({ items: [] }));
+      const form = await draft();
+      form.set('maintenance', 'EXCLUDED');
+      form.delete('maintenanceWeight');
+      form.delete('maintenanceCap');
+      const zero = {
+        ...proposed,
+        score: 0,
+        breakdown: [{ ...usage, facts: 0, counted: 0, contribution: 0 }],
+      };
+      participationPreview.mockResolvedValueOnce(
+        Response.json({
+          ...evidence,
+          currentVersion: 0,
+          current: absent,
+          proposed: zero,
+        }),
+      );
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual({
+        kind: 'PREVIEW',
+        asOf,
+        currentVersion: 0,
+        current: absent,
+        proposed: zero,
+      });
+      expect(JSON.parse(String(writes()[0]![1].body))).toStrictEqual({
+        expectedCurrentVersion: 0,
+        windowDays: 30,
+        contributions: [definition.contributions[0]],
+      });
+    });
+
+    it('refuses other actors, tenants, auditors and insufficient roles before any read', async () => {
+      const form = await draft();
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual({
+        kind: 'REFUSED',
+        reason: 'NO_SESSION',
+      });
+      for (const session of [
+        member(),
+        member(['SYSTEM_ADMIN']),
+        member(['AUDITOR'], system),
+        member(['DRIVER'], { ...system, rasta_uid: 'USR-B' }),
+        {
+          ...admin,
+          organizationId: 'ORG-B',
+          accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+            ...system,
+            sub: 'subject',
+            rasta_uid: 'USR-A',
+          }),
+        },
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'REFUSED' });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('rejects altered credentials, duplicates, invalid terms and fields outside the draft', async () => {
+      const form = await draft();
+      for (const name of ['csrf', 'replay', 'submission', 'expectedCurrentVersion']) {
+        const original = String(form.get(name));
+        form.set(name, '7');
+        expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'REFUSED' });
+        form.set(name, original);
+      }
+      for (const [name, value] of [
+        ['userId', 'USR-B'],
+        ['organizationId', 'ORG-B'],
+        ['token', 'token'],
+        ['approval', '1'],
+        ['windowDays', '367'],
+        ['usageWeight', '۰'],
+        ['maintenanceCap', '-1'],
+        ['usageCap', '1'],
+      ] as const) {
+        const original = form.get(name);
+        form.set(name, value);
+        expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'INVALID' });
+        if (original === null) form.delete(name);
+        else form.set(name, original);
+      }
+      form.append('windowDays', '30');
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'INVALID' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('rechecks capability and version, preserving only the local draft on a conflict', async () => {
+      const form = await draft();
+      grants.mockResolvedValueOnce(Response.json({ items: [], grantsAvailable: false }));
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'UNAVAILABLE' });
+      versions.mockResolvedValueOnce(new Response(null, { status: 403 }));
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual({ kind: 'REFUSED' });
+      versions.mockResolvedValueOnce(Response.json({ items: [latest] }));
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual(stale);
+      expect(writes()).toHaveLength(0);
+      participationPreview.mockResolvedValueOnce(
+        Response.json({ code: 'OPTIMISTIC_LOCK_FAILED', message: 'private' }, { status: 409 }),
+      );
+      expect(await submitParticipationPreview(idle, form)).toStrictEqual(stale);
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each([
+      ['different actor', { userId: 'USR-B' }],
+      ['another tenant', { organizationId: 'ORG-B' }],
+      ['incorrect version', { currentVersion: 3 }],
+      ['spendable value', { spendable: true }],
+      ['non-preview result', { previewOnly: false }],
+      ['extra identifiers', { grantId: 'private' }],
+      ['missing current rule', { current: absent }],
+      ['unexpected current terms', { current: proposed }],
+      ['incorrect current total', { current: { ...current, score: 41 } }],
+      ['incorrect proposed total', { proposed: { ...proposed, score: 45 } }],
+      ['different end instant', { asOf: proposed.window.from }],
+      ['wrong window', { proposed: { ...proposed, window: current.window } }],
+      [
+        'wrong weight',
+        {
+          proposed: {
+            ...proposed,
+            score: 48,
+            breakdown: [{ ...work, weight: 6, contribution: 24 }, maintenance],
+          },
+        },
+      ],
+      [
+        'wrong cap',
+        { proposed: { ...proposed, breakdown: [work, { ...maintenance, maxPerWindow: 3 }] } },
+      ],
+      [
+        'uncapped calculation',
+        {
+          proposed: {
+            ...proposed,
+            score: 104,
+            breakdown: [work, { ...maintenance, counted: 7, contribution: 84 }],
+          },
+        },
+      ],
+      ['duplicate event', { proposed: { ...proposed, score: 40, breakdown: [work, work] } }],
+      [
+        'private fact',
+        {
+          proposed: {
+            ...proposed,
+            breakdown: [work, { ...maintenance, sourceReference: 'private' }],
+          },
+        },
+      ],
+      [
+        'more events in the shorter window',
+        {
+          proposed: {
+            ...proposed,
+            score: 69,
+            breakdown: [{ ...work, facts: 9, counted: 9, contribution: 45 }, maintenance],
+          },
+        },
+      ],
+    ] as const)('discards the complete result on %s', async (_case, patch) => {
+      participationPreview.mockResolvedValueOnce(Response.json({ ...evidence, ...patch }));
+      expect(await submitParticipationPreview(idle, await draft())).toStrictEqual({
+        kind: 'UNAVAILABLE',
+      });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each([
+      [401, 'UNAUTHENTICATED', 'REFUSED'],
+      [403, 'FORBIDDEN', 'REFUSED'],
+      [503, 'UPSTREAM_UNAVAILABLE', 'UNAVAILABLE'],
+    ] as const)('returns no evidence or confirmation on HTTP %i', async (status, code, kind) => {
+      participationPreview.mockResolvedValueOnce(
+        Response.json({ ...evidence, code, message: 'private' }, { status }),
+      );
+      expect(await submitParticipationPreview(idle, await draft())).toStrictEqual({ kind });
+    });
+
+    it('never classifies a missed response as an unresolved write', async () => {
+      participationPreview.mockRejectedValueOnce(new Error('private'));
+      expect(await submitParticipationPreview(idle, await draft())).toStrictEqual({
+        kind: 'UNAVAILABLE',
+      });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it('rejects an expired stamp before a read or after a delayed answer', async () => {
+      const form = await draft();
+      const start = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+      try {
+        participationPreview.mockImplementationOnce(async () => {
+          clock.mockReturnValue(start + 60 * 60 * 1000);
+          return Response.json(evidence);
+        });
+        expect(await submitParticipationPreview(idle, form)).toEqual({ kind: 'EXPIRED' });
+        expect(writes()).toHaveLength(1);
+        gateway.mockClear();
+        expect(await submitParticipationPreview(idle, form)).toEqual({ kind: 'EXPIRED' });
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it('only accepts a legacy stamp for the same actor’s previously sealed keyed attempt', async () => {
+    const form = await draft();
+    const submission = String(form.get('submission'));
+    form.set(
+      'replay',
+      replayStamps('participation-rule-create/v1').mint(admin, submission, 'ORG-A', Date.now(), {
+        WEB_CONSTRUCTION_IDEMPOTENCY_TTL_HOURS: 1,
+        WEB_CONSTRUCTION_REPLAY_MARGIN_SECONDS: 60,
+      }),
+    );
+    const fields = Object.fromEntries(form);
+    delete fields.csrf;
+    const secret = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+      .update(
+        JSON.stringify([
+          'rasta-web/participation-review/v1',
+          admin.subject,
+          admin.csrfToken,
+          'ORG-A',
+          'USR-A',
+        ]),
+      )
+      .digest('base64url');
+    const token = seal(fields, secret);
+    expect(await submitParticipationPreview({ kind: 'IDLE' }, form)).toStrictEqual({
+      kind: 'REFUSED',
+    });
+    expect(await submitParticipationReview(form, null)).toStrictEqual({ kind: 'REFUSED' });
+    jest
+      .mocked(currentSession)
+      .mockResolvedValueOnce(member(['DRIVER'], { ...system, rasta_uid: 'USR-B' }));
+    expect(await submitParticipationRule(approval(), token)).toStrictEqual({ kind: 'REFUSED' });
+    expect(gateway).not.toHaveBeenCalled();
+    expect(await submitParticipationReview(approval(), token)).toMatchObject({
+      kind: 'READY',
+      token,
+    });
+    versions.mockResolvedValueOnce(Response.json(receipt, { status: 201 }));
+    expect(await submitParticipationRule(approval(), token)).toStrictEqual({
+      kind: 'CREATED',
+      version: 1,
+    });
+    expect(writes()).toHaveLength(1);
+    expect(new Headers(writes()[0]![1].headers).get('idempotency-key')).toBe(submission);
+  });
 
   it('replays a timeout from version zero with identical terms, key and deadline, confirming one version', async () => {
     const form = await draft();

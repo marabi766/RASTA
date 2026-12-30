@@ -13,10 +13,16 @@ import {
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { ParticipationReview } from '@/server/rewards-rules';
+import type { ParticipationPreview, ParticipationReview } from '@/server/rewards-rules';
 import { Button, controlClassName } from '@/ui';
-import { submitParticipationReview, submitParticipationRule } from './actions';
+import {
+  submitParticipationPreview,
+  submitParticipationReview,
+  submitParticipationRule,
+} from './actions';
+import { instant } from './ruleInstant';
 
+type PersonalPreview = Extract<ParticipationPreview, { kind: 'PREVIEW' }>;
 type Review = Extract<ParticipationReview, { kind: 'READY' }>;
 type Submission = { id: string; replay: string; expectedCurrentVersion: number };
 type Contribution = {
@@ -125,6 +131,68 @@ function Summary({ terms }: { terms: Terms }): ReactElement {
         </li>
       ))}
     </ul>
+  );
+}
+
+const millisecondsPerDay = 24 * 60 * 60 * 1000;
+
+function Score({ result }: { result: PersonalPreview['current'] }): ReactElement {
+  if (result.status === 'NO_RULE') return <p>هنوز قاعده‌ای برای مشارکت ثبت نشده است.</p>;
+  const days = (Date.parse(result.window.to) - Date.parse(result.window.from)) / millisecondsPerDay;
+  return (
+    <>
+      <p className="font-bold">شاخص مشارکت من {digits(result.score)}</p>
+      <p className="text-sm">
+        بازهٔ {digits(days)} روزه، رویدادهای پس از {instant(result.window.from, true)}
+      </p>
+      <ul className="space-y-2 text-sm">
+        {events.map(({ key, name, trigger }) => {
+          const row = result.breakdown.find((item) => item.triggerEvent === trigger);
+          return (
+            <li key={key}>
+              <p>
+                {name} — {describe(row)}
+              </p>
+              {row && (
+                <p>
+                  از {digits(row.facts)} رویداد، {digits(row.counted)} مورد محاسبه شد. سهم در شاخص{' '}
+                  {digits(row.contribution)}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+function Preview({ result }: { result: PersonalPreview }): ReactElement {
+  return (
+    <section
+      aria-labelledby="participation-preview"
+      className="space-y-3 rounded-lg border border-border p-4"
+    >
+      <h4 id="participation-preview" className="font-bold">
+        پیش‌نمایش شاخص مشارکت من
+      </h4>
+      <p className="text-sm text-content-muted">
+        پایان بازهٔ محاسبه {instant(result.asOf, true)} به وقت تهران است. رویدادهای لحظهٔ پایان هم
+        شمرده می‌شوند. شاخص مشارکت قابل خرج کردن نیست.
+      </p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="min-w-0 space-y-2 break-words">
+          <h5 className="font-bold">
+            {result.currentVersion ? `نسخهٔ جاری ${digits(result.currentVersion)}` : 'وضعیت جاری'}
+          </h5>
+          <Score result={result.current} />
+        </div>
+        <div className="min-w-0 space-y-2 break-words">
+          <h5 className="font-bold">نسخهٔ پیشنهادی</h5>
+          <Score result={result.proposed} />
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -278,6 +346,8 @@ function Editor({ binding, csrf, submission, current }: Props): ReactElement | n
   const [state, setState] = useState<State>({ kind: 'RESTORING' });
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
+  const [preview, setPreview] = useState<PersonalPreview | 'LOADING' | null>(null);
+  const previewRequest = useRef<symbol | null>(null);
   const storageKey = 'rewards.participation.v1.' + binding;
   const available = submission !== null;
 
@@ -340,9 +410,78 @@ function Editor({ binding, csrf, submission, current }: Props): ReactElement | n
     };
   }, [available, csrf, storageKey, state]);
 
+  function discardPreview(): void {
+    // An editable draft can change before its private read completes.
+    previewRequest.current = null;
+    setPreview(null);
+  }
+
+  useEffect(() => {
+    setPreview(null);
+    return () => {
+      previewRequest.current = null;
+    };
+  }, [
+    csrf,
+    submission?.id,
+    submission?.replay,
+    submission?.expectedCurrentVersion,
+    current?.version,
+  ]);
+
+  async function previewDraft(form: HTMLFormElement | null): Promise<void> {
+    if (
+      !base ||
+      !submission ||
+      sending.current ||
+      state.kind !== 'EDIT' ||
+      preview === 'LOADING' ||
+      !form?.reportValidity()
+    )
+      return;
+    const request = Symbol();
+    previewRequest.current = request;
+    setPreview('LOADING');
+    setState({ kind: 'EDIT' });
+    let result: Awaited<ReturnType<typeof submitParticipationPreview>>;
+    try {
+      result = await submitParticipationPreview({ kind: 'IDLE' }, new FormData(form));
+    } catch {
+      result = { kind: 'UNAVAILABLE' };
+    }
+    if (request !== previewRequest.current) return;
+    if (
+      result.kind === 'PREVIEW' &&
+      result.currentVersion === base.expectedCurrentVersion &&
+      result.currentVersion === submission.expectedCurrentVersion
+    ) {
+      setPreview(result);
+      return;
+    }
+    setPreview(null);
+    if (result.kind === 'STALE') {
+      setState(result);
+      refreshRules();
+    } else if ('reason' in result) {
+      setState({
+        kind: result.reason === 'SESSION_UNAVAILABLE' ? 'EDIT' : 'CLOSED',
+        error: SESSION_REFUSAL_MESSAGES[result.reason],
+      });
+    } else if (result.kind === 'REFUSED' || result.kind === 'EXPIRED') {
+      setState({ kind: 'CLOSED', error: errors[result.kind] });
+    } else {
+      setState({
+        kind: 'EDIT',
+        error:
+          result.kind === 'INVALID' ? errors.INVALID : 'پیش‌نمایش در دسترس نیست. دوباره تلاش کنید.',
+      });
+    }
+  }
+
   async function reviewDraft(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!available || sending.current || state.kind !== 'EDIT') return;
+    if (!available || sending.current || state.kind !== 'EDIT' || preview === 'LOADING') return;
+    discardPreview();
     sending.current = true;
     setBusy(true);
     try {
@@ -490,6 +629,8 @@ function Editor({ binding, csrf, submission, current }: Props): ReactElement | n
           </p>
           <form
             method="post"
+            onChange={discardPreview}
+            onReset={discardPreview}
             onSubmit={reviewDraft}
             hidden={!!review}
             aria-label="قواعد جدید مشارکت"
@@ -515,8 +656,33 @@ function Editor({ binding, csrf, submission, current }: Props): ReactElement | n
               {events.map((event) => (
                 <EventFields key={event.key} event={event} initial={initial} />
               ))}
-              {state.kind === 'EDIT' && state.error && <p role="alert">{state.error}</p>}
-              <Button type="submit">بازبینی قاعدهٔ مشارکت</Button>
+              {state.kind === 'EDIT' && (
+                <>
+                  <p className="text-sm text-content-muted">
+                    پیش‌نمایش فقط رویدادهای تأییدشدهٔ شما در سازمان جاری را بررسی می‌کند. هیچ قاعده
+                    یا امتیازی ثبت نمی‌شود.
+                  </p>
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    disabled={preview === 'LOADING'}
+                    onClick={(event) => void previewDraft(event.currentTarget.form)}
+                  >
+                    پیش‌نمایش مشارکت من
+                  </Button>
+                  <div aria-live="polite">
+                    {preview === 'LOADING' ? (
+                      <p role="status">در حال محاسبهٔ شاخص مشارکت شما…</p>
+                    ) : preview && preview.currentVersion === submission?.expectedCurrentVersion ? (
+                      <Preview result={preview} />
+                    ) : null}
+                  </div>
+                  {state.error && <p role="alert">{state.error}</p>}
+                </>
+              )}
+              <Button type="submit" disabled={preview === 'LOADING'}>
+                بازبینی قاعدهٔ مشارکت
+              </Button>
             </fieldset>
           </form>
           {review && (

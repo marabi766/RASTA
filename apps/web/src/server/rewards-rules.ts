@@ -14,7 +14,12 @@ import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
 import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
-import { participationRulesSchema, rewardsEnabled } from './rewards';
+import {
+  matchesParticipationScore,
+  participationPreviewScore,
+  participationRulesSchema,
+  rewardsEnabled,
+} from './rewards';
 import { open, seal, type WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
@@ -519,7 +524,7 @@ const participationStamps = replayStamps('participation-rule-create/v1');
 
 // Remount the editor and reject old preview requests if the login maps to a different
 // platform user. Neither the React key nor the readable replay stamp exposes that ID.
-export function recognitionFormScope(session: WebSession): string {
+export function rewardRuleFormScope(session: WebSession): string {
   return recognitionTag(
     'form',
     submissionBinding(session).session,
@@ -553,7 +558,7 @@ function versionSubmission(
   return {
     ...versionStamps.mintSubmission(
       session,
-      versionStamps === recognitionStamps ? recognitionFormScope(session) : creator.organizationId,
+      rewardRuleFormScope(session),
       Date.now(),
       rewardReplayEnv(),
       version,
@@ -631,7 +636,7 @@ function checkVersion(
   session: WebSession,
   form: FormData,
   versionStamps: typeof recognitionStamps,
-  hasRecognitionReview = false,
+  hasSealedReview = false,
 ) {
   const creator = ruleCreator(session);
   if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
@@ -650,9 +655,8 @@ function checkVersion(
     );
   // An outstanding pre-preview retry still has to prove its actor-bound review before any read.
   const terms =
-    readTerms(
-      versionStamps === recognitionStamps ? recognitionFormScope(session) : creator.organizationId,
-    ) ?? (hasRecognitionReview ? readTerms(creator.organizationId) : null);
+    readTerms(rewardRuleFormScope(session)) ??
+    (hasSealedReview ? readTerms(creator.organizationId) : null);
   if (!terms) return 'REFUSED' as const;
   if (now >= terms.deadline) return 'EXPIRED' as const;
   const expectedCurrentVersion = terms.version ?? 0;
@@ -1180,6 +1184,130 @@ export type ParticipationReview =
     }
   | { kind: 'INVALID' | 'REFUSED' | 'EXPIRED' };
 
+function participationFields(request: FormData) {
+  const fields = Object.fromEntries(request);
+  if (Object.keys(fields).length !== [...request.keys()].length) return 'INVALID' as const;
+  const parsed = participationInput.safeParse(fields);
+  if (!parsed.success) return 'INVALID' as const;
+  const data = parsed.data;
+  const contributions: Contribution[] = [];
+  for (const key of ['usage', 'maintenance'] as const) {
+    const mode = data[key];
+    const value = data[`${key}Weight`];
+    const limit = data[`${key}Cap`];
+    if (
+      (mode === 'CAPPED') !== (limit !== undefined) ||
+      (mode === 'EXCLUDED') !== (value === undefined)
+    )
+      return 'INVALID' as const;
+    if (value !== undefined)
+      contributions.push({
+        triggerEvent: participationEvents[key],
+        weight: value,
+        ...(limit !== undefined && { maxPerWindow: limit }),
+      });
+  }
+  if (!contributions.length) return 'INVALID' as const;
+  return { fields, definition: { windowDays: data.windowDays, contributions } };
+}
+
+const noParticipationRule = z.strictObject({
+  status: z.literal('NO_RULE'),
+  score: z.null(),
+  window: z.null(),
+  breakdown: z.tuple([]),
+});
+type PreviewScore = z.infer<typeof participationPreviewScore>;
+export type ParticipationPreview =
+  | { kind: 'INVALID' | 'REFUSED' | 'EXPIRED' | 'UNAVAILABLE' }
+  | { kind: 'STALE'; draft: { windowDays: number; contributions: Contribution[] } }
+  | {
+      kind: 'PREVIEW';
+      asOf: string;
+      currentVersion: number;
+      current: PreviewScore | z.infer<typeof noParticipationRule>;
+      proposed: PreviewScore;
+    };
+
+// Both windows end at the same instant. Caps and weights cannot change the measured facts.
+function consistentWindows(current: PreviewScore, proposed: PreviewScore): boolean {
+  const start = Date.parse(current.window.from);
+  const nextStart = Date.parse(proposed.window.from);
+  return current.breakdown.every(({ triggerEvent, facts }) => {
+    const next = proposed.breakdown.find((row) => row.triggerEvent === triggerEvent);
+    if (!next) return true;
+    if (start === nextStart) return facts === next.facts;
+    return start < nextStart ? facts >= next.facts : facts <= next.facts;
+  });
+}
+
+export async function previewParticipationRule(
+  session: WebSession,
+  form: FormData,
+): Promise<ParticipationPreview> {
+  const checked = checkVersion(session, form, participationStamps);
+  if (typeof checked === 'string') return { kind: checked };
+  const { creator, terms, expectedCurrentVersion } = checked;
+  const draft = participationFields(form);
+  if (typeof draft === 'string') return { kind: draft };
+  const { definition } = draft;
+
+  const rules = await fetchRewardRules(session);
+  if (rules.kind === 'FORBIDDEN' || (rules.kind === 'UNAVAILABLE' && rules.status === 401))
+    return { kind: 'REFUSED' };
+  if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return { kind: 'UNAVAILABLE' };
+  const history = await fetchParticipationRules(session);
+  if (history.kind === 'FORBIDDEN' || (history.kind === 'UNAVAILABLE' && history.status === 401))
+    return { kind: 'REFUSED' };
+  if (history.kind !== 'OK') return { kind: 'UNAVAILABLE' };
+  const current = history.data.items[0];
+  if ((current?.version ?? 0) !== expectedCurrentVersion)
+    return { kind: 'STALE', draft: definition };
+  if (Date.now() >= terms.deadline) return { kind: 'EXPIRED' };
+
+  // This private read shares the creation DTO but never uses the creation key or seals a review.
+  const reply = await writeThroughGateway(session, {
+    path: participationPath + '/preview',
+    method: 'POST',
+    idempotency: 'NONE',
+    body: { expectedCurrentVersion, ...definition },
+    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleVersion } },
+    schema: z
+      .strictObject({
+        previewOnly: z.literal(true),
+        spendable: z.literal(false),
+        organizationId: z.literal(creator.organizationId),
+        userId: z.literal(creator.actor),
+        asOf: utcInstant,
+        currentVersion: z.literal(expectedCurrentVersion),
+        current: z.union([noParticipationRule, participationPreviewScore]),
+        proposed: participationPreviewScore,
+      })
+      .refine((data) => {
+        if (!matchesParticipationScore(data.proposed, data.asOf, definition)) return false;
+        if (!current) return data.current.status === 'NO_RULE';
+        return (
+          data.current.status === 'SCORED' &&
+          matchesParticipationScore(data.current, data.asOf, current) &&
+          consistentWindows(data.current, data.proposed)
+        );
+      }),
+  });
+  if (reply.kind === 'INVALID' && reply.message === staleVersion)
+    return { kind: 'STALE', draft: definition };
+  if (reply.kind === 'FORBIDDEN' || (reply.kind === 'UNAVAILABLE' && reply.status === 401))
+    return { kind: 'REFUSED' };
+  if (reply.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+  if (Date.now() >= terms.deadline) return { kind: 'EXPIRED' };
+  return {
+    kind: 'PREVIEW',
+    asOf: reply.data.asOf,
+    currentVersion: reply.data.currentVersion,
+    current: reply.data.current,
+    proposed: reply.data.proposed,
+  };
+}
+
 function checkedParticipation(session: WebSession, form: FormData, token: string | null) {
   const creator = ruleCreator(session);
   if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
@@ -1212,31 +1340,11 @@ function checkedParticipation(session: WebSession, form: FormData, token: string
     for (const [name, value] of Object.entries(saved)) request.set(name, value);
     request.set(CSRF_FIELD, session.csrfToken);
   }
-  const checked = checkVersion(session, request, participationStamps);
+  const checked = checkVersion(session, request, participationStamps, token !== null);
   if (typeof checked === 'string') return checked;
-  const fields = Object.fromEntries(request);
-  if (Object.keys(fields).length !== [...request.keys()].length) return 'INVALID' as const;
-  const parsed = participationInput.safeParse(fields);
-  if (!parsed.success) return 'INVALID' as const;
-  const data = parsed.data;
-  const contributions: Contribution[] = [];
-  for (const key of ['usage', 'maintenance'] as const) {
-    const mode = data[key];
-    const value = data[`${key}Weight`];
-    const limit = data[`${key}Cap`];
-    if (
-      (mode === 'CAPPED') !== (limit !== undefined) ||
-      (mode === 'EXCLUDED') !== (value === undefined)
-    )
-      return 'INVALID' as const;
-    if (value !== undefined)
-      contributions.push({
-        triggerEvent: participationEvents[key],
-        weight: value,
-        ...(limit !== undefined && { maxPerWindow: limit }),
-      });
-  }
-  if (!contributions.length) return 'INVALID' as const;
+  const draft = participationFields(request);
+  if (typeof draft === 'string') return draft;
+  const { fields, definition } = draft;
   delete fields[CSRF_FIELD];
   const sealed = token ?? seal(fields, secret);
   if (sealed.length > maxRecoveryLength) return 'INVALID' as const;
@@ -1245,8 +1353,7 @@ function checkedParticipation(session: WebSession, form: FormData, token: string
     token: sealed,
     body: {
       expectedCurrentVersion: checked.expectedCurrentVersion,
-      windowDays: data.windowDays,
-      contributions,
+      ...definition,
     },
   };
 }

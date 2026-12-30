@@ -7,6 +7,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   createInactiveOrderRule,
   createParticipationRule,
+  previewParticipationRule as readParticipationPreview,
   previewRecognitionRule as readRecognitionPreview,
   reviewOrCreateRecognitionRule,
   type OrderRuleEditOutcome,
@@ -14,6 +15,7 @@ import {
   reviewOrderRuleEdit,
   saveOrderRuleEdit,
   type ParticipationOutcome,
+  type ParticipationPreview,
   type ParticipationReview,
   reviewParticipationRule,
   type RecognitionOutcome,
@@ -119,6 +121,25 @@ export async function submitRecognitionRule(
   const outcome = await reviewOrCreateRecognitionRule(session, form, token);
   if (outcome === 'CREATED') revalidatePath('/rewards/rules');
   return outcome;
+}
+
+type ParticipationPreviewState =
+  { kind: 'IDLE' } | ParticipationPreview | SessionDenied | UnconfirmedWriteState;
+
+export async function submitParticipationPreview(
+  previous: ParticipationPreviewState,
+  form: FormData,
+): Promise<ParticipationPreviewState> {
+  return keepUnconfirmed<ParticipationPreviewState>(
+    previous,
+    form instanceof FormData ? form : new FormData(),
+    async () => {
+      if (isUnresolvedState(previous)) return { kind: 'UNAVAILABLE' };
+      const session = await currentSession();
+      if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+      return readParticipationPreview(session, form);
+    },
+  );
 }
 
 export async function submitParticipationReview(

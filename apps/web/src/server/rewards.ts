@@ -5378,6 +5378,46 @@ function validRecentFacts(
   return true;
 }
 
+// A preview carries aggregates only. Reject any additional fields, including fact references.
+export const participationPreviewScore = z.strictObject({
+  status: z.literal('SCORED'),
+  score: count,
+  window: z.strictObject({ from: utcInstant, to: utcInstant }),
+  breakdown: z.array(line.strict()).min(1).max(participationTrigger.options.length),
+});
+
+export function matchesParticipationScore(
+  { window, score, breakdown }: z.infer<typeof participationPreviewScore>,
+  asOf: string,
+  rule: {
+    windowDays: number;
+    contributions: (Omit<z.infer<typeof term>, 'maxPerWindow'> & {
+      maxPerWindow?: number | null;
+    })[];
+  },
+): boolean {
+  const start = Date.parse(window.from);
+  const end = Date.parse(window.to);
+  if (end !== Date.parse(asOf) || end - start !== rule.windowDays * dayMs) return false;
+  const terms = new Map(rule.contributions.map((item) => [item.triggerEvent, item]));
+  if (terms.size !== rule.contributions.length || terms.size !== breakdown.length) return false;
+  let total = 0;
+  for (const row of breakdown) {
+    const expected = terms.get(row.triggerEvent);
+    if (
+      !expected ||
+      expected.weight !== row.weight ||
+      (expected.maxPerWindow ?? null) !== row.maxPerWindow
+    )
+      return false;
+    terms.delete(row.triggerEvent);
+    const counted = Math.min(row.facts, row.maxPerWindow ?? row.facts);
+    if (row.counted !== counted || row.contribution !== counted * row.weight) return false;
+    total += row.contribution;
+  }
+  return total === score;
+}
+
 const scored = z
   .object({
     status: z.literal('SCORED'),
@@ -5391,24 +5431,16 @@ const scored = z
     breakdown: z.array(line).min(1).max(participationTrigger.options.length),
     recentFacts: z.array(recentFact).max(RECENT_PARTICIPATION_LIMIT),
   })
-  .refine(({ rule, window, asOf, score, breakdown, recentFacts }) => {
-    const start = Date.parse(window.from);
-    const end = Date.parse(window.to);
-    if (end !== Date.parse(asOf) || end - start !== rule.windowDays * dayMs) return false;
-    const terms = new Map(rule.contributions.map((item) => [item.triggerEvent, item]));
-    if (terms.size !== rule.contributions.length || terms.size !== breakdown.length) return false;
-    let total = 0;
-    for (const row of breakdown) {
-      const expected = terms.get(row.triggerEvent);
-      if (!expected || expected.weight !== row.weight || expected.maxPerWindow !== row.maxPerWindow)
-        return false;
-      terms.delete(row.triggerEvent);
-      const counted = Math.min(row.facts, row.maxPerWindow ?? row.facts);
-      if (row.counted !== counted || row.contribution !== counted * row.weight) return false;
-      total += row.contribution;
-    }
-    return total === score && validRecentFacts(recentFacts, breakdown, start, end);
-  });
+  .refine(
+    (data) =>
+      matchesParticipationScore(data, data.asOf, data.rule) &&
+      validRecentFacts(
+        data.recentFacts,
+        data.breakdown,
+        Date.parse(data.window.from),
+        Date.parse(data.window.to),
+      ),
+  );
 const expandedScored = scored.safeExtend({
   recentFacts: z.array(recentFact).max(EXPANDED_PARTICIPATION_LIMIT),
 });
