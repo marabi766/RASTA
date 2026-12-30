@@ -16,6 +16,9 @@ import activation from '../../../../../packages/config/province-activation.fixtu
 import { MAX_LIST_BYTES } from './province-backup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
+import { ReviewedPlanDownload } from './ReviewedPlanDownload';
+
+jest.mock('./ReviewedPlanDownload');
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
 afterEach(() => {
@@ -43,8 +46,9 @@ function boot(modules: ProvinceModule[]) {
 function toggle(name: string) {
   fireEvent.click(screen.getByRole('checkbox', { name }));
 }
-const getPlan = () => screen.queryByRole('link', { name: 'دریافت فایل طرح' });
-const download = () => decodeURIComponent(getPlan()?.getAttribute('href')?.split(',')[1] ?? '');
+const getPlan = () => screen.queryByRole('button', { name: 'دریافت فایل طرح' });
+const download = () =>
+  getPlan() ? (jest.mocked(ReviewedPlanDownload).mock.lastCall?.[0].contents ?? '') : '';
 const webRoot = resolve(__dirname, '../../..');
 const repositoryRoot = resolve(webRoot, '../..');
 const changePlan = 'scripts/province-change-plan.mjs';
@@ -188,9 +192,8 @@ it('completes dependencies explicitly, previews actual service deltas and export
   expect(preview.getByText('سرویس‌های موردنیاز جدید').parentElement).toHaveTextContent(
     'تأمین‌کنندگان',
   );
-  const href = getPlan()?.getAttribute('href') ?? '';
-  expect(href).toMatch(/^data:application\/json;charset=utf-8,/);
-  const file = decodeURIComponent(href.split(',')[1] ?? '');
+  expect(getPlan()).not.toHaveAttribute('href');
+  const file = download();
   expect(JSON.parse(file)).toEqual({
     format: 'province-change-v1',
     source: createHash('sha256')
@@ -214,8 +217,8 @@ it('binds the unchanged planner download to its source before exporting a depend
   fireEvent.click(screen.getByRole('button', { name: 'افزودن پیش‌نیازها' }));
   expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
-  expect(getPlan()).toHaveAttribute('download', 'rasta-province-change.json');
-  // Decode the data URL once. Never parse, normalize or re-serialize the proposal.
+  expect(getPlan()).not.toHaveAttribute('href');
+  // Pass the exact proposed bytes through without parsing or re-serializing.
   const input = Buffer.from(download(), 'utf8');
   const env = { RASTA_PROVINCE_PROFILE: JSON.stringify(active) };
   const retained = [
@@ -3094,7 +3097,7 @@ it.each([
     try {
       await expectLocalOnly(async () => {
         toggle('بیمه');
-        expect(getPlan()).toHaveAttribute('download', 'rasta-province-change.json');
+        expect(getPlan()).not.toHaveAttribute('href');
         const input = Buffer.from(download(), 'utf8');
         const source = { ...env, ...syntheticBackup(root, current.services, env) };
         const forward = { ...source, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };

@@ -24,6 +24,7 @@ import {
 import { toPersianDigits } from '@/lib/format';
 import { provinceApiAvailable } from '@/lib/province-api';
 import { Alert, Button, Section } from '@/ui';
+import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 import { DestinationBackup } from './ProvinceBackup';
 import { databaseName } from './province-backup';
 
@@ -125,24 +126,22 @@ function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): stri
   return JSON.stringify({ format: PLAN_FORMAT, source, modules: [...selected].sort() });
 }
 
-function PlanDownload({
+function ReversePlanDownload({
   contents,
-  reverse = false,
   describedBy,
 }: {
   contents: string;
-  reverse?: boolean;
   describedBy?: string;
 }): ReactElement {
   return (
     <a
       className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       href={'data:application/json;charset=utf-8,' + encodeURIComponent(contents)}
-      download={reverse ? 'rasta-province-reverse.json' : 'rasta-province-change.json'}
+      download="rasta-province-reverse.json"
       aria-describedby={describedBy}
     >
       <Download size={17} aria-hidden />
-      {reverse ? 'دریافت فایل طرح بازگشت' : 'دریافت فایل طرح'}
+      دریافت فایل طرح بازگشت
     </a>
   );
 }
@@ -1481,16 +1480,19 @@ export function ProvincePlanner({
   options,
   companions = [],
   navigation = [],
+  checkDownloadAction,
   source,
   children,
 }: {
   options: readonly ModuleOption[];
   companions?: readonly ProvinceService[];
   navigation?: readonly NavigationFunction[];
+  checkDownloadAction?: () => Promise<boolean>;
   source: string;
   children: ReactNode;
 }): ReactElement {
   const [open, setOpen] = useState(false);
+  const [reviewRequired, setReviewRequired] = useState(false);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
   const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationPath>>(
@@ -1917,9 +1919,8 @@ export function ProvincePlanner({
               services={evidence.profile.services}
               statusId={backupStatusId}
             >
-              <PlanDownload
+              <ReversePlanDownload
                 contents={encodePlan(reverseTarget, active)}
-                reverse
                 describedBy={backupStatusId}
               />
             </DestinationBackup>
@@ -2685,7 +2686,22 @@ export function ProvincePlanner({
                         برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا
                         نیست.
                       </p>
-                      <PlanDownload contents={proposal} />
+                      {reviewRequired ? (
+                        <Alert tone="warning" title="طرح به بازبینی دوباره نیاز دارد.">
+                          تأیید تنظیمات استان و دسترسی شما ممکن نشد. صفحه را دوباره بارگذاری کنید و
+                          تغییرات را از نو بررسی کنید.
+                          <Button type="button" onClick={() => window.location.reload()}>
+                            بارگذاری دوبارهٔ صفحه
+                          </Button>
+                        </Alert>
+                      ) : (
+                        <ReviewedPlanDownload
+                          key={proposal}
+                          contents={proposal}
+                          checkDownloadAction={checkDownloadAction}
+                          onRefusal={() => setReviewRequired(true)}
+                        />
+                      )}
                       <ChangePreview
                         key={JSON.stringify([comparisonConfiguration(source, options), proposal])}
                         source={source}

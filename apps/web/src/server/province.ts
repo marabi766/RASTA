@@ -20,6 +20,25 @@ export function provinceProfile(): ProvinceProfile {
   return (profile ??= loadProvinceProfile());
 }
 
+/** An open review must still match both this bundle and the deployment setting. */
+export function currentReviewProfile(): ProvinceProfile | null {
+  const loaded = provinceProfile();
+  const current = loadProvinceProfile();
+  if (
+    current.provinceId !== loaded.provinceId ||
+    current.modules.length !== loaded.modules.length ||
+    !current.modules.every((id) => loaded.modules.includes(id))
+  ) {
+    return null;
+  }
+  // An installed profile can include companion services for the same module set.
+  const installed = provinceServices(loaded);
+  const active = provinceServices(current);
+  return active.size === installed.size && [...active].every((id) => installed.has(id))
+    ? loaded
+    : null;
+}
+
 /** An explicit opt-in must still match the deployment this bundle validated. */
 export function procurementSelection(): ProvinceProfile | undefined {
   const selected = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);

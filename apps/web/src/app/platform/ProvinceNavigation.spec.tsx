@@ -6,6 +6,9 @@ import { provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
+import { ReviewedPlanDownload } from './ReviewedPlanDownload';
+
+jest.mock('./ReviewedPlanDownload');
 
 const profile = { provinceId: 'test-scope', modules: ['parts', 'procurement', 'rfq'] };
 function digest({ provinceId, modules }: typeof profile): string {
@@ -55,9 +58,9 @@ function navigation(
 }
 
 function openFreshPlanner(): void {
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
 }
 
 function openPlanner(menu = navigation(['PROCUREMENT_USER'])): RenderResult {
@@ -118,12 +121,12 @@ it('projects an older plan only after source verification and keeps its removal 
     screen.getByRole('button', { name: 'پیش‌نمایش حذف «سفارش مستقیم قطعات» از پیش‌نویس' }),
   );
   expect(screen.queryByRole('button', keepParts)).toBeNull();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' }));
-  expect(screen.getByRole('link', download)).toBeInTheDocument();
+  expect(screen.getByRole('button', download)).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', keepParts));
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
 });
 
 it('checks removal-only evidence against the current province and revalidates the edited export', async () => {
@@ -133,7 +136,7 @@ it('checks removal-only evidence against the current province and revalidates th
   expect(reference).toHaveTextContent('سفارش‌ها');
   expect(reference).toHaveTextContent('کیف پول (سرویس مالی با استعلام محرمانهٔ قیمت)');
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   fireEvent.click(screen.getByRole('checkbox', parts));
   const reverse = { name: 'دریافت فایل طرح بازگشت' };
   expect(screen.getByRole('link', reverse)).toBeInTheDocument();
@@ -143,7 +146,7 @@ it('checks removal-only evidence against the current province and revalidates th
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
   expect(screen.queryByRole('group', impact)).toBeNull();
   expect(screen.queryByRole('link', reverse)).toBeNull();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   expect(screen.getByRole('group', fileImpact)).toHaveTextContent('سفارش‌ها');
 
   fireEvent.click(screen.getByRole('button', { name: 'لغو افزودن ماژول' }));
@@ -152,8 +155,8 @@ it('checks removal-only evidence against the current province and revalidates th
   fireEvent.click(screen.getByRole('button', keepParts));
   expect(screen.getByRole('group', impact)).not.toHaveTextContent('سفارش‌ها');
   expect(screen.queryByRole('link', reverse)).toBeNull();
-  const href = screen.getByRole('link', download).getAttribute('href');
-  expect(decodeURIComponent(href?.split(',')[1] ?? '')).toEqual(
+  expect(screen.getByRole('button', download)).not.toHaveAttribute('href');
+  expect(jest.mocked(ReviewedPlanDownload).mock.lastCall?.[0].contents).toEqual(
     JSON.stringify({
       format: 'province-change-v1',
       source,
@@ -172,7 +175,7 @@ it('rejects a matching destination digest from another province without revealin
   expect(screen.queryByRole('group', fileImpact)).toBeNull();
   expect(screen.queryByRole('button', keepParts)).toBeNull();
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   expect(document.body).not.toHaveTextContent('foreign-province');
   expect(provinceProfile().modules).toEqual(profile.modules);
 });
@@ -192,11 +195,11 @@ it('keeps the affected parts workflow in the replacement preview until explicit 
     'کیف پول (سرویس مالی با سفارش مستقیم قطعات)',
   );
   expect(screen.getByRole('checkbox', rfq)).toBeChecked();
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   fireEvent.click(review.getByRole('button', { name: 'جایگزینی پیش‌نویس' }));
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
   expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
-  expect(screen.getByRole('link', download)).toBeInTheDocument();
+  expect(screen.getByRole('button', download)).toBeInTheDocument();
 });
 
 it('previews real admin links before acceptance and recomputes shared services on edit and reset', async () => {
@@ -217,7 +220,7 @@ it('previews real admin links before acceptance and recomputes shared services o
   expect(retained).toHaveTextContent('کیف پول (سرویس مالی با استعلام محرمانهٔ قیمت)');
   expect(retained).toHaveTextContent('تأمین‌کنندگان (سرویس تأمین‌کنندگان با تجمیع تقاضاها)');
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
-  expect(screen.queryByRole('link', { name: 'دریافت فایل طرح' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'دریافت فایل طرح' })).toBeNull();
   fireEvent.click(apply);
   expect(screen.getByRole('checkbox', parts)).not.toBeChecked();
   fireEvent.click(screen.getByRole('checkbox', rfq));
@@ -294,12 +297,12 @@ it('reports grouped demand removals and skips modules with no eligible menu entr
       name: 'پیش‌نمایش حفظ «استعلام محرمانهٔ قیمت» در پیش‌نویس',
     }),
   );
-  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'افزودن ماژول و پیش‌نیازها به پیش‌نویس' }));
   expect(screen.getByRole('checkbox', rfq)).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
   expect(screen.getByRole('group', impact)).toHaveTextContent('هیچ گزینه‌ای');
-  expect(screen.getByRole('link', download)).toBeInTheDocument();
+  expect(screen.getByRole('button', download)).toBeInTheDocument();
 });
 
 it('keeps hidden financial links and invalid drafts out of the preview', () => {

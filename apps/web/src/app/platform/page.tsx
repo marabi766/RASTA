@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto';
 import { Activity, LifeBuoy, ShieldCheck } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
@@ -7,48 +6,21 @@ import { Presentation } from '@/app/Presentation';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { roleLabel } from '@/lib/organization-fields';
 import { currentSession } from '@/server/current-session';
-import { webServerEnv } from '@/server/env';
-import { fetchCurrentUser } from '@/server/identity';
-import { fetchProvinceAdministration } from '@/server/province-overview';
-import { globalRealmRoles } from '@/server/realm-roles';
-import type { WebSession } from '@/server/session';
 import { actingScope, workReportScope } from '@/server/session-organization';
 import { AppShell, ButtonLink, PageHeader, Section, TopBar } from '@/ui';
 
+import { platformAccess } from './platform-access';
 import { ProvinceBoard } from './ProvinceBoard';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 
 export const metadata = { title: 'مدیریت سامانه | رستا' };
 
-// Bind local work to both the sealed login and the verified platform account.
-// Keep identifiers server-side and allow the same operator to refresh a token.
-function plannerOperatorScope(session: WebSession, userId: string): string | null {
-  if (!session.subject.trim() || !userId.trim()) return null;
-  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
-    .update(
-      JSON.stringify([
-        'rasta-web/province-planner/v1',
-        actingScope(session),
-        session.subject,
-        userId,
-      ]),
-    )
-    .digest('base64url');
-}
-
 export default async function PlatformPage(): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/platform');
-  if (!globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN')) notFound();
-
-  const [{ board, canViewConfiguration }, identity] = await Promise.all([
-    fetchProvinceAdministration(session),
-    fetchCurrentUser(session),
-  ]);
-  const operatorScope =
-    canViewConfiguration && identity.kind === 'USER' && identity.user.status === 'ACTIVE'
-      ? plannerOperatorScope(session, identity.user.id)
-      : null;
+  const access = await platformAccess(session);
+  if (!access) notFound();
+  const { board, identity, operatorScope } = access;
 
   return (
     <AppShell
@@ -69,6 +41,7 @@ export default async function PlatformPage(): Promise<React.JSX.Element> {
       {operatorScope && (
         <ProvinceConfiguration
           operatorScope={operatorScope}
+          csrfToken={session.csrfToken}
           navigation={prospectivePortalNavigation(session)}
         />
       )}

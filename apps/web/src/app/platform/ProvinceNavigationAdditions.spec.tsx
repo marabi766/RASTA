@@ -75,7 +75,7 @@ it('only previews buyer views after confirming the RFQ dependency and drops them
   openPlanner(session);
   fireEvent.click(screen.getByRole('checkbox', rfq));
   expect(screen.queryByText(procurementLabels)).toBeNull();
-  expect(screen.queryByRole('link', { name: 'دریافت فایل طرح' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'دریافت فایل طرح' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'افزودن پیش‌نیازها' }));
   const group = screen.getByRole('group', impact);
   const added = within(group).getByText(additions).nextElementSibling;

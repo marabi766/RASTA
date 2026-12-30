@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   PROVINCE_MODULE_REGISTRY,
   provinceServices,
@@ -7,9 +6,11 @@ import {
 } from '@rasta/config';
 import type { ReactElement } from 'react';
 
-import { provinceNavigationHref, type PortalItem } from '@/app/nav';
-import { provincePageProviders, provinceProfile } from '@/server/province';
+import type { PortalItem } from '@/app/nav';
+import { provinceProfile } from '@/server/province';
 import { StatusBadge } from '@/ui';
+import { checkProvincePlan } from './actions';
+import { groups, plannerScope } from './planner-scope';
 import { ProvinceBackup } from './ProvinceBackup';
 import { ProvincePlanner, type ModuleOption, type NavigationFunction } from './ProvincePlanner';
 
@@ -22,12 +23,6 @@ const labels: Record<ProvinceModule, string> = {
   rewards: 'پاداش‌ها',
   insurance: 'بیمه',
 };
-
-const groups = [
-  { title: 'خرید و تدارکات', modules: ['parts', 'procurement', 'rfq'] },
-  { title: 'انبار و حمل', modules: ['inventory', 'return-shipments'] },
-  { title: 'خدمات', modules: ['rewards', 'insurance'] },
-] as const satisfies readonly { title: string; modules: readonly ProvinceModule[] }[];
 
 const serviceLabels: Record<ProvinceService, string> = {
   identity: 'هویت',
@@ -48,34 +43,20 @@ const serviceLabels: Record<ProvinceService, string> = {
   analytics: 'تحلیل داده',
 };
 
-// Keep deployment identifiers, service URLs and credentials on the server.
-// The fingerprint must use the same canonical input as scripts/province-start.mjs.
-// It detects an outdated or mismatched plan, never authorizes a change.
-
 export function ProvinceConfiguration({
   operatorScope,
+  csrfToken,
   navigation = [],
 }: {
   operatorScope?: string;
+  csrfToken?: string;
   navigation?: readonly PortalItem[];
 } = {}): ReactElement {
   const profile = provinceProfile();
-  const enabled = new Set(profile.modules);
-  const source = createHash('sha256')
-    .update(JSON.stringify([profile.provinceId, [...enabled].sort()]))
-    .digest('hex');
-  // Only the validated deployment can supply companions. The installation marker
-  // and province identifier never cross the server/client boundary.
-  const explicit = provinceServices({ provinceId: profile.provinceId, modules: profile.modules });
-  const companions = [...provinceServices(profile)].filter((service) => !explicit.has(service));
-  const dependencies = groups.flatMap(({ modules }) =>
-    modules.map((id) => ({
-      id,
-      services: new Set([
-        ...provinceServices({ provinceId: profile.provinceId, modules: [id] }),
-        ...companions,
-      ]),
-    })),
+  const { enabled, dependencies, source, companions, scoped, plannerKey } = plannerScope(
+    profile,
+    operatorScope,
+    navigation,
   );
   const options: ModuleOption[] = dependencies.map(({ id, services }) => ({
     id,
@@ -84,29 +65,21 @@ export function ProvinceConfiguration({
     requires: PROVINCE_MODULE_REGISTRY[id],
     services: [...services].map((service) => ({ service, label: serviceLabels[service] })),
   }));
-  // Include role-permitted destinations before the live profile filter. Keep contextual URLs
-  // and role data on the server, including for modules that are currently disabled.
-  const scoped: NavigationFunction[] = [];
-  for (const item of navigation) {
-    const gate = provincePageProviders(provinceNavigationHref(item), dependencies);
-    if (!gate) continue;
-    scoped.push({
-      label: item.label,
-      providers: gate.providers,
-      ...(gate.service && { service: serviceLabels[gate.service] }),
-    });
-  }
-  // Remount the whole planner, including file reviews, on operator or access changes.
-  // Keep the scope out of the client props and the canonical export fingerprint.
-  const permitted = scoped.map((item) => JSON.stringify(item)).sort();
-  const plannerKey = createHash('sha256')
-    .update(JSON.stringify([operatorScope, source, [...companions].sort(), permitted]))
-    .digest('hex');
+  const permitted: NavigationFunction[] = scoped.map(({ label, providers, service }) => ({
+    label,
+    providers,
+    ...(service && { service: serviceLabels[service] }),
+  }));
   return (
     <ProvincePlanner
       options={options}
       companions={companions}
-      navigation={scoped}
+      navigation={permitted}
+      checkDownloadAction={
+        operatorScope && csrfToken
+          ? checkProvincePlan.bind(null, { reviewKey: plannerKey, csrfToken })
+          : undefined
+      }
       source={source}
       key={plannerKey}
     >
