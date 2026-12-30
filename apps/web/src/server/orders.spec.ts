@@ -1016,6 +1016,27 @@ describe('issuing a command', () => {
         submitOrderCommand(ORDER.id, IDLE_ORDER_COMMAND_FORM, form),
       );
       expect(state.kind).toBe('UNCONFIRMED');
+      if (request.command === 'CONFIRM_RECEIPT') {
+        // A queued second click cannot send another receipt while the first outcome is unknown.
+        expect(crossed.seen[0]?.headers['idempotency-key']).toBe(submission);
+        expect(crossed.seen[0]?.body).toEqual(request.body);
+        const blocked = answering(response);
+        await expect(
+          withFetch(blocked.impl, () => submitOrderCommand(ORDER.id, state, form)),
+        ).resolves.toStrictEqual(state);
+        expect(blocked.seen).toHaveLength(0);
+        // A new initial submission with its own matching receipt still redirects.
+        const fresh = mintSubmissionId(session);
+        form.set(SUBMISSION_FIELD, fresh);
+        const valid = answering(commandReceipt(order, path, terms, fresh));
+        await expect(
+          withFetch(valid.impl, () => submitOrderCommand(ORDER.id, IDLE_ORDER_COMMAND_FORM, form)),
+        ).rejects.toThrow('NEXT_REDIRECT');
+        expect(valid.seen).toHaveLength(1);
+        expect(valid.seen[0]?.headers['idempotency-key']).toBe(fresh);
+        expect(valid.seen[0]?.body).toEqual(request.body);
+        return;
+      }
       const retry = answering(response);
       await expect(
         withFetch(retry.impl, () => submitOrderCommand(ORDER.id, state, form)),

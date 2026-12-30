@@ -1,5 +1,5 @@
 import { parse as parseQuery } from 'node:querystring';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 
@@ -28,7 +28,7 @@ import { drawnOffer, matchesPlacementTerms, stampOffer } from '@/server/offer-st
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
-import { rewardsEnabled } from '@/server/rewards';
+import { readOrderPurchaseFields, rewardsEnabled } from '@/server/rewards';
 import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -42,6 +42,7 @@ import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions
 import { submitSellerOffer } from '../marketplace/offers/actions';
 import SellerOffersPage from '../marketplace/offers/page';
 import { findPurchasePoints } from '../rewards/actions';
+import { submitOrderPurchaseLookup } from '../rewards/order-purchase-action';
 import SupplierPage from '../suppliers/[id]/page';
 import OrdersPage from './page';
 import { submitOrderCommand } from './[id]/actions';
@@ -83,6 +84,7 @@ jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
 jest.mock('../rewards/actions', () => ({ findPurchasePoints: jest.fn() }));
+jest.mock('../rewards/order-purchase-action', () => ({ submitOrderPurchaseLookup: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -1740,6 +1742,10 @@ describe('personal purchase reward lookup from order details', () => {
     jest.mocked(currentSession).mockResolvedValue(buyer);
     jest.mocked(callGatewayWrite).mockClear();
     jest.mocked(findPurchasePoints).mockClear();
+    jest
+      .mocked(submitOrderPurchaseLookup)
+      .mockReset()
+      .mockResolvedValue({ kind: 'REWARD_UNAVAILABLE' });
     writeText.mockReset().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   });
@@ -1770,6 +1776,7 @@ describe('personal purchase reward lookup from order details', () => {
     expect(screen.queryByRole('button', copy)).not.toBeInTheDocument();
     expect(screen.queryByRole('textbox', reference)).not.toBeInTheDocument();
     expect(findPurchasePoints).not.toHaveBeenCalled();
+    expect(submitOrderPurchaseLookup).not.toHaveBeenCalled();
     expect(writeText).not.toHaveBeenCalled();
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
@@ -1798,11 +1805,32 @@ describe('personal purchase reward lookup from order details', () => {
       section.querySelectorAll('[href*="ORD_"], [action*="ORD_"], [formaction*="ORD_"]'),
     ).toHaveLength(0);
     expect(findPurchasePoints).not.toHaveBeenCalled();
-    fireEvent.click(button);
-    expect(findPurchasePoints).toHaveBeenCalledTimes(1);
-    const [[fields]] = jest.mocked(findPurchasePoints).mock.calls;
-    expect([...fields.keys()].sort()).toEqual([CSRF_FIELD, SUBMISSION_FIELD, 'orderId'].sort());
-    expect(fields.get('orderId')).toBe(ORDER_ID);
+    expect(submitOrderPurchaseLookup).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(submitOrderPurchaseLookup).toHaveBeenCalledTimes(1);
+    expect(findPurchasePoints).not.toHaveBeenCalled();
+    const [[before, fields]] = jest.mocked(submitOrderPurchaseLookup).mock.calls;
+    expect(before).toEqual({ kind: 'READY' });
+    expect([...fields.keys()].sort()).toEqual([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'].sort());
+    const submission = fields.get(SUBMISSION_FIELD);
+    if (typeof submission !== 'string') throw new Error('Missing submission');
+    const proof = fields.get('orderProof');
+    expect(readOrderPurchaseFields(buyer, submission, proof)).toEqual({
+      orderId: ORDER_ID,
+      supplierOrganizationId: completed.supplierOrganizationId,
+    });
+    expect(readOrderPurchaseFields(buyer, mintSubmissionId(buyer), proof)).toEqual({
+      lookup: 'stale',
+    });
+    expect(
+      readOrderPurchaseFields({ ...buyer, organizationId: 'ORG_B' }, submission, proof),
+    ).not.toHaveProperty('orderId');
+    expect(within(section).getByRole('alert')).toHaveTextContent(
+      'جست‌وجوی امتیاز خرید موقتاً ممکن نیست.',
+    );
+
     expect(fields.get(CSRF_FIELD)).toBe(buyer.csrfToken);
     expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
     expect(

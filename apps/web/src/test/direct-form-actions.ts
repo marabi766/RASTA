@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
 import { actionKey } from './server-action-discovery';
+
+import type * as InventoryActions from '@/app/inventory/inventory-actions';
+import type * as ShipmentActions from '@/app/inventory/shipment-reservation-action';
+import type * as ProposalActions from '@/server/rfq-policy-proposal-actions';
 
 import type * as InsuranceActionsModule from '@/app/assets/[id]/insurance-actions';
 import type * as RecordActionsModule from '@/app/assets/[id]/record-actions';
@@ -37,9 +42,54 @@ export const REQUEUE_STATUS = actionKey(
 const DISCOVERY = 'apps/web/src/app/procurement/discovery';
 const RFQ_SCOPE = { baseline: 'test-baseline', csrfToken: 'test-csrf' } as const;
 
+const SHIPMENT = 'apps/web/src/app/inventory/shipment-reservation-action.ts';
+const PROPOSAL = 'apps/web/src/server/rfq-policy-proposal-actions.ts';
+export const ORDER_REWARD_READ = actionKey(
+  'apps/web/src/app/rewards/order-purchase-action.ts',
+  'submitOrderPurchaseLookup',
+);
+const WITH_MESSAGE = new Set([
+  actionKey(SHIPMENT, 'submitShipmentReservation'),
+  actionKey(SHIPMENT, 'reviewShipmentReservation'),
+  actionKey(SHIPMENT, 'issueShipmentReservation'),
+  actionKey('apps/web/src/app/assets/[id]/claim-review-actions.ts', 'submitClaimReview'),
+]);
+
+export function expectedSessionRefusal(key: string, reason: SessionRefusal) {
+  return {
+    kind: 'REFUSED',
+    reason,
+    ...(WITH_MESSAGE.has(key) ? { message: SESSION_REFUSAL_MESSAGES[reason] } : {}),
+  };
+}
+
 // These actions refuse a missing session but have no previous-state parameter.
 // Keep their call sites type-checked and keyed by the exact runtime export.
 export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
+  [
+    actionKey('apps/web/src/app/inventory/inventory-actions.ts', 'submitStockReservation'),
+    (form): Parameters<typeof InventoryActions.submitStockReservation> => [form],
+  ],
+  [
+    actionKey(SHIPMENT, 'submitShipmentReservation'),
+    (form): Parameters<typeof ShipmentActions.submitShipmentReservation> => [form],
+  ],
+  [
+    actionKey(SHIPMENT, 'reviewShipmentReservation'),
+    (form): Parameters<typeof ShipmentActions.reviewShipmentReservation> => [form],
+  ],
+  [
+    actionKey(SHIPMENT, 'issueShipmentReservation'),
+    (form): Parameters<typeof ShipmentActions.issueShipmentReservation> => [form],
+  ],
+  [
+    actionKey(PROPOSAL, 'submitRfqPolicyDraft'),
+    (form): Parameters<typeof ProposalActions.submitRfqPolicyDraft> => [form],
+  ],
+  [
+    actionKey(PROPOSAL, 'submitRfqPolicyProposal'),
+    (form): Parameters<typeof ProposalActions.submitRfqPolicyProposal> => [form],
+  ],
   [
     actionKey(INSURANCE_ACTIONS, 'submitReceiptPolicies'),
     (form): Parameters<InsuranceActions['submitReceiptPolicies']> => [
@@ -52,6 +102,15 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
   [
     actionKey(INSURANCE_ACTIONS, 'submitRenewalRecovery'),
     (form): Parameters<InsuranceActions['submitRenewalRecovery']> => ['AST_1', 'POL_1', form],
+  ],
+  [
+    actionKey(INSURANCE_ACTIONS, 'submitReviewedRenewalRecovery'),
+    (form): Parameters<InsuranceActions['submitReviewedRenewalRecovery']> => [
+      'AST_1',
+      'POL_1',
+      'review-reference',
+      form,
+    ],
   ],
   [
     actionKey(INSURANCE_ACTIONS, 'submitNewSaleRecovery'),

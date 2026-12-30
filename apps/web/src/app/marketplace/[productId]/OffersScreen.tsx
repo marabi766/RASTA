@@ -142,8 +142,12 @@ function SortControl({
   preservedQuantity?: string;
 }): React.JSX.Element {
   return (
-    <OfferComparisonForm action={action} sortName={sortName} label="ترتیب پیشنهادها">
-      <ContextField context={context} />
+    <OfferComparisonForm
+      action={action}
+      context={context}
+      sortName={sortName}
+      label="ترتیب پیشنهادها"
+    >
       {filters}
       {preservedQuantity ? (
         <input type="hidden" name="quantity" value={preservedQuantity} />
@@ -512,7 +516,6 @@ export function OffersScreen({
 
   const recheckFields = (
     <>
-      <ContextField context={context} />
       {filters}
       {sort && <input type="hidden" name={sortName} value={sort} />}
       {orderable.length > 0 ? (
@@ -552,6 +555,7 @@ export function OffersScreen({
       aria-label={RECHECK_QUANTITY}
       className="flex flex-wrap items-end gap-4"
     >
+      <ContextField context={context} />
       {recheckFields}
       <Button type="submit" tone="secondary">
         {RECHECK_QUANTITY}
@@ -560,7 +564,12 @@ export function OffersScreen({
   );
   const retryStanding =
     orderable.length > 0 ? (
-      <OfferComparisonForm action={comparisonPath} appliedSort={sort} label={RETRY_STANDING}>
+      <OfferComparisonForm
+        action={comparisonPath}
+        context={context}
+        appliedSort={sort}
+        label={RETRY_STANDING}
+      >
         {recheckFields}
         <Button type="submit" tone="secondary">
           {RETRY_STANDING}

@@ -34,7 +34,10 @@ jest.mock('next/navigation', () => ({
   }),
 }));
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn().mockResolvedValue('NO_SESSION'),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),

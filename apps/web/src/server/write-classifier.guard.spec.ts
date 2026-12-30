@@ -69,6 +69,7 @@ const REACT_DOM = 'pkg:react-dom';
 const POLICY_LOOKUP = 'src/app/assets/[id]/AssetRecordsPolicyLookup.tsx';
 const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
 const NEXT_CACHE = 'pkg:next/cache';
+const SHIPMENT_ACTIONS = 'src/app/inventory/shipment-reservation-action.ts';
 const RFQ_DECISION = 'src/server/rfq-approver-decision.ts';
 const JOSE = 'pkg:jose';
 const RFQ_PROOF_EXPORTS = new Set(['EncryptJWT', 'jwtDecrypt']);
@@ -143,6 +144,7 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
     [ACTIVITY_ACTIONS]:
       'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
     [RULE_ACTIONS]: 'revalidates /rewards/rules only after confirmed creation',
+    [SHIPMENT_ACTIONS]: 'refreshes /inventory after a confirmed shipment reservation or issue',
   },
   [URL_READER]: {
     [MIDDLEWARE]: 'parses redirect URLs with redacted errors without the Node config barrel',
@@ -247,7 +249,12 @@ function findingsIn(graph: Graph): string[] {
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
         else if (edge.to === URL_READER || edge.to === NODE_UTIL || edge.to === FILE_READER) {
-          const reviewed = edge.to === FILE_READER ? 'readFile' : edge.to === URL_READER ? 'readUrl' : 'isDeepStrictEqual';
+          const reviewed =
+            edge.to === FILE_READER
+              ? 'readFile'
+              : edge.to === URL_READER
+                ? 'readUrl'
+                : 'isDeepStrictEqual';
           if (
             edge.how !== 'import' ||
             edge.whole ||
@@ -312,6 +319,40 @@ function findingsIn(graph: Graph): string[] {
   return findings;
 }
 
+// The two offline policy flows supply a test double for the exact GET only.
+// Do not accept fetchImpl as a general read property. Pin the executable tokens
+// so a changed method, body, environment, redirect option or call is reviewed.
+const OFFLINE_POLICY = new Set([
+  'src/server/rfq-policy-proposer-transport.ts',
+  'src/server/rfq-policy-reviewer-transport.ts',
+]);
+const POLICY_READ = `async (url, init) => {
+  if (process.env.NODE_ENV !== 'test' || init?.method !== 'GET' ||
+      init.body !== undefined || init.redirect !== 'manual') {
+    throw new Error('Policy read unavailable');
+  }
+  refuseAlteredEnvironment(transport);
+  const result = await transport(url, init);
+  if (result.status !== OK) throw new Error('Policy read unavailable');
+  return result;
+}`;
+function tokens(text: string): string[] {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const result: string[] = [];
+  while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) result.push(scanner.getTokenText());
+  return result;
+}
+const reviewedRead = tokens(POLICY_READ);
+
+function isOfflinePolicyRead(id: string, expression: ts.Expression, file: ts.SourceFile): boolean {
+  if (!OFFLINE_POLICY.has(id) || !ts.isArrowFunction(expression)) return false;
+  const actual = tokens(expression.getText(file));
+  return (
+    reviewedRead.length === actual.length &&
+    actual.every((entry, index) => entry === reviewedRead[index])
+  );
+}
+
 /** `callGateway` only as a read; a transport only as a callee. */
 function callsIn(
   file: ts.SourceFile,
@@ -328,6 +369,16 @@ function callsIn(
       const call = node.parent;
       const isCallee = ts.isCallExpression(call) && call.expression === node;
       if (transports.has(node.text) && !isCallee) at(node, 'uses a transport as a value');
+      if (id === SHIPMENT_ACTIONS && transports.has(node.text) && isCallee) {
+        const [path] = call.arguments;
+        if (
+          call.arguments.length !== 1 ||
+          !path ||
+          !ts.isStringLiteral(path) ||
+          path.text !== '/inventory'
+        )
+          at(call, 'refreshes a path outside inventory');
+      }
       if (!exempt && node.text === 'callGateway' && !gateway.has(node.text))
         at(node, 'reaches callGateway other than through its import');
       if (!exempt && gateway.has(node.text)) {
@@ -356,6 +407,12 @@ function callsIn(
                 continue;
               }
               if (READ_PROPERTIES.has(name)) continue;
+              if (
+                name === 'fetchImpl' &&
+                ts.isPropertyAssignment(property) &&
+                isOfflinePolicyRead(id, property.initializer, file)
+              )
+                continue;
               const isGet =
                 name === 'method' &&
                 ts.isPropertyAssignment(property) &&
@@ -371,6 +428,46 @@ function callsIn(
   visit(file);
   return findings;
 }
+
+it('keeps the offline policy read scoped to its two test transports and an unchanged GET', () => {
+  const scan = (id: string, transport: string) => {
+    const file = ts.createSourceFile(
+      id,
+      `callGateway({ path, fetchImpl: ${transport} });`,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    return callsIn(file, id, new Set(['callGateway']), new Set(), false);
+  };
+  expect(scan('src/server/other.ts', POLICY_READ)).not.toEqual([]);
+  for (const id of OFFLINE_POLICY) {
+    expect(scan(id, POLICY_READ)).toEqual([]);
+    for (const change of [
+      POLICY_READ.replace("'GET'", "'POST'"),
+      POLICY_READ.replace("'test'", "'production'"),
+      POLICY_READ.replace('init.body !== undefined', 'false'),
+      POLICY_READ.replace("'manual'", "'follow'"),
+      POLICY_READ.replace('transport(url, init)', "transport(url, {method:'POST'})"),
+      POLICY_READ.replace('refuseAlteredEnvironment(transport);', ''),
+      'transport',
+    ])
+      expect(scan(id, change)).not.toEqual([]);
+  }
+});
+
+it('confines shipment cache refreshes to the inventory path', () => {
+  const scan = (source: string) =>
+    callsIn(
+      ts.createSourceFile(SHIPMENT_ACTIONS, source, ts.ScriptTarget.Latest, true),
+      SHIPMENT_ACTIONS,
+      new Set(),
+      new Set(['revalidatePath']),
+      false,
+    );
+  expect(scan("revalidatePath('/inventory')")).toEqual([]);
+  expect(scan("revalidatePath('/orders')")).not.toEqual([]);
+  expect(scan('revalidatePath(path)')).not.toEqual([]);
+});
 
 /** Every place a module reaches the platform's network globals. */
 function rawFetchesIn(file: ts.SourceFile, id: string): string[] {
@@ -426,13 +523,16 @@ it('sends every gateway write through the writer, over every permitted edge', ()
 
 it('restricts presentation I/O to reading the approved snapshot after authorization', () => {
   expect(GRAPH.checked).toContain(REPORT_FILE);
-  const imports = GRAPH.facts.get(REPORT_FILE)?.edges
-    .filter((edge) => edge.to === FILE_READER && !edge.typeOnly)
+  const imports = GRAPH.facts
+    .get(REPORT_FILE)
+    ?.edges.filter((edge) => edge.to === FILE_READER && !edge.typeOnly)
     .flatMap((edge) => edge.names.map((name) => name.imported));
   expect(imports).toEqual(['readFile']);
   const code = readFileSync(join(__dirname, 'presentation-view.ts'), 'utf8');
   expect(code.match(/\breadFile\b/g)).toHaveLength(2);
-  expect(code).toMatch(/if \(!canPresent\(session\)\) return null;[\s\S]+?await readFile\('\/var\/lib\/rasta-present\/view\.json',\s*'utf8'\)/);
+  expect(code).toMatch(
+    /if \(!canPresent\(session\)\) return null;[\s\S]+?await readFile\('\/var\/lib\/rasta-present\/view\.json',\s*'utf8'\)/,
+  );
 });
 
 it('checks the actual RFQ decision module and its local review proof imports', () => {
@@ -719,6 +819,7 @@ describe('the guard, on each way a write could bypass the writer', () => {
   ];
   virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
   virtual.set(join(WEB_ROOT, RULE_ACTIONS), cacheEscapes.join('\n'));
+  virtual.set(join(WEB_ROOT, SHIPMENT_ACTIONS), cacheEscapes.join('\n'));
   const reviewedHelpers = [
     [MIDDLEWARE, URL_READER, 'readUrl', 'tryReadUrl'],
     [REWARDS_RULES, NODE_UTIL, 'isDeepStrictEqual', 'inspect'],
@@ -783,6 +884,7 @@ describe('the guard, on each way a write could bypass the writer', () => {
     const line = cacheEscapes.indexOf(source) + 1;
     expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
     expect(findings).toContainEqual(expect.stringContaining(`${RULE_ACTIONS}:${line} `));
+    expect(findings).toContainEqual(expect.stringContaining(`${SHIPMENT_ACTIONS}:${line} `));
   });
 
   it.each(helperEscapes)('refuses broader access in $id: $source', ({ id, target, line }) => {

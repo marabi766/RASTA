@@ -8,7 +8,8 @@ import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
 import { STOCK_ITEM_ID_PATTERN } from '@/lib/inventory-commands';
 import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 import { verifyCsrf } from '@/server/csrf';
-import { currentSession } from '@/server/current-session';
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { fetchWarehouse } from '@/server/inventory';
 import { inventoryReplayWindowSeconds } from '@/server/inventory-replay';
 import {
@@ -74,10 +75,14 @@ const issueRefused = {
   message: 'امکان تأیید خروج این رزرو نیست. دسترسی، سفارش و وضعیت رزرو را در انبار بررسی کنید.',
 } as const;
 
-async function formSession(form: FormData): Promise<WebSession | null> {
+function sessionRefused(reason: SessionRefusal) {
+  return { kind: 'REFUSED', reason, message: SESSION_REFUSAL_MESSAGES[reason] } as const;
+}
+
+async function formSession(form: FormData): Promise<WebSession | SessionRefusal | null> {
   const session = await currentSession();
+  if (!session) return missingSessionReason();
   if (
-    !session ||
     !(form instanceof FormData) ||
     form.getAll(CSRF_FIELD).length !== 1 ||
     !verifyCsrf(session, form).ok ||
@@ -105,6 +110,7 @@ export async function submitShipmentReservation(
   receipt: 'summary' | 'selectable' = 'summary',
 ): Promise<ShipmentReservationResult> {
   const session = await formSession(form);
+  if (typeof session === 'string') return sessionRefused(session);
   if (!session || (receipt !== 'summary' && receipt !== 'selectable')) return refused;
   const stamp = verifyPayload(session, SHIPMENT_RESERVATION, form.get(REPLAY_FIELD), target);
   if (!stamp) return refused;
@@ -168,6 +174,7 @@ async function matchingSelection(
 
 export async function reviewShipmentReservation(form: FormData): Promise<ShipmentIssueResult> {
   const session = await formSession(form);
+  if (typeof session === 'string') return sessionRefused(session);
   if (!session) return issueRefused;
   const stamp = verifyPayload(session, SHIPMENT_SELECTION, form.get(REPLAY_FIELD), selection);
   if (!stamp) return issueRefused;
@@ -191,6 +198,7 @@ export async function issueShipmentReservation(
   step: 'issue' | 'retry' = 'issue',
 ): Promise<ShipmentIssueResult> {
   const session = await formSession(form);
+  if (typeof session === 'string') return sessionRefused(session);
   if (!session || (step !== 'issue' && step !== 'retry')) return issueRefused;
   const stamp = verifyPayload(session, SHIPMENT_ISSUE, form.get(REPLAY_FIELD), issue);
   if (!stamp) return issueRefused;

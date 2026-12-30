@@ -182,6 +182,14 @@ async function read<T>(
       path,
       credential: tenantCredential(session),
       fetchImpl: async (url, init) => {
+        if (
+          process.env.NODE_ENV !== 'test' ||
+          init?.method !== 'GET' ||
+          init.body !== undefined ||
+          init.redirect !== 'manual'
+        ) {
+          throw new Error('Policy read unavailable');
+        }
         refuseAlteredEnvironment(transport);
         const result = await transport(url, init);
         if (result.status !== OK) throw new Error('Policy read unavailable');
