@@ -59,7 +59,8 @@ const replacements = [
 ] as const;
 type ComparisonKey = Exclude<keyof MatchedDrill, 'kind'>;
 type DigestComparison = PinComparison | 'matches-other-build';
-type Comparison = DigestComparison | 'reading' | 'invalid-file' | null;
+type BuildFileComparison = Exclude<DigestComparison, 'match'> | 'build-file-match';
+type Comparison = DigestComparison | BuildFileComparison | 'reading' | 'invalid-file' | null;
 type ComparisonField = {
   key: ComparisonKey;
   check: MatchedDrill['comparePreviousPin'];
@@ -121,6 +122,10 @@ const messages: Record<ReportResult<DrillInspection>['kind'], string> = {
   exposed: matchingEvidence(outcomes.exposed),
   '503': matchingEvidence(outcomes['503']),
 };
+
+function candidateBuildLabel(kind: MatchedDrill['kind'] | StandaloneRollback['kind']): string {
+  return kind === 'planned' || kind === 'offline-rollback' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده';
+}
 
 function buildPinField(
   build: MatchedDrill | StandaloneRollback,
@@ -354,9 +359,10 @@ function RecoveryChecklist({
       'شناسهٔ بسته محاسبه نشد. هر دو فهرست و گزارش اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
     );
   if (!complete) pending.push('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.');
-  if (comparisons.comparePreviousPin !== 'match') pending.push('شناسهٔ ساخت قبلی را تطبیق دهید.');
-  if (comparisons.compareCandidatePin !== 'match')
-    pending.push('شناسهٔ ساخت پیشنهادی را تطبیق دهید.');
+  if (comparisons.comparePreviousPin !== 'build-file-match')
+    pending.push('با انتخاب فایل چکیده، شناسهٔ ساخت قبلی را تطبیق دهید.');
+  if (comparisons.compareCandidatePin !== 'build-file-match')
+    pending.push(`با انتخاب فایل چکیده، شناسهٔ ${candidateBuildLabel(kind)} را تطبیق دهید.`);
   if (comparisons.compareCandidateProfileDigest !== 'match')
     pending.push('اثر انگشت نمایهٔ مقصد را تطبیق دهید.');
   if (pending.length || count === null || !reference)
@@ -373,14 +379,15 @@ function RecoveryChecklist({
 
   // Only closed outcome text, a verified count and an opaque bundle reference leave the page.
   const contents = [
-    'چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۱',
+    'چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۲',
     reviewOnly,
     'شناسهٔ بسته برای مقایسه پس از بررسی دوبارهٔ همین فایل‌ها (SHA-256)',
     reference,
     '',
     'تطبیق‌های محلی',
     `هر دو فهرست با نمایهٔ فعال و هر ${fa.format(count)} پایگاه داده هم‌خوان‌اند. اندازه و اثر انگشت SHA-256 همهٔ فایل‌های پشتیبان با فهرست مطابقت دارد.`,
-    'شناسه‌های ساخت قبلی و پیشنهادی و اثر انگشت نمایهٔ مقصد با مقادیر ارائه‌شده مطابقت دارند.',
+    `فایل‌های چکیدهٔ ساخت قبلی و ${candidateBuildLabel(kind)} با شناسه‌های متناظر در گزارش تمرین مطابقت دارند.`,
+    'اثر انگشت نمایهٔ مقصد با مقدار گزارش تمرین مطابقت دارد.',
     '',
     'طبق گزارش تمرین با داده‌های ساختگی',
     'پوشش پایگاه‌های داده در تمرین، بازگشت و فهرست بازیابی پیش از راه‌اندازی کامل است. پاک‌سازی پایان یافته است.',
@@ -388,7 +395,7 @@ function RecoveryChecklist({
     outcomes[kind] + '.',
     '',
     'موارد باز پیش از ادامه',
-    '□ هنگام ادامه، هر دو فهرست، گزارش، فایل‌های پشتیبان، شناسه‌های ساخت و نمایهٔ مقصد را دوباره بررسی کنید. اگر شناسهٔ بسته متفاوت است، ادامه ندهید.',
+    '□ هنگام ادامه، هر دو فهرست، گزارش، فایل‌های پشتیبان، هر دو فایل چکیدهٔ ساخت و نمایهٔ مقصد را دوباره بررسی کنید. اگر شناسهٔ بسته متفاوت است، ادامه ندهید.',
     ...(kind === 'planned'
       ? []
       : ['□ ساخت ردشده را به کار نبرید. پس از رفع علت رد، تمرین را تکرار کنید.']),
@@ -1523,10 +1530,7 @@ function StandaloneReview(): ReactElement {
 }
 
 function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonField[] {
-  const candidateLabel =
-    build.kind === 'planned' || build.kind === 'offline-rollback'
-      ? 'ساخت جایگزین‌شده'
-      : 'ساخت ردشده';
+  const candidateLabel = candidateBuildLabel(build.kind);
   const fields: ComparisonField[] = [
     buildPinField(build, 'comparePreviousPin', 'ساخت قبلی'),
     buildPinField(build, 'compareCandidatePin', candidateLabel),
@@ -1549,12 +1553,14 @@ function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonF
 // province-build-digest.mjs writes one SHA-256 hex digest and a final LF.
 const BUILD_DIGEST_FILE_BYTES = 64 + 1;
 
-async function compareBuildFile(file: File, field: ComparisonField): Promise<DigestComparison> {
+async function compareBuildFile(file: File, field: ComparisonField): Promise<BuildFileComparison> {
   try {
     const bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
     if (!bytes) return 'invalid';
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    return raw.endsWith('\n') ? compareDigest(field, raw.slice(0, -1)) : 'invalid';
+    if (!raw.endsWith('\n')) return 'invalid';
+    const result = compareDigest(field, raw.slice(0, -1));
+    return result === 'match' ? 'build-file-match' : result;
   } catch {
     return 'invalid';
   }
@@ -1639,7 +1645,9 @@ function ReportReview({
         return { ...field, comparison, error: comparisonError(field, comparison) };
       })
     : [];
-  const matches = checks.filter(({ comparison }) => comparison === 'match');
+  const matches = checks.filter(
+    ({ comparison }) => comparison === 'match' || comparison === 'build-file-match',
+  );
   const reversed =
     build?.comparisons.comparePreviousPin === 'matches-other-build' &&
     build.comparisons.compareCandidatePin === 'matches-other-build';
@@ -1657,6 +1665,8 @@ function ReportReview({
             از گزارش تمرین، انتخاب کنید. فایل چکیده باید یک سطر با ۶۴ نویسه از{' '}
             <bdi dir="ltr">0–9</bdi> و <bdi dir="ltr">a–f</bdi> و پایان سطر <bdi dir="ltr">LF</bdi>{' '}
             داشته باشد. فایل فقط در همین مرورگر بررسی می‌شود و جایگزین مقدار دستی همان ساخت می‌شود.
+            {!standalone &&
+              ' ورود دستی فقط برای مقایسه است. برای دریافت یا تطبیق چک‌لیست، هر دو فایل چکیده را انتخاب کنید.'}
           </p>
           {checks.map((check) => (
             <ComparisonInput

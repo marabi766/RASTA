@@ -2068,10 +2068,12 @@ describe('local recovery review checklist', () => {
   const change = (label: string, value: string): void => {
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   };
-  const compare = (label = rejectedPin): void => {
-    change(expectedPin, previous.pin);
-    change(label, candidate.pin);
+  const verifyBuildsAndProfile = async (label = rejectedFileLabel): Promise<void> => {
+    select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
+    select(screen.getByLabelText(label), digestFile(candidate.pin));
     change(expectedProfile, targetDigest);
+    await screen.findByText(pinMatched);
+    await screen.findByText(label === replacedFileLabel ? replacedMatched : rejectedMatched);
   };
   const load = async (input: HTMLElement, targets = inventory): Promise<HTMLElement> => {
     select(input, file(targets), file(backup));
@@ -2122,7 +2124,7 @@ describe('local recovery review checklist', () => {
     const { input, container } = open();
     await load(input);
     await verifySet();
-    compare();
+    await verifyBuildsAndProfile();
     const saved = reviewFile(contents());
     select(screen.getByLabelText(reviewPicker), saved);
     await screen.findByText(reviewMatch);
@@ -2156,7 +2158,7 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByText(rejectedMatched)).toBeNull();
     expect(screen.queryByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeNull();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(bound(province), correctedTargets));
@@ -2226,7 +2228,7 @@ describe('local recovery review checklist', () => {
     await act(async () => finish(bound(province)));
     expect(screen.queryByLabelText(rejectedPin)).toBeNull();
     expect(screen.queryByRole('button', recheckReport)).toBeNull();
-    compare(replacedPin);
+    await verifyBuildsAndProfile(replacedFileLabel);
     await verifySet();
     expect(contents()).toContain(reference(bound(planned)));
   });
@@ -2250,7 +2252,7 @@ describe('local recovery review checklist', () => {
     select(replacement, file(repeat));
     await screen.findByLabelText(expectedPin);
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(repeat));
   });
 
@@ -2282,7 +2284,7 @@ describe('local recovery review checklist', () => {
     const { input, container } = open();
     const picker = await load(input);
     await verifySet();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeVisible();
     select(picker, file(JSON.stringify(attempt)));
     await screen.findByText(message);
@@ -2301,7 +2303,7 @@ describe('local recovery review checklist', () => {
   ] as const)('rechecks all dumps after a %s stop', async (phase, attempt) => {
     const { input, container } = open();
     const picker = await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     expect(link()).toBeVisible();
     select(picker, file(JSON.stringify(attempt)));
@@ -2364,16 +2366,18 @@ describe('local recovery review checklist', () => {
     await screen.findByLabelText(expectedPin);
     expect(screen.queryByText(pinMatched)).toBeNull();
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(repeat));
   });
 
   it('rechecks one complete rerun without combining partial reports or carrying over review', async () => {
     const { input, container } = open();
     const picker = await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
-    expect(link()).toBeVisible();
+    const saved = reviewFile(contents());
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
 
     select(picker, file(bound(coverageGap.province)));
     const replacement = await screen.findByLabelText(replacementLabel);
@@ -2386,6 +2390,8 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByLabelText('انتخاب فایل پشتیبان')).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
     expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
     expect(container.innerHTML).not.toContain(candidate.pin);
     expect(container.innerHTML).not.toContain(report.recoveryId);
     expect(await axe(container)).toHaveNoViolations();
@@ -2411,6 +2417,7 @@ describe('local recovery review checklist', () => {
     expect(replacement).toBeDisabled();
     expect(screen.queryByText(matching)).toBeNull();
     expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
 
     await verifySet();
     select(replacement, file(repeat));
@@ -2421,9 +2428,11 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByRole('list', gaps)).toBeNull();
     expect(screen.queryByLabelText(replacementLabel)).toBeNull();
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(complete));
     expect(contents()).toContain('مجوز بازیابی، راه‌اندازی یا استقرار نیست');
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMismatch)).toBeVisible();
   });
 
   it('rechecks the corrected dump after an early stop and requires one complete local rehearsal', async () => {
@@ -2479,14 +2488,14 @@ describe('local recovery review checklist', () => {
     select(replacement, file(complete));
     expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(complete));
   });
 
   it('requires a new local database check and fresh report before rebuilding the review', async () => {
     const { input, container } = open();
     const picker = await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     const saved = reviewFile(contents());
     select(screen.getByLabelText(reviewPicker), saved);
@@ -2530,7 +2539,7 @@ describe('local recovery review checklist', () => {
     await screen.findByLabelText(expectedPin);
     expect(screen.queryByText(pinMatched)).toBeNull();
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(repeat));
@@ -2554,7 +2563,7 @@ describe('local recovery review checklist', () => {
     fireEvent.click(await screen.findByRole('button', retryDrill));
     await screen.findByLabelText(expectedPin);
     expect(link()).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(repeat));
   });
 
@@ -2587,21 +2596,21 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     select(replacement, file(repeat));
     await screen.findByLabelText(expectedPin);
-    compare();
+    await verifyBuildsAndProfile();
     expect(contents()).toContain(reference(repeat));
   });
 
   it('discards an in-flight source repair even when the same manifest is selected again', async () => {
     const { input } = open();
     await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     const corrupt = new File([databases[0].toUpperCase()], files[0].name);
     select(screen.getByLabelText(setPicker), corrupt, ...files.slice(1));
     const finish = selectPendingFile(await screen.findByLabelText(repairPicker), files[0]);
     expect(link()).toBeNull();
     const sibling = jest.spyOn(files[1], 'slice');
     await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await act(finish);
     expect(sibling).not.toHaveBeenCalled();
     expect(screen.queryByLabelText(repairPicker)).toBeNull();
@@ -2609,6 +2618,105 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(bound(province)));
+  });
+
+  it('requires both original build digest files even when both manual pins match', async () => {
+    const { input } = open();
+    await load(input);
+    await verifySet();
+    change(expectedProfile, targetDigest);
+    change(expectedPin, previous.pin);
+    change(rejectedPin, candidate.pin);
+    expect(screen.getByText(pinMatched)).toHaveTextContent(rejectedMatched);
+    expect(screen.getByText(/ورود دستی فقط برای مقایسه است/)).toBeVisible();
+    expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+
+    select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
+    await screen.findByText(pinMatched);
+    expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    select(screen.getByLabelText(rejectedFileLabel), digestFile(candidate.pin));
+    expect(await screen.findByRole('link', download)).toBeVisible();
+    expect(screen.getByLabelText(reviewPicker)).toBeVisible();
+  });
+
+  it.each([
+    ['previous', previousFileLabel, previous.pin],
+    ['candidate', rejectedFileLabel, candidate.pin],
+  ] as const)(
+    'revokes a matched handoff on a substituted %s digest file',
+    async (_, label, pin) => {
+      const { input, container } = open();
+      await load(input);
+      await verifySet();
+      await verifyBuildsAndProfile();
+      const saved = reviewFile(contents());
+      select(screen.getByLabelText(reviewPicker), saved);
+      expect(await screen.findByText(reviewMatch)).toBeVisible();
+
+      const substituted = hash('another build of the same revision');
+      select(screen.getByLabelText(label), digestFile(substituted));
+      expect(link()).toBeNull();
+      expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+      expect(screen.queryByText(reviewMatch)).toBeNull();
+      expect(await screen.findByText(/سوابق ساخت و گزارش تمرین را بررسی کنید/)).toBeVisible();
+      expect(link()).toBeNull();
+      expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+      expect(container.innerHTML).not.toContain(substituted);
+
+      select(screen.getByLabelText(label), digestFile(pin));
+      const picker = await screen.findByLabelText(reviewPicker);
+      expect(screen.queryByText(reviewMatch)).toBeNull();
+      select(picker, saved);
+      expect(await screen.findByText(reviewMatch)).toBeVisible();
+    },
+  );
+
+  it.each(['previous', 'candidate'] as const)(
+    'rejects the old checklist if the %s pin changes in both the report and its digest file',
+    async (slot) => {
+      const { input } = open();
+      const picker = await load(input);
+      await verifySet();
+      await verifyBuildsAndProfile();
+      const original = contents();
+      const changed = hash('another build of the same revision');
+      const next = {
+        ...recovery,
+        pin: slot === 'previous' ? changed : previous.pin,
+        rejected: { ...candidate, pin: slot === 'candidate' ? changed : candidate.pin },
+      };
+      const updated = bound({ ...province, recovery: next });
+      select(picker, file(updated));
+      expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+      select(await screen.findByLabelText(previousFileLabel), digestFile(next.pin));
+      select(screen.getByLabelText(rejectedFileLabel), digestFile(next.rejected.pin));
+      change(expectedProfile, targetDigest);
+      const reimport = await screen.findByLabelText(reviewPicker);
+      expect(contents()).toBe(original.replace(reference(bound(province)), reference(updated)));
+      select(reimport, reviewFile(original));
+      expect(await screen.findByText(reviewMismatch)).toBeVisible();
+      expect(screen.queryByText(reviewMatch)).toBeNull();
+    },
+  );
+
+  it('withdraws both handoff controls and the previous match when one dump is missing', async () => {
+    const { input } = open();
+    await load(input);
+    await verifyBuildsAndProfile();
+    await verifySet();
+    select(screen.getByLabelText(reviewPicker), reviewFile(contents()));
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
+    select(screen.getByLabelText(setPicker), ...files.slice(1));
+    expect(link()).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(await screen.findByText(/فایل پشتیبان را با هم انتخاب کنید/)).toBeVisible();
+    expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    await verifySet();
+    expect(screen.getByLabelText(reviewPicker)).toBeVisible();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
   });
 
   it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {
@@ -2627,6 +2735,9 @@ describe('local recovery review checklist', () => {
     expect(screen.getByText('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.')).toBeVisible();
     await verifySet();
     const text = contents();
+    expect(text).toContain('چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۲');
+    expect(text).toContain('فایل‌های چکیدهٔ ساخت قبلی و ساخت ردشده');
+    expect(text).toContain('هر دو فایل چکیدهٔ ساخت');
     expect(text.match(/[a-f0-9]{32,}/g)).toEqual([reference(bound(province))]);
     expect(text).toContain(
       'هر ' + new Intl.NumberFormat('fa-IR').format(files.length) + ' پایگاه داده',
@@ -2645,8 +2756,9 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     await screen.findByLabelText(replacedPin);
     expect(link()).toBeNull();
-    compare(replacedPin);
+    await verifyBuildsAndProfile(replacedFileLabel);
     expect(contents()).toContain(reference(bound(planned)));
+    expect(contents()).toContain('فایل‌های چکیدهٔ ساخت قبلی و ساخت جایگزین‌شده');
     expect(contents()).toMatch(plannedRollback);
     expect(contents()).not.toContain('ساخت ردشده');
     select(picker, file(raw));
@@ -2658,7 +2770,7 @@ describe('local recovery review checklist', () => {
   it('matches the exact export in a new session only after fresh local checks', async () => {
     const first = open();
     await load(first.input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     const saved = reviewFile(contents());
     first.unmount();
@@ -2668,7 +2780,7 @@ describe('local recovery review checklist', () => {
     await load(input);
     await verifySet();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
-    compare();
+    await verifyBuildsAndProfile();
     const picker = screen.getByLabelText(reviewPicker);
     expect(screen.queryByText(reviewMatch)).toBeNull();
     select(picker, saved);
@@ -2689,7 +2801,7 @@ describe('local recovery review checklist', () => {
   it('compares every byte, including unchecked tasks, and ignores a late match', async () => {
     const { input } = open();
     await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     const picker = screen.getByLabelText(reviewPicker);
     const text = contents();
@@ -2717,7 +2829,7 @@ describe('local recovery review checklist', () => {
   it('fails closed on ambiguous or unreadable reviews without displaying local details', async () => {
     const { input, container } = open();
     await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     const picker = screen.getByLabelText(reviewPicker);
     const saved = reviewFile(contents());
@@ -2738,7 +2850,7 @@ describe('local recovery review checklist', () => {
     const { input } = open();
     await load(input);
     await verifySet();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeVisible();
     const finish = selectPendingFile(
       screen.getByLabelText(previousFileLabel),
@@ -2749,10 +2861,15 @@ describe('local recovery review checklist', () => {
     await act(finish);
     expect(link()).toBeNull();
     change(expectedPin, previous.pin);
-    expect(link()).toBeVisible();
+    expect(link()).toBeNull();
+    select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
+    expect(await screen.findByRole('link', download)).toBeVisible();
     change(rejectedPin, previous.pin);
     expect(link()).toBeNull();
     change(rejectedPin, candidate.pin);
+    expect(link()).toBeNull();
+    select(screen.getByLabelText(rejectedFileLabel), digestFile(candidate.pin));
+    expect(await screen.findByRole('link', download)).toBeVisible();
     change(expectedProfile, source);
     expect(link()).toBeNull();
     change(expectedProfile, targetDigest);
@@ -2775,12 +2892,12 @@ describe('local recovery review checklist', () => {
     select(input, file(backup));
     select(await screen.findByLabelText(reportLabel), file(bound(province)));
     await screen.findByLabelText(expectedPin);
-    compare();
+    await verifyBuildsAndProfile();
     await verifySet();
     expect(link()).toBeNull();
     expect(screen.getByText('فهرست بازیابی همین بسته را هم انتخاب کنید.')).toBeVisible();
     await load(input);
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(bound(province)));
@@ -2793,7 +2910,7 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByText(reviewMatch)).toBeNull();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
     await reloading;
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeNull();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
     await verifySet();
@@ -2813,7 +2930,7 @@ describe('local recovery review checklist', () => {
     const { input } = open();
     const picker = await load(input);
     await verifySet();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeVisible();
     let finish!: (value: ArrayBuffer) => void;
     const pending = new Promise<ArrayBuffer>((resolve) => {
@@ -2825,13 +2942,13 @@ describe('local recovery review checklist', () => {
     await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
     select(picker, file(bound(planned)));
     await screen.findByLabelText(replacedPin);
-    compare(replacedPin);
+    await verifyBuildsAndProfile(replacedFileLabel);
     await act(async () => finish(new ArrayBuffer(32)));
     expect(contents()).toContain(reference(bound(planned)));
     const decoded = file(bound(province));
     select(picker, { ...decoded, size: decoded.size + 3 });
     expect(await screen.findByText(/شناسهٔ بسته محاسبه نشد/)).toBeVisible();
-    compare();
+    await verifyBuildsAndProfile();
     expect(link()).toBeNull();
   });
 });
