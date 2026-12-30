@@ -1,5 +1,10 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { IssuanceFixtureRecovery, type IssuanceFixtureStorage } from './issuance-fixture-recovery';
+import {
+  type IssuanceFixtureDatabase,
+  IssuanceFixtureRecovery,
+  type IssuanceFixtureStorage,
+  issuanceFixtureSchema,
+} from './issuance-fixture-recovery';
 import { IssuancePostingFixtureStore } from './issuance-posting-simulation';
 
 const organizationId = 'ORG-TEST-BUYER';
@@ -58,6 +63,7 @@ const buyer = {
 const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
 const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
 const recovered = { status: 'SIMULATED', addedPoints: -30 };
+const offset = { ...scope, ruleId: target.ruleId, revokedAt: revoked.revokedAt, points: -30 };
 
 function fixture(saved: unknown = row) {
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>().mockResolvedValue(revoked);
@@ -99,9 +105,7 @@ it('rechecks the owner after every restart and nets only the capped points once'
   expect(readIssuance).toHaveBeenCalledTimes(6);
   expect(readIssuance).toHaveBeenCalledWith(organizationId, scope.issuanceId);
   expect(append).toHaveBeenCalledTimes(1);
-  expect(offsets).toStrictEqual([
-    { ...scope, ruleId: target.ruleId, revokedAt: revoked.revokedAt, points: -30 },
-  ]);
+  expect(offsets).toStrictEqual([offset]);
   const statement = () => store?.myStatement(scope.issuanceId);
   expect(runWithContext(buyer, statement)).toStrictEqual({
     originalPoints: '30',
@@ -208,3 +212,133 @@ it('never appends for foreign, future or disabled owner evidence or repairs a co
     expect(readIssuance).not.toHaveBeenCalled();
     expect(append).toHaveBeenCalledTimes(1);
   }));
+
+describe('offline PostgreSQL recovery adapter', () => {
+  const runId = '11111111-1111-4111-8111-111111111111';
+
+  function adapter() {
+    const { owner, readIssuance } = fixture();
+    const read = jest.fn();
+    const insert = jest.fn().mockResolvedValue(1);
+    const commit = jest.fn();
+    const transaction = jest.fn();
+    const db: IssuanceFixtureDatabase = {
+      $transaction: async (work, options) => {
+        transaction(options);
+        const result = await work({ $queryRaw: read, $executeRaw: insert });
+        await commit();
+        return result;
+      },
+    };
+    const restart = (id = runId) => IssuanceFixtureRecovery.postgres(owner, db, id);
+    const recover = () => restart().reconcile(target, asOf);
+    return { restart, recover, read, insert, commit, transaction, readIssuance };
+  }
+
+  it('rejects arbitrary schema names, non-test use and unauthorized scopes before storage', async () => {
+    const { restart, recover, transaction, readIssuance } = adapter();
+    for (const id of ['public', 'issuance_' + runId, runId + '.offsets', runId + '"']) {
+      expect(() => restart(id)).toThrow('Invalid issuance fixture');
+    }
+    expect(await runWithContext(buyer, recover)).toStrictEqual(refused);
+    expect(await runWithContext({ ...system, organizationId: foreign }, recover)).toStrictEqual(
+      refused,
+    );
+    const instance = restart();
+    const mode = jest.replaceProperty(process, 'env', { NODE_ENV: 'production' });
+    try {
+      expect(() => restart()).toThrow('Invalid issuance fixture');
+      expect(await runWithContext(system, () => instance.reconcile(target, asOf))).toStrictEqual(
+        refused,
+      );
+    } finally {
+      mode.restore();
+    }
+    expect(transaction).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+
+  it('locks a scoped points-only grant before reading offsets and binds the exact append', () =>
+    runWithContext(system, async () => {
+      const { recover, read, insert, transaction, readIssuance } = adapter();
+      const schema = issuanceFixtureSchema(runId);
+      expect(schema.sql).toBe('issuance_11111111111141118111111111111111');
+      read.mockResolvedValueOnce([row]).mockResolvedValueOnce([]);
+      expect(await recover()).toStrictEqual(recovered);
+      expect(transaction).toHaveBeenCalledWith({ isolationLevel: 'ReadCommitted' });
+      expect(read).toHaveBeenNthCalledWith(
+        1,
+        expect.arrayContaining([
+          expect.stringContaining('t.organization_id = r.organization_id'),
+          expect.stringContaining(
+            'NOT r.monetised AND r.credit_amount_minor = 0 AND r.journal_id IS NULL',
+          ),
+          expect.stringContaining('FOR UPDATE OF r, t'),
+        ]),
+        schema,
+        organizationId,
+        target.grantId,
+        target.ruleId,
+        scope.issuanceId,
+        scope.beneficiaryUserId,
+        'FIXTURE_ISSUANCE_',
+      );
+      expect(read).toHaveBeenNthCalledWith(
+        2,
+        expect.anything(),
+        schema,
+        organizationId,
+        target.grantId,
+      );
+      expect(insert).toHaveBeenCalledWith(
+        expect.anything(),
+        schema,
+        organizationId,
+        target.grantId,
+        expect.any(String),
+      );
+      const snapshot: unknown = insert.mock.calls[0]?.[4];
+      if (typeof snapshot !== 'string') throw new Error('Missing fixture offset');
+      expect(JSON.parse(snapshot)).toStrictEqual(offset);
+
+      readIssuance
+        .mockResolvedValueOnce({ ...revoked, organizationId: foreign })
+        .mockRejectedValueOnce(new Error('offline'));
+      for (const result of [refused, unavailable, { status: 'REPLAY', addedPoints: 0 }]) {
+        read.mockResolvedValueOnce([row]).mockResolvedValueOnce([{ snapshot: offset }]);
+        expect(await recover()).toStrictEqual(result);
+      }
+      expect(readIssuance).toHaveBeenCalledTimes(4);
+      expect(insert).toHaveBeenCalledTimes(1);
+    }));
+
+  it('stops at the grant lock if no scoped grant matches', () =>
+    runWithContext(system, async () => {
+      const { recover, read, insert, readIssuance } = adapter();
+      read.mockResolvedValueOnce([]);
+      expect(await recover()).toStrictEqual(refused);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+    }));
+
+  it.each(['zero writes', 'insert error', 'commit error'])(
+    'does not acknowledge or leak a failed transaction (%s)',
+    (failure) =>
+      runWithContext(system, async () => {
+        const { recover, read, insert, commit } = adapter();
+        if (failure === 'zero writes') insert.mockResolvedValueOnce(0);
+        if (failure === 'insert error') insert.mockRejectedValueOnce(new Error('private row'));
+        if (failure === 'commit error')
+          commit.mockRejectedValueOnce(new Error('private transaction'));
+        read.mockResolvedValueOnce([row]).mockResolvedValueOnce([]);
+        await expect(recover()).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Issuance fixture transaction failed',
+        });
+        expect(commit).toHaveBeenCalledTimes(failure === 'commit error' ? 1 : 0);
+        read.mockResolvedValueOnce([row]).mockResolvedValueOnce([]);
+        expect(await recover()).toStrictEqual(recovered);
+      }),
+  );
+});
