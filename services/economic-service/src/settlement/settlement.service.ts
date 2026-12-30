@@ -102,15 +102,50 @@ const settlementJournalSelect = {
 } satisfies Prisma.JournalSelect;
 
 type SettlementJournal = Prisma.JournalGetPayload<{ select: typeof settlementJournalSelect }>;
+type PostingLeg = SettlementJournal['entries'][number];
+
+function hasLeg(
+  entries: readonly PostingLeg[],
+  currency: string,
+  direction: 'DEBIT' | 'CREDIT',
+  purpose: 'ESCROW' | 'WALLET' | 'COMMISSION_REVENUE',
+  owner: string,
+  amount: bigint,
+): boolean {
+  return entries.some(
+    (entry) =>
+      entry.direction === direction &&
+      entry.account?.purpose === purpose &&
+      entry.account.accountType === PURPOSE_TYPE[purpose] &&
+      entry.account.organizationId === owner &&
+      entry.account.currency === currency &&
+      entry.organizationId === owner &&
+      entry.amountMinor === amount &&
+      entry.currency === currency,
+  );
+}
 
 const settlementHoldSelect = {
+  organizationId: true,
+  reference: true,
+  referenceType: true,
+  walletId: true,
+  wallet: { select: { id: true, organizationId: true, currency: true } },
   status: true,
+  placedJournalId: true,
   resolvedJournalId: true,
   amountMinor: true,
   currency: true,
 } satisfies Prisma.WalletHoldSelect;
 
 type SettlementHold = Prisma.WalletHoldGetPayload<{ select: typeof settlementHoldSelect }>;
+type SettlementPosting = {
+  row: SettlementRow;
+  journal: SettlementJournal;
+  holds: SettlementHold[];
+};
+
+const FUNDING_LEG_COUNT = 2;
 
 function settlementTransactionWhere(row: SettlementRow): Prisma.TransactionWhereInput {
   return {
@@ -329,24 +364,18 @@ export class SettlementService {
   ): Promise<void> {
     // The caller can be a delegate. Read only the authorised payer's original journal,
     // including the payee and platform legs that a single tenant cannot see alone.
-    const posting = await runUnscoped(
-      'verify the authorised settlement across its counterparties',
-      () =>
-        this.prisma.client.journal.findFirst({
-          where: settlementJournalWhere(settlement),
-          select: settlementJournalSelect,
-        }),
-    );
-    const journal = this.requireSettlementJournal(settlement, posting, invalid);
-    const holds = await runUnscoped(
-      'verify the authorised payer’s transaction holds for settlement detail or replay',
-      () =>
-        this.prisma.client.walletHold.findMany({
-          where: settlementHoldWhere(settlement),
-          select: settlementHoldSelect,
-        }),
-    );
-    this.verifySettlementEntries(settlement, journal, holds, invalid);
+    await runUnscoped('verify the authorised settlement across its counterparties', async () => {
+      const posting = await this.prisma.client.journal.findFirst({
+        where: settlementJournalWhere(settlement),
+        select: settlementJournalSelect,
+      });
+      const journal = this.requireSettlementJournal(settlement, posting, invalid);
+      const holds = await this.prisma.client.walletHold.findMany({
+        where: settlementHoldWhere(settlement),
+        select: settlementHoldSelect,
+      });
+      await this.verifySettlementPostings([{ row: settlement, journal, holds }], invalid);
+    });
   }
 
   private requireSettlementJournal(
@@ -368,12 +397,84 @@ export class SettlementService {
     return journal;
   }
 
+  /** A release proves where escrow went. Its own placement must also prove
+   * where the full amount came from, even after a later settlement reversal. */
+  private async verifySettlementPostings(
+    postings: Iterable<SettlementPosting>,
+    invalid: () => RastaError,
+  ): Promise<void> {
+    const funding = new Map<string, { row: SettlementRow; entries: PostingLeg[] }>();
+    for (const { row, journal, holds } of postings) {
+      const release = this.verifySettlementEntries(row, journal, holds, invalid);
+      if (!release) continue;
+      const id = release.placedJournalId;
+      if (!id || id === journal.id || funding.has(id)) throw invalid();
+      funding.set(id, { row, entries: [] });
+    }
+    if (!funding.size) return;
+
+    // Load only the payer's legs for the exact placements on this page. Count
+    // all legs on each journal so the payer filter cannot mask an extra leg.
+    const entries = await this.prisma.client.ledgerEntry.findMany({
+      where: {
+        OR: Array.from(funding, ([journalId, { row }]) => ({
+          journalId,
+          organizationId: row.organizationId,
+          journal: {
+            organizationId: row.organizationId,
+            transactionId: row.transactionId,
+            journalType: 'FUNDS_HELD' as const,
+          },
+        })),
+      },
+      take: FUNDING_LEG_COUNT * funding.size + 1,
+      select: {
+        ...settlementJournalSelect.entries.select,
+        journal: {
+          select: {
+            id: true,
+            organizationId: true,
+            transactionId: true,
+            journalType: true,
+            reversesId: true,
+            reversedBy: { select: { id: true } },
+            _count: { select: { entries: true } },
+          },
+        },
+      },
+    });
+    for (const entry of entries) {
+      const { journal } = entry;
+      const placement = funding.get(journal.id);
+      if (
+        !placement ||
+        journal.organizationId !== placement.row.organizationId ||
+        journal.transactionId !== placement.row.transactionId ||
+        journal.journalType !== 'FUNDS_HELD' ||
+        journal.reversesId !== null ||
+        journal.reversedBy !== null ||
+        journal._count.entries !== FUNDING_LEG_COUNT
+      )
+        throw invalid();
+      placement.entries.push(entry);
+    }
+    for (const { row, entries: legs } of funding.values()) {
+      const { organizationId, currency, grossAmountMinor } = row;
+      if (
+        legs.length !== FUNDING_LEG_COUNT ||
+        !hasLeg(legs, currency, 'DEBIT', 'WALLET', organizationId, grossAmountMinor) ||
+        !hasLeg(legs, currency, 'CREDIT', 'ESCROW', organizationId, grossAmountMinor)
+      )
+        throw invalid();
+    }
+  }
+
   private verifySettlementEntries(
     settlement: SettlementRow,
     journal: SettlementJournal,
     holds: readonly SettlementHold[],
     invalid: () => RastaError,
-  ): void {
+  ): SettlementHold | undefined {
     const { organizationId, payeeOrganizationId } = settlement;
     const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
     // A direct debit requires no resolution. A conflicting or second resolution
@@ -385,35 +486,36 @@ export class SettlementService {
       resolutions.length > 1 ||
       (release &&
         (release.status !== 'RELEASED' ||
+          release.organizationId !== organizationId ||
+          release.referenceType !== 'TRANSACTION' ||
+          release.reference !== settlement.transactionId ||
+          !release.walletId ||
+          release.wallet?.id !== release.walletId ||
+          release.wallet.organizationId !== organizationId ||
+          release.wallet.currency !== currency ||
           release.amountMinor !== grossAmountMinor ||
           release.currency !== currency))
     )
       throw invalid();
 
-    const hasLeg = (
-      direction: 'DEBIT' | 'CREDIT',
-      purpose: 'ESCROW' | 'WALLET' | 'COMMISSION_REVENUE',
-      owner: string,
-      amount: bigint,
-    ): boolean =>
-      journal.entries.some(
-        (entry) =>
-          entry.direction === direction &&
-          entry.account?.purpose === purpose &&
-          entry.account.accountType === PURPOSE_TYPE[purpose] &&
-          entry.account.organizationId === owner &&
-          entry.account.currency === currency &&
-          entry.organizationId === owner &&
-          entry.amountMinor === amount &&
-          entry.currency === currency,
-      );
+    const { entries } = journal;
     const expectedCount = 1 + Number(netAmountMinor > 0n) + Number(commissionAmountMinor > 0n);
     if (
-      journal.entries?.length !== expectedCount ||
-      !hasLeg('DEBIT', release ? 'ESCROW' : 'WALLET', organizationId, grossAmountMinor) ||
-      (netAmountMinor > 0n && !hasLeg('CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
+      entries?.length !== expectedCount ||
+      !hasLeg(
+        entries,
+        currency,
+        'DEBIT',
+        release ? 'ESCROW' : 'WALLET',
+        organizationId,
+        grossAmountMinor,
+      ) ||
+      (netAmountMinor > 0n &&
+        !hasLeg(entries, currency, 'CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
       (commissionAmountMinor > 0n &&
         !hasLeg(
+          entries,
+          currency,
           'CREDIT',
           'COMMISSION_REVENUE',
           this.ledger.ownerOf('COMMISSION_REVENUE', organizationId),
@@ -421,6 +523,7 @@ export class SettlementService {
         ))
     )
       throw invalid();
+    return release;
   }
 
   returnReversal(
@@ -1065,14 +1168,7 @@ export class SettlementService {
       select: settlementJournalSelect,
     });
     const byJournal = new Map(journals.map((journal) => [journal.id, journal]));
-    const postings = new Map<
-      string,
-      {
-        row: SettlementRow;
-        journal: SettlementJournal;
-        holds: SettlementHold[];
-      }
-    >();
+    const postings = new Map<string, SettlementPosting>();
     for (const row of rows) {
       if (postings.has(row.transactionId)) throw invalid();
       const journal = this.requireSettlementJournal(row, byJournal.get(row.journalId), invalid);
@@ -1081,16 +1177,14 @@ export class SettlementService {
 
     const holds = await this.prisma.client.walletHold.findMany({
       where: { OR: rows.map(settlementHoldWhere) },
-      select: { ...settlementHoldSelect, organizationId: true, reference: true },
+      select: settlementHoldSelect,
     });
     for (const hold of holds) {
       const posting = postings.get(hold.reference);
       if (!posting || hold.organizationId !== posting.row.organizationId) throw invalid();
       posting.holds.push(hold);
     }
-    for (const { row, journal, holds } of postings.values()) {
-      this.verifySettlementEntries(row, journal, holds, invalid);
-    }
+    await this.verifySettlementPostings(postings.values(), invalid);
   }
 
   /**
