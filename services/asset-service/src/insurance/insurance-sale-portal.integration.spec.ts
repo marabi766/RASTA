@@ -18,6 +18,7 @@ import {
 } from '../../test/insurance-portal';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
+import { hashRequest } from '../asset/idempotency';
 import type { LocalQuoteAdapter } from './insurance-quote-comparison';
 import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
@@ -737,6 +738,34 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       confirmation,
     ]);
     noDispatch(replaceOnPost);
+    expect(replaceOnPost.quote).not.toHaveBeenCalled();
+  });
+
+  it('lets the interactive review offer fresh terms after refusal without replaying the sale', async () => {
+    const { tokens, confirmation } = await review();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    replaceOnPost = adapter('replacement-b');
+    const result = await portal.confirmInsuranceSimulation(
+      session,
+      assetId,
+      null,
+      confirmation,
+      'CONFIRM',
+    );
+    expect(result).toMatchObject({
+      kind: 'CHANGED',
+      replacement: { kind: 'COMPARISON', tokens: { sampleB: expect.any(String) } },
+    });
+    expectNotDisclosed(result, [
+      ...bindings,
+      sampleB.adapterId,
+      replaceOnPost.adapterId,
+      tokens.sampleB,
+      confirmation,
+    ]);
+    expect(posts).toEqual([{ key: expect.any(String), body: submission(), status: 422 }]);
+    expect(replaceOnPost.quote).toHaveBeenCalledTimes(1);
+    noDispatch(replaceOnPost);
   });
 
   it('requires fresh review for a one-rial increase beyond the safe integer range', async () => {
@@ -986,6 +1015,61 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(fetch).toHaveBeenCalledTimes(calls);
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads only the sealed sale after rollover and retirement, with both proofs bound to the review', async () => {
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    sampleB.quote.mockImplementation(async (window) => ({ window, offer: highPremium }));
+    const { confirmation, recoveryKey, recoveryReference, tokens } = await review(highPremium);
+    const unsubmitted = await reviewToken(tokens.sampleB, highPremium);
+    const expected = { ...simulated, offer: highPremium };
+    await expect(confirm(confirmation)).resolves.toEqual(expected);
+    const original = z.object({ reference: z.string().min(1) }).parse(replies[0]);
+    const attemptReference = hashRequest({
+      organizationId: session.organizationId,
+      key: posts[0]?.key,
+    });
+    const reads = bindings.length;
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    jest.setSystemTime(tomorrow);
+    const replacement = adapter('replacement-b');
+    await replace(replacement);
+    const recover = (reference = recoveryReference) =>
+      portal.recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, reference, 'SAVED');
+    await expect(recover()).resolves.toEqual(expected);
+    expect(posts[1]?.body).toEqual({
+      operation: 'NEW_SALE_REVIEW_RECOVERY',
+      receipt: 'BOUND_V1',
+      review: { selection: submission(highPremium).selection, attemptReference },
+    });
+    expect(replies[1]).toMatchObject(original);
+    await expect(recover(unsubmitted.recoveryReference)).resolves.toEqual({ kind: 'UNVERIFIED' });
+    for (const proof of ['receiptProof', 'saleAdapterProof'] as const) {
+      corruptProof = proof;
+      await expect(recover()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    }
+    corruptProof = false;
+    transferOnPost = true;
+    await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(new Set(posts.map(({ key }) => key)).size).toBe(6);
+    expect(bindings).toHaveLength(reads);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(replacement.simulate).not.toHaveBeenCalled();
+    for (const provider of [sampleA, sampleB, replacement]) {
+      expect(provider.quote).not.toHaveBeenCalled();
+      expect(provider.lookup).not.toHaveBeenCalled();
+    }
+    expectNotDisclosed(audit.mock.calls, [
+      recoveryReference,
+      unsubmitted.recoveryReference,
+      attemptReference,
+      original.reference,
+      ...bindings,
+      highPremium.premiumMinor,
+    ]);
   });
 
   it('recovers the expired sale only with the original adapter and intact evidence', async () => {

@@ -58,11 +58,12 @@ import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   NewSaleIssuanceAdapter,
-  insuranceSimulationBodySchema,
+  newSaleReviewSchema,
   type FixtureAcknowledgementStore,
   type FixtureDispatchScenario,
   type InsuranceSimulationBody,
   type NewSaleProvider,
+  type NewSaleReview,
   type Recovery,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
@@ -424,21 +425,21 @@ export class InsuranceService {
     );
   }
 
-  async recoverNewSale(assetId: string, review?: InsuranceSimulationBody): Promise<Recovery> {
+  async recoverNewSale(assetId: string, review?: NewSaleReview): Promise<Recovery> {
     if (review === undefined)
       return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () => this.newSales.recover(assetId));
 
     return this.auditNewSale<Recovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
-      const target = insuranceSimulationBodySchema.safeParse(review);
+      const target = newSaleReviewSchema.safeParse(review);
       if (!target.success || !target.data.selection.adapterBinding)
         throw RastaError.validation([], 'Invalid new-sale review');
-      const { selection } = target.data;
-      // Sale quotes bind the actor and ownership history inside the adapter
-      // binding. Only use the live ownership after matching that original proof.
+      const { selection, attemptReference } = target.data;
+      // Discovery needs the live adapter. An exact receipt instead verifies
+      // the original adapter against the sealed, owner-scoped request.
       const { ownershipBinding, saleBindings } = await this.newSaleStatusAccess(assetId);
-      if (saleBindings[selection.sample] !== selection.adapterBinding)
+      if (!attemptReference && saleBindings[selection.sample] !== selection.adapterBinding)
         return { status: 'UNVERIFIED' };
-      return this.newSales.recover(assetId, { selection, ownershipBinding });
+      return this.newSales.recover(assetId, { ...target.data, ownershipBinding });
     });
   }
 

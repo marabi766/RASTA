@@ -10854,6 +10854,48 @@ describe('saved new-sale simulation in policy history', () => {
       expect(history().queryByRole('link', freshSale)).toBeNull();
     }
 
+    function readSavedSale(): void {
+      fireEvent.click(history().getByRole('button', enter));
+      fireEvent.click(history().getByRole('checkbox', { name: /فقط رسید ذخیره‌شده/ }));
+      submitReference(missing);
+    }
+
+    it('reads the exact saved sale without a status lookup or changing history', async () => {
+      const read = jest.mocked(submitReviewedNewSaleRecovery).mockResolvedValueOnce(receipt);
+      const { container } = render(page());
+      readSavedSale();
+      expect(await history().findByRole('heading', heading)).toBeVisible();
+      expect(read).toHaveBeenCalledWith(
+        scope.assetId,
+        scope.recoveryKey,
+        missing,
+        expect.any(FormData),
+        'SAVED',
+      );
+      expect(Array.from(read.mock.calls[0]![3].entries())).toEqual([[CSRF_FIELD, scope.csrfToken]]);
+      expect(container.innerHTML).not.toContain(missing);
+      expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      expect(check).not.toHaveBeenCalled();
+      expectOnlyStatus();
+    });
+
+    it.each([
+      ['UNVERIFIED', /رسید ذخیره‌شده برای این شناسه تأیید نشد/],
+      ['EXPIRED', /مهلت نمایش این رسید خرید بیمه پایان یافته است/],
+      ['DENIED', /اجازهٔ پیگیری این درخواست خرید بیمه را ندارید/],
+      ['TERMS_CHANGED', /شرایط پیشنهاد تغییر کرده است/],
+    ] as const)('keeps %s distinct without falling back to another sale', async (kind, message) => {
+      jest.mocked(submitReviewedNewSaleRecovery).mockResolvedValueOnce({ kind });
+      render(page());
+      readSavedSale();
+      expect(await history().findByText(message)).toBeVisible();
+      expectNoReceiptEvidence();
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+      expect(check).not.toHaveBeenCalled();
+      expectOnlyStatus();
+    });
+
     describe('comparing recovered new-sale receipts', () => {
       const recovered = {
         ...receipt,

@@ -2971,6 +2971,7 @@ function ReceiptPairResult({
 }
 
 type EarlierReceiptsProps = ReceiptViewProps & {
+  recoveryKey: string | undefined;
   slot: string;
   pendingReference: string;
   policyLabel?: string;
@@ -3316,7 +3317,7 @@ function ReadOnlyReceiptList({
   policyLabel = '',
   references,
   recovered,
-}: EarlierReceiptListProps & {
+}: Omit<EarlierReceiptListProps, 'recoveryKey'> & {
   recovered?: RecoveredReceipt & ReceiptRecoveryActions;
 }): ReactElement {
   const isActive = useReceiptScopeActive();
@@ -3803,6 +3804,7 @@ type KnownReceiptResult = RecoveredReceipt | { kind: 'TERMS_CHANGED' } | string 
 
 function KnownReceipt({
   review,
+  recoveryKey,
   samples,
   refresh,
   renewalHref,
@@ -3818,6 +3820,7 @@ function KnownReceipt({
   saveReceipt,
 }: ReceiptViewProps &
   ReceiptRecoveryActions & {
+    recoveryKey: string | undefined;
     slot: string;
     references: string[];
     pendingReference?: string;
@@ -3836,7 +3839,7 @@ function KnownReceipt({
     async (_, reference) => {
       if (!isReference(reference)) return fieldLabel + ' معتبر نیست.';
       if (
-        (!renewal || pendingReference) &&
+        ((!renewal && !savedOnly) || pendingReference) &&
         (reference === pendingReference || references.includes(reference))
       )
         return renewal
@@ -3846,25 +3849,28 @@ function KnownReceipt({
       const current = (): boolean =>
         isActive() && matchesReceiptList(slot, references, pendingReference);
       if ((renewal && !review.renewalPolicyId) || !current()) return null;
-      if (savedOnly && review.renewalPolicyId) {
+      if (savedOnly) {
+        const target = review.renewalPolicyId ?? recoveryKey;
+        if (!target || (!renewal && !isReference(target))) return RECEIPT_RETRY_MESSAGE;
         const form = new FormData();
         form.set(CSRF_FIELD, review.csrfToken);
         try {
-          const saved = await submitReviewedRenewalRecovery(
-            review.assetId,
-            review.renewalPolicyId,
-            reference,
-            form,
-            'SAVED',
-          );
+          const read = renewal ? submitReviewedRenewalRecovery : submitReviewedNewSaleRecovery;
+          const saved = await read(review.assetId, target, reference, form, 'SAVED');
           if (!current()) return null;
           if (saved.kind === 'SIMULATED') return { reference, receipt: saved };
           if (saved.kind === 'REFUSED') return reviewMessage(saved);
           if (saved.kind === 'TERMS_CHANGED') return { kind: 'TERMS_CHANGED' };
           return {
-            UNVERIFIED: 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ تمدید مشخص نیست.',
-            EXPIRED: 'مهلت نمایش این رسید تمدید پایان یافته است.',
-            DENIED: 'اجازهٔ پیگیری این درخواست تمدید را ندارید.',
+            UNVERIFIED: renewal
+              ? 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ تمدید مشخص نیست.'
+              : 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.',
+            EXPIRED: renewal
+              ? 'مهلت نمایش این رسید تمدید پایان یافته است.'
+              : 'مهلت نمایش این رسید خرید بیمه پایان یافته است.',
+            DENIED: renewal
+              ? 'اجازهٔ پیگیری این درخواست تمدید را ندارید.'
+              : 'اجازهٔ پیگیری این درخواست خرید بیمه را ندارید.',
             UNAVAILABLE: RECEIPT_RETRY_MESSAGE,
           }[saved.kind];
         } catch {
@@ -3944,7 +3950,7 @@ function KnownReceipt({
             onChange={() => setEdited(true)}
             disabled={pending}
           />
-          {renewal && (
+          {(renewal || isReference(recoveryKey)) && (
             <label htmlFor={savedOnlyId} className="flex items-center gap-2 text-sm">
               <input
                 id={savedOnlyId}
@@ -4307,6 +4313,7 @@ function ReceiptHistoryContent({
         {result?.kind === 'RECEIPT_RETRY' && result.statusRetry && isReference(recoveryKey) && (
           <EarlierReceipts
             review={review}
+            recoveryKey={recoveryKey}
             refresh={refresh}
             samples={samples}
             renewalHref={renewalHref}
@@ -4348,6 +4355,7 @@ function ReceiptHistoryContent({
       <KnownReceipt
         key={JSON.stringify([historyKey, renewalComparisonHref, renewalContext])}
         review={review}
+        recoveryKey={recoveryKey}
         saleContext={saleContext}
         renewalContext={renewalContext}
         freshSaleComparison={freshSaleComparison}
@@ -5491,6 +5499,7 @@ function OfferReview({
         {!pending && slot && state.kind === 'RETRY' && state.statusRetry && (
           <EarlierReceipts
             review={review}
+            recoveryKey={review.recoveryKey}
             refresh={refresh}
             samples={samples}
             renewalHref={renewalHref}

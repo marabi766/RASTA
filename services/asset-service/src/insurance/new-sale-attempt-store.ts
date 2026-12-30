@@ -8,6 +8,7 @@ const renewalEndpoint = 'insurance:renewal:fixture:v1';
 const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
 const recoveryPageSize = 256;
 const digest = /^[a-f0-9]{64}$/;
+export const attemptReferenceSchema = z.string().regex(digest);
 const taggedClaim = /^v2\.([a-f0-9]{64})\.(.+)$/;
 // v3 adds the opaque offer (44 bytes, unpadded base64url) to a bound claim.
 const pricedClaim = /^v3\.([a-f0-9]{64})\.([A-Za-z0-9_-]{59})\.(.+)$/;
@@ -238,10 +239,13 @@ export class NewSaleAttemptStore {
 
   // An exact recovery can only disclose a previously sealed receipt. It must
   // never turn an open claim or an uncertain dispatch into a provider lookup.
-  async savedRenewal(request: AttemptKey): Promise<Receipt | null> {
-    if (!('recheckRenewal' in request) || !request.recoveryTag) return null;
+  async savedReceipt(
+    request: AttemptKey,
+    matchesWindow?: (createdAt: Date) => boolean,
+  ): Promise<Receipt | null> {
+    if (!request.recoveryTag) return null;
     try {
-      const saved = await this.readAttempt(request, 'RECEIPT');
+      const saved = await this.readAttempt(request, 'RECEIPT', matchesWindow);
       return saved?.outcome?.status === 'SIMULATED' ? saved.outcome : null;
     } catch (error) {
       if (error instanceof RastaError) throw error;
@@ -256,14 +260,23 @@ export class NewSaleAttemptStore {
   private async readAttempt(
     request: AttemptKey,
     purpose: 'STATUS' | 'RECEIPT',
+    matchesWindow?: (createdAt: Date) => boolean,
   ): Promise<Attempt | null> {
+    const identity = scope(request);
     const row = await this.prisma.client.idempotencyKey.findFirst({
       where: {
-        ...scope(request),
+        ...identity,
         ...(purpose === 'RECEIPT' && { requestHash: request.requestHash }),
       },
     });
     if (!row) return null;
+    if (
+      purpose === 'RECEIPT' &&
+      (row.organizationId !== identity.organizationId ||
+        row.endpoint !== identity.endpoint ||
+        row.key !== identity.key)
+    )
+      return null;
     if (row.requestHash !== request.requestHash) {
       if (purpose === 'RECEIPT') return null;
       throw RastaError.idempotencyKeyReused();
@@ -274,6 +287,16 @@ export class NewSaleAttemptStore {
       throw RastaError.internal('Invalid insurance simulation record');
     }
     if (purpose === 'RECEIPT' && !claim.tag) return null;
+    // A retired sale adapter cannot supply missing terms. Only a protected
+    // price and the original UTC claim day can corroborate that review.
+    if (
+      purpose === 'RECEIPT' &&
+      'recheckNewSale' in request &&
+      (!claim.offer ||
+        !Number.isFinite(row.createdAt?.getTime()) ||
+        !matchesWindow?.(row.createdAt))
+    )
+      return null;
     if (
       row.state === 'IN_PROGRESS' &&
       row.responseBody === null &&

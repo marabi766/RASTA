@@ -2188,12 +2188,15 @@ export async function recoverReviewedInsuranceNewSale(
   assetId: string,
   recoveryKey: string,
   reference: unknown,
+  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
 ): Promise<InsuranceRecoveryResult> {
+  if (mode !== 'REVIEW' && mode !== 'SAVED') return { kind: 'UNVERIFIED' };
   return (
     (await recoverInsuranceReceipt(session, assetId, {
       operation: 'NEW_SALE_REVIEW_RECOVERY',
       recoveryKey,
       reference,
+      mode,
     })) ?? { kind: 'DENIED' }
   );
 }
@@ -2219,7 +2222,12 @@ async function recoverInsuranceReceipt(
         mode: 'REVIEW' | 'SAVED';
       }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string }
-    | { operation: 'NEW_SALE_REVIEW_RECOVERY'; recoveryKey: string; reference: unknown },
+    | {
+        operation: 'NEW_SALE_REVIEW_RECOVERY';
+        recoveryKey: string;
+        reference: unknown;
+        mode: 'REVIEW' | 'SAVED';
+      },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
   const renewal = 'renewalPolicyId' in target;
@@ -2261,7 +2269,7 @@ async function recoverInsuranceReceipt(
   // Match the asset service's tenant-scoped key digest. The original submission
   // key stays inside the authenticated reference and is never replayed here.
   const attemptReference =
-    target.operation === 'RENEWAL_REVIEW_RECOVERY' && target.mode === 'SAVED' && review
+    'mode' in target && target.mode === 'SAVED' && review
       ? createHash('sha256')
           .update(JSON.stringify({ key: review.submissionId, organizationId }))
           .digest('hex')
@@ -2383,10 +2391,13 @@ export async function confirmInsuranceSimulation(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-  operation: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS' = 'CONFIRM',
+  reviewAction?: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS',
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canReviewInsurance(session, assetId) || !insuranceEnabled())
     return undefined;
+  // A standalone confirmation may submit the reviewed terms. Only an explicit
+  // review action can start another comparison after the owner refuses them.
+  const operation = reviewAction === undefined ? 'CONFIRM' : reviewAction;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
   const signed = verifyPayload(session, SIMULATION_PURPOSE, token, confirmationSelection);
@@ -2550,7 +2561,7 @@ export async function confirmInsuranceSimulation(
       // A lookup cannot establish that an earlier dispatch never happened.
       if (operation === 'CONFIRM' && !renewal) {
         if (result.message === SALE_RECEIPT_RETRY) return retry;
-        if (result.message === STALE_SALE_REFUSAL)
+        if (reviewAction === 'CONFIRM' && result.message === STALE_SALE_REFUSAL)
           return comparisonAfterSaleRefusal(session, selection);
       }
       return { kind: 'UNAVAILABLE' };
