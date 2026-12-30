@@ -2608,6 +2608,36 @@ describe('reading', () => {
             expect(denied.urls).toEqual([]);
           });
 
+          it('accepts only the authenticated sale reference and CSRF field for a saved receipt', async () => {
+            const slot = await saleSlot();
+            const { recoveryReference } = await confirmationForm();
+            const form = new FormData();
+            const read = (reference = recoveryReference, scope = slot) =>
+              submitReviewedNewSaleRecovery(ASSET, scope, reference, form, 'SAVED');
+            const denied = answering([]);
+            await withFetch(denied.impl, async () => {
+              jest.mocked(currentSession).mockResolvedValueOnce(null);
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.set('attemptReference', 'a'.repeat(64));
+              expect(await read()).toEqual({ kind: 'UNAVAILABLE' });
+              form.delete('attemptReference');
+              expect(await read(recoveryReference, 'stale')).toEqual({ kind: 'DENIED' });
+              expect(await read(recoveryReference + 'x')).toEqual({ kind: 'UNVERIFIED' });
+              expect(
+                await submitReviewedNewSaleRecovery(
+                  ASSET,
+                  slot,
+                  recoveryReference,
+                  form,
+                  'bad' as 'SAVED',
+                ),
+              ).toEqual({ kind: 'UNVERIFIED' });
+            });
+            expect(denied.urls).toEqual([]);
+          });
+
           it('verifies the reviewed purpose, original adapter, overlap and exact signed rial amounts before showing a sale', async () => {
             const slot = await saleSlot();
             const { recoveryReference } = await confirmationForm();

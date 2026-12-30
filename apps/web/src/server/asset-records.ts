@@ -2188,12 +2188,15 @@ export async function recoverReviewedInsuranceNewSale(
   assetId: string,
   recoveryKey: string,
   reference: unknown,
+  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
 ): Promise<InsuranceRecoveryResult> {
+  if (mode !== 'REVIEW' && mode !== 'SAVED') return { kind: 'UNVERIFIED' };
   return (
     (await recoverInsuranceReceipt(session, assetId, {
       operation: 'NEW_SALE_REVIEW_RECOVERY',
       recoveryKey,
       reference,
+      mode,
     })) ?? { kind: 'DENIED' }
   );
 }
@@ -2219,7 +2222,12 @@ async function recoverInsuranceReceipt(
         mode: 'REVIEW' | 'SAVED';
       }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string }
-    | { operation: 'NEW_SALE_REVIEW_RECOVERY'; recoveryKey: string; reference: unknown },
+    | {
+        operation: 'NEW_SALE_REVIEW_RECOVERY';
+        recoveryKey: string;
+        reference: unknown;
+        mode: 'REVIEW' | 'SAVED';
+      },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
   const renewal = 'renewalPolicyId' in target;
@@ -2261,7 +2269,7 @@ async function recoverInsuranceReceipt(
   // Match the asset service's tenant-scoped key digest. The original submission
   // key stays inside the authenticated reference and is never replayed here.
   const attemptReference =
-    target.operation === 'RENEWAL_REVIEW_RECOVERY' && target.mode === 'SAVED' && review
+    'mode' in target && target.mode === 'SAVED' && review
       ? createHash('sha256')
           .update(JSON.stringify({ key: review.submissionId, organizationId }))
           .digest('hex')
