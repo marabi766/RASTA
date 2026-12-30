@@ -799,7 +799,13 @@ function insuranceFor(assetId) {
       async findFirst({ where }) {
         assert.equal(where.organizationId, getContext().organizationId);
         if (where.organizationId !== organizationId || where.id !== assetId) return null;
-        return { organizationId, status: 'ACTIVE', ownershipGeneration: 0, transfers: [] };
+        return {
+          organizationId,
+          status: 'ACTIVE',
+          ownershipGeneration: 0,
+          transfers: [],
+          policies: [],
+        };
       },
     },
     idempotencyKey: {
