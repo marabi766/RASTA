@@ -16,7 +16,8 @@ import type { ProvinceService } from '@rasta/config';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
   databaseName,
-  inspectBackup,
+  DESTINATION_LIST_COUNT,
+  inspectDestinationLists,
   inspectFiles,
   MAX_DUMP_BYTES,
   MAX_LIST_BYTES,
@@ -25,6 +26,7 @@ import {
   verifyDump,
   verifyDumpSet,
   type BackupTarget,
+  type DestinationInspection,
   type DumpCheck,
   type DumpEntry,
   type DumpSetCheck,
@@ -342,12 +344,13 @@ function RecoveryChecklist({
   );
 }
 
-type DumpSetStatus = DumpSetCheck | { kind: 'reading'; current: number };
+type DumpSetStatus = DumpSetCheck | { kind: 'reading'; current?: number };
 
 function dumpSetMessage(status: DumpSetStatus, count: number): string {
   if ('label' in status) return `${status.label} — ${dumpMessages[status.kind]}`;
   switch (status.kind) {
     case 'reading':
+      if (status.current === undefined) return 'در حال بررسی مشخصات فایل‌های پشتیبان…';
       return `در حال بررسی فایل ${fa.format(status.current)} از ${fa.format(count)}…`;
     case 'count-mismatch':
       return `دقیقاً ${fa.format(count)} فایل پشتیبان را با هم انتخاب کنید.`;
@@ -358,6 +361,51 @@ function dumpSetMessage(status: DumpSetStatus, count: number): string {
     case 'match':
       return `یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد. اندازه و اثر انگشت هر ${fa.format(count)} فایل هم‌خوان است.`;
   }
+}
+
+function takeFiles(input: HTMLInputElement, count: number): File[] {
+  const files = input.files?.length === count ? Array.from(input.files) : [];
+  input.value = '';
+  return files;
+}
+
+function DumpSetPicker({
+  label,
+  count,
+  disabled,
+  onSelect,
+}: {
+  label: string;
+  count: number;
+  disabled: boolean;
+  onSelect: (files: readonly File[]) => Promise<void>;
+}): ReactElement {
+  const picker = useId();
+  return (
+    <>
+      <p id={picker + '-hint'} className="text-content-muted">
+        هر {fa.format(count)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی انتخاب
+        کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین مرورگر بررسی
+        می‌شود. سقف هر فایل {fa.format(MAX_DUMP_BYTES)} بایت است. این بررسی اصالت فهرست را ثابت
+        نمی‌کند و جایگزین آزمایش بازیابی نیست.
+      </p>
+      <label htmlFor={picker} className={pickerStyle}>
+        <Files size={17} aria-hidden />
+        <span id={picker + '-label'}>{label}</span>
+        <input
+          id={picker}
+          type="file"
+          multiple
+          accept=".dump"
+          aria-labelledby={picker + '-label'}
+          aria-describedby={picker + '-hint'}
+          disabled={disabled}
+          className="sr-only"
+          onChange={(event) => onSelect(takeFiles(event.currentTarget, count))}
+        />
+      </label>
+    </>
+  );
 }
 
 function DumpVerification({
@@ -371,7 +419,6 @@ function DumpVerification({
 }): ReactElement {
   const picker = useId();
   const hint = useId();
-  const setPicker = useId();
   const ticket = useRef(0);
   const [selected, setSelected] = useState('');
   const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
@@ -387,10 +434,7 @@ function DumpVerification({
     [],
   );
 
-  async function checkSet(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const input = event.currentTarget;
-    const files = input.files?.length === entries.length ? Array.from(input.files) : [];
-    input.value = '';
+  async function checkSet(files: readonly File[]): Promise<void> {
     if (reading) return;
     setSelected('');
     setStatus(null);
@@ -417,27 +461,12 @@ function DumpVerification({
   return (
     <div className="space-y-2 border-t border-border pt-3">
       <p className="font-semibold">بررسی یکپارچگی مجموعهٔ پشتیبان</p>
-      <p id={`${setPicker}-hint`} className="text-content-muted">
-        هر {fa.format(entries.length)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی
-        انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین مرورگر
-        بررسی می‌شود. سقف هر فایل {fa.format(MAX_DUMP_BYTES)} بایت است. این بررسی اصالت فهرست را
-        ثابت نمی‌کند و جایگزین آزمایش بازیابی نیست.
-      </p>
-      <label htmlFor={setPicker} className={pickerStyle}>
-        <Files size={17} aria-hidden />
-        <span id={`${setPicker}-label`}>انتخاب مجموعهٔ پشتیبان</span>
-        <input
-          id={setPicker}
-          type="file"
-          multiple
-          accept=".dump"
-          aria-labelledby={`${setPicker}-label`}
-          aria-describedby={`${setPicker}-hint`}
-          disabled={reading}
-          className="sr-only"
-          onChange={checkSet}
-        />
-      </label>
+      <DumpSetPicker
+        label="انتخاب مجموعهٔ پشتیبان"
+        count={entries.length}
+        disabled={reading}
+        onSelect={checkSet}
+      />
       <p role="status" aria-atomic="true">
         {batch && dumpSetMessage(batch, entries.length)}
       </p>
@@ -498,7 +527,6 @@ interface Props {
   source: string;
 }
 
-const DESTINATION_LIST_COUNT = 2;
 const destinationMessages = {
   unchecked: 'فهرست‌های پشتیبان مقصد بررسی نشده‌اند. می‌توانید طرح را برای بررسی بعدی دریافت کنید.',
   reading: 'در حال بررسی فهرست‌های مقصد…',
@@ -509,52 +537,43 @@ const destinationMessages = {
   incomplete: 'فهرست‌ها همهٔ پایگاه‌های دادهٔ مقصد را پوشش نمی‌دهند.',
   listed: 'اثر انگشت هر دو فهرست و پوشش پایگاه‌های داده با نمایهٔ مقصد مطابقت دارند.',
 };
-type DestinationStatus = keyof typeof destinationMessages;
 
-async function checkDestinationLists(
-  files: readonly File[],
-  source: string,
-  services: readonly ProvinceService[],
-): Promise<DestinationStatus> {
-  try {
-    if (files.length !== DESTINATION_LIST_COUNT) return 'invalid';
-    const lists = files.map((file) => ({ file, size: file.size }));
-    if (lists.some(({ size }) => !Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES))
-      return 'invalid';
-    const raw = await Promise.all(
-      lists.map(async ({ file, size }) => {
-        const bytes = await readExactBytes(file, size);
-        return bytes && new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-      }),
-    );
-    if (!raw.every((text) => text !== null)) return 'unreadable';
-    const { kind } = inspectBackup(
-      raw,
-      source,
-      services.map((service) => ({ service, label: service })),
-    );
-    return kind === 'listed' || kind === 'mismatch' || kind === 'incomplete' ? kind : 'invalid';
-  } catch {
-    return 'unreadable';
-  }
-}
-
-// Keep this independent of the active backup picker. Retain only the outcome for this target.
-export function DestinationBackup({
-  source,
-  services,
-  statusId,
-  children,
-}: {
+type DestinationProps = {
   source: string;
   services: readonly ProvinceService[];
   statusId: string;
   children: ReactNode;
-}): ReactElement {
+};
+
+type DestinationReview =
+  { kind: 'unchecked' | 'reading' } | (DestinationInspection & { batch?: DumpSetStatus });
+
+function destinationDumpMessage(batch: DumpSetStatus | undefined, count: number): string {
+  if (!batch) return 'فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند.';
+  if (batch.kind === 'match')
+    return 'اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.';
+  return dumpSetMessage(batch, count);
+}
+
+// Destination evidence belongs only to this staged profile, never to the active handoff.
+export function DestinationBackup(props: DestinationProps): ReactElement {
+  const key = JSON.stringify([props.source, props.services]);
+  return <DestinationReviewView key={key} {...props} />;
+}
+
+function DestinationReviewView({
+  source,
+  services,
+  statusId,
+  children,
+}: DestinationProps): ReactElement {
   const picker = useId();
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
-  const [status, setStatus] = useState<DestinationStatus>('unchecked');
+  const [review, setReview] = useState<DestinationReview>({ kind: 'unchecked' });
+  const batch = review.kind === 'listed' ? review.batch : undefined;
+  const canDownloadPlan =
+    review.kind === 'unchecked' || (review.kind === 'listed' && (!batch || batch.kind === 'match'));
 
   useEffect(
     () => () => {
@@ -565,12 +584,25 @@ export function DestinationBackup({
 
   async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const attempt = ++ticket.current;
-    const chosen = event.currentTarget.files;
-    const files = chosen?.length === DESTINATION_LIST_COUNT ? Array.from(chosen) : [];
-    event.currentTarget.value = '';
-    setStatus('reading');
-    const result = await checkDestinationLists(files, source, services);
-    if (attempt === ticket.current) setStatus(result);
+    const files = takeFiles(event.currentTarget, DESTINATION_LIST_COUNT);
+    setReview({ kind: 'reading' });
+    const result = await inspectDestinationLists(
+      files,
+      source,
+      services.map((service) => ({ service, label: 'پشتیبان مقصد' })),
+    );
+    if (attempt === ticket.current) setReview(result);
+  }
+
+  async function checkSet(files: readonly File[]): Promise<void> {
+    if (review.kind !== 'listed' || batch?.kind === 'reading') return;
+    const attempt = ++ticket.current;
+    const isCurrent = (): boolean => attempt === ticket.current;
+    setReview({ ...review, batch: { kind: 'reading' } });
+    const result = await verifyDumpSet(files, review.entries, isCurrent, (current) =>
+      setReview({ ...review, batch: { kind: 'reading', current } }),
+    );
+    if (isCurrent() && result) setReview({ ...review, batch: result });
   }
 
   return (
@@ -596,13 +628,13 @@ export function DestinationBackup({
             onChange={select}
           />
         </label>
-        {status !== 'unchecked' && (
+        {review.kind !== 'unchecked' && (
           <Button
             type="button"
             tone="secondary"
             onClick={() => {
               ticket.current++;
-              setStatus('unchecked');
+              setReview({ kind: 'unchecked' });
               control.current?.focus();
             }}
           >
@@ -610,14 +642,22 @@ export function DestinationBackup({
           </Button>
         )}
       </div>
-      <div id={statusId}>
-        <p>{destinationMessages[status]}</p>
+      {review.kind === 'listed' && (
+        <DumpSetPicker
+          label="انتخاب مجموعهٔ پشتیبان مقصد"
+          count={review.entries.length}
+          disabled={batch?.kind === 'reading'}
+          onSelect={checkSet}
+        />
+      )}
+      <div id={statusId} role="status" aria-atomic="true">
+        <p>{destinationMessages[review.kind]}</p>
+        {review.kind === 'listed' && <p>{destinationDumpMessage(batch, review.entries.length)}</p>}
         <p className="text-content-muted">
-          این بررسی فقط فهرست‌ها را می‌سنجد. سلامت فایل‌های اصلی، مجوز بازگشت یا فعال‌سازی ماژول‌ها
-          را تأیید نمی‌کند.
+          این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.
         </p>
       </div>
-      {(status === 'unchecked' || status === 'listed') && children}
+      {canDownloadPlan && children}
     </div>
   );
 }

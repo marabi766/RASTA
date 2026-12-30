@@ -1,6 +1,7 @@
 // Keep manifest validation aligned with scripts/{province-bundle-plan,restore-targets}.mjs.
 const digest = /^[a-f0-9]{64}$/;
 export const MAX_LIST_BYTES = 64 * 1024;
+export const DESTINATION_LIST_COUNT = 2;
 // SubtleCrypto.digest buffers the entire input. Bound each local check before reading.
 export const MAX_DUMP_BYTES = 32 * 1024 * 1024;
 export interface DumpEntry {
@@ -168,6 +169,40 @@ export function inspectBackup(
   ).result;
 }
 
+export type DestinationInspection =
+  | { kind: 'invalid' | 'unreadable' | 'mismatch' | 'incomplete' }
+  | { kind: 'listed'; entries: readonly DumpEntry[] };
+
+// Only a complete pair for the staged profile can supply expected dump bytes.
+// Keep the validated entries, without retaining raw files or creating a recovery reference.
+export async function inspectDestinationLists(
+  files: readonly File[],
+  source: string,
+  services: readonly BackupTarget[],
+): Promise<DestinationInspection> {
+  try {
+    if (files.length !== DESTINATION_LIST_COUNT) return { kind: 'invalid' };
+    const lists = files.map((file) => ({ file, size: file.size }));
+    if (lists.some(({ size }) => !Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES))
+      return { kind: 'invalid' };
+    const contents = await Promise.all(
+      lists.map(async ({ file, size }) => {
+        const bytes = await readExactBytes(file, size);
+        if (!bytes) return null;
+        const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        return { raw, size };
+      }),
+    );
+    if (!contents.every((input) => input !== null)) return { kind: 'unreadable' };
+    const { result, entries } = inspectSelection(contents, source, services);
+    if (result.kind === 'listed' && entries) return { kind: 'listed', entries };
+    if (result.kind === 'mismatch' || result.kind === 'incomplete') return { kind: result.kind };
+    return { kind: 'invalid' };
+  } catch {
+    return { kind: 'unreadable' };
+  }
+}
+
 async function readInventory(file: File): Promise<Inventory | Failure> {
   const { size } = file;
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES)
@@ -281,7 +316,7 @@ export async function verifyDumpSet(
   isCurrent: () => boolean,
   onProgress: (current: number) => void,
 ): Promise<DumpSetCheck | null> {
-  // The validated inventory has exactly one entry per active service. Require
+  // The validated inventory has exactly one entry per expected service. Require
   // the bundle's original filenames and check every size before reading bytes.
   if (!entries.length || files.length !== entries.length) return { kind: 'count-mismatch' };
   const remaining = new Map(files.map((file) => [file.name, file]));
