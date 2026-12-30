@@ -72,6 +72,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     businessLine: null as string | null,
     status: 'HELD',
     fundsHeld: true,
+    settlementBarred: false,
     grossAmountMinor: orderFact.grossAmountMinor as bigint,
     currency: 'IRR',
     counterpartyOrganizationId: payee,
@@ -88,7 +89,9 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     settlement: { create: jest.fn() },
     $executeRaw: jest.fn(),
     $queryRaw: jest.fn(),
-    transaction: { updateMany: jest.fn() },
+    transaction: { updateMany: jest.fn(), findFirst: jest.fn().mockResolvedValue(row) },
+    walletHold: { findFirst: jest.fn().mockResolvedValue(null) },
+    journal: { findFirst: jest.fn().mockResolvedValue(null) },
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const beginTransaction = jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx));
@@ -2113,7 +2116,9 @@ describe('transaction command replay', () => {
     repository,
     service,
   }: Pick<ReturnType<typeof confirmation>, 'tx' | 'row' | 'repository' | 'service'>) {
-    tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
+    tx.$queryRaw.mockImplementation(async (sql: TemplateStringsArray) =>
+      sql.join('').includes('FOR SHARE') ? [{ id }] : [{ now: authorisedAt }],
+    );
     repository.transition.mockImplementation((_tx, _id, _from, status: string, data: object) => {
       Object.assign(row, data, { status });
       return 1;
@@ -2268,6 +2273,7 @@ describe('transaction command replay', () => {
     const setup = confirmation();
     const { row } = setup;
     const refund = command === 'refund';
+    if (!refund) setup.tx.$queryRaw.mockResolvedValue([{ id }]);
     Object.assign(row, {
       status: refund ? 'REFUNDED' : 'CANCELLED',
       heldAt,
@@ -2287,6 +2293,140 @@ describe('transaction command replay', () => {
     };
     return { ...setup, row, replay, body: toTransactionDetailView(row) };
   }
+
+  describe('cancellation funding evidence', () => {
+    function created() {
+      const setup = confirmation();
+      setup.claim.mockResolvedValue({ kind: 'PROCEED', token: 'claim-token' });
+      Object.assign(setup.row, { status: 'CREATED', fundsHeld: false, ...noAuthority });
+      setup.tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
+      setup.repository.transition.mockResolvedValue(1);
+      return setup;
+    }
+
+    it('checks payer evidence under lock on both calls and records the cancellation only once', async () => {
+      const setup = confirmation(true);
+      Object.assign(setup.row, { status: 'CREATED', ...noAuthority });
+      const { controller, idempotencyKey } = recordingStore(setup);
+      const caller = { ...admin(payer), issuer: 'issuer', subject: 'subject' };
+      const issue = () =>
+        runWithContext(caller, () => controller.cancel(id, key, { reason: 'requested' }));
+      const first = await issue();
+      expect(first.status).toBe('CANCELLED');
+      await expect(issue()).resolves.toStrictEqual(first);
+      const { tx, repository, ledger, wallets } = setup;
+      expect(tx.$queryRaw).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.stringContaining('FOR SHARE')]),
+        id,
+        payer,
+      );
+      expect(tx.walletHold.findFirst).toHaveBeenCalledTimes(2);
+      expect(tx.journal.findFirst).toHaveBeenCalledTimes(2);
+      for (const call of [1, 2]) {
+        expect(tx.walletHold.findFirst).toHaveBeenNthCalledWith(call, {
+          where: {
+            organizationId: payer,
+            wallet: { organizationId: payer },
+            referenceType: 'TRANSACTION',
+            reference: id,
+          },
+          select: { id: true },
+        });
+        expect(tx.journal.findFirst).toHaveBeenNthCalledWith(call, {
+          where: { organizationId: payer, transactionId: id, journalType: 'FUNDS_HELD' },
+          select: { id: true },
+        });
+      }
+      expect(repository.transition).toHaveBeenCalledTimes(1);
+      expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(ledger.post).not.toHaveBeenCalled();
+      for (const operation of Object.values(wallets)) expect(operation).not.toHaveBeenCalled();
+    });
+
+    it('conceals the order before claiming a key or probing the payer’s funding', async () => {
+      const setup = created();
+      await expect(
+        runWithContext(admin(foreign), () => setup.issue('cancel')),
+      ).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(setup.claim).not.toHaveBeenCalled();
+      expect(setup.tx.walletHold.findFirst).not.toHaveBeenCalled();
+      expect(setup.tx.journal.findFirst).not.toHaveBeenCalled();
+      setup.expectNoEffects();
+    });
+
+    it('does not interpret an unavailable journal as an empty one', async () => {
+      const setup = created();
+      const unavailable = new Error('Journal unavailable');
+      setup.tx.journal.findFirst.mockRejectedValue(unavailable);
+      await expect(runWithContext(saga, () => setup.issue('cancel'))).rejects.toBe(unavailable);
+      setup.expectNoEffects();
+      expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(setup.release).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['fundsHeld', 'settlementBarred'] as const)(
+      'refuses locked %s evidence',
+      async (flag) => {
+        const setup = created();
+        setup.row[flag] = true;
+        await expect(runWithContext(saga, () => setup.issue('cancel'))).rejects.toMatchObject({
+          code: 'BUSINESS_RULE_VIOLATION',
+        });
+        setup.expectNoEffects();
+        expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(setup.release).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    describe.each(['walletHold', 'journal'] as const)('%s alone', (source) => {
+      it('blocks CREATED cancellation before write or key completion', async () => {
+        const setup = created();
+        const probe = setup.tx[source].findFirst.mockResolvedValue({ id: 'existing' });
+        await expect(runWithContext(saga, () => setup.issue('cancel'))).rejects.toMatchObject({
+          code: 'BUSINESS_RULE_VIOLATION',
+        });
+        expect(probe.mock.invocationCallOrder[0]).toBeGreaterThan(
+          setup.repository.lockForUpdate.mock.invocationCallOrder[0]!,
+        );
+        setup.expectNoEffects();
+        expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(setup.release).toHaveBeenCalledTimes(1);
+      });
+
+      it('invalidates a retained answer without changing it', async () => {
+        const setup = terminalReplay('cancel');
+        const probe = setup.tx[source].findFirst.mockResolvedValue({ id: 'existing' });
+        await expect(setup.replay(setup.body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        expect(probe.mock.invocationCallOrder[0]).toBeGreaterThan(
+          setup.tx.$queryRaw.mock.invocationCallOrder[0]!,
+        );
+        setup.expectReadOnly();
+        expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each([{ heldAt: authorisedAt }, { cancelledBy: null }, { organizationId: foreign }])(
+      'rejects inconsistent terminal evidence after waiting for the lock %#',
+      async (patch) => {
+        const setup = terminalReplay('cancel');
+        setup.tx.transaction.findFirst.mockResolvedValue({ ...setup.row, ...patch });
+        await expect(setup.replay(setup.body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        setup.expectReadOnly();
+      },
+    );
+
+    it('does not trust an earlier read if the scoped row cannot be locked', async () => {
+      const setup = terminalReplay('cancel');
+      setup.tx.$queryRaw.mockResolvedValue([]);
+      await expect(setup.replay(setup.body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectReadOnly();
+      expect(setup.tx.walletHold.findFirst).not.toHaveBeenCalled();
+      expect(setup.tx.journal.findFirst).not.toHaveBeenCalled();
+    });
+  });
 
   describe('held refund replay', () => {
     function heldRefund() {

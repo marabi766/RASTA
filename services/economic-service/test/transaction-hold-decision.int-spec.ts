@@ -1367,6 +1367,75 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       }),
     });
 
+    it.each([
+      [false, 'hold'],
+      [false, 'posting only'],
+      [true, 'hold'],
+      [true, 'posting only'],
+    ] as const)(
+      'refuses cancellation (replay=%s) with %s and preserves money and writes',
+      async (replay, evidence) => {
+        const transactionId = await order(false);
+        const key = id('thd-cancel');
+        const cancel = () =>
+          request(http)
+            .post(`/v1/transactions/${transactionId}/cancel`)
+            .set('authorization', asPayer())
+            .set('idempotency-key', key)
+            .send({ reason: 'withdrawn' });
+        const state = async () => ({
+          ...(await replayState(transactionId)),
+          ...(await asRuntime(async (client) => ({
+            cancellation: await client.transaction.findUniqueOrThrow({
+              where: { id: transactionId, organizationId: payer },
+              select: { cancelledAt: true, cancelledBy: true, failureReason: true },
+            }),
+            wallet: await client.wallet.findUniqueOrThrow({
+              where: { id: walletId, organizationId: payer },
+              select: {
+                ledgerBalanceMinor: true,
+                availableBalanceMinor: true,
+                pendingBalanceMinor: true,
+              },
+            }),
+            answers: await client.idempotencyKey.findMany({
+              where: { key, organizationId: payer },
+              select: { state: true, responseStatus: true, responseBody: true },
+            }),
+          }))),
+        });
+
+        if (replay) {
+          const created = await state();
+          const first = await cancel().expect(200);
+          expect(first.body.status).toBe('CANCELLED');
+          const cancelled = await state();
+          expect(cancelled.wallet).toEqual(created.wallet);
+          expect(cancelled.balances).toEqual({ ...created.balances, status: 'CANCELLED' });
+          expect(cancelled.effects).toEqual({
+            ...created.effects,
+            messages: created.effects.messages + 1,
+          });
+          expect(cancelled.answers).toMatchObject([{ state: 'COMPLETED', responseStatus: 200 }]);
+          expect((await cancel().expect(200)).body).toEqual(first.body);
+          expect(await state()).toEqual(cancelled);
+        }
+
+        if (evidence === 'hold') await fundedHold(transactionId);
+        else await journalFor(transactionId);
+        const before = await state();
+        expect(before.balances).toMatchObject({
+          status: replay ? 'CANCELLED' : 'CREATED',
+          holds: evidence === 'hold' ? ['ACTIVE'] : [],
+          journals: 1,
+        });
+        expect(before.answers).toHaveLength(replay ? 1 : 0);
+        const refused = await cancel().expect(replay ? 500 : 422);
+        expect(refused.body.code).toBe(replay ? 'INTERNAL_ERROR' : 'BUSINESS_RULE_VIOLATION');
+        expect(await state()).toEqual(before);
+      },
+    );
+
     it.each<[boolean, string, string[]]>([
       [true, 'SETTLED', ['RELEASED']],
       [true, 'DISPUTED', ['ACTIVE']],
