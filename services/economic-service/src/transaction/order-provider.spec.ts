@@ -107,6 +107,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   const wallet = { id: 'WAL_1', organizationId: payer, currency: row.currency };
   const hold = {
     id: 'HOLD_1',
+    placedJournalId: 'JRN_HELD',
     status: 'ACTIVE',
     walletId: wallet.id,
     organizationId: payer,
@@ -516,6 +517,92 @@ function commandFixture(
   };
   return { ...setup, controller, issue, run, claim, release };
 }
+
+describe('settlement authorisation under the payer wallet lock', () => {
+  function expectRefused(setup: ReturnType<typeof commandFixture>): void {
+    expect(setup.repository.transition).not.toHaveBeenCalled();
+    expect(setup.ledger.enqueue).not.toHaveBeenCalled();
+    expect(setup.ledger.post).not.toHaveBeenCalled();
+    expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(setup.release).toHaveBeenCalledTimes(1);
+  }
+
+  it.each([
+    ['missing', null],
+    ['released', { status: 'RELEASED' }],
+    ['payee-owned', { organizationId: payee }],
+    ['another wallet', { walletId: 'WAL_2' }],
+    ['another purpose', { referenceType: 'PAYMENT_INTENT' }],
+    ['another transaction', { reference: 'TX_2' }],
+    ['wrong currency', { currency: 'USD' }],
+    ['short', { amountMinor: orderFact.grossAmountMinor - 1n }],
+    ['excess', { amountMinor: orderFact.grossAmountMinor + 1n }],
+    ['no original journal', { placedJournalId: null }],
+  ] as const)('rejects a hold with %s evidence before querying funding', async (_, change) => {
+    const setup = commandFixture(parts, 'fresh');
+    setup.walletRepository.findActiveHold.mockResolvedValue(change && { ...setup.hold, ...change });
+    await expect(runWithContext(saga, () => setup.issue('authorise'))).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(setup.walletRepository.isHoldFunded).not.toHaveBeenCalled();
+    expectRefused(setup);
+  });
+
+  it.each(['HELD', 'CREATED'])(
+    'rejects unproven funding on %s with an active hold',
+    async (status) => {
+      const setup = commandFixture(parts, 'fresh');
+      setup.row.status = status;
+      setup.tx.$queryRaw.mockResolvedValueOnce([{ funded: false }]);
+      await expect(runWithContext(saga, () => setup.issue('authorise'))).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+      });
+      expect(setup.walletRepository.isHoldFunded).toHaveBeenCalledWith(setup.tx, setup.hold.id);
+      expectRefused(setup);
+    },
+  );
+
+  it.each(['HELD', 'CREATED'])('refuses %s after its hold disappeared', async (status) => {
+    const setup = commandFixture(parts, 'fresh');
+    Object.assign(setup.row, { status, fundsHeld: false, settlementBarred: status === 'CREATED' });
+    await expect(runWithContext(saga, () => setup.issue('authorise'))).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expectRefused(setup);
+  });
+
+  it('hides a change of payer under lock before accessing any wallet', async () => {
+    const setup = commandFixture(parts, 'fresh');
+    setup.repository.lockForUpdate.mockResolvedValueOnce({
+      ...setup.row,
+      organizationId: 'ORG-OTHER',
+    });
+    await expect(
+      runWithContext(admin(payer), () => setup.issue('authorise')),
+    ).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    expect(setup.walletRepository.findByOrganizationUnscoped).not.toHaveBeenCalled();
+    expectRefused(setup);
+  });
+
+  it('refuses revoked union authority after checking the locked payer funds', async () => {
+    const setup = commandFixture(parts, 'fresh');
+    const { hierarchy, tx, walletRepository } = setup;
+    hierarchy.withinVersion
+      .mockResolvedValueOnce({ hierarchyVersion: 1 })
+      .mockResolvedValueOnce({ hierarchyVersion: 2 });
+    tx.$queryRaw.mockResolvedValueOnce([{ funded: true }]);
+    await expect(runWithContext(union, () => setup.issue('authorise'))).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(hierarchy.withinVersion).toHaveBeenCalledTimes(3);
+    expect(walletRepository.isHoldFunded.mock.invocationCallOrder[0]!).toBeLessThan(
+      hierarchy.withinVersion.mock.invocationCallOrder[2]!,
+    );
+    expectRefused(setup);
+  });
+});
 
 it.each([
   [parts, order, 'PROCUREMENT'],
@@ -2414,10 +2501,42 @@ describe('transaction command replay', () => {
     });
   });
 
+  it('authorises a never-held CREATED obligation without a wallet', async () => {
+    const setup = confirmation();
+    Object.assign(setup.row, {
+      status: 'CREATED',
+      fundsHeld: false,
+      settlementBarred: false,
+      settlementAuthorisedAt: null,
+      settlementAuthorisedBy: null,
+      settlementAuthorisedService: null,
+      settlementAuthorisationKey: null,
+    });
+    const { controller } = recordingStore(setup);
+    await expect(runWithContext(saga, () => controller.authorise(id, key))).resolves.toMatchObject({
+      status: 'PENDING_SETTLEMENT',
+    });
+    expect(setup.walletRepository.findByOrganizationUnscoped).not.toHaveBeenCalled();
+    expect(setup.repository.transition).toHaveBeenCalledTimes(1);
+    expect(setup.ledger.enqueue).toHaveBeenCalledTimes(1);
+    expect(setup.ledger.post).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
     'replays the committed D1 receipt across D2 without repeating the effect, human=%s',
     async (human) => {
-      const { row, body: erased, service, repository, tx, ledger, wallets } = confirmation(human);
+      const {
+        row,
+        body: erased,
+        service,
+        repository,
+        tx,
+        ledger,
+        wallets,
+        walletRepository,
+        wallet,
+        hold,
+      } = confirmation(human);
       Object.assign(row, resolvedD1, {
         status: 'HELD',
         settlementAuthorisedAt: null,
@@ -2433,11 +2552,27 @@ describe('transaction command replay', () => {
       });
       const caller = human ? { ...admin(payer), issuer: 'issuer', subject: 'subject' } : saga;
       const issue = () => runWithContext(caller, () => controller.authorise(id, key));
+      walletRepository.isHoldFunded.mockResolvedValueOnce(true);
       const original = await issue();
       expect(original).toStrictEqual(toTransactionDetailView(row));
       expect(original.disputeId).toBe('DSP_1');
       expect(original.resolvedDisputeId).toBe('DSP_1');
       expect(record.responseBody).toStrictEqual(original);
+      expect(walletRepository.lock).toHaveBeenCalledWith(tx, [wallet.id], payer);
+      expect(walletRepository.findActiveHold).toHaveBeenCalledWith(tx, {
+        walletId: wallet.id,
+        organizationId: payer,
+        reference: id,
+        referenceType: 'TRANSACTION',
+      });
+      const calls = [
+        repository.lockForUpdate,
+        walletRepository.lock,
+        walletRepository.findActiveHold,
+        walletRepository.isHoldFunded,
+        repository.transition,
+      ].map((fn) => fn.mock.invocationCallOrder[0]!);
+      expect(calls).toEqual([...calls].sort((a, b) => a - b));
       await expect(
         runWithContext({ ...caller, organizationId: foreign }, () => controller.authorise(id, key)),
       ).rejects.toMatchObject({ code: 'NOT_FOUND' });
@@ -2492,6 +2627,7 @@ describe('transaction command replay', () => {
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
       expect(repository.transition).toHaveBeenCalledTimes(1);
       expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
+      expect(walletRepository.isHoldFunded.mock.calls).toEqual([[tx, hold.id]]);
       expect(ledger.enqueue).toHaveBeenCalledTimes(1);
       expect(ledger.post).not.toHaveBeenCalled();
       for (const effect of Object.values(wallets)) expect(effect).not.toHaveBeenCalled();
