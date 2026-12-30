@@ -45,7 +45,11 @@ import {
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
 import {
+  issuanceBeneficiary,
+  readBeneficiaryIssuance,
   readPolicyIssuance,
+  type BeneficiaryQuery,
+  type BeneficiaryReply,
   type OfflinePolicyIssuanceSource,
   type PolicyIssuance,
 } from './issuance-evidence';
@@ -189,15 +193,19 @@ type RenewalDecision =
 
 type DocumentCheck = { checkId: string; documentCheck: string; bearer: string };
 type VerificationCheck = { checkId: string; verificationChecks: string; bearer: string };
+type IssuanceCheck = BeneficiaryQuery & { bearer: string };
 
 // Match the wire representation signed by the portal. A digest only narrows
 // an already authorized dossier and cannot establish ownership or issuance.
 function verificationSelector(
   organizationId: string,
   assetId: string,
-  { checkId, verificationChecks, bearer }: VerificationCheck,
+  check: VerificationCheck | IssuanceCheck,
 ): (policy: PolicyRow) => boolean {
-  const checks = new Set(verificationChecks.split('.'));
+  const { checkId, bearer } = check;
+  const issuance = 'issuanceCheck' in check;
+  const purpose = issuance ? 'rasta:insurance-issuance:v1' : 'rasta:insurance-verification:v1';
+  const checks = new Set(issuance ? [check.issuanceCheck] : check.verificationChecks.split('.'));
   const digest = (fields: readonly (string | null)[]): string =>
     createHmac('sha256', bearer).update(JSON.stringify(fields)).digest('base64url');
   return (policy) => {
@@ -212,7 +220,7 @@ function verificationSelector(
       row.premiumMinor,
       row.insuredValueMinor,
     ]);
-    return checks.has(digest(['rasta:insurance-verification:v1', checkId, snapshot]));
+    return checks.has(digest([purpose, checkId, snapshot]));
   };
 }
 const documentReference = referenceId()
@@ -857,10 +865,7 @@ export class InsuranceService {
     return uniquePolicyDocument(current) === documentId ? documentId : undefined;
   }
 
-  async listPolicies(
-    assetId: string,
-    check?: DocumentCheck | VerificationCheck,
-  ): Promise<ListedPolicy[]> {
+  private async policyDossier(assetId: string) {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
     if (!Number.isSafeInteger(ownershipGeneration) || ownershipGeneration < 0) {
@@ -896,6 +901,78 @@ export class InsuranceService {
       }
     };
     assertDossier(rows);
+    // A transfer and return can leave the tenant unchanged.
+    const recheckOwner = async (): Promise<boolean> => {
+      const current = await this.ownedAsset(assetId);
+      if (
+        current.organizationId !== organizationId ||
+        current.ownershipGeneration !== ownershipGeneration
+      ) {
+        throw RastaError.notFound('Asset', assetId);
+      }
+      return current.status !== 'DECOMMISSIONED';
+    };
+    return {
+      organizationId,
+      ownershipGeneration,
+      status,
+      rows,
+      where,
+      assertDossier,
+      recheckOwner,
+    };
+  }
+
+  async beneficiaryIssuance(assetId: string, check: IssuanceCheck): Promise<BeneficiaryReply> {
+    this.assertInsuranceEnabled();
+    const { organizationId } = this.comparisonAccess();
+    const userId = issuanceBeneficiary(organizationId);
+    if (!userId || !this.profile?.modules.includes('rewards')) {
+      throw RastaError.forbidden('Insurance issuance unavailable');
+    }
+    const unavailable = { source: 'OFFLINE', status: 'UNAVAILABLE' } as const;
+    const dossier = await this.policyDossier(assetId);
+    if (dossier.organizationId !== organizationId || dossier.status === 'DECOMMISSIONED')
+      return unavailable;
+    const matches = verificationSelector(organizationId, assetId, check);
+    const candidates = dossier.rows.filter(
+      (row) => row.ownershipGeneration === dossier.ownershipGeneration && matches(row),
+    );
+    const [policy] = candidates;
+    if (!policy || candidates.length !== 1) return unavailable;
+
+    const evidence = await readBeneficiaryIssuance(this.issuance, policy, check.checkId);
+    // The policy can be amended or removed while the offline source is answering.
+    // Recheck the price as well as identity, coverage, period and ownership.
+    const current = await this.repository.client.insurancePolicy.findMany({
+      where: { ...dossier.where, id: policy.id },
+      select: { ...comparisonPolicySelect, premiumMinor: true, insuredValueMinor: true },
+    });
+    dossier.assertDossier(current);
+    if (
+      !(await dossier.recheckOwner()) ||
+      !this.canCompare() ||
+      issuanceBeneficiary(organizationId) !== userId ||
+      current.length !== 1 ||
+      coverageChanges([policy], current, true).length
+    )
+      return unavailable;
+    return evidence;
+  }
+
+  async listPolicies(
+    assetId: string,
+    check?: DocumentCheck | VerificationCheck,
+  ): Promise<ListedPolicy[]> {
+    const {
+      organizationId,
+      ownershipGeneration,
+      status,
+      rows,
+      where,
+      assertDossier,
+      recheckOwner,
+    } = await this.policyDossier(assetId);
     // History is broader than comparison access. Never consult evidence for a prior owner.
     const mayVerify = status !== 'DECOMMISSIONED' && this.canCompare();
     const matches =
@@ -945,16 +1022,9 @@ export class InsuranceService {
         currentDocuments = new Map(coverage.map(({ id, documentId }) => [id, documentId]));
       }
     }
-    // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
-    const current = await this.ownedAsset(assetId);
-    if (
-      current.organizationId !== organizationId ||
-      current.ownershipGeneration !== ownershipGeneration
-    ) {
-      throw RastaError.notFound('Asset', assetId);
-    }
+    const activeOwner = await recheckOwner();
     const now = new Date();
-    const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
+    const canCompare = mayVerify && activeOwner && this.canCompare();
     const changedIds = new Set(changes.map(({ id }) => id));
     // A targeted read must not return stale history or identify unselected blockers.
     const visible = matches

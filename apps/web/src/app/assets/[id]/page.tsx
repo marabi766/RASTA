@@ -16,11 +16,14 @@ import {
   type ClaimOption,
   fetchInspections,
   fetchInsuranceClaims,
+  canReadPolicyIssuance,
   fetchInsurancePolicies,
+  fetchPolicyIssuance,
   fetchInsuranceQuotes,
   filingDocumentReturn,
   insuranceComparisonTarget,
   policyDocumentOptions,
+  receiptSelectionHint,
   sealAssetRecordBaseline,
 } from '@/server/asset-records';
 import { RECORD_NOTICES } from '@/lib/asset-record-fields';
@@ -269,8 +272,10 @@ export default async function AssetDossierPage({
     : undefined;
   const renewal = target?.renewal;
   const claimFocus = historyAnchor(query.claimFocus, 'claim-');
+  const policyFocus = insuranceEnabled ? historyAnchor(query.policyFocus, 'policy-') : undefined;
   const retrySelection = {
-    policyFocus: insuranceEnabled ? historyAnchor(query.policyFocus, 'policy-') : undefined,
+    policyFocus,
+    policyEvidence: policyFocus ? receiptSelectionHint(session, query.policyEvidence) : undefined,
     renewalPolicyId: selection ? policyId.safeParse(query.renewalPolicyId).data : undefined,
     expiredPolicyId: selection?.expiredPolicyId,
     recompare:
@@ -321,6 +326,32 @@ export default async function AssetDossierPage({
       : undefined,
   ]);
 
+  // Resolve only the requested history row. A simulation receipt or a renewal
+  // source is never proof of a new policy for the current beneficiary.
+  const issuance =
+    quoteLinks &&
+    !quoteLinks.requireSelection &&
+    renewal === undefined &&
+    !claimFocus &&
+    policies?.kind === 'OK' &&
+    quotes &&
+    quotes.kind !== 'FORBIDDEN' &&
+    quotes.kind !== 'NOT_FOUND' &&
+    quotes.kind !== 'RECEIPT_ONLY' &&
+    canReadPolicyIssuance(session, id)
+      ? {
+          session,
+          selected: policyFocus
+            ? await fetchPolicyIssuance(
+                session,
+                id,
+                policies,
+                policyFocus,
+                retrySelection.policyEvidence,
+              )
+            : undefined,
+        }
+      : undefined;
   const focusedClaim =
     claims?.kind === 'OK' ? claims.data.find(({ anchor }) => anchor === claimFocus) : undefined;
   const selectedDocument = focusedClaim?.attachmentOptions?.find(
@@ -480,6 +511,7 @@ export default async function AssetDossierPage({
         notice={notice}
         records={
           <AssetRecords
+            issuance={issuance}
             policies={policies}
             claims={claims}
             claimPolicyLinks={claimPolicyLinks}

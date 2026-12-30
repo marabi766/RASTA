@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -20,7 +21,7 @@ import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
-import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
+import { beneficiaryReplySchema, type OfflinePolicyIssuanceSource } from './issuance-evidence';
 import { insuranceSimulationBodySchema } from './new-sale-issuance';
 import { insurancePolicyListSchema } from './policy-list';
 import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
@@ -721,6 +722,8 @@ describe('GET insurance-quotes', () => {
           provide: InsuranceService,
           useValue: {
             listPolicies: (id: string) => insurance.listPolicies(id),
+            beneficiaryIssuance: (...args: Parameters<InsuranceService['beneficiaryIssuance']>) =>
+              insurance.beneficiaryIssuance(...args),
             compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
               insurance.compareQuotes(...args),
           },
@@ -896,6 +899,182 @@ describe('GET insurance-quotes', () => {
         lookupPolicy.mockReset().mockResolvedValue(issued);
         insurance = service(enabled, undefined, undefined, undefined, fixtureVerification, {
           lookupPolicy,
+        });
+      });
+
+      describe('authenticated beneficiary lookup', () => {
+        const path = url + '/issuance';
+        const bearer = 'synthetic-owner-session';
+        const checkId = '00000000-0000-4000-8000-000000000001';
+        const digest = (fields: (string | null)[]): string =>
+          createHmac('sha256', bearer).update(JSON.stringify(fields)).digest('base64url');
+        const snapshot = digest([
+          'rasta:insurance-policy:v1',
+          scope.organizationId,
+          scope.assetId,
+          policyId,
+          sample.status,
+          sample.policyNumber,
+          sample.insurerName,
+          sample.coverage,
+          sample.validFrom.toISOString(),
+          sample.validTo.toISOString(),
+          sample.premiumMinor.toString(),
+          null,
+        ]);
+        const query = {
+          checkId,
+          issuanceCheck: digest(['rasta:insurance-issuance:v1', checkId, snapshot]),
+        };
+        const unavailable = { source: 'OFFLINE', status: 'UNAVAILABLE' };
+        const read = (params: object = query, token = bearer): request.Test =>
+          request(app.getHttpServer())
+            .get(path)
+            .set('Authorization', 'Bearer ' + token)
+            .query(params);
+
+        beforeEach(() => {
+          context = { ...context, userId: proof.beneficiaryUserId, platformUserId: true };
+          insurance = service(
+            '{"provinceId":"sample","modules":["insurance","rewards"]}',
+            undefined,
+            undefined,
+            undefined,
+            fixtureVerification,
+            { lookupPolicy },
+          );
+        });
+
+        it.each([issued, revoked])(
+          'returns only fresh, explicitly linked beneficiary evidence %#',
+          async (entry) => {
+            lookupPolicy.mockResolvedValueOnce(entry);
+            findMany.mockResolvedValueOnce([{ ...sample, id: 'INS-OTHER' }, sample]);
+            const result = await read().expect(200).expect('Cache-Control', 'private, no-store');
+            expect(beneficiaryReplySchema.parse(result.body)).toStrictEqual({
+              source: 'OFFLINE',
+              checkId,
+              policyId,
+              assetId: scope.assetId,
+              issuance: entry.response,
+            });
+            expect(lookupPolicy.mock.calls).toStrictEqual([[key]]);
+            expect(findMany).toHaveBeenLastCalledWith(
+              expect.objectContaining({
+                where: {
+                  assetId: scope.assetId,
+                  organizationId: scope.organizationId,
+                  deletedAt: null,
+                  id: policyId,
+                },
+              }),
+            );
+            expect(lookup).not.toHaveBeenCalled();
+            expect(result.text).not.toMatch(
+              /premium|policyNumber|ownershipGeneration|synthetic-owner/,
+            );
+          },
+        );
+
+        it('suppresses a confirmed receipt for another beneficiary even inside the same tenant', async () => {
+          context = { ...context, userId: 'USR-OTHER-MEMBER' };
+          await read().expect(200, unavailable);
+          expect(lookupPolicy.mock.calls).toStrictEqual([[key]]);
+        });
+
+        it.each([
+          null,
+          { ...issued, record: { ...record, policyId: 'INS-OTHER' } },
+          { ...issued, record: { ...record, ownershipGeneration: 1 } },
+          { ...issued, owner: { ...binding, organizationId: 'ORG-FOREIGN' } },
+          { ...issued, response: { ...response, issuanceId: 'other' } },
+          { ...issued, response: { ...response, verified: false } },
+          { ...issued, response: { ...response, simulated: true } },
+          { ...issued, response: { ...response, status: 'UNCONFIRMED' } },
+        ])(
+          'returns no identifying detail for missing or unconfirmed evidence %#',
+          async (entry) => {
+            lookupPolicy.mockResolvedValueOnce(entry);
+            await read().expect(200, unavailable);
+            expect(lookupPolicy).toHaveBeenCalledTimes(1);
+          },
+        );
+
+        it.each<Partial<RequestContext>>([
+          { authType: 'SERVICE' },
+          { platformUserId: false },
+          { userId: '' },
+          { roles: ['DRIVER'] },
+          { roles: ['FLEET_MANAGER', 'AUDITOR'] },
+        ])('denies a non-beneficiary principal before any source read %#', async (override) => {
+          context = { ...context, ...override };
+          await read().expect(403);
+          expect(findMany).not.toHaveBeenCalled();
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        });
+
+        it('requires both modules and a bearer, with no user or tenant override', async () => {
+          await request(app.getHttpServer()).get(path).query(query).expect(401);
+          for (const params of [
+            {},
+            { checkId },
+            { ...query, beneficiaryUserId: 'USR-OTHER' },
+            { ...query, organizationId: scope.organizationId },
+            { ...query, policyId },
+            { ...query, issuanceCheck: [query.issuanceCheck, query.issuanceCheck] },
+          ]) {
+            await read(params).expect(400);
+          }
+          insurance = service(enabled, undefined, undefined, undefined, fixtureVerification, {
+            lookupPolicy,
+          });
+          await read().expect(403);
+          expect(findMany).not.toHaveBeenCalled();
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        });
+
+        it('does not accept selectors for other sessions, fixture checks or earlier prices', async () => {
+          await read(query, 'another-session').expect(200, unavailable);
+          await read({
+            checkId,
+            issuanceCheck: digest(['rasta:insurance-verification:v1', checkId, snapshot]),
+          }).expect(200, unavailable);
+          findMany.mockResolvedValueOnce([{ ...sample, premiumMinor: sample.premiumMinor + 1n }]);
+          await read().expect(200, unavailable);
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        });
+
+        it('keeps prior ownership, foreign assets and retired assets out of the source', async () => {
+          findFirst
+            .mockResolvedValueOnce({ ...owner, organizationId: 'ORG-FOREIGN' })
+            .mockResolvedValueOnce({ ...owner, ownershipGeneration: 1 })
+            .mockResolvedValueOnce({ ...owner, status: 'DECOMMISSIONED' });
+          await read().expect(404);
+          await read().expect(200, unavailable);
+          await read().expect(200, unavailable);
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        });
+
+        it('withholds the reply after a transfer and return to the same organization', async () => {
+          findFirst
+            .mockResolvedValueOnce(owner)
+            .mockResolvedValueOnce({ ...owner, ownershipGeneration: 2 });
+          await read().expect(404);
+          expect(lookupPolicy).toHaveBeenCalledTimes(1);
+        });
+
+        it.each(
+          [
+            [],
+            [{ ...sample, insuredValueMinor: 5n }],
+            [{ ...sample, premiumMinor: sample.premiumMinor + 1n }],
+            [{ ...sample, validTo: sample.validFrom }],
+            [{ ...sample, ownershipGeneration: 1 }],
+          ].map((rows) => ({ rows })),
+        )('rechecks the selected policy after the source reply %#', async ({ rows }) => {
+          findMany.mockResolvedValueOnce([sample]).mockResolvedValueOnce(rows);
+          await read().expect(200, unavailable);
+          expect(lookupPolicy).toHaveBeenCalledTimes(1);
         });
       });
 

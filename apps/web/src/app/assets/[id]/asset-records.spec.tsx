@@ -1,3 +1,4 @@
+import { expectNotDisclosed } from '@rasta/testing';
 import tailwind from '@tailwindcss/postcss';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
@@ -8,6 +9,8 @@ import {
   fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
+  fetchPolicyIssuance,
+  fetchReceiptPolicies,
   insuranceComparisonTarget,
   policyHistoryAnchor,
   type ClaimFollowUp,
@@ -18,7 +21,9 @@ import { fetchDossier, readFromGateway } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
+import { signPayload } from '@/server/signed-payload';
 import { writeThroughGateway } from '@/server/write';
+import { member } from '@/test/reward-issuance';
 import { actingAccessToken } from '@/test/session-token';
 
 import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
@@ -47,6 +52,10 @@ import {
 } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
 jest.mock('./insurance-actions', () => ({
   refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
@@ -496,6 +505,282 @@ describe('policy history and claim follow-up', () => {
       fireEvent.click(anchor);
       return new URL(window.location.href);
     }
+
+    describe('offline issuance on the selected policy', () => {
+      const owner = member('ORG-A', ['FLEET_MANAGER']);
+      const policiesPath = `/v1${path}/insurance-policies`;
+      const lookupPath = `${policiesPath}/issuance`;
+      const selectedId = 'INS-NEW';
+      const anchor = policyHistoryAnchor(owner, assetId, selectedId);
+      const action = { name: 'بررسی امتیاز این صدور' };
+      const proof = {
+        organizationId: 'ORG-A',
+        beneficiaryUserId: 'USR-TEST',
+        issuanceId: 'private-active',
+        status: 'ISSUED',
+        kind: 'NEW_SALE',
+        verified: true,
+        simulated: false,
+        issuedAt: '2025-01-03T00:00:00.000Z',
+        revokedAt: null,
+      };
+
+      function history(id: string): Record<string, unknown> {
+        return {
+          ...policy({ id }),
+          assetId,
+          organizationId: owner.organizationId,
+          verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'MATCH' },
+          issuance: {
+            source: 'OFFLINE',
+            assetId,
+            policyId: id,
+            status: 'ISSUED',
+            verified: true,
+            simulated: false,
+          },
+        };
+      }
+
+      function serve(
+        override: Record<string, unknown> | number = {},
+        rows = [history(recorded.id), history(selectedId)],
+      ): void {
+        jest.mocked(currentSession).mockResolvedValue(owner);
+        gateway.mockImplementation(async ({ path: requestPath }) => {
+          const correlationId = 'test';
+          const url = new URL(requestPath, 'https://local.test');
+          if (url.pathname !== lookupPath)
+            return { data: requestPath === policiesPath ? rows : [], correlationId };
+          if (typeof override === 'number') throw new GatewayRequestError(override, correlationId);
+          return {
+            data: {
+              source: 'OFFLINE',
+              checkId: url.searchParams.get('checkId'),
+              assetId,
+              policyId: selectedId,
+              issuance: proof,
+              ...override,
+            },
+            correlationId,
+          };
+        });
+      }
+
+      function privateReads(): typeof gateway.mock.calls {
+        return gateway.mock.calls.filter(([request]) => request.path.startsWith(lookupPath));
+      }
+
+      it('loads one owner-bound handoff after selection and drops it on recheck', async () => {
+        serve();
+        const view = render(await dossierRecords());
+        expect(privateReads()).toHaveLength(0);
+        const row = (): HTMLElement => document.getElementById(anchor)!;
+        const url = follow(
+          within(row()).getByRole<HTMLAnchorElement>('link', {
+            name: 'بررسی امتیاز صدور آفلاین برای من',
+          }),
+        );
+        expect(url.searchParams.get('policyFocus')).toBe(anchor);
+        view.unmount();
+        render(await dossierRecords());
+        expect(privateReads()).toHaveLength(1);
+        const [[request]] = privateReads();
+        const query = new URL(request.path, url).searchParams;
+        expect([...query.keys()]).toEqual(['checkId', 'issuanceCheck']);
+        expect(query.get('issuanceCheck')).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+        expect(screen.getAllByRole('button', action)).toHaveLength(1);
+        expect(within(row()).getByRole('button', action)).toBeVisible();
+        for (const value of [request.path, url.href, document.body.innerHTML]) {
+          expect(value).not.toMatch(/private-active|USR-TEST|beneficiaryUserId|issuanceId/);
+          expect(value).not.toContain(owner.accessToken);
+        }
+        jest
+          .mocked(submitPolicyVerification)
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        fireEvent.click(within(row()).getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' }));
+        await waitFor(() => expect(screen.queryByRole('button', action)).toBeNull());
+        expect(privateReads()).toHaveLength(1);
+      });
+
+      describe('following an independent policy from a saved simulation receipt', () => {
+        const period = {
+          coverage: 'THIRD_PARTY',
+          validFrom: '2025-01-03T00:00:00.000Z',
+          validTo: '2026-01-03T00:00:00.000Z',
+        };
+        const sibling = { ...history(recorded.id), ...period, policyNumber: 'OTHER-10' };
+        const candidate = { ...history(selectedId), ...period };
+
+        async function receiptLink(): Promise<URL> {
+          serve({}, [sibling, candidate]);
+          const scope = (await fetchInsuranceQuotes(owner, assetId))?.review?.recoveryKey;
+          const token = signPayload(
+            owner,
+            'insurance-receipt-policies',
+            { scope, window: period },
+            60,
+          );
+          const records = await fetchReceiptPolicies(owner, assetId, null, token);
+          expect(records?.policies).toHaveLength(2);
+          const href = records?.policies.find(
+            (row) => row.policyNumber === policy().policyNumber,
+          )?.href;
+          if (!href) throw new Error('missing selected receipt record');
+          const url = new URL(href, window.location.origin);
+          expect(url.searchParams.get('policyFocus')).toBe(anchor);
+          expect(url.searchParams.get('policyEvidence')).toBeTruthy();
+          expectNotDisclosed(href, [
+            'private-active',
+            'USR-TEST',
+            policy().policyNumber,
+            selectedId,
+            '120000000',
+            '5000000000',
+            token,
+          ]);
+          return url;
+        }
+
+        it('keeps the selected row after reordering and shows expired coverage as history only', async () => {
+          const link = await receiptLink();
+          serve({}, [{ ...candidate, status: 'EXPIRED' }, sibling]);
+          window.history.replaceState(null, '', link);
+          render(await dossierRecords());
+          const row = within(document.getElementById(anchor)!);
+          expect(row.getByText(/اعتبار این پوشش به پایان رسیده است/)).toBeVisible();
+          expect(row.getByRole('button', action)).toBeVisible();
+          expect(screen.getAllByRole('button', action)).toHaveLength(1);
+          expect(privateReads()).toHaveLength(1);
+        });
+
+        it.each(['premiumMinor', 'insuredValueMinor'])(
+          'requires fresh review for a changed %s',
+          async (field) => {
+            const link = await receiptLink();
+            serve({}, [sibling, { ...candidate, [field]: '987654321' }]);
+            window.history.replaceState(null, '', link);
+            render(await dossierRecords());
+            expect(
+              screen.getByText(/مبلغ‌های ثبت‌شده از زمان بررسی رسید تغییر کرده‌اند/),
+            ).toBeVisible();
+            expect(screen.queryByRole('button', action)).toBeNull();
+            expect(privateReads()).toHaveLength(0);
+          },
+        );
+
+        it.each(['expired', 'invalid'] as const)(
+          'keeps an %s link separate from unknown issuance without reflecting the token',
+          async (state) => {
+            const link = await receiptLink();
+            if (state === 'invalid') link.searchParams.set('policyEvidence', 'unverified-input');
+            window.history.replaceState(null, '', link);
+            const clock = jest.spyOn(Date, 'now');
+            try {
+              if (state === 'expired') clock.mockReturnValue(Date.parse('2090-01-01T00:00:00Z'));
+              render(await dossierRecords());
+              expect(
+                screen.getByText(/پیوند بررسی رسید معتبر نیست یا مهلت آن گذشته است/),
+              ).toBeVisible();
+              expect(document.body.innerHTML).not.toContain('unverified-input');
+              expect(screen.queryByRole('button', action)).toBeNull();
+              expect(privateReads()).toHaveLength(0);
+            } finally {
+              clock.mockRestore();
+            }
+          },
+        );
+
+        it.each(['row', 'terms', 'kind'] as const)(
+          'does not accept a mismatched %s',
+          async (change) => {
+            const link = await receiptLink();
+            if (change === 'row')
+              link.searchParams.set(
+                'policyFocus',
+                policyHistoryAnchor(owner, assetId, recorded.id),
+              );
+            if (change === 'terms') serve({}, [sibling, { ...candidate, policyNumber: 'CHANGED' }]);
+            if (change === 'kind')
+              serve({ issuance: { ...proof, kind: 'RENEWAL' } }, [sibling, candidate]);
+            window.history.replaceState(null, '', link);
+            render(await dossierRecords());
+            expect(screen.getByText('مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.')).toBeVisible();
+            expect(screen.queryByRole('button', action)).toBeNull();
+            expect(privateReads()).toHaveLength(change === 'kind' ? 1 : 0);
+          },
+        );
+      });
+
+      it.each([
+        ['foreign organization', { issuance: { ...proof, organizationId: 'ORG-B' } }],
+        ['another beneficiary', { issuance: { ...proof, beneficiaryUserId: 'USR-OTHER' } }],
+        ['another policy', { policyId: recorded.id }],
+        ['another asset', { assetId: 'AST-OTHER' }],
+        ['another check', { checkId: '00000000-0000-4000-8000-000000000001' }],
+        ['unverified record', { issuance: { ...proof, verified: false } }],
+        ['simulated issuance', { issuance: { ...proof, simulated: true } }],
+        [
+          'revocation after selection',
+          { issuance: { ...proof, status: 'REVOKED', revokedAt: proof.issuedAt } },
+        ],
+        ['future issue', { issuance: { ...proof, issuedAt: '2099-01-01T00:00:00.000Z' } }],
+        ['unexpected private field', { issuance: { ...proof, details: 'sensitive' } }],
+        ['untrusted source', { source: 'LIVE' }],
+      ] as const)('discards the private reply for %s', async (_label, override) => {
+        serve(override);
+        const policies = await fetchInsurancePolicies(owner, assetId);
+        if (policies?.kind !== 'OK') throw new Error('missing policy history');
+        expect(await fetchPolicyIssuance(owner, assetId, policies, anchor)).toEqual({
+          kind: 'UNAVAILABLE',
+          historyAnchor: anchor,
+          policyId: selectedId,
+          assetId,
+        });
+        expect(privateReads()).toHaveLength(1);
+      });
+
+      it.each([
+        [403, 'دسترسی به سابقهٔ امتیاز صدور تأیید نشد.'],
+        [503, 'مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.'],
+      ] as const)(
+        'distinguishes a refused read from missing confirmation (%i)',
+        async (status, message) => {
+          serve(status);
+          window.history.replaceState(
+            null,
+            '',
+            `${path}?ctx=${pageContext(owner)}&policyFocus=${anchor}#${anchor}`,
+          );
+          render(await dossierRecords());
+          expect(screen.getByText(message)).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(privateReads()).toHaveLength(1);
+        },
+      );
+
+      it('suppresses lookup for a stale snapshot, wrong scope, ambiguous or unconfirmed history', async () => {
+        serve();
+        const policies = await fetchInsurancePolicies(owner, assetId);
+        if (policies?.kind !== 'OK') throw new Error('missing policy history');
+        const selected = policies.data.find((item) => item.id === selectedId)!;
+        for (const data of [
+          [selected, selected],
+          [{ ...selected, issuance: undefined }],
+          [{ ...selected, premiumMinor: '987654321' }],
+          [{ ...selected, verificationRefresh: undefined }],
+        ]) {
+          expect(
+            await fetchPolicyIssuance(owner, assetId, { kind: 'OK', data }, anchor),
+          ).toBeUndefined();
+        }
+        const auditor = member('ORG-A', ['FLEET_MANAGER', 'AUDITOR']);
+        expect(await fetchPolicyIssuance(auditor, assetId, policies, anchor)).toBeUndefined();
+        expect(await fetchPolicyIssuance(owner, 'AST-OTHER', policies, anchor)).toBeUndefined();
+        expect(await fetchPolicyIssuance(owner, assetId, policies, 'policy-other')).toBeUndefined();
+        expect(privateReads()).toHaveLength(0);
+      });
+    });
 
     it.each([200, 403])(
       'returns from refused verification through a fresh policy GET (%i) without replaying a sale or renewal',

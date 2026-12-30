@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import type { NextFunction, Request, Response } from 'express';
 import request from 'supertest';
-import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
+import { AllExceptionsFilter, RolesGuard, upgradeContext } from '@rasta/nest-common';
 import { AssetController } from '../src/asset/asset.controller';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
@@ -19,6 +20,7 @@ import { recordTestContext } from './record-context';
 const web = join(__dirname, '../../../apps/web/src');
 for (const name of [
   'app/assets/[id]/insurance-form-fields',
+  'lib/asset-document-fields',
   'lib/asset-fields',
   'lib/asset-form-fields',
   'lib/asset-record-fields',
@@ -26,6 +28,7 @@ for (const name of [
   'lib/form-fields',
   'lib/form-issues',
   'lib/format',
+  'lib/labels',
   'lib/own-key',
   'lib/page-context',
   'lib/place-order-fields',
@@ -42,8 +45,15 @@ export const env = {
 };
 jest.doMock(join(web, 'server/env'), () => ({ webServerEnv: () => env }));
 const { actingAccessToken } = jest.requireActual<{
-  actingAccessToken: (organizationId: string, roles: readonly string[]) => string;
+  actingAccessToken: (
+    organizationId: string,
+    roles: readonly string[],
+    extra?: Record<string, unknown>,
+  ) => string;
 }>(join(web, 'test/session-token'));
+const { tokenPerson } = jest.requireActual<{
+  tokenPerson: (token: string) => { actorId: string; platformUser: boolean } | null;
+}>(join(web, 'server/realm-roles'));
 interface PortalSession {
   subject: string;
   username: string;
@@ -53,13 +63,21 @@ interface PortalSession {
   csrfToken: string;
 }
 
-export function portalSession(organizationId: string, role = 'FLEET_MANAGER'): PortalSession {
+export function portalSession(
+  organizationId: string,
+  role = 'FLEET_MANAGER',
+  beneficiary?: string,
+): PortalSession {
   return {
-    subject: 'USR_1',
+    subject: beneficiary ?? 'USR_1',
     username: 'manager',
     organizationId,
     role,
-    accessToken: actingAccessToken(organizationId, [role]),
+    accessToken: actingAccessToken(
+      organizationId,
+      [role],
+      beneficiary ? { sub: beneficiary, rasta_uid: beneficiary } : undefined,
+    ),
     csrfToken: randomUUID(),
   };
 }
@@ -71,6 +89,7 @@ type PortalAction<Args extends unknown[]> = (
 ) => Promise<unknown>;
 export const portal = jest.requireActual<{
   fetchInsurancePolicies: PortalAction<[]>;
+  fetchPolicyIssuance: PortalAction<[unknown, string, unknown?]>;
   fetchReceiptPolicies: PortalAction<[string | null, string]>;
   refreshPolicyVerifications: PortalAction<[readonly { policyId: string; token: string }[]]>;
   fetchInsuranceQuotes: PortalAction<[renewal?: { id: string; renewalEligible: true }]>;
@@ -119,6 +138,13 @@ export async function createInsurancePortalApp(
   const app = moduleRef.createNestApplication();
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   app.use(recordTestContext);
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const person = tokenPerson(req.get('authorization')?.replace(/^Bearer /, '') ?? '');
+    upgradeContext({
+      platformUserId: person?.platformUser === true && person.actorId === req.get('test-user'),
+    });
+    next();
+  });
   app.useGlobalGuards(new RolesGuard(new Reflector()));
   const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
   app.useGlobalFilters(new AllExceptionsFilter(logger as never));
@@ -139,6 +165,7 @@ export function connectInsurancePortal(
     onSimulation?: (response: request.Response, key: string | null, body: unknown) => string;
     onQuote?: (response: request.Response) => void;
     onPolicies?: (response: request.Response) => void;
+    onIssuance?: (response: request.Response) => void;
   },
 ): void {
   const assetPath = `/v1/assets/${assetId}`;
@@ -162,13 +189,17 @@ export function connectInsurancePortal(
         /^\?checkId=[a-f0-9-]{36}&verificationChecks=[A-Za-z0-9_-]{43}(?:\.[A-Za-z0-9_-]{43}){0,49}$/.test(
           url.search,
         ));
+    const issuance =
+      method === 'GET' &&
+      url.pathname === `${assetPath}/insurance-policies/issuance` &&
+      /^\?checkId=[a-f0-9-]{36}&issuanceCheck=[A-Za-z0-9_-]{43}$/.test(url.search);
     if (
       url.origin !== env.API_GATEWAY_URL ||
       headers.get('authorization') !== `Bearer ${session.accessToken}` ||
       !init ||
       !('cache' in init) ||
       init.cache !== 'no-store' ||
-      (!post && !quote && !(list && hooks.onPolicies))
+      (!post && !quote && !(list && hooks.onPolicies) && !(issuance && hooks.onIssuance))
     )
       throw new Error('Unexpected portal request');
     if (post) await hooks.beforePost?.();
@@ -182,6 +213,7 @@ export function connectInsurancePortal(
     if (typeof init.body === 'string') req.send(init.body);
     const response = await req;
     if (list) hooks.onPolicies?.(response);
+    if (issuance) hooks.onIssuance?.(response);
     if (quote) hooks.onQuote?.(response);
     const text =
       post && hooks.onSimulation

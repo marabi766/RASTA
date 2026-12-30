@@ -29,7 +29,13 @@ import {
   type InsuranceQuoteResponse,
 } from '../insurance/insurance-quotes';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
+import {
+  RastaError,
+  RequirePlatformUserId,
+  Roles,
+  toJsonSchema,
+  zodPipe,
+} from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
@@ -45,6 +51,12 @@ import {
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
+import {
+  beneficiaryQuerySchema,
+  beneficiaryReplySchema,
+  type BeneficiaryQuery,
+  type BeneficiaryReply,
+} from '../insurance/issuance-evidence';
 import {
   insurancePolicyListSchema,
   policyListQuerySchema,
@@ -250,6 +262,28 @@ export class AssetController {
   ): Promise<SimulationResponse> {
     const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
     return this.simulations.run(id, requiredIdempotencyKey(key), body, token);
+  }
+
+  @Get(':id/insurance-policies/issuance')
+  @RequirePlatformUserId()
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Read the authenticated beneficiary’s offline issuance for one current-owner policy',
+    description:
+      'Requires insurance and rewards. Use a fresh checkId and issuanceCheck = HMAC(["rasta:insurance-issuance:v1", checkId, snapshot]) with the bearer token and the same snapshot encoding as insurance-policies. Only the beneficiary can receive confirmed evidence. A missing, changed or unrelated record is UNAVAILABLE. No simulation, issuance, payment or reward is performed.',
+  })
+  @ApiOkResponse({
+    schema: beneficiaryReplySchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
+  })
+  beneficiaryIssuance(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @ValidatedQuery(beneficiaryQuerySchema) query: BeneficiaryQuery,
+    @Headers('authorization') authorization?: string,
+  ): Promise<BeneficiaryReply> {
+    const bearer = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!bearer) throw RastaError.unauthenticated('Missing bearer token');
+    return this.insurance.beneficiaryIssuance(id, { ...query, bearer });
   }
 
   @Get(':id/insurance-policies')

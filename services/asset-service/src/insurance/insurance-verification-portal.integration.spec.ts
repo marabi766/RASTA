@@ -1,5 +1,6 @@
 import { Logger, type INestApplication } from '@nestjs/common';
 import { z } from 'zod';
+import { loadProvinceProfile } from '@rasta/config';
 import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import {
@@ -9,10 +10,10 @@ import {
   freezePortalTime,
   portal,
   portalSession,
-  profile,
 } from '../../test/insurance-portal';
 import type { AssetRepository } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
+import { assetEnvSchema } from '../config/env';
 import { fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
@@ -20,7 +21,23 @@ import { FixtureNewSaleProvider } from './new-sale-issuance';
 import type { InsuranceCoverage } from './ownership';
 import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
 
-const session = portalSession('ORG-DEH-0001');
+// The portal normally reads the insurance-only test deployment. Exercise both
+// sides with the same validated profile without changing the worker environment.
+jest.mock('@rasta/config', () => {
+  const config = jest.requireActual<typeof import('@rasta/config')>('@rasta/config');
+  return {
+    ...config,
+    loadProvinceProfile: () =>
+      config.loadProvinceProfile({
+        RASTA_PROVINCE_PROFILE: '{"provinceId":"sample","modules":["insurance","rewards"]}',
+      }),
+  };
+});
+
+const session = portalSession('ORG-DEH-0001', 'FLEET_MANAGER', 'USR-BUYER');
+const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
+  JSON.stringify(loadProvinceProfile()),
+);
 const assetId = 'AST-SEED-0001';
 const now = new Date('2028-02-28T23:59:30Z');
 const window = fixtureSaleWindow(now);
@@ -79,6 +96,7 @@ describe('portal policy verification through the asset service', () => {
   const verification: jest.Mocked<PolicyVerificationAdapter> = { lookup: jest.fn() };
   const issuance: jest.Mocked<OfflinePolicyIssuanceSource> = { lookupPolicy: jest.fn() };
   const reads: { status: number; body: unknown; cache: string }[] = [];
+  const privateReads: { status: number; cache: string }[] = [];
   const posts: { key: string | null; body: unknown; status: number }[] = [];
   const afterPolicies = jest.fn<void, []>();
   const beforePost = jest.fn<void, []>();
@@ -96,6 +114,7 @@ describe('portal policy verification through the asset service', () => {
     });
     issuance.lookupPolicy.mockReset().mockResolvedValue(null);
     reads.length = 0;
+    privateReads.length = 0;
     posts.length = 0;
     afterPolicies.mockReset();
     beforePost.mockReset();
@@ -120,9 +139,10 @@ describe('portal policy verification through the asset service', () => {
       findById: (id: string) => (id === assetId ? asset() : null),
       client: {
         insurancePolicy: {
-          findMany: ({ where }: { where: typeof policyScope }) => {
-            expect(where).toEqual(policyScope);
-            return [...policies];
+          findMany: ({ where }: { where: typeof policyScope & { id?: string } }) => {
+            const { id, ...scope } = where;
+            expect(scope).toEqual(policyScope);
+            return policies.filter((row) => id === undefined || row.id === id);
           },
         },
         asset: {
@@ -167,6 +187,9 @@ describe('portal policy verification through the asset service', () => {
           cache: response.headers['cache-control'],
         });
         afterPolicies();
+      },
+      onIssuance: (response) => {
+        privateReads.push({ status: response.status, cache: response.headers['cache-control'] });
       },
     });
   });
@@ -671,20 +694,101 @@ describe('portal policy verification through the asset service', () => {
     });
   });
 
+  async function recoveredReceipt(kind: 'NEW_SALE' | 'RENEWAL'): Promise<{
+    renewalId: string | null;
+    receipt: unknown;
+    policyLookup: string;
+  }> {
+    const { renewalId, review, confirmation } = await reviewedOffer(kind);
+    await expect(
+      portal.confirmInsuranceSimulation(session, assetId, renewalId, confirmation),
+    ).resolves.toMatchObject({ kind: 'SIMULATED' });
+    jest.setSystemTime(new Date(window.validFrom));
+    const receipt = renewalId
+      ? await portal.recoverInsuranceRenewal(session, assetId, renewalId)
+      : await portal.recoverInsuranceNewSale(session, assetId, review.recoveryKey);
+    const { policyLookup } = z
+      .object({ kind: z.literal('SIMULATED'), policyLookup: z.string() })
+      .parse(receipt);
+    return { renewalId, receipt, policyLookup };
+  }
+
+  it.each(['NEW_SALE', 'RENEWAL'] as const)(
+    'follows a saved %s receipt to only the selected beneficiary record across rollover',
+    async (kind) => {
+      const { renewalId, policyLookup } = await recoveredReceipt(kind);
+      const postCount = posts.length;
+      policies = [selected, sibling, ...policies];
+      issuance.lookupPolicy.mockImplementation(async ({ policyId }) => proof(policyId, kind));
+      const result = await portal.fetchReceiptPolicies(session, assetId, renewalId, policyLookup);
+      const link = z.object({ policyNumber: z.string(), href: z.string() });
+      const [first, second] = z.object({ policies: z.tuple([link, link]) }).parse(result).policies;
+      expect([first.policyNumber, second.policyNumber]).toEqual([
+        selected.policyNumber,
+        sibling.policyNumber,
+      ]);
+      const url = new URL(first.href, 'https://web.test');
+      const focus = z.string().parse(url.searchParams.get('policyFocus'));
+      const hint = z.string().parse(url.searchParams.get('policyEvidence'));
+      expectNotDisclosed(first.href, [
+        selected.id,
+        selected.policyNumber,
+        selected.premiumMinor.toString(),
+        policyLookup,
+        'private-issuance',
+        'USR-BUYER',
+      ]);
+      expect(privateReads).toEqual([]);
+
+      policies = [sibling, selected, ...(renewalId ? [prior] : [])];
+      const history = await portal.fetchInsurancePolicies(session, assetId);
+      expectNotDisclosed(
+        [reads, history, result],
+        ['private-issuance', 'USR-BUYER', selected.documentId],
+      );
+      issuance.lookupPolicy.mockClear();
+      await expect(
+        portal.fetchPolicyIssuance(session, assetId, history, focus, hint),
+      ).resolves.toEqual({
+        kind: 'CONFIRMED',
+        assetId,
+        policyId: selected.id,
+        historyAnchor: focus,
+        evidence: { source: 'OFFLINE', issuance: proof(selected.id, kind).response },
+      });
+      expect(privateReads).toEqual([{ status: 200, cache: 'private, no-store' }]);
+      expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
+      expect(issuance.lookupPolicy).toHaveBeenCalledWith({ ...owner, policyId: selected.id });
+
+      const changed = async (): Promise<unknown> =>
+        portal.fetchPolicyIssuance(
+          session,
+          assetId,
+          await portal.fetchInsurancePolicies(session, assetId),
+          focus,
+          hint,
+        );
+      policies = [
+        { ...selected, premiumMinor: selected.premiumMinor + 1n },
+        ...(renewalId ? [prior] : []),
+      ];
+      await expect(changed()).resolves.toMatchObject({ kind: 'REPRICED' });
+      if (renewalId) {
+        policies = [selected, { ...prior, premiumMinor: prior.premiumMinor + 1n }];
+        await expect(changed()).resolves.toMatchObject({ kind: 'REPRICED' });
+        policies = [selected];
+        await expect(changed()).resolves.toMatchObject({ kind: 'UNAVAILABLE' });
+      }
+      expect(privateReads).toHaveLength(1);
+      expect(posts).toHaveLength(postCount);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(['NEW_SALE', 'RENEWAL'] as const)(
     'checks independent policy evidence after recovering a %s simulation',
     async (kind) => {
-      const { renewalId, review, confirmation } = await reviewedOffer(kind);
-      await expect(
-        portal.confirmInsuranceSimulation(session, assetId, renewalId, confirmation),
-      ).resolves.toMatchObject({ kind: 'SIMULATED' });
-      jest.setSystemTime(new Date(window.validFrom));
-      const receipt = renewalId
-        ? await portal.recoverInsuranceRenewal(session, assetId, renewalId)
-        : await portal.recoverInsuranceNewSale(session, assetId, review.recoveryKey);
-      const { policyLookup } = z
-        .object({ kind: z.literal('SIMULATED'), policyLookup: z.string() })
-        .parse(receipt);
+      const { renewalId, receipt, policyLookup } = await recoveredReceipt(kind);
 
       policies = [selected, sibling, ...policies];
       verification.lookup.mockImplementation(fixtureVerification.lookup);

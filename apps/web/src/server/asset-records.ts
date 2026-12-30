@@ -7,6 +7,7 @@ import {
   assetIdSchema,
   displayText as contractDisplayText,
   ID_PREFIXES,
+  insuranceIssuanceEvidenceSchema,
   legacyParse,
   referenceId,
   seedIdSchema,
@@ -76,6 +77,8 @@ import { writeThroughGateway, type FieldMapping, type WriteResult } from './writ
 import type { WebSession } from './session';
 import { pageContext, pageHref, type PageParamsResult } from './page-context';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
+import { tokenPerson } from './realm-roles';
+import type { OfflineIssuanceEvidence } from './rewards';
 import { rolesGuardAdmits } from './roles-guard';
 import { localDateTimeToIso } from './usage';
 import { formMessage } from '@/lib/form-issues';
@@ -488,6 +491,7 @@ const HTTP_UNPROCESSABLE_ENTITY = 422;
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const RECEIPT_POLICIES_PURPOSE = 'insurance-receipt-policies';
+const RECEIPT_SELECTION_PURPOSE = 'insurance-receipt-selection';
 const RECOVERY_MAX_LENGTH = 2048;
 const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
@@ -505,6 +509,7 @@ function insuranceDigest(
     | 'claim-attachment-key'
     | 'claim-form'
     | 'claim-review'
+    | 'receipt-policy'
     | 'renewal-source',
   session: WebSession,
   assetId: string,
@@ -2281,6 +2286,38 @@ function policyFormMidnight(instant: string): number | undefined {
   return midnight ? Date.parse(midnight) : undefined;
 }
 
+// A history anchor identifies a row across visits. A receipt link must also
+// preserve which terms were displayed and which renewal source was checked.
+// Only keyed digests travel in the link, never amounts or beneficiary details.
+const receiptBinding = z.strictObject({
+  identity: opaqueBinding,
+  terms: opaqueBinding,
+});
+const receiptSelection = receiptBinding.extend({ source: receiptBinding.optional() });
+
+function receiptPolicyIdentity(
+  session: WebSession,
+  assetId: string,
+  policy: InsurancePolicySummary,
+): string {
+  return insuranceDigest(
+    'receipt-policy',
+    session,
+    assetId,
+    JSON.stringify([policy.id, ...POLICY_COMPARISON_FIELDS.map((field) => policy[field])]),
+  ).toString('base64url');
+}
+
+// A retry must neither echo unverified URL data nor silently turn a failed
+// receipt selection into an unrestricted history selection.
+export function receiptSelectionHint(session: WebSession, raw: unknown): string | undefined {
+  if (raw === undefined) return;
+  return typeof raw === 'string' &&
+    verifyPayload(session, RECEIPT_SELECTION_PURPOSE, raw, receiptSelection)
+    ? raw
+    : 'invalid';
+}
+
 // The service has no simulation-to-policy relation. Discover independent
 // records without inferring issuance from a date or price.
 export async function fetchReceiptPolicies(
@@ -2311,6 +2348,7 @@ export async function fetchReceiptPolicies(
   const end = Date.parse(validTo);
   const formStart = policyFormMidnight(validFrom);
   const formEnd = policyFormMidnight(validTo);
+  let sourceBinding: z.infer<typeof receiptBinding> | undefined;
   if (renewalPolicyId !== null) {
     const source = uniquePolicy(result, renewalPolicyId);
     if (
@@ -2320,10 +2358,15 @@ export async function fetchReceiptPolicies(
       selection.source !== renewalSourceDigest(session, assetId, source)
     )
       return;
+    sourceBinding = {
+      identity: receiptPolicyIdentity(session, assetId, source),
+      terms: selection.source,
+    };
   }
   // Force a fresh page read even if the buyer is already on this history fragment.
   const path = `/assets/${encodeURIComponent(assetId)}`;
   const policyRetry = randomUUID();
+  const canSelect = canReadPolicyIssuance(session, assetId);
   return {
     kind: 'POLICIES',
     historyHref: pageHref(session, `${path}#policies`, { policyRetry }),
@@ -2343,6 +2386,18 @@ export async function fetchReceiptPolicies(
       const exact = from === start && to === end;
       if (!exact && (from !== formStart || to !== formEnd)) return [];
       const anchor = policyHistoryAnchor(session, assetId, row.id);
+      const policyEvidence = canSelect
+        ? signPayload(
+            session,
+            RECEIPT_SELECTION_PURPOSE,
+            {
+              identity: receiptPolicyIdentity(session, assetId, row),
+              terms: renewalSourceDigest(session, assetId, row),
+              source: sourceBinding,
+            },
+            webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+          )
+        : undefined;
       return [
         {
           insurerName: row.insurerName,
@@ -2354,7 +2409,11 @@ export async function fetchReceiptPolicies(
           period: exact
             ? { kind: 'EXACT' }
             : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
-          href: pageHref(session, `${path}#${anchor}`, { policyRetry, policyFocus: anchor }),
+          href: pageHref(session, `${path}#${anchor}`, {
+            policyRetry,
+            policyFocus: anchor,
+            policyEvidence,
+          }),
         },
       ];
     }),
@@ -2522,6 +2581,148 @@ export async function fetchInsurancePolicies(
         : {}),
     })),
   };
+}
+
+/** A server-only selection. Never attach the beneficiary's evidence to a policy summary. */
+export type PolicyIssuanceSelection = {
+  assetId: string;
+  policyId: string;
+  historyAnchor: string;
+} & (
+  | { kind: 'CONFIRMED'; evidence: OfflineIssuanceEvidence }
+  | { kind: 'DENIED' | 'UNAVAILABLE' | 'REPRICED' | 'STALE_LINK' }
+);
+
+function policyIssuanceOwner(
+  session: WebSession,
+  assetId: string,
+): { organizationId: string; userId: string } | undefined {
+  const organizationId = actingOrganizationId(session);
+  const person = tokenPerson(session.accessToken);
+  if (
+    !organizationId ||
+    !person?.platformUser ||
+    !person.actorId ||
+    !insuranceEnabled() ||
+    !moduleEnabled('rewards') ||
+    !canReviewInsurance(session, assetId) ||
+    sessionWriteRoles(session)?.includes('AUDITOR')
+  )
+    return;
+  return { organizationId, userId: person.actorId };
+}
+
+export function canReadPolicyIssuance(session: WebSession, assetId: string): boolean {
+  return policyIssuanceOwner(session, assetId) !== undefined;
+}
+
+export async function fetchPolicyIssuance(
+  session: WebSession,
+  assetId: string,
+  policies: ReadResult<InsurancePolicySummary[]>,
+  policyFocus: string,
+  receiptHint?: unknown,
+): Promise<PolicyIssuanceSelection | undefined> {
+  const owner = policyIssuanceOwner(session, assetId);
+  if (!owner || policies.kind !== 'OK') return;
+
+  // A fragment selects a history row. Only a fresh, signed, current-owner
+  // snapshot of that exact row can be used to query the private endpoint.
+  const matches = policies.data.filter((row) => row.historyAnchor === policyFocus);
+  const [policy] = matches;
+  const refresh = policy?.verificationRefresh;
+  if (
+    !policy ||
+    matches.length !== 1 ||
+    uniquePolicy(policies, policy.id) !== policy ||
+    !hasPolicyIdentity(policy) ||
+    !policy.verification ||
+    (policy.issuance !== 'ISSUED' && policy.issuance !== 'REVOKED') ||
+    policyHistoryAnchor(session, assetId, policy.id) !== policyFocus ||
+    !refresh ||
+    refresh.assetId !== assetId ||
+    refresh.policyId !== policy.id ||
+    refresh.csrfToken !== session.csrfToken ||
+    refresh.receiptSnapshot !== undefined
+  )
+    return;
+  const selection = verifyPayload(
+    session,
+    VERIFICATION_PURPOSE,
+    refresh.token,
+    verificationSelection,
+  );
+  if (
+    !selection ||
+    selection.assetId !== assetId ||
+    selection.policyId !== policy.id ||
+    selection.snapshot !== verificationSnapshot(session, assetId, policy)
+  )
+    return;
+
+  const target = { assetId, policyId: policy.id, historyAnchor: policyFocus };
+  const unavailable = { ...target, kind: 'UNAVAILABLE' } as const;
+  let expectedKind: 'NEW_SALE' | 'RENEWAL' | undefined;
+  if (receiptHint !== undefined) {
+    const receipt = verifyPayload(
+      session,
+      RECEIPT_SELECTION_PURPOSE,
+      receiptHint,
+      receiptSelection,
+    );
+    if (!receipt) return { ...target, kind: 'STALE_LINK' };
+    if (receipt.identity !== receiptPolicyIdentity(session, assetId, policy)) return unavailable;
+    const binding = receipt.source;
+    if (binding) {
+      const sources = policies.data.filter(
+        (row) =>
+          row.id !== policy.id &&
+          row.verification &&
+          receiptPolicyIdentity(session, assetId, row) === binding.identity,
+      );
+      const [source] = sources;
+      if (!source || sources.length !== 1 || !canRecoverRenewal(source, new Date()))
+        return unavailable;
+      if (renewalSourceDigest(session, assetId, source) !== binding.terms)
+        return { ...target, kind: 'REPRICED' };
+    }
+    if (receipt.terms !== renewalSourceDigest(session, assetId, policy))
+      return { ...target, kind: 'REPRICED' };
+    expectedKind = receipt.source ? 'RENEWAL' : 'NEW_SALE';
+  }
+
+  const checkId = randomUUID();
+  const issuanceCheck = createHmac('sha256', session.accessToken)
+    .update(JSON.stringify(['rasta:insurance-issuance:v1', checkId, selection.snapshot]))
+    .digest('base64url');
+  const query = new URLSearchParams({ checkId, issuanceCheck });
+  const reply = await readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies/issuance?${query}`,
+    z.union([
+      z.strictObject({ source: z.literal('OFFLINE'), status: z.literal('UNAVAILABLE') }),
+      z.strictObject({
+        source: z.literal('OFFLINE'),
+        checkId: z.literal(checkId),
+        assetId: z.literal(assetId),
+        policyId: z.literal(policy.id),
+        issuance: insuranceIssuanceEvidenceSchema,
+      }),
+    ]),
+  );
+  if (reply.kind === 'FORBIDDEN') return { ...target, kind: 'DENIED' };
+  if (reply.kind !== 'OK' || !('issuance' in reply.data)) return unavailable;
+  const { issuance } = reply.data;
+  const effective = Date.parse(issuance.revokedAt ?? issuance.issuedAt);
+  if (
+    issuance.organizationId !== owner.organizationId ||
+    issuance.beneficiaryUserId !== owner.userId ||
+    (expectedKind !== undefined && issuance.kind !== expectedKind) ||
+    issuance.status !== policy.issuance ||
+    !(Date.parse(issuance.issuedAt) <= effective && effective <= Date.now())
+  )
+    return unavailable;
+  return { ...target, kind: 'CONFIRMED', evidence: { source: 'OFFLINE', issuance } };
 }
 
 export function fetchInspections(
