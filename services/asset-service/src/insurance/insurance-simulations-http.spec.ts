@@ -1183,6 +1183,148 @@ describe('POST insurance-simulations', () => {
 
       const pair = () => ({ sampleA: offline('sampleA'), sampleB: offline('sampleB') });
 
+      async function retireFirst({ sampleA, sampleB }: ReturnType<typeof pair>): Promise<void> {
+        sampleA.quote.mockClear();
+        sampleB.quote.mockClear();
+        await restart(
+          service(enabled, undefined, {
+            quotes: {
+              sampleA: {
+                adapterId: sampleA.adapterId,
+                quote: sampleA.quote,
+                capability: 'COMPARISON_ONLY',
+              },
+              sampleB,
+            },
+          }),
+        );
+      }
+
+      it('requires the original protected review and sealed outcome for a retired renewal', async () => {
+        const sampleA = offline('sampleA', 'original-a', 'ACKNOWLEDGE');
+        const quotes = { sampleA, sampleB: offline('sampleB') };
+        const offer = { ...offers.sampleA, premiumMinor: '9007199254740993' };
+        sampleA.quote.mockImplementation(async (terms) => ({ window: terms, offer }));
+        await restart(service(enabled, undefined, { quotes }));
+        const body = await review();
+        await submit().send(body).expect(200);
+        const target = recoverReview(body);
+        const unknown = { status: 'UNVERIFIED' };
+        const [row] = await attempts.findMany({
+          where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
+          take: 1,
+        });
+        if (!row) throw new Error('Missing renewal attempt');
+        await retireFirst(quotes);
+        const reads = jest.mocked(attempts.findFirst).mockClear();
+        await recover().set('test-role', 'DRIVER').send(target).expect(403);
+        await recover().set('test-org', 'org-b').send(target).expect(404);
+        await recover().set('test-user', 'another').send(target).expect(200, unknown);
+        for (const changed of [
+          { ownershipBinding: 'x'.repeat(43) },
+          { selection: { ...body.selection, sample: 'sampleB' } },
+          {
+            selection: { ...body.selection, offer: { ...offer, premiumMinor: '9007199254740992' } },
+          },
+        ]) {
+          await recover()
+            .send({ ...target, review: { ...target.review, ...changed } })
+            .expect(200, unknown);
+        }
+        const parts = row.claimToken.split('.');
+        const price = parts[2];
+        if (parts[0] !== 'v3' || !price) throw new Error('Missing protected renewal price');
+        parts[2] = (price.startsWith('A') ? 'B' : 'A') + price.slice(1);
+        const damaged = { ...row, claimToken: parts.join('.') };
+        const mismatched = { ...row, requestHash: hashRequest({ altered: true }) };
+        for (const invalid of [damaged, mismatched]) {
+          jest.mocked(attempts.findMany).mockResolvedValueOnce([invalid]);
+          await recover().send(target).expect(200, unknown);
+        }
+        expect(reads).not.toHaveBeenCalled();
+        for (const invalid of [damaged, mismatched]) {
+          reads.mockResolvedValueOnce(invalid);
+          await recover().send(target).expect(200, unknown);
+        }
+        reads.mockResolvedValueOnce({
+          ...row,
+          responseBody: { status: 'SIMULATED', reference: `SIM-${randomUUID()}` },
+        });
+        const error = await recover().send(target).expect(500);
+        expectNotDisclosed(error.body, [row.claimToken, offer.premiumMinor, sampleA.reference]);
+        const recovered = await recover()
+          .send(target)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200);
+        expect(recovered.body).toMatchObject({
+          status: 'RECOVERED',
+          reference: `SIM-${sampleA.reference}`,
+          ...target.review,
+        });
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+        expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+        expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+        expect(quotes.sampleB.simulate).not.toHaveBeenCalled();
+        for (const provider of Object.values(quotes)) {
+          expect(provider.quote).not.toHaveBeenCalled();
+          expect(provider.lookup).not.toHaveBeenCalled();
+        }
+        expect(simulate).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+      });
+
+      it('withholds identical retired renewals even when the second appears during the read', async () => {
+        const quotes = {
+          sampleA: offline('sampleA', 'original-a', 'ACKNOWLEDGE'),
+          sampleB: offline('sampleB'),
+        };
+        await restart(service(enabled, undefined, { quotes }));
+        const body = await review();
+        await submit().send(body).expect(200);
+        await submit().set('Idempotency-Key', randomUUID()).send(body).expect(200);
+        await retireFirst(quotes);
+        const reads = jest.mocked(attempts.findFirst).mockClear();
+        const target = recoverReview(body);
+        const unknown = { status: 'UNVERIFIED' };
+        await recover().send(target).expect(200, unknown);
+        expect(reads).not.toHaveBeenCalled();
+        // The first complete scan sees one row. Both exist at the disclosure check.
+        jest.mocked(attempts.count).mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+        await recover().send(target).expect(200, unknown);
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(quotes.sampleA.simulate).toHaveBeenCalledTimes(2);
+        expect(quotes.sampleA.lookup).not.toHaveBeenCalled();
+        expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      });
+
+      it.each(['timed out', 'interrupted'])(
+        'never reconciles a %s renewal after its simulator becomes comparison-only',
+        async (completion) => {
+          const quotes = pair();
+          await restart(service(enabled, undefined, { quotes }));
+          const body = await review();
+          const unknown = { status: 'UNVERIFIED' };
+          if (completion === 'interrupted') {
+            jest.mocked(attempts.updateMany).mockRejectedValueOnce(new Error('Lost completion'));
+            await submit().send(body).expect(500);
+          } else {
+            await submit().send(body).expect(200, unknown);
+          }
+          await retireFirst(quotes);
+          await recover().send(recoverReview(body)).expect(200, unknown);
+          expect(attempts.createMany).toHaveBeenCalledTimes(1);
+          expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+          expect(quotes.sampleA.simulate).toHaveBeenCalledTimes(1);
+          expect(quotes.sampleB.simulate).not.toHaveBeenCalled();
+          for (const provider of Object.values(quotes)) {
+            expect(provider.quote).not.toHaveBeenCalled();
+            expect(provider.lookup).not.toHaveBeenCalled();
+          }
+          expect(simulate).not.toHaveBeenCalled();
+          expect(lookup).not.toHaveBeenCalled();
+        },
+      );
+
       it('keeps a comparison-only renewal visible and recovers only the selected simulator', async () => {
         const { sampleA, sampleB } = pair();
         const quotes = {

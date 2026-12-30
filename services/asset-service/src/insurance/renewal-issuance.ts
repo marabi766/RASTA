@@ -116,7 +116,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const target = reviewedRenewal.optional().safeParse(review);
     if (!target.success) throw RastaError.validation([], 'Invalid renewal review');
     const context = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
-    const { window, ownershipBinding } = context;
+    const { window } = context;
     if (target.data?.attemptReference) {
       return this.recoverSaved(target.data.attemptReference, userId, context, {
         assetId,
@@ -125,13 +125,23 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         ownershipBinding: target.data.ownershipBinding,
       });
     }
-    if (target.data && target.data.ownershipBinding !== ownershipBinding)
+    const ownershipBinding = target.data?.ownershipBinding ?? context.ownershipBinding;
+    // Retirement changes the adapter binding. Only a paired claim that also
+    // proves today's ownership history can be read under the original review.
+    const savedOnly = ownershipBinding !== context.ownershipBinding;
+    if (
+      savedOnly &&
+      (!target.data ||
+        ownershipBinding === context.receiptBinding ||
+        this.insurance.renewalAdapters?.[target.data.selection.sample]?.capability !==
+          COMPARISON_ONLY)
+    )
       return { status: 'UNVERIFIED' };
     const selected = target.data && hashRequest(target.data.selection);
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
         kind: 'renewal',
-        tag: (key) => renewalTags(key, userId, assetId, renewalPolicyId, context),
+        tag: (key) => renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
         acceptsReview: (candidate) =>
           selected === undefined || hashRequest(candidate.selection) === selected,
         matches: ({ key, requestHash }, protectedOffer) => {
@@ -144,7 +154,9 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           if (protectedOffer && !offer) return [];
           return (['sampleA', 'sampleB'] as const)
             .filter(
-              (sample) => this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
+              (sample) =>
+                savedOnly ||
+                this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
             )
             .map((sample): BoundReview => ({
               assetId,
@@ -163,13 +175,16 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = await match();
     if (!candidate) return { status: 'UNVERIFIED' };
     const { key, review: matched } = candidate;
+    const stillUnique = async (): Promise<boolean> => {
+      const current = await match();
+      return current?.key === key && current.requestHash === candidate.requestHash;
+    };
+    if (savedOnly) return this.recoverSaved(key, userId, context, matched, stillUnique);
     const prepared = await this.prepareReview(key, userId, matched, 'lookup');
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
     // A second attempt or transfer may have arrived during reconciliation.
-    const current = await match();
-    if (current?.key !== key || current.requestHash !== candidate.requestHash)
-      return { status: 'UNVERIFIED' };
+    if (!(await stillUnique())) return { status: 'UNVERIFIED' };
     await prepared.recheckReceipt?.();
     return {
       status: 'RECOVERED',
@@ -184,6 +199,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     userId: string,
     context: Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>,
     review: BoundReview,
+    stillUnique?: () => Promise<boolean>,
   ): Promise<Recovery> {
     const { assetId, renewalPolicyId, selection, ownershipBinding } = review;
     if (hashRequest(selection.window) !== hashRequest(context.window))
@@ -209,7 +225,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         }),
       recheckRenewal,
     });
-    if (!receipt) return { status: 'UNVERIFIED' };
+    if (!receipt || (stillUnique && !(await stillUnique()))) return { status: 'UNVERIFIED' };
     await recheckRenewal();
     return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
   }
