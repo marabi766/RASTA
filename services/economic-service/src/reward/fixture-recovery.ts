@@ -7,7 +7,11 @@ import {
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { type EconomicEnv, moduleSelected } from '../config/env';
-import type { PostedPurchaseConfirmation, RewardFixtureJournal } from './fixture-journal';
+import type {
+  PostedPurchaseConfirmation,
+  PostedPurchaseReversalConfirmation,
+  RewardFixtureJournal,
+} from './fixture-journal';
 import type { LocalPendingFixtureStore } from './fixture-store';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
@@ -56,13 +60,7 @@ export type PostedPurchaseOwner = Pick<
   'resolveSettlement' | 'readReversal' | 'reversalDb'
 >;
 
-/** Reopen after an uncertain acknowledgment. No delivery, grant evaluation or
- * rule resolver is available here, even when the original write never landed. */
-export async function recoverPostedPurchaseAward(
-  journal: RewardFixtureJournal,
-  owner: PostedPurchaseOwner,
-  input: unknown,
-): Promise<PostedPurchaseConfirmation | null> {
+function postedRequest(input: unknown): z.infer<typeof postedPurchaseScope> | null {
   const scope = postedPurchaseScope.safeParse(input).data;
   if (
     process.env.NODE_ENV !== 'test' ||
@@ -70,7 +68,29 @@ export async function recoverPostedPurchaseAward(
     !canAccessPurchaseReservation(scope.organizationId)
   )
     return null;
-  return journal.confirmPostedPurchase(scope, owner);
+  return scope;
+}
+
+/** Reopen after an uncertain acknowledgment. No delivery, grant evaluation or
+ * rule resolver is available here, even when the original write never landed. */
+export async function recoverPostedPurchaseAward(
+  journal: RewardFixtureJournal,
+  owner: PostedPurchaseOwner,
+  input: unknown,
+): Promise<PostedPurchaseConfirmation | null> {
+  const scope = postedRequest(input);
+  return scope && journal.confirmPostedPurchase(scope, owner);
+}
+
+/** A full compensation belongs to the purchase, even across split refunds.
+ * The owner supplies the applied case, never the caller. */
+export async function recoverPostedPurchaseReversal(
+  journal: RewardFixtureJournal,
+  owner: PostedPurchaseOwner,
+  input: unknown,
+): Promise<PostedPurchaseReversalConfirmation | null> {
+  const scope = postedRequest(input);
+  return scope && journal.confirmPostedPurchaseReversal(scope, owner);
 }
 
 // Check length before Zod walks the array, including sparse or invalid batches.
