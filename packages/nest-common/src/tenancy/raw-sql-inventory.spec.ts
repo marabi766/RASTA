@@ -120,7 +120,8 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
-describe('marketplace and inventory SQL', () => {
+describe('marketplace, inventory and supplier SQL', () => {
+  const supplier = 'services/supplier-service/src/supplier/supplier.repository.ts';
   const market = 'services/marketplace-service/src/';
   const stock = 'services/inventory-service/src/';
   const order = market + 'order/order.repository.ts';
@@ -131,6 +132,9 @@ describe('marketplace and inventory SQL', () => {
   const lockOwner = '"organization_id" = ${organizationId} AND "id" = ${id}';
 
   it.each<[string, string, number]>([
+    [supplier, '"id" = ${supplierId}', 1],
+    [supplier, '"organization_id" = ${organizationId}', 1],
+    [supplier, 'FOR NO KEY UPDATE', 1],
     [order, 'o.id = ANY(${ordered}::text[])', 1],
     [order, 'FOR UPDATE OF o', 1],
     [order, 'FOR SHARE OF p', 1],
