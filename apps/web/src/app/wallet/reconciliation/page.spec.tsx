@@ -845,6 +845,7 @@ const postedPayment = {
   createdAt: escalatedAt,
   capturedAt: escalatedAt,
   transactionId: 'TXN-A',
+  creditJournal: 'POSTED',
   simulated: true,
   provider: 'mock',
   providerReference: 'private-reference',

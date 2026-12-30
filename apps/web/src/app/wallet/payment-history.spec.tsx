@@ -9,6 +9,7 @@ import { pageContext } from '@/server/page-context';
 import {
   fetchPaymentIntent,
   fetchPaymentIntents,
+  PAYMENT_RECHECK_FIELD,
   paymentHistoryNavigation,
 } from '@/server/payment-intents';
 import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
@@ -19,7 +20,7 @@ import { fetchTopUpReference, fetchUnresolvedPaymentIntents } from '@/server/wal
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import TransactionPage from '../transactions/[id]/page';
-import { submitTopUp } from './actions';
+import { recheckTopUp, submitTopUp } from './actions';
 import { IDLE_TOP_UP_FORM, type TopUpFormState } from './form-state';
 import WalletPage from './page';
 import { TopUpForm } from './TopUpForm';
@@ -46,6 +47,7 @@ const payment = {
   createdAt,
   capturedAt: createdAt,
   transactionId: 'TXN-A',
+  creditJournal: 'POSTED',
   simulated: true,
   provider: 'mock',
   providerReference: 'private-reference',
@@ -116,6 +118,7 @@ let providerResponse: () => Response;
 const exactId = 'PAY_01JBY5QPC4H7C82R59HFN2KJD0';
 let referenceResponse: ((key: string | null) => Response) | undefined;
 let detailResponse: () => Response;
+let recheckResponse: () => Response;
 let transactionResponse: () => Response;
 let historyResponse: ((url: URL) => Response) | undefined;
 let requests: Array<{ url: URL; init: RequestInit }>;
@@ -130,6 +133,7 @@ beforeEach(() => {
   referenceResponse = undefined;
   historyResponse = undefined;
   detailResponse = () => Response.json(payment);
+  recheckResponse = () => Response.json({ paymentIntentId: payment.id, simulated: true });
   transactionResponse = () => Response.json(topUp);
   items = [payment];
   transactionItems = [];
@@ -166,6 +170,9 @@ beforeEach(() => {
       case '/v1/payment-intents/' + exactId:
       case '/v1/payment-intents/PAY-A':
         return detailResponse();
+      case '/v1/payment-intents/' + exactId + '/recheck':
+      case '/v1/payment-intents/PAY-A/recheck':
+        return recheckResponse();
       case '/v1/transactions':
         return (
           transactionListResponse?.(url) ??
@@ -1749,6 +1756,259 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
 });
 
 const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
+
+describe('persisted authorization recheck', () => {
+  const label = 'استعلام نتیجهٔ همین پرداخت';
+  const authorization = {
+    ...payment,
+    status: 'AUTHORIZED',
+    authorizedAt: createdAt,
+    failedAt: null,
+    capturedAt: null,
+    transactionId: null,
+    creditJournal: null,
+    canRecheck: true,
+  };
+  const selection = { ctx: pageContext(session()), paymentId: payment.id };
+
+  beforeEach(() => {
+    items = [authorization];
+    detailResponse = () => Response.json(authorization);
+  });
+
+  function recheckForm(html: string): FormData {
+    const forms = Array.from(
+      html.matchAll(/<form\b[^>]*>[\s\S]*?<\/form>/g),
+      ([form]) => form,
+    ).filter((form) => form.includes(label));
+    expect(forms).toHaveLength(1);
+    const data = new FormData();
+    for (const [, name, value] of (forms[0] ?? '').matchAll(
+      /<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g,
+    )) {
+      if (name && value) data.append(name, value);
+    }
+    expect([...data.keys()].sort()).toEqual(
+      [CSRF_FIELD, SUBMISSION_FIELD, PAYMENT_RECHECK_FIELD].sort(),
+    );
+    expect(data.get(CSRF_FIELD)).toBe(session().csrfToken);
+    return data;
+  }
+
+  async function submitRecheck(form: FormData): Promise<Record<string, string>> {
+    try {
+      await recheckTopUp(form);
+    } catch (error) {
+      const digest = (error as { digest?: string }).digest;
+      expect(digest).toMatch(/^NEXT_REDIRECT;/);
+      const url = new URL(digest?.split(';')[2] ?? '', 'https://wallet.test');
+      expect(url.origin + url.pathname).toBe('https://wallet.test/wallet');
+      if (url.search) expect(url.hash).toBe('#payment-history');
+      return Object.fromEntries(url.searchParams);
+    }
+    throw new Error('Expected the payment status redirect');
+  }
+
+  function recheckKeys(): string[] {
+    return requests
+      .filter(({ init }) => init.method !== 'GET')
+      .map(({ url, init }) => {
+        expect(url.pathname + url.search).toBe('/v1/payment-intents/PAY-A/recheck');
+        expect(init.method).toBe('POST');
+        expect(JSON.parse(String(init.body))).toEqual({ walletId: wallet.id });
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + session().accessToken);
+        expect(headers.get('x-organization-id')).toBe(wallet.organizationId);
+        expect(headers.get('idempotency-key')).toBeTruthy();
+        return headers.get('idempotency-key') ?? '';
+      });
+  }
+
+  it('recovers from a fresh history link without a saved form and never replays a completed payment', async () => {
+    const list = await render();
+    expect(list).not.toContain(label);
+    const query = historyTarget(list, 'مشاهدهٔ پرداخت');
+    expect(query).toEqual(selection);
+    const html = await render(query);
+    expect(html).toContain(formatMoney(payment.amountMinor));
+    expect(html).toContain('درگاه شبیه‌سازی‌شده');
+    expect(html).not.toMatch(/private-reference|canRecheck|AUTHORIZED/);
+    expect(html).not.toContain(creditPosted);
+    const form = recheckForm(await render(query));
+    expectReadOnlyRequests();
+    expect(await restoreTopUp(session(), wallet.id)).toMatchObject({ kind: 'IDLE' });
+    recheckResponse = () => {
+      items = [payment];
+      detailResponse = () => Response.json(payment);
+      throw new TypeError('lost status reply');
+    };
+    const target = await submitRecheck(form);
+    expect(target).toEqual({ ...query, paymentRefresh: 'true' });
+    const confirmed = await render(target);
+    expect(confirmed).toContain(creditPosted);
+    expectOriginalCreditLink(confirmed);
+    expect(confirmed).not.toContain(label);
+    expect(await submitRecheck(form)).toEqual(target);
+    expect(recheckKeys()).toHaveLength(1);
+    expect(await restoreTopUp(session(), wallet.id)).toMatchObject({ kind: 'IDLE' });
+  });
+
+  it('keeps the signed unresolved history position when the verified payment leaves the list', async () => {
+    const position = paymentHistoryNavigation(
+      session(),
+      wallet,
+      'unresolved',
+      { cursor: 'PAY-OLD', nextCursor: 'PAY-OLDER' },
+      undefined,
+    ).next;
+    expect(position?.paymentTrail).toBeTruthy();
+    const query = { ...selection, ...position, unresolved: 'true' };
+    const form = recheckForm(await render({ ...query, paymentRefresh: 'true' }));
+    const target = await submitRecheck(form);
+    expect(target).toEqual(query);
+    items = [];
+    detailResponse = () => Response.json(payment);
+    const confirmed = await render(target);
+    expect(confirmed).toContain(creditPosted);
+    expect(confirmed).not.toContain(label);
+    expect(historyRefreshFields(confirmed)).toEqual({ ...query, paymentRefresh: 'true' });
+    expect(recheckKeys()).toHaveLength(1);
+  });
+
+  it('rejects an expired signed check before reading the wallet or checking the provider', async () => {
+    const form = recheckForm(await render(selection));
+    const before = requests.length;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      expect(await submitRecheck(form)).toEqual({});
+      expect(requests).toHaveLength(before);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps an existing hold under independent reconciliation after an exact owner recheck', async () => {
+    await prepareHeldWallet();
+    const readAt = Date.now();
+    const held = await readHeldSnapshot(readAt);
+    expect(held.kind).toBe('HELD');
+    referenceResponse = (key) => Response.json(ownerReference(key));
+    expect(await render(selection)).not.toContain(label);
+    detailResponse = () => Response.json({ ...authorization, id: exactId });
+    const query = { ...selection, paymentId: exactId };
+    const form = recheckForm(await render(query));
+    const target = await submitRecheck(form);
+    expect(target.paymentId).toBe(exactId);
+    detailResponse = () => Response.json({ ...payment, id: exactId });
+    transactionResponse = () => Response.json({ ...topUp, sourceReference: exactId });
+    const confirmed = await render(target);
+    expectHeldTopUpReturn(confirmed);
+    expect(confirmed).toContain(creditPosted);
+    expect(confirmed).toContain('رها کردن و ثبت درخواست تازه');
+    expect(await readHeldSnapshot(readAt)).toEqual(held);
+    expect(
+      requests.filter(({ init }) => init.method === 'POST').map(({ url }) => url.pathname),
+    ).toEqual(['/v1/wallets/WLT-A/top-up', '/v1/payment-intents/' + exactId + '/recheck']);
+  });
+
+  it('reuses the recheck key across duplicate submissions and treats an acknowledgement as inconclusive', async () => {
+    const form = recheckForm(await render(selection));
+    const target = await submitRecheck(form);
+    recheckResponse = unavailable;
+    expect(await submitRecheck(form)).toEqual(target);
+    const html = await render(target);
+    expect(html).toContain(label);
+    expect(html).not.toContain(creditPosted);
+    expect(html).not.toContain('PRIVATE_CODE');
+    const keys = recheckKeys();
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(1);
+    expect(creditReads()).toEqual([]);
+  });
+
+  it.each([undefined, null, 'UNVERIFIED', 'PENDING'])(
+    'requires posted journal proof even with a settled wallet transaction (%s)',
+    async (creditJournal) => {
+      const target = await submitRecheck(recheckForm(await render(selection)));
+      const captured = { ...payment, creditJournal };
+      items = [captured];
+      detailResponse = () => Response.json(captured);
+      const html = await render(target);
+      expect(html).toContain(creditUnknown);
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toContain(label);
+      expect(html).not.toContain('/transactions/TXN-A');
+      expect(recheckKeys()).toHaveLength(1);
+    },
+  );
+
+  it('keeps an unavailable transaction unresolved until a read confirms it, without another post', async () => {
+    const target = await submitRecheck(recheckForm(await render(selection)));
+    items = [payment];
+    detailResponse = () => Response.json(payment);
+    transactionResponse = unavailable;
+    const pending = await render(target);
+    expect(pending).toContain(creditUnknown);
+    expect(pending).not.toContain(creditPosted);
+    expect(pending).not.toContain(label);
+    transactionResponse = () => Response.json(topUp);
+    expect(await render(historyRefreshFields(pending))).toContain(creditPosted);
+    expect(recheckKeys()).toHaveLength(1);
+  });
+
+  it.each([
+    { canRecheck: undefined },
+    { canRecheck: 'true' },
+    { authorizedAt: null },
+    { authorizedAt: '2025-01-01T00:00:00Z' },
+    { failureReason: 'CAPTURED_NOT_CREDITED' },
+    { failedAt: createdAt },
+    { walletId: 'WLT-B' },
+    { organizationId: 'ORG-B' },
+    { id: 'PAY-B' },
+    { amountMinor: '1' },
+  ])(
+    'requires fresh consistent eligible owner detail %j on display and submission',
+    async (change) => {
+      const form = recheckForm(await render(selection));
+      detailResponse = () => Response.json({ ...authorization, ...change });
+      expect(await render(selection)).not.toContain(label);
+      await submitRecheck(form);
+      expectReadOnlyRequests();
+    },
+  );
+
+  it('fails closed on unavailable detail or provider evidence', async () => {
+    const form = recheckForm(await render(selection));
+    detailResponse = unavailable;
+    await submitRecheck(form);
+    detailResponse = () => Response.json(authorization);
+    providerResponse = unavailable;
+    await submitRecheck(form);
+    expectReadOnlyRequests();
+  });
+
+  it.each(['csrf', 'ticket', 'key', 'duplicate', 'amount', 'role', 'tenant'])(
+    'rejects changed %s before the wallet is read',
+    async (change) => {
+      const form = recheckForm(await render(selection));
+      requests = [];
+      if (change === 'csrf') form.set(CSRF_FIELD, 'wrong');
+      if (change === 'ticket')
+        form.set(PAYMENT_RECHECK_FIELD, String(form.get(PAYMENT_RECHECK_FIELD)) + 'x');
+      if (change === 'key') form.set(SUBMISSION_FIELD, mintSubmissionId(session()));
+      if (change === 'duplicate') form.append(SUBMISSION_FIELD, String(form.get(SUBMISSION_FIELD)));
+      if (change === 'amount') form.append('amountMinor', '1');
+      if (change === 'role')
+        jest
+          .mocked(currentSession)
+          .mockResolvedValue(session('ORG-A', ['ORGANIZATION_ADMIN', 'AUDITOR']));
+      if (change === 'tenant') jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+      expect(await submitRecheck(form)).toEqual({});
+      expect(requests).toEqual([]);
+    },
+  );
+});
 
 it('drops previously verified evidence when the wallet transaction becomes unavailable', async () => {
   const query = { ctx: pageContext(session()), paymentId: payment.id };
