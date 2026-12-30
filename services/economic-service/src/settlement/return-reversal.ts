@@ -1,7 +1,7 @@
 import { RastaError } from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import type { ProvinceProfileInput } from '../config/province-profile';
-import type { Journal } from '../generated/prisma';
+import type { Journal, Settlement } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
@@ -13,11 +13,22 @@ type OriginalPosting = Pick<
   'id' | 'organizationId' | 'transactionId' | 'journalType' | 'reversesId' | 'postedAt' | 'postedBy'
 > & { quarantined: boolean };
 
+export type PostingReader = {
+  journal: Pick<ExtendedPrismaClient['journal'], 'findFirst'>;
+  walletHold: Pick<ExtendedPrismaClient['walletHold'], 'findMany'>;
+  ledgerEntry: Pick<ExtendedPrismaClient['ledgerEntry'], 'findMany'>;
+};
+export type ReversalPosting = {
+  journalId: string;
+  grossMinor: bigint;
+  commissionMinor: bigint;
+  netMinor: bigint;
+};
+
 /**
- * Q-76 / ADR-048. Read only the payer's independently authorised case. The
- * database proves four eyes and the immutable journal legs at commit. Read
- * the case, its cumulative caps (including manual corrections) and the
- * transaction in one snapshot so a concurrent approval cannot mix versions.
+ * Q-76 / ADR-048. Read only the payer's independently authorised case. Verify
+ * the case, cumulative caps (including manual corrections), funding and
+ * both postings in one snapshot so a concurrent approval cannot mix versions.
  */
 export async function readReturnReversal(
   db: ExtendedPrismaClient,
@@ -26,11 +37,15 @@ export async function readReturnReversal(
   organizationId: string,
   settlementId: string,
   returnRequestId: string,
+  verifyPostings: (
+    tx: PostingReader,
+    settlement: Settlement,
+    reversal: ReversalPosting,
+    invalid: () => RastaError,
+  ) => Promise<void>,
 ): Promise<ReturnReversal> {
   assertOrderProvider(ORDER_OBLIGATION_TYPE, provider, profile);
-  const absent = (): never => {
-    throw RastaError.notFound('Settlement', settlementId);
-  };
+  const invalid = (): RastaError => RastaError.notFound('Settlement', settlementId);
   return db.$transaction(
     async (tx) => {
       const settlement = await tx.settlement.findFirst({
@@ -44,7 +59,7 @@ export async function readReturnReversal(
         settlement.netAmountMinor < 0n ||
         settlement.grossAmountMinor !== settlement.commissionAmountMinor + settlement.netAmountMinor
       )
-        return absent();
+        throw invalid();
 
       const {
         transactionId,
@@ -71,7 +86,7 @@ export async function readReturnReversal(
         },
         select: { sourceReference: true, status: true, settledAt: true },
       });
-      if (!transaction?.sourceReference) return absent();
+      if (!transaction?.sourceReference) throw invalid();
       const scope = { organizationId, transactionId, settlementId };
       const reversal = await tx.settlementReversal.findFirst({
         where: { ...scope, sourceType: 'RETURN_REQUEST', sourceReference: returnRequestId },
@@ -107,7 +122,7 @@ export async function readReturnReversal(
           netMinor < 0n ||
           grossMinor !== commissionMinor + netMinor
         )
-          return absent();
+          throw invalid();
         const { _sum: sum } = await tx.settlementReversal.aggregate({
           where: { ...scope, status: 'APPLIED' },
           _sum: { grossMinor: true, commissionMinor: true, netMinor: true },
@@ -129,18 +144,7 @@ export async function readReturnReversal(
               reversedGrossMinor: sum.grossMinor,
             })
         )
-          return absent();
-        const journal = await tx.journal.findFirst({
-          where: {
-            id: journalId,
-            organizationId,
-            transactionId,
-            journalType: 'SETTLEMENT_REVERSAL',
-          },
-          select: { id: true },
-        });
-        if (journal?.id !== journalId) return absent();
-
+          throw invalid();
         // The frozen creation quarantine has no Prisma model. Mirror the
         // reversal guard for both settlements and commissions through the
         // payer's original journal.
@@ -153,6 +157,8 @@ export async function readReturnReversal(
             FROM journal j
            WHERE j.id = ${settlement.journalId} AND j.organization_id = ${organizationId}
              AND j.transaction_id = ${transactionId} AND j.journal_type = 'SETTLEMENT'
+             AND NOT EXISTS (SELECT 1 FROM journal undo
+                              WHERE undo.organization_id = j.organization_id AND undo.reverses_id = j.id)
         `;
         if (
           !original ||
@@ -165,9 +171,15 @@ export async function readReturnReversal(
           original.postedBy !== settlement.settledBy ||
           original.postedAt?.getTime() !== settlement.settledAt.getTime()
         )
-          return absent();
+          throw invalid();
+        await verifyPostings(
+          tx,
+          settlement,
+          { journalId, grossMinor, commissionMinor, netMinor },
+          invalid,
+        );
         outcome = { status: 'APPLIED', grossMinor: grossMinor.toString(), reversalId };
-      } else return absent();
+      } else throw invalid();
 
       return returnReversalSchema.parse({
         settlementId,

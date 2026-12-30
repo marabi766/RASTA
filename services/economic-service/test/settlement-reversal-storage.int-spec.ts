@@ -2067,6 +2067,104 @@ describe('settlement reversal storage (real database, runtime role)', () => {
       }
     });
 
+    it.each([
+      'valid',
+      'missing release',
+      'missing escrow credit',
+      'SETTLEMENT',
+      'SETTLEMENT_REVERSAL',
+    ] as const)(
+      'checks the payer’s return against the postings without writes (%s)',
+      async (fault) => {
+        const fixture = await settled(true);
+        const returnRequestId = `RET_${ulid()}`;
+        const part = { gross: 1_000n, commission: 100n, net: 900n };
+        const reversalId = await open(fixture, { sourceReference: returnRequestId });
+        await propose(reversalId, part);
+        await apply(fixture, reversalId, part, 'PARTIALLY_REVERSED');
+
+        // The storage guards reject corrupt postings. Fault only the result of the
+        // real read, leaving the posted journals and their headers untouched.
+        const injected = jest.fn();
+        const client = prisma.client.$extends({
+          query: {
+            walletHold: {
+              async findMany({ args, query }) {
+                const holds = await query(args);
+                if (fault !== 'missing release') return holds;
+                expect(holds).toHaveLength(1);
+                injected();
+                return [];
+              },
+            },
+            ledgerEntry: {
+              async findMany({ args, query }) {
+                const legs = await query(args);
+                if (fault !== 'missing escrow credit') return legs;
+                expect(legs).toHaveLength(2);
+                injected();
+                return legs.filter((entry) => entry.direction !== 'CREDIT');
+              },
+            },
+            journal: {
+              async findFirst({ args, query }) {
+                const row = await query(args);
+                if (!row || row.journalType !== fault) return row;
+                // Keep both sides balanced while shifting one rial to commission.
+                const supplier = row.entries?.find((leg) => leg.organizationId === chargedPayee);
+                const commission = row.entries?.find(
+                  (leg) => leg.organizationId === PLATFORM_ORGANIZATION_ID,
+                );
+                if (!supplier?.amountMinor || !commission?.amountMinor)
+                  throw new Error('Expected the supplier and commission legs');
+                supplier.amountMinor -= 1n;
+                commission.amountMinor += 1n;
+                injected();
+                return row;
+              },
+            },
+          },
+        });
+
+        const reader = {
+          $transaction: (
+            read: (tx: object) => Promise<unknown>,
+            options: { isolationLevel: 'RepeatableRead' },
+          ) =>
+            client.$transaction(async (tx) => {
+              try {
+                return await read(tx);
+              } finally {
+                // Inspect before a rejected read rolls back any unintended writes.
+                const [row] = await tx.$queryRaw<{ count: bigint }[]>`
+                SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint AS count
+                  FROM pg_catalog.pg_stat_xact_user_tables
+              `;
+                expect(row?.count).toBe(0n);
+              }
+            }, options),
+        };
+        const snapshot = Object.create(prisma, { client: { value: reader } }) as PrismaService;
+        const { settlements } = wire(snapshot);
+        const read = asActor({ organizationId: payer }, () =>
+          settlements.returnReversal(payer, fixture.settlementId, returnRequestId),
+        );
+        if (fault === 'valid') {
+          await expect(read).resolves.toEqual({
+            ...fixture,
+            returnRequestId,
+            grossAmountMinor: GROSS.toString(),
+            currency: 'IRR',
+            simulated: true,
+            outcome: { status: 'APPLIED', grossMinor: part.gross.toString(), reversalId },
+          });
+        } else {
+          await expect(read).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        }
+        expect(injected).toHaveBeenCalledTimes(fault === 'valid' ? 0 : 1);
+      },
+    );
+
     it('another organization neither reads a case nor writes it through the guarded client', async () => {
       const id = await open(await settled());
       const other = `${org.c}-RLG`;

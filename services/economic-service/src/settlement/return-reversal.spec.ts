@@ -1,6 +1,5 @@
 import type { ProvinceProfileInput } from '../config/province-profile';
-import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import { readReturnReversal } from './return-reversal';
+import { SettlementService } from './settlement.service';
 
 const settlementId = 'STL_' + 'A'.repeat(26);
 const returnRequestId = 'RET_' + 'B'.repeat(26);
@@ -20,6 +19,21 @@ const originalPosting = {
   quarantined: false,
 };
 
+function leg(direction: string, purpose: string, organizationId: string, amountMinor: bigint) {
+  return {
+    direction,
+    organizationId,
+    amountMinor,
+    currency: 'IRR',
+    account: {
+      purpose,
+      accountType: purpose === 'COMMISSION_REVENUE' ? 'REVENUE' : 'LIABILITY',
+      organizationId,
+      currency: 'IRR',
+    },
+  };
+}
+
 function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object | null = null) {
   const settlement = {
     id: settlementId,
@@ -36,6 +50,25 @@ function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object
     settledAt,
   };
   const transaction = { sourceReference: 'order', status: 'PARTIALLY_REVERSED', settledAt };
+  const original = {
+    ...originalPosting,
+    entries: [
+      leg('DEBIT', 'WALLET', 'payer', 100n),
+      leg('CREDIT', 'WALLET', 'supplier', 90n),
+      leg('CREDIT', 'COMMISSION_REVENUE', 'platform', 10n),
+    ],
+  };
+  const reversal = {
+    ...originalPosting,
+    id: applied.journalId,
+    journalType: 'SETTLEMENT_REVERSAL',
+    reversedBy: null,
+    entries: [
+      leg('CREDIT', 'WALLET', 'payer', 40n),
+      leg('DEBIT', 'WALLET', 'supplier', 36n),
+      leg('DEBIT', 'COMMISSION_REVENUE', 'platform', 4n),
+    ],
+  };
   const write = jest.fn(() => {
     throw new Error('Unexpected financial mutation during a return read');
   });
@@ -62,8 +95,14 @@ function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object
       aggregate: jest.fn().mockResolvedValue({ _sum: amounts }),
       update: write,
     },
-    journal: { findFirst: jest.fn().mockResolvedValue({ id: 'journal' }), create: write },
-    ledgerEntry: { createMany: write },
+    journal: {
+      findFirst: jest.fn<Promise<unknown>, [{ where: { id: string } }]>(
+        async ({ where }) => [original, reversal].find((item) => item.id === where.id) ?? null,
+      ),
+      create: write,
+    },
+    walletHold: { findMany: jest.fn().mockResolvedValue([]), update: write },
+    ledgerEntry: { findMany: jest.fn().mockResolvedValue([]), createMany: write },
     wallet: { update: write },
     $executeRaw: write,
     $queryRaw: jest
@@ -76,15 +115,54 @@ function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object
     simulated = true,
     profile: ProvinceProfileInput = { provinceId: 'sample', modules: ['parts'] },
   ) =>
-    readReturnReversal(
-      db as unknown as ExtendedPrismaClient,
+    new SettlementService(
+      { client: db } as never,
+      { ownerOf: () => 'platform' } as never,
+      null as never,
+      null as never,
+      null as never,
+      null as never,
+      null as never,
+      { RASTA_PROVINCE_PROFILE: profile } as never,
       { simulated },
-      profile,
-      tenant,
-      settlementId,
-      returnRequestId,
-    );
-  return { tx, db, read, settlement, transaction, write };
+    ).returnReversal(tenant, settlementId, returnRequestId);
+  return { tx, db, read, settlement, transaction, write, original, reversal };
+}
+
+function escrowFixture() {
+  const data = fixture();
+  const { settlement, original, tx } = data;
+  const { organizationId, currency, grossAmountMinor, transactionId } = settlement;
+  const wallet = { id: 'payer-wallet', organizationId, currency };
+  const placement = {
+    id: 'placement',
+    organizationId,
+    transactionId,
+    journalType: 'FUNDS_HELD',
+    reversesId: null,
+    reversedBy: null,
+    _count: { entries: 2 },
+  };
+  const release = {
+    organizationId,
+    wallet,
+    walletId: wallet.id,
+    amountMinor: grossAmountMinor,
+    currency,
+    referenceType: 'TRANSACTION',
+    reference: transactionId,
+    status: 'RELEASED',
+    placedJournalId: placement.id,
+    resolvedJournalId: original.id,
+  };
+  const funding = [
+    { ...leg('DEBIT', 'WALLET', organizationId, grossAmountMinor), journal: placement },
+    { ...leg('CREDIT', 'ESCROW', organizationId, grossAmountMinor), journal: placement },
+  ];
+  original.entries[0] = leg('DEBIT', 'ESCROW', organizationId, grossAmountMinor);
+  tx.walletHold.findMany.mockResolvedValue([release]);
+  tx.ledgerEntry.findMany.mockResolvedValue(funding);
+  return { ...data, release, funding, placement };
 }
 
 describe('simulated post-settlement return evidence', () => {
@@ -205,6 +283,9 @@ describe('simulated post-settlement return evidence', () => {
       expect(statement).toContain(
         "FROM journal j WHERE j.id = ? AND j.organization_id = ? AND j.transaction_id = ? AND j.journal_type = 'SETTLEMENT'",
       );
+      expect(statement).toContain(
+        'NOT EXISTS (SELECT 1 FROM journal undo WHERE undo.organization_id = j.organization_id AND undo.reverses_id = j.id)',
+      );
       expect(parameters).toEqual([originalPosting.id, 'payer', 'txn']);
     }
     expect(write).not.toHaveBeenCalled();
@@ -299,10 +380,160 @@ describe('simulated post-settlement return evidence', () => {
     },
   );
 
+  it('proves escrow placement and release in the same snapshot as the exact wallet credit', async () => {
+    const { read, tx, db, write } = escrowFixture();
+    expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40', reversalId });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.walletHold.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: 'payer',
+          referenceType: 'TRANSACTION',
+          reference: 'txn',
+          wallet: { organizationId: 'payer' },
+        }),
+      }),
+    );
+    expect(tx.ledgerEntry.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          OR: [
+            {
+              journalId: 'placement',
+              organizationId: 'payer',
+              journal: { organizationId: 'payer', transactionId: 'txn', journalType: 'FUNDS_HELD' },
+            },
+          ],
+        },
+      }),
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no release', ({ tx }) => tx.walletHold.findMany.mockResolvedValue([])],
+    ['missing escrow credit', ({ funding }) => funding.pop()],
+    [
+      'another payer wallet',
+      ({ release }) => {
+        release.wallet.organizationId = 'other';
+      },
+    ],
+    [
+      'unrelated placement',
+      ({ placement }) => {
+        placement.transactionId = 'other';
+      },
+    ],
+    [
+      'hidden placement leg',
+      ({ placement }) => {
+        placement._count.entries++;
+      },
+    ],
+    [
+      'refunded to escrow',
+      ({ reversal }) => {
+        reversal.entries[0] = leg('CREDIT', 'ESCROW', 'payer', 40n);
+      },
+    ],
+  ] satisfies [string, (data: ReturnType<typeof escrowFixture>) => void][])(
+    'withholds a return with invalid escrow evidence (%s)',
+    async (_, corrupt) => {
+      const data = escrowFixture();
+      corrupt(data);
+      await expect(data.read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(data.write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['original', 'reversal'] as const)(
+    'rejects a balanced %s journal with the wrong supplier and commission split',
+    async (which) => {
+      const data = fixture();
+      const { entries } = data[which];
+      entries[1]!.amountMinor -= 1n;
+      entries[2]!.amountMinor += 1n;
+      await expect(data.read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(data.write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['wrong payer', 0, leg('CREDIT', 'WALLET', 'other', 40n)],
+    ['wrong payer amount', 0, leg('CREDIT', 'WALLET', 'payer', 39n)],
+    ['wrong supplier', 1, leg('DEBIT', 'WALLET', 'other', 36n)],
+    ['wrong direction', 1, leg('CREDIT', 'WALLET', 'supplier', 36n)],
+    ['wrong revenue owner', 2, leg('DEBIT', 'COMMISSION_REVENUE', 'payer', 4n)],
+    [
+      'another currency',
+      2,
+      { ...leg('DEBIT', 'COMMISSION_REVENUE', 'platform', 4n), currency: 'USD' },
+    ],
+    ['extra entry', 3, leg('DEBIT', 'WALLET', 'supplier', 36n)],
+  ] as const)('rejects a reversal with a valid header and %s', async (_, index, entry) => {
+    const { read, reversal, write } = fixture();
+    reversal.entries[index] = entry;
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['wrong account owner', { organizationId: 'other' }],
+    ['wrong account type', { accountType: 'REVENUE' }],
+    ['wrong account currency', { currency: 'USD' }],
+  ])('withholds an otherwise exact wallet credit with %s', async (_, patch) => {
+    const { read, reversal, write } = fixture();
+    Object.assign(reversal.entries[0]!.account, patch);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [0n, 40n],
+    [10n, 0n],
+  ])(
+    'requires only nonzero reversal legs for commission %s and net %s',
+    async (commissionMinor, netMinor) => {
+      const { read, tx, reversal, write } = fixture();
+      const split = { grossMinor: netMinor + commissionMinor, commissionMinor, netMinor };
+      tx.settlementReversal.findFirst.mockResolvedValue({ ...applied, ...split });
+      tx.settlementReversal.aggregate.mockResolvedValue({ _sum: split });
+      reversal.entries = [
+        leg('CREDIT', 'WALLET', 'payer', split.grossMinor),
+        leg('DEBIT', 'WALLET', 'supplier', netMinor),
+        leg('DEBIT', 'COMMISSION_REVENUE', 'platform', commissionMinor),
+      ].filter((entry) => entry.amountMinor > 0n);
+      expect((await read()).outcome).toEqual({
+        status: 'APPLIED',
+        grossMinor: String(split.grossMinor),
+        reversalId,
+      });
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+
   it('withholds an applied claim without matching journal evidence', async () => {
     const { tx, read } = fixture();
     tx.journal.findFirst.mockResolvedValue(null);
     await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it.each([
+    ['missing journal', null],
+    ['another journal', { id: 'other' }],
+    ['another tenant', { organizationId: 'other' }],
+    ['another transaction', { transactionId: 'other' }],
+    ['wrong type', { journalType: 'SETTLEMENT' }],
+    ['generic reversal', { reversesId: originalPosting.id }],
+    ['already undone', { reversedBy: { id: 'undo' } }],
+  ] as const)('rejects invalid reversal evidence (%s)', async (_, patch) => {
+    const { tx, read, original, reversal, write } = fixture();
+    tx.journal.findFirst
+      .mockResolvedValueOnce(original)
+      .mockResolvedValueOnce(patch ? { ...reversal, ...patch } : null);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
   });
 
   it.each([
