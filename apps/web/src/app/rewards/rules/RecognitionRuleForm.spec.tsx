@@ -1,15 +1,36 @@
 /** @jest-environment jsdom */
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import type { RecognitionReview } from '@/server/rewards-rules';
-import { submitRecognitionRule } from './actions';
+import { act, fireEvent, render, screen, type RenderResult } from '@testing-library/react';
+import type { RecognitionPreview, RecognitionReview } from '@/server/rewards-rules';
+import { previewRecognitionRule, submitRecognitionRule } from './actions';
 import { RecognitionRuleForm } from './RecognitionRuleForm';
 
-jest.mock('./actions', () => ({ submitRecognitionRule: jest.fn() }));
+jest.mock('./actions', () => ({
+  previewRecognitionRule: jest.fn(),
+  submitRecognitionRule: jest.fn(),
+}));
 
 type Result = ReturnType<typeof submitRecognitionRule>;
 const submit = jest.fn<Result, [FormData, string]>();
-const preview = jest.fn<Result, [FormData]>();
+const reviewDraft = jest.fn<Result, [FormData]>();
+const preview = jest.mocked(previewRecognitionRule);
 const submission = { id: 'original', replay: 'stamp', expectedCurrentVersion: 3 };
+const personal: Extract<RecognitionPreview, { kind: 'PREVIEW' }> = {
+  kind: 'PREVIEW',
+  asOf: '2026-01-02T03:04:05.000Z',
+  currentVersion: 3,
+  current: {
+    status: 'EVALUATED',
+    basis: { kind: 'PARTICIPATION_SCORE', value: 19, participationRuleVersion: 2 },
+    level: null,
+    badges: [{ name: 'پیشگام', threshold: 8 }],
+  },
+  proposed: {
+    status: 'EVALUATED',
+    basis: { kind: 'REWARD_POINTS_CUMULATIVE', value: 41, participationRuleVersion: null },
+    level: { name: 'همراه', threshold: 5 },
+    badges: [],
+  },
+};
 const details: RecognitionReview = {
   kind: 'READY',
   token: 'reviewed',
@@ -22,23 +43,25 @@ const details: RecognitionReview = {
   badges: { items: [], removed: [{ name: 'پیشگام', threshold: 8 }] },
 };
 
-function fill(): void {
-  render(<RecognitionRuleForm csrf="csrf" submission={submission} />);
+function fill(): RenderResult {
+  const view = render(<RecognitionRuleForm csrf="csrf" submission={submission} />);
   const basis = screen.getByRole('combobox');
   expect(basis).toHaveValue('');
   fireEvent.change(basis, { target: { value: 'REWARD_POINTS_CUMULATIVE' } });
   fireEvent.click(screen.getByText('افزودن سطح'));
   fireEvent.change(screen.getByLabelText('نام سطح ۱'), { target: { value: 'همراه' } });
   fireEvent.change(screen.getByLabelText('حد نصاب سطح ۱'), { target: { value: '۵' } });
+  return view;
 }
 
 beforeEach(() => {
   submit.mockReset();
-  preview.mockReset().mockResolvedValue(details);
+  preview.mockReset().mockResolvedValue(personal);
+  reviewDraft.mockReset().mockResolvedValue(details);
   jest
     .mocked(submitRecognitionRule)
     .mockReset()
-    .mockImplementation((form, token) => (token == null ? preview(form) : submit(form, token)));
+    .mockImplementation((form, token) => (token == null ? reviewDraft(form) : submit(form, token)));
 });
 
 async function review(): Promise<void> {
@@ -46,6 +69,137 @@ async function review(): Promise<void> {
   expect(await screen.findByText('بازبینی نسخهٔ پیشنهادی')).toHaveFocus();
   expect(submit).not.toHaveBeenCalled();
 }
+
+describe('personal preview', () => {
+  const button = 'پیش‌نمایش برای من';
+  const region = 'پیش‌نمایش سطح و نشان‌های من';
+
+  async function showPreview(): Promise<HTMLElement> {
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    return screen.findByRole('region', { name: region });
+  }
+
+  afterEach(() => {
+    expect(submitRecognitionRule).not.toHaveBeenCalled();
+    expect(screen.queryByText('ثبت نسخه برای همهٔ سازمان‌ها')).toBeNull();
+  });
+
+  it('only reads on demand and shows the two standings with their own basis and date', async () => {
+    fill();
+    expect(preview).not.toHaveBeenCalled();
+    const result = await showPreview();
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(preview.mock.calls[0]![1])).toMatchObject({
+      submission: 'original',
+      replay: 'stamp',
+      expectedCurrentVersion: '3',
+      basis: 'REWARD_POINTS_CUMULATIVE',
+      'levels.0.threshold': '۵',
+    });
+    expect(result).toHaveTextContent('به وقت تهران');
+    expect(result).toHaveTextContent('نسخهٔ جاری ۳');
+    expect(result).toHaveTextContent('شاخص مشارکت شما، ۱۹ (نسخهٔ ۲ قواعد مشارکت)');
+    expect(result).toHaveTextContent('بدون سطح');
+    expect(result).toHaveTextContent('نشان پیشگام با حد نصاب ۸');
+    expect(result).toHaveTextContent('نسخهٔ پیشنهادی');
+    expect(result).toHaveTextContent('مجموع امتیازهای پاداش شما، ۴۱');
+    expect(result).toHaveTextContent('سطح همراه با حد نصاب ۵');
+    expect(result).toHaveTextContent('بدون نشان');
+  });
+
+  it('distinguishes a missing rule from a missing score without inventing a zero', async () => {
+    render(
+      <RecognitionRuleForm csrf="csrf" submission={{ ...submission, expectedCurrentVersion: 0 }} />,
+    );
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'PARTICIPATION_SCORE' } });
+    fireEvent.click(screen.getByText('افزودن سطح'));
+    fireEvent.change(screen.getByLabelText('نام سطح ۱'), { target: { value: 'همراه' } });
+    fireEvent.change(screen.getByLabelText('حد نصاب سطح ۱'), { target: { value: '۵' } });
+    preview.mockResolvedValueOnce({
+      ...personal,
+      currentVersion: 0,
+      current: { status: 'NO_RULE' },
+      proposed: { status: 'NO_BASIS' },
+    });
+    const result = await showPreview();
+    expect(result).toHaveTextContent('هنوز نسخه‌ای ثبت نشده است.');
+    expect(result).toHaveTextContent('شاخص مشارکت برای این ارزیابی موجود نیست.');
+    expect(result).not.toHaveTextContent('بدون نشان');
+    expect(result).not.toHaveTextContent('شما، ۰');
+  });
+
+  it.each([
+    [
+      'term',
+      () => fireEvent.change(screen.getByLabelText('حد نصاب سطح ۱'), { target: { value: '۶' } }),
+    ],
+    [
+      'basis',
+      () =>
+        fireEvent.change(screen.getByRole('combobox'), {
+          target: { value: 'PARTICIPATION_SCORE' },
+        }),
+    ],
+    ['added row', () => fireEvent.click(screen.getByText('افزودن نشان'))],
+    ['removed row', () => fireEvent.click(screen.getByText('حذف سطح ۱'))],
+  ] as const)('discards the evidence immediately after editing a %s', async (_, edit) => {
+    fill();
+    const result = await showPreview();
+    edit();
+    expect(result).not.toBeInTheDocument();
+    expect(preview).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a late reply if the draft has been edited, even if changed back', async () => {
+    fill();
+    let finish!: () => void;
+    preview.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve(personal);
+      }),
+    );
+    fireEvent.click(screen.getByText(button));
+    expect(screen.getByText(button)).toBeDisabled();
+    fireEvent.submit(screen.getByRole('form'));
+    const term = screen.getByLabelText('حد نصاب سطح ۱');
+    fireEvent.change(term, { target: { value: '۶' } });
+    fireEvent.change(term, { target: { value: '۵' } });
+    expect(screen.getByText(button)).toBeEnabled();
+    await act(async () => finish());
+    expect(screen.queryByText(region)).toBeNull();
+    expect(screen.queryByText('۴۱')).toBeNull();
+  });
+
+  it('removes the preview and blocks the old draft after a refreshed version', async () => {
+    const view = fill();
+    const result = await showPreview();
+    view.rerender(
+      <RecognitionRuleForm csrf="new" submission={{ ...submission, expectedCurrentVersion: 4 }} />,
+    );
+    expect(result).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('نسخهٔ جاری تغییر کرده است');
+    expect(screen.getByRole('combobox')).toBeDisabled();
+    expect(screen.queryByText(button)).toBeNull();
+    fireEvent.submit(screen.getByRole('form'));
+  });
+
+  it.each(['REFUSED', 'UNAVAILABLE', 'STALE', 'offline'] as const)(
+    'clears previous evidence and reveals no details on %s',
+    async (kind) => {
+      fill();
+      const result = await showPreview();
+      if (kind === 'offline') preview.mockRejectedValueOnce(new Error('private data'));
+      else preview.mockResolvedValueOnce({ kind });
+      fireEvent.click(screen.getByText(button));
+      expect(result).not.toBeInTheDocument();
+      const alert = await screen.findByRole('alert');
+      expect(alert).not.toHaveTextContent('private data');
+      expect(screen.queryByText('۴۱')).toBeNull();
+      expect(screen.queryByText(region)).toBeNull();
+      expect(screen.queryByText('ارسال دوبارهٔ همین درخواست')).toBeNull();
+    },
+  );
+});
 
 it('shows the current and proposed terms, then discards confirmation on edit', async () => {
   fill();
@@ -70,16 +224,16 @@ it('shows the current and proposed terms, then discards confirmation on edit', a
   expect(region).not.toBeInTheDocument();
   expect(screen.getByLabelText('نام سطح ۱')).toHaveValue('همراه');
   fireEvent.change(screen.getByLabelText('حد نصاب سطح ۱'), { target: { value: '۶' } });
-  preview.mockResolvedValueOnce({
+  reviewDraft.mockResolvedValueOnce({
     ...details,
     token: 'revised',
     levels: { ...details.levels, items: [{ ...details.levels.items[0]!, threshold: 6 }] },
   });
   await review();
   expect(screen.getByRole('region')).toHaveTextContent('همراه با حد نصاب ۶');
-  expect(preview).toHaveBeenCalledTimes(2);
-  expect(preview.mock.calls[0]?.[0].get('levels.0.threshold')).toBe('۵');
-  expect(preview.mock.calls[1]?.[0].get('levels.0.threshold')).toBe('۶');
+  expect(reviewDraft).toHaveBeenCalledTimes(2);
+  expect(reviewDraft.mock.calls[0]?.[0].get('levels.0.threshold')).toBe('۵');
+  expect(reviewDraft.mock.calls[1]?.[0].get('levels.0.threshold')).toBe('۶');
   let finish!: (value: 'CREATED') => void;
   submit.mockReturnValueOnce(
     new Promise((resolve) => {
@@ -92,7 +246,7 @@ it('shows the current and proposed terms, then discards confirmation on edit', a
   expect(confirm).toBeDisabled();
   expect(screen.getByText('ویرایش پیش از ثبت')).toBeDisabled();
   expect(submit).toHaveBeenCalledTimes(1);
-  expect(submit.mock.calls[0]?.[0]).toBe(preview.mock.calls[1]?.[0]);
+  expect(submit.mock.calls[0]?.[0]).toBe(reviewDraft.mock.calls[1]?.[0]);
   expect(submit.mock.calls[0]?.[1]).toBe('revised');
   await act(async () => finish('CREATED'));
   expect(screen.getByText('ثبت نسخهٔ ۴ تأیید شد.')).toBeVisible();
@@ -101,7 +255,7 @@ it('shows the current and proposed terms, then discards confirmation on edit', a
 
 it('keeps the draft editable on a failed read without offering to resend a write', async () => {
   fill();
-  preview.mockRejectedValueOnce(new Error('offline'));
+  reviewDraft.mockRejectedValueOnce(new Error('offline'));
   fireEvent.click(screen.getByText('بازبینی پیش از ثبت نسخه برای همهٔ سازمان‌ها'));
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'بررسی نسخهٔ جاری و مجوز ثبت ممکن نشد',
@@ -166,7 +320,7 @@ it('locks ambiguous requests across rerenders and a refresh outage and retries t
   fireEvent.change(screen.getByLabelText('نام نشان ۱'), { target: { value: 'همراه' } });
   fireEvent.change(screen.getByLabelText('کد نشان ۱'), { target: { value: 'EXAMPLE' } });
   fireEvent.change(screen.getByLabelText('حد نصاب نشان ۱'), { target: { value: '۰' } });
-  preview.mockResolvedValueOnce({
+  reviewDraft.mockResolvedValueOnce({
     ...details,
     basis: 'PARTICIPATION_SCORE',
     levels: { items: [], removed: [] },
@@ -179,6 +333,7 @@ it('locks ambiguous requests across rerenders and a refresh outage and retries t
   expect(screen.getByRole('region')).toHaveTextContent('همراه (EXAMPLE) با حد نصاب ۰');
   fireEvent.click(screen.getByText('ثبت نسخه برای همهٔ سازمان‌ها'));
   expect(await screen.findByRole('alert')).toHaveTextContent('نتیجهٔ ثبت مشخص نیست');
+  expect(screen.queryByText('پیش‌نمایش برای من')).toBeNull();
   expect(screen.queryByText('ویرایش پیش از ثبت')).toBeNull();
   view.rerender(
     <RecognitionRuleForm

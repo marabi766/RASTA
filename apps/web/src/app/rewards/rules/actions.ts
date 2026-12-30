@@ -7,6 +7,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   createInactiveOrderRule,
   createParticipationRule,
+  previewRecognitionRule as readRecognitionPreview,
   reviewOrCreateRecognitionRule,
   type OrderRuleEditOutcome,
   type OrderRuleEditReview,
@@ -16,12 +17,17 @@ import {
   type ParticipationReview,
   reviewParticipationRule,
   type RecognitionOutcome,
+  type RecognitionPreview,
   type RecognitionReview,
   reviewInactiveOrderRule,
   type RuleReview,
   type RuleOutcome,
 } from '@/server/rewards-rules';
-import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
+import {
+  isUnresolvedState,
+  keepUnconfirmed,
+  keepUnconfirmedWith,
+} from '@/server/unconfirmed-retry';
 
 type SessionDenied = { kind: 'REFUSED'; reason: SessionRefusal };
 
@@ -83,6 +89,25 @@ export async function submitRewardRule(previous: RuleState, form: FormData): Pro
   if (result.kind !== 'CREATED') return result;
   revalidatePath('/rewards/rules');
   return { kind: 'CREATED' };
+}
+
+type PreviewState = { kind: 'IDLE' } | RecognitionPreview | SessionDenied | UnconfirmedWriteState;
+
+export async function previewRecognitionRule(
+  previous: PreviewState,
+  form: FormData,
+): Promise<PreviewState> {
+  return keepUnconfirmed<PreviewState>(
+    previous,
+    form instanceof FormData ? form : new FormData(),
+    async () => {
+      // A preview cannot settle a pending submission or replace it with a new request.
+      if (isUnresolvedState(previous)) return { kind: 'UNAVAILABLE' };
+      const session = await currentSession();
+      if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+      return readRecognitionPreview(session, form);
+    },
+  );
 }
 
 export async function submitRecognitionRule(

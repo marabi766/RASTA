@@ -1,15 +1,20 @@
 /** @jest-environment node */
+import { createHmac } from 'node:crypto';
 import { revalidatePath } from 'next/cache';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as credentials from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext, personalNoticeHref } from '@/server/page-context';
+import { webServerEnv } from '@/server/env';
+import { replayStamps } from '@/server/replay-stamp';
+import { signPayload } from '@/server/signed-payload';
 import {
   canReadRewardRules,
   fetchParticipationRules,
   fetchRecognitionRules,
   fetchRewardRules,
+  recognitionFormScope,
   type RecognitionReview,
 } from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
@@ -17,6 +22,7 @@ import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
 import { mintSubmissionId } from '@/server/submission';
 import {
+  previewRecognitionRule,
   submitOrderRuleEdit,
   submitOrderRuleEditReview,
   submitParticipationReview,
@@ -64,6 +70,7 @@ const ruleUrls = [versionsUrl, recognitionUrl, rulesUrl];
 const grants = jest.fn<Promise<Response>, []>();
 const versions = jest.fn<Promise<Response>, []>();
 const recognition = jest.fn<Promise<Response>, []>();
+const recognitionPreview = jest.fn<Promise<Response>, []>();
 const recognitionWrite = jest.fn<Promise<Response>, []>();
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 function member(
@@ -94,9 +101,12 @@ beforeEach(() => {
   for (const read of [grants, versions, recognition])
     read.mockReset().mockImplementation(async () => Response.json({ items: [] }));
   recognitionWrite.mockReset();
+  recognitionPreview.mockReset();
   gateway.mockReset().mockImplementation(async (url, init) => {
     if (String(url) === rulesUrl) return grants();
     if (String(url) === versionsUrl) return versions();
+    if (String(url) === recognitionUrl + '/preview' && init.method === 'POST')
+      return recognitionPreview();
     if (String(url) === recognitionUrl)
       return init.method === 'POST' ? recognitionWrite() : recognition();
     throw new Error('Unexpected rules request');
@@ -2122,6 +2132,287 @@ describe('platform recognition configuration', () => {
     gateway.mockClear();
     return form;
   }
+
+  describe('private recognition preview', () => {
+    const idle = { kind: 'IDLE' } as const;
+    const anotherPerson = member(['DRIVER'], { ...system, rasta_uid: 'USR-B' });
+    const anotherOrganization = {
+      ...admin,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        ...system,
+        sub: 'subject',
+        rasta_uid: 'USR-A',
+      }),
+    };
+    const current = { ...receipt, basis: 'REWARD_POINTS_CUMULATIVE' };
+    const points = { kind: current.basis, value: 41, participationRuleVersion: null };
+    const score = { kind: basis, value: 90, participationRuleVersion: 5 };
+    const evidence = {
+      previewOnly: true,
+      organizationId: 'ORG-A',
+      userId: 'USR-A',
+      asOf: platform.validFrom,
+      currentVersion: 1,
+      current: { status: 'EVALUATED', basis: points, level: receipt.levels[0], badges: [] },
+      proposed: { status: 'EVALUATED', basis: score, level: receipt.levels[1], badges },
+    };
+
+    beforeEach(() => {
+      recognition.mockImplementation(async () => Response.json({ items: [current] }));
+      recognitionPreview.mockImplementation(async () => Response.json(evidence));
+    });
+
+    afterEach(() => {
+      expect(recognitionWrite).not.toHaveBeenCalled();
+      expect(revalidatePath).not.toHaveBeenCalled();
+      for (const [url] of writes()) expect(String(url)).toBe(recognitionUrl + '/preview');
+    });
+
+    it('sends only the signed version and normalized draft, returning only the author’s display fields', async () => {
+      const form = await drawnForm();
+      const result = await previewRecognitionRule(idle, form);
+      expect(result).toStrictEqual({
+        kind: 'PREVIEW',
+        asOf: evidence.asOf,
+        currentVersion: 1,
+        current: { status: 'EVALUATED', basis: points, level: levels[0], badges: [] },
+        proposed: {
+          status: 'EVALUATED',
+          basis: score,
+          level: levels[1],
+          badges: [{ name: 'همراه', threshold: 42 }],
+        },
+      });
+      expect(writes()).toHaveLength(1);
+      const [, init] = writes()[0]!;
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.has('idempotency-key')).toBe(false);
+      expect(headers.has('idempotency-replay-deadline')).toBe(false);
+      expect(init.cache).toBe('no-store');
+      expect(JSON.parse(String(init.body))).toEqual({
+        expectedCurrentVersion: 1,
+        basis,
+        levels,
+        badges,
+      });
+    });
+
+    it('keeps absent rules and missing participation facts distinct from zero', async () => {
+      recognition.mockImplementation(async () => Response.json({ items: [] }));
+      recognitionPreview.mockResolvedValueOnce(
+        Response.json({
+          ...evidence,
+          currentVersion: 0,
+          current: { status: 'NO_RULE', basis: null, level: null, badges: [] },
+          proposed: {
+            status: 'NO_BASIS',
+            basis: { kind: basis, value: null, participationRuleVersion: null },
+            level: null,
+            badges: [],
+          },
+        }),
+      );
+      expect(await previewRecognitionRule(idle, await drawnForm())).toStrictEqual({
+        kind: 'PREVIEW',
+        asOf: evidence.asOf,
+        currentVersion: 0,
+        current: { status: 'NO_RULE' },
+        proposed: { status: 'NO_BASIS' },
+      });
+    });
+
+    it('checks both results against the same facts when their basis is unchanged', async () => {
+      recognition.mockImplementation(async () => Response.json({ items: [receipt] }));
+      const result = {
+        ...evidence.proposed,
+        basis: { ...score, value: 0 },
+        level: receipt.levels[0],
+        badges: [],
+      };
+      recognitionPreview
+        .mockResolvedValueOnce(Response.json({ ...evidence, current: result, proposed: result }))
+        .mockResolvedValueOnce(Response.json({ ...evidence, current: result }));
+      const form = await drawnForm();
+      expect(await previewRecognitionRule(idle, form)).toMatchObject({
+        kind: 'PREVIEW',
+        proposed: { basis: { value: 0 }, level: levels[0] },
+      });
+      expect(await previewRecognitionRule(idle, form)).toEqual({ kind: 'UNAVAILABLE' });
+    });
+
+    it.each([
+      ['different organization', { organizationId: 'ORG-B' }],
+      ['different person', { userId: 'USR-B' }],
+      ['different version', { currentVersion: 2 }],
+      ['creation result', { previewOnly: false }],
+      ['extra evidence', { privateNote: 'other' }],
+      ['invalid instant', { asOf: 'yesterday' }],
+      ['unattained level', { current: { ...evidence.current, level: receipt.levels[1] } }],
+      ['omitted badge', { proposed: { ...evidence.proposed, badges: [] } }],
+      [
+        'different badge',
+        { proposed: { ...evidence.proposed, badges: [{ ...badges[0], code: 'OTHER' }] } },
+      ],
+      ['wrong basis', { proposed: { ...evidence.proposed, basis: points } }],
+      [
+        'unversioned score',
+        { proposed: { ...evidence.proposed, basis: { ...score, participationRuleVersion: null } } },
+      ],
+      ['missing current', { current: { status: 'NO_RULE', basis: null, level: null, badges: [] } }],
+    ] as const)('discards the entire answer on %s', async (_case, patch) => {
+      const form = await drawnForm();
+      recognitionPreview.mockResolvedValueOnce(Response.json({ ...evidence, ...patch }));
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'UNAVAILABLE' });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each([
+      [401, 'UNAUTHENTICATED', 'REFUSED'],
+      [403, 'FORBIDDEN', 'REFUSED'],
+      [409, 'OPTIMISTIC_LOCK_FAILED', 'STALE'],
+      [503, 'UPSTREAM_UNAVAILABLE', 'UNAVAILABLE'],
+    ] as const)('returns no evidence or confirmation on HTTP %i', async (status, code, kind) => {
+      const form = await drawnForm();
+      recognitionPreview.mockResolvedValueOnce(
+        Response.json({ ...evidence, code, message: 'private' }, { status }),
+      );
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it('fails closed on a missed response without treating the read as an uncertain write', async () => {
+      recognitionPreview.mockRejectedValueOnce(new Error('private'));
+      expect(await previewRecognitionRule(idle, await drawnForm())).toStrictEqual({
+        kind: 'UNAVAILABLE',
+      });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it('retains the editor only for the same login, organization and platform user', () => {
+      const key = recognitionFormScope(admin);
+      expect(key).not.toContain('USR-A');
+      expect(recognitionFormScope(member(['DRIVER'], system))).toBe(key);
+      expect(recognitionFormScope({ ...admin, csrfToken: 'changed' })).not.toBe(key);
+      expect(recognitionFormScope(anotherPerson)).not.toBe(key);
+      expect(recognitionFormScope(anotherOrganization)).not.toBe(key);
+    });
+
+    it('refuses missing sessions, changed principals and insufficient authority before any gateway access', async () => {
+      const form = await drawnForm();
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      expect(await previewRecognitionRule(idle, form)).toEqual({
+        kind: 'REFUSED',
+        reason: 'NO_SESSION',
+      });
+      for (const session of [
+        member(),
+        member(['SYSTEM_ADMIN']),
+        member(['AUDITOR'], system),
+        anotherPerson,
+        anotherOrganization,
+      ]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'REFUSED' });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('rejects altered stamps, target selectors and duplicate or malformed draft fields locally', async () => {
+      const form = await drawnForm();
+      for (const field of ['csrf', 'replay', 'submission', 'expectedCurrentVersion']) {
+        const original = String(form.get(field));
+        form.set(field, 'other');
+        expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'REFUSED' });
+        form.set(field, original);
+      }
+      for (const field of ['userId', 'organizationId', 'approval', 'token']) {
+        form.set(field, 'other');
+        expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'INVALID' });
+        form.delete(field);
+      }
+      form.append('basis', basis);
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'INVALID' });
+      form.set('basis', basis);
+      form.set('levels.0.threshold', '-1');
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'INVALID' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('rechecks capability and history before preview and stops on a version change', async () => {
+      const form = await drawnForm();
+      grants.mockResolvedValueOnce(Response.json({ items: [], grantsAvailable: false }));
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'UNAVAILABLE' });
+      recognition.mockResolvedValueOnce(Response.json({ items: [{ ...current, version: 2 }] }));
+      expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'STALE' });
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('discards evidence after expiry and refuses subsequent requests without a read', async () => {
+      const form = await drawnForm();
+      const hourMs = 60 * 60 * 1000;
+      const start = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+      try {
+        recognitionPreview.mockImplementationOnce(async () => {
+          clock.mockReturnValue(start + hourMs);
+          return Response.json(evidence);
+        });
+        expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'EXPIRED' });
+        expect(writes()).toHaveLength(1);
+        gateway.mockClear();
+        expect(await previewRecognitionRule(idle, form)).toStrictEqual({ kind: 'EXPIRED' });
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it('accepts a pre-preview stamp only with its original actor-bound review for a keyed retry', async () => {
+    const form = await drawnForm();
+    const submission = String(form.get('submission'));
+    const replay = replayStamps('recognition-rule-create/v1').mint(
+      admin,
+      submission,
+      'ORG-A',
+      Date.now(),
+      {
+        WEB_CONSTRUCTION_IDEMPOTENCY_TTL_HOURS: 1,
+        WEB_CONSTRUCTION_REPLAY_MARGIN_SECONDS: 60,
+      },
+    );
+    form.set('replay', replay);
+    const purpose = 'recognition-rule-review/v1';
+    const tag = (...parts: unknown[]): string =>
+      createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+        .update(JSON.stringify([purpose, ...parts]))
+        .digest('base64url');
+    const token = signPayload(
+      admin,
+      purpose,
+      {
+        // The signed request used the field order of the normalized draft.
+        request: tag('request', 'USR-A', submission, replay, 0, {
+          basis,
+          levels,
+          badges: badges.map(({ name, threshold, code }) => ({ name, threshold, code })),
+        }),
+        current: tag('current', submission, null),
+      },
+      60,
+    );
+    expect(await previewRecognitionRule({ kind: 'IDLE' }, form)).toStrictEqual({ kind: 'REFUSED' });
+    expect(await submitRecognitionRule(form)).toBe('REFUSED');
+    expect(await submitRecognitionRule(form, token + 'x')).toBe('REFUSED');
+    expect(gateway).not.toHaveBeenCalled();
+    recognitionWrite.mockResolvedValueOnce(Response.json(receipt, { status: 201 }));
+    expect(await submitRecognitionRule(form, token)).toBe('CREATED');
+    expect(writes()).toHaveLength(1);
+    expect(new Headers(writes()[0]?.[1].headers).get('idempotency-key')).toBe(submission);
+  });
 
   async function reviewed(form: FormData): Promise<RecognitionReview> {
     const review = await submitRecognitionRule(form);

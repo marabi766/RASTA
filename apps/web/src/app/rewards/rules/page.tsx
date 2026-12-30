@@ -17,6 +17,7 @@ import {
   newRewardRuleSubmission,
   newParticipationSubmission,
   newRecognitionSubmission,
+  recognitionFormScope,
 } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
@@ -690,7 +691,7 @@ export default async function RewardRulesPage({
           )}
           {recognitionSubmission && (
             <RecognitionRuleForm
-              key={submissionBinding(session).session}
+              key={recognitionFormScope(session)}
               csrf={session.csrfToken}
               submission={recognitionSubmission}
             />

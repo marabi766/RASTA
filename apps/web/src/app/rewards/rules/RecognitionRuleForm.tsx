@@ -5,9 +5,14 @@ import { useEffect, useRef, useState, type FormEvent, type ReactElement } from '
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
-import type { RecognitionOutcome, RecognitionReview } from '@/server/rewards-rules';
+import type {
+  RecognitionOutcome,
+  RecognitionPreview,
+  RecognitionReview,
+} from '@/server/rewards-rules';
 import { Button, controlClassName } from '@/ui';
-import { submitRecognitionRule } from './actions';
+import { previewRecognitionRule, submitRecognitionRule } from './actions';
+import { instant } from './ruleInstant';
 
 type Props = {
   csrf: string;
@@ -20,7 +25,7 @@ const basisLabels = {
   REWARD_POINTS_CUMULATIVE: 'مجموع امتیازهای پاداش',
 };
 
-function Rows({ kind }: { kind: keyof typeof limits }): ReactElement {
+function Rows({ kind, onEdit }: { kind: keyof typeof limits; onEdit: () => void }): ReactElement {
   const [rows, setRows] = useState<number[]>([]);
   const nextId = useRef(0);
   const isBadge = kind === 'badges';
@@ -90,7 +95,10 @@ function Rows({ kind }: { kind: keyof typeof limits }): ReactElement {
             <Button
               type="button"
               tone="quiet"
-              onClick={() => setRows(rows.filter((key) => key !== id))}
+              onClick={() => {
+                onEdit();
+                setRows(rows.filter((key) => key !== id));
+              }}
             >
               حذف {term} {number}
             </Button>
@@ -101,11 +109,79 @@ function Rows({ kind }: { kind: keyof typeof limits }): ReactElement {
         type="button"
         tone="secondary"
         disabled={rows.length >= limits[kind]}
-        onClick={() => setRows([...rows, nextId.current++])}
+        onClick={() => {
+          onEdit();
+          setRows([...rows, nextId.current++]);
+        }}
       >
         افزودن {term}
       </Button>
     </fieldset>
+  );
+}
+
+type PersonalPreview = Extract<RecognitionPreview, { kind: 'PREVIEW' }>;
+
+function Standing({ result }: { result: PersonalPreview['current'] }): ReactElement {
+  if (result.status === 'NO_RULE') return <p>هنوز نسخه‌ای ثبت نشده است.</p>;
+  if (result.status === 'NO_BASIS') return <p>شاخص مشارکت برای این ارزیابی موجود نیست.</p>;
+  const { basis, level, badges } = result;
+  return (
+    <>
+      <p>
+        {basisLabels[basis.kind]} شما، <strong>{toPersianDigits(String(basis.value))}</strong>
+        {basis.participationRuleVersion !== null &&
+          ` (نسخهٔ ${toPersianDigits(String(basis.participationRuleVersion))} قواعد مشارکت)`}
+      </p>
+      {level ? (
+        <p>
+          سطح <bdi>{level.name}</bdi> با حد نصاب {toPersianDigits(String(level.threshold))}
+        </p>
+      ) : (
+        <p>بدون سطح</p>
+      )}
+      {badges.length ? (
+        <ul aria-label="نشان‌ها" className="list-inside list-disc">
+          {badges.map(({ name, threshold }, index) => (
+            <li key={index}>
+              نشان <bdi>{name}</bdi> با حد نصاب {toPersianDigits(String(threshold))}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>بدون نشان</p>
+      )}
+    </>
+  );
+}
+
+function Preview({ result }: { result: PersonalPreview }): ReactElement {
+  return (
+    <section
+      aria-labelledby="recognition-preview"
+      className="space-y-3 rounded-lg border border-border p-4"
+    >
+      <h4 id="recognition-preview" className="font-bold">
+        پیش‌نمایش سطح و نشان‌های من
+      </h4>
+      <p className="text-sm text-content-muted">
+        بر اساس داده‌های شما در سازمان جاری تا {instant(result.asOf, true)} به وقت تهران
+      </p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="min-w-0 space-y-2 break-words">
+          <h5 className="font-bold">
+            {result.currentVersion
+              ? `نسخهٔ جاری ${toPersianDigits(String(result.currentVersion))}`
+              : 'وضعیت جاری'}
+          </h5>
+          <Standing result={result.current} />
+        </div>
+        <div className="min-w-0 space-y-2 break-words">
+          <h5 className="font-bold">نسخهٔ پیشنهادی</h5>
+          <Standing result={result.proposed} />
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -218,6 +294,8 @@ export function RecognitionRuleForm(props: Props): ReactElement {
   const [refusal, setRefusal] = useState<SessionRefusal | null>(null);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
+  const [preview, setPreview] = useState<PersonalPreview | 'LOADING' | 'UNAVAILABLE' | null>(null);
+  const previewRequest = useRef(0);
   const [review, setReview] = useState<{ request: FormData; details: RecognitionReview } | null>(
     null,
   );
@@ -229,16 +307,62 @@ export function RecognitionRuleForm(props: Props): ReactElement {
       basisControl.current?.focus();
     }
   }, [review]);
+  const version = submission.expectedCurrentVersion;
+  const versionChanged = props.submission.expectedCurrentVersion !== version;
+  function discardPreview(): void {
+    // Edits can happen while an earlier request is still in flight.
+    previewRequest.current++;
+    setPreview(null);
+  }
+  useEffect(() => {
+    if (versionChanged) discardPreview();
+  }, [versionChanged]);
   const retry = outcome === 'UNCONFIRMED';
+  const stale = versionChanged && !retry && outcome !== 'UNRESOLVED';
   const closed =
+    stale ||
     (refusal !== null && refusal !== 'SESSION_UNAVAILABLE') ||
     (outcome !== null && !retry && outcome !== 'INVALID' && outcome !== 'UNAVAILABLE');
+
+  async function previewDraft(form: HTMLFormElement | null): Promise<void> {
+    if (sending.current || closed || review || preview === 'LOADING' || !form?.reportValidity())
+      return;
+    const request = ++previewRequest.current;
+    setPreview('LOADING');
+    setOutcome(null);
+    setRefusal(null);
+    let result: Awaited<ReturnType<typeof previewRecognitionRule>>;
+    try {
+      result = await previewRecognitionRule({ kind: 'IDLE' }, new FormData(form));
+    } catch {
+      result = { kind: 'UNAVAILABLE' };
+    }
+    if (request !== previewRequest.current) return;
+    if (result.kind === 'PREVIEW' && result.currentVersion === version) {
+      setPreview(result);
+    } else if (result.kind === 'REFUSED' && 'reason' in result) {
+      setPreview(null);
+      setRefusal(result.reason);
+    } else if (
+      result.kind === 'INVALID' ||
+      result.kind === 'REFUSED' ||
+      result.kind === 'EXPIRED' ||
+      result.kind === 'STALE'
+    ) {
+      setPreview(null);
+      setOutcome(result.kind);
+    } else {
+      setPreview('UNAVAILABLE');
+    }
+  }
+
   function submit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!review) void send(new FormData(event.currentTarget));
+    if (!review && preview !== 'LOADING') void send(new FormData(event.currentTarget));
   }
   async function send(request: FormData): Promise<void> {
     if (sending.current || closed) return;
+    discardPreview();
     sending.current = true;
     setPending(true);
     let result: Awaited<ReturnType<typeof submitRecognitionRule>>;
@@ -267,7 +391,6 @@ export function RecognitionRuleForm(props: Props): ReactElement {
     sending.current = false;
     setPending(false);
   }
-  const version = submission.expectedCurrentVersion;
   return (
     <form
       method="post"
@@ -284,7 +407,11 @@ export function RecognitionRuleForm(props: Props): ReactElement {
         نسخهٔ جدید بلافاصله برای همهٔ سازمان‌ها اعمال می‌شود. سطح‌ها و نشان‌هایی که وارد نکنید در
         نسخهٔ جدید وجود نخواهند داشت.
       </p>
-      <fieldset disabled={pending || review !== null || closed} className="space-y-4">
+      <fieldset
+        disabled={pending || review !== null || closed}
+        className="space-y-4"
+        onChange={discardPreview}
+      >
         <input type="hidden" name={CSRF_FIELD} value={csrf} />
         <input type="hidden" name={SUBMISSION_FIELD} value={submission.id} />
         <input type="hidden" name={REPLAY_FIELD} value={submission.replay} />
@@ -310,14 +437,41 @@ export function RecognitionRuleForm(props: Props): ReactElement {
           </select>
         </div>
         <p>دست‌کم یک سطح یا نشان وارد کنید. حد نصاب باید عدد صحیح از ۰ تا ۲٬۱۴۷٬۴۸۳٬۶۴۷ باشد.</p>
-        <Rows kind="levels" />
-        <Rows kind="badges" />
+        <Rows kind="levels" onEdit={discardPreview} />
+        <Rows kind="badges" onEdit={discardPreview} />
       </fieldset>
+      {!review && !closed && !pending && (
+        <div className="space-y-3">
+          <p className="text-sm text-content-muted">
+            پیش‌نمایش فقط داده‌های شما را در سازمان جاری بررسی می‌کند. هیچ نسخه‌ای ثبت یا فعال
+            نمی‌شود.
+          </p>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={preview === 'LOADING'}
+            onClick={(event) => void previewDraft(event.currentTarget.form)}
+          >
+            پیش‌نمایش برای من
+          </Button>
+          <div aria-live="polite">
+            {preview === 'LOADING' ? (
+              <p role="status">در حال بررسی سطح و نشان‌های شما…</p>
+            ) : preview === 'UNAVAILABLE' ? (
+              <p role="alert">پیش‌نمایش در دسترس نیست. دوباره تلاش کنید.</p>
+            ) : preview ? (
+              <Preview result={preview} />
+            ) : null}
+          </div>
+        </div>
+      )}
       {review && !closed && <Review review={review.details} version={version} />}
       {pending ? (
         <p role="status">{review ? 'در حال ارسال درخواست…' : 'در حال بررسی نسخهٔ جاری…'}</p>
       ) : outcome === 'CREATED' ? (
         <p role="status">ثبت نسخهٔ {toPersianDigits(String(version + 1))} تأیید شد.</p>
+      ) : stale ? (
+        <p role="alert">{messages.STALE}</p>
       ) : (
         (refusal || outcome) && (
           <p role="alert">
@@ -351,7 +505,7 @@ export function RecognitionRuleForm(props: Props): ReactElement {
           </Button>
         </div>
       ) : (
-        <Button type="submit" disabled={pending}>
+        <Button type="submit" disabled={pending || preview === 'LOADING'}>
           بازبینی پیش از ثبت نسخه برای همهٔ سازمان‌ها
         </Button>
       )}
