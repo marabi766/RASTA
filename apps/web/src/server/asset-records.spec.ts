@@ -6266,6 +6266,54 @@ describe('reading', () => {
       simulated: false,
     };
 
+    it('rechecks a saved mismatch without issuance against the same owner with fresh challenges', async () => {
+      jest.mocked(currentSession).mockResolvedValue(manager);
+      const scope = 'IDENTITY_AND_PERIOD';
+      const mismatch = {
+        ...row,
+        verification: { ...outage, scope, result: 'MISMATCH', mismatchedFields: ['validTo'] },
+      };
+      const initial = await withFetch(answering([mismatch]).impl, () =>
+        fetchInsurancePolicies(manager, ASSET),
+      );
+      if (initial?.kind !== 'OK') throw new Error('expected policy list');
+      const saved = initial.data[0];
+      const token = saved?.verificationRefresh?.token;
+      if (!token) throw new Error('expected mismatch refresh');
+      expect(saved).not.toHaveProperty('issuance');
+      const corrected = { ...row, verification: { ...match.verification, scope } };
+      const challenges = new Set<string | null>();
+      for (const [record, expected] of [
+        [
+          mismatch,
+          {
+            kind: 'CHECKED',
+            result: 'MISMATCH',
+            scope,
+            message: expect.stringContaining('مغایرت'),
+          },
+        ],
+        [{ ...corrected, organizationId: 'ORG_2' }, { kind: 'UNAVAILABLE' }],
+        [
+          corrected,
+          { kind: 'CHECKED', result: 'MATCH', scope, message: expect.stringContaining('مطابقت') },
+        ],
+      ] as const) {
+        const get = jest.fn(answering([record]).impl);
+        const result = await withFetch(get, () =>
+          submitPolicyVerification(ASSET, row.id, token, csrf()),
+        );
+        expect(result).toStrictEqual(expected);
+        expect(get).toHaveBeenCalledTimes(1);
+        const [url, init] = get.mock.calls[0]!;
+        expectVerificationUrl(String(url), manager, [row]);
+        challenges.add(new URL(String(url)).searchParams.get('checkId'));
+        expect(init?.method ?? 'GET').toBe('GET');
+        expect(init?.body).toBeUndefined();
+      }
+      expect(challenges.size).toBe(3);
+    });
+
     it('rechecks issuance even after a fixture match and returns only the new verdicts', async () => {
       jest.mocked(currentSession).mockResolvedValue(manager);
       const initial = await withFetch(answering([{ ...match, issuance: issued }]).impl, () =>

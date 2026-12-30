@@ -1596,6 +1596,42 @@ describe('the policies', () => {
       message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
     } as const;
 
+    it('keeps a saved mismatch retryable until corrected without claiming issuance or live confirmation', async () => {
+      const mismatch = policy({
+        verification: {
+          source: 'FIXTURE',
+          live: 'UNCONFIRMED',
+          result: 'MISMATCH',
+          scope: 'IDENTITY_ONLY',
+          mismatchedFields: ['coverage'],
+        },
+        verificationRefresh: refresh,
+      });
+      const message = 'مغایرت با نمونه در بیمه‌گر';
+      action
+        .mockResolvedValueOnce({ kind: 'CHECKED', result: 'MISMATCH', message })
+        .mockResolvedValueOnce(match);
+      render(<AssetRecords {...props} policies={ok([mismatch])} />);
+      const list = within(screen.getByTestId('policy-list'));
+      expect(list.getByRole('listitem')).toHaveAttribute('data-mismatch', 'true');
+      fireEvent.click(button()!);
+      expect(await list.findByText(message)).toBeInTheDocument();
+      expect(list.getByRole('listitem')).toHaveAttribute('data-mismatch', 'true');
+      fireEvent.click(list.getByRole('button', { name: 'بررسی دوبارهٔ وضعیت نمونه' }));
+      expect(await list.findByText(match.message)).toBeInTheDocument();
+      expect(list.getByRole('listitem')).toHaveAttribute('data-mismatch', 'false');
+      expect(list.getByText('تأیید نشده است')).toBeInTheDocument();
+      expect(list.queryByText('مدرک صدور بیمه‌نامه')).not.toBeInTheDocument();
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(action).toHaveBeenCalledWith(
+        refresh.assetId,
+        row.id,
+        refresh.token,
+        expect.any(FormData),
+      );
+      expect(submitInsuranceReview).not.toHaveBeenCalled();
+    });
+
     describe('offline issuance evidence', () => {
       const confirmed: InsurancePolicySummary = {
         ...row,
