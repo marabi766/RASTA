@@ -33,9 +33,10 @@ export type InventoryFormState =
        * `NO_SESSION`: ended. `SESSION_UNAVAILABLE`: none usable right now, may
        * come back. `REPLAY`: the form's replay deadline has passed or its stamp
        * is not this form's. `COMMAND`: the stamp cannot carry this command.
+       * `SHIPMENTS`: the reviewed outbound set changed or could not be verified.
        * Nothing was sent in any of them.
        */
-      readonly reason: SessionRefusal | 'CSRF' | 'SUBMISSION' | 'REPLAY' | 'COMMAND';
+      readonly reason: SessionRefusal | 'CSRF' | 'SUBMISSION' | 'REPLAY' | 'COMMAND' | 'SHIPMENTS';
     }
   /** Not sent: the submission could not be remembered in this browser (`lib/unresolved-inventory.ts`). */
   | { readonly kind: 'STORAGE_UNAVAILABLE' }

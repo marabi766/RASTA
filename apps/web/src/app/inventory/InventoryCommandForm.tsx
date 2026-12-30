@@ -311,6 +311,16 @@ function InventoryCommandFormBody({
   if (heldBy !== null && heldBy !== currentSubmissionId) {
     return <HeldCommand command={command} headingId={headingId} pageHref={pageHref} />;
   }
+  if (state.kind === 'REFUSED' && state.reason === 'SHIPMENTS') {
+    return (
+      <Alert tone="warning">
+        {REFUSAL_MESSAGES.SHIPMENTS}{' '}
+        <a href={pageHref} referrerPolicy="no-referrer" className="underline">
+          بررسی دوبارهٔ محموله‌های سفارش
+        </a>
+      </Alert>
+    );
+  }
 
   return (
     <form
@@ -676,6 +686,7 @@ function ShipmentFields({
 const REFUSAL_MESSAGES: Record<Extract<InventoryFormState, { kind: 'REFUSED' }>['reason'], string> =
   {
     ...SESSION_REFUSAL_MESSAGES,
+    SHIPMENTS: 'فهرست محموله‌های سفارش تغییر کرده یا در دسترس نیست. درخواست ارسال نشد.',
     REPLAY: 'مهلت این فرم گذشته است و درخواست ارسال نشد. صفحه را تازه کنید و دوباره تلاش کنید.',
     CSRF: 'این درخواست معتبر شناخته نشد. صفحه را تازه کنید و دوباره تلاش کنید.',
     SUBMISSION: 'این درخواست معتبر شناخته نشد. صفحه را تازه کنید و دوباره تلاش کنید.',
