@@ -487,6 +487,72 @@ const validCaseAmounts = Prisma.sql`CASE r.status
   WHEN 'APPLIED' THEN TRUE
   ELSE FALSE END`;
 
+/** Recheck the funding accepted by purchase-settlement against the original
+ * posting, even when compensation is requested via a later reversal.
+ */
+function originalPurchaseFunding(organizationId: string): Prisma.Sql {
+  return Prisma.sql`(
+    -- A direct settlement has no hold history (including legacy
+    -- reconciliation) and no payer escrow leg on its posting.
+    (t.held_at IS NULL AND h.id IS NULL
+     AND NOT EXISTS (
+       SELECT 1 FROM transaction_hold_reconciliation c WHERE c.transaction_id = t.id
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ledger_entry e
+       JOIN ledger_account a ON a.id = e.account_id AND a.organization_id = ${organizationId}
+       WHERE e.organization_id = ${organizationId} AND e.journal_id = original.id
+         AND a.purpose = 'ESCROW'
+     ))
+    OR
+    (h.id <> '' AND h.status = 'RELEASED' AND h.resolved_journal_id = original.id AND h.wallet_id <> ''
+     AND h.currency = t.currency AND h.amount_minor = t.gross_amount_minor
+     AND h.placed_journal_id <> '' AND h.placed_journal_id <> original.id
+     -- A previous refund to the payer may precede a fresh hold.
+     AND NOT EXISTS (
+       SELECT 1 FROM wallet_hold other
+       WHERE other.organization_id = ${organizationId}
+         AND other.reference_type = 'TRANSACTION' AND other.reference = t.id
+         AND other.id <> h.id
+         AND (other.status IS DISTINCT FROM 'REFUNDED' OR other.resolved_journal_id = original.id)
+     )
+     -- The wallet's funding proof binds the unreversed FUNDS_HELD
+     -- journal to this transaction. Also require the exact payer legs
+     -- and a debit from that same escrow account at settlement.
+     AND wallet_hold_funded(h.id)
+     AND EXISTS (
+       SELECT 1 FROM wallet w
+       JOIN journal placement ON placement.id = h.placed_journal_id
+        AND placement.organization_id = ${organizationId} AND placement.reverses_id IS NULL
+        AND placement.transaction_id = t.id AND placement.journal_type = 'FUNDS_HELD'
+       JOIN ledger_account cash ON cash.id = w.ledger_account_id
+        AND cash.organization_id = ${organizationId} AND cash.currency = t.currency
+        AND cash.account_type = 'LIABILITY' AND cash.purpose = 'WALLET'
+       JOIN ledger_account escrow ON escrow.organization_id = ${organizationId}
+        AND escrow.currency = t.currency AND escrow.account_type = 'LIABILITY'
+        AND escrow.purpose = 'ESCROW'
+       WHERE w.id = h.wallet_id AND w.organization_id = ${organizationId}
+         AND w.currency = t.currency
+         AND (
+           SELECT COUNT(*) = 2
+              AND COUNT(*) FILTER (WHERE e.direction = 'DEBIT' AND e.account_id = cash.id) = 1
+              AND COUNT(*) FILTER (WHERE e.direction = 'CREDIT' AND e.account_id = escrow.id) = 1
+              AND COUNT(*) FILTER (WHERE e.currency = t.currency
+                AND e.amount_minor = t.gross_amount_minor) = 2
+           FROM ledger_entry e
+           WHERE e.organization_id = ${organizationId} AND e.journal_id = placement.id
+         )
+         AND (
+           SELECT COUNT(*) = 1 AND bool_and(e.account_id = escrow.id
+              AND e.currency = t.currency AND e.amount_minor = t.gross_amount_minor)
+           FROM ledger_entry e
+           WHERE e.organization_id = ${organizationId} AND e.journal_id = original.id
+             AND e.direction = 'DEBIT'
+         )
+     ))
+  )`;
+}
+
 /** Count ambiguity before filtering a detail lookup. For discovery, use a
  * semi-join so matching siblings never multiply settlements or applied sums.
  * Both paths check all sibling journals and exact amounts in the same snapshot.
@@ -562,11 +628,15 @@ function verifiedPurchases(
              -- Match purchase-settlement.ts without hiding ambiguous candidates from count(*).
              EXISTS (
                SELECT 1 FROM journal original
+               -- Keep unresolved holds visible so they cannot qualify as direct payments.
+               LEFT JOIN wallet_hold h ON h.organization_id = ${organizationId}
+                AND h.reference_type = 'TRANSACTION' AND h.reference = original.transaction_id
                 WHERE original.organization_id = ${organizationId} AND original.id = s.journal_id
                   AND original.transaction_id = t.id AND original.journal_type = 'SETTLEMENT'
                   AND original.reverses_id IS NULL AND original.id <> ''
                   AND original.posted_by = s.settled_by AND original.posted_by <> ''
                   AND original.posted_at = s.settled_at AND s.settled_at = t.settled_at
+                  AND ${originalPurchaseFunding(organizationId)}
                   AND NOT EXISTS (
                     SELECT 1 FROM journal reversal
                      WHERE reversal.organization_id = ${organizationId} AND reversal.reverses_id = original.id

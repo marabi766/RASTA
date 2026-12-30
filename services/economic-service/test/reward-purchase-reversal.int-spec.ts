@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { AUDIT_EVENT_RECORDED } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
+import { PrismaService } from '../src/prisma/prisma.service';
 import {
   PurchasePostingFixtureStore,
   PurchasePostingSimulation,
@@ -26,9 +28,9 @@ import {
   readPurchaseReversalRuleReport,
   readPurchaseReversalSummary,
 } from '../src/reward/purchase-reversal-impact';
-import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants } from './helpers';
+import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
 
-type Tx = Prisma.TransactionClient;
+type Tx = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
 const { a: buyer, b: supplier, c: foreign } = tenants();
 const order = id('ORD');
 const transaction = id('TXN');
@@ -173,12 +175,7 @@ describe('purchase reversal review boundary', () => {
 });
 
 // Shadow only this session's relations. No production triggers or posted records are modified.
-async function seed(
-  tx: Tx,
-  status: TransactionStatus,
-  purchaseGross: bigint,
-  commission: bigint,
-): Promise<void> {
+async function seedEvidenceTables(tx: Tx): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
@@ -188,6 +185,15 @@ async function seed(
   await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_purchase_reservation_detail ON COMMIT DROP AS TABLE public.reward_purchase_reservation_detail WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
+}
+
+async function seed(
+  tx: Tx,
+  status: TransactionStatus,
+  purchaseGross: bigint,
+  commission: bigint,
+): Promise<void> {
+  await seedEvidenceTables(tx);
   await tx.$executeRaw`CREATE TEMP TABLE reward_balance ON COMMIT DROP AS TABLE public.reward_balance WITH NO DATA`;
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_balance (organization_id, user_id, total_points, lifetime_credit_minor)
@@ -817,10 +823,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     }
   });
 
-  async function seedReversalLookup(tx: Tx, { postGrants = true, withAppliedSibling = true } = {}) {
+  async function seedReversalLookup(
+    tx: Tx,
+    { postGrants = true, withAppliedSibling = true, recipient = 'member-a' } = {},
+  ) {
     const orderId = id('ORD');
     const transactionId = id('TXN');
     const settlementId = id('STL');
+    const journalId = id('JRN');
     const first = id('SRV');
     const last = id('SRV');
     const rule = id('RWR');
@@ -839,6 +849,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       orderId,
       transactionId,
       settlementId,
+      gross,
+      defaultCommission,
+      journalId,
     );
     if (withAppliedSibling)
       await applied(tx, 1n, 0n, { transactionId, settlementId, reversalId: first });
@@ -847,7 +860,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
       (organization_id, trigger_event, source_reference)`;
     await runWithContext(reviewer(buyer), () =>
-      new PurchaseReservationRepository(tx).insert([source, 'member-a', at], id('EVT'), [
+      new PurchaseReservationRepository(tx).insert([source, recipient, at], id('EVT'), [
         { ruleId: rule, points: 6, periodKey: '2026-03' },
         { ruleId: globalRule, points: 5, periodKey: '2026-03' },
       ]),
@@ -858,13 +871,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await tx.$executeRaw`INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
         points, monetised, credit_amount_minor, currency, user_id, occurred_at, granted_at, period_key)
       SELECT CASE WHEN rule_id = ${rule} THEN ${grants[1]} ELSE ${grants[0]} END,
-        organization_id, rule_id, trigger_event, source_reference, points, false, 0, 'IRR', 'member-a', ${at}, ${at}, period_key
+        organization_id, rule_id, trigger_event, source_reference, points, false, 0, 'IRR', ${recipient}, ${at}, ${at}, period_key
       FROM pg_temp.reward_purchase_reservation_detail WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
     }
     // The temporary evaluation table has no timestamp default.
     await tx.$executeRaw`UPDATE pg_temp.reward_source_evaluation SET evaluated_at = ${at}
       WHERE organization_id = ${buyer} AND source_reference = ${orderId}
-        AND trigger_event = 'ORDER_COMPLETED' AND subject_user_id = 'member-a'`;
+        AND trigger_event = 'ORDER_COMPLETED' AND subject_user_id = ${recipient}`;
     const lookup =
       (includeUnposted: boolean, includePending = false) =>
       (
@@ -879,6 +892,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       orderId,
       transactionId,
       settlementId,
+      journalId,
       first,
       last,
       grants,
@@ -903,6 +917,201 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       readPendingWithReservation: lookup(true, true),
     };
   }
+
+  const fundingCases = [
+    'funded',
+    'direct payment',
+    'missing hold',
+    'foreign hold',
+    'unreleased hold',
+    'different release journal',
+    'wrong hold amount',
+    'voided placement',
+    'foreign payer debit',
+    'missing placement credit',
+    'foreign placement credit',
+    'foreign escrow account',
+    'missing settlement debit',
+    'foreign settlement debit',
+    'short settlement debit',
+    'wallet settlement debit',
+    'orphan escrow debit',
+  ] as const;
+
+  async function seedFunding(
+    tx: Tx,
+    transactionId: string,
+    journalId: string,
+    scenario: (typeof fundingCases)[number],
+  ): Promise<void> {
+    const wallet = id('WLT');
+    const cash = id('ACC');
+    const escrow = id('ACC');
+    const placement = id('JRN');
+    const at = new Date(settledAt);
+    const direct = scenario === 'direct payment';
+    const heldAt = direct || scenario === 'orphan escrow debit' ? null : at;
+    // Missing hold evidence must not turn a previously held order into a direct payment.
+    const debit =
+      direct || scenario === 'missing hold' || scenario === 'wallet settlement debit'
+        ? cash
+        : escrow;
+    await tx.$executeRaw`CREATE TEMP TABLE wallet ON COMMIT DROP AS TABLE public.wallet WITH NO DATA`;
+    await tx.$executeRaw`CREATE TEMP TABLE wallet_hold ON COMMIT DROP AS TABLE public.wallet_hold WITH NO DATA`;
+    await tx.$executeRaw`CREATE TEMP TABLE ledger_account ON COMMIT DROP AS TABLE public.ledger_account WITH NO DATA`;
+    await tx.$executeRaw`CREATE TEMP TABLE ledger_entry ON COMMIT DROP AS TABLE public.ledger_entry WITH NO DATA`;
+    await tx.$executeRaw`
+      UPDATE pg_temp."transaction" SET status = 'REVERSED', held_at = ${heldAt}
+      WHERE organization_id = ${buyer} AND id = ${transactionId}
+    `;
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.wallet (id, organization_id, ledger_account_id, currency)
+      VALUES (${wallet}, ${buyer}, ${cash}, 'IRR')
+    `;
+    if (heldAt && scenario !== 'missing hold') {
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.wallet_hold (id, organization_id, wallet_id, amount_minor, currency, status,
+          reference, reference_type, placed_journal_id, resolved_journal_id, placed_at, placed_by,
+          resolved_at, resolved_by)
+        VALUES (${id('HLD')}, ${scenario === 'foreign hold' ? foreign : buyer}, ${wallet},
+          ${scenario === 'wrong hold amount' ? gross - 1n : gross}, 'IRR',
+          ${scenario === 'unreleased hold' ? 'ACTIVE' : 'RELEASED'}::"HoldStatus", ${transactionId},
+          'TRANSACTION', ${placement}, ${scenario === 'different release journal' ? id('JRN') : journalId},
+          ${at}, ${ITEST_ACTOR}, ${at}, ${ITEST_ACTOR})
+      `;
+    }
+    const supplierCash = id('ACC');
+    const revenue = id('ACC');
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.ledger_account (id, organization_id, purpose, account_type, currency) VALUES
+        (${cash}, ${buyer}, 'WALLET', 'LIABILITY', 'IRR'),
+        (${escrow}, ${scenario === 'foreign escrow account' ? foreign : buyer}, 'ESCROW', 'LIABILITY', 'IRR'),
+        (${supplierCash}, ${supplier}, 'WALLET', 'LIABILITY', 'IRR'),
+        (${revenue}, ${foreign}, 'COMMISSION_REVENUE', 'REVENUE', 'IRR')
+    `;
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at) VALUES
+        (${id('ENT')}, ${journalId}, ${supplierCash}, ${supplier}, 'CREDIT', ${gross - defaultCommission}, 'IRR', ${at}),
+        (${id('ENT')}, ${journalId}, ${revenue}, ${foreign}, 'CREDIT', ${defaultCommission}, 'IRR', ${at})
+    `;
+    if (scenario !== 'missing settlement debit') {
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at)
+        VALUES (${id('ENT')}, ${journalId}, ${debit}, ${scenario === 'foreign settlement debit' ? foreign : buyer},
+          'DEBIT', ${scenario === 'short settlement debit' ? gross - 1n : gross}, 'IRR', ${at})
+      `;
+    }
+    if (direct) return;
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+      VALUES (${placement}, ${buyer}, ${transactionId}, 'FUNDS_HELD', ${ITEST_ACTOR}, ${at})
+    `;
+    if (scenario === 'voided placement') {
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.journal (id, organization_id, journal_type, reverses_id)
+        VALUES (${id('JRN')}, ${buyer}, 'REVERSAL', ${placement})
+      `;
+    }
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at)
+      VALUES (${id('ENT')}, ${placement}, ${cash}, ${scenario === 'foreign payer debit' ? foreign : buyer},
+        'DEBIT', ${gross}, 'IRR', ${at})
+    `;
+    if (scenario !== 'missing placement credit') {
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at)
+        VALUES (${id('ENT')}, ${placement}, ${escrow}, ${scenario === 'foreign placement credit' ? foreign : buyer},
+          'CREDIT', ${gross}, 'IRR', ${at})
+      `;
+    }
+  }
+
+  describe('original payer funding', () => {
+    let service: PrismaService;
+    beforeAll(() => {
+      service = new PrismaService(ownerDatabaseUrl());
+    });
+    afterAll(async () => service?.stop());
+
+    it.each(fundingCases)(
+      'checks %s before compensating on delivery and replay',
+      async (scenario) => {
+        const { rewards } = wire(service, {
+          ...testEnv(['parts', 'rewards']),
+          MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
+          ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+        });
+        const caller = { ...reviewer(buyer), correlationId: randomUUID() };
+        const rollback = new Error('rollback compensation fixture');
+        await expect(
+          runWithContext(caller, () =>
+            service.transaction(async (tx) => {
+              // Only source evidence is temporary. Use the service's balance and audit
+              // writes in the same transaction, then roll everything back.
+              await seedEvidenceTables(tx);
+              const { orderId, settlementId, transactionId, journalId, first, last } =
+                await seedReversalLookup(tx, { recipient: ITEST_ACTOR });
+              await tx.$executeRaw`
+                CREATE UNIQUE INDEX ON pg_temp.reward_purchase_reservation_compensation_detail
+                  (organization_id, trigger_event, source_reference, rule_id)
+              `;
+              await applied(tx, gross - 1n, defaultCommission, {
+                transactionId,
+                settlementId,
+                reversalId: last,
+              });
+              await seedFunding(tx, transactionId, journalId, scenario);
+              await tx.$executeRaw`
+                INSERT INTO reward_balance (organization_id, user_id, total_points, lifetime_credit_minor, updated_at)
+                VALUES (${buyer}, ${ITEST_ACTOR}, 11, 42, now()), (${foreign}, ${ITEST_ACTOR}, 87, 11, now())
+              `;
+              const apply = (reversalId: string) =>
+                rewards.reconcilePurchaseReversalInTransaction(tx, {
+                  organizationId: buyer,
+                  reversalId,
+                });
+              const funded = scenario === 'funded' || scenario === 'direct payment';
+              await expect(apply(last)).resolves.toBe(
+                funded ? 'COMPENSATED' : 'SOURCE_UNCONFIRMED',
+              );
+              for (const replay of [last, first]) {
+                await expect(apply(replay)).resolves.toBe(
+                  funded ? 'ALREADY_COMPENSATED' : 'SOURCE_UNCONFIRMED',
+                );
+              }
+              const balance = (organizationId: string): Promise<unknown[]> => tx.$queryRaw`
+                SELECT total_points, lifetime_credit_minor FROM reward_balance
+                WHERE organization_id = ${organizationId} AND user_id = ${ITEST_ACTOR}
+              `;
+              expect(await balance(buyer)).toEqual([
+                { total_points: funded ? 0 : 11, lifetime_credit_minor: 42n },
+              ]);
+              expect(await balance(foreign)).toEqual([
+                { total_points: 87, lifetime_credit_minor: 11n },
+              ]);
+              expect(
+                await tx.$queryRaw`
+                  SELECT compensation_points FROM pg_temp.reward_purchase_reservation_compensation_detail
+                  WHERE organization_id = ${buyer} AND trigger_event = 'ORDER_COMPLETED' AND source_reference = ${orderId}
+                  ORDER BY compensation_points
+                `,
+              ).toEqual(funded ? [{ compensation_points: -6 }, { compensation_points: -5 }] : []);
+              expect(
+                await tx.outboxMessage.count({
+                  where: {
+                    organizationId: buyer,
+                    correlationId: caller.correlationId,
+                    eventName: AUDIT_EVENT_RECORDED,
+                  },
+                }),
+              ).toBe(funded ? 1 : 0);
+              throw rollback;
+            }),
+          ),
+        ).rejects.toBe(rollback);
+      },
+    );
+  });
 
   async function seedUnappliedCases(
     tx: Tx,
