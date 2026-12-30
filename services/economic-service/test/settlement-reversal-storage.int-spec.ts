@@ -2173,15 +2173,23 @@ describe('settlement reversal storage (real database, runtime role)', () => {
             options: { isolationLevel: 'RepeatableRead' },
           ) =>
             client.$transaction(async (tx) => {
+              // A pooled backend can report pending changes from fixture setup.
+              // Pin the transaction to read-only and compare its own before/after
+              // counters on the same connection, including before a rejected read rolls back.
+              await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+              const mutations = async (): Promise<bigint> => {
+                const [row] = await tx.$queryRaw<{ count: bigint }[]>`
+                  SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint AS count
+                    FROM pg_catalog.pg_stat_xact_user_tables
+                `;
+                if (!row) throw new Error('Missing transaction write counters');
+                return row.count;
+              };
+              const before = await mutations();
               try {
                 return await read(tx);
               } finally {
-                // Inspect before a rejected read rolls back any unintended writes.
-                const [row] = await tx.$queryRaw<{ count: bigint }[]>`
-                SELECT coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint AS count
-                  FROM pg_catalog.pg_stat_xact_user_tables
-              `;
-                expect(row?.count).toBe(0n);
+                expect(await mutations()).toBe(before);
               }
             }, options),
         };

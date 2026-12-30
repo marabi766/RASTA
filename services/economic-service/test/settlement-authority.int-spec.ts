@@ -1,3 +1,4 @@
+import './legacy-settlement-profile.fixture';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import request from 'supertest';

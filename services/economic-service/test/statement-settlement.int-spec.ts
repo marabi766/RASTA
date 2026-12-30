@@ -1,3 +1,4 @@
+import './legacy-settlement-profile.fixture';
 import type { Server } from 'node:http';
 import { inspect } from 'node:util';
 import { Logger } from '@nestjs/common';

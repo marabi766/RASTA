@@ -1,3 +1,4 @@
+import './legacy-settlement-profile.fixture';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
