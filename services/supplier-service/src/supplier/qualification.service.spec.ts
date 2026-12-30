@@ -122,6 +122,63 @@ describe('submitting', () => {
     ).toBe('BUSINESS_RULE_VIOLATION');
   });
 
+  it.each(
+    [
+      [],
+      ['DOC_FIRST'],
+      ['DOC_FRESH', 'DOC_FIRST'],
+      ['DOC_LATEST', 'DOC_FRESH'],
+      [' DOC_FIRST ', 'DOC_FRESH'],
+    ].map((ids) => ({ ids })),
+  )('refuses a correction with $ids without writing it', async ({ ids }) => {
+    const qualifications = ['DOC_FIRST', 'DOC_LATEST'].map((documentId, index) =>
+      aQualification({
+        id: `QLF_${index}`,
+        state: 'REJECTED',
+        evidence: [{ documentId, label: null }],
+      }),
+    );
+    const h = harness(aSupplier({ qualifications }));
+
+    await expect(
+      asOwner(() =>
+        h.service.submit('SUP_1', {
+          capability: 'WORKSHOP_SERVICE',
+          evidence: ids.map((documentId) => ({ documentId, label: 'New label' })),
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(h.supplier.qualifications).toHaveLength(2);
+    expect(h.prisma.committed).toEqual([]);
+  });
+
+  it('accepts fresh references even if another capability used them and keeps the decision pending', async () => {
+    const h = harness(
+      aSupplier({
+        status: 'SUSPENDED',
+        qualifications: [
+          aQualification({ state: 'REJECTED' }),
+          aQualification({
+            id: 'QLF_2',
+            state: 'REJECTED',
+            capability: 'GOODS_SUPPLY',
+            evidence: [{ documentId: 'DOC_GOODS', label: null }],
+          }),
+        ],
+      }),
+    );
+
+    await expect(
+      asOwner(() =>
+        h.service.submit('SUP_1', {
+          capability: 'WORKSHOP_SERVICE',
+          evidence: [{ documentId: 'DOC_GOODS' }],
+        }),
+      ),
+    ).resolves.toMatchObject({ state: 'SUBMITTED', current: false });
+    expect(h.supplier.status).toBe('SUSPENDED');
+  });
+
   it('refuses a submission for an unknown supplier with 404', async () => {
     const h = harness();
 

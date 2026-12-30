@@ -109,12 +109,8 @@ export const submitQualificationSchema = z
     /** What the supplier says about itself. Optional, and never a decision. */
     statement: plainText().min(1).max(2000).optional(),
     /**
-     * Evidence is optional.
-     *
-     * No accepted document says a submission must carry documents, or which
-     * documents, or how many. Requiring some number would be inventing an
-     * admissions rule (AGENTS.md § 9); the reviewer decides what is enough, and
-     * a submission with nothing attached is one a reviewer can reject.
+     * Evidence is optional on the first attempt. Only the submission transaction
+     * can tell whether a correction needs fresh references for this capability.
      */
     evidence: z.array(qualificationEvidenceInputSchema).max(20).prefault([]),
   })

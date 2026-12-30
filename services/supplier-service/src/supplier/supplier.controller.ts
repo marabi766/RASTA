@@ -247,7 +247,9 @@ export class SupplierController {
       'The supplier’s own organization only; a platform operator may not submit on a ' +
       'supplier’s behalf, because the submitter would then be the person who approves it. ' +
       'Evidence is a list of opaque document-service identifiers which this service stores ' +
-      'and never resolves — nothing is fetched, opened or validated. A second submission is ' +
+      'and never resolves. Evidence is optional on the first attempt. After rejection, ' +
+      'submit at least one document and omit every document used in any rejected ' +
+      'submission for this supplier and capability. A second submission is ' +
       'refused while one awaits a decision or one is already approved for that capability. ' +
       'No event is published: a submission is not a platform fact, and publishing one would ' +
       'put an in-progress application on a topic every service reads.',

@@ -1,7 +1,11 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { PrismaService, ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { EventPublisher } from '../events/publisher';
-import type { SupplierRepository, SuspensionWrite } from './supplier.repository';
+import type {
+  QualificationScope,
+  SupplierRepository,
+  SuspensionWrite,
+} from './supplier.repository';
 import type { SupplierCapability } from './capabilities';
 import type { QualificationStateName } from './qualification.state-machine';
 import type { SupplierStatusName } from './suspension.state-machine';
@@ -164,11 +168,44 @@ export class FakeRepository {
     return null;
   }
 
-  async findQualificationsFor(supplierId: string, capability: SupplierCapability) {
-    const supplier = this.suppliers.find((row) => row.id === supplierId);
-    return (supplier?.qualifications ?? [])
-      .filter((row) => row.capability === capability)
-      .map((row) => ({ id: row.id, state: row.state }));
+  async lockSupplierForSubmission(
+    _tx: ExtendedPrismaClient,
+    supplierId: string,
+    organizationId: string,
+  ): Promise<FakeSupplier | null> {
+    return (
+      this.suppliers.find(
+        (row) => row.id === supplierId && row.organizationId === organizationId,
+      ) ?? null
+    );
+  }
+
+  private history(scope: QualificationScope): FakeQualification[] {
+    const supplier = this.suppliers.find(
+      (row) => row.id === scope.supplierId && row.organizationId === scope.organizationId,
+    );
+    return (supplier?.qualifications ?? []).filter(
+      (row) => row.organizationId === scope.organizationId && row.capability === scope.capability,
+    );
+  }
+
+  async findQualificationStates(
+    _tx: ExtendedPrismaClient,
+    scope: QualificationScope,
+  ): Promise<{ state: QualificationStateName }[]> {
+    return this.history(scope).map(({ state }) => ({ state }));
+  }
+
+  async hasRejectedEvidence(
+    _tx: ExtendedPrismaClient,
+    scope: QualificationScope,
+    documentIds: string[],
+  ): Promise<boolean> {
+    return this.history(scope).some(
+      (row) =>
+        row.state === 'REJECTED' &&
+        row.evidence.some((item) => documentIds.includes(item.documentId)),
+    );
   }
 
   /**
@@ -256,9 +293,12 @@ export class FakeRepository {
       submittedBy: string;
       evidence: { documentId: string; label: string | null }[];
     },
-  ): Promise<void> {
-    const supplier = this.suppliers.find((row) => row.id === input.supplierId);
-    supplier?.qualifications.push({
+  ): Promise<FakeQualification> {
+    const supplier = this.suppliers.find(
+      (row) => row.id === input.supplierId && row.organizationId === input.organizationId,
+    );
+    if (!supplier) throw new Error('Supplier missing in submission fixture');
+    const qualification: FakeQualification = {
       id: input.id,
       supplierId: input.supplierId,
       organizationId: input.organizationId,
@@ -275,7 +315,9 @@ export class FakeRepository {
         documentId: item.documentId,
         label: item.label,
       })),
-    });
+    };
+    supplier.qualifications.push(qualification);
+    return qualification;
   }
 
   async recordDecision(

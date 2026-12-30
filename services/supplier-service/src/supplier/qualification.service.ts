@@ -86,50 +86,70 @@ export class QualificationService {
    */
   async submit(supplierId: string, dto: SubmitQualificationDto): Promise<QualificationView> {
     assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
-    const supplier = await this.repository.findSupplier(supplierId);
-    if (!supplier) throw RastaError.notFound('Supplier', supplierId);
-
-    assertActingAsSupplier(supplier);
-
-    const existing = await this.repository.findQualificationsFor(supplierId, dto.capability);
-    assertNoBlockingQualification(dto.capability, existing as { state: QualificationStateName }[]);
-
     const context = getContext();
     const actor = requireActor();
-    const qualificationId = newId(ID_PREFIX.qualification);
+    const organizationId = context.organizationId;
+    if (!organizationId) throw RastaError.forbidden('A supplier organization is required');
+    assertActingAsSupplier({ id: supplierId, organizationId });
 
+    const { capability } = dto;
+    const scope = { supplierId, organizationId, capability };
+    const evidence = dto.evidence.map((item) => ({
+      id: newId(ID_PREFIX.evidence),
+      documentId: item.documentId.trim(),
+      label: item.label ?? null,
+    }));
+
+    let submitted: QualificationView;
     try {
-      await this.prisma.transaction(async (tx) => {
-        await this.repository.createQualification(tx, {
-          id: qualificationId,
+      submitted = await this.prisma.transaction(async (tx) => {
+        const supplier = await this.repository.lockSupplierForSubmission(
+          tx,
           supplierId,
-          organizationId: supplier.organizationId,
-          capability: dto.capability,
+          organizationId,
+        );
+        if (!supplier || supplier.id !== supplierId || supplier.organizationId !== organizationId) {
+          throw RastaError.notFound('Supplier', supplierId);
+        }
+
+        const existing = await this.repository.findQualificationStates(tx, scope);
+        assertNoBlockingQualification(capability, existing);
+        if (existing.some(({ state }) => state === 'REJECTED')) {
+          const ids = evidence.map(({ documentId }) => documentId);
+          if (!ids.length || (await this.repository.hasRejectedEvidence(tx, scope, ids))) {
+            throw RastaError.businessRule(
+              'A correction requires new evidence and cannot reuse rejected documents',
+              { capability },
+            );
+          }
+        }
+
+        const row = await this.repository.createQualification(tx, {
+          id: newId(ID_PREFIX.qualification),
+          ...scope,
           statement: dto.statement ?? null,
           submittedBy: actor,
           submittedCorrelationId: context.correlationId,
-          evidence: dto.evidence.map((item) => ({
-            id: newId(ID_PREFIX.evidence),
-            documentId: item.documentId,
-            label: item.label ?? null,
-          })),
+          evidence,
+        });
+        return toQualificationView(row, supplier.status === 'SUSPENDED', {
+          reviewer: mayReadReviewerNote(supplier),
         });
       });
     } catch (error) {
       if (isUniqueViolation(error)) {
-        // `ux_qualification_open` or `ux_qualification_approved` — two
-        // submissions raced past the read above. The database is the authority.
+        // The unique indexes remain the final guard against duplicate submissions.
         throw RastaError.businessRule(
-          `A qualification for ${dto.capability} already exists for this supplier`,
-          { capability: dto.capability },
+          `A qualification for ${capability} already exists for this supplier`,
+          { capability },
         );
       }
       throw error;
     }
 
-    qualificationsSubmittedTotal.inc({ service: SERVICE_NAME, capability: dto.capability });
+    qualificationsSubmittedTotal.inc({ service: SERVICE_NAME, capability });
 
-    return this.viewOf(qualificationId, supplier);
+    return submitted;
   }
 
   /** ApproveQualification. */
