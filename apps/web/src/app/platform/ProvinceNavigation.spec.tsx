@@ -1,17 +1,23 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, webcrypto } from 'node:crypto';
 import { fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 
 import { visiblePortalNavigation } from '@/app/PortalSidebar';
-import { provincePageEnabled } from '@/server/province';
+import { provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 
 const profile = { provinceId: 'test-scope', modules: ['parts', 'procurement', 'rfq'] };
-const source = createHash('sha256')
-  .update(JSON.stringify([profile.provinceId, profile.modules]))
-  .digest('hex');
+function digest({ provinceId, modules }: typeof profile): string {
+  return createHash('sha256')
+    .update(JSON.stringify([provinceId, modules]))
+    .digest('hex');
+}
+const source = digest(profile);
 const impact = { name: 'اثر بر فهرست فعلی شما' };
+const fileImpact = { name: 'اثر فایل بر فهرست فعلی شما' };
+const keepParts = { name: 'حفظ «سفارش مستقیم قطعات» در پیش‌نویس' };
+const download = { name: 'دریافت فایل طرح' };
 const preview = { name: 'پیش‌نمایش طرح فایل' };
 const parts = { name: 'سفارش مستقیم قطعات' };
 const rfq = { name: 'استعلام محرمانهٔ قیمت' };
@@ -61,6 +67,118 @@ function choosePlan(modules: string[], fingerprint = source): ReturnType<typeof 
   });
   return within(screen.getByRole('region', { name: 'بررسی فایل طرح' }));
 }
+
+async function compareDestination(provinceId: string): Promise<void> {
+  jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+  const modules = ['procurement', 'rfq'];
+  const targetDigest = digest({ provinceId, modules });
+  const evidence = JSON.stringify({ format: 'province-change-evidence-v1', targetDigest, modules });
+  fireEvent.change(screen.getByLabelText('انتخاب فایل طرح'), {
+    target: { files: [new File([evidence], 'target.json', { type: 'application/json' })] },
+  });
+  const picker = await screen.findByLabelText('انتخاب نمایهٔ مقصد طرح');
+  expect(screen.queryByRole('group', fileImpact)).toBeNull();
+  const destination = JSON.stringify({ provinceId, modules });
+  fireEvent.change(picker, {
+    target: { files: [new File([destination], 'profile.json', { type: 'application/json' })] },
+  });
+}
+
+it('projects an older plan only after source verification and keeps its removal reversible', async () => {
+  jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+  openPlanner();
+  const origin = { provinceId: profile.provinceId, modules: ['parts'] };
+  choosePlan(['procurement', 'rfq'], digest(origin));
+  const picker = await screen.findByLabelText('انتخاب نمایهٔ مبدأ طرح');
+  expect(screen.queryByRole('group', fileImpact)).toBeNull();
+  fireEvent.change(picker, {
+    target: { files: [new File([JSON.stringify(origin)], 'origin.json')] },
+  });
+  expect(await screen.findByRole('group', fileImpact)).toHaveTextContent('سفارش‌ها');
+  fireEvent.click(
+    screen.getByRole('button', { name: 'پیش‌نمایش حذف «سفارش مستقیم قطعات» از پیش‌نویس' }),
+  );
+  expect(screen.queryByRole('button', keepParts)).toBeNull();
+  expect(screen.queryByRole('link', download)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' }));
+  expect(screen.getByRole('link', download)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', keepParts));
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  expect(screen.queryByRole('link', download)).toBeNull();
+});
+
+it('checks removal-only evidence against the current province and revalidates the edited export', async () => {
+  openPlanner(navigation(['ORGANIZATION_ADMIN'], ['SYSTEM_ADMIN']));
+  await compareDestination(profile.provinceId);
+  const reference = await screen.findByRole('group', fileImpact);
+  expect(reference).toHaveTextContent('سفارش‌ها');
+  expect(reference).toHaveTextContent('کیف پول (سرویس مالی با استعلام محرمانهٔ قیمت)');
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  expect(screen.queryByRole('link', download)).toBeNull();
+  fireEvent.click(screen.getByRole('checkbox', parts));
+  const reverse = { name: 'دریافت فایل طرح بازگشت' };
+  expect(screen.getByRole('link', reverse)).toBeInTheDocument();
+  const draft = within(screen.getByRole('group', impact));
+  expect(draft.getByRole('button', keepParts)).toBeInTheDocument();
+  fireEvent.click(draft.getByRole('button', keepParts));
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  expect(screen.queryByRole('group', impact)).toBeNull();
+  expect(screen.queryByRole('link', reverse)).toBeNull();
+  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(screen.getByRole('group', fileImpact)).toHaveTextContent('سفارش‌ها');
+
+  fireEvent.click(screen.getByRole('button', { name: 'لغو افزودن ماژول' }));
+  expect(screen.getByRole('link', reverse)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('checkbox', { name: 'پاداش‌ها' }));
+  fireEvent.click(screen.getByRole('button', keepParts));
+  expect(screen.getByRole('group', impact)).not.toHaveTextContent('سفارش‌ها');
+  expect(screen.queryByRole('link', reverse)).toBeNull();
+  const href = screen.getByRole('link', download).getAttribute('href');
+  expect(decodeURIComponent(href?.split(',')[1] ?? '')).toEqual(
+    JSON.stringify({
+      format: 'province-change-v1',
+      source,
+      modules: ['parts', 'procurement', 'rewards', 'rfq'],
+    }),
+  );
+  expect(provinceProfile().modules).toEqual(profile.modules);
+  expect(provincePageEnabled('/orders')).toBe(true);
+  expect(provincePageEnabled('/wallet')).toBe(true);
+});
+
+it('rejects a matching destination digest from another province without revealing the profile', async () => {
+  openPlanner();
+  await compareDestination('foreign-province');
+  expect(await screen.findByText(/نمایهٔ مقصد معتبر نیست/)).toBeInTheDocument();
+  expect(screen.queryByRole('group', fileImpact)).toBeNull();
+  expect(screen.queryByRole('button', keepParts)).toBeNull();
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  expect(screen.queryByRole('link', download)).toBeNull();
+  expect(document.body).not.toHaveTextContent('foreign-province');
+  expect(provinceProfile().modules).toEqual(profile.modules);
+});
+
+it('keeps the affected parts workflow in the replacement preview until explicit acceptance', async () => {
+  openPlanner();
+  const review = choosePlan(['procurement']);
+  fireEvent.click(
+    await review.findByRole('button', {
+      name: 'حفظ «سفارش مستقیم قطعات» در پیش‌نمایش جایگزینی',
+    }),
+  );
+  expect(review.getByRole('checkbox', { name: 'حفظ سفارش مستقیم قطعات' })).toBeChecked();
+  expect(review.getByRole('group', impact)).not.toHaveTextContent('سفارش‌ها');
+  expect(review.getByRole('group', impact)).toHaveTextContent('استعلام‌های خرید');
+  expect(review.getByRole('group', impact)).toHaveTextContent(
+    'کیف پول (سرویس مالی با سفارش مستقیم قطعات)',
+  );
+  expect(screen.getByRole('checkbox', rfq)).toBeChecked();
+  expect(screen.queryByRole('link', download)).toBeNull();
+  fireEvent.click(review.getByRole('button', { name: 'جایگزینی پیش‌نویس' }));
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  expect(screen.getByRole('link', download)).toBeInTheDocument();
+});
 
 it('previews real admin links before acceptance and recomputes shared services on edit and reset', async () => {
   openPlanner(navigation(['ORGANIZATION_ADMIN'], ['SYSTEM_ADMIN']));
@@ -140,6 +258,17 @@ it('only reports current links, including grouped demand functions, and never pr
   expect(group).toHaveTextContent('تجمیع نیازهای خرید');
   expect(group).toHaveTextContent('استعلام‌های خرید');
   expect(group).not.toHaveTextContent('دعوت‌نامه‌های استعلام قیمت');
+  fireEvent.click(
+    within(group).getByRole('button', {
+      name: 'پیش‌نمایش حفظ «استعلام محرمانهٔ قیمت» در پیش‌نویس',
+    }),
+  );
+  expect(screen.queryByRole('link', download)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن ماژول و پیش‌نیازها به پیش‌نویس' }));
+  expect(screen.getByRole('checkbox', rfq)).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
+  expect(screen.getByRole('group', impact)).toHaveTextContent('هیچ گزینه‌ای');
+  expect(screen.getByRole('link', download)).toBeInTheDocument();
 });
 
 it('keeps hidden financial links and invalid drafts out of the preview', () => {

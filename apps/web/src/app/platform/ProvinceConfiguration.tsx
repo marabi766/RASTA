@@ -8,7 +8,7 @@ import {
 import type { ReactElement } from 'react';
 
 import { provinceNavigationHref, type PortalItem } from '@/app/nav';
-import { provincePageRequirement, provinceProfile } from '@/server/province';
+import { provincePageProviders, provinceProfile } from '@/server/province';
 import { StatusBadge } from '@/ui';
 import { ProvinceBackup } from './ProvinceBackup';
 import { ProvincePlanner, type ModuleOption, type NavigationFunction } from './ProvincePlanner';
@@ -75,21 +75,13 @@ export function ProvinceConfiguration({
   // Only project the already visible sidebar. Contextual URLs and role data stay on the server.
   const scoped: NavigationFunction[] = [];
   for (const item of navigation) {
-    const requirement = provincePageRequirement(provinceNavigationHref(item));
-    if (typeof requirement === 'boolean') continue;
-    if ('module' in requirement) {
-      if (enabled.has(requirement.module)) {
-        scoped.push({ label: item.label, providers: [requirement.module] });
-      }
-      continue;
-    }
-    const providers = dependencies
-      .filter(({ services }) => services.has(requirement.service))
-      .map(({ id }) => id);
-    // Fixed services survive every valid selection, including deployments with existing operations.
-    if (providers.length === dependencies.length || !providers.some((id) => enabled.has(id)))
-      continue;
-    scoped.push({ label: item.label, providers, service: serviceLabels[requirement.service] });
+    const gate = provincePageProviders(provinceNavigationHref(item), dependencies);
+    if (!gate) continue;
+    scoped.push({
+      label: item.label,
+      providers: gate.providers,
+      ...(gate.service && { service: serviceLabels[gate.service] }),
+    });
   }
   return (
     <ProvincePlanner options={options} navigation={scoped} source={source} key={source}>
