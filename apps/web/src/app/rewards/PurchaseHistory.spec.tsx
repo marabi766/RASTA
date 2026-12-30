@@ -1930,6 +1930,83 @@ it.each([
   },
 );
 
+function expectNoPriorAwards(): void {
+  expect(screen.queryByText('111111')).toBeNull();
+  expect(screen.queryByText(/کسر امتیاز این خرید تأیید شد/)).toBeNull();
+  expect(screen.queryByText(/تعداد پاداش‌های ثبت‌شده/)).toBeNull();
+  expect(screen.queryByLabelText(comparison)).toBeNull();
+  for (const value of [orderId, otherId, refundOutcome.receiptRef])
+    expect(document.body.innerHTML).not.toContain(value);
+}
+
+it.each([checkSelection, checkOutcomes])(
+  'restarts only the filtered first page after access returns for %s',
+  async (check) => {
+    const user = member();
+    const submission = mintSubmissionId(user);
+    const loadAction = jest.fn(purchaseHistoryAction);
+    render(
+      <PurchaseHistory csrf={user.csrfToken} submission={submission} loadAction={loadAction} />,
+    );
+    fireEvent.click(screen.getByRole('checkbox', { name: deductions }));
+    const older = { ...secondOrder, compensationPoints: '-75', netPoints: '0' };
+    reply({ ...second, items: [older] });
+    fireEvent.click(screen.getByText(start));
+    reply(sameSuffix);
+    fireEvent.click(await screen.findByText(more));
+    await screen.findByText(back);
+    for (const choice of screen.getAllByRole('checkbox', { name: selectRows }))
+      fireEvent.click(choice);
+    reply(outcomeBatch);
+    fireEvent.click(screen.getByRole('button', { name: checkOutcomes }));
+    await screen.findAllByText('کسر امتیاز این خرید تأیید شد.');
+
+    session.mockResolvedValueOnce(member('ORG-A', ['DRIVER', 'AUDITOR']));
+    fireEvent.click(screen.getByRole('button', { name: check }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
+    expectNoPriorAwards();
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(loadAction).toHaveBeenCalledTimes(2);
+
+    const finish = holdHistory();
+    fireEvent.click(screen.getByRole('button', { name: restart }));
+    await waitFor(() => expect(gateway).toHaveBeenCalledTimes(4));
+    expectNoPriorAwards();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(Array.from(loadAction.mock.calls[2]![0].entries())).toEqual([
+      [CSRF_FIELD, user.csrfToken],
+      [SUBMISSION_FIELD, submission],
+      ['compensatedOnly', 'true'],
+    ]);
+    const fresh = { ...purchase('3'), compensationPoints: '-1', netPoints: '74' };
+    await act(async () => finish({ source: 'FIXTURE', items: [fresh] }));
+    expect(screen.getByRole('listitem')).toHaveTextContent('333333');
+    expect(screen.getByRole('checkbox', { name: deductions })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: selectRows })).not.toBeChecked();
+    expect(screen.queryByText(back)).toBeNull();
+    expect(screen.queryByText(more)).toBeNull();
+    expect(screen.queryByRole('button', { name: checkOutcomes })).toBeNull();
+    expectNoPriorAwards();
+    const historyPath = '/v1/rewards/me/purchase/history';
+    expect(gateway.mock.calls.map(([call]) => [call.path, call.body])).toEqual([
+      [historyPath, compensatedRequest],
+      [historyPath, { ...compensatedRequest, cursor: secondOrder.orderId }],
+      [outcomesPath, { orderIds: [orderId, otherId] }],
+      [historyPath, compensatedRequest],
+    ]);
+    for (const [call] of gateway.mock.calls) {
+      expect(call.idempotencyKey).toBeUndefined();
+      expect(credentialHeaders(call.credential)).toEqual({
+        authorization: 'Bearer ' + user.accessToken,
+        'x-organization-id': user.organizationId,
+      });
+    }
+    expect(mockPush).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['organization changed', 'signed out', 'access denied'])(
   'clears reviewed outcomes and all page evidence on %s',
   async (reason) => {
@@ -1942,11 +2019,11 @@ it.each(['organization changed', 'signed out', 'access denied'])(
     await screen.findAllByText('کسر امتیاز این خرید تأیید شد.');
     if (reason === 'organization changed') session.mockResolvedValue(member('ORG-B'));
     if (reason === 'signed out') {
-      session.mockResolvedValueOnce(null);
+      session.mockResolvedValue(null);
       jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
     }
     if (reason === 'access denied')
-      gateway.mockRejectedValueOnce(
+      gateway.mockRejectedValue(
         new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: otherId }),
       );
     fireEvent.click(check);
@@ -1956,6 +2033,18 @@ it.each(['organization changed', 'signed out', 'access denied'])(
     expect(screen.queryByRole('button', { name: checkOutcomes })).toBeNull();
     expect(document.body.innerHTML).not.toContain(otherId);
     expect(gateway).toHaveBeenCalledTimes(reason === 'access denied' ? 3 : 2);
+    expectNoPriorAwards();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: restart }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expectNoPriorAwards();
+    expect(session).toHaveBeenCalledTimes(4);
+    expect(gateway).toHaveBeenCalledTimes(reason === 'access denied' ? 4 : 2);
+    if (reason === 'access denied') expectFirstPageRequest(gateway.mock.calls[3]![0]);
+    expect(mockPush).not.toHaveBeenCalled();
   },
 );
 
