@@ -50,7 +50,7 @@ const STOCK_CHECK = 'stock reservation check';
 const SHIPMENT_CHECK = 'shipment check';
 const RECEIPT_CHECK = 'purchase receipt check';
 const FULFILMENT_CHECK = 'purchase fulfilment check';
-const ROLLBACK_VERIFICATION = 'rollback verification';
+export const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
 const DATABASE_CHECKS = new Map([
   [

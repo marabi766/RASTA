@@ -116,6 +116,12 @@ const boundFailure = {
     database: databases[1],
   },
 };
+const rollbackFailure = {
+  ...boundFailure,
+  interrupted: false,
+  signals: [],
+  provinceFailure: { ...interrupted.provinceFailure, phase: 'rollback verification' },
+};
 const later = {
   ...report,
   project: 'restore-drill-1234567890abcdef',
@@ -161,42 +167,135 @@ it('offers only the trusted service for a bound database failure after complete 
   }
 });
 
-it('binds a later complete replacement to the same inputs and rollback scenario', () => {
-  const result = inspectDrillDetails(
-    JSON.stringify(boundFailure),
+it('requires a clean rollback stop with complete private inputs and no claimed readback', () => {
+  const { provinceInputs, provinceFailure } = rollbackFailure;
+  const inspect = (changes: unknown) =>
+    inspectDrillDetails(JSON.stringify(changes), hash(manifest), source, services);
+  expect(inspect(rollbackFailure)).toEqual({
+    kind: 'unfinished',
+    recheck: { target: null, accepts: expect.any(Function) },
+  });
+  for (const changes of [
+    { provinceInputs: undefined },
+    { provinceInputs: undefined, province: interrupted.province },
+    { province: interrupted.province },
+    { provinceInputs: { ...provinceInputs, candidate: undefined } },
+    { provinceInputs: { ...provinceInputs, pin: candidate.pin } },
+    { provinceInputs: { ...provinceInputs, databases: databases.slice(1) } },
+    { provinceInputs: { ...provinceInputs, action: undefined } },
+    { provinceInputs: { ...provinceInputs, dumpManifestSha256: hash('other') } },
+    { provinceInputs: { ...provinceInputs, profileDigest: hash('other') } },
+    { provinceFailure: { ...provinceFailure, phase: 'recovery verification' } },
+    { provinceFailure: { ...provinceFailure, phase: 'cleanup' } },
+    { provinceFailure: { ...provinceFailure, database: databases[0] } },
+    { provinceFailure: { ...provinceFailure, steps: [] } },
+    { project: undefined },
+    { recoveryId: undefined },
+    { finishedAt: undefined },
+    { interrupted: true, signals: interrupted.signals },
+    { interrupted: true, signals: [{ signal: 'SIGTERM', duringCleanup: false }] },
+    { signals: interrupted.signals },
+    { cleanup: { passed: false } },
+    { cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [123] } } },
+    { processGroups: [123] },
+    { orphanProcessGroups: [123] },
+    { reportWriteFailures: ['private'] },
+    { ...checkpoint, provinceFailure: undefined },
+  ]) {
+    expect(inspect({ ...rollbackFailure, ...changes })).not.toHaveProperty('recheck');
+  }
+});
+
+it.each([boundFailure, rollbackFailure])(
+  'binds a later complete replacement after $provinceFailure.phase to the same inputs and rollback scenario',
+  (failure) => {
+    const result = inspectDrillDetails(JSON.stringify(failure), hash(manifest), source, services);
+    if (result.kind !== 'unfinished' || !result.recheck) throw new Error('Missing drill recheck');
+    const replacement = (changes: unknown) =>
+      inspectDrillDetails(
+        JSON.stringify(changes),
+        hash(manifest),
+        source,
+        services,
+        result.recheck,
+      );
+    expect(replacement(later).kind).toBe('misrouted');
+    for (const other of [
+      report,
+      { ...later, startedAt: report.startedAt },
+      { ...later, project: report.project },
+      { ...later, recoveryId: report.recoveryId },
+      { ...later, recoveryId: undefined },
+      { ...later, project: undefined },
+      { ...later, recoveryId: undefined, project: undefined },
+      { ...later, province: planned },
+      { ...later, province: unhealthy },
+      { ...later, province: exposed },
+      { ...later, cleanup: { passed: false } },
+      { ...later, interrupted: true, signals: interrupted.signals },
+      { ...later, province: { ...province, databases: databases.slice(1) } },
+      { ...later, province: { ...province, restartRecommendation: undefined } },
+      { ...later, processGroups: [123] },
+      { ...later, provinceInputs: boundFailure.provinceInputs },
+      ...[
+        { pin: hash('other') },
+        { dumpManifestSha256: hash('other') },
+        { rejected: { ...candidate, pin: hash('other') } },
+        { rejected: { ...candidate, profileDigest: hash('other') } },
+        { revision: '1'.repeat(40), rejected: { ...candidate, revision: '1'.repeat(40) } },
+      ].map((changes) => ({
+        ...later,
+        province: { ...province, recovery: { ...recovery, ...changes } },
+      })),
+    ]) {
+      expect(replacement(other)).not.toHaveProperty('compareCandidateProfileDigest');
+    }
+  },
+);
+
+it('keeps the full-set requirement and rejects reused identifiers across successive stops', () => {
+  const first = inspectDrillDetails(
+    JSON.stringify(rollbackFailure),
     hash(manifest),
     source,
     services,
   );
-  if (result.kind !== 'unfinished' || !result.recheck) throw new Error('Missing database recheck');
-  const replacement = (changes: unknown) =>
-    inspectDrillDetails(JSON.stringify(changes), hash(manifest), source, services, result.recheck);
-  expect(replacement(later).kind).toBe('misrouted');
-  for (const other of [
-    report,
-    { ...later, startedAt: report.startedAt },
-    { ...later, project: report.project },
-    { ...later, recoveryId: report.recoveryId },
-    { ...later, recoveryId: undefined, project: undefined },
-    { ...later, province: planned },
-    { ...later, province: unhealthy },
-    { ...later, province: exposed },
-    { ...later, cleanup: { passed: false } },
-    { ...later, processGroups: [123] },
-    { ...later, provinceInputs: boundFailure.provinceInputs },
-    ...[
-      { pin: hash('other') },
-      { dumpManifestSha256: hash('other') },
-      { rejected: { ...candidate, pin: hash('other') } },
-      { rejected: { ...candidate, profileDigest: hash('other') } },
-      { revision: '1'.repeat(40), rejected: { ...candidate, revision: '1'.repeat(40) } },
-    ].map((changes) => ({
+  if (first.kind !== 'unfinished' || !first.recheck) throw new Error('Missing rollback recheck');
+  const second = inspectDrillDetails(
+    JSON.stringify({
       ...later,
-      province: { ...province, recovery: { ...recovery, ...changes } },
-    })),
-  ]) {
-    expect(replacement(other)).not.toHaveProperty('compareCandidateProfileDigest');
-  }
+      passed: false,
+      province: undefined,
+      provinceInputs: boundFailure.provinceInputs,
+      provinceFailure: boundFailure.provinceFailure,
+    }),
+    hash(manifest),
+    source,
+    services,
+    first.recheck,
+  );
+  if (second.kind !== 'unfinished' || !second.recheck) throw new Error('Missing second recheck');
+  expect(second.recheck.target).toBeNull();
+  const next = {
+    ...later,
+    project: 'restore-drill-234567890abcdef0',
+    recoveryId: 'd'.repeat(32),
+    startedAt: later.finishedAt,
+    finishedAt: '2026-01-01T10:09:00.000Z',
+  };
+  const inspect = (changes: Partial<typeof next>) =>
+    inspectDrillDetails(
+      JSON.stringify({ ...next, ...changes }),
+      hash(manifest),
+      source,
+      services,
+      second.recheck,
+    );
+  expect(inspect({ project: report.project }).kind).toBe('mismatch');
+  expect(inspect({ recoveryId: report.recoveryId }).kind).toBe('mismatch');
+  expect(inspect({ project: 'other' }).kind).toBe('mismatch');
+  expect(inspect({ recoveryId: 'other' }).kind).toBe('mismatch');
+  expect(inspect({}).kind).toBe('misrouted');
 });
 
 it('recognizes checkpoints and unsuccessful finals without releasing recovery or build checks', () => {
@@ -1754,6 +1853,15 @@ describe('local recovery review checklist', () => {
   it.each([
     ['unbound', { provinceInputs: undefined }, unfinished],
     ['unclean', { cleanup: { passed: false } }, unfinished],
+    [
+      'rollback interrupted during cleanup',
+      {
+        provinceFailure: rollbackFailure.provinceFailure,
+        interrupted: true,
+        signals: interrupted.signals,
+      },
+      unfinished,
+    ],
     ['foreign', { provinceInputs: boundFailure.provinceInputs }, /شواهد با فهرست/],
   ] as const)('withholds recheck and review for a %s failure', async (_, changes, message) => {
     const { input, container } = open();
@@ -1769,6 +1877,49 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByText(pinMatched)).toBeNull();
     expect(link()).toBeNull();
     expect(container.textContent).not.toMatch(/private|rasta_|restart now|archive restore/);
+  });
+
+  it('requires the full dump set again and a fresh matching drill after a rollback stop', async () => {
+    const { input, container } = open();
+    const picker = await load(input);
+    compare();
+    await verifySet();
+    expect(link()).toBeVisible();
+    select(
+      picker,
+      file(JSON.stringify({ ...failedAttempt, provinceFailure: rollbackFailure.provinceFailure })),
+    );
+    const replacement = await screen.findByLabelText(replacementLabel);
+    expect(replacement).toBeDisabled();
+    expect(screen.getByText(/ابتدا همهٔ فایل‌های پشتیبان/)).toBeVisible();
+    expect(screen.queryByLabelText('سرویس فایل پشتیبان')).toBeNull();
+    expect(screen.queryByLabelText('انتخاب فایل پشتیبان')).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+    expect(container.textContent).not.toMatch(
+      /private|rasta_|restart now|rollback verification|sensitive-filename/,
+    );
+    expect(container.innerHTML).not.toContain(candidate.pin);
+    expect(container.innerHTML).not.toContain(report.recoveryId);
+    expect(await axe(container)).toHaveNoViolations();
+    const forced = retryableFile(repeat);
+    select(replacement, forced);
+    expect(forced.text).not.toHaveBeenCalled();
+    select(screen.getByLabelText(setPicker), ...files.slice(1));
+    await screen.findByText(/فایل پشتیبان را با هم انتخاب کنید/);
+    expect(replacement).toBeDisabled();
+    await verifySet();
+    expect(replacement).toBeEnabled();
+    select(replacement, file(bound(province)));
+    await screen.findByText(/شواهد با فهرست/);
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+    select(replacement, file(repeat));
+    await screen.findByLabelText(expectedPin);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(link()).toBeNull();
+    compare();
+    expect(contents()).toContain(reference(repeat));
   });
 
   it('requires a new local database check and fresh report before rebuilding the review', async () => {

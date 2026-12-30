@@ -59,6 +59,12 @@ const inputs = recoveryEvidence.extend({
   action: z.enum(['planned-rollback', 'misrouted', 'exposed', '503']),
   candidate: build,
 });
+const ROLLBACK_VERIFICATION = 'rollback verification';
+// Match the two independent run identifiers allocated by backup-restore-drill-main.
+const runIdentity = z.object({
+  project: z.string().regex(/^restore-drill-[0-9a-f]{16}$/),
+  recoveryId: z.string().regex(/^[0-9a-f]{32}$/),
+});
 // Only database-scoped checkpoints from provinceRestoreFailure can select a local dump.
 const databaseChecks = new Set([
   'preflight',
@@ -259,8 +265,9 @@ export type MatchedDrill = PinChecks & {
   kind: 'planned' | 'misrouted' | 'exposed' | '503';
   compareCandidateProfileDigest: DigestCheck;
 };
-export type DatabaseRecheck = {
-  target: BackupTarget;
+export type DrillRecheck = {
+  // No individual dump can establish a match for a stopped rollback.
+  target: BackupTarget | null;
   accepts: (
     next: z.infer<typeof inputs>,
     attempt: Pick<z.infer<typeof envelope>, 'startedAt' | 'project' | 'recoveryId'>,
@@ -269,7 +276,7 @@ export type DatabaseRecheck = {
 export type DrillInspection =
   | MatchedDrill
   | { kind: 'unverified' | 'mismatch' }
-  | { kind: 'unfinished'; recheck?: DatabaseRecheck }
+  | { kind: 'unfinished'; recheck?: DrillRecheck }
   | {
       kind: 'incomplete';
       missingOwners: TransactionOwner[];
@@ -350,7 +357,7 @@ export function inspectDrillDetails(
   manifestHash: string,
   source: string,
   services: readonly BackupTarget[],
-  recheck?: DatabaseRecheck,
+  recheck?: DrillRecheck,
 ): DrillInspection {
   const unverified = { kind: 'unverified' } as const;
   const mismatch = { kind: 'mismatch' } as const;
@@ -398,22 +405,34 @@ export function inspectDrillDetails(
     const missingOwners = missingTransactionOwners(services);
     if (!passed) {
       const { project, recoveryId, provinceFailure: failure } = parsed.data;
-      const target = failure?.database && expected.get(failure.database);
+      const target =
+        failure?.database && databaseChecks.has(failure.phase)
+          ? expected.get(failure.database)
+          : undefined;
+      const stoppedRollback =
+        failure?.phase === ROLLBACK_VERIFICATION &&
+        failure.database === undefined &&
+        parsed.data.provinceInputs !== undefined &&
+        interrupted === false &&
+        runIdentity.safeParse(parsed.data).success;
       if (
         !finishedAt ||
-        !target ||
-        !databaseChecks.has(failure.phase) ||
+        (!target && !stoppedRollback) ||
         !cleanExit.safeParse(value).success ||
         missingOwners.length ||
         coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
       )
         return { kind: 'unfinished' };
+      // Another failed attempt must neither narrow a full-set check nor allow
+      // an older project or recovery identifier to be recycled.
+      const retryTarget = recheck?.target === null ? null : (target ?? null);
       return {
         kind: 'unfinished',
         recheck: {
-          target,
+          target: retryTarget,
           // A fresh run allocates both identifiers. Keep them out of the review and UI.
           accepts: (next, attempt) =>
+            (retryTarget !== null || runIdentity.safeParse(attempt).success) &&
             Date.parse(attempt.startedAt) >= Date.parse(finishedAt) &&
             (!project || (!!attempt.project && attempt.project !== project)) &&
             (!recoveryId || (!!attempt.recoveryId && attempt.recoveryId !== recoveryId)) &&
@@ -423,7 +442,8 @@ export function inspectDrillDetails(
             next.revision === recovery.revision &&
             next.pin === recovery.pin &&
             next.candidate.pin === candidate.pin &&
-            next.candidate.profileDigest === candidate.profileDigest,
+            next.candidate.profileDigest === candidate.profileDigest &&
+            (!recheck || recheck.accepts(next, attempt)),
         },
       };
     }
