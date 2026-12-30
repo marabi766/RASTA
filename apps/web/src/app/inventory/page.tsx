@@ -25,7 +25,6 @@ import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { mintInventoryStamp, mintInventorySubmission } from '@/server/inventory-replay';
 import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
-import type { OrderDetail } from '@/server/orders';
 import type { WebSession } from '@/server/session';
 import {
   fetchMovements,
@@ -51,6 +50,8 @@ import {
   type InventorySelection,
   type InventoryWriteView,
 } from './InventoryScreen';
+import { ShipmentReservation } from './ShipmentReservation';
+import { mintShipmentReservation, readShipmentStock, type ShipmentStock } from './shipment-stock';
 import { shipmentNavigation } from './shipment-navigation';
 import { actingScope } from '@/server/session-organization';
 import {
@@ -229,7 +230,9 @@ async function prepareShipment(
   const warehouse = await fetchWarehouse(session, chosen);
   if (warehouse.kind !== 'OK') return originFailure(warehouse, href(chosen));
 
-  const preview = await shipmentStockPreview(session, chosen, order.lines);
+  const products = await readShipmentStock(session, chosen, order.lines);
+  const reservation = mintShipmentReservation(session, order, chosen, products);
+  const binding = submissionBinding(session);
   const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
   const shipmentOrder = {
     orderReference: order.id,
@@ -253,12 +256,21 @@ async function prepareShipment(
           تغییر انبار
         </ButtonLink>
       </div>
-      {preview}
+      {shipmentStockPreview(products)}
       <InventoryCommands
+        key={binding.session}
+        shipmentReservation={
+          <ShipmentReservation
+            key={`${order.id}.${chosen}.${shipmentContext}`}
+            csrfToken={session.csrfToken}
+            replay={reservation}
+            warehouseHref={shipmentOrder.warehouseHref}
+          />
+        }
         scope={scope}
         offered={[{ command, submission: { id, replay }, shipmentOrder }]}
         csrfToken={session.csrfToken}
-        binding={submissionBinding(session)}
+        binding={binding}
         sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
         pageHref={href(chosen)}
       />
@@ -266,46 +278,8 @@ async function prepareShipment(
   );
 }
 
-// An order can contain 50 distinct products. Limit concurrent gateway requests.
-const STOCK_READ_BATCH = 4;
-
-async function shipmentStockPreview(
-  session: WebSession,
-  warehouseId: string,
-  lines: OrderDetail['lines'],
-): Promise<React.JSX.Element> {
-  const products = new Map<string, { name: string; required: number }>();
-  for (const { productId, productName, quantity } of lines) {
-    const existing = products.get(productId);
-    if (existing) existing.required += quantity;
-    else products.set(productId, { name: productName, required: quantity });
-  }
-
-  const ids = [...products.keys()].filter((id) => PRODUCT_ID_PATTERN.test(id));
-  const available = new Map<string, number | null>();
-  for (let i = 0; i < ids.length; i += STOCK_READ_BATCH) {
-    const batch = ids.slice(i, i + STOCK_READ_BATCH);
-    const results = await Promise.all(
-      batch.map(async (id) => ({
-        id,
-        stock: await fetchStock(session, warehouseId, undefined, id),
-      })),
-    );
-    // Discard earlier balances if access to the warehouse is lost mid-read.
-    for (const { id, stock } of results) {
-      if (stock.kind === 'FORBIDDEN' || stock.kind === 'NOT_FOUND') {
-        return <Alert tone="warning">موجودی این انبار در دسترس نیست.</Alert>;
-      }
-      if (stock.kind !== 'OK') continue;
-      const { items, hasMore, nextCursor } = stock.data;
-      // Exactly one balance per product. A missing record is distinct from a recorded zero.
-      if (hasMore || nextCursor !== null || items.length > 1) continue;
-      available.set(id, items[0]?.availableQuantity ?? null);
-    }
-    // Avoid waiting through repeated gateway timeouts during an outage.
-    if (results.every(({ stock }) => stock.kind === 'UNAVAILABLE')) break;
-  }
-
+function shipmentStockPreview(products: ShipmentStock | null): React.JSX.Element {
+  if (!products) return <Alert tone="warning">موجودی این انبار در دسترس نیست.</Alert>;
   const title = 'مقایسهٔ موجودی انبار با سفارش';
   return (
     <div className="mb-4">
@@ -326,8 +300,8 @@ async function shipmentStockPreview(
             </tr>
           </thead>
           <tbody>
-            {[...products].map(([id, { name, required }]) => {
-              const balance = available.get(id);
+            {[...products].map(([id, { name, required, balance: stock }]) => {
+              const balance = stock === null ? null : stock?.availableQuantity;
               return (
                 <tr key={id} className="border-t border-border">
                   <th scope="row" className="wrap-anywhere p-2 text-start font-normal">
