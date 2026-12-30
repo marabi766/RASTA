@@ -31,7 +31,10 @@ type Snapshot = PurchaseReversal & {
   grants: Grant[];
   evaluation: Evaluation | null;
 };
-type SnapshotLookup = { orderId: string; settlementId: string | undefined } | { grantId: string };
+type SnapshotLookup =
+  | { orderId: string; settlementId: string | undefined }
+  | { orderId: string; settlementId: undefined; platformOrganizationId: string | null }
+  | { grantId: string };
 
 type ReversalEvidence = {
   status: TransactionStatus;
@@ -79,6 +82,27 @@ export async function readPurchaseReversalGrants(
 ): Promise<Snapshot | null> {
   if (!canReviewPurchases(organizationId)) return null;
   return readPurchaseReversalSnapshot(db, organizationId, { orderId, settlementId }, true);
+}
+
+/** A compensation must prove every refund posting in the same snapshot as
+ * the grants. The platform owner comes from economic configuration only. */
+export async function readPurchaseCompensationGrants(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  platformOrganizationId: string | undefined,
+): Promise<Snapshot | null> {
+  if (!canReviewPurchases(organizationId)) return null;
+  return readPurchaseReversalSnapshot(
+    db,
+    organizationId,
+    {
+      orderId,
+      settlementId: undefined,
+      platformOrganizationId: platformOrganizationId?.trim() ? platformOrganizationId : null,
+    },
+    true,
+  );
 }
 
 const grantIdSchema = prefixedIdSchema(ID_PREFIXES.reward);
@@ -553,6 +577,36 @@ function originalPurchaseFunding(organizationId: string): Prisma.Sql {
   )`;
 }
 
+/** Count the entire buyer-owned journal, including unmatched entries. Refunds
+ * credit the payer wallet even when the purchase was funded from escrow. */
+function postedRefund(organizationId: string, platform: string | null): Prisma.Sql {
+  return Prisma.sql`j.reverses_id IS NULL AND j.id <> '' AND (
+    SELECT COUNT(*) = 1 + CASE WHEN r.net_minor > 0 THEN 1 ELSE 0 END
+                        + CASE WHEN r.commission_minor > 0 THEN 1 ELSE 0 END
+       AND COUNT(*) FILTER (
+         WHERE e.direction = 'CREDIT' AND e.amount_minor = r.gross_minor
+           AND a.organization_id = ${organizationId} AND a.purpose = 'WALLET'
+           AND a.account_type = 'LIABILITY'
+       ) = 1
+       AND COUNT(*) FILTER (
+         WHERE e.direction = 'DEBIT' AND e.amount_minor = r.net_minor
+           AND a.organization_id = t.payee_organization_id AND a.purpose = 'WALLET'
+           AND a.account_type = 'LIABILITY'
+       ) = CASE WHEN r.net_minor > 0 THEN 1 ELSE 0 END
+       AND COUNT(*) FILTER (
+         WHERE e.direction = 'DEBIT' AND e.amount_minor = r.commission_minor
+           AND a.organization_id = ${platform} AND a.purpose = 'COMMISSION_REVENUE'
+           AND a.account_type = 'REVENUE'
+       ) = CASE WHEN r.commission_minor > 0 THEN 1 ELSE 0 END
+      FROM ledger_entry e
+      LEFT JOIN ledger_account a ON a.id = e.account_id
+       AND a.organization_id = e.organization_id
+       AND a.organization_id IN (${organizationId}, t.payee_organization_id, ${platform})
+       AND a.currency = e.currency AND e.currency = t.currency AND e.posted_at = j.posted_at
+     WHERE e.journal_id = j.id AND j.organization_id = ${organizationId}
+  )`;
+}
+
 /** Count ambiguity before filtering a detail lookup. For discovery, use a
  * semi-join so matching siblings never multiply settlements or applied sums.
  * Both paths check all sibling journals and exact amounts in the same snapshot.
@@ -642,7 +696,7 @@ function verifiedPurchases(
                      WHERE reversal.organization_id = ${organizationId} AND reversal.reverses_id = original.id
                   )
              ) AS original_posted,
-             s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
+             s.payee_organization_id, s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor
              ${exact ? Prisma.sql`, r.id AS reversal_id, r.status::text AS case_status` : Prisma.empty}
              ${detail ? Prisma.sql`, count(*) OVER () AS matches` : Prisma.empty}
       FROM "transaction" t
@@ -700,6 +754,11 @@ function verifiedPurchases(
            AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
                  j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
                  AND r.net_minor >= 0 AND r.gross_minor = r.commission_minor::numeric + r.net_minor
+                 ${
+                   'platformOrganizationId' in lookup
+                     ? Prisma.sql`AND ${postedRefund(organizationId, lookup.platformOrganizationId)}`
+                     : Prisma.empty
+                 }
                WHEN r.status IN ('OPEN', 'PROPOSED', 'REJECTED') THEN r.journal_id IS NULL
                ELSE FALSE END) IS TRUE)
       ) evidence

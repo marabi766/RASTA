@@ -24,7 +24,11 @@ import {
   testEnv,
   wire,
 } from './helpers';
-import { createPurchaseLedger, insertPurchasePosting } from './reward-purchase-posting.fixture';
+import {
+  createPurchaseLedger,
+  insertPurchasePosting,
+  insertRefundPosting,
+} from './reward-purchase-posting.fixture';
 
 const { a: buyer, b: supplier, c: foreign } = tenants();
 const member = { organizationId: buyer, userId: ITEST_ACTOR };
@@ -199,8 +203,8 @@ async function seedRule(tx: ExtendedPrismaClient, grantRuleId: string): Promise<
 
 async function seedRefundJournal(tx: ExtendedPrismaClient, journalId: string): Promise<void> {
   await tx.$executeRaw`
-    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
-    VALUES (${journalId}, ${buyer}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+    VALUES (${journalId}, ${buyer}, ${transactionId}, 'SETTLEMENT_REVERSAL', ${ITEST_ACTOR}, ${at})
   `;
 }
 
@@ -220,6 +224,14 @@ async function seedRefundCase(
     VALUES (${refund.reversalId}, ${buyer}, ${transactionId}, ${settlementId}, 'APPLIED',
       ${refund.gross}, ${refund.commission}, ${refund.net}, ${journalId})
   `;
+  await insertRefundPosting(tx, {
+    journalId,
+    buyer,
+    supplier,
+    gross: refund.gross,
+    commission: refund.commission,
+    at,
+  });
 }
 
 // Model a historical grant without enabling provincial issuance.

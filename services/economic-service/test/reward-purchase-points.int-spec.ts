@@ -46,7 +46,11 @@ import {
   testEnv,
   wire,
 } from './helpers';
-import { createPurchaseLedger, insertPurchasePosting } from './reward-purchase-posting.fixture';
+import {
+  createPurchaseLedger,
+  insertPurchasePosting,
+  insertRefundPosting,
+} from './reward-purchase-posting.fixture';
 import { openRewardMemberApi } from './reward-member-api.fixture';
 import { FakeSourceFacts } from './source-facts.fake';
 
@@ -251,6 +255,54 @@ async function checkInvalidPostings(
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT original_posting`;
   }
   await tx.$executeRaw`RELEASE SAVEPOINT original_posting`;
+}
+
+// Keep both journal headers and all reversal amounts intact. Corrupt only the
+// temporary refund entries, including the sibling of the case being replayed.
+async function checkInvalidRefundPostings(
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  first: string,
+  last: string,
+  check: () => Promise<void>,
+): Promise<void> {
+  const foreignRevenue = id('ACC');
+  await tx.$executeRaw`SAVEPOINT refund_accounts`;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.ledger_account (id, organization_id, purpose, account_type, currency) VALUES
+      (${escrowAccountId}, ${buyer}, 'ESCROW', 'LIABILITY', 'IRR'),
+      (${foreignRevenue}, ${foreign}, 'COMMISSION_REVENUE', 'REVENUE', 'IRR')
+  `;
+  await tx.$executeRaw`SAVEPOINT refund_posting`;
+  const emptyJournal = Prisma.sql`DELETE FROM pg_temp.ledger_entry
+    WHERE journal_id = ${first} AND organization_id IN (${buyer}, ${supplier})`;
+  for (const mutation of [
+    emptyJournal,
+    ...[buyer, supplier, platformOrganizationId].map(
+      (owner) => Prisma.sql`DELETE FROM pg_temp.ledger_entry
+        WHERE journal_id = ${last} AND organization_id = ${owner}`,
+    ),
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET account_id = ${escrowAccountId}
+      WHERE journal_id = ${first} AND organization_id = ${buyer}`,
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET account_id = ${walletAccountId}, organization_id = ${buyer}
+      WHERE journal_id = ${last} AND organization_id = ${supplier}`,
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET account_id = ${foreignRevenue}, organization_id = ${foreign}
+      WHERE journal_id = ${last} AND organization_id = ${platformOrganizationId}`,
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET direction = 'CREDIT'
+      WHERE journal_id = ${last} AND organization_id = ${supplier}`,
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET amount_minor = amount_minor + 1
+      WHERE journal_id = ${last} AND organization_id = ${buyer}`,
+    Prisma.sql`UPDATE pg_temp.ledger_entry SET posted_at = posted_at + interval '1 second'
+      WHERE journal_id = ${first} AND organization_id = ${buyer}`,
+    Prisma.sql`INSERT INTO pg_temp.ledger_entry
+        (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at)
+      VALUES (${id('ENT')}, ${first}, ${foreignRevenue}, ${foreign}, 'DEBIT', 1, 'IRR', ${at})`,
+  ]) {
+    expect(await tx.$executeRaw(mutation)).toBe(mutation === emptyJournal ? 2 : 1);
+    await check();
+    await tx.$executeRaw`ROLLBACK TO SAVEPOINT refund_posting`;
+  }
+  await tx.$executeRaw`ROLLBACK TO SAVEPOINT refund_accounts`;
+  await tx.$executeRaw`RELEASE SAVEPOINT refund_accounts`;
 }
 
 // Clone only column types in the test session. This permits inconsistent evidence
@@ -1195,12 +1247,12 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             organizationId: string,
             amount: bigint,
             commission: bigint,
+            journalId = id('JRN'),
           ): Promise<string> {
-            const journalId = id('JRN');
             const reversalId = id('SRV');
             await tx.$executeRaw`
-              INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
-              VALUES (${journalId}, ${organizationId}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+              INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+              VALUES (${journalId}, ${organizationId}, ${transactionId}, 'SETTLEMENT_REVERSAL', ${ITEST_ACTOR}, ${at})
             `;
             await tx.$executeRaw`
               INSERT INTO pg_temp.settlement_reversal
@@ -1208,6 +1260,16 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               VALUES (${reversalId}, ${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED',
                       ${amount}, ${commission}, ${amount - commission}, ${journalId})
             `;
+            if (organizationId === buyer) {
+              await insertRefundPosting(tx, {
+                journalId,
+                buyer,
+                supplier,
+                gross: amount,
+                commission,
+                at,
+              });
+            }
             return reversalId;
           }
 
@@ -1290,7 +1352,8 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               UPDATE pg_temp."transaction" SET status = 'PARTIALLY_REVERSED'
                 WHERE organization_id = ${buyer} AND id = ${transactionId}
             `;
-            const partial = await appliedCase(buyer, 1n, 0n);
+            const partialJournal = id('JRN');
+            const partial = await appliedCase(buyer, 1n, 0n, partialJournal);
             await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
               items: [{ orderId, settlementId, status: 'PARTIALLY_APPLIED' }],
             });
@@ -1303,7 +1366,8 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               UPDATE pg_temp."transaction" SET status = 'REVERSED'
                 WHERE organization_id = ${buyer} AND id = ${transactionId}
             `;
-            const full = await appliedCase(buyer, gross - 1n, 1n);
+            const fullJournal = id('JRN');
+            const full = await appliedCase(buyer, gross - 1n, 1n, fullJournal);
             await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
             await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
               items: [{ orderId, settlementId, status: 'APPLIED' }],
@@ -1313,6 +1377,14 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
                 WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName} AND source_reference = ${orderId}
             `;
+            await checkInvalidRefundPostings(tx, partialJournal, fullJournal, async () => {
+              await expect(apply(full)).resolves.toBe('SOURCE_UNCONFIRMED');
+              await expect(apply(partial)).resolves.toBe('SOURCE_UNCONFIRMED');
+              await expect(apply(full)).resolves.toBe('SOURCE_UNCONFIRMED');
+              expect(await offsets()).toEqual([]);
+              await expectStanding(15, high);
+              expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
+            });
             await checkInvalidPostings(tx, async () => {
               await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
                 items: [],
@@ -1354,6 +1426,13 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
 
             await expect(apply(full)).resolves.toBe('COMPENSATED');
+            await tx.$executeRaw`SAVEPOINT missing_refund_on_replay`;
+            await tx.$executeRaw`DELETE FROM pg_temp.ledger_entry
+              WHERE journal_id = ${partialJournal} AND organization_id = ${buyer}`;
+            await expect(apply(full)).resolves.toBe('SOURCE_UNCONFIRMED');
+            await expectStanding(0, low);
+            expect(await offsets()).toHaveLength(1);
+            await tx.$executeRaw`ROLLBACK TO SAVEPOINT missing_refund_on_replay`;
             await expect(apply(full)).resolves.toBe('ALREADY_COMPENSATED');
             await expect(apply(partial)).resolves.toBe('ALREADY_COMPENSATED');
             await expectStanding(0, low);

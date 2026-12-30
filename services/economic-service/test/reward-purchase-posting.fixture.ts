@@ -21,6 +21,30 @@ interface PurchasePosting {
   walletAccountId?: string;
 }
 
+/** Reuse the parties' wallet and revenue accounts, including for held orders.
+ * The temporary tables may contain multiple purchases for the same seller. */
+export async function insertRefundPosting(
+  tx: Writer,
+  { journalId, buyer, supplier, gross, commission, at }: Omit<PurchasePosting, 'walletAccountId'>,
+): Promise<void> {
+  for (const [owner, purpose, direction, amount] of [
+    [buyer, 'WALLET', 'CREDIT', gross],
+    [supplier, 'WALLET', 'DEBIT', gross - commission],
+    [PLATFORM_ORGANIZATION_ID, 'COMMISSION_REVENUE', 'DEBIT', commission],
+  ] as const) {
+    if (amount === 0n) continue;
+    await tx.$executeRaw`
+      INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction,
+        amount_minor, currency, posted_at)
+      SELECT ${id('ENT')}, ${journalId}, id, organization_id, ${direction}::"EntryDirection",
+             ${amount}, currency, ${at}
+        FROM pg_temp.ledger_account
+       WHERE organization_id = ${owner} AND purpose = ${purpose}::"AccountPurpose" AND currency = 'IRR'
+       ORDER BY id LIMIT 1
+    `;
+  }
+}
+
 export async function insertPurchasePosting(
   tx: Writer,
   {

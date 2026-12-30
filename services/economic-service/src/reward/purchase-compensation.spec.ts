@@ -54,6 +54,7 @@ describe('recovery of posted purchase points', () => {
     SERVICE_VERSION: '0.0.0',
     MARKETPLACE_SERVICE_URL: 'https://marketplace.invalid',
     ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+    ECONOMIC_PLATFORM_ORGANIZATION_ID: 'ORG-TEST-PLATFORM',
     INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
   };
   const tx = {
@@ -475,16 +476,33 @@ describe('recovery of posted purchase points', () => {
     expectNoEffect();
   });
 
-  it('requires a unique settlement for the whole order, even with an exact case', async () => {
+  it('requires one settlement and every posted refund for the whole order, even with an exact case', async () => {
     tx.$queryRaw
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([purchase])
       .mockResolvedValueOnce([target])
-      .mockResolvedValueOnce([]);
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([purchase])
+      .mockResolvedValueOnce([target])
+      .mockRejectedValueOnce(new Error('private refund details'));
     await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
-    const filter = tx.$queryRaw.mock.calls[3][1] as { values: unknown[] };
-    expect(filter.values).toContain(purchase.orderId);
-    expect(filter.values).not.toContain(purchase.settlementId);
+    await expect(reconcile()).resolves.toBe('UPSTREAM_UNAVAILABLE');
+    for (const index of [3, 7]) {
+      const filter = tx.$queryRaw.mock.calls[index][1] as { sql: string; values: unknown[] };
+      expect(filter.values).toContain(purchase.orderId);
+      expect(filter.values).not.toContain(purchase.settlementId);
+      expect(filter.values).toContain(env.ECONOMIC_PLATFORM_ORGANIZATION_ID);
+      expect(filter.sql).toContain("e.direction = 'CREDIT' AND e.amount_minor = r.gross_minor");
+      expect(filter.sql).toContain("e.direction = 'DEBIT' AND e.amount_minor = r.net_minor");
+      expect(filter.sql).toContain("e.direction = 'DEBIT' AND e.amount_minor = r.commission_minor");
+      expect(filter.sql).toContain(
+        "a.organization_id = t.payee_organization_id AND a.purpose = 'WALLET'",
+      );
+      expect(filter.sql).toContain("a.organization_id = ? AND a.purpose = 'COMMISSION_REVENUE'");
+      expect(filter.sql).toContain('e.currency = t.currency AND e.posted_at = j.posted_at');
+      expect(filter.sql).toContain('e.journal_id = j.id AND j.organization_id = ?');
+    }
     expectNoEffect();
   });
 
