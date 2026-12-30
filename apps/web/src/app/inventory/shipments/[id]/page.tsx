@@ -38,6 +38,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
 import { shipmentPosition, type ShipmentPosition } from '../../shipment-navigation';
 import { shipmentOrderOrigin } from '../../shipment-order-link';
+import { readShipmentHolds, type ShipmentHold } from './shipment-holds';
 import { ShipmentScreen } from './ShipmentScreen';
 
 /**
@@ -59,11 +60,11 @@ export const dynamic = 'force-dynamic';
 
 // A shipment reference is supplied by the origin. Only marketplace can establish
 // the order's parties, and only the order page decides whether receipt is available.
-async function verifiedOrderRole(
+async function verifiedOrder(
   session: WebSession,
   caller: InventoryCaller,
   shipment: ShipmentSummary,
-): Promise<OrderListRole | null> {
+): Promise<{ role: OrderListRole | null; holds: ShipmentHold[] | null } | null> {
   const { orderReference, organizationId, consigneeOrganizationId } = shipment;
   if (
     organizationId === consigneeOrganizationId ||
@@ -82,7 +83,10 @@ async function verifiedOrderRole(
   ) {
     return null;
   }
-  return sideOf(caller, order.data);
+  return {
+    role: sideOf(caller, order.data),
+    holds: await readShipmentHolds(session, shipment, order.data),
+  };
 }
 
 function returnPosition(
@@ -145,10 +149,11 @@ export default async function ShipmentPage({
       )
     : '/inventory';
   const consigneeOnly = shipment.kind === 'OK' && isConsigneeOnly(caller, shipment.data);
-  const [tracking, orderRole] = await Promise.all([
+  const [tracking, order] = await Promise.all([
     shipment.kind === 'OK' ? fetchShipmentTracking(session, id, shipment.data) : shipment,
-    shipment.kind === 'OK' ? verifiedOrderRole(session, caller, shipment.data) : null,
+    shipment.kind === 'OK' ? verifiedOrder(session, caller, shipment.data) : null,
   ]);
+  const orderRole = order?.role;
   const offered: OfferedInventoryCommand[] =
     shipment.kind === 'OK'
       ? shipmentMovesFor(caller, shipment.data).map((command) => ({
@@ -189,6 +194,7 @@ export default async function ShipmentPage({
           canOperate={mayOperateInventory(caller)}
           consigneeOnly={consigneeOnly}
           orderRole={orderRole}
+          holds={order?.holds}
           orderOrigin={
             shipment.kind === 'OK' && orderRole && position
               ? shipmentOrderOrigin(session, shipment.data, position)

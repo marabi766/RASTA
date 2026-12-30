@@ -95,7 +95,7 @@ async function sendIssue(
   return outcome.kind === 'UNCONFIRMED' ? { result: outcome, retry: packet } : { result: outcome };
 }
 
-function IssueReservation({
+export function IssueReservation({
   csrfToken,
   select,
   id,

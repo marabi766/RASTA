@@ -1099,6 +1099,14 @@ it('returns from creation through the order to the signed dispatch form for the 
     gateway.mockImplementation(async ({ path: request }) => {
       const correlationId = 'test-read';
       if (request === orderPath) return { data: supplier.current, correlationId };
+      if (request === originPath) return { data: origin, correlationId };
+      if (
+        [productA, productB].some(
+          (productId) =>
+            request === `/v1/stock?limit=20&warehouseId=${origin.id}&productId=${productId}`,
+        )
+      )
+        return { data: page([]), correlationId };
       if (request === path) return { data: saved, correlationId };
       if (request === `${path}/tracking`)
         return { data: { ...saved, shipmentId: saved.id, events: [] }, correlationId };

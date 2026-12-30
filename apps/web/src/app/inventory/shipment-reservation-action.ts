@@ -25,13 +25,18 @@ import { signPayload, verifyPayload } from '@/server/signed-payload';
 
 import type { ReservationResult } from './reservation-form-state';
 import {
+  matchesReopenedShipment,
+  SHIPMENT_SELECTION,
+  shipmentSource,
+  signSelection,
+} from './shipments/[id]/shipment-holds';
+import {
   readShipmentStock,
   reservationLines,
   reservationOrderTag,
   SHIPMENT_RESERVATION,
 } from './shipment-stock';
 
-const SHIPMENT_SELECTION = 'shipment-reservation-select/v1';
 const SHIPMENT_ISSUE = 'shipment-reservation-issue/v1';
 
 const origin = z.object({
@@ -44,6 +49,7 @@ const target = origin.extend({
   submission: z.string().min(1),
 });
 const selection = origin.extend({
+  shipment: shipmentSource.optional(),
   id: z.string().min(1),
   stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
   quantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
@@ -122,27 +128,12 @@ export async function submitShipmentReservation(
   // Even a replayed creation receipt may select a row for a read. It never authorizes a write.
   return {
     kind: 'RECEIPT',
-    reservations: reservations.map(
-      ({ id, stockItemId, quantity, createdAt, expiresAt, version }) => {
-        const row = { id, stockItemId, quantity };
-        if (receipt === 'summary') return row;
-        const select = signPayload(
-          session,
-          SHIPMENT_SELECTION,
-          {
-            ...row,
-            createdAt,
-            expiresAt,
-            version,
-            orderId: order.id,
-            orderTag: stamp.orderTag,
-            warehouseId: stamp.warehouseId,
-          },
-          inventoryReplayWindowSeconds(),
-        );
-        return { ...row, select };
-      },
-    ),
+    reservations: reservations.map((hold) => {
+      const { id, stockItemId, quantity } = hold;
+      const row = { id, stockItemId, quantity };
+      if (receipt === 'summary') return row;
+      return { ...row, select: signSelection(session, hold, stamp.orderTag) };
+    }),
   };
 }
 
@@ -152,22 +143,27 @@ async function matchingSelection(
   stamp: z.infer<typeof selection>,
   step: 'review' | 'issue' | 'retry',
 ): Promise<StockReservation | null> {
-  if (!(await readOrigin(session, stamp))) return null;
+  const order = await readOrigin(session, stamp);
+  if (!order) return null;
   const current = await fetchReservation(session, stamp.id);
   if (current.kind !== 'OK') return null;
   const row = current.data;
   const active = row.status === 'ACTIVE' && row.version === stamp.version;
   const consumed =
     step === 'retry' && row.status === 'CONSUMED' && row.version === stamp.version + 1;
-  return (active || consumed) &&
-    row.orderReference === stamp.orderId &&
-    row.warehouseId === stamp.warehouseId &&
-    row.stockItemId === stamp.stockItemId &&
-    row.quantity === stamp.quantity &&
-    row.createdAt === stamp.createdAt &&
-    row.expiresAt === stamp.expiresAt
-    ? row
-    : null;
+  if (
+    (!active && !consumed) ||
+    row.orderReference !== stamp.orderId ||
+    row.warehouseId !== stamp.warehouseId ||
+    row.stockItemId !== stamp.stockItemId ||
+    row.quantity !== stamp.quantity ||
+    row.createdAt !== stamp.createdAt ||
+    row.expiresAt !== stamp.expiresAt
+  )
+    return null;
+  if (stamp.shipment && !(await matchesReopenedShipment(session, order, stamp.shipment, row)))
+    return null;
+  return row;
 }
 
 export async function reviewShipmentReservation(form: FormData): Promise<ShipmentIssueResult> {

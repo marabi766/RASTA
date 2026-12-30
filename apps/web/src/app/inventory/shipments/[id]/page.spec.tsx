@@ -14,6 +14,7 @@ import { BUYER, COMPLETED_ORDER, ORDER_ID, STRANGER, SUPPLIER } from '@/test/ret
 import { actingAccessToken } from '@/test/session-token';
 import ShipmentPage from './page';
 
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
