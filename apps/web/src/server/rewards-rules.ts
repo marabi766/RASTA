@@ -6,6 +6,7 @@ import { DISPLAY_TIME_ZONE, toLatinDigits } from '@/lib/format';
 import { verifyCsrf } from './csrf';
 import { webServerEnv } from './env';
 import { replayStamps, type ReplayEnv } from './replay-stamp';
+import { signPayload, verifyPayload } from './signed-payload';
 import { isBoundSubmissionId } from './submission';
 import { localDateTimeToIso } from './usage';
 import { writeThroughGateway, type WriteResult } from './write';
@@ -220,8 +221,7 @@ const recognitionVersion = z
     badges: z
       .array(badge)
       .max(maxBadges)
-      .refine((badges) => new Set(badges.map(({ code }) => code)).size === badges.length)
-      .pipe(z.array(badge.transform(({ name, threshold }) => ({ name, threshold })))),
+      .refine((badges) => new Set(badges.map(({ code }) => code)).size === badges.length),
   })
   .refine(
     ({ levels, badges }) =>
@@ -232,7 +232,7 @@ const recognitionVersion = z
         return rank === i + 1 && (!previous || previous.threshold < threshold);
       }),
   );
-const recognitionRulesSchema = z.object({
+const recognitionHistory = z.object({
   ...platformOnly,
   // The first version is in force. Reject ambiguous histories instead of sorting them.
   items: z.array(recognitionVersion).refine((items) =>
@@ -243,11 +243,25 @@ const recognitionRulesSchema = z.object({
   ),
 });
 
+type RecognitionTerm = { name: string; threshold: number };
+
+function publicTerm({ name, threshold }: RecognitionTerm): RecognitionTerm {
+  return { name, threshold };
+}
+
+// Match badges by code on the server. Never send existing codes in the history or the diff.
+function recognitionListView({ items }: z.infer<typeof recognitionHistory>) {
+  return {
+    items: items.map(({ badges, ...rule }) => ({ ...rule, badges: badges.map(publicTerm) })),
+  };
+}
+
 export async function fetchRecognitionRules(
   session: WebSession,
-): Promise<ReadResult<z.infer<typeof recognitionRulesSchema>>> {
+): Promise<ReadResult<ReturnType<typeof recognitionListView>>> {
   if (!canReadRewardRules(session)) return { kind: 'FORBIDDEN' };
-  return readFromGateway(session, recognitionPath, recognitionRulesSchema);
+  const history = await readFromGateway(session, recognitionPath, recognitionHistory);
+  return history.kind === 'OK' ? { kind: 'OK', data: recognitionListView(history.data) } : history;
 }
 
 export function rewardRuleTime(raw: string | string[]): { local: string; utc: string } | null {
@@ -857,19 +871,92 @@ export async function saveOrderRuleEdit(
   return { kind: outcome === 'CREATED' ? 'SAVED' : outcome };
 }
 
-export async function createRecognitionRule(
+function compareTerms<T extends RecognitionTerm>(
+  proposed: T[],
+  current: T[],
+  key: (row: T) => string,
+) {
+  const remaining = new Map(current.map((row) => [key(row), publicTerm(row)]));
+  const items = proposed.map((row) => {
+    const id = key(row);
+    const previous = remaining.get(id) ?? null;
+    remaining.delete(id);
+    return { ...row, previous };
+  });
+  return { items, removed: [...remaining.values()] };
+}
+
+function recognitionComparison(
+  definition: z.infer<typeof recognitionInput>,
+  current: z.infer<typeof recognitionVersion> | undefined,
+) {
+  return {
+    basis: definition.basis,
+    currentBasis: current?.basis ?? null,
+    levels: compareTerms(definition.levels, current?.levels ?? [], (row) => row.name),
+    badges: compareTerms(definition.badges, current?.badges ?? [], (row) => row.code),
+  };
+}
+
+export type RecognitionReview = { kind: 'READY'; token: string } & ReturnType<
+  typeof recognitionComparison
+>;
+
+const recognitionPurpose = 'recognition-rule-review/v1';
+const recognitionProof = z.object({ request: z.string(), current: z.string() });
+const millisecondsPerSecond = 1000;
+
+// The signed payload is readable and bounded. Include only keyed digests, even for large lists.
+function recognitionTag(...parts: unknown[]): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(JSON.stringify([recognitionPurpose, ...parts]))
+    .digest('base64url');
+}
+
+export async function reviewOrCreateRecognitionRule(
   session: WebSession,
   form: FormData,
-): Promise<RecognitionOutcome> {
+  token: string | null,
+): Promise<RecognitionOutcome | RecognitionReview> {
   const checked = checkVersion(session, form, recognitionStamps);
   if (typeof checked === 'string') return checked;
   const { creator, submissionId, terms, expectedCurrentVersion } = checked;
   const definition = recognitionFields(form);
   if (!definition) return 'INVALID';
 
-  // Recheck policy, but leave version comparison to the service after idempotent replay.
+  const request = recognitionTag(
+    'request',
+    creator.actor,
+    submissionId,
+    form.get(REPLAY_FIELD),
+    expectedCurrentVersion,
+    definition,
+  );
+  const saved =
+    token === null ? null : verifyPayload(session, recognitionPurpose, token, recognitionProof);
+  if (token !== null && saved?.request !== request) return 'REFUSED';
+
   const rules = await fetchRewardRules(session);
   if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return 'UNAVAILABLE';
+  const history = await readFromGateway(session, recognitionPath, recognitionHistory);
+  if (history.kind !== 'OK') return 'UNAVAILABLE';
+  const current = history.data.items[0];
+  const revision = recognitionTag('current', submissionId, current ?? null);
+  if ((current?.version ?? 0) !== expectedCurrentVersion || (saved && saved.current !== revision))
+    return 'STALE';
+  const now = Date.now();
+  if (now >= terms.deadline) return 'EXPIRED';
+  if (!saved) {
+    const ttl =
+      Math.ceil(terms.deadline / millisecondsPerSecond) - Math.floor(now / millisecondsPerSecond);
+    return {
+      kind: 'READY',
+      token: signPayload(session, recognitionPurpose, { request, current: revision }, ttl, now),
+      ...recognitionComparison(definition, current),
+    };
+  }
+
+  // The service still checks the version atomically and owns idempotent replay.
   const result = await writeThroughGateway(session, {
     path: recognitionPath,
     body: { expectedCurrentVersion, ...definition },
