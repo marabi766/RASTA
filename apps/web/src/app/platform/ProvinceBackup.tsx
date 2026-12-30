@@ -88,6 +88,12 @@ type ReviewProps = {
   compare: (field: ComparisonField, input: File | string | null) => Promise<void>;
   retry: (() => void) | null;
 };
+const reviewSuffix = {
+  active: '',
+  destination: ' در تمرین مقصد',
+  standalone: ' در تمرین مستقل',
+};
+type ReviewScope = keyof typeof reviewSuffix;
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
 
@@ -804,11 +810,6 @@ function DestinationDrill({
             onChange={selectReport}
           />
         </label>
-        {review.retry && (
-          <Button type="button" tone="secondary" onClick={review.retry}>
-            <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن گزارش تمرین مقصد
-          </Button>
-        )}
         {evidence && (
           <Button
             type="button"
@@ -822,9 +823,13 @@ function DestinationDrill({
           </Button>
         )}
       </div>
-      <p role="status" aria-atomic="true">
-        {status()}
-      </p>
+      <ReportReview
+        {...review}
+        scope="destination"
+        retryLabel="تلاش دوباره برای خواندن گزارش تمرین مقصد"
+      >
+        <p>{status()}</p>
+      </ReportReview>
     </div>
   );
 }
@@ -1333,8 +1338,12 @@ function BackupView({ services, source }: Props): ReactElement {
                 <RotateCcw size={16} aria-hidden /> بررسی دوبارهٔ گزارش تمرین
               </Button>
             )}
-            <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش تمرین">
-              {evidence && !('comparePreviousPin' in evidence) && (
+            <ReportReview
+              {...review}
+              scope="active"
+              retryLabel="تلاش دوباره برای خواندن گزارش تمرین"
+            >
+              {evidence && (
                 <p>
                   {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
                     ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
@@ -1613,8 +1622,12 @@ function StandaloneReview({
             </Button>
           )}
         </div>
-        <ReportReview {...review} retryLabel="تلاش دوباره برای خواندن گزارش مستقل بازگشت">
-          {evidence && !('comparePreviousPin' in evidence) && standaloneMessages[evidence.kind]}
+        <ReportReview
+          {...review}
+          scope="standalone"
+          retryLabel="تلاش دوباره برای خواندن گزارش مستقل بازگشت"
+        >
+          {evidence && <p>{standaloneMessages[evidence.kind]}</p>}
         </ReportReview>
         {evidence && 'requiredRestores' in evidence && (
           <ProvinceDrillComparison
@@ -1629,22 +1642,26 @@ function StandaloneReview({
   );
 }
 
-function comparisonFields(build: MatchedDrill | StandaloneRollback): ComparisonField[] {
+function comparisonFields(
+  build: MatchedDrill | StandaloneRollback,
+  scope: ReviewScope,
+): ComparisonField[] {
   const candidateLabel = candidateBuildLabel(build.kind);
   const fields: ComparisonField[] = [
     buildPinField(build, 'comparePreviousPin', 'ساخت قبلی'),
     buildPinField(build, 'compareCandidatePin', candidateLabel),
   ];
   if ('compareCandidateProfileDigest' in build) {
+    const profile = scope === 'destination' ? 'نمایهٔ پیشنهادی' : 'نمایهٔ مقصد';
     fields.push({
       key: 'compareCandidateProfileDigest',
       check: build.compareCandidateProfileDigest,
-      label: 'اثر انگشت مورد انتظار نمایهٔ مقصد',
+      label: `اثر انگشت مورد انتظار ${profile}`,
       hint: 'فایل تطبیق مقصدِ طرح تأییدشده فقط در همین مرورگر بررسی می‌شود (JSON تا ۴ کیلوبایت) و جایگزین مقدار دستی می‌شود. برای ورود دستی، مقدار ۶۴ نویسه‌ای targetDigest را از همان فایل، مستقل از گزارش تمرین، وارد کنید.',
-      subject: 'اثر انگشت نمایهٔ مقصد',
+      subject: `اثر انگشت ${profile}`,
       fileSubject: 'فایل تطبیق مقصد',
-      match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت نمایهٔ مقصد هم‌خوان است.`,
-      mismatch: `اثر انگشت نمایهٔ مقصد با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
+      match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت ${profile} هم‌خوان است.`,
+      mismatch: `اثر انگشت ${profile} با اثر انگشت نمایهٔ ${candidateLabel} در گزارش هم‌خوان نیست. طرح تغییر و گزارش تمرین را بررسی کنید.`,
     });
   }
   return fields;
@@ -1734,13 +1751,13 @@ function ReportReview({
   build,
   compare,
   retry,
+  scope,
   retryLabel,
   children,
-}: ReviewProps & { retryLabel: string; children: ReactNode }): ReactElement {
+}: ReviewProps & { scope: ReviewScope; retryLabel: string; children: ReactNode }): ReactElement {
   const buildHint = useId();
-  const standalone = build && !('compareCandidateProfileDigest' in build);
   const checks = build
-    ? comparisonFields(build).map((field) => {
+    ? comparisonFields(build, scope).map((field) => {
         const comparison = build.comparisons[field.key] ?? null;
         return { ...field, comparison, error: comparisonError(field, comparison) };
       })
@@ -1765,14 +1782,14 @@ function ReportReview({
             از گزارش تمرین، انتخاب کنید. فایل چکیده باید یک سطر با ۶۴ نویسه از{' '}
             <bdi dir="ltr">0–9</bdi> و <bdi dir="ltr">a–f</bdi> و پایان سطر <bdi dir="ltr">LF</bdi>{' '}
             داشته باشد. فایل فقط در همین مرورگر بررسی می‌شود و جایگزین مقدار دستی همان ساخت می‌شود.
-            {!standalone &&
+            {scope === 'active' &&
               ' ورود دستی فقط برای مقایسه است. برای دریافت یا تطبیق چک‌لیست، هر دو فایل چکیده را انتخاب کنید.'}
           </p>
           {checks.map((check) => (
             <ComparisonInput
               key={check.key}
               field={check}
-              suffix={standalone ? ' در تمرین مستقل' : ''}
+              suffix={reviewSuffix[scope]}
               buildHint={buildHint}
               error={check.error}
               compare={compare}
@@ -1781,7 +1798,7 @@ function ReportReview({
         </div>
       )}
       <div role="status" aria-atomic="true" className="space-y-1 break-words">
-        {children}
+        {(!build || !comparisonBlocked(build)) && children}
         {reversed && (
           <p className="font-semibold">
             به نظر می‌رسد چکیده‌های دو ساخت جابه‌جا شده‌اند. برای هر ساخت، فایل چکیدهٔ همان ساخت را
@@ -1790,9 +1807,6 @@ function ReportReview({
         )}
         {checks.map(({ key, fileSubject, comparison }) =>
           comparison === 'reading' ? <p key={key}>در حال بررسی {fileSubject}…</p> : null,
-        )}
-        {build && !checks.some(({ error, comparison }) => error || comparison === 'reading') && (
-          <p>{standalone ? standaloneMessages[build.kind] : messages[build.kind]}</p>
         )}
         {checks.map(({ key, subject, comparison }) =>
           comparison === null ? <p key={key}>{subject} هنوز بررسی نشده است.</p> : null,
