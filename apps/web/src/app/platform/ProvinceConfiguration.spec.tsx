@@ -15,6 +15,9 @@ import { actingAccessToken } from '@/test/session-token';
 
 import PlatformPage from './page';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
+import { ReviewedPlanDownload } from './ReviewedPlanDownload';
+
+jest.mock('./ReviewedPlanDownload');
 
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
@@ -88,17 +91,22 @@ describe('planner scope within the same province and modules', () => {
     fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   }
 
+  function proposal(): string {
+    expect(screen.getByRole('button', download)).not.toHaveAttribute('href');
+    return jest.mocked(ReviewedPlanDownload).mock.lastCall?.[0].contents ?? '';
+  }
+
   function draftWithoutRfq(): string {
     openPlanner();
     fireEvent.click(screen.getByRole('checkbox', rfq));
-    return screen.getByRole('link', download).getAttribute('href') ?? '';
+    return proposal();
   }
 
   function expectFreshPlanner(): void {
-    expect(screen.queryByRole('link', download)).toBeNull();
+    expect(screen.queryByRole('button', download)).toBeNull();
     openPlanner();
     expect(screen.getByRole('checkbox', rfq)).toBeChecked();
-    expect(screen.queryByRole('link', download)).toBeNull();
+    expect(screen.queryByRole('button', download)).toBeNull();
   }
 
   function administrator(subject: string, id: string, tokenId = 'initial'): void {
@@ -145,7 +153,7 @@ describe('planner scope within the same province and modules', () => {
       jest.mocked(prospectivePortalNavigation).mockReturnValue([orders, buyer]);
       administrator('subject-a', 'user-a');
       const { container, rerender } = render(await PlatformPage());
-      const href = draftWithoutRfq();
+      const original = draftWithoutRfq();
       const modules = ['inventory', 'parts', 'procurement'];
       const targetDigest = createHash('sha256')
         .update(JSON.stringify([provinceId, modules]))
@@ -172,7 +180,7 @@ describe('planner scope within the same province and modules', () => {
       administrator('subject-a', 'user-a', 'refreshed');
       rerender(await PlatformPage());
       expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
-      expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+      expect(proposal()).toBe(original);
       expect(screen.getByRole('region', review)).toBeInTheDocument();
       expect(container.innerHTML).not.toMatch(/subject-a|user-a|same-login|private\.json/);
 
@@ -183,7 +191,7 @@ describe('planner scope within the same province and modules', () => {
       expect(screen.queryByLabelText('انتخاب نمایهٔ مقصد طرح')).toBeNull();
       expect(screen.queryByRole('button', { name: 'کنار گذاشتن فایل' })).toBeNull();
       fireEvent.click(screen.getByRole('checkbox', rfq));
-      expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+      expect(proposal()).toBe(original);
     },
   );
 
@@ -240,11 +248,11 @@ describe('planner scope within the same province and modules', () => {
     const insurance = { name: 'بیمه' };
     openPlanner();
     fireEvent.click(screen.getByRole('checkbox', insurance));
-    const href = screen.getByRole('link', download).getAttribute('href') ?? '';
+    const original = proposal();
     const source = createHash('sha256')
       .update(JSON.stringify([provinceId, [...profile.modules].sort()]))
       .digest('hex');
-    expect(JSON.parse(decodeURIComponent(href.split(',')[1] ?? ''))).toEqual({
+    expect(JSON.parse(original)).toEqual({
       format: 'province-change-v1',
       source,
       modules: ['insurance', 'inventory', 'parts', 'procurement', 'rfq'],
@@ -254,11 +262,11 @@ describe('planner scope within the same province and modules', () => {
     rerender(<ProvinceConfiguration navigation={[buyer]} />);
     expectFreshPlanner();
     fireEvent.click(screen.getByRole('checkbox', insurance));
-    expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+    expect(proposal()).toBe(original);
     fireEvent.click(screen.getByRole('checkbox', insurance));
     fireEvent.click(screen.getByRole('checkbox', rfq));
-    const standalone = screen.getByRole('link', download).getAttribute('href') ?? '';
-    expect(JSON.parse(decodeURIComponent(standalone.split(',')[1] ?? ''))).toEqual({
+    const standalone = proposal();
+    expect(JSON.parse(standalone)).toEqual({
       format: 'province-change-v1',
       source,
       modules: ['inventory', 'parts', 'procurement'],
@@ -268,7 +276,7 @@ describe('planner scope within the same province and modules', () => {
   it('retains the draft for equivalent modules and permitted navigation', () => {
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
     const { rerender } = render(<ProvinceConfiguration navigation={[orders, buyer]} />);
-    const href = draftWithoutRfq();
+    const original = draftWithoutRfq();
 
     jest
       .mocked(provinceProfile)
@@ -281,6 +289,6 @@ describe('planner scope within the same province and modules', () => {
       />,
     );
     expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
-    expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+    expect(proposal()).toBe(original);
   });
 });

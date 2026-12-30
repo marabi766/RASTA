@@ -11,6 +11,7 @@ import type * as ProposalActions from '@/server/rfq-policy-proposal-actions';
 
 import type * as InsuranceActionsModule from '@/app/assets/[id]/insurance-actions';
 import type * as RecordActionsModule from '@/app/assets/[id]/record-actions';
+import type * as PlatformActions from '@/app/platform/actions';
 import type * as CancelActionsModule from '@/app/procurement/discovery/[id]/cancel-actions';
 import type * as EvaluationActionsModule from '@/app/procurement/discovery/[id]/evaluation-actions';
 import type * as QuotationActionsModule from '@/app/procurement/discovery/[id]/quotation-actions';
@@ -34,6 +35,7 @@ type RuleActions = typeof RuleActionsModule;
 type ReconciliationActions = typeof ReconciliationActionsModule;
 
 export const INSURANCE_ACTIONS = 'apps/web/src/app/assets/[id]/insurance-actions.ts';
+export const PROVINCE_PLAN = actionKey('apps/web/src/app/platform/actions.ts', 'checkProvincePlan');
 export const REQUEUE_STATUS = actionKey(
   'apps/web/src/app/wallet/reconciliation/actions.ts',
   'refreshRequeueStatus',
@@ -172,6 +174,12 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
 // Several reads return the same private fallback for invalid input and a missing
 // session. Pass their actual request shape, including the held cancellation choice.
 const READ_ARGS = new Map<string, (form: FormData) => unknown[]>([
+  [
+    PROVINCE_PLAN,
+    (): Parameters<typeof PlatformActions.checkProvincePlan> => [
+      { reviewKey: 'a'.repeat(64), csrfToken: 'test-csrf' },
+    ],
+  ],
   [REQUEUE_STATUS, (form): Parameters<ReconciliationActions['refreshRequeueStatus']> => [form]],
   [
     actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),

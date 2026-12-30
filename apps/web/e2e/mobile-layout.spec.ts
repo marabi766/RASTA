@@ -177,12 +177,12 @@ async function openProvincePlanner(page: Page): Promise<{
     returns: page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات', exact: true }),
     insurance: page.getByRole('checkbox', { name: 'بیمه', exact: true }),
     comparison: page.getByRole('region', { name: 'مقایسه با وضعیت فعلی' }),
-    link: page.getByRole('link', { name: 'دریافت فایل طرح' }),
+    link: page.getByRole('button', { name: 'دریافت فایل طرح', exact: true }),
   };
 }
 
-// A fixture pin must match the configured province. A plan is a download,
-// never a server action or a modification to the currently enabled modules.
+// A fixture pin must match the configured province. The server verifies the
+// review scope on download. The draft itself stays in the browser.
 if (fullProfile) {
   for (const width of [360, 1280]) {
     test.describe('province module planner ' + width, () => {
@@ -261,7 +261,7 @@ if (fullProfile) {
           await expect(reset).toBeDisabled();
         };
 
-        // Start with an exportable draft so the warning must suppress an existing link.
+        // Start with an exportable draft so the warning must suppress an existing download.
         await insurance.uncheck();
         await expect(link).toBeVisible();
         await inventory.click();
@@ -476,14 +476,28 @@ for (const width of [390, 1280]) {
         const preview = review.getByRole('button', { name: 'پیش‌نمایش طرح فایل' });
         await expect(review).toBeVisible();
 
-        // After hydration even a GET could disclose the file. Block and count all traffic
-        // across the context, including requests made by a new tab or a download.
+        // Only a download may check the opaque review key. Block unexpected traffic
+        // across the context and never put request bodies or tokens in test output.
+        const plan = changeWithoutInventory();
         const requests: string[] = [];
+        let checking = false;
         await context.route('**/*', (route) => {
-          requests.push(route.request().method());
+          const request = route.request();
+          if (
+            checking &&
+            request.method() === 'POST' &&
+            request.url() === page.url() &&
+            request.headers()['next-action'] &&
+            /^\[\{"reviewKey":"[0-9a-f]{64}","csrfToken":"[^"]+"\}\]$/.test(
+              request.postData() ?? '',
+            )
+          ) {
+            checking = false;
+            return route.continue();
+          }
+          requests.push(request.method());
           return route.abort();
         });
-        const plan = changeWithoutInventory();
         const choose = (value: unknown): Promise<void> =>
           picker.setInputFiles({
             name: 'rasta-province-change.json',
@@ -552,7 +566,9 @@ for (const width of [390, 1280]) {
         await expect(returns).not.toBeChecked();
         await expectRtlLayout(page, width);
         const expectDownload = async (expected: typeof plan): Promise<void> => {
+          checking = true;
           const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+          expect(checking).toBe(false);
           expect(download.suggestedFilename()).toBe('rasta-province-change.json');
           expect(await readFile(await download.path(), 'utf8')).toBe(JSON.stringify(expected));
         };
@@ -564,14 +580,14 @@ for (const width of [390, 1280]) {
           ...plan,
           modules: allModules.filter((key) => key !== 'insurance').sort(),
         };
-        const draftHref = await link.evaluate((anchor: HTMLAnchorElement) => anchor.href);
         const replacement = review.getByRole('region', { name: 'مقایسه با پیش‌نویس' });
         const confirm = replacement.getByRole('button', { name: 'جایگزینی پیش‌نویس' });
         const expectDraft = async (): Promise<void> => {
           await expect(inventory).not.toBeChecked();
           await expect(returns).not.toBeChecked();
           await expect(insurance).toBeChecked();
-          await expect(link).toHaveAttribute('href', draftHref);
+          await expect(link).toBeEnabled();
+          await expect(link).not.toHaveAttribute('href', /.*/);
           await expect(picker).toHaveValue('');
           await expectRtlLayout(page, width);
         };
