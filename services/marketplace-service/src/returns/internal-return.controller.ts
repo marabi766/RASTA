@@ -3,6 +3,7 @@ import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService } from '@rasta/nest-common';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import type { ReturnDispatchSourceView } from './dto';
+import { ReturnMirrorConsumer } from './return-mirror.consumer';
 
 /** The route templates, for the documentation: a closed set, never an id. */
 export const RETURN_DISPATCH_READ_ENDPOINT = 'GET /v1/internal/returns/{id}';
@@ -23,7 +24,10 @@ const CALLER_RULE =
 @ApiTags('returns-internal')
 @Controller({ path: 'internal/returns', version: '1' })
 export class InternalReturnController {
-  constructor(private readonly source: ReturnDispatchSourceService) {}
+  constructor(
+    private readonly source: ReturnDispatchSourceService,
+    private readonly mirror: ReturnMirrorConsumer,
+  ) {}
 
   @Get(':id')
   @AllowService(DISPATCH_SOURCE_CALLER)
@@ -58,5 +62,20 @@ export class InternalReturnController {
   })
   reserve(@Param('id') id: string): Promise<ReturnDispatchSourceView> {
     return this.source.reserve(id);
+  }
+
+  @Post(':id/receipt-reconciliation')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @AllowService(DISPATCH_SOURCE_CALLER)
+  @ApiOperation({
+    summary: 'Recover a missing physical receipt from inventory history (internal)',
+    description:
+      `${CALLER_RULE} Requires the return mirror to be enabled. Accepts no receipt data. ` +
+      'Replays the original inventory event for an IN_TRANSIT shipment under the request lock. ' +
+      'Already received requests are unchanged. Missing or conflicting evidence cannot advance ' +
+      'the request. Does not approve or issue a refund.',
+  })
+  reconcileReceipt(@Param('id') id: string): Promise<void> {
+    return this.mirror.reconcileReceipt(id);
   }
 }

@@ -19,6 +19,7 @@ import {
   type ReturnRequestShipmentView,
   type WithdrawDispatchDto,
 } from './dto';
+import { readReceiptEvidence, type ReceiptEvidenceView } from './receipt-evidence';
 import { RETURN_SHIPMENT_VERSION_OF } from './return-shipment.state-machine';
 import { ReturnShipmentRepository } from './return-shipment.repository';
 
@@ -74,6 +75,12 @@ export class ReturnDispatchFenceService {
     private readonly publisher: EventPublisher,
     @Inject(ENV) private readonly env: InventoryEnv,
   ) {}
+
+  async receiptEvidence(returnRequestId: string): Promise<ReceiptEvidenceView> {
+    const organizationId = this.owner();
+    const id = requestId(returnRequestId);
+    return this.shipments.inSnapshot((tx) => readReceiptEvidence(tx, organizationId, id));
+  }
 
   /** Reconstruct only public event facts from durable rows, even after outbox retention. */
   async mirrorFacts(returnRequestId: string): Promise<MirrorFactsView> {

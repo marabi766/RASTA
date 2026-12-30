@@ -17,7 +17,10 @@ import { returnBinding, receiptProof } from '../../test/fixtures/return-write';
 import { IdempotencyStore } from '../shared/idempotency';
 import { ReturnReceiptInterceptor } from '../shared/return-receipt';
 import { ENV } from '../tokens';
+import { ReturnDispatchSourceService } from './dispatch-source';
+import { InternalReturnController } from './internal-return.controller';
 import { RETURN_GOODS_OWNER } from './return-goods';
+import { ReturnMirrorConsumer } from './return-mirror.consumer';
 import { OrderReturnsController, ReturnController } from './return.controller';
 import { ReturnRepository } from './return.repository';
 import { commandKeyHash, ReturnService } from './return.service';
@@ -147,13 +150,27 @@ describe('direct return HTTP access', () => {
     $transaction: (fn: (tx: typeof keyTx) => Promise<unknown>) => fn(keyTx),
   };
   const enqueue = jest.fn();
-  const goods = { shipmentOf: jest.fn(), withdraw: jest.fn() };
+  const goods = {
+    shipmentOf: jest.fn(),
+    withdraw: jest.fn(),
+    mirrorFacts: jest.fn(),
+    receiptEvidence: jest.fn().mockResolvedValue(null),
+  };
+  const mirror = new ReturnMirrorConsumer(
+    jest.fn(),
+    { transaction } as unknown as PrismaService,
+    repo as unknown as ReturnRepository,
+    { enqueue } as unknown as EventPublisher,
+    { partialDispatchAllowed: false },
+    { info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+    goods,
+  );
   let app: INestApplication;
   let store: IdempotencyStore;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [ReturnController, OrderReturnsController],
+      controllers: [ReturnController, OrderReturnsController, InternalReturnController],
       providers: [
         ReturnService,
         IdempotencyStore,
@@ -162,10 +179,23 @@ describe('direct return HTTP access', () => {
         { provide: ReturnRepository, useValue: repo },
         { provide: EventPublisher, useValue: { enqueue } },
         { provide: RETURN_GOODS_OWNER, useValue: goods },
+        { provide: ReturnMirrorConsumer, useValue: mirror },
+        { provide: ReturnDispatchSourceService, useValue: { read: jest.fn(), reserve: jest.fn() } },
         {
           provide: AUTH_OPTIONS,
           useValue: {
             serviceName: 'marketplace-service',
+            internalTokens: {
+              verify: async (token: string) => ({
+                callerService: token === 'other' ? 'other-service' : 'inventory-service',
+                organizationId:
+                  token === 'unscoped'
+                    ? undefined
+                    : token === 'buyer'
+                      ? row.organizationId
+                      : row.supplierOrganizationId,
+              }),
+            },
             tokenVerifier: {
               verifyUserToken: async (token: string) => {
                 const role = token === 'global-only' ? 'SYSTEM_ADMIN' : token;
@@ -295,6 +325,73 @@ describe('direct return HTTP access', () => {
       .expect(403);
     expect(response.body).toMatchObject({ code: 'TENANT_MISMATCH' });
     expectNoEffects();
+  });
+
+  describe('internal receipt reconciliation', () => {
+    const route = '/v1/internal/returns/' + id + '/receipt-reconciliation';
+
+    it('refuses anonymous, user, unrelated and unscoped service calls before a lookup', async () => {
+      const client = request(app.getHttpServer());
+      await client.post(route).expect(401);
+      await client
+        .post(route)
+        .set('Authorization', 'Bearer ' + supplier)
+        .expect(403);
+      for (const token of ['other', 'unscoped'])
+        await client.post(route).set('X-Internal-Token', token).expect(403);
+      await client
+        .post(route)
+        .set('X-Internal-Token', 'supplier')
+        .set('X-Organization-Id', row.organizationId)
+        .expect(403);
+      expectNoEffects();
+    });
+
+    it('hides another supplier’s request and ignores receipt claims in the POST body', async () => {
+      const client = request(app.getHttpServer());
+      await client.post(route).set('X-Internal-Token', 'buyer').expect(404);
+      expect(goods.receiptEvidence).not.toHaveBeenCalled();
+      repo.findWithLines.mockResolvedValueOnce(current);
+      const result = await client
+        .post(route)
+        .set('X-Internal-Token', 'supplier')
+        .send({ receivedAt: '2026-01-03T00:00:00Z', privateNote: 'SENTINEL' })
+        .expect(422);
+      expect(result.text).not.toContain('SENTINEL');
+      expect(goods.receiptEvidence).toHaveBeenCalledWith(row.supplierOrganizationId, id);
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('acknowledges an already mirrored receipt with no second effect or data', async () => {
+      repo.findWithLines.mockResolvedValueOnce({
+        ...current,
+        status: 'RECEIVED',
+        version: 4,
+        receivedAt: new Date('2026-01-04T00:00:00Z'),
+      });
+      await request(app.getHttpServer())
+        .post(route)
+        .set('X-Internal-Token', 'supplier')
+        .expect(204, '');
+      expect(goods.receiptEvidence).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('keeps in-transit reads side-effect free even on repeat visits', async () => {
+      const client = request(app.getHttpServer());
+      for (const actor of [buyer, supplier]) {
+        repo.findWithLines.mockResolvedValueOnce(current);
+        await client
+          .get(item)
+          .set('Authorization', 'Bearer ' + actor)
+          .expect(200);
+      }
+      expect(goods.receiptEvidence).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
   });
 
   function commandProof(

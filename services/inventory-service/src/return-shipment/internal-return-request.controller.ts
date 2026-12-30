@@ -9,6 +9,7 @@ import {
   DISPATCH_FENCE_CALLER,
   ReturnDispatchFenceService,
 } from './dispatch-fence';
+import type { ReceiptEvidenceView } from './receipt-evidence';
 import {
   withdrawDispatchSchema,
   type DispatchWithdrawalView,
@@ -33,6 +34,20 @@ export class InternalReturnRequestController {
     private readonly fence: ReturnDispatchFenceService,
     @Inject(ENV) private readonly env: Pick<InventoryEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
+
+  @Get(':id/receipt-evidence')
+  @AllowService(DISPATCH_FENCE_CALLER)
+  @ApiOperation({
+    summary: 'Verify the original receipt of a return shipment (internal)',
+    description:
+      CALLER_RULE +
+      ' Returns receipt.dispatchedAt and the verified RETURN_SHIPMENT_RECEIVED event, or receipt null ' +
+      'when no receipt or retained delivery exists. Read only. No goods, stock or financial writes.',
+  })
+  async receiptEvidence(@Param('id') id: string): Promise<ReceiptEvidenceView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    return this.fence.receiptEvidence(id);
+  }
 
   @Get(':id/return-mirror')
   @AllowService(DISPATCH_FENCE_CALLER)

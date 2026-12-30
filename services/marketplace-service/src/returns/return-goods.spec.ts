@@ -1,4 +1,4 @@
-import { RastaError } from '@rasta/nest-common';
+import type { RastaError } from '@rasta/nest-common';
 import { ReturnGoodsClient } from './return-goods';
 
 /**
@@ -194,6 +194,84 @@ describe('return mirror evidence', () => {
     receivedBy: 'USR-W',
     lines: [{ orderLineId: 'OLN_1', productId: 'PRD_1', expectedQuantity: 2, receivedQuantity: 1 }],
   };
+  const event = {
+    eventId: id,
+    eventName: 'RETURN_SHIPMENT_RECEIVED',
+    eventVersion: 1,
+    occurredAt: receipt.receivedAt,
+    producer: 'inventory-service',
+    producerVersion: '1.0.0',
+    aggregateType: 'ReturnShipment',
+    aggregateId: base.returnShipmentId,
+    tenantId: base.organizationId,
+    correlationId: 'COR-RECEIPT',
+    actor: { type: 'USER', id: receipt.receivedBy },
+    streamKey: base.returnShipmentId,
+    streamSeq: receipt.returnShipmentVersion,
+    payload: receipt,
+  };
+  const evidence = { dispatchedAt: '2026-10-16T10:00:00.000Z', event };
+  it('authenticates the original receipt lookup for the supplier and request', async () => {
+    const { client, issue, sent } = clientAnswering(200, { receipt: evidence });
+    await expect(
+      client.receiptEvidence(base.organizationId, base.returnRequestId),
+    ).resolves.toEqual(evidence);
+    expect(issue).toHaveBeenCalledWith(
+      'marketplace-service',
+      'inventory-service',
+      'SERVICE',
+      base.organizationId,
+    );
+    expect(sent).toEqual([
+      expect.objectContaining({
+        method: 'GET',
+        url: `http://inventory.test/v1/internal/return-requests/${base.returnRequestId}/receipt-evidence`,
+        headers: expect.objectContaining({ 'x-internal-token': 'signed-token' }),
+        body: undefined,
+      }),
+    ]);
+  });
+  it('keeps absence separate from an invalid or unavailable answer', async () => {
+    const { client } = clientAnswering(200, { receipt: null });
+    await expect(
+      client.receiptEvidence(base.organizationId, base.returnRequestId),
+    ).resolves.toBeNull();
+  });
+  it.each([
+    { eventId: '' },
+    { tenantId: 'ORG-OTHER' },
+    { producer: 'different-service' },
+    { aggregateId: 'RSP_01JABCDEFGHJKMNPQRSTVWXYZ0' },
+    { streamKey: undefined },
+    { streamSeq: 3 },
+    { causationId: 'a-different-command' },
+    { occurredAt: evidence.dispatchedAt },
+    { actor: { type: 'USER', id: 'USR-OTHER' } },
+    { payload: { ...receipt, returnRequestId: 'RET_01JABCDEFGHJKMNPQRSTVWXYZ0' } },
+    { payload: { ...receipt, organizationId: 'ORG-OTHER' } },
+    { payload: { ...receipt, lines: [...receipt.lines, ...receipt.lines] } },
+    { payload: { ...receipt, note: 'private' } },
+  ])('refuses an inconsistent original delivery %#', async (changes) => {
+    const { client } = clientAnswering(200, {
+      receipt: { ...evidence, event: { ...event, ...changes } },
+    });
+    await expect(
+      codeOf(client.receiptEvidence(base.organizationId, base.returnRequestId)),
+    ).resolves.toBe('UPSTREAM_UNAVAILABLE');
+  });
+  it.each([
+    [200, { receipt }],
+    [200, { receipt: { ...evidence, dispatchedAt: '2026-10-17T10:00:00.000Z' } }],
+    [503, { receipt: evidence }],
+  ] as const)(
+    'does not recover from a partial response or service error %#',
+    async (status, body) => {
+      const { client } = clientAnswering(status, body);
+      await expect(
+        codeOf(client.receiptEvidence(base.organizationId, base.returnRequestId)),
+      ).resolves.toBe('UPSTREAM_UNAVAILABLE');
+    },
+  );
   const resolution = {
     ...base,
     returnShipmentVersion: 4,
