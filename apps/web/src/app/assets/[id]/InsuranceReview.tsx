@@ -258,10 +258,14 @@ type RefreshRequest =
       savedChoice?: SavedChoice;
       requestedAlternative?: AlternativeRequest;
     };
-type RefreshedComparison = RefreshRequest & { result: ComparisonState; afterRefusal?: true };
+type RefreshedComparison = RefreshRequest & {
+  result: ComparisonState;
+  afterRefusal?: 'REVIEW' | 'CONFIRM';
+};
 type RefreshOffers = (
   request: RefreshRequest,
   replacement?: Extract<ComparisonState, { kind: 'COMPARISON' }>,
+  stage?: 'REVIEW' | 'CONFIRM',
 ) => Promise<void>;
 type SavedChoice = {
   references: string[];
@@ -863,7 +867,7 @@ function OfferSession({
     setRead({ ...loading, result: { kind: 'UNAVAILABLE' } });
     select(EMPTY_LIMITS);
   }
-  const refreshOffers: RefreshOffers = async (request, replacement) => {
+  const refreshOffers: RefreshOffers = async (request, replacement, stage = 'CONFIRM') => {
     const { renewalPolicyId, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading || (request.origin === 'RENEWAL' && !renewalWindow))
       return;
@@ -877,7 +881,7 @@ function OfferSession({
     select(undefined);
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    // The failed confirmation already read the replacement under the active session.
+    // The failed review or confirmation already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
     if (replacement && request.origin === 'REVIEW') {
       const { previous } = request;
@@ -893,7 +897,7 @@ function OfferSession({
             replacement.tokens[previous.sample];
       setRead(
         scoped
-          ? { ...request, result: replacement, afterRefusal: true }
+          ? { ...request, result: replacement, afterRefusal: stage }
           : { ...request, result: { kind: 'UNAVAILABLE' } },
       );
       return;
@@ -4639,7 +4643,7 @@ async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
   isActive: () => boolean,
-  refreshedQuote: Quote | undefined,
+  { refreshedQuote, newSale }: { refreshedQuote: Quote | undefined; newSale: Quote | undefined },
   refreshOffers: RefreshOffers,
   previous: OfferReviewState,
   form: FormData | RenewalReceiptChoice,
@@ -4689,6 +4693,19 @@ async function submitWithRecovery(
       }
       if (result.kind === 'REFUSED') return result;
       if (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE') {
+        const priorOffer = newSale?.offers[sample];
+        if (
+          result.kind === 'CHANGED' &&
+          result.replacement?.quote.offers[sample].status === 'UNAVAILABLE' &&
+          review.renewalPolicyId === null &&
+          newSale &&
+          priorOffer?.status === 'AVAILABLE' &&
+          isActive()
+        ) {
+          // Retain only the displayed terms of the withdrawn offer. No command was issued.
+          const terms = { sample, window: newSale.window, offer: priorOffer };
+          await refreshOffers({ origin: 'REVIEW', previous: terms }, result.replacement, 'REVIEW');
+        }
         if (previous.kind === 'REVIEWED' && previous.sample === sample)
           return { ...result, previousTerms: displayedTerms(previous) };
         if (restart && previous.previousTerms)
@@ -4836,7 +4853,17 @@ function OfferReview({
   const [state, action, pending] = useActionState<
     OfferReviewState,
     FormData | RenewalReceiptChoice
-  >(submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote, refreshOffers), initial);
+  >(
+    submitWithRecovery.bind(
+      null,
+      review,
+      slot,
+      isActive,
+      { refreshedQuote, newSale },
+      refreshOffers,
+    ),
+    initial,
+  );
   const groupId = useId();
   // Once superseded, even a reference that returns to its position needs a fresh status check.
   const [invalidated, setInvalidated] = useState(false);
@@ -5153,7 +5180,9 @@ function OfferReview({
           <Alert tone="info">
             {review.renewalPolicyId
               ? 'مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد. '
-              : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
+              : refreshed.afterRefusal === 'REVIEW'
+                ? 'پیشنهاد انتخابی هنگام بررسی دیگر در دسترس نبود. '
+                : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
             {choices.length
               ? 'برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره تأیید کنید.'
               : 'فعلاً پیشنهادی برای انتخاب نیست. می‌توانید پیشنهادها را دوباره دریافت کنید.'}

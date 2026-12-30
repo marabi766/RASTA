@@ -247,8 +247,19 @@ async function attemptReview(
     )
       return { kind: 'UNAVAILABLE' };
   }
+  // Issue replacement choices only for a clean baseline. Extra client-supplied
+  // terms or adapter hints must never qualify a withdrawal for this handoff.
+  const cleanSelection =
+    selections.length === 1 &&
+    Array.from(form.keys()).every((key) => key === CSRF_FIELD || key === BASELINE_FIELD);
   const result = selections.length
-    ? await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0])
+    ? await reviewInsuranceQuote(
+        session,
+        assetId,
+        renewalPolicyId,
+        selections[0],
+        cleanSelection ? 'COMPARE' : undefined,
+      )
     : await confirmInsuranceSimulation(
         session,
         assetId,

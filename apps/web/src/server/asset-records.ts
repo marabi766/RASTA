@@ -2095,6 +2095,7 @@ export async function reviewInsuranceQuote(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
+  onWithdrawal?: 'COMPARE',
 ): Promise<InsuranceReviewResult | undefined> {
   const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
   if (
@@ -2116,7 +2117,12 @@ export async function reviewInsuranceQuote(
   if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
   const { sample } = selection;
   const offer = result.data.offers[sample];
-  if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
+  if (offer.status !== 'AVAILABLE') {
+    // Reuse the scoped read. Only an interactive sale can hand off to a new selection.
+    if (onWithdrawal === 'COMPARE' && !renewal && result.data.saleBindings)
+      return changedSaleComparison(session, selection, result);
+    return { kind: 'UNAVAILABLE' };
+  }
   const adapterBinding = selectedAdapter(result.data, sample);
   // An unbound quote is still comparable, but cannot authorize a new sale.
   if (!renewal && !adapterBinding) return { kind: 'CHANGED' };
@@ -2470,10 +2476,10 @@ async function recoverInsuranceReceipt(
 
 function changedSaleComparison(
   session: WebSession,
-  selection: z.infer<typeof simulationSelection>,
+  selection: z.infer<typeof reviewSelection>,
   quotes: ReadResult<InsuranceQuoteResponse> | undefined,
 ): ReviewFailure {
-  // A repeated snapshot or a failed read must not revive a refused confirmation.
+  // A repeated snapshot or a failed read must not revive a refused selection.
   if (quotes?.kind !== 'OK' || matchesReview(session, selection, quotes.data))
     return { kind: 'UNAVAILABLE' };
   const replacement = comparisonForReview(

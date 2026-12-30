@@ -4479,10 +4479,15 @@ describe('reading', () => {
           },
         );
 
-        it.each([comparison, { ...comparison, coverageOverlap: true }])(
-          'requires fresh review before POST on withdrawal and scopes the alternative %#',
-          async (quote) => {
-            const form = await confirmationForm();
+        it.each([
+          ['confirmation', comparison],
+          ['confirmation', { ...comparison, coverageOverlap: true }],
+          ['review', comparison],
+          ['review', { ...comparison, coverageOverlap: true }],
+        ] as const)(
+          'requires fresh review before POST on withdrawal at %s and scopes the alternative %#',
+          async (stage, quote) => {
+            const form = stage === 'review' ? await selection() : await confirmationForm();
             const gateway = answering({ ...quote, saleBindings });
             await withFetch(gateway.impl, async () => {
               const changed = await submit(form);
