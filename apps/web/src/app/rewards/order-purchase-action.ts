@@ -9,7 +9,8 @@ import { fetchOrder } from '@/server/orders';
 import { pageHref } from '@/server/page-context';
 import {
   isCompletedBuyerOrder,
-  lookupPurchase,
+  isTemporaryPurchaseFailure,
+  lookupOrderPurchase,
   PURCHASE_HISTORY,
   readOrderPurchaseFields,
   rewardsEnabled,
@@ -19,12 +20,12 @@ import { isBoundSubmissionId } from '@/server/submission';
 import { keepUnconfirmed } from '@/server/unconfirmed-retry';
 
 const purchasePath = '/rewards#recent-grants';
-const temporaryOrderFailures = new Set([408, 429, 500, 502, 503, 504]);
 
 export type OrderPurchaseState =
   | { kind: 'READY' }
   | { kind: 'REFUSED'; reason: 'SESSION_UNAVAILABLE' }
   | { kind: 'ORDER_UNAVAILABLE' }
+  | { kind: 'REWARD_UNAVAILABLE' }
   | { kind: 'stale' }
   | UnconfirmedWriteState;
 
@@ -40,6 +41,7 @@ export async function submitOrderPurchaseLookup(
     if (
       previous?.kind !== 'READY' &&
       previous?.kind !== 'ORDER_UNAVAILABLE' &&
+      previous?.kind !== 'REWARD_UNAVAILABLE' &&
       !(previous?.kind === 'REFUSED' && previous.reason === 'SESSION_UNAVAILABLE')
     ) {
       return { kind: 'stale' };
@@ -55,9 +57,10 @@ export async function submitOrderPurchaseLookup(
     const history = PURCHASE_HISTORY;
     const submissionId = form.get(SUBMISSION_FIELD);
     if (
-      [CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'].some(
+      [CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'].some(
         (field) => form.getAll(field).length !== 1,
       ) ||
+      form.has('orderId') ||
       form.has('recheck') ||
       form.has('purchaseReturn') ||
       !verifyCsrf(session, form).ok ||
@@ -65,19 +68,14 @@ export async function submitOrderPurchaseLookup(
     ) {
       redirect(pageHref(session, purchasePath, { history, lookup: 'stale' }));
     }
-    const bound = readOrderPurchaseFields(
-      session,
-      submissionId,
-      form.get('orderId'),
-      form.get('orderProof'),
-    );
+    const bound = readOrderPurchaseFields(session, submissionId, form.get('orderProof'));
     if ('lookup' in bound) {
       redirect(pageHref(session, purchasePath, { history, lookup: bound.lookup }));
     }
 
     // Order visibility can also come from the seller or a platform role. Check the buyer anew.
     const order = await fetchOrder(session, bound.orderId);
-    if (order.kind === 'UNAVAILABLE' && temporaryOrderFailures.has(order.status)) {
+    if (order.kind === 'UNAVAILABLE' && isTemporaryPurchaseFailure(order.status)) {
       return { kind: 'ORDER_UNAVAILABLE' };
     }
     if (
@@ -88,7 +86,8 @@ export async function submitOrderPurchaseLookup(
     ) {
       redirect(pageHref(session, purchasePath, { history, lookup: 'unavailable' }));
     }
-    const result = await lookupPurchase(session, bound.orderId);
+    const result = await lookupOrderPurchase(session, bound.orderId);
+    if ('kind' in result) return result;
     redirect(pageHref(session, purchasePath, { history, ...result }));
   });
 }

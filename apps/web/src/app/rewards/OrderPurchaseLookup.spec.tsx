@@ -106,7 +106,6 @@ function renderedForm(): { html: string; form: FormData } {
   const element = OrderPurchaseLookup({ session: buyer, order });
   expect(element?.type).toBe(OrderPurchaseForm);
   expect(element?.props).toEqual({
-    orderId: order.id,
     orderProof: expect.any(String),
     csrfToken: buyer.csrfToken,
     submissionId: expect.any(String),
@@ -148,18 +147,16 @@ it('renders a fresh protected form without displaying the reference or claiming 
   expect(html).toMatch(/<button type="submit"[^>]*>جست‌وجوی امتیاز خرید<\/button>/);
   expect(html).toContain('تکمیل سفارش، ثبت امتیاز را تضمین نمی‌کند.');
   expect(html).not.toContain('href=');
-  expectNotDisclosed(html.replace(/<input\b[^>]*>/g, ''), [order.id, buyer.csrfToken]);
+  expectNotDisclosed(html.replace(/<input\b[^>]*>/g, ''), [buyer.csrfToken]);
   expectNotDisclosed(html, [
+    order.id,
     buyer.accessToken,
     buyer.refreshToken,
     owner.userId,
     owner.organizationId,
     order.supplierOrganizationId,
   ]);
-  expect([...form.keys()].sort()).toEqual(
-    [CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'].sort(),
-  );
-  expect(form.get('orderId')).toBe(order.id);
+  expect([...form.keys()].sort()).toEqual([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'].sort());
   expect(form.get(CSRF_FIELD)).toBe(buyer.csrfToken);
   expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), buyer)).toBe(true);
   const next = renderedForm().form;
@@ -179,17 +176,8 @@ function expectOrderRead(index: number, session: WebSession): void {
   expect(headers.has('idempotency-key')).toBe(false);
 }
 
-it('retries the same form with the refreshed session and opens a signed detail for its owner', async () => {
-  const { form } = renderedForm();
-  const previous = await unavailable(form);
-  const refreshed = member(['OPERATOR']);
-  jest.mocked(currentSession).mockResolvedValueOnce(refreshed);
-  gateway.mockResolvedValueOnce(Response.json(completedOrder));
-  gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
-  const url = await submit(form, previous);
-  expect(gateway).toHaveBeenCalledTimes(2);
-  expectOrderRead(0, refreshed);
-  const request = gateway.mock.calls[1];
+function expectPersonalRead(index: number, session: WebSession): void {
+  const request = gateway.mock.calls[index];
   expect(String(request?.[0])).toBe(
     'http://gateway.test:3000/v1/rewards/me/purchase/lookup?includeReservedPoints=true',
   );
@@ -198,9 +186,39 @@ it('retries the same form with the refreshed session and opens a signed detail f
     body: JSON.stringify({ orderId: order.id }),
   });
   const headers = new Headers(request?.[1].headers);
-  expect(headers.get('authorization')).toBe('Bearer ' + refreshed.accessToken);
+  expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
   expect(headers.get('x-organization-id')).toBe(owner.organizationId);
   expect(headers.has('idempotency-key')).toBe(false);
+}
+
+async function rewardUnavailable(form: FormData): Promise<OrderPurchaseState> {
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
+  gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }, { status: 503 }));
+  const state = await submitOrderPurchaseLookup(ready, form);
+  expect(state).toEqual({ kind: 'REWARD_UNAVAILABLE' });
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expectOrderRead(0, buyer);
+  expectPersonalRead(1, buyer);
+  return state;
+}
+
+const outages = [
+  ['session outage', unavailable],
+  ['rewards 503', rewardUnavailable],
+] as const;
+
+it.each(outages)('reauthorizes both reads after a %s', async (_, fail) => {
+  const { form } = renderedForm();
+  const previous = await fail(form);
+  const offset = gateway.mock.calls.length;
+  const refreshed = member(['OPERATOR']);
+  jest.mocked(currentSession).mockResolvedValueOnce(refreshed);
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
+  gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
+  const url = await submit(form, previous);
+  expect(gateway).toHaveBeenCalledTimes(offset + 2);
+  expectOrderRead(offset, refreshed);
+  expectPersonalRead(offset + 1, refreshed);
   expect(url.pathname + url.hash).toBe('/rewards#recent-grants');
   const detail = url.searchParams.get('detail');
   expect(Object.fromEntries(url.searchParams)).toEqual({
@@ -265,9 +283,10 @@ it('redirects a signed-out retry to login without sending the order reference', 
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('rejects a retry across organizations even with the same login and CSRF token', async () => {
+it.each(outages)('discards a %s retry on organization switch', async (_, fail) => {
   const { form } = renderedForm();
-  const previous = await unavailable(form);
+  const previous = await fail(form);
+  const reads = gateway.mock.calls.length;
   jest.mocked(currentSession).mockResolvedValueOnce(switched);
   const url = await submit(form, previous);
   expect(Object.fromEntries(url.searchParams)).toEqual({
@@ -275,8 +294,14 @@ it('rejects a retry across organizations even with the same login and CSRF token
     history: 'purchases',
     lookup: 'stale',
   });
-  expectNotDisclosed(url.href, [order.id, grantId, owner.organizationId, owner.userId]);
-  expect(gateway).not.toHaveBeenCalled();
+  expectNotDisclosed(url.href, [
+    order.id,
+    grantId,
+    owner.organizationId,
+    owner.userId,
+    String(form.get('orderProof')),
+  ]);
+  expect(gateway).toHaveBeenCalledTimes(reads);
 });
 
 it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'])(
@@ -289,7 +314,7 @@ it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'])(
   },
 );
 
-it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'])(
+it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'])(
   'rejects duplicate %s before the gateway',
   async (field) => {
     const { form } = renderedForm();
@@ -299,13 +324,16 @@ it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'])(
   },
 );
 
-it.each(['recheck', 'purchaseReturn'])('rejects an injected %s on retry', async (field) => {
-  const { form } = renderedForm();
-  const previous = await unavailable(form);
-  form.append(field, 'other');
-  expect((await submit(form, previous)).searchParams.get('lookup')).toBe('stale');
-  expect(gateway).not.toHaveBeenCalled();
-});
+it.each(['orderId', 'recheck', 'purchaseReturn'])(
+  'rejects an injected %s on retry',
+  async (field) => {
+    const { form } = renderedForm();
+    const previous = await unavailable(form);
+    form.append(field, 'other');
+    expect((await submit(form, previous)).searchParams.get('lookup')).toBe('stale');
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
 
 it('rejects a substituted well-formed order before either gateway read', async () => {
   const { form } = renderedForm();
@@ -324,13 +352,14 @@ it('rejects a proof from a different render even for the same order', async () =
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('expires the order proof even when the session is still valid', async () => {
+it('expires the order proof during a rewards outage even when the session is still valid', async () => {
   const { form } = renderedForm();
+  const previous = await rewardUnavailable(form);
   const afterExpiry = Date.now() + 60 * 60 * 1000 + 1;
   const now = jest.spyOn(Date, 'now').mockReturnValue(afterExpiry);
   try {
-    expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
-    expect(gateway).not.toHaveBeenCalled();
+    expect((await submit(form, previous)).searchParams.get('lookup')).toBe('stale');
+    expect(gateway).toHaveBeenCalledTimes(2);
   } finally {
     now.mockRestore();
   }
@@ -385,6 +414,46 @@ it.each([401, 403, 404])('does not disclose or retry a denied order read (%s)', 
   expectNotDisclosed(url.href, [order.id, grantId]);
 });
 
+it.each([
+  ['access revoked', 403, { grantId }],
+  ['changed buyer', 200, { ...completedOrder, buyerOrganizationId: switched.organizationId }],
+  ['changed supplier', 200, { ...completedOrder, supplierOrganizationId: 'ORG-C' }],
+  ['cancelled order', 200, { ...completedOrder, status: 'CANCELLED' }],
+] as const)('stops before the second reward read after a 503 (%s)', async (_, status, reply) => {
+  const { form } = renderedForm();
+  const previous = await rewardUnavailable(form);
+  gateway.mockResolvedValueOnce(Response.json(reply, { status }));
+  const url = await submit(form, previous);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  expectOrderRead(2, buyer);
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    ctx: pageContext(buyer),
+    history: 'purchases',
+    lookup: 'unavailable',
+  });
+  expectNotDisclosed(url.href, [
+    order.id,
+    grantId,
+    owner.userId,
+    owner.organizationId,
+    'ORG-B',
+    'ORG-C',
+  ]);
+});
+
+it('keeps only the retry state when rewards rate limits a fresh check', async () => {
+  const { form } = renderedForm();
+  const previous = await rewardUnavailable(form);
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
+  gateway.mockResolvedValueOnce(
+    Response.json({ code: 'RATE_LIMIT_EXCEEDED', message: grantId }, { status: 429 }),
+  );
+  expect(await submitOrderPurchaseLookup(previous, form)).toEqual({ kind: 'REWARD_UNAVAILABLE' });
+  expect(gateway).toHaveBeenCalledTimes(4);
+  expectOrderRead(2, buyer);
+  expectPersonalRead(3, buyer);
+});
+
 it('checks the order again after a temporary outage before opening personal evidence', async () => {
   const { form } = renderedForm();
   gateway.mockResolvedValueOnce(Response.json({ grantId }, { status: 503 }));
@@ -428,20 +497,33 @@ it('returns no detail for a completed order with no award', async () => {
 });
 
 it.each([
-  { ...owner, organizationId: 'ORG-B' },
-  { ...owner, userId: 'USR-B' },
-])('withholds a result belonging to another owner (%j)', async (foreign) => {
+  [401, { code: 'UNAUTHENTICATED', message: grantId }],
+  [403, { code: 'FORBIDDEN', message: grantId }],
+  [404, { code: 'NOT_FOUND', message: grantId }],
+  [200, { ...owner, organizationId: 'ORG-B', grantId }],
+  [200, { ...owner, userId: 'USR-B', grantId }],
+  [200, { ...owner, grantId: 'malformed' }],
+] as const)('drops denied or invalid rewards after a 503 (%i %j)', async (status, body) => {
   const { form } = renderedForm();
-  const previous = await unavailable(form);
+  const previous = await rewardUnavailable(form);
   gateway.mockResolvedValueOnce(Response.json(completedOrder));
-  gateway.mockResolvedValueOnce(Response.json({ ...foreign, grantId }));
+  gateway.mockResolvedValueOnce(Response.json(body, { status }));
   const url = await submit(form, previous);
-  expect(gateway).toHaveBeenCalledTimes(2);
-  expectOrderRead(0, buyer);
+  expect(gateway).toHaveBeenCalledTimes(4);
+  expectOrderRead(2, buyer);
+  expectPersonalRead(3, buyer);
   expect(Object.fromEntries(url.searchParams)).toEqual({
     ctx: pageContext(buyer),
     history: 'purchases',
     lookup: 'unavailable',
   });
-  expectNotDisclosed(url.href, [order.id, grantId, foreign.organizationId, foreign.userId]);
+  expectNotDisclosed(url.href, [
+    order.id,
+    grantId,
+    owner.organizationId,
+    owner.userId,
+    'ORG-B',
+    'USR-B',
+    String(form.get('orderProof')),
+  ]);
 });
