@@ -1025,6 +1025,93 @@ const raw = JSON.stringify(plan);
 const incomplete = JSON.stringify({ ...plan, modules: ['rfq'] });
 const limit = 4096;
 
+describe('installed companion requirements', () => {
+  const modules = ['parts', 'procurement', 'rfq', 'inventory'];
+  const source = createHash('sha256')
+    .update(JSON.stringify([provinceId, [...modules].sort()]))
+    .digest('hex');
+  const warning = 'پیش‌نیازهای سرویس‌های همراه کامل نیست.';
+  const impact = { name: 'اثر طرح بر عملیات استان' };
+  const databases = { name: 'بررسی پایگاه‌های داده پیش از فعال‌سازی' };
+  const changes = [
+    ['parts', 'سفارش مستقیم قطعات'],
+    ['rfq', 'استعلام محرمانهٔ قیمت'],
+    ['inventory', 'مدیریت موجودی انبار'],
+  ];
+
+  beforeEach(() => {
+    jest.mocked(provinceProfile).mockReturnValue(
+      loadProvinceProfile({
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+        RASTA_INSTALLED_OPERATIONS_FOR: provinceId,
+      }),
+    );
+    render(<ProvinceConfiguration />);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  });
+
+  function without(id: string): File {
+    return file(
+      JSON.stringify({
+        ...plan,
+        source,
+        modules: [...modules.filter((m) => m !== id), 'insurance'].sort(),
+      }),
+    );
+  }
+
+  function expectBlockedUntilRestored(label: string): void {
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    expect(
+      screen.getByText('برای بررسی و دریافت طرح، ' + label + ' را به انتخاب‌ها بازگردانید.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('group', impact)).toBeNull();
+    expect(screen.queryByRole('region', databases)).toBeNull();
+    expect(getPlan()).toBeNull();
+    toggle(label);
+    expect(screen.queryByText(warning)).toBeNull();
+    expect(screen.getByRole('group', impact)).toBeInTheDocument();
+    expect(screen.getByRole('region', databases)).toBeInTheDocument();
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      source,
+      modules: [...modules, 'insurance'].sort(),
+    });
+  }
+
+  it.each(changes)('withdraws review and export after deselecting %s', (_, label) => {
+    toggle('بیمه');
+    const compatible = download();
+    toggle(label);
+    expectBlockedUntilRestored(label);
+    expect(download()).toBe(compatible);
+  });
+
+  it.each(changes)(
+    'checks a file missing %s both before and after applying it',
+    async (id, label) => {
+      pick(without(id));
+      expect(await fileReview().findByText(warning)).toBeInTheDocument();
+      fireEvent.click(fileReview().getByRole('button', { name: 'پیش‌نمایش طرح فایل' }));
+      expectBlockedUntilRestored(label);
+    },
+  );
+
+  it('reviews the combined selection when local modules supply the missing requirements', async () => {
+    pick(without('rfq'));
+    expect(await fileReview().findByText(warning)).toBeInTheDocument();
+    const combined = await previewAdditions();
+    expect(within(combined).queryByText(warning)).toBeNull();
+    confirmAdditions();
+    expect(screen.getByRole('group', impact)).toBeInTheDocument();
+    expect(JSON.parse(download())).toEqual({
+      ...plan,
+      source,
+      modules: [...modules, 'insurance'].sort(),
+    });
+  });
+});
+
 // Hold only the first read, then let the browser finish it after a newer action.
 function holdFileRead(start: () => void): () => Promise<void> {
   let resume!: () => Promise<void>;

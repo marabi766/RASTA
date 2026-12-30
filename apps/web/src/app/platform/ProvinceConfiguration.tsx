@@ -69,7 +69,13 @@ export function ProvinceConfiguration({
   const explicit = provinceServices({ provinceId: profile.provinceId, modules: profile.modules });
   const companions = [...provinceServices(profile)].filter((service) => !explicit.has(service));
   const dependencies = groups.flatMap(({ modules }) =>
-    modules.map((id) => ({ id, services: provinceServices({ ...profile, modules: [id] }) })),
+    modules.map((id) => ({
+      id,
+      services: new Set([
+        ...provinceServices({ provinceId: profile.provinceId, modules: [id] }),
+        ...companions,
+      ]),
+    })),
   );
   const options: ModuleOption[] = dependencies.map(({ id, services }) => ({
     id,

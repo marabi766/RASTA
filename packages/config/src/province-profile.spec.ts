@@ -3,6 +3,7 @@ import {
   PROVINCE_MODULE_REGISTRY,
   parseProvinceProfile,
   loadProvinceProfile,
+  missingInstalledOperationModules,
   provinceApiModule,
   provinceNotificationAssetSetting,
   provinceServices,
@@ -263,22 +264,57 @@ describe('explicit companion installation', () => {
   it('preserves only the five named operational services on the original installation', () => {
     const base = provinceServices(loadProvinceProfile(env));
     const profile = loadProvinceProfile({ ...env, RASTA_INSTALLED_OPERATIONS_FOR: provinceId });
-    expect([...provinceServices(profile)].filter(service => !base.has(service)).sort()).toEqual([
-      'analytics', 'construction', 'contract', 'fleet', 'maintenance',
+    expect([...provinceServices(profile)].filter((service) => !base.has(service)).sort()).toEqual([
+      'analytics',
+      'construction',
+      'contract',
+      'fleet',
+      'maintenance',
     ]);
     expect(JSON.stringify(profile)).toBe(env.RASTA_PROVINCE_PROFILE);
     expect(profile.modules).not.toContain('rewards');
     expect(profile.modules).not.toContain('insurance');
-    expect(provinceServices(parseProvinceProfile(JSON.parse(JSON.stringify(profile)))).has('fleet')).toBe(false);
+    expect(
+      provinceServices(parseProvinceProfile(JSON.parse(JSON.stringify(profile)))).has('fleet'),
+    ).toBe(false);
   });
   it.each(['', 'other', 'sample-north '])('blocks a mismatched province %s', (value) => {
-    expect(() => loadProvinceProfile({ ...env, RASTA_INSTALLED_OPERATIONS_FOR: value })).toThrow(EnvValidationError);
+    expect(() => loadProvinceProfile({ ...env, RASTA_INSTALLED_OPERATIONS_FOR: value })).toThrow(
+      EnvValidationError,
+    );
+  });
+  it.each(['parts', 'procurement', 'rfq', 'inventory'])(
+    'withholds companions from a copy missing %s until the deployment is complete',
+    (removed) => {
+      const installed = loadProvinceProfile({ ...env, RASTA_INSTALLED_OPERATIONS_FOR: provinceId });
+      const modules = installed.modules.filter((id) => id !== removed);
+      const draft = { ...installed, modules };
+      expect(missingInstalledOperationModules(modules)).toEqual([removed]);
+      expect(provinceServices(draft)).toEqual(provinceServices({ provinceId, modules }));
+      expect(() =>
+        loadProvinceProfile({
+          RASTA_PROVINCE_PROFILE: JSON.stringify(draft),
+          RASTA_INSTALLED_OPERATIONS_FOR: provinceId,
+        }),
+      ).toThrow(EnvValidationError);
+      expect(missingInstalledOperationModules(installed.modules)).toEqual([]);
+      expect(provinceServices({ ...draft, modules: installed.modules }).has('fleet')).toBe(true);
+    },
+  );
+  it('does not transfer installed services to a different province with identical modules', () => {
+    const installed = loadProvinceProfile({ ...env, RASTA_INSTALLED_OPERATIONS_FOR: provinceId });
+    const foreign = { ...installed, provinceId: 'sample-south' };
+    expect(provinceServices(foreign)).toEqual(provinceServices(parseProvinceProfile(foreign)));
   });
   it('refuses an incomplete deployment and an untrusted plan field', () => {
-    expect(() => loadProvinceProfile({
-      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: ['parts'] }),
-      RASTA_INSTALLED_OPERATIONS_FOR: provinceId,
-    })).toThrow(EnvValidationError);
-    expect(() => parseProvinceProfile({ ...full, existingOperations: true })).toThrow(EnvValidationError);
+    expect(() =>
+      loadProvinceProfile({
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules: ['parts'] }),
+        RASTA_INSTALLED_OPERATIONS_FOR: provinceId,
+      }),
+    ).toThrow(EnvValidationError);
+    expect(() => parseProvinceProfile({ ...full, existingOperations: true })).toThrow(
+      EnvValidationError,
+    );
   });
 });

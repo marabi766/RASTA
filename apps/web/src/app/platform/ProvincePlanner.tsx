@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { z } from 'zod';
 import {
+  missingInstalledOperationModules,
   provinceApiModule,
   provinceNotificationAssetSetting,
   provinceServices,
@@ -522,12 +523,20 @@ interface ApiImpact {
   readonly missing: ApiOperation[];
 }
 
+function missingCompanionModules(
+  modules: ReadonlySet<ProvinceModule>,
+  companions: readonly ProvinceService[],
+): readonly ProvinceModule[] {
+  return companions.length ? missingInstalledOperationModules([...modules]) : [];
+}
+
 function effectiveApiAccess(
   source: string,
   options: readonly ModuleOption[],
   companions: readonly ProvinceService[],
   modules: ReadonlySet<ProvinceModule>,
 ): ReadonlySet<OperationPath> | null {
+  if (missingCompanionModules(modules, companions).length) return null;
   // Check each module separately. A shared service supplied by another module
   // could otherwise hide a stale dependency, even with identical totals.
   for (const { id, services } of options) {
@@ -629,10 +638,11 @@ function compareFileModules(
   file: ComparisonFile,
   source: string,
   draft: ReadonlySet<ProvinceModule>,
+  companions: readonly ProvinceService[],
 ) {
   const { fileModules, profile } = file;
   const evidence = file.stage === 'evidence';
-  const plan = compare(options, fileModules);
+  const plan = compareDeployment(options, fileModules, companions);
   const digestMatches = file.fingerprint === source;
   // Evidence matching just the fingerprint or just the active modules is contradictory.
   const canNavigate = !evidence || digestMatches === !plan.changed;
@@ -1018,6 +1028,24 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
   };
 }
 
+// A structurally valid selection can be edited locally even when it cannot be
+// deployed with the services installed for this province.
+function compareDeployment(
+  options: readonly ModuleOption[],
+  selected: ReadonlySet<ProvinceModule>,
+  companions: readonly ProvinceService[],
+) {
+  const plan = compare(options, selected);
+  const missingForOperations = missingCompanionModules(selected, companions);
+  return {
+    ...plan,
+    canReview: plan.valid && !missingForOperations.length,
+    missingForOperations: missingForOperations.map(
+      (id) => options.find((item) => item.id === id)?.label ?? 'ماژول خارج از فهرست',
+    ),
+  };
+}
+
 function ChangePreview(props: ChangePreviewProps): ReactElement {
   const { plan } = props;
   const picker = useId();
@@ -1133,13 +1161,14 @@ function previewImport(
   options: readonly ModuleOption[],
   file: ReadonlySet<ProvinceModule>,
   { draft, mode, choices }: FileConfirmation,
+  companions: readonly ProvinceService[],
 ) {
   // Only additions bring their prerequisites automatically. Replacement keeps exactly
   // the local modules chosen for this file, so a dropped prerequisite must block it.
   const closure = mode === 'add' && choices ? dependencyClosure(options, choices) : null;
   const retained = mode === 'add' ? draft : [...draft].filter((id) => choices?.has(id));
   const next = new Set([...retained, ...(closure ?? file)]);
-  const plan = compare(options, next);
+  const plan = compareDeployment(options, next, companions);
   const diff = selectionChanges(options, draft, next);
   return {
     next,
@@ -1153,7 +1182,7 @@ function previewImport(
 }
 
 interface PlanImpactProps {
-  readonly plan: ReturnType<typeof compare>;
+  readonly plan: ReturnType<typeof compareDeployment>;
   readonly navigation: readonly NavigationFunction[];
   readonly renderRetention?: ((item: ModuleOption) => ReactElement | null) | undefined;
 }
@@ -1226,22 +1255,28 @@ function NavigationImpact({
 }
 
 function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): ReactElement {
-  const { added, removed, valid, changed, nextServices, newServices, retiredServices } = plan;
+  const { added, removed, canReview, changed, nextServices, newServices, retiredServices } = plan;
   return (
     <>
       <dl>
         {changes('فعال‌سازی', added)}
         {changes('غیرفعال‌سازی', removed)}
-        {valid && changes('سرویس‌های موردنیاز جدید', serviceNames(newServices))}
-        {valid && changes('سرویس‌هایی که دیگر لازم نیستند', serviceNames(retiredServices))}
+        {canReview && changes('سرویس‌های موردنیاز جدید', serviceNames(newServices))}
+        {canReview && changes('سرویس‌هایی که دیگر لازم نیستند', serviceNames(retiredServices))}
       </dl>
-      {valid && changed && !newServices.size && !retiredServices.size && (
+      {plan.missingForOperations.length > 0 && (
+        <Alert tone="warning" title="پیش‌نیازهای سرویس‌های همراه کامل نیست.">
+          برای بررسی و دریافت طرح، {plan.missingForOperations.join(' و ')} را به انتخاب‌ها
+          بازگردانید.
+        </Alert>
+      )}
+      {canReview && changed && !newServices.size && !retiredServices.size && (
         <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
       )}
-      {valid && changed && (
+      {canReview && changed && (
         <NavigationImpact plan={plan} navigation={navigation} renderRetention={renderRetention} />
       )}
-      {valid && (
+      {canReview && (
         <details className="border-t border-border py-3 text-sm">
           <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
             سرویس‌های موردنیاز ({count(nextServices.size)})
@@ -1472,7 +1507,7 @@ export function ProvincePlanner({
   const comparisonFile =
     checkedFile?.stage === 'stale' || checkedFile?.stage === 'evidence' ? checkedFile : null;
   const comparison = comparisonFile
-    ? compareFileModules(options, comparisonFile, source, selected)
+    ? compareFileModules(options, comparisonFile, source, selected, companions)
     : null;
   const stale = comparisonFile?.stage === 'stale' ? comparisonFile : null;
   const staleComparison = stale ? comparison : null;
@@ -1484,14 +1519,18 @@ export function ProvincePlanner({
       ? checkedFile
       : null;
   const filePlan =
-    candidate && candidate.stage !== 'missing' ? compare(options, candidate.selected) : null;
+    candidate && candidate.stage !== 'missing'
+      ? compareDeployment(options, candidate.selected, companions)
+      : null;
   const incoming = filePlan?.valid && filePlan.changed ? candidate : null;
   const draftDiff = incoming ? selectionChanges(options, selected, incoming.selected) : null;
   const confirmation = incoming?.confirmation?.draft === selected ? incoming.confirmation : null;
   const mode = confirmation?.mode;
   const adding = mode === 'add';
   const reviewed =
-    incoming && confirmation ? previewImport(options, incoming.selected, confirmation) : null;
+    incoming && confirmation
+      ? previewImport(options, incoming.selected, confirmation, companions)
+      : null;
   const available = adding ? draftDiff?.added : draftDiff?.removed;
   const readId = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
@@ -1567,14 +1606,15 @@ export function ProvincePlanner({
       : pendingRow && prerequisites?.length
         ? new Set([...selected, pendingRow.item.id, ...prerequisites.map((dep) => dep.id)])
         : selected;
-  const plan = compare(options, proposed);
+  const plan = compareDeployment(options, proposed, companions);
   const { missing, nextServices, changed, valid } = plan;
   // An independent incomplete chain still blocks export, but not a complete local addition.
   const canConfirm = removal
     ? (bulkRemoval || Boolean(pendingRow)) && valid
     : Boolean(bulk || prerequisites?.length);
   // A known prerequisite can itself require a module absent from the catalog.
-  const completion = missing.length > 0 ? compare(options, plan.closure) : null;
+  const completion =
+    missing.length > 0 ? compareDeployment(options, plan.closure, companions) : null;
   const canEditPrerequisites = !pending && !confirmation;
   const canComplete = completion?.valid && canEditPrerequisites;
   const canRepairRemoval = removal && pendingRow && !confirmation && completion?.valid;
@@ -1592,7 +1632,7 @@ export function ProvincePlanner({
     previous?.change === 'singleAddition' ||
     previous?.change === 'prerequisites';
   const canResetDraft = draftChanged || moduleUndo;
-  const validatedDraft = !pending && valid ? selected : null;
+  const validatedDraft = !pending && plan.canReview ? selected : null;
   const activeAccess = open ? effectiveApiAccess(source, options, companions, active) : null;
   function reviewTarget(target: ReadonlySet<ProvinceModule>): ApiImpact | null {
     return reviewApiAccess(
@@ -1603,7 +1643,9 @@ export function ProvincePlanner({
   }
   const access = validatedDraft && changed ? reviewTarget(validatedDraft) : null;
   // Review the actual replacement or additions, including any modules retained by the operator.
-  const fileTarget = reviewed ? reviewed.plan.valid && reviewed.next : incoming?.selected;
+  const fileTarget = reviewed
+    ? reviewed.plan.canReview && reviewed.next
+    : filePlan?.canReview && incoming?.selected;
   const fileAccess = fileTarget && requiredOperations.size ? reviewTarget(fileTarget) : null;
   const proposal =
     validatedDraft && access && !access.missing.length ? encodePlan(source, validatedDraft) : null;
@@ -1618,7 +1660,7 @@ export function ProvincePlanner({
     evidenceDiff &&
     !evidenceDiff.changed &&
     comparison?.consistentCatalog &&
-    comparison.valid &&
+    comparison.canReview &&
     !comparison.digestMatches &&
     compare(options, active).valid
       ? evidence.fingerprint
@@ -1626,7 +1668,7 @@ export function ProvincePlanner({
   // Only a verified target can show its navigation changes independently of the draft.
   const compareNavigation =
     validatedDraft &&
-    comparison?.valid &&
+    comparison?.canReview &&
     comparison.consistentCatalog &&
     navigation.some((item) => {
       const { added, lost } = navigationChange(comparison, item);
@@ -1940,12 +1982,14 @@ export function ProvincePlanner({
       ? 'برای تکمیل پیش‌نیازها، ' + missing.map((x) => x.label).join(' و ') + ' را هم انتخاب کنید.'
       : !valid
         ? 'یکی از پیش‌نیازها در فهرست ماژول‌ها موجود نیست.'
-        : !changed
-          ? 'انتخاب شما با وضعیت فعلی یکسان است.'
-          : count(proposed.size) +
-            ' ماژول و ' +
-            count(nextServices.size) +
-            ' سرویس در طرح پیشنهادی';
+        : !plan.canReview
+          ? 'طرح با سرویس‌های همراه نصب‌شده در این استان سازگار نیست.'
+          : !changed
+            ? 'انتخاب شما با وضعیت فعلی یکسان است.'
+            : count(proposed.size) +
+              ' ماژول و ' +
+              count(nextServices.size) +
+              ' سرویس در طرح پیشنهادی';
   return (
     <Section
       headingId="province-configuration"
@@ -2120,7 +2164,7 @@ export function ProvincePlanner({
                     />
                   )}
                   <Alert
-                    tone={adding && reviewed.plan.valid ? 'info' : 'warning'}
+                    tone={adding && reviewed.plan.canReview ? 'info' : 'warning'}
                     title={
                       adding
                         ? 'ماژول‌های جدید به پیش‌نویس افزوده شوند؟'
