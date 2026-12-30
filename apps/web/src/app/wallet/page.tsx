@@ -453,7 +453,16 @@ export default async function WalletPage({
   const targets = scope !== 'rejected' ? refundCaseTargets(history, direct) : undefined;
   const caseLinks =
     targets &&
-    paymentRefundCaseLinks(session, targets.rows, paymentHistoryParams(filter, navigation.current));
+    paymentRefundCaseLinks(
+      session,
+      targets.rows,
+      paymentHistoryParams(filter, navigation.current),
+      {
+        walletId: wallet.data.id,
+        page: payments.kind === 'OK' ? payments.data : undefined,
+        selection,
+      },
+    );
   return shell(
     <>
       {screen(
