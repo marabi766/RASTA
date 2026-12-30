@@ -682,7 +682,20 @@ describe('isolated purchase posting simulation', () => {
       full.fullyReversed = false;
       expect(await handler().compensate(organizationId, caseId)).toBeNull();
       expect(breakdown(store)).toStrictEqual(opening);
-      expect(store.checkpoint(purchase)).toStrictEqual(checkpoint);
+      const observed = store.checkpoint(purchase);
+      expect(observed).toStrictEqual({
+        ...checkpoint,
+        partialRefunds: [
+          { reversalId: caseId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        ],
+      });
+      const tenant = { organizationId };
+      const partial = { ...tenant, postings: [observed] };
+      const initial = PurchasePostingFixtureStore.restore(db, purchase, checkpoint);
+      expect(initial?.checkpointTenant(tenant, partial)).toBeNull();
+      expect(
+        store.checkpointTenant(tenant, { ...tenant, postings: [checkpoint] }, 'partial-only'),
+      ).toStrictEqual(partial);
 
       full.status = 'REVERSED';
       full.fullyReversed = true;
@@ -691,6 +704,10 @@ describe('isolated purchase posting simulation', () => {
         expect(await handler().compensate(organizationId, caseId)).toBe(added);
         expect(breakdown(store)).toStrictEqual({ ...offset, lines: [{ ...offset, lineRef }] });
       }
+      expect(store.checkpointTenant(tenant, partial, 'partial-only')).toBeNull();
+      expect(store.checkpointTenant(tenant, partial)?.postings[0]?.partialRefunds).toStrictEqual(
+        observed?.partialRefunds,
+      );
       const restored = PurchasePostingFixtureStore.restore(
         db,
         purchase,

@@ -120,6 +120,7 @@ describe('purchase reversal simulation', () => {
       };
       let verified: ReturnType<PurchasePostingSimulation['myCompensationReceipt']> = null;
       let lineRefs: (string | undefined)[] | undefined;
+      const observed = new Set<string>();
       for (const [reversalId, evidence, count, balance] of [
         [first, partial, null, opening],
         [first, partial, null, opening],
@@ -129,6 +130,7 @@ describe('purchase reversal simulation', () => {
         [last, full, 0, closing],
         [first, full, 0, closing],
         [sibling, partial, null, closing],
+        [last, partial, null, closing],
       ] as const) {
         const store = PurchasePostingFixtureStore.restore(db, scope, JSON.parse(saved));
         if (!store) throw new Error('Rejected a valid checkpoint');
@@ -188,9 +190,59 @@ describe('purchase reversal simulation', () => {
           });
         }
         expect(receipt()).toStrictEqual(verified);
-        saved = JSON.stringify(store.checkpoint(scope));
+        if (evidence === partial && !verified) observed.add(reversalId);
+        const checkpoint = store.checkpoint(scope);
+        expect(checkpoint?.partialRefunds).toStrictEqual(
+          [...observed].map((id) => ({
+            reversalId: id,
+            receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+          })),
+        );
+        expect(new Set(checkpoint?.partialRefunds?.map((row) => row.receiptRef)).size).toBe(
+          observed.size,
+        );
+        const reversal = store.reversal(scope);
+        expect(runWithContext(buyer, () => reversal?.partialRefundReceipts(scope))).toBeNull();
+        saved = JSON.stringify(checkpoint);
       }
       expect(read).not.toHaveBeenCalled();
+    }));
+
+  it('rejects duplicated, altered and transplanted partial receipts without reading the owner', () =>
+    runWithContext(principal, async () => {
+      const { simulation, db } = fixture();
+      db.$queryRaw
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([{ ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false }]);
+      expect(await simulation.simulate(scope, first)).toBeNull();
+      const receipt = simulation.partialRefundReceipts(scope)?.[0];
+      if (!receipt) throw new Error('Missing partial receipt');
+      const restore = (receipts: unknown, purchase = scope, grants = [a, b], rules = grants) =>
+        PurchaseReversalSimulation.restore(db, purchase, grants, [], rules, undefined, receipts);
+      expect(restore([receipt], scope, [b, a])?.balance(scope)?.netPoints).toBe(18n);
+      for (const corrupt of [
+        [],
+        [receipt, receipt],
+        [{ ...receipt, reversalId: sibling }],
+        [{ ...receipt, receiptRef: '0'.repeat(64) }],
+        [{ ...receipt, amount: '1' }],
+      ])
+        expect(restore(corrupt)).toBeNull();
+      const other = { ...scope, organizationId: 'ORG-TEST-OTHER' };
+      expect(
+        runWithContext({ ...principal, organizationId: other.organizationId }, () =>
+          restore([receipt], other),
+        ),
+      ).toBeNull();
+      expect(restore([receipt], { ...scope, userId: 'USR-OTHER' })).toBeNull();
+      expect(restore([receipt], { ...scope, settlementId: `STL_${'9'.repeat(26)}` })).toBeNull();
+      expect(restore([receipt], scope, [a], [a, b])).toBeNull();
+      expect(
+        restore([receipt], scope, [a, b], [a, b, { ...b, ruleId: `RWR_${'9'.repeat(26)}` }]),
+      ).toBeNull();
+      receipt.reversalId = sibling;
+      expect(simulation.partialRefundReceipts(scope)?.[0].reversalId).toBe(first);
+      expect(db.$queryRaw).toHaveBeenCalledTimes(2);
     }));
 
   it('requires both the exact posted subset and the entire frozen reservation on retry', () =>

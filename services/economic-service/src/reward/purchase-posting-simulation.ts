@@ -33,6 +33,7 @@ import {
   readPurchaseReversalGrants,
 } from './purchase-reversal';
 import {
+  partialRefundReceipts,
   purchaseFixtureGrant,
   type PurchasePointsStatement,
   type PurchaseReconciliation,
@@ -241,6 +242,7 @@ const fixtureCheckpoint = z.strictObject({
   details: z.array(detail).nonempty(),
   grants: z.array(purchaseFixtureGrant).nonempty(),
   offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
+  partialRefunds: partialRefundReceipts.optional(),
   compensationRef: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
@@ -275,6 +277,9 @@ function uniquePosting(row: FixtureCheckpoint | ExcludedCheckpoint, seen: Set<st
     claim.transactionId,
     claim.journalId,
     ...('grants' in row ? row.grants.map((grant) => grant.id) : []),
+    ...('partialRefunds' in row
+      ? (row.partialRefunds?.map((refund) => refund.reversalId) ?? [])
+      : []),
   ]) {
     if (seen.has(id)) return false;
     seen.add(id);
@@ -476,6 +481,7 @@ function trackPosting(
       statement: (scope) => seed.statement(scope),
       balance: (scope) => seed.balance(scope),
       compensationReference: (scope) => seed.compensationReference(scope),
+      partialRefundReceipts: (scope) => seed.partialRefundReceipts(scope),
       simulate: async (scope, id, refuse) => {
         const result = await seed.simulate(scope, id, refuse);
         if (result !== null) current = project();
@@ -784,6 +790,7 @@ export class PurchasePostingFixtureStore {
         : null;
       if (!grants || offsets === undefined) return null;
       const receiptRef = consumed && posting.reversal.compensationReference(purchase);
+      const partialRefunds = consumed && posting.reversal.partialRefundReceipts(purchase);
       return [
         userId,
         settlementId,
@@ -793,6 +800,7 @@ export class PurchasePostingFixtureStore {
         grants,
         offsets,
         ...(receiptRef ? [receiptRef] : []),
+        ...(partialRefunds ? [partialRefunds] : []),
       ];
     });
   }
@@ -803,6 +811,7 @@ export class PurchasePostingFixtureStore {
     const grants = reversal?.postedGrants(scope);
     const balance = reversal?.balance(scope);
     const compensationRef = reversal?.compensationReference(scope);
+    const partialRefunds = reversal?.partialRefundReceipts(scope);
     if (!grants || !balance) return null;
     const { organizationId, orderId, settlementId } = scope;
     const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
@@ -815,6 +824,7 @@ export class PurchasePostingFixtureStore {
       details: [...order.rules.values()],
       grants,
       ...(compensationRef && { compensationRef }),
+      ...(partialRefunds && { partialRefunds }),
       offsets: balance.compensations.map(({ grantId, points }) => ({
         grantId,
         points: points.toString(),
@@ -848,7 +858,11 @@ export class PurchasePostingFixtureStore {
 
   /** Preserve posting order, including fully offset purchases. Never
    * acknowledge a grant without its verified settlement and original IDs. */
-  checkpointTenant(scope: unknown, previous?: unknown): TenantCheckpoint | null {
+  checkpointTenant(
+    scope: unknown,
+    previous?: unknown,
+    mode: 'postings' | 'partial-only' = 'postings',
+  ): TenantCheckpoint | null {
     const target = tenant.safeParse(scope).data;
     if (!target || !this.reversalDb || !canAccessPurchaseReservation(target.organizationId))
       return null;
@@ -869,19 +883,38 @@ export class PurchasePostingFixtureStore {
     if (excluded.some((row) => !uniquePosting(row, seen))) return null;
     // A failed save can leave this instance ahead. Permit new postings and
     // newly verified offsets, never a missing or rewritten durable award.
-    if (previous !== undefined) {
+    const partialOnly = mode === 'partial-only';
+    if (previous !== undefined || partialOnly) {
       const saved = tenantCheckpoint.safeParse(previous).data;
       if (!saved || saved.organizationId !== organizationId) return null;
       const prior = saved.excluded ?? [];
+      if (
+        partialOnly &&
+        (saved.postings.length !== postings.length || prior.length !== excluded.length)
+      )
+        return null;
       if (!isDeepStrictEqual(prior, excluded.slice(0, prior.length))) return null;
       const next = excluded[prior.length];
       if (next && next.afterPostings < saved.postings.length) return null;
       for (const [index, original] of saved.postings.entries()) {
         const current = postings[index];
         if (!current) return null;
-        const offsets = original.offsets.length ? original.offsets : current.offsets;
-        const compensationRef = original.compensationRef ?? current.compensationRef;
-        const expected = { ...original, offsets, ...(compensationRef && { compensationRef }) };
+        const priorRefunds = original.partialRefunds ?? [];
+        const { partialRefunds } = current;
+        if (!isDeepStrictEqual(priorRefunds, (partialRefunds ?? []).slice(0, priorRefunds.length)))
+          return null;
+        if (original.offsets.length && partialRefunds?.length !== original.partialRefunds?.length)
+          return null;
+        const offsets = partialOnly || original.offsets.length ? original.offsets : current.offsets;
+        const compensationRef = partialOnly
+          ? original.compensationRef
+          : (original.compensationRef ?? current.compensationRef);
+        const expected = {
+          ...original,
+          offsets,
+          ...(compensationRef && { compensationRef }),
+          ...(partialRefunds && { partialRefunds }),
+        };
         if (!isDeepStrictEqual(expected, current)) return null;
       }
     }
@@ -975,6 +1008,7 @@ export class PurchasePostingFixtureStore {
           offsets,
           details,
           row.compensationRef,
+          row.partialRefunds,
         );
         if (!seed) return null;
         store.retain(scope, rules, true, seed);

@@ -469,8 +469,8 @@ export class RewardFixtureJournal {
       if (!store || !store.restoreRefunds(organizationId, refunds)) return null;
       const result = await dispatchVerifiedPurchase(signal, store, fixture, this.env);
       if (!this.#purchaseScopeUnchanged(organizationId, provinceId, insurance)) return null;
-      if (!result) return null;
-      if ('status' in result && result.status === 'EARLY_REFUND') {
+      if (!result && !purchases) return null;
+      if (result && 'status' in result && result.status === 'EARLY_REFUND') {
         const { refund } = result;
         const previous = refunds.find(
           (item) => item.orderId === refund.orderId && item.settlementId === refund.settlementId,
@@ -484,18 +484,25 @@ export class RewardFixtureJournal {
         this.store.saveRefunds(organizationId, (snapshot) => (matches(snapshot) ? record : null));
         return null;
       }
-      if ('status' in result && result.reason !== 'NO_ELIGIBLE_RULE') return result;
+      if (result && 'status' in result && result.reason !== 'NO_ELIGIBLE_RULE') return result;
 
       // A late completion can discover an offset even when it adds zero points.
-      const checkpoint = store.checkpointTenant(scope, purchases?.checkpoint);
+      // Partial coverage stays unresolved. Only its verified audit receipt
+      // may be appended, without acknowledging or binding a new event.
+      const checkpoint = store.checkpointTenant(
+        scope,
+        purchases?.checkpoint,
+        result ? 'postings' : 'partial-only',
+      );
       if (!checkpoint || (!checkpoint.postings.length && !checkpoint.excluded?.length)) return null;
+      const committedBindings = result ? bindings : known;
       if (
         purchases &&
-        isDeepStrictEqual(known, bindings) &&
+        isDeepStrictEqual(known, committedBindings) &&
         isDeepStrictEqual(purchases.checkpoint, checkpoint)
       )
-        return this.#confirmReplay(organizationId, matches) ? result : null;
-      const record = postingRecord(provinceId, checkpoint, bindings);
+        return result && this.#confirmReplay(organizationId, matches) ? result : null;
+      const record = postingRecord(provinceId, checkpoint, committedBindings);
       if (Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
       assertWorkerActive();
       const saved = this.store.savePurchase(
