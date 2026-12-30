@@ -88,7 +88,7 @@ const LARGEST: Record<
     schema: policyCommand,
     body: { expectedVersion: MAX_INT32 },
     accepted: true,
-    references: 2, // Submit and approve.
+    references: 3, // Submit, approve and retire all take the version-bound command.
   },
   policyRejection: {
     schema: policyRejection,
