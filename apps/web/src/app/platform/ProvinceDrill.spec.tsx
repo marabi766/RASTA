@@ -129,6 +129,14 @@ const later = {
   startedAt: report.finishedAt,
   finishedAt: '2026-01-01T10:06:00.000Z',
 };
+const thirdRun = {
+  ...later,
+  project: 'restore-drill-234567890abcdef0',
+  recoveryId: 'd'.repeat(32),
+  startedAt: later.finishedAt,
+  finishedAt: '2026-01-01T10:09:00.000Z',
+};
+const coverageGap = { ...report, province: { ...province, databases: databases.slice(1) } };
 
 it('offers only the trusted service for a bound database failure after complete cleanup', () => {
   const inspect = (value: unknown) =>
@@ -206,11 +214,16 @@ it('requires a clean rollback stop with complete private inputs and no claimed r
   }
 });
 
-it.each([boundFailure, rollbackFailure])(
-  'binds a later complete replacement after $provinceFailure.phase to the same inputs and rollback scenario',
-  (failure) => {
-    const result = inspectDrillDetails(JSON.stringify(failure), hash(manifest), source, services);
-    if (result.kind !== 'unfinished' || !result.recheck) throw new Error('Missing drill recheck');
+it.each([
+  { reason: boundFailure.provinceFailure.phase, attempt: boundFailure, kind: 'unfinished' },
+  { reason: rollbackFailure.provinceFailure.phase, attempt: rollbackFailure, kind: 'unfinished' },
+  { reason: 'missing database checks', attempt: coverageGap, kind: 'incomplete' },
+])(
+  'binds a later complete replacement after $reason to the same inputs and rollback scenario',
+  ({ attempt, kind }) => {
+    const result = inspectDrillDetails(JSON.stringify(attempt), hash(manifest), source, services);
+    expect(result.kind).toBe(kind);
+    if (!('recheck' in result) || !result.recheck) throw new Error('Missing drill recheck');
     const replacement = (changes: unknown) =>
       inspectDrillDetails(
         JSON.stringify(changes),
@@ -276,16 +289,9 @@ it('keeps the full-set requirement and rejects reused identifiers across success
   );
   if (second.kind !== 'unfinished' || !second.recheck) throw new Error('Missing second recheck');
   expect(second.recheck.target).toBeNull();
-  const next = {
-    ...later,
-    project: 'restore-drill-234567890abcdef0',
-    recoveryId: 'd'.repeat(32),
-    startedAt: later.finishedAt,
-    finishedAt: '2026-01-01T10:09:00.000Z',
-  };
-  const inspect = (changes: Partial<typeof next>) =>
+  const inspect = (changes: Partial<typeof thirdRun>) =>
     inspectDrillDetails(
-      JSON.stringify({ ...next, ...changes }),
+      JSON.stringify({ ...thirdRun, ...changes }),
       hash(manifest),
       source,
       services,
@@ -554,6 +560,45 @@ it('requires complete, unique coverage in the database lists and isolated restar
     },
   });
   expect(inspectDrill(partial, hash(manifest), source, limited)).toBe('incomplete');
+});
+
+it('offers a full-set recheck only for an identified run with all transaction owners', () => {
+  const inspect = (attempt: unknown) =>
+    inspectDrillDetails(JSON.stringify(attempt), hash(manifest), source, services);
+  for (const change of [
+    { databases: [] },
+    { recovery: { ...planned.recovery, databases: databases.slice(1) } },
+    { restartRecommendation: { ...restartRecommendation, requiredRestores: [] } },
+  ]) {
+    expect(inspect({ ...report, province: { ...planned, ...change } })).toMatchObject({
+      kind: 'incomplete',
+      recheck: { target: null, accepts: expect.any(Function) },
+    });
+  }
+  for (const change of [
+    { project: undefined },
+    { project: 'untrusted' },
+    { recoveryId: undefined },
+    { recoveryId: 'untrusted' },
+    { cleanup: { passed: false } },
+    { interrupted: true, signals: interrupted.signals },
+  ]) {
+    expect(inspect({ ...coverageGap, ...change })).not.toHaveProperty('recheck');
+  }
+  for (const owner of ['marketplace', 'procurement', 'economic']) {
+    const active = services.filter(({ service }) => service !== owner);
+    const required = requiredRestores.filter(({ service }) => service !== owner);
+    const subset = required.map(({ database }) => database);
+    const partial = withProvince({
+      databases: subset.slice(1),
+      recovery: { ...recovery, databases: subset },
+      restartRecommendation: { ...restartRecommendation, requiredRestores: required },
+    });
+    const result = inspectDrillDetails(partial, hash(manifest), source, active);
+    expect(result).toMatchObject({ kind: 'incomplete', missingOwners: [owner] });
+    expect(result).not.toHaveProperty('recheck');
+    expect(result).not.toHaveProperty('comparePreviousPin');
+  }
 });
 
 it('rejects conflicting standalone outcomes alongside a versioned drill', () => {
@@ -1845,10 +1890,11 @@ describe('local recovery review checklist', () => {
     error: 'private diagnostics',
   };
   const stopped = JSON.stringify(failedAttempt);
-  const repeat = JSON.stringify({
-    ...later,
-    province: { ...province, recovery: { ...recovery, dumpManifestSha256: hash(backup) } },
-  });
+  const rerunEvidence = {
+    ...province,
+    recovery: { ...recovery, dumpManifestSha256: hash(backup) },
+  };
+  const repeat = JSON.stringify({ ...later, province: rerunEvidence });
 
   it.each([
     ['unbound', { provinceInputs: undefined }, unfinished],
@@ -1920,6 +1966,64 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     compare();
     expect(contents()).toContain(reference(repeat));
+  });
+
+  it('rechecks one complete rerun without combining partial reports or carrying over review', async () => {
+    const { input, container } = open();
+    const picker = await load(input);
+    compare();
+    await verifySet();
+    expect(link()).toBeVisible();
+
+    select(picker, file(bound(coverageGap.province)));
+    const replacement = await screen.findByLabelText(replacementLabel);
+    const gaps = { name: 'سرویس‌های دارای شواهد ناقص' };
+    expect(screen.getByRole('list', gaps)).toHaveTextContent('فهرست پایگاه‌های دادهٔ تمرین');
+    expect(screen.getByText(/شواهد چند گزارش با هم ترکیب نمی‌شوند/)).toBeVisible();
+    expect(replacement).toBeDisabled();
+    expect(replacement).toHaveAccessibleDescription(/ابتدا همهٔ فایل‌های پشتیبان/);
+    expect(screen.queryByText(/تأیید بازگشت ناتمام/)).toBeNull();
+    expect(screen.queryByLabelText('انتخاب فایل پشتیبان')).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+    expect(container.innerHTML).not.toContain(candidate.pin);
+    expect(container.innerHTML).not.toContain(report.recoveryId);
+    expect(await axe(container)).toHaveNoViolations();
+
+    await verifySet();
+    expect(replacement).toBeEnabled();
+    select(replacement, file(repeat.replace(candidate.pin, hash('unrelated build'))));
+    expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+
+    const complement = {
+      ...rerunEvidence,
+      restartRecommendation: {
+        ...restartRecommendation,
+        requiredRestores: requiredRestores.slice(1),
+      },
+    };
+    select(replacement, file(JSON.stringify({ ...later, province: complement })));
+    const remaining = await screen.findByRole('list', gaps);
+    expect(remaining).toHaveTextContent('پیشنهاد راه‌اندازی دوباره');
+    expect(remaining).not.toHaveTextContent('فهرست پایگاه‌های دادهٔ تمرین');
+    expect(replacement).toBeDisabled();
+    expect(screen.queryByText(matching)).toBeNull();
+    expect(link()).toBeNull();
+
+    await verifySet();
+    select(replacement, file(repeat));
+    expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+    const complete = JSON.stringify({ ...thirdRun, province: rerunEvidence });
+    select(replacement, file(complete));
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(screen.queryByRole('list', gaps)).toBeNull();
+    expect(screen.queryByLabelText(replacementLabel)).toBeNull();
+    expect(link()).toBeNull();
+    compare();
+    expect(contents()).toContain(reference(complete));
+    expect(contents()).toContain('مجوز بازیابی، راه‌اندازی یا استقرار نیست');
   });
 
   it('requires a new local database check and fresh report before rebuilding the review', async () => {

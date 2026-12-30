@@ -113,7 +113,7 @@ const messages: Record<ReportResult<DrillInspection>['kind'], string> = {
   mismatch:
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
   incomplete:
-    'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید و گزارش نهایی را دوباره انتخاب کنید.',
+    'پوشش سرویس‌ها در گزارش ناقص است. شواهد چند گزارش با هم ترکیب نمی‌شوند. تمرین را برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی تکرار کنید و یک گزارش نهایی کامل انتخاب کنید.',
   planned: matchingEvidence(outcomes.planned),
   misrouted: matchingEvidence(outcomes.misrouted),
   exposed: matchingEvidence(outcomes.exposed),
@@ -947,8 +947,8 @@ function BackupView({ services, source }: Props): ReactElement {
     {
       blocked,
       onInspected(inspection, selection) {
-        const next = inspection.kind === 'unfinished' ? inspection.recheck : undefined;
-        // A failed attempt voids even a matching set. Invalid replacements never lift the gate.
+        const next = 'recheck' in inspection ? inspection.recheck : undefined;
+        // A stopped or incomplete run voids any earlier dump match. Invalid replacements cannot lift the gate.
         if (!next && !(recheck && 'compareCandidateProfileDigest' in inspection)) return;
         setSelection((current) =>
           current.entries === entries && current.recheck === recheck
@@ -1142,7 +1142,7 @@ function BackupView({ services, source }: Props): ReactElement {
                   {blocked
                     ? recheck.target
                       ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`
-                      : 'تأیید بازگشت ناتمام مانده است. برای انتخاب گزارش جایگزین، ابتدا همهٔ فایل‌های پشتیبان را در همین صفحه دوباره بررسی کنید.'
+                      : 'برای انتخاب گزارش جایگزین، ابتدا همهٔ فایل‌های پشتیبان را در همین صفحه دوباره بررسی کنید.'
                     : `${recheck.target ? 'فایل با فهرست هم‌خوان است.' : 'همهٔ فایل‌ها با فهرست هم‌خوان هستند.'} تمرین را با همین ساخت‌ها و سناریو برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی از ابتدا تکرار کنید. فقط گزارش جدید تمرین موفق با پاک‌سازی کامل را انتخاب کنید.`}
                 </p>
               )}
