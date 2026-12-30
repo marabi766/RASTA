@@ -12,7 +12,7 @@ import {
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { loadEconomicEnv, SERVICE_NAME } from '../src/config/env';
-import { Prisma, PrismaClient } from '../src/generated/prisma';
+import { type Prisma, PrismaClient } from '../src/generated/prisma';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
@@ -20,8 +20,9 @@ import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliat
 import { PrismaService } from '../src/prisma/prisma.service';
 import { LocalIssuanceDispatcher } from '../src/reward/issuance-dispatcher';
 import {
+  type IssuanceFixtureDatabase,
   IssuanceFixtureRecovery,
-  type IssuanceFixtureStorage,
+  issuanceFixtureSchema,
 } from '../src/reward/issuance-fixture-recovery';
 import {
   issuancePostingFixtureProvider,
@@ -551,50 +552,6 @@ describe('provincial issuance reconciliation through AppModule', () => {
   });
 });
 
-function issuanceStorage(
-  db: PrismaClient,
-  schema: Prisma.Sql,
-  triggerEvent: string,
-): IssuanceFixtureStorage {
-  return {
-    withLockedGrant: (target, visit) =>
-      db.$transaction(
-        async (tx) => {
-          const [row] = await tx.$queryRaw<unknown[]>`
-          SELECT r.id AS "grantId", r.organization_id AS "organizationId",
-                 r.source_reference AS "issuanceId", r.user_id AS "beneficiaryUserId",
-                 r.rule_id AS "ruleId", r.trigger_event AS "triggerEvent",
-                 r.period_key AS "periodKey", r.points AS "frozenPoints",
-                 r.occurred_at AS "occurredAt", r.granted_at AS "grantedAt",
-                 r.monetised, r.credit_amount_minor AS "creditAmountMinor",
-                 r.journal_id AS "journalId", t.snapshot AS terms
-          FROM reward r JOIN ${schema}.grant_terms t
-            ON t.organization_id = r.organization_id AND t.grant_id = r.id
-          WHERE r.organization_id = ${target.organizationId} AND r.id = ${target.grantId}
-            AND r.rule_id = ${target.ruleId} AND r.trigger_event = ${triggerEvent}
-            AND r.source_reference = ${target.issuanceId} AND r.user_id = ${target.beneficiaryUserId}
-            AND NOT r.monetised AND r.credit_amount_minor = 0 AND r.journal_id IS NULL
-          FOR UPDATE OF r`;
-          if (!row) return null;
-          // A separate READ COMMITTED statement sees a competing restart's append
-          // after we have acquired the grant lock.
-          const rows = await tx.$queryRaw<{ snapshot: unknown }[]>`
-          SELECT snapshot FROM ${schema}.offsets
-          WHERE organization_id = ${target.organizationId} AND grant_id = ${target.grantId}`;
-          return visit(
-            row,
-            rows.map(({ snapshot }) => snapshot),
-            async (offset) => {
-              await tx.$executeRaw`INSERT INTO ${schema}.offsets (organization_id, grant_id, snapshot)
-            VALUES (${target.organizationId}, ${target.grantId}, ${JSON.stringify(offset)}::jsonb)`;
-            },
-          );
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
-      ),
-  };
-}
-
 it('recovers a missed issuance revocation from PostgreSQL with one linked fixture offset', async () => {
   const { a: tenant, b: other } = tenants();
   const scope = { organizationId: tenant, issuanceId, beneficiaryUserId };
@@ -621,11 +578,14 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
   const triggerEvent = `FIXTURE_ISSUANCE_${kind}`;
   const periodKey = '2026-03';
   const where = { organizationId: tenant, ruleId: storedRuleId };
-  const db = new PrismaClient({ datasources: { db: { url: ownerDatabaseUrl() } } });
+  const datasources = { db: { url: ownerDatabaseUrl() } };
+  const db = new PrismaClient({ datasources });
+  const peer = new PrismaClient({ datasources });
 
   // Reward holds positive grants only. Keep frozen terms and offsets in a
   // private test schema across commits, outside the wallet, journals and outbox.
-  const schema = Prisma.raw('issuance_' + randomUUID().replaceAll('-', ''));
+  const runId = randomUUID();
+  const schema = issuanceFixtureSchema(runId);
   try {
     await db.$transaction(async (tx) => {
       await tx.$executeRaw`CREATE SCHEMA ${schema}`;
@@ -749,17 +709,25 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
           },
         ]);
 
-        const storage = issuanceStorage(db, schema, triggerEvent);
         const target = { ...scope, grantId, ruleId: storedRuleId };
-        const restart = () => new IssuanceFixtureRecovery(owner, storage);
+        const restart = (client: IssuanceFixtureDatabase = db) =>
+          IssuanceFixtureRecovery.postgres(owner, client, runId);
         const recover = () => restart().reconcile(target, asOf);
-        const offsets = () => db.$queryRaw`SELECT grant_id AS "grantId", snapshot
+        const offsets = (tx: Pick<Prisma.TransactionClient, '$queryRaw'> = db) =>
+          tx.$queryRaw<unknown[]>`SELECT grant_id AS "grantId", snapshot
           FROM ${schema}.offsets WHERE organization_id = ${tenant}`;
+        const linked = [
+          {
+            grantId,
+            snapshot: { ...scope, ruleId: storedRuleId, revokedAt, points: -30 },
+          },
+        ];
         readIssuance.mockClear().mockResolvedValue(revoked);
         for (const modules of [['insurance'], ['rewards']]) {
-          const disabled = new IssuanceFixtureRecovery(
+          const disabled = IssuanceFixtureRecovery.postgres(
             { ...owner, profile: { ...owner.profile, modules } },
-            storage,
+            db,
+            runId,
           );
           expect(await disabled.reconcile(target, asOf)).toStrictEqual(refused);
         }
@@ -769,36 +737,87 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
           expect(await restart().reconcile(foreignTarget, asOf)).toStrictEqual(refused);
           expect(await restart().checkpoint(foreignTarget, asOf)).toBeNull();
         });
+        for (const wrong of [
+          { grantId: fixtureId('RWD') },
+          { ruleId: fixtureId('RWR') },
+          { issuanceId: 'other-issuance' },
+          { beneficiaryUserId: 'USR-OTHER' },
+        ]) {
+          expect(await restart().reconcile({ ...target, ...wrong }, asOf)).toStrictEqual(refused);
+        }
         expect(readIssuance).not.toHaveBeenCalled();
+        const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
         readIssuance.mockRejectedValueOnce(new Error('Unavailable'));
-        expect(await recover()).toStrictEqual({
-          status: 'REFUSED',
-          reason: 'UPSTREAM_UNAVAILABLE',
-        });
-        for (const invalid of [
+        expect(await recover()).toStrictEqual(unavailable);
+        const unconfirmed = [
           null,
           { ...revoked, organizationId: other },
           { ...revoked, beneficiaryUserId: 'USR-OTHER' },
-        ]) {
+          { ...revoked, issuanceId: 'other-issuance' },
+          { ...revoked, revokedAt: '2026-04-03T00:00:00Z' },
+        ];
+        for (const invalid of unconfirmed) {
           readIssuance.mockResolvedValueOnce(invalid);
           expect(await recover()).toStrictEqual(refused);
         }
         expect(await offsets()).toStrictEqual([]);
+
+        // A separate session must see the grant as locked during confirmation.
+        // SKIP LOCKED also lets the test detect a missing lock without waiting.
+        const unlocked = () => peer.$queryRaw<unknown[]>`
+          SELECT id FROM reward WHERE organization_id = ${tenant} AND id = ${grantId}
+          FOR UPDATE SKIP LOCKED`;
+        let duringConfirmation: unknown[] | undefined;
+        readIssuance.mockImplementationOnce(async () => {
+          duringConfirmation = await unlocked();
+          return revoked;
+        });
+
+        // Abort after the actual INSERT. Only this transaction may observe it.
+        let staged: unknown[] | undefined;
+        let visibleToPeer: unknown[] | undefined;
+        const abortAfterAppend: IssuanceFixtureDatabase = {
+          $transaction: (work, options) =>
+            db.$transaction(async (tx) => {
+              await work(tx);
+              staged = await offsets(tx);
+              visibleToPeer = await offsets(peer);
+              throw new Error('Abort fixture append');
+            }, options),
+        };
+        await expect(restart(abortAfterAppend).reconcile(target, asOf)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+        });
+        expect(duringConfirmation).toStrictEqual([]);
+        expect(await unlocked()).toStrictEqual([{ id: grantId }]);
+        expect(staged).toStrictEqual(linked);
+        expect(visibleToPeer).toStrictEqual([]);
+        expect(await offsets()).toStrictEqual([]);
+        expect(await db.reward.findMany({ where })).toStrictEqual(before);
+
+        readIssuance.mockClear();
         const replay = { status: 'REPLAY', addedPoints: 0 };
-        expect(await Promise.all([recover(), recover()])).toEqual(
+        expect(await Promise.all([recover(), restart(peer).reconcile(target, asOf)])).toEqual(
           expect.arrayContaining([{ status: 'SIMULATED', addedPoints: -30 }, replay]),
         );
+        expect(readIssuance.mock.calls).toStrictEqual([
+          [tenant, issuanceId],
+          [tenant, issuanceId],
+        ]);
+        expect(await offsets()).toStrictEqual(linked);
         expect(await recover()).toStrictEqual(replay);
         readIssuance.mockResolvedValueOnce(issued);
         expect(await recover()).toStrictEqual(refused);
+        readIssuance.mockRejectedValueOnce(new Error('Unavailable'));
+        expect(await recover()).toStrictEqual(unavailable);
+        for (const invalid of unconfirmed) {
+          readIssuance.mockResolvedValueOnce(invalid);
+          expect(await recover()).toStrictEqual(refused);
+        }
+        expect(await recover()).toStrictEqual(replay);
         expect(await db.reward.findMany({ where })).toStrictEqual(before);
         const persisted = await offsets();
-        expect(persisted).toStrictEqual([
-          {
-            grantId,
-            snapshot: { ...scope, ruleId: storedRuleId, revokedAt, points: -30 },
-          },
-        ]);
+        expect(persisted).toStrictEqual(linked);
         await checkRestoredBreakdowns(tenant, other, await restart().checkpoint(target, asOf));
         expect(await db.reward.findMany({ where })).toStrictEqual(before);
         expect(await offsets()).toStrictEqual(persisted);
@@ -813,6 +832,6 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
       });
     }
   } finally {
-    await db.$disconnect();
+    await Promise.all([db.$disconnect(), peer.$disconnect()]);
   }
 });
