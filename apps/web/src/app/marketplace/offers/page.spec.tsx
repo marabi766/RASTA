@@ -23,6 +23,7 @@ import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import ProductOffersPage from '../[productId]/page';
 import ContinueOfferPage from './continue/page';
+import { changeOfferDraft, initialOfferDraft } from './OfferForm';
 import SellerOffersPage from './page';
 import { sellerForm } from './SellerOffersView';
 import { mintReviewFocus, readReviewFocus } from './stock-focus';
@@ -3118,6 +3119,46 @@ describe('seller writes', () => {
     expect(keys.slice(0, 2)).toEqual([form.get('submission'), form.get('submission')]);
     expect(keys[2]).toBeTruthy();
     expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('submits only A’s restored terms after switching A to B and back and pins an uncertain draft to A', async () => {
+    let active = changeOfferDraft(initialOfferDraft(null), { productId: draft.productId });
+    active = changeOfferDraft(active, { name: 'unitPriceMinor', value: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' });
+    active = changeOfferDraft(active, { name: 'availableQuantity', value: '۱۲۳۴' });
+    active = changeOfferDraft(active, { name: 'minimumQuantity', value: '۳' });
+    active = changeOfferDraft(active, { name: 'leadTimeDays', value: '۲' });
+    active = changeOfferDraft(active, { productId: 'PRD_B' });
+    expect(active.values).toEqual({
+      unitPriceMinor: '',
+      availableQuantity: '',
+      minimumQuantity: '۱',
+      leadTimeDays: '',
+    });
+    active = changeOfferDraft(active, { name: 'unitPriceMinor', value: '۱۲۰' });
+    active = changeOfferDraft(active, { name: 'availableQuantity', value: '۹' });
+    active = changeOfferDraft(active, { name: 'minimumQuantity', value: '۲' });
+    active = changeOfferDraft(active, { name: 'leadTimeDays', value: '۰' });
+    active = changeOfferDraft(active, { productId: draft.productId });
+
+    const form = signedForm(null);
+    form.set('publish', 'no');
+    form.set('productId', active.productId);
+    for (const [name, value] of Object.entries(active.values)) form.set(name, value);
+    const calls = jest.mocked(fetch).mockResolvedValueOnce(response({}, 503));
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
+      productId: draft.productId,
+      unitPriceMinor: draft.unitPriceMinor,
+      currency: 'IRR',
+      availableQuantity: draft.availableQuantity,
+      minimumQuantity: draft.minimumQuantity,
+      leadTimeDays: draft.leadTimeDays,
+      publish: false,
+    });
+    form.set('productId', 'PRD_B');
+    await expect(submitSellerOffer(held, form)).resolves.toEqual(held);
+    expect(calls).toHaveBeenCalledTimes(1);
   });
 
   it('replays the exact publication under the same key and pin after an uncertain send', async () => {

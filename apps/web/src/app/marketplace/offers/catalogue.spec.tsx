@@ -1,5 +1,5 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { BASELINE_FIELD, FLASH_PARAM, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
@@ -284,12 +284,15 @@ function withSubmitter<T>(button: HTMLButtonElement, submit: () => T): T {
   }
 }
 
-function fillTerms(form: HTMLFormElement): void {
-  for (const [name, value] of Object.entries({
+function fillTerms(
+  form: HTMLFormElement,
+  values: Readonly<Record<string, string>> = {
     unitPriceMinor: price,
     availableQuantity: '۴',
     leadTimeDays: '۲',
-  })) {
+  },
+): void {
+  for (const [name, value] of Object.entries(values)) {
     fireEvent.change(form.querySelector(`input[name="${name}"]`)!, { target: { value } });
   }
 }
@@ -599,16 +602,84 @@ it('keeps a draft private on retry after a lost response and rejects a publicati
   }
 });
 
-it('locks the selected product and reuses the same key after a mismatched reply', async () => {
+it('clears both active and unselected terms when a new organization opens the same products', () => {
+  jest.clearAllMocks();
+  const products = [first, second];
+  const view = render(sellerForm(seller, null, products));
+  const form = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' }).form!;
+  for (const choice of screen.getAllByRole('radio')) {
+    fireEvent.click(choice);
+    fillTerms(form);
+    fireEvent.change(screen.getByRole('textbox', { name: /حداقل تعداد سفارش/ }), {
+      target: { value: '۳' },
+    });
+  }
+
+  const nextSeller = {
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  };
+  view.rerender(sellerForm(nextSeller, null, products));
+  const priceInput = screen.getByRole('textbox', { name: /قیمت واحد/ });
+  expect(priceInput).toBeDisabled();
+  for (const choice of screen.getAllByRole('radio')) {
+    fireEvent.click(choice);
+    expect(priceInput).toBeEnabled();
+    expect(priceInput).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: /موجودی اعلام‌شده/ })).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: /حداقل تعداد سفارش/ })).toHaveValue('۱');
+    expect(screen.getByRole('textbox', { name: /زمان تأمین/ })).toHaveValue('');
+  }
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('restores each product’s terms on switching and locks the submitted draft after a mismatched reply', async () => {
   const { fields, form, submit, choice } = await selectSecondPart();
-  jest.mocked(callGatewayWrite).mockResolvedValue(response({ ...saved, productId: first.id }));
+  const other = screen.getByRole('radio', { name: /PAD-A/ });
+  const preview = screen.getByRole('status', { name: 'راهنمای تعداد سفارش' });
+  const minimum = screen.getByRole('textbox', { name: /حداقل تعداد سفارش/ });
+  fireEvent.change(minimum, { target: { value: '۳' } });
+  expect(preview).toHaveTextContent('از ۳ تا ۴');
+  fireEvent.click(other);
+  const empty = new FormData(form);
+  expect(empty.getAll('productId')).toEqual([first.id]);
+  expect(empty.get('unitPriceMinor')).toBe('');
+  expect(empty.get('availableQuantity')).toBe('');
+  expect(empty.get('minimumQuantity')).toBe('۱');
+  expect(empty.get('leadTimeDays')).toBe('');
+  expect(preview).toBeEmptyDOMElement();
+  expect(form.checkValidity()).toBe(false);
+
+  const otherTerms = {
+    unitPriceMinor: '۱۲۳',
+    availableQuantity: '۱۱',
+    minimumQuantity: '۵',
+    leadTimeDays: '۷',
+  };
+  fillTerms(form, otherTerms);
+  fireEvent.click(choice);
+  expect(preview).toHaveTextContent('از ۳ تا ۴');
+  fireEvent.click(other);
+  const restored = new FormData(form);
+  for (const [name, value] of Object.entries(otherTerms)) {
+    expect(restored.getAll(name)).toEqual([value]);
+  }
+  fireEvent.click(choice);
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+  jest
+    .mocked(callGatewayWrite)
+    .mockResolvedValue(response({ ...saved, productId: first.id, minimumQuantity: 3 }));
   await act(async () => {
     withSubmitter(submit, () => fireEvent.click(submit));
   });
   expect(callGatewayWrite).toHaveBeenCalledTimes(1);
   const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(choice).toBeDisabled();
-  expect(screen.getByRole('radio', { name: /PAD-A/ })).toBeDisabled();
+  expect(other).toBeDisabled();
+  for (const input of within(form).getAllByRole('textbox')) {
+    expect(input).toHaveAttribute('readonly');
+  }
   expect(new FormData(form).getAll('productId')).toEqual([second.id]);
   await act(async () => {
     fireEvent.click(retry);
@@ -617,7 +688,7 @@ it('locks the selected product and reuses the same key after a mismatched reply'
   expect(callGatewayWrite).toHaveBeenCalledTimes(2);
   for (const [call] of jest.mocked(callGatewayWrite).mock.calls) {
     expect(call.idempotencyKey).toBe(fields.get('submission'));
-    expect(call.body).toMatchObject({ productId: second.id, unitPriceMinor: price, publish: true });
+    expect(call.body).toEqual({ ...terms, minimumQuantity: 3, publish: true });
   }
 });
 
