@@ -691,6 +691,8 @@ describe('province recovery evidence', () => {
       const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
       const repairPicker = 'جایگزینی فایل پشتیبان مقصد';
       const drillPicker = 'انتخاب گزارش تمرین بازیابی مقصد';
+      const recheckDrill = { name: 'بررسی دوبارهٔ گزارش تمرین مقصد' };
+      const clearDrill = { name: 'پاک کردن گزارش تمرین مقصد' };
       const drillPrevious = previousFile + ' در تمرین مقصد';
       const drillCandidate = candidateFile + ' در تمرین مقصد';
       const drillProfile = 'اثر انگشت مورد انتظار نمایهٔ پیشنهادی در تمرین مقصد';
@@ -733,12 +735,17 @@ describe('province recovery evidence', () => {
         );
       }
 
-      async function matchDestinationRehearsal(): Promise<void> {
-        chooseLists();
+      async function verifyDestinationDumps(manifest = setManifest): Promise<void> {
+        chooseLists(manifest);
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
         await screen.findByLabelText(drillPicker);
-        replace(drillPicker, file(rehearsal));
+      }
+
+      async function matchDestinationRehearsal(input = file(rehearsal)): Promise<void> {
+        await verifyDestinationDumps();
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
+        replace(drillPicker, input);
         await screen.findByText(drillMatched);
       }
 
@@ -984,21 +991,25 @@ describe('province recovery evidence', () => {
         expect(screen.getByText(/اثر انگشت نمایهٔ پیشنهادی هنوز بررسی نشده است/)).toBeVisible();
       });
 
-      it('rejects source evidence even with the reviewed digest and requires every destination service', async () => {
+      it('rejects a different profile or missing services on selection and after dump rechecks', async () => {
         render(destination());
-        chooseLists();
-        await screen.findByLabelText(destinationPicker);
-        replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
+        await verifyDestinationDumps();
         replace(
           drillPicker,
           file(reportText({ recovery: { ...reviewedRecovery, profileDigest: source } })),
         );
         await screen.findByText(drillMismatch);
+        replace(destinationPicker, ...files);
+        fireEvent.click(await screen.findByRole('button', recheckDrill));
+        await screen.findByText(drillMismatch);
+        expect(screen.queryByLabelText(drillPrevious)).toBeNull();
         replace(
           drillPicker,
           file(reportText({ recovery: reviewedRecovery, databases: databases.slice(1) })),
         );
+        await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
+        replace(destinationPicker, ...files);
+        fireEvent.click(await screen.findByRole('button', recheckDrill));
         await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
         expect(screen.queryByText(drillMatched)).toBeNull();
         expect(screen.queryByLabelText(drillCandidate)).toBeNull();
@@ -1035,16 +1046,16 @@ describe('province recovery evidence', () => {
 
       it('limits report reads, retries locally and fails closed if manifest hashing fails', async () => {
         render(destination());
-        chooseLists();
-        await screen.findByLabelText(destinationPicker);
-        replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
+        await matchDestinationRehearsal();
         const text = jest
           .fn()
           .mockRejectedValueOnce(new Error('never-render'))
           .mockResolvedValueOnce(rehearsal);
         replace(drillPicker, { size: MAX_LIST_BYTES + 1, text });
         expect(screen.getByText(/گزارش نهایی تمرین نسخه‌دار/)).toBeVisible();
+        replace(destinationPicker, ...files);
+        await screen.findByText(drillPending);
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
         expect(text).not.toHaveBeenCalled();
         replace(drillPicker, { ...file(rehearsal), text });
         await screen.findByText(/خواندن گزارش تمرین ممکن نشد/);
@@ -1061,29 +1072,102 @@ describe('province recovery evidence', () => {
         expect(screen.getByText(confirmed)).toBeVisible();
       });
 
-      it('forgets matched and in-flight rehearsals on dump replacement, including a one-file repair', async () => {
-        render(destination());
-        await matchDestinationRehearsal();
+      it('rereads the retained drill only on request after repair and requires all comparisons anew', async () => {
+        const { container, request, store, href } = await openReverse();
+        const input = file(rehearsal);
+        const read = jest.spyOn(input, 'text');
+        await matchDestinationRehearsal(input);
+        const before = downloadText(screen.getByRole('link', report));
+        replace(drillPrevious, digestFile(recovery.pin));
+        replace(drillCandidate, digestFile(recovery.rejected.pin));
+        fireEvent.change(screen.getByLabelText(drillProfile), {
+          target: { value: recovery.rejected.profileDigest },
+        });
+        await waitFor(() => {
+          expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched);
+          expect(screen.getByText(pinMatched)).toHaveTextContent(drillProfileMatched);
+        });
 
         replace(destinationPicker, new File([contents[1]], files[0].name), ...files.slice(1));
         expect(screen.queryByText(drillMatched)).toBeNull();
+        expect(screen.queryByText(pinMatched)).toBeNull();
+        expect(screen.queryByLabelText(drillProfile)).toBeNull();
         await screen.findByLabelText(repairPicker);
         expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
         replace(repairPicker, files[0]);
         await screen.findByText(drillPending);
+        expect(read).toHaveBeenCalledTimes(1);
+        const recheck = screen.getByRole('button', recheckDrill);
+        expect(recheck).toHaveAccessibleDescription(/فهرست پشتیبان، نمایه و سرویس‌های فعلی مقصد/);
+        fireEvent.click(recheck);
+        expect(screen.getByLabelText(drillPicker)).toHaveFocus();
+        await screen.findByText(drillMatched);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
+        expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+        expect(screen.getByText(/شناسهٔ ساخت ردشده هنوز بررسی نشده است/)).toBeVisible();
+        expect(screen.getByLabelText(drillProfile)).toHaveValue('');
+        expect(screen.getByText(/اثر انگشت نمایهٔ پیشنهادی هنوز بررسی نشده است/)).toBeVisible();
+        expect(screen.queryByRole('link', { name: /چک‌لیست/ })).toBeNull();
+        expect(downloadText(screen.getByRole('link', report))).toBe(before);
+        expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('binds a retained drill to the exact newly checked manifest even for identical dumps', async () => {
+        render(destination());
+        await matchDestinationRehearsal();
+        replace(drillPrevious, digestFile(recovery.pin));
+        await screen.findByText(pinMatched);
+        await verifyDestinationDumps(setManifest + '\n');
+        expect(screen.queryByText(pinMatched)).toBeNull();
+        expect(screen.queryByLabelText(drillPrevious)).toBeNull();
+        fireEvent.click(screen.getByRole('button', recheckDrill));
+        await screen.findByText(drillMismatch);
+        expect(screen.queryByText(drillMatched)).toBeNull();
+        expect(screen.queryByLabelText(drillCandidate)).toBeNull();
+        expect(screen.getByText(confirmed)).toBeVisible();
+
+        await verifyDestinationDumps();
+        fireEvent.click(screen.getByRole('button', recheckDrill));
+        await screen.findByText(drillMatched);
+        expect(screen.queryByText(pinMatched)).toBeNull();
+      });
+
+      it('discards late drill reads across dump replacement and forgets the file on clear or reset', async () => {
+        render(destination());
+        await matchDestinationRehearsal();
         const late = delayedFile(rehearsal);
+        const read = jest.spyOn(late.input, 'text');
         replace(drillPicker, late.input);
         replace(destinationPicker, ...files);
         await screen.findByText(drillPending);
         await late.finish();
         expect(screen.queryByText(drillMatched)).toBeNull();
         expect(screen.getByText(drillPending)).toBeVisible();
-        replace(drillPicker, file(rehearsal));
+        fireEvent.click(screen.getByRole('button', recheckDrill));
         await screen.findByText(drillMatched);
-        fireEvent.click(screen.getByRole('button', { name: 'پاک کردن گزارش تمرین مقصد' }));
+        expect(read).toHaveBeenCalledTimes(2);
+        fireEvent.click(screen.getByRole('button', clearDrill));
         expect(screen.getByText(drillPending)).toBeVisible();
         expect(screen.getByLabelText(drillPicker)).toHaveFocus();
         expect(screen.getByText(confirmed)).toBeVisible();
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
+
+        replace(drillPicker, file(rehearsal));
+        await screen.findByText(drillMatched);
+        fireEvent.click(screen.getByRole('button', reset));
+        await verifyDestinationDumps();
+        expect(screen.queryByRole('button', recheckDrill)).toBeNull();
+        expect(screen.getByText(drillPending)).toBeVisible();
       });
 
       it('checks the complete unordered set, blocks a corrupt retry and forgets evidence on draft edits', async () => {
