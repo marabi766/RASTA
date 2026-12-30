@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
-import { PURCHASE_REWARDS } from '@/app/nav';
+import { AGGREGATIONS, PURCHASE_REWARDS, SUPPLIER_INVITATIONS } from '@/app/nav';
 import { returnDetailHref } from '@/app/returns/ReturnsScreen';
 import { walletReviewHref } from '@/app/wallet/transaction-navigation';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -21,6 +21,7 @@ import { canReadPlatformOrganizations } from '@/server/platform-organizations';
 import { moduleEnabled } from '@/server/province';
 import { registrationAgenda } from '@/server/province-overview';
 import { canReadRewardRules } from '@/server/rewards-rules';
+import { discoveryViews } from '@/server/rfq-capability';
 import type { WebSession } from '@/server/session';
 import {
   actingOrganizationId,
@@ -75,11 +76,13 @@ export async function Center({
   const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
   const hasPayment = inbox?.items.some(({ paymentHistory }) => paymentHistory);
   const hasRewardRules = inbox?.items.some(({ rewardRules }) => rewardRules);
+  const hasRfqInvitation = inbox?.items.some(({ rfqInvitation }) => rfqInvitation);
   const hasSupplier = inbox?.items.some(({ supplierId }) => supplierId);
   const navigation =
     hasInsurance ||
     hasPayment ||
     hasRewardRules ||
+    hasRfqInvitation ||
     hasSupplier ||
     inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
@@ -92,6 +95,15 @@ export async function Center({
       ? supplierActor(session)
       : null;
   const canOpenSupplier = actor && organizationId && canActAsSupplier(actor, organizationId);
+  // The personal invitation audience is narrower than the configurable discovery grant.
+  const recipientRoles = hasRfqInvitation ? sessionWriteRoles(session) : null;
+  const rfqInvitationHref =
+    recipientRoles?.includes('SUPPLIER') &&
+    !recipientRoles.includes('UNION_ADMIN') &&
+    navigation.some(({ destination }) => destination === SUPPLIER_INVITATIONS) &&
+    discoveryViews(session).includes('supplier')
+      ? personalNoticeHref(session, AGGREGATIONS, { view: 'supplier' })
+      : undefined;
   const canOpenRewards = navigation.some(({ destination }) => destination === PURCHASE_REWARDS);
   // Grants and levels cover any activity. Rule receipts require separate read access.
   const rewardsHref = canOpenRewards ? personalNoticeHref(session, PURCHASE_REWARDS) : undefined;
@@ -136,6 +148,9 @@ export async function Center({
           : {}),
         ...(rewardRulesHref && message.rewardRules
           ? { detail: { href: rewardRulesHref, label: 'مشاهدهٔ قواعد پاداش' } }
+          : {}),
+        ...(rfqInvitationHref && message.rfqInvitation
+          ? { detail: { href: rfqInvitationHref, label: 'مشاهدهٔ دعوت‌نامه‌های استعلام قیمت' } }
           : {}),
         ...(canOpenOrders && message.orderId
           ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }

@@ -1,10 +1,12 @@
 import {
   ID_PREFIXES,
   RETURN_REQUEST_AGGREGATE,
+  RFQ_AGGREGATE,
   ULID_REGEX,
   assetIdSchema,
   prefixedIdSchema,
   returnResolvedPayloadSchema,
+  rfqIssuedPayloadSchema,
   seedIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
@@ -45,6 +47,7 @@ const qualificationId = z
   .refine((id) => ULID_REGEX.test(id.slice(QUALIFICATION_PREFIX.length)));
 const supplierId = prefixedIdSchema(ID_PREFIXES.supplier);
 const SUPPLIER_PATH = /^\/suppliers\/([^/?#]+)$/;
+const RFQ_INVITATION_PATH = /^\/procurement\/discovery\?view=supplier$/;
 const subjectDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const paymentSubject = z.discriminatedUnion('ruleKey', [
   z.object({
@@ -68,6 +71,7 @@ type InboxItem = z.infer<typeof message> & {
   paymentHistory?: true;
   reward?: true;
   rewardRules?: true;
+  rfqInvitation?: true;
   orderId?: string;
   returnId?: string;
   supplierId?: string;
@@ -104,6 +108,16 @@ function inboxItem({
       actionPath === '/rewards' &&
       subjectDigest.safeParse(subjectId).success
       ? { ...item, reward: true }
+      : item;
+  }
+  if (typeof ruleKey === 'string' && ruleKey.startsWith('rfq.')) {
+    // The supplier list checks invitations for the current tenant. Never forward a buyer's RFQ ID.
+    return ruleKey === 'rfq.invited' &&
+      subjectType === RFQ_AGGREGATE &&
+      typeof actionPath === 'string' &&
+      RFQ_INVITATION_PATH.test(actionPath) &&
+      rfqIssuedPayloadSchema.shape.rfqId.safeParse(subjectId).success
+      ? { ...item, rfqInvitation: true }
       : item;
   }
   if (typeof ruleKey === 'string' && ruleKey.startsWith('supplier.')) {

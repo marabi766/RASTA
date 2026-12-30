@@ -70,9 +70,13 @@ function noticeOwnerTag(session: WebSession): string | undefined {
 }
 
 /** Personal notices must stop before a page falls back to another owner's default view. */
-export function personalNoticeHref(session: WebSession, path: string): string | undefined {
+export function personalNoticeHref(
+  session: WebSession,
+  path: string,
+  params: Readonly<Record<string, string | null | undefined>> = {},
+): string | undefined {
   const owner = noticeOwnerTag(session);
-  return owner ? pageHref(session, path, { [NOTICE_OWNER]: owner }) : undefined;
+  return owner ? pageHref(session, path, { ...params, [NOTICE_OWNER]: owner }) : undefined;
 }
 
 /**

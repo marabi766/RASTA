@@ -4,6 +4,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import AssetDossierPage from '@/app/assets/[id]/page';
 import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
+import DiscoveryPage from '@/app/procurement/discovery/page';
 import ReturnPage from '@/app/returns/[id]/page';
 import RewardsPage from '@/app/rewards/page';
 import RewardRulesPage from '@/app/rewards/rules/page';
@@ -81,8 +82,8 @@ jest.mock('@/server/env', () => ({
     WEB_CONTRACT_READER_ROLES: [],
     WEB_PROCUREMENT_DEMAND_ROLES: [],
     WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: [],
-    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: [],
-    WEB_PROCUREMENT_SUPPLIER_ROLES: [],
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
   }),
 }));
 jest.mock('@/server/gateway', () => ({
@@ -759,6 +760,195 @@ describe('simulated payment notices', () => {
   });
 });
 
+function supplierSession(roles: string[], claims: Record<string, unknown> = {}): WebSession {
+  return {
+    ...session,
+    accessToken: actingAccessToken('ORG-TEST-A', [], {
+      org_ids: organizations,
+      org_roles: ['ORG-TEST-A:SUPPLIER', ...roles.map((role) => 'ORG-TEST-B:' + role)],
+      rasta_uid: member.userId,
+      ...claims,
+    }),
+  };
+}
+
+describe('confidential RFQ invitations', () => {
+  const notice = {
+    ...unread,
+    ruleKey: 'rfq.invited',
+    subjectType: 'Rfq',
+    subjectId: 'RFQ_' + '1'.repeat(26),
+    actionPath: '/procurement/discovery?view=supplier',
+  };
+  const name = 'مشاهدهٔ دعوت‌نامه‌های استعلام قیمت';
+  const owner = supplierSession(['SUPPLIER']);
+  const discoveryPages = process.env.WEB_HAS_DISCOVERY_PAGES;
+
+  beforeEach(() => {
+    process.env.WEB_HAS_DISCOVERY_PAGES = 'true';
+  });
+
+  afterEach(() => {
+    if (discoveryPages === undefined) delete process.env.WEB_HAS_DISCOVERY_PAGES;
+    else process.env.WEB_HAS_DISCOVERY_PAGES = discoveryPages;
+  });
+
+  function follow(url: URL): ReturnType<typeof DiscoveryPage> {
+    return DiscoveryPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+  }
+
+  it('opens only the signed-in supplier list under the same tenant and reader', async () => {
+    current.mockResolvedValue(owner);
+    deliverNotices(notice);
+    const view = render(await inboxPage());
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: [{ ...unread, rfqInvitation: true }],
+      hasMore: false,
+    });
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe('/procurement/discovery');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      view: 'supplier',
+      ctx: pageContext(owner),
+      noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(view.container.innerHTML).not.toContain(notice.subjectId);
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_/);
+    gateway.mockResolvedValueOnce({
+      correlationId: 'test',
+      data: {
+        items: [
+          {
+            id: notice.subjectId,
+            organizationId: 'ORG-TEST-A',
+            productId: 'product-marker',
+            aggregationId: 'AGG-private',
+            procurementNature: 'INQUIRY',
+            version: 1,
+            status: 'PUBLISHED',
+            closedAt: null,
+            cancelledAt: null,
+            totalQuantity: 3,
+            issuedAt: '2026-12-16T08:00:00.000Z',
+            quotationClosingAt: '2026-12-20T08:00:00.000Z',
+            quotations: [{ price: 'sealed-marker' }],
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    view.rerender(await follow(url));
+    expect(view.container).toHaveTextContent('product-marker');
+    expect(view.container.innerHTML).not.toMatch(/AGG-private|sealed-marker/);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(gateway.mock.calls[1]?.[0].path).toBe('/v1/rfqs?side=SUPPLIER&limit=20');
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+        member.organizationId,
+      );
+    }
+
+    gateway.mockClear();
+    current.mockResolvedValue(null);
+    await expect(follow(url)).rejects.toThrow('/login?returnTo=');
+    for (const changed of [
+      { ...owner, organizationId: 'ORG-TEST-A' },
+      { ...owner, subject: 'different-reader' },
+      supplierSession(['SUPPLIER'], { rasta_uid: 'USR-OTHER' }),
+      supplierSession(['ORGANIZATION_ADMIN']),
+      supplierSession(['OPERATOR']),
+      supplierSession(['SUPPLIER', 'AUDITOR']),
+      supplierSession(['SUPPLIER'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+    ]) {
+      current.mockResolvedValue(changed);
+      await expect(follow(url)).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['procurement', ['parts']],
+    ['rfq', ['procurement']],
+  ] as const)('hides the link and refuses a saved link with %s disabled', async (_, modules) => {
+    current.mockResolvedValue(owner);
+    deliverNotices(notice);
+    const view = render(await inboxPage());
+    const url = new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
+    const profile = jest.replaceProperty(
+      process.env,
+      'RASTA_PROVINCE_PROFILE',
+      JSON.stringify({ provinceId: 'test', modules }),
+    );
+    try {
+      deliverNotices(notice);
+      view.rerender(await inboxPage());
+      expect(screen.queryByRole('link', { name })).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(2);
+      gateway.mockClear();
+      await expect(follow(url)).rejects.toThrow('not found');
+      expect(gateway).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      profile.restore();
+    }
+  });
+
+  it('keeps the invitation inert in a build without discovery pages', async () => {
+    process.env.WEB_HAS_DISCOVERY_PAGES = 'false';
+    current.mockResolvedValue(owner);
+    deliverNotices(notice);
+    render(await inboxPage());
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['supplier only in another organization', supplierSession(['OPERATOR'])],
+    ['buyer', supplierSession(['ORGANIZATION_ADMIN'])],
+    ['auditor', supplierSession(['SUPPLIER', 'AUDITOR'])],
+    [
+      'system administrator',
+      supplierSession(['SUPPLIER'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+    ],
+    ['union administrator', supplierSession(['SUPPLIER', 'UNION_ADMIN'])],
+  ] as const)('does not offer a personal link to a %s', async (_, reader) => {
+    current.mockResolvedValue(reader);
+    deliverNotices(notice);
+    render(await inboxPage());
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ruleKey: 'rfq.other' },
+    { subjectType: 'Order' },
+    { subjectId: 'RFQ_bad' },
+    { actionPath: '/procurement/discovery?view=buyer' },
+    { actionPath: notice.actionPath + '&view=buyer' },
+    { actionPath: notice.actionPath + '#quotation' },
+    { actionPath: notice.actionPath + '\n' },
+    { actionPath: [notice.actionPath] },
+    { actionPath: 'https://external.test' + notice.actionPath },
+    { subjectType: 'Order', subjectId: orderId, actionPath: '/orders/' + orderId },
+  ])('keeps an invalid invitation inert %j', async (fields) => {
+    current.mockResolvedValue(owner);
+    deliverNotices({ ...notice, ...fields });
+    render(await inboxPage());
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: [unread],
+      hasMore: false,
+    });
+    expect(screen.queryByRole('link', { name })).toBeNull();
+  });
+});
+
 describe('supplier qualification decisions', () => {
   const openSupplier = 'مشاهدهٔ پروندهٔ تأمین‌کننده';
   const supplierId = 'SUP_' + '1'.repeat(26);
@@ -769,18 +959,6 @@ describe('supplier qualification decisions', () => {
     subjectId: 'QLF_' + '2'.repeat(26),
     actionPath: '/suppliers/' + supplierId,
   };
-
-  function supplierSession(roles: string[], claims: Record<string, unknown> = {}): WebSession {
-    return {
-      ...session,
-      accessToken: actingAccessToken('ORG-TEST-A', [], {
-        org_ids: organizations,
-        org_roles: ['ORG-TEST-A:SUPPLIER', ...roles.map((role) => 'ORG-TEST-B:' + role)],
-        rasta_uid: member.userId,
-        ...claims,
-      }),
-    };
-  }
 
   it.each([
     ['supplier.qualified', 'SUPPLIER'],
