@@ -111,12 +111,22 @@ describe('a declined refund replayed over HTTP (real database)', () => {
 
     // Recorded as the key's completed outcome — the status and a closed name,
     // nothing the refusal carried (S-09).
-    expect(await idempotencyRow(key)).toMatchObject({
+    const recorded = await idempotencyRow(key);
+    expect(recorded).toMatchObject({
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'REFUND_DECLINED' },
       claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
+
+    const receipt = await request(http)
+      .post(`/v1/payment-intents/${intentId}/refund/receipt`)
+      .set('authorization', `Bearer ${operator()}`)
+      .set('idempotency-key', key)
+      .send({ reason: 'refund the provider declines' })
+      .expect(422);
+    expect(receipt.body).toMatchObject({ code: first.body.code, message: first.body.message });
+    expect(await idempotencyRow(key)).toEqual(recorded);
 
     // The same request, the same key: the recorded refusal, and nothing run.
     const replay = await refund(intentId, key).expect(422);

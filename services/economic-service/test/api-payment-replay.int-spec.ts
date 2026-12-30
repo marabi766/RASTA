@@ -105,6 +105,13 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .set('authorization', authorization)
       .query({ pendingRefund: 'true', ...page });
 
+  const refundReceipt = (intentId: string, key: string, reason: string, organization = org) =>
+    request(http)
+      .post(`/v1/payment-intents/${intentId}/refund/receipt`)
+      .set('authorization', asPlatform(organization))
+      .set('idempotency-key', key)
+      .send({ reason });
+
   async function loseRefund(organization: string, refundId: string): Promise<void> {
     provider.loseNextRefund = true;
     await request(http)
@@ -263,6 +270,14 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       return String(detail.body.refundJournalPostedAt);
     };
     const postedAt = await check();
+    const receipt = await refundReceipt(paymentIntentId, key, 'sample refund')
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
+    expect(receipt.body.reversalJournalId).toBe(body.reversalJournalId);
+    expect(receipt.body).not.toHaveProperty('balances');
+    await refundReceipt(paymentIntentId, key, 'different reason').expect(409);
+    await refundReceipt(paymentIntentId, key, 'sample refund', foreignOrg).expect(404);
+    await refundReceipt(paymentIntentId, id('missing-refund'), 'sample refund').expect(404);
     expect((await refund()).body).toEqual(body);
     expect(await check()).toBe(postedAt);
     await request(http)
@@ -297,12 +312,15 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
     expect(first.body).toMatchObject({ status: 'CAPTURED', simulated: true });
 
     provider.loseNextRefund = true;
+    const lostKey = id('replay-lost-refund');
+    const reason = 'the provider answer will be lost';
     const refund = await request(http)
       .post(`/v1/payment-intents/${first.body.paymentIntentId}/refund`)
       .set('authorization', asPlatform())
-      .set('idempotency-key', id('replay-lost-refund'))
-      .send({ reason: 'the provider answer will be lost' });
+      .set('idempotency-key', lostKey)
+      .send({ reason });
     expect(refund.status).toBeGreaterThanOrEqual(500);
+    await refundReceipt(first.body.paymentIntentId, lostKey, reason).expect(404);
 
     // The historical response, byte for byte.
     const replay = await topUp(key);
@@ -408,7 +426,15 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
 
       // Active again: the retry records the reversal, without the provider.
       await setWalletStatus(walletId, 'ACTIVE');
+      const receipt = () => refundReceipt(intentId, key, 'the suite refunds', pendingOrg);
+      await receipt().expect(404);
+      expect((await intentOf(intentId, pendingOrg)).body.failureReason).toBe(
+        'REFUNDED_NOT_REVERSED',
+      );
       const done = await refund(intentId, key).expect(200);
+      expect((await receipt().expect(200)).body.reversalJournalId).toBe(
+        done.body.reversalJournalId,
+      );
       expect(done.body).toMatchObject({
         paymentIntentId: intentId,
         reversalJournalId: expect.any(String),

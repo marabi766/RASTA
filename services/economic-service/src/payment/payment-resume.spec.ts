@@ -1,6 +1,18 @@
+import type { Server } from 'node:http';
 import { inspect } from 'node:util';
+import { type INestApplication, VersioningType } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
+import type { Logger } from '@rasta/logging';
+import {
+  AllExceptionsFilter,
+  createSystemContext,
+  RastaError,
+  RolesGuard,
+  runWithContext,
+} from '@rasta/nest-common';
+import type { NextFunction, Request, Response } from 'express';
+import request from 'supertest';
 import type * as Ulid from 'ulid';
 import responses from '../../../../packages/testing/fixtures/wallet-top-up-responses.json';
 import { refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
@@ -869,6 +881,9 @@ const operatorAttempt = {
   idempotencyKey: key + ':refund',
 };
 
+const refundKey = 'sample-refund-key';
+const refundReason = 'sample refund';
+
 function refundRetry(outcome: 'REFUNDED' | 'FAILED', terms = defaultTerms) {
   const f = retry('purged', 'CAPTURED', terms);
   Object.assign(f.intent, simulated);
@@ -908,9 +923,9 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED', terms = defaultTerms) {
     f.reversal.reversalReason = reason;
     return { id: f.reversal.id };
   });
-  const request = (actor = creator, reason = 'sample refund') =>
+  const request = (actor = creator, reason = refundReason) =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
-      controller.refund(f.intent.id, 'sample-refund-key', { reason }),
+      controller.refund(f.intent.id, refundKey, { reason }),
     );
   const once = (): void => {
     expect(place).toHaveBeenCalledTimes(1);
@@ -3158,6 +3173,222 @@ it('rechecks a pending reversal without another provider call', async () => {
   expect(f.provider.refund).not.toHaveBeenCalled();
   expect(f.ledger.enqueue).not.toHaveBeenCalled();
   expectNoRecording(f);
+});
+
+describe('POST /v1/payment-intents/:id/refund/receipt', () => {
+  let app: INestApplication<Server>;
+  let f: ReturnType<typeof refundRetry>;
+  let caller = creator;
+  const lookup = (id = f.intent.id) =>
+    request(app.getHttpServer()).post(`/v1/payment-intents/${id}/refund/receipt`);
+  const read = (reason = refundReason, id = f.intent.id) =>
+    lookup(id).set('Idempotency-Key', refundKey).send({ reason });
+
+  beforeEach(async () => {
+    f = refundRetry('REFUNDED');
+    caller = { ...creator, roles: ['SYSTEM_ADMIN'] };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [PaymentController],
+      providers: [
+        RolesGuard,
+        { provide: PaymentService, useValue: f.payments },
+        { provide: IdempotencyStore, useValue: f.store },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    app.enableVersioning({ type: VersioningType.URI });
+    app.use((_req: Request, _res: Response, next: NextFunction) => runWithContext(caller, next));
+    app.useGlobalGuards(app.get(RolesGuard));
+    app.useGlobalFilters(
+      new AllExceptionsFilter({
+        error: jest.fn(),
+        warn: jest.fn(),
+        debug: jest.fn(),
+      } as unknown as Logger),
+    );
+    await app.init();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  // Take the baseline after the command or reconciler has done its own work.
+  function watchEffects(): () => void {
+    const effects = [
+      jest.spyOn(f.store, 'run'),
+      jest.spyOn(f.payments, 'refund'),
+      f.keys.create,
+      f.keys.updateMany,
+      f.keys.deleteMany,
+      f.lockIntent,
+      f.lock,
+      f.tx.paymentIntent.update,
+      f.place,
+      f.provider.refund,
+      f.release,
+      f.tx.walletHold.updateMany,
+      f.tx.transaction.create,
+      f.ledger.post,
+      f.ledger.reverse,
+      f.ledger.enqueue,
+      ...Object.values(f.reconciliation),
+    ];
+    const before = effects.map((effect) => effect.mock.calls.length);
+    return () => effects.forEach((effect, i) => expect(effect).toHaveBeenCalledTimes(before[i]));
+  }
+
+  it('repeats only the verified simulated receipt after subsequent wallet activity', async () => {
+    const original = await f.request();
+    const unchanged = watchEffects();
+    Object.assign(f.wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
+    for (const role of ['SYSTEM_ADMIN', 'UNION_ADMIN']) {
+      caller = { ...creator, roles: [role] };
+      const response = await read(`  ${refundReason}  `)
+        .expect(200)
+        .expect('Cache-Control', 'no-store');
+      expect(response.body).toStrictEqual({
+        paymentIntentId: f.intent.id,
+        reversalJournalId: f.reversal.id,
+        amountMinor: f.intent.amountMinor.toString(),
+        currency: f.intent.currency,
+        provider: 'mock',
+        simulated: true,
+        refundedAt: original.refundedAt,
+      });
+    }
+    expect(f.keys.findUnique).toHaveBeenCalledWith({
+      where: {
+        organizationId_endpoint_key: {
+          organizationId,
+          endpoint: 'POST /v1/payment-intents/:id/refund',
+          key: refundKey,
+        },
+      },
+    });
+    f.once();
+    unchanged();
+  });
+
+  it.each(['REFUND_DECLINED', 'REFUND_DECLINED_EARLIER'])(
+    'recovers the recorded 422 for %s without releasing another hold',
+    async (refusal) => {
+      f.provider.refund.mockResolvedValue({ ...operatorAttempt, outcome: 'FAILED' });
+      if (refusal === 'REFUND_DECLINED_EARLIER')
+        f.intent.failureReason = 'REFUND_DECLINED_RELEASE_PENDING';
+      await expect(f.request()).rejects.toMatchObject({ refusal });
+      const unchanged = watchEffects();
+      const decline = await read().expect(422);
+      expect(decline.body.code).toBe('BUSINESS_RULE_VIOLATION');
+      expect(decline.text).not.toContain(refundReason);
+      expect(decline.text).not.toContain(refundKey);
+      await read().expect(422);
+      await read('different reason').expect(409);
+      const other = refusal === 'REFUND_DECLINED' ? 'REFUND_DECLINED_EARLIER' : 'REFUND_DECLINED';
+      f.keys.findUnique.mockResolvedValueOnce({ ...f.row, responseBody: { refusal: other } });
+      await read().expect(500);
+      f.wallet.organizationId = 'ORG_2';
+      await read().expect(404);
+      unchanged();
+    },
+  );
+
+  it.each(['REFUND_REQUESTED', 'REFUND_DECLINED_RELEASE_PENDING'])(
+    'leaves %s untouched when no outcome was recorded',
+    async (marker) => {
+      f.intent.failureReason = marker;
+      f.keys.findUnique.mockResolvedValue(null);
+      const unchanged = watchEffects();
+      await read().expect(404);
+      unchanged();
+    },
+  );
+
+  it.each([REFUND_UNKNOWN, REFUNDED_NOT_REVERSED])(
+    'never resumes %s or attributes later reconciliation to the lost key',
+    async (marker) => {
+      const worker = recoveryWorker(f, 'REFUND');
+      f.intent.failureReason = marker;
+      f.keys.findUnique.mockResolvedValue(null);
+      const pending = watchEffects();
+      await read().expect(404);
+      await read().expect(404);
+      expect(worker.getRefundStatus).not.toHaveBeenCalled();
+      pending();
+      await expect(worker.run()).resolves.toBe('resolved_refunded');
+      expect(f.intent.status).toBe('REFUNDED');
+      const reconciled = watchEffects();
+      await read().expect(404);
+      expect(worker.getRefundStatus).toHaveBeenCalledTimes(marker === REFUND_UNKNOWN ? 1 : 0);
+      reconciled();
+    },
+  );
+
+  it('rejects actor, intent, body and tenant mismatches without exposing the receipt', async () => {
+    await f.request();
+    const unchanged = watchEffects();
+    caller = { ...caller, organizationId: 'ORG_2', organizationIds: ['ORG_2'] };
+    await read().expect(404);
+    expect(f.keys.findUnique).not.toHaveBeenCalled();
+    caller = { ...creator, roles: ['SYSTEM_ADMIN'], subject: 'other-user' };
+    await read().expect(409);
+    caller = { ...caller, subject: creator.subject, issuer: 'other-issuer' };
+    await read().expect(409);
+    caller = { ...creator, roles: ['SYSTEM_ADMIN'] };
+    f.tx.paymentIntent.findUnique.mockResolvedValueOnce({ ...f.intent, id: 'another-intent' });
+    await read(refundReason, 'another-intent').expect(409);
+    await read('different reason').expect(409);
+    f.wallet.organizationId = 'ORG_2';
+    await read().expect(404);
+    unchanged();
+  });
+
+  it('does not trust an intent alone, an expired or incomplete key, or inconsistent evidence', async () => {
+    const original = await f.request();
+    const unchanged = watchEffects();
+    for (const patch of [
+      { state: 'IN_PROGRESS' },
+      { expiresAt: new Date(0) },
+      { claimToken: null },
+      { claimToken: String(f.row.claimToken).split(':')[0] },
+    ]) {
+      f.keys.findUnique.mockResolvedValueOnce({ ...f.row, ...patch });
+      await read().expect(404);
+    }
+    f.keys.findUnique.mockResolvedValueOnce({ ...f.row, actorHash: null });
+    await read().expect(409);
+    f.keys.findUnique.mockResolvedValueOnce({
+      ...f.row,
+      responseBody: {
+        ...original,
+        balances: { ...original.balances, ledgerBalanceMinor: '11', availableBalanceMinor: '11' },
+      },
+    });
+    await read().expect(500);
+    f.reversal.reversalReason = 'different reason';
+    await read().expect(500);
+    unchanged();
+  });
+
+  it('applies refund roles, auditor exclusion and strict validation before any lookup', async () => {
+    const unchanged = watchEffects();
+    for (const roles of [['ORGANIZATION_ADMIN'], ['AUDITOR'], ['UNION_ADMIN', 'AUDITOR']]) {
+      caller = { ...creator, roles };
+      await read().expect(403);
+    }
+    caller = { ...creator, roles: ['SYSTEM_ADMIN'] };
+    await lookup().send({ reason: refundReason }).expect(400);
+    await lookup().set('Idempotency-Key', 'short').send({ reason: refundReason }).expect(400);
+    await lookup()
+      .set('Idempotency-Key', refundKey)
+      .send({ reason: refundReason, extra: true })
+      .expect(400);
+    await read('   ').expect(400);
+    await read('x'.repeat(501)).expect(400);
+    expect(f.tx.paymentIntent.findUnique).not.toHaveBeenCalled();
+    expect(f.keys.findUnique).not.toHaveBeenCalled();
+    unchanged();
+  });
 });
 
 it('replays only the original refund snapshot after later wallet activity', async () => {

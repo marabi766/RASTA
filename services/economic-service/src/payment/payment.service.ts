@@ -69,6 +69,7 @@ import type { ListPaymentsQuery, RefundJournalStatus, TopUpDto } from './dto';
 import {
   TerminalRefusalError,
   type IdempotentAnswer,
+  type ReplayGuard,
   type TerminalRefusals,
 } from '../shared/idempotency';
 import {
@@ -631,22 +632,26 @@ export class PaymentService {
     );
   }
 
-  async refundReplay(
+  /** Authorize before a key conflict could disclose prior use. Recheck the
+   * current intent and wallet when inspecting either kind of recorded answer. */
+  async refundReplayGuard(
     intentId: string,
     reason: string,
-    hasResponse: boolean,
-  ): Promise<PaymentReplay<RefundResultView> | undefined> {
-    const intent = await this.ownIntent(intentId);
-    const wallet = await this.ownWallet(intent.walletId);
-    return replayRefund(
-      this.prisma.client,
-      wallet,
-      intent,
-      reason,
-      this.provider,
-      hasResponse,
-      this.ledger.ownerOf('PAYMENT_CLEARING', wallet.organizationId),
-    );
+  ): Promise<ReplayGuard<unknown, RefundReplay>> {
+    await this.ownIntent(intentId);
+    return async (stored) => {
+      const intent = await this.ownIntent(intentId);
+      const wallet = await this.ownWallet(intent.walletId);
+      return replayRefund(
+        this.prisma.client,
+        wallet,
+        intent,
+        reason,
+        this.provider,
+        stored !== undefined,
+        this.ledger.ownerOf('PAYMENT_CLEARING', wallet.organizationId),
+      );
+    };
   }
 
   /**
@@ -2243,6 +2248,8 @@ export interface TopUpResult {
   simulated: boolean;
   failureReason?: string;
 }
+
+export type RefundReplay = PaymentReplay<RefundResultView> | undefined;
 
 export interface RefundResultView {
   paymentIntentId: string;
