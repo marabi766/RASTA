@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertRolesAdmitted, getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
+import { assertNotAuditor, RULE_ADMIN_ROLES } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { assertOwnRewardRows, type RewardOwner, RewardService } from './reward.service';
 import { LedgerService } from '../ledger/ledger.service';
@@ -13,12 +14,22 @@ import {
   parseContributions,
   participationWindow,
   scoreParticipation,
+  scoreParticipationTerms,
   type ParticipationBreakdown,
+  type ParticipationFact,
   type ParticipationFactRow,
   type ParticipationRuleView,
+  type ParticipationScore,
 } from './participation';
 import type { CreateParticipationRuleDto } from './dto';
 import { lockReadCommitted } from '../prisma/read-committed-lock';
+
+export interface ParticipationPreview extends RewardOwner {
+  asOf: Date;
+  currentVersion: number;
+  current: ParticipationScore | null;
+  proposed: ParticipationScore;
+}
 
 /**
  * The participation score: its rule versions and the caller's breakdown
@@ -77,6 +88,64 @@ export class ParticipationService {
     return { organizationId, userId, breakdown };
   }
 
+  /** Compare only the author's measured activity. Submission still checks the version under lock. */
+  async previewRule(dto: CreateParticipationRuleDto): Promise<ParticipationPreview> {
+    assertNotAuditor();
+    const owner = this.rewards.standingReader();
+    const caller = getContext();
+    if (caller.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
+    assertRolesAdmitted(caller.roles, { required: RULE_ADMIN_ROLES });
+
+    try {
+      return await this.prisma.client.$transaction(
+        async (client): Promise<ParticipationPreview> => {
+          const tx = client as ExtendedPrismaClient;
+          const asOf = await databaseNow(tx);
+          const rule = await this.ruleInForce(tx);
+          const currentVersion = rule?.version ?? 0;
+          assertReplacing(currentVersion, dto.expectedCurrentVersion);
+
+          const proposed = {
+            windowDays: dto.windowDays,
+            contributions: parseContributions(dto.contributions),
+          };
+          // A cap changes what counts, never which facts were measured. Equal
+          // windows can share a single read, including newly proposed kinds.
+          const sameWindow = rule?.windowDays === proposed.windowDays;
+          const currentEvents = rule?.contributions.map((c) => c.triggerEvent) ?? [];
+          const proposedEvents = proposed.contributions.map((c) => c.triggerEvent);
+          const currentCounts = rule
+            ? await this.factCountsIn(
+                tx,
+                owner,
+                participationWindow(rule, asOf),
+                sameWindow ? [...new Set([...currentEvents, ...proposedEvents])] : currentEvents,
+              )
+            : new Map<string, number>();
+          const proposedCounts = sameWindow
+            ? currentCounts
+            : await this.factCountsIn(
+                tx,
+                owner,
+                participationWindow(proposed, asOf),
+                proposedEvents,
+              );
+          return {
+            ...owner,
+            asOf,
+            currentVersion,
+            current: rule ? scoreParticipationTerms(rule, asOf, currentCounts) : null,
+            proposed: scoreParticipationTerms(proposed, asOf, proposedCounts),
+          };
+        },
+        { isolationLevel: 'RepeatableRead' },
+      );
+    } catch (error) {
+      if (error instanceof RastaError) throw error;
+      throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    }
+  }
+
   /**
    * The authenticated reader's score at `asOf`, read in the caller's
    * transaction — so a reader that needs the score with something else (the
@@ -88,24 +157,15 @@ export class ParticipationService {
     asOf: Date,
     limit: number,
   ): Promise<ParticipationBreakdown> {
-    const { organizationId, userId } = this.rewards.standingReader();
+    const owner = this.rewards.standingReader();
+    const { organizationId, userId } = owner;
     const rule = await this.ruleInForce(tx);
     if (!rule) return scoreParticipation({ rule, asOf, factCounts: new Map(), recentFacts: [] });
 
     const { from, to } = participationWindow(rule, asOf);
     const events = rule.contributions.map((contribution) => contribution.triggerEvent);
 
-    const counts = await tx.$queryRaw<(RewardOwner & { triggerEvent: string; facts: number })[]>`
-      SELECT organization_id AS "organizationId", subject_user_id AS "userId",
-             trigger_event AS "triggerEvent", count(*)::int AS "facts"
-        FROM reward_source_evaluation
-       WHERE organization_id = ${organizationId}
-         AND subject_user_id = ${userId}
-         AND occurred_at > ${from} AND occurred_at <= ${to}
-         AND trigger_event = ANY(${events}::text[])
-       GROUP BY organization_id, subject_user_id, trigger_event
-    `;
-    assertOwnRewardRows(counts);
+    const factCounts = await this.factCountsIn(tx, owner, { from, to }, events);
 
     // Each fact's place among its kind in the window decides whether it
     // counted, so the ordinal is taken over the whole window before the
@@ -132,12 +192,27 @@ export class ParticipationService {
     `;
     assertOwnRewardRows(recentFacts);
 
-    return scoreParticipation({
-      rule,
-      asOf,
-      factCounts: new Map(counts.map((row) => [row.triggerEvent, row.facts])),
-      recentFacts,
-    });
+    return scoreParticipation({ rule, asOf, factCounts, recentFacts });
+  }
+
+  private async factCountsIn(
+    tx: ExtendedPrismaClient,
+    { organizationId, userId }: RewardOwner,
+    { from, to }: ParticipationScore['window'],
+    events: ParticipationFact[],
+  ): Promise<ReadonlyMap<string, number>> {
+    const counts = await tx.$queryRaw<(RewardOwner & { triggerEvent: string; facts: number })[]>`
+      SELECT organization_id AS "organizationId", subject_user_id AS "userId",
+             trigger_event AS "triggerEvent", count(*)::int AS "facts"
+        FROM reward_source_evaluation
+       WHERE organization_id = ${organizationId}
+         AND subject_user_id = ${userId}
+         AND occurred_at > ${from} AND occurred_at <= ${to}
+         AND trigger_event = ANY(${events}::text[])
+       GROUP BY organization_id, subject_user_id, trigger_event
+    `;
+    assertOwnRewardRows(counts);
+    return new Map(counts.map((row) => [row.triggerEvent, row.facts]));
   }
 
   /**

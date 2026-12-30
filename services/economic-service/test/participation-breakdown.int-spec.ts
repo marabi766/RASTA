@@ -447,6 +447,47 @@ describe('participation breakdown (COM-012)', () => {
       facts.aliceInB = await usage(orgB, ALICE);
     });
 
+    it('previews a wider window and a different cap only on the author’s facts in each organization', async () => {
+      const version = await currentVersion();
+      const proposal = {
+        expectedCurrentVersion: version,
+        windowDays: 45,
+        contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 4, maxPerWindow: 3 }],
+      };
+      for (const [organizationId, currentScore, factsInWindow, counted] of [
+        [orgA, 9, 4, 3],
+        [orgB, 2, 1, 1],
+      ] as const) {
+        const token = as(ALICE, organizationId, ['SYSTEM_ADMIN']);
+        const standing = () =>
+          request(http).get('/v1/rewards/me').set('authorization', token).expect(200);
+        const before = await standing();
+        const response = await request(http)
+          .post('/v1/rewards/participation-rules/preview')
+          .set('authorization', token)
+          .send(proposal)
+          .expect(200);
+        expect(response.body).toMatchObject({
+          organizationId,
+          userId: ALICE,
+          previewOnly: true,
+          spendable: false,
+          currentVersion: version,
+          current: { score: currentScore },
+          proposed: {
+            score: counted * 4,
+            breakdown: [{ triggerEvent: 'USAGE_RECORDED', facts: factsInWindow, counted }],
+          },
+        });
+        const after = await standing();
+        expect(after.body.balance).toEqual(before.body.balance);
+        expect(after.body.rewards).toEqual(before.body.rewards);
+      }
+      expect(await currentVersion()).toBe(version);
+      const unchanged = await participation(as(ALICE, orgA)).expect(200);
+      expect(unchanged.body).toMatchObject({ score: 9, rule: { version, windowDays: 30 } });
+    });
+
     it('is its breakdown: counted × weight per kind, capped, under the version it names', async () => {
       const version = await currentVersion();
       const response = await participation(as(ALICE, orgA)).expect(200);
