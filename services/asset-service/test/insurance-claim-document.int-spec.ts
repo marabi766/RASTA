@@ -264,6 +264,14 @@ describe('documents on an insurance claim (Q-128)', () => {
       await expect(reject(reviewed.documentSetVersion)).rejects.toMatchObject({
         code: 'OPTIMISTIC_LOCK_FAILED',
       });
+      await expect(
+        asActor(admin(org.a), () =>
+          claims.decide(assetId, claimId, {
+            decision: 'APPROVED',
+            documentSetVersion: removed.documentSetVersion,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
       expect(await read()).toEqual(removed);
       expect(await outboxFor(claimId)).toEqual(beforeDecision);
 
