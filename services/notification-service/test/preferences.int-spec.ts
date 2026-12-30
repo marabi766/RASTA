@@ -496,9 +496,12 @@ describe('preferences decide who is told', () => {
     walletOpeningNotice,
   ];
   it.each(financeNotices)('limits $ruleKey to consenting organization admins', async (notice) => {
-    const payer = organization();
-    const payee = organization();
-    const otherOrganizationId = organization();
+    // Financial events use the public contract for every party identifier.
+    // Use valid IDs so a foreign envelope actually reaches the tenant check.
+    const payer = 'ORG_' + ulid();
+    const payee = 'ORG_' + ulid();
+    const otherOrganizationId = 'ORG_' + ulid();
+    organizations.push(payer, payee, otherOrganizationId);
     const isPayee = notice.ruleKey === settlementPayeeNotice.ruleKey;
     const organizationId = isPayee ? payee : payer;
     const counterparty = isPayee ? payer : payee;
@@ -553,6 +556,12 @@ describe('preferences decide who is told', () => {
       current.recipients.answers.set(counterparty, [{ userId: admin, role: 'ORGANIZATION_ADMIN' }]);
     }
     const topic = SOURCE_TOPICS.economic;
+    // Retain separate coverage of the malformed identifier rejection before routing.
+    await expect(
+      deliver(current, notice.createEvent('ORG_INVALID_' + ulid(), payee), topic),
+    ).rejects.toMatchObject({
+      reason: 'PAYLOAD_INVALID',
+    });
     await expect(
       deliver(current, { ...event, streamKey: 'TXN_' + ulid() }, topic),
     ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
@@ -561,6 +570,7 @@ describe('preferences decide who is told', () => {
     ).rejects.toMatchObject({
       reason: 'TENANT_MISMATCH',
     });
+    expect(current.recipients.queries).toHaveLength(0);
     expect(await rowsFor(w.prisma, organizationId)).toMatchObject({ intents: [], inApp: [] });
     expect(await rowsFor(w.prisma, counterparty)).toMatchObject({ intents: [], inApp: [] });
     await deliver(current, event, topic);
