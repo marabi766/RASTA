@@ -1,5 +1,32 @@
 import { provinceApiModule, type ProvinceModule, type ProvinceService } from '@rasta/config';
 
+// Transaction types and business lines are independent filters (ADR-045).
+// Aggregating demand alone never grants access to confidential RFQ orders.
+export const provinceTransactionRules = [
+  { dimension: 'types', id: 'WALLET_TOP_UP', required: undefined },
+  { dimension: 'types', id: 'MARKETPLACE_ORDER', required: 'parts' },
+  { dimension: 'types', id: 'PROCUREMENT_ORDER', required: 'rfq' },
+  { dimension: 'lines', id: 'PARTS', required: 'parts' },
+  { dimension: 'lines', id: 'PROCUREMENT', required: 'rfq' },
+  { dimension: 'lines', id: 'INSURANCE', required: 'insurance' },
+] as const satisfies readonly {
+  dimension: 'types' | 'lines';
+  id: string;
+  required: ProvinceModule | undefined;
+}[];
+
+type TransactionScopeId = (typeof provinceTransactionRules)[number]['id'];
+
+export function provinceTransactionScope(
+  moduleEnabled: (required: ProvinceModule | undefined) => boolean,
+): Readonly<Record<'types' | 'lines', readonly TransactionScopeId[]>> {
+  const scope: Record<'types' | 'lines', TransactionScopeId[]> = { types: [], lines: [] };
+  for (const { dimension, id, required } of provinceTransactionRules) {
+    if (moduleEnabled(required)) scope[dimension].push(id);
+  }
+  return scope;
+}
+
 /** A shared service does not grant its module-specific operations, e.g. parts returns. */
 export function provinceApiAvailable(
   pathname: string,

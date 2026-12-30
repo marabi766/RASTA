@@ -9,7 +9,7 @@ import {
 
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 
-import { provinceApiAvailable } from '@/lib/province-api';
+import { provinceApiAvailable, provinceTransactionScope } from '@/lib/province-api';
 
 // Next may load separate server bundles for middleware, instrumentation and actions.
 // Each validates the same deployment setting before its first use.
@@ -65,19 +65,7 @@ export function transactionScope(): {
   readonly types: readonly string[];
   readonly lines: readonly string[];
 } {
-  const types = ['WALLET_TOP_UP'];
-  const lines: string[] = [];
-  if (moduleEnabled('parts')) {
-    types.push('MARKETPLACE_ORDER');
-    lines.push('PARTS');
-  }
-  // Demand aggregation alone does not enable confidential RFQ orders.
-  if (moduleEnabled('rfq')) {
-    types.push('PROCUREMENT_ORDER');
-    lines.push('PROCUREMENT');
-  }
-  if (moduleEnabled('insurance')) lines.push('INSURANCE');
-  return { types, lines };
+  return provinceTransactionScope(moduleEnabled);
 }
 
 function serviceEnabled(service: ProvinceService): boolean {

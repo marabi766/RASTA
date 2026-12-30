@@ -319,6 +319,150 @@ const requiredOperations = () => within(screen.getByRole('group', { name: 'عم�
 const requiredRfq = 'بررسی استعلام محرمانهٔ قیمت';
 const requiredDemands = 'تجمیع نیازهای خرید گروهی';
 const fileConflict = 'با اعمال این فایل، عملیات ضروری مسدود می‌شوند.';
+const procurementOrders = 'سوابق سفارش‌های استعلام محرمانهٔ قیمت';
+const procurementLine = 'سوابق حوزهٔ تدارکات';
+const historyImpact = () => within(screen.getByRole('group', { name: 'اثر طرح بر سوابق کیف پول' }));
+const restoreRfqHistory = 'بازگرداندن «استعلام محرمانهٔ قیمت» برای حفظ سوابق کیف پول';
+
+function withDeploymentGates(
+  profile: string,
+  verify: (gates: typeof import('@/server/province')) => void,
+): void {
+  // The server caches the deployment profile on first use. Check each projection in isolation.
+  const settings = jest.replaceProperty(process, 'env', {
+    NODE_ENV: 'test',
+    RASTA_PROVINCE_PROFILE: profile,
+  });
+  try {
+    jest.isolateModules(() => {
+      verify(jest.requireActual<typeof import('@/server/province')>('@/server/province'));
+    });
+  } finally {
+    settings.restore();
+  }
+}
+
+it('revalidates required wallet history after restoring RFQ without changing live access', async () => {
+  const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq'];
+  const { container } = boot(modules);
+  const running = provinceProfile();
+  await expectLocalOnly(async () => {
+    withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
+      function expectLiveAccess(): void {
+        expect(provinceProfile()).toBe(running);
+        expect(running.modules).toEqual(modules);
+        expect(gates.provinceApiEnabled('/v1/aggregations')).toBe(true);
+        expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(true);
+        expect(gates.transactionScope()).toEqual({
+          types: ['WALLET_TOP_UP', 'MARKETPLACE_ORDER', 'PROCUREMENT_ORDER'],
+          lines: ['PARTS', 'PROCUREMENT'],
+        });
+      }
+      expectLiveAccess();
+      toggle(procurementOrders);
+      toggle('استعلام محرمانهٔ قیمت');
+      const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+      expect(retained).toHaveTextContent(requiredDemands);
+      expect(retained).toHaveTextContent('مشاهدهٔ کیف پول');
+      const lost = historyImpact().getByText('سوابقی که از دسترس خارج می‌شوند').nextElementSibling;
+      expect(lost?.textContent).toBe([procurementOrders, procurementLine].join('، '));
+      const kept = historyImpact().getByText('سوابقی که در دسترس می‌مانند').nextElementSibling;
+      expect(kept).toHaveTextContent('سوابق شارژ کیف پول');
+      expect(kept).toHaveTextContent('سوابق سفارش مستقیم قطعات');
+      expect(kept).toHaveTextContent('سوابق حوزهٔ قطعات');
+      expect(getPlan()).toBeNull();
+      expect(screen.queryByLabelText('انتخاب طرح و پیش‌نمایش تغییر')).toBeNull();
+      const warning = within(screen.getByRole('alert'));
+      expect(warning.getByRole('link')).toHaveAccessibleName('استعلام محرمانهٔ قیمت');
+      fireEvent.click(warning.getByRole('link'));
+      expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toHaveFocus();
+      expectLiveAccess();
+
+      toggle('بیمه');
+      expect(getPlan()).toBeNull();
+      fireEvent.click(historyImpact().getByRole('button', { name: restoreRfqHistory }));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(historyImpact().queryByText('سوابقی که از دسترس خارج می‌شوند')).toBeNull();
+      expect(
+        historyImpact().getByText('سوابقی که در دسترس می‌مانند').nextElementSibling,
+      ).toHaveTextContent(procurementLine);
+      expect(
+        historyImpact().getByText('سوابقی که در دسترس قرار می‌گیرند').nextElementSibling,
+      ).toHaveTextContent(/^سوابق حوزهٔ بیمه$/);
+      expect(requiredOperations().getByRole('checkbox', { name: procurementOrders })).toBeChecked();
+      expect(JSON.parse(download())).toEqual({
+        format: 'province-change-v1',
+        source: createHash('sha256')
+          .update(JSON.stringify([provinceId, modules]))
+          .digest('hex'),
+        modules: ['insurance', ...modules],
+      });
+      expectLiveAccess();
+      fireEvent.click(screen.getByRole('button', { name: undoSingleAddition }));
+      expect(getPlan()).toBeNull();
+      toggle('استعلام محرمانهٔ قیمت');
+      expect(JSON.parse(download()).modules).toEqual(['insurance', ...modules]);
+      expectLiveAccess();
+    });
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+it('rechecks a required business line when importing a plan and restoring RFQ prerequisites', async () => {
+  boot(['parts', 'procurement', 'rfq', 'insurance']);
+  await expectLocalOnly(async () => {
+    toggle('تجمیع تقاضاها');
+    fireEvent.click(confirmRemoval());
+    toggle('بیمه');
+    const exported = download();
+    expect(JSON.parse(exported).modules).toEqual(['parts']);
+    reset();
+    toggle(procurementLine);
+    pick(file(exported));
+    await fileReview().findByText(fileConflict);
+    expect(fileReview().getByRole('alert')).toHaveTextContent(procurementLine);
+    fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
+    toggle('حفظ تجمیع تقاضاها');
+    expect(fileReview().getByText(fileConflict).parentElement).toHaveTextContent(procurementLine);
+    toggle('حفظ استعلام محرمانهٔ قیمت');
+    expect(fileReview().queryByText(fileConflict)).toBeNull();
+    toggle('حفظ استعلام محرمانهٔ قیمت');
+    toggle('حفظ تجمیع تقاضاها');
+    confirmReplacement();
+    expect(getPlan()).toBeNull();
+    fireEvent.click(
+      historyImpact().getByRole('button', { name: 'پیش‌نمایش ' + restoreRfqHistory }),
+    );
+    expect(getPlan()).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+    expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement', 'rfq']);
+    fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+    expect(getPlan()).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(procurementLine);
+  });
+});
+
+it('needs a wallet provider for retained insurance history and accepts another provider', async () => {
+  boot(['insurance', 'procurement', 'rewards']);
+  const insuranceLine = 'سوابق حوزهٔ بیمه';
+  await expectLocalOnly(async () => {
+    toggle(insuranceLine);
+    toggle('پاداش‌ها');
+    expect(getPlan()).toBeNull();
+    expect(
+      historyImpact().getByText('سوابقی که از دسترس خارج می‌شوند').nextElementSibling,
+    ).toHaveTextContent(insuranceLine);
+    expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName('پاداش‌ها');
+    toggle('سفارش مستقیم قطعات');
+    expect(
+      historyImpact().getByText('سوابقی که در دسترس می‌مانند').nextElementSibling,
+    ).toHaveTextContent(insuranceLine);
+    expect(screen.getByRole('group', { name: 'اثر طرح بر سوابق کیف پول' })).not.toHaveTextContent(
+      procurementLine,
+    );
+    expect(JSON.parse(download()).modules).toEqual(['insurance', 'parts', 'procurement']);
+  });
+});
 
 it('blocks export for a required RFQ despite unchanged services and restores only that module', async () => {
   const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq', 'insurance'];
@@ -3066,30 +3210,20 @@ it.each([
 });
 
 function expectProjectedVisibility(profile: string, insurance: boolean): void {
-  // The server caches the deployment profile on first use. Check each projection in isolation.
-  const settings = jest.replaceProperty(process, 'env', {
-    NODE_ENV: 'test',
-    RASTA_PROVINCE_PROFILE: profile,
-  });
-  try {
-    jest.isolateModules(() => {
-      const gates = jest.requireActual<typeof import('@/server/province')>('@/server/province');
-      expect(gates.provincePageEnabled('/insurance')).toBe(insurance);
-      expect(gates.provincePageEnabled('/assets/asset-1/insurance-policies')).toBe(insurance);
-      expect(gates.provinceApiEnabled('/v1/assets/asset-1/insurance-policies')).toBe(insurance);
-      expect(gates.provinceApiEnabled('/v1/assets/asset-1')).toBe(true);
-      expect(gates.provincePageEnabled('/orders')).toBe(true);
-      expect(gates.provincePageEnabled('/procurement/discovery')).toBe(true);
-      expect(gates.provincePageEnabled('/procurement/discovery?view=buyer')).toBe(true);
-      expect(gates.provincePageEnabled('/inventory')).toBe(false);
-      expect(gates.transactionScope()).toEqual({
-        types: ['WALLET_TOP_UP', 'MARKETPLACE_ORDER', 'PROCUREMENT_ORDER'],
-        lines: ['PARTS', 'PROCUREMENT', ...(insurance ? ['INSURANCE'] : [])],
-      });
+  withDeploymentGates(profile, (gates) => {
+    expect(gates.provincePageEnabled('/insurance')).toBe(insurance);
+    expect(gates.provincePageEnabled('/assets/asset-1/insurance-policies')).toBe(insurance);
+    expect(gates.provinceApiEnabled('/v1/assets/asset-1/insurance-policies')).toBe(insurance);
+    expect(gates.provinceApiEnabled('/v1/assets/asset-1')).toBe(true);
+    expect(gates.provincePageEnabled('/orders')).toBe(true);
+    expect(gates.provincePageEnabled('/procurement/discovery')).toBe(true);
+    expect(gates.provincePageEnabled('/procurement/discovery?view=buyer')).toBe(true);
+    expect(gates.provincePageEnabled('/inventory')).toBe(false);
+    expect(gates.transactionScope()).toEqual({
+      types: ['WALLET_TOP_UP', 'MARKETPLACE_ORDER', 'PROCUREMENT_ORDER'],
+      lines: ['PARTS', 'PROCUREMENT', ...(insurance ? ['INSURANCE'] : [])],
     });
-  } finally {
-    settings.restore();
-  }
+  });
 }
 
 it.each([
