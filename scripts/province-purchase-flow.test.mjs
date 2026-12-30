@@ -450,6 +450,24 @@ async function compensateOnce(
   });
 }
 
+test('a different escrow credit cannot fund a purchase or start a reward', async (t) => {
+  const flow = await purchaseFlow(t);
+  await reconcileAndHold(flow);
+  const { funding, shop } = flow;
+  const credit = funding.entries.find(
+    (row) => row.journalId === funding.hold.placedJournalId && row.direction === 'CREDIT',
+  );
+  assert.equal(credit.accountId, funding.escrowAccountId);
+  credit.journalId = 'other-placement';
+  const before = structuredClone(funding.journals);
+  await assert.rejects(() => settleConfirmedOrder(shop, funding), {
+    code: 'BUSINESS_RULE_VIOLATION',
+  });
+  assert.equal(funding.obligation.status, 'HELD');
+  assert.equal(funding.payer.pendingBalanceMinor, amount);
+  assert.deepEqual(funding.journals, before);
+});
+
 for (const mode of ['RESERVE', 'POINTS']) {
   test(
     mode +
