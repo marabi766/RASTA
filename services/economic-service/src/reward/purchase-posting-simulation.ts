@@ -1506,7 +1506,7 @@ export class PurchasePostingSimulation {
 }
 
 interface PurchaseFixtureAdapters {
-  reservation: Parameters<typeof reservePurchasePoints>[1];
+  reservation: Omit<Parameters<typeof reservePurchasePoints>[1], 'platformOrganizationId'>;
   /** Reopen only from a tenant-validated checkpoint for these isolated adapters. */
   store?: PurchasePostingFixtureStore;
   /** Tenant-scoped fixture owner lookup, independent of the delivered payload. */
@@ -1536,7 +1536,7 @@ const frozenEvaluation = evidenceSchema.shape.evaluation.extend(provenance);
 const frozenNoRule = noRuleEvidence.shape.evaluation.extend(provenance);
 
 function reservationReader(
-  { reservation, readDelivery, readFrozen }: PurchaseFixtureAdapters,
+  { reservation, reversalDb, readDelivery, readFrozen }: PurchaseFixtureAdapters,
   store: PurchasePostingFixtureStore,
 ): ReadFixture {
   // A duplicate verifies the owners again but returns no candidates. Only the
@@ -1587,6 +1587,7 @@ function reservationReader(
       event,
       {
         ...reservation,
+        platformOrganizationId: reversalDb.platformOrganizationId,
         ...((saved || originals.has(key)) && { requireExisting: true }),
         marketplace: {
           async order(tenant, id) {

@@ -16,6 +16,7 @@ const third = { ...first, orderId: 'ORD_00000000000000000000000003' };
 const ruleId = `RWR_${'1'.repeat(26)}`;
 const triggerEvent = 'ORDER_COMPLETED';
 const completedAt = '2026-03-01T00:00:00.000Z';
+const platformOrganizationId = 'ORG-TEST-PLATFORM';
 const at = new Date(completedAt);
 const principal = createSystemContext({
   organizationId,
@@ -95,6 +96,10 @@ function reservationFixture(
           payeeOrganizationId: supplier,
           grossAmountMinor: 100n,
           commissionAmountMinor: 1n,
+          legCount: 3n,
+          payerLegs: 1n,
+          payeeLegs: 1n,
+          commissionLegs: 1n,
           netAmountMinor: 99n,
           currency: 'IRR',
           sourceType: 'ORDER',
@@ -156,7 +161,11 @@ async function reserve(
     returnClear,
     additionalRules,
   );
-  const decision = await reservePurchasePoints(event, { marketplace, db, profile }, at);
+  const decision = await reservePurchasePoints(
+    event,
+    { marketplace, db, platformOrganizationId, profile },
+    at,
+  );
   if (!decision.eligible) return { settlementId, decision, evaluation: null, details: [] };
   const [, tenant, trigger, reference, , outcome, ruleIds, subjectUserId] =
     tx.$executeRaw.mock.calls[1];
@@ -258,7 +267,7 @@ describe('isolated purchase posting simulation', () => {
       const { event, marketplace, db, profile, tx } = reservationFixture(first, 20n);
       const reservation = { db, marketplace, profile };
       const readFrozen = jest.fn().mockResolvedValueOnce(null);
-      const reversalDb = { $queryRaw: jest.fn() };
+      const reversalDb = { platformOrganizationId, $queryRaw: jest.fn() };
       const provider = (store?: PurchasePostingFixtureStore) =>
         purchasePostingFixtureProvider(() => ({
           ...(store && { store }),
@@ -399,7 +408,7 @@ describe('isolated purchase posting simulation', () => {
       details: [{ ruleId, points: 15, periodKey }],
     };
     const readFrozen = jest.fn().mockResolvedValue(proof);
-    const reversalDb = { $queryRaw: jest.fn() };
+    const reversalDb = { platformOrganizationId, $queryRaw: jest.fn() };
     const onReserved = jest.fn();
     const provider = (input: typeof initial, store?: PurchasePostingFixtureStore) =>
       purchasePostingFixtureProvider(() => ({
@@ -1036,6 +1045,13 @@ describe('isolated purchase posting simulation', () => {
           payerOrganizationId: organizationId,
           payeeOrganizationId: supplier,
           sourceType: 'ORDER',
+          grossAmountMinor: 100n,
+          netAmountMinor: 100n,
+          commissionAmountMinor: 0n,
+          legCount: 2n,
+          payerLegs: 1n,
+          payeeLegs: 1n,
+          commissionLegs: 0n,
           sourceReference: purchase.orderId,
           transactionType: 'MARKETPLACE_ORDER',
           businessLine: 'PARTS',
@@ -1320,6 +1336,13 @@ describe('isolated purchase posting simulation', () => {
             payerOrganizationId: organizationId,
             payeeOrganizationId: supplier,
             sourceType: 'ORDER',
+            grossAmountMinor: 100n,
+            netAmountMinor: 100n,
+            commissionAmountMinor: 0n,
+            legCount: 2n,
+            payerLegs: 1n,
+            payeeLegs: 1n,
+            commissionLegs: 0n,
             sourceReference: third.orderId,
             transactionType: 'MARKETPLACE_ORDER',
             businessLine: 'PARTS',

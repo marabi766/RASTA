@@ -1090,6 +1090,7 @@ export class RewardService {
       event,
       {
         marketplace: this.purchaseOwner,
+        platformOrganizationId: this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
         db: this.prisma.client,
         profile: this.env.RASTA_PROVINCE_PROFILE,
       },
@@ -1107,6 +1108,7 @@ export class RewardService {
       {
         db: this.prisma,
         marketplace: this.purchaseOwner,
+        platformOrganizationId: this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
         profile: this.env.RASTA_PROVINCE_PROFILE,
       },
       new Date(),

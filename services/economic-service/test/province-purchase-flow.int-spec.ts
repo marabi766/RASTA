@@ -223,6 +223,10 @@ function rewardFixture() {
     payeeOrganizationId: supplier,
     grossAmountMinor: 100n,
     commissionAmountMinor: 1n,
+    legCount: 3n,
+    payerLegs: 1n,
+    payeeLegs: 1n,
+    commissionLegs: 1n,
     netAmountMinor: 99n,
     currency: 'IRR',
     sourceType: 'ORDER',
@@ -338,7 +342,10 @@ function rewardFixture() {
         cases: [],
         fullyReversed: false,
       }),
-      reversalDb: { $queryRaw: query },
+      reversalDb: {
+        $queryRaw: query,
+        platformOrganizationId: testEnvironment().ECONOMIC_PLATFORM_ORGANIZATION_ID,
+      },
     };
   };
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
@@ -599,7 +606,15 @@ async function purchaseConsumerFixture() {
   const { reservation, readReversal: readOwnerReversal, reversalDb } = adapters.createPurchase();
   const readReversal = jest.fn(readOwnerReversal);
   const decision = await runWithContext(system, () =>
-    reservePurchasePoints(event, { ...reservation, profile: env.RASTA_PROVINCE_PROFILE }, at),
+    reservePurchasePoints(
+      event,
+      {
+        ...reservation,
+        platformOrganizationId: env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+        profile: env.RASTA_PROVINCE_PROFILE,
+      },
+      at,
+    ),
   );
   expect(decision.eligible).toBe(true);
   expect(commits).toHaveLength(1);
@@ -766,6 +781,40 @@ describe('provincial reward statements through AppModule', () => {
     await post(app).query({ userId }).send({ orderId }).expect(400);
     expect(read).not.toHaveBeenCalled();
   });
+
+  it.each([0n, 1n])(
+    'shows points once only after the supplier and %s fee are confirmed',
+    async (fee) => {
+      const { adapters, claim, settlement, commits, order, query } = rewardFixture();
+      harness = await start(adapters);
+      const { app } = harness;
+      const simulation = app.get(PurchasePostingSimulation);
+      const deliver = () => runWithContext(system, () => simulation.simulate(scope));
+      const { checkStatement } = statementChecks(app, query);
+      settlement.commissionAmountMinor = fee;
+      settlement.netAmountMinor = settlement.grossAmountMinor - fee;
+      settlement.commissionLegs = fee > 0n ? 1n : 0n;
+      settlement.legCount = 2n + settlement.commissionLegs;
+      claim.commissionAmountMinor = String(fee);
+      claim.netAmountMinor = String(settlement.netAmountMinor);
+
+      settlement.payeeLegs = 0n;
+      await expect(deliver()).resolves.toBeNull();
+      await expect(deliver()).resolves.toBeNull();
+      expect(commits).toHaveLength(0);
+      await checkStatement();
+
+      settlement.payeeLegs = 1n;
+      await expect(deliver()).resolves.toBe(points);
+      await expect(deliver()).resolves.toBe(0);
+      await checkStatement('0', String(points));
+      settlement.legCount -= 1n;
+      await expect(deliver()).resolves.toBeNull();
+      expect(order).toHaveBeenCalledTimes(5);
+      expect(commits).toHaveLength(1);
+      await checkStatement('0', String(points));
+    },
+  );
 
   it('requires matching settlement and committed reservation evidence even on retry', async () => {
     const { adapters, claim, settlement, order, commits, faults } = rewardFixture();

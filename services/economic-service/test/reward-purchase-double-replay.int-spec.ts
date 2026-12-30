@@ -14,7 +14,17 @@ import {
   readOwnedPurchaseReversal,
   readPurchaseReversalGrants,
 } from '../src/reward/purchase-reversal';
-import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
+import {
+  PLATFORM_ORGANIZATION_ID as platformOrganizationId,
+  asActor,
+  id,
+  ITEST_ACTOR,
+  ownerDatabaseUrl,
+  tenants,
+  testEnv,
+  wire,
+} from './helpers';
+import { createPurchaseLedger, insertPurchasePosting } from './reward-purchase-posting.fixture';
 
 const { a: buyer, b: supplier, c: foreign } = tenants();
 const member = { organizationId: buyer, userId: ITEST_ACTOR };
@@ -99,6 +109,7 @@ function caller(organizationId: string): ReturnType<typeof createSystemContext> 
 // Shadow settlement evidence and the cutover only. Keep the migrated reward
 // constraints active and roll back all writes together after the last replay.
 async function seedPurchase(tx: ExtendedPrismaClient): Promise<void> {
+  await createPurchaseLedger(tx);
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
@@ -140,11 +151,19 @@ async function seedOrderSettlement(
     INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
     VALUES (${ids.journalId}, ${organizationId}, ${ids.transactionId}, 'SETTLEMENT', ${ITEST_ACTOR}, ${at})
   `;
+  await insertPurchasePosting(tx, {
+    journalId: ids.journalId,
+    buyer: organizationId,
+    supplier,
+    gross,
+    commission,
+    at,
+  });
 }
 
 function purchaseReservation(
   tx: ExtendedPrismaClient,
-): Parameters<typeof reservePurchasePoints>[1] {
+): Parameters<typeof reservePurchasePoints>[1] & { platformOrganizationId: string } {
   return {
     db: {
       transaction<T>(run: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
@@ -155,6 +174,7 @@ function purchaseReservation(
       order: async (tenant, key) => (tenant === buyer && key === orderId ? ownerOrder : null),
     },
     profile,
+    platformOrganizationId,
   };
 }
 
@@ -993,7 +1013,7 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
         const readFrozen = jest.fn(async () => null);
         const worker = await purchasePostingFixtureProvider(() => ({
           reservation,
-          reversalDb: tx,
+          reversalDb: { $queryRaw: tx.$queryRaw.bind(tx), platformOrganizationId },
           resolveSettlement: async (tenant, key) =>
             tenant === buyer && key === settlementId
               ? {
