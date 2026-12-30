@@ -936,6 +936,165 @@ describe('standalone province-rollback-drill.mjs output', () => {
   const invalid = /گزارش مستقل قابل بررسی نیست/;
   const plannedResult = /طبق گزارش مستقل، بازگشت برنامه‌ریزی‌شده/;
   const rejectedResult = /طبق گزارش مستقل، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد/;
+  const comparison = { name: 'تطبیق دو گزارش تمرین' };
+  const needsDrill = /گزارش نهایی نسخهٔ ۵ مربوط به همان فهرست/;
+  const sameRequirements = /نیازهای بازیابی هر ۱۰ سرویس در دو گزارش یکسان است/;
+
+  it.each([
+    [plannedText, planned],
+    [rejectedText, province],
+  ] as const)(
+    'compares both builds and all restores without supplying release evidence (case %#)',
+    async (text, local) => {
+      const { input, container } = open();
+      fireEvent.click(screen.getByText(summary));
+      // The synthetic standalone run has its own manifest. Only the local report must bind ours.
+      select(
+        screen.getByLabelText(label),
+        file(text.replace(previous.dumpManifestSha256, hash('fixture'))),
+      );
+      const status = await screen.findByRole('status', comparison);
+      expect(status).toHaveTextContent(needsDrill);
+      expect(status).not.toHaveTextContent(sameRequirements);
+      select(input, file(manifest));
+      const reordered = {
+        ...restartRecommendation,
+        requiredRestores: [...requiredRestores].reverse(),
+      };
+      select(
+        await screen.findByLabelText(reportLabel),
+        file(writeReport({ ...local, restartRecommendation: reordered })),
+      );
+      expect(await screen.findByText(sameRequirements)).toBeVisible();
+      expect(status).toHaveTextContent(/اصالت فایل‌ها یا آمادگی بازیابی را تأیید نمی‌کند/);
+      expect(
+        screen.getByText(/یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید/),
+      ).toBeVisible();
+      expect(screen.queryByText('دریافت چک‌لیست بازبینی بازیابی')).toBeNull();
+      for (const value of [
+        revision,
+        previous.pin,
+        candidate.pin,
+        source,
+        targetDigest,
+        hash('fixture'),
+      ]) {
+        expect(container.innerHTML).not.toContain(value);
+      }
+      expect(await axe(container)).toHaveNoViolations();
+
+      for (const field of [standalonePin, expectedPin]) {
+        fireEvent.change(screen.getByLabelText(field), { target: { value: candidate.pin } });
+        expect(status).toHaveTextContent(/ابتدا بررسی شناسه‌ها و فایل‌های انتخابی/);
+        expect(status).not.toHaveTextContent(sameRequirements);
+        fireEvent.change(screen.getByLabelText(field), { target: { value: '' } });
+        expect(status).toHaveTextContent(sameRequirements);
+      }
+      fireEvent.click(screen.getByText('بررسی پوشش پشتیبان'));
+      await waitFor(() => expect(status).toHaveTextContent(needsDrill));
+      expect(status).not.toHaveTextContent(sameRequirements);
+    },
+  );
+
+  it.each([
+    {
+      restartRecommendation: {
+        ...restartRecommendation,
+        requiredRestores: requiredRestores.filter(({ service }) => service !== 'procurement'),
+      },
+    },
+    { databases: databases.slice(1) },
+  ])(
+    'keeps gaps in the restart list or readback actionable despite matching pins (case %#)',
+    async (changes) => {
+      const { input } = open();
+      select(input, file(manifest));
+      const picker = await screen.findByLabelText(reportLabel);
+      select(picker, file(writeReport({ ...planned, ...changes })));
+      await waitFor(() => expect(picker).toBeDisabled());
+      fireEvent.click(screen.getByText(summary));
+      select(screen.getByLabelText(label), file(plannedText));
+      const status = await screen.findByRole('status', comparison);
+      if ('restartRecommendation' in changes) {
+        expect(status).toHaveTextContent(/بازیابی procurement ثبت نشده است/);
+      }
+      expect(status).toHaveTextContent(/پوشش سرویس‌ها را در «بررسی پوشش پشتیبان» بازبینی کنید/);
+      expect(status).not.toHaveTextContent(sameRequirements);
+      expect(picker).toBeDisabled();
+    },
+  );
+
+  it('distinguishes mixed revisions, pins, profiles and scenarios and drops unbound evidence', async () => {
+    const { input } = open();
+    select(input, file(manifest));
+    const picker = await screen.findByLabelText(reportLabel);
+    fireEvent.click(screen.getByText(summary));
+    select(screen.getByLabelText(label), file(plannedText));
+    const status = await screen.findByRole('status', comparison);
+    const local = writeReport(planned);
+    for (const [text, message] of [
+      [local.replaceAll(revision, 'a'.repeat(40)), /دو گزارش در نسخهٔ کد تفاوت دارند/],
+      [local.replace(previous.pin, hash('other')), /دو گزارش در شناسهٔ ساخت قبلی تفاوت دارند/],
+      [local.replace(candidate.pin, hash('other')), /دو گزارش در شناسهٔ ساخت پیشنهادی تفاوت دارند/],
+      [local.replace(targetDigest, hash('other')), /دو گزارش در نمایهٔ مقصد تفاوت دارند/],
+      [raw, /دو گزارش در سناریوی بازگشت تفاوت دارند/],
+    ] as const) {
+      select(picker, file(text));
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(status).not.toHaveTextContent(sameRequirements);
+    }
+    select(picker, file(local));
+    expect(await screen.findByText(sameRequirements)).toBeVisible();
+    select(picker, file(local.replace(previous.dumpManifestSha256, hash('unbound'))));
+    expect(status).not.toHaveTextContent(sameRequirements);
+    expect(
+      await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد/),
+    ).toBeVisible();
+    expect(status).toHaveTextContent(needsDrill);
+
+    select(picker, file(local));
+    expect(await screen.findByText(sameRequirements)).toBeVisible();
+    const incomplete = {
+      ...rollback,
+      restartRecommendation: {
+        ...restartRecommendation,
+        requiredRestores: requiredRestores.slice(1),
+      },
+    };
+    select(screen.getByLabelText(label), file(JSON.stringify(incomplete)));
+    expect(screen.queryByRole('status', comparison)).toBeNull();
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.queryByText(sameRequirements)).toBeNull();
+  });
+
+  it('retains the validated pairs and detects equal counts with different service owners', () => {
+    const standalone = inspectStandaloneRollback(rejectedText);
+    const other = requiredRestores.map((entry) =>
+      entry.service === 'asset'
+        ? { service: 'inventory' as const, database: 'rasta_inventory' }
+        : entry,
+    );
+    const dbs = other.map(({ database }) => database);
+    const local = inspectDrillDetails(
+      withProvince({
+        databases: dbs,
+        recovery: { ...recovery, databases: dbs },
+        restartRecommendation: { ...restartRecommendation, requiredRestores: other },
+      }),
+      hash(manifest),
+      source,
+      other.map(({ service }) => ({ service, label: service })),
+    );
+    if (!('requiredRestores' in standalone) || !('compareRollback' in local))
+      throw new Error('Expected valid evidence');
+    expect(standalone.requiredRestores).toEqual(requiredRestores);
+    expect(local.requiredRestores).toEqual(other);
+    expect(local.compareRollback(standalone)).toEqual({
+      differences: [],
+      missing: ['asset'],
+      extra: ['inventory'],
+    });
+  });
 
   it('keeps standalone and dump-bound evidence separate even with the same manifest and pins', () => {
     for (const text of [plannedText, rejectedText]) {
