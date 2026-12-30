@@ -549,12 +549,19 @@ describe('durable fixture issuance', () => {
   });
 
   it('blocks changed selected terms on either side of the claim while the other quote is offline', async () => {
-    const { seed, live, quotes, accepted, reviewed } = await reviewLocalSale('ACKNOWLEDGE');
+    const { seed, live, quotes, accepted, reviewed, ownershipBinding } =
+      await reviewLocalSale('ACKNOWLEDGE');
     const { actor, where, assetId, expectNoPolicyEffects } = seed;
     const { sampleA, sampleB } = quotes;
     const { window, offer } = reviewed;
     const key = randomUUID();
     const confirm = () => asActor(actor, () => live.simulateNewSale(assetId, key, reviewed));
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const status = (selection = reviewed) =>
+      asActor(actor, () => replica.simulateNewSale(assetId, key, selection, 'NEW_SALE_STATUS'));
+    const attempts = () =>
+      asActor(actor, () => restarted.client.idempotencyKey.findMany({ where }));
+    const unverified = { status: 'UNVERIFIED' };
     const changed = { status: 422, code: 'BUSINESS_RULE_VIOLATION' };
     sampleA.quote.mockRejectedValue(new Error('Pricing is offline'));
     // These premiums differ by one rial but collapse to the same JavaScript Number.
@@ -563,29 +570,53 @@ describe('durable fixture issuance', () => {
       offer: { ...offer, premiumMinor: '9007199254740992' },
     });
     await expect(confirm()).rejects.toMatchObject(changed);
-    await expect(asActor(actor, () => first.client.idempotencyKey.count({ where }))).resolves.toBe(
-      0,
-    );
+    await expect(attempts()).resolves.toEqual([]);
+    await expect(status()).resolves.toEqual(unverified);
+    await expect(attempts()).resolves.toEqual([]);
 
+    const repriced = { ...reviewed, offer: { ...offer, deductibleMinor: '3456790' } };
     sampleB.quote
       .mockResolvedValueOnce({ window, offer })
-      .mockResolvedValueOnce({ window, offer: { ...offer, deductibleMinor: '3456790' } });
+      .mockResolvedValueOnce({ window, offer: repriced.offer });
     await expect(confirm()).rejects.toMatchObject(changed);
-    const replica = saleServices(restarted, undefined, quotes).service;
-    const unverified = { status: 'UNVERIFIED' };
+    const refused = await attempts();
+    const scope = hashRequest({ ...where, key });
+    expect(refused).toMatchObject([
+      {
+        endpoint: 'insurance:new-sale:fixture:v1',
+        key: scope,
+        requestHash: hashRequest({
+          scope,
+          userId: actor.userId,
+          assetId,
+          selection: reviewed,
+          ownershipBinding,
+        }),
+        state: 'COMPLETED',
+        responseStatus: 200,
+        claimToken: expect.stringMatching(/^v3\.[a-f0-9]{64}\.[A-Za-z0-9_-]{59}\.[a-f0-9]{64}$/),
+      },
+    ]);
+    expect(refused[0]?.responseBody).toEqual(unverified);
+    expectNotDisclosed(refused, [
+      key,
+      offer.premiumMinor,
+      offer.deductibleMinor,
+      reviewed.adapterBinding,
+    ]);
+    // Only the exact status request can prove that the claimed sale never dispatched.
+    await expect(status(repriced)).rejects.toMatchObject({
+      status: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
     await expect(
       asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed)),
     ).resolves.toEqual(unverified);
-    await expect(
-      asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
-    ).resolves.toEqual(unverified);
+    await expect(status()).resolves.toEqual({ status: 'PRE_DISPATCH_REFUSED' });
     await expect(asActor(actor, () => replica.recoverNewSale(assetId))).resolves.toEqual(
       unverified,
     );
-    const attempts = await asActor(actor, () =>
-      restarted.client.idempotencyKey.findMany({ where }),
-    );
-    expect(attempts).toMatchObject([{ state: 'COMPLETED', responseBody: unverified }]);
+    await expect(attempts()).resolves.toEqual(refused);
     expect(accepted).not.toHaveBeenCalled();
     for (const local of [sampleA, sampleB]) {
       expect(local.simulate).not.toHaveBeenCalled();
@@ -616,16 +647,42 @@ describe('durable fixture issuance', () => {
     await expect(
       asActor(actor, () => cold.simulateNewSale(assetId, key, alternative)),
     ).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+    const lostKey = randomUUID();
     await expect(
-      asActor(actor, () => cold.simulateNewSale(assetId, randomUUID(), alternative)),
+      asActor(actor, () => cold.simulateNewSale(assetId, lostKey, alternative)),
     ).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(accepted).toHaveBeenCalledTimes(1);
     const [{ binding, reference }] = accepted.mock.calls[0]!;
     jest.setSystemTime(new Date(window.validFrom));
     const replica = saleServices(restarted, undefined, quotes).service;
     await expect(
+      asActor(actor, () => replica.simulateNewSale(assetId, lostKey, alternative)),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    const lostAttempt = () =>
+      asActor(actor, () =>
+        restarted.client.idempotencyKey.findFirst({
+          where: {
+            ...where,
+            endpoint: 'insurance:new-sale:fixture:v1',
+            key: hashRequest({ ...where, key: lostKey }),
+          },
+        }),
+      );
+    const lost = await lostAttempt();
+    expect(lost?.requestHash).toBe(binding);
+    expect(lost?.responseBody).toEqual({ status: 'TIMED_OUT' });
+    await expect(
       asActor(actor, () => replica.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS')),
     ).resolves.toEqual({ status: 'PRE_DISPATCH_REFUSED' });
+    const lostStatus = () =>
+      asActor(actor, () =>
+        replica.simulateNewSale(assetId, lostKey, alternative, 'NEW_SALE_STATUS'),
+      );
+    sampleA.lookup.mockRejectedValueOnce(new Error('Fixture unavailable'));
+    await expect(lostStatus()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(lostAttempt()).resolves.toEqual(lost);
+    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
     const recover = () => replica.recoverNewSale(assetId);
     await expect(asActor({ ...actor, organizationId: org.b }, recover)).rejects.toMatchObject({
       status: 404,
@@ -636,14 +693,18 @@ describe('durable fixture issuance', () => {
     await expect(asActor({ ...actor, userId: id('USR') }, recover)).resolves.toEqual({
       status: 'UNVERIFIED',
     });
+    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
     await expect(asActor(actor, recover)).resolves.toEqual({
       status: 'RECOVERED',
       reference: 'SIM-' + reference,
       selection: alternative,
       ownershipBinding,
     });
+    const receipt = { status: 'SIMULATED', reference: 'SIM-' + reference };
+    await expect(lostStatus()).resolves.toEqual(receipt);
+    expect((await lostAttempt())?.responseBody).toEqual(receipt);
     expect(sampleA.simulate.mock.calls).toEqual([[binding]]);
-    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleA.lookup.mock.calls).toEqual([[binding], [binding]]);
     expect(sampleB.simulate).not.toHaveBeenCalled();
     expect(sampleB.lookup).not.toHaveBeenCalled();
     const attempts = await asActor(actor, () =>
@@ -651,6 +712,8 @@ describe('durable fixture issuance', () => {
     );
     expect(attempts).toHaveLength(2);
     expectNotDisclosed(attempts, [
+      key,
+      lostKey,
       offer.premiumMinor,
       offer.deductibleMinor,
       reviewed.adapterBinding,
