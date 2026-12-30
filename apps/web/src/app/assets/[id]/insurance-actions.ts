@@ -145,7 +145,7 @@ export async function submitReviewedNewSaleRecovery(
   recoveryKey: string,
   reference: string,
   form: FormData,
-  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
+  mode: 'REVIEW' | 'SAVED' | 'ATTEMPT' = 'REVIEW',
 ): Promise<InsuranceRecoveryState> {
   return submitReceiptRead(form, (session) =>
     recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, reference, mode),

@@ -551,6 +551,43 @@ describe('new sale after losing the tab receipt', () => {
     tokens: { sampleA: 'fresh-sale-a', sampleB: 'fresh-sale-b' },
   } as const;
 
+  it('checks just the entered purchase after an ambiguous lookup without resubmitting the sale', async () => {
+    const recoverReview = jest.mocked(submitReviewedNewSaleRecovery);
+    recovery.mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+    recoverReview.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    const field = await screen.findByLabelText('شناسهٔ پیگیری خرید موردنظر');
+    const submit = screen.getByRole('button', { name: 'پیگیری فقط همین درخواست خرید' });
+    expect(field).toHaveAttribute('type', 'password');
+    expect(submit).toBeDisabled();
+    fireEvent.change(field, { target: { value: freshSecond.recoveryReference } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    fireEvent.click(submit);
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(screen.queryByLabelText('شناسهٔ پیگیری خرید موردنظر')).toBeNull();
+    expect(recoverReview).toHaveBeenCalledTimes(2);
+    for (const [asset, key, reference, form, mode] of recoverReview.mock.calls) {
+      expect([asset, key, reference, ...form.entries(), mode]).toEqual([
+        sale.assetId,
+        sale.recoveryKey,
+        freshSecond.recoveryReference,
+        [CSRF_FIELD, review.csrfToken],
+        'ATTEMPT',
+      ]);
+    }
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+    expect(page.container.innerHTML).not.toContain(freshSecond.recoveryReference);
+    expect(sessionStorage).toHaveLength(0);
+    expect(localStorage).toHaveLength(0);
+  });
+
   it('narrows an inconclusive sale lookup to the reviewed offer without confirming or retrying', async () => {
     const specific = { name: /پیگیری خرید بیمه با همین شرایط/ };
     const recoverReview = jest.mocked(submitReviewedNewSaleRecovery);

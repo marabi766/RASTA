@@ -2608,34 +2608,86 @@ describe('reading', () => {
             expect(denied.urls).toEqual([]);
           });
 
-          it('accepts only the authenticated sale reference and CSRF field for a saved receipt', async () => {
+          it.each(['SAVED', 'ATTEMPT'] as const)(
+            'accepts only the authenticated sale reference and CSRF field for %s',
+            async (mode) => {
+              const slot = await saleSlot();
+              const { recoveryReference } = await confirmationForm();
+              const form = new FormData();
+              const read = (reference = recoveryReference, scope = slot) =>
+                submitReviewedNewSaleRecovery(ASSET, scope, reference, form, mode);
+              const denied = answering([]);
+              await withFetch(denied.impl, async () => {
+                jest.mocked(currentSession).mockResolvedValueOnce(null);
+                expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+                expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                form.set(CSRF_FIELD, manager.csrfToken);
+                form.set('attemptReference', 'a'.repeat(64));
+                expect(await read()).toEqual({ kind: 'UNAVAILABLE' });
+                form.delete('attemptReference');
+                expect(await read(recoveryReference, 'stale')).toEqual({ kind: 'DENIED' });
+                expect(await read(recoveryReference + 'x')).toEqual({ kind: 'UNVERIFIED' });
+                expect(
+                  await submitReviewedNewSaleRecovery(
+                    ASSET,
+                    slot,
+                    recoveryReference,
+                    form,
+                    'bad' as 'SAVED',
+                  ),
+                ).toEqual({ kind: 'UNVERIFIED' });
+              });
+              expect(denied.urls).toEqual([]);
+            },
+          );
+
+          it('withholds a selected sale for a foreign proof or a reference expiring during lookup', async () => {
             const slot = await saleSlot();
             const { recoveryReference } = await confirmationForm();
+            const { payload } = await jwtDecrypt(recoveryReference, saleRecoveryKey());
+            if (!payload.exp) throw new Error('Missing sale reference expiry');
+            const expiry = payload.exp * 1_000;
             const form = new FormData();
-            const read = (reference = recoveryReference, scope = slot) =>
-              submitReviewedNewSaleRecovery(ASSET, scope, reference, form, 'SAVED');
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const read = () =>
+              submitReviewedNewSaleRecovery(ASSET, slot, recoveryReference, form, 'ATTEMPT');
+            const calls: unknown[] = [];
+            for (const [changes, kind] of [
+              [{ key: 'other-attempt' }, 'UNAVAILABLE'],
+              [{ adapterBinding: saleBindings.sampleA }, 'UNAVAILABLE'],
+              [{ premiumMinor: fresh.premiumMinor }, 'UNAVAILABLE'],
+              [{}, 'EXPIRED'],
+            ] as const) {
+              const result = await withFetch(async (url, init) => {
+                const headers = new Headers(init?.headers);
+                calls.push([
+                  String(url),
+                  headers.get('Idempotency-Key'),
+                  JSON.parse(String(init?.body)),
+                ]);
+                const response = boundReceipt(headers, 'sampleB', {
+                  adapterBinding: saleBindings.sampleB,
+                  ...changes,
+                });
+                if (kind === 'EXPIRED') jest.setSystemTime(expiry);
+                return answering(response).impl(url, init);
+              }, read);
+              expect(result).toEqual({ kind });
+            }
             const denied = answering([]);
-            await withFetch(denied.impl, async () => {
-              jest.mocked(currentSession).mockResolvedValueOnce(null);
-              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
-              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
-              form.set(CSRF_FIELD, manager.csrfToken);
-              form.set('attemptReference', 'a'.repeat(64));
-              expect(await read()).toEqual({ kind: 'UNAVAILABLE' });
-              form.delete('attemptReference');
-              expect(await read(recoveryReference, 'stale')).toEqual({ kind: 'DENIED' });
-              expect(await read(recoveryReference + 'x')).toEqual({ kind: 'UNVERIFIED' });
-              expect(
-                await submitReviewedNewSaleRecovery(
-                  ASSET,
-                  slot,
-                  recoveryReference,
-                  form,
-                  'bad' as 'SAVED',
-                ),
-              ).toEqual({ kind: 'UNVERIFIED' });
-            });
+            expect(await withFetch(denied.impl, read)).toEqual({ kind: 'EXPIRED' });
             expect(denied.urls).toEqual([]);
+            expect(calls).toEqual(
+              Array(4).fill([
+                endpoint + '/insurance-simulations',
+                payload.submissionId,
+                {
+                  operation: 'NEW_SALE_STATUS',
+                  receipt: 'BOUND_V1',
+                  selection: { ...selection, adapterBinding: saleBindings.sampleB },
+                },
+              ]),
+            );
           });
 
           it('verifies the reviewed purpose, original adapter, overlap and exact signed rial amounts before showing a sale', async () => {
