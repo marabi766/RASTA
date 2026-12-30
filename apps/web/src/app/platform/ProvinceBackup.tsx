@@ -29,6 +29,7 @@ import {
   type BackupTarget,
   type DestinationCheck,
   type DestinationInspection,
+  type DestinationRepair,
   type DumpCheck,
   type DumpEntry,
   type DumpSetCheck,
@@ -438,14 +439,16 @@ function takeFiles(input: HTMLInputElement, count: number): File[] {
   return files;
 }
 
-function DumpSetPicker({
+function DumpPicker({
   label,
   count,
+  replacementRow,
   disabled,
   onSelect,
 }: {
   label: string;
   count: number;
+  replacementRow?: number;
   disabled: boolean;
   onSelect: (files: readonly File[]) => Promise<void>;
 }): ReactElement {
@@ -453,10 +456,20 @@ function DumpSetPicker({
   return (
     <>
       <p id={picker + '-hint'} className="text-content-muted">
-        هر {fa.format(count)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی انتخاب
-        کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین مرورگر بررسی
-        می‌شود. سقف هر فایل {fa.format(MAX_DUMP_BYTES)} بایت است. این بررسی اصالت فهرست را ثابت
-        نمی‌کند و جایگزین آزمایش بازیابی نیست.
+        {replacementRow === undefined ? (
+          <>
+            هر {fa.format(count)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی
+            انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین
+            مرورگر بررسی می‌شود. سقف هر فایل {fa.format(MAX_DUMP_BYTES)} بایت است. این بررسی اصالت
+            فهرست را ثابت نمی‌کند و جایگزین آزمایش بازیابی نیست.
+          </>
+        ) : (
+          <>
+            فقط فایل ردیف {fa.format(replacementRow)} در <bdi dir="ltr">dump-manifest.json</bdi> را
+            با نام اصلی از همین بسته انتخاب کنید. نیازی به انتخاب دوبارهٔ فایل‌های منطبق نیست. پس از
+            آخرین جایگزینی، همهٔ فایل‌ها دوباره بررسی می‌شوند.
+          </>
+        )}
       </p>
       <label htmlFor={picker} className={pickerStyle}>
         <Files size={17} aria-hidden />
@@ -464,13 +477,15 @@ function DumpSetPicker({
         <input
           id={picker}
           type="file"
-          multiple
+          multiple={replacementRow === undefined}
           accept=".dump"
           aria-labelledby={picker + '-label'}
           aria-describedby={picker + '-hint'}
           disabled={disabled}
           className="sr-only"
-          onChange={(event) => onSelect(takeFiles(event.currentTarget, count))}
+          onChange={(event) =>
+            onSelect(takeFiles(event.currentTarget, replacementRow === undefined ? count : 1))
+          }
         />
       </label>
     </>
@@ -543,7 +558,7 @@ function DumpVerification({
   return (
     <div className="space-y-2 border-t border-border pt-3">
       <p className="font-semibold">بررسی یکپارچگی مجموعهٔ پشتیبان</p>
-      <DumpSetPicker
+      <DumpPicker
         label="انتخاب مجموعهٔ پشتیبان"
         count={entries.length}
         disabled={reading}
@@ -642,6 +657,8 @@ const destinationMatch =
 
 function destinationDumpMessage(batch: DestinationBatch | undefined, count: number): string {
   if (!batch) return 'فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند.';
+  if (batch.kind === 'repair')
+    return `ردیف ${fa.format(batch.failed.index + 1)} — ${dumpMessages[batch.failed.issue]} در این بررسی ${fa.format(batch.verified.length)} فایل از ${fa.format(count)} فایل با فهرست هم‌خوان است.`;
   if (batch.kind === 'unbound')
     return 'ساخت گزارش تطبیق برای این طرح ممکن نشد. مجموعهٔ پشتیبان مقصد را دوباره انتخاب کنید.';
   if (batch.kind === 'match' || batch.kind === 'linked') return destinationMatch;
@@ -726,7 +743,7 @@ function DestinationReviewView({
     if (attempt === ticket.current) setReview(result);
   }
 
-  async function checkSet(files: readonly File[]): Promise<void> {
+  async function checkSet(files: readonly File[], repair?: DestinationRepair): Promise<void> {
     if (review.kind !== 'listed' || batch?.kind === 'reading') return;
     const attempt = ++ticket.current;
     const isCurrent = (): boolean => attempt === ticket.current;
@@ -737,6 +754,7 @@ function DestinationReviewView({
       plan === null ? null : { source, contents: plan },
       isCurrent,
       (current) => setReview({ ...review, batch: { kind: 'reading', current } }),
+      repair,
     );
     if (isCurrent() && result) setReview({ ...review, batch: result });
   }
@@ -779,7 +797,7 @@ function DestinationReviewView({
         )}
       </div>
       {review.kind === 'listed' && (
-        <DumpSetPicker
+        <DumpPicker
           label="انتخاب مجموعهٔ پشتیبان مقصد"
           count={review.entries.length}
           disabled={batch?.kind === 'reading'}
@@ -800,6 +818,15 @@ function DestinationReviewView({
         )}
         <p className="text-content-muted">{destinationLimit}</p>
       </div>
+      {batch?.kind === 'repair' && (
+        <DumpPicker
+          label="جایگزینی فایل پشتیبان مقصد"
+          count={batch.entries.length}
+          replacementRow={batch.failed.index + 1}
+          disabled={false}
+          onSelect={(files) => checkSet(files, batch)}
+        />
+      )}
       {(planning || batch?.kind === 'linked') && (
         <div className="flex flex-wrap gap-2">
           {children}

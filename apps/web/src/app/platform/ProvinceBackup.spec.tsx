@@ -646,6 +646,7 @@ describe('province recovery evidence', () => {
     describe('staged destination dump verification', () => {
       const listsPicker = 'انتخاب فهرست‌های پشتیبان و بازیابی مقصد';
       const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
+      const repairPicker = 'جایگزینی فایل پشتیبان مقصد';
       const unchecked = /فهرست‌های پشتیبان مقصد بررسی نشده‌اند/;
       const unverified = /فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند/;
       const planning = /فقط برای برنامه‌ریزی/;
@@ -780,6 +781,127 @@ describe('province recovery evidence', () => {
         expect(fetchRequest).not.toHaveBeenCalled();
         expect(request).not.toHaveBeenCalled();
         expect(store).not.toHaveBeenCalled();
+      });
+
+      it('repairs one corrupt dump in manifest order and rereads every retained file before handoff', async () => {
+        const { container, request, store, href } = await openReverse();
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        const siblings = files.slice(1).map((file) => jest.spyOn(file, 'slice'));
+        const corrupt = new File([contents[1]], files[0].name);
+        replace(destinationPicker, ...files.slice(1).reverse(), corrupt);
+        await screen.findByText(changed);
+        const picker = screen.getByLabelText(repairPicker);
+        expect(picker).not.toHaveAttribute('multiple');
+        expect(picker).toHaveAttribute('accept', '.dump');
+        expect(picker).toHaveAccessibleDescription(/ردیف ۱/);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        for (const read of siblings) expect(read).toHaveBeenCalledTimes(1);
+        expect(await axe(container)).toHaveNoViolations();
+
+        replace(repairPicker, files[0]);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        await screen.findByText(confirmed);
+        for (const read of siblings) expect(read).toHaveBeenCalledTimes(2);
+        expect(screen.queryByLabelText(repairPicker)).toBeNull();
+        expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
+        expect(screen.getByRole('link', report)).toHaveAccessibleDescription(confirmed);
+        expect(screen.queryByText(setVerified)).toBeNull();
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('blocks mixed backups and detects a retained dump changing during correction', async () => {
+        await openReverse();
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        const short = new File([bytes], files[0].name);
+        const read = jest.spyOn(short, 'slice');
+        replace(destinationPicker, short, ...files.slice(1));
+        await screen.findByText(/اندازهٔ فایل با اندازهٔ ثبت‌شده/);
+        expect(read).not.toHaveBeenCalled();
+        replace(repairPicker, files[0], files[1]);
+        await screen.findByText(/فقط یک فایل پشتیبان انتخاب کنید/);
+        replace(repairPicker, files[1]);
+        await screen.findByText(/نام فایل با سرویس مشخص‌شده هم‌خوان نیست/);
+        replace(repairPicker, new File([contents[1]], files[0].name));
+        await screen.findByText(changed);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+
+        jest.spyOn(files[1], 'slice').mockReturnValueOnce(new Blob([contents[0]]));
+        replace(repairPicker, files[0]);
+        await screen.findByText(changed);
+        expect(screen.getByLabelText(repairPicker)).toHaveAccessibleDescription(/ردیف ۲/);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        replace(repairPicker, files[1]);
+        await screen.findByText(confirmed);
+      });
+
+      it('only advances past a failed row after its replacement matches and rechecks it at the end', async () => {
+        await openReverse();
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        const corrupt = new File([contents[0]], files[1].name);
+        jest.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('private-example'));
+        replace(destinationPicker, files[0], corrupt, ...files.slice(2));
+        await screen.findByText(unreadable);
+        replace(repairPicker, new File([contents[1]], files[0].name));
+        await screen.findByText(changed);
+        expect(screen.getByLabelText(repairPicker)).toHaveAccessibleDescription(/ردیف ۱/);
+
+        const read = jest.spyOn(files[0], 'slice');
+        replace(repairPicker, files[0]);
+        await screen.findByText(changed);
+        expect(screen.getByLabelText(repairPicker)).toHaveAccessibleDescription(/ردیف ۲/);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(read).toHaveBeenCalledTimes(1);
+        replace(repairPicker, files[1]);
+        await screen.findByText(confirmed);
+        expect(read).toHaveBeenCalledTimes(2);
+      });
+
+      it('forgets retained dumps on list reselection and ignores a correction finishing on new lists', async () => {
+        await openReverse();
+        const corrupt = new File([contents[1]], files[0].name);
+        chooseLists();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, corrupt, ...files.slice(1));
+        await screen.findByLabelText(repairPicker);
+        chooseLists();
+        expect(screen.queryByLabelText(repairPicker)).toBeNull();
+        await screen.findByText(unverified);
+        expect(screen.queryByLabelText(repairPicker)).toBeNull();
+
+        replace(destinationPicker, corrupt, ...files.slice(1));
+        await screen.findByLabelText(repairPicker);
+        let finish!: (value: ArrayBuffer) => void;
+        const pending = new Promise<ArrayBuffer>((resolve) => {
+          finish = resolve;
+        });
+        const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+        replace(repairPicker, files[0]);
+        await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+        chooseLists(setManifest.replace(setEntries[1].sha256, hash('another backup')));
+        await screen.findByText(unverified);
+        await act(async () =>
+          finish(Uint8Array.from(Buffer.from(setEntries[0].sha256, 'hex')).buffer),
+        );
+        expect(hashing).toHaveBeenCalledTimes(1);
+        expect(screen.queryByLabelText(repairPicker)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
+        replace(destinationPicker, files[0]);
+        await screen.findByText(/فایل پشتیبان را با هم انتخاب کنید/);
+        expect(screen.queryByRole('link', reverse)).toBeNull();
       });
 
       it('requires a new byte check for reselected lists and clears the report on reset', async () => {
