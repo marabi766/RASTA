@@ -27,7 +27,11 @@ import { actingAccessToken } from '@/test/session-token';
 import { submitClaimReview } from './claim-review-actions';
 import { submitAttachDocument } from './document-actions';
 import { IDLE_DOCUMENT_FORM } from './document-form-state';
-import { CLAIM_RETURN_FIELD } from './insurance-form-fields';
+import {
+  CLAIM_DOCUMENT_SEPARATOR,
+  CLAIM_RETURN_FIELD,
+  MAX_CLAIM_DOCUMENTS,
+} from './insurance-form-fields';
 import { submitClaimRecord } from './record-actions';
 import { IDLE_RECORD_FORM } from './record-form-state';
 import { DossierScreen } from './DossierScreen';
@@ -2501,6 +2505,9 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     const filed = { data: receipt, correlationId: 'filed' };
     const attached = { data: attachment, correlationId: 'attached' };
     const linkedFiles = { ...files, detail: receipt };
+    const photo = { ...doc, id: 'ADR-TWO', documentId: 'DOC-TWO', title: 'تصویر صحنه' };
+    const photoReference = { ...attachment, id: 'CLD-TWO', documentId: photo.documentId };
+    const pair = { ...linkedFiles, dossier: [doc, photo] };
 
     beforeEach(() => {
       answer(200, [selected], [policy], 200, linkedFiles);
@@ -2524,6 +2531,217 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       retry.set('attachmentReceipt', token);
       return retry;
     }
+
+    function withBothDocuments(): HTMLFormElement {
+      const form = withDocument();
+      const ui = within(form);
+      expect(ui.queryByRole('checkbox', { name: doc.title })).toBeNull();
+      fireEvent.click(ui.getByRole('checkbox', { name: photo.title }));
+      expect(ui.queryByRole('option', { name: photo.title })).toBeNull();
+      expect(new FormData(form).getAll('claimDocument')).toEqual([
+        expect.stringMatching(/^[\w-]{43},[\w-]{43}$/),
+      ]);
+      return form;
+    }
+
+    it('lets the claimant explicitly remove an unavailable extra without changing the first choice', async () => {
+      answer(200, [selected], [policy], 200, pair);
+      const view = render(await records());
+      const form = withBothDocuments();
+      const [first] = String(new FormData(form).get('claimDocument')).split(
+        CLAIM_DOCUMENT_SEPARATOR,
+      );
+      answer(200, [selected], [policy], 200, linkedFiles);
+      view.rerender(await records());
+      const ui = within(form);
+      const submit = ui.getByRole('button', { name: title });
+      expect(submit).toBeDisabled();
+      expect(form.innerHTML).not.toContain(photo.title);
+      const unavailable = ui.getByRole('checkbox', { name: 'مدرک قبلی در دسترس نیست' });
+      expect(unavailable).toBeChecked();
+      fireEvent.click(unavailable);
+      expect(submit).toBeEnabled();
+      expect(new FormData(form).getAll('claimDocument')).toEqual([first]);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('bounds extra choices without locking checked documents or silently dropping any', async () => {
+      const extras = Array.from({ length: MAX_CLAIM_DOCUMENTS }, (_, index) => ({
+        ...doc,
+        id: `ADR-EXTRA${index}`,
+        documentId: `DOC-EXTRA${index}`,
+        title: `پیوست شمارهٔ ${index}`,
+      }));
+      answer(200, [selected], [policy], 200, { ...linkedFiles, dossier: [doc, ...extras] });
+      render(await records());
+      const form = withDocument();
+      const boxes = within(form).getAllByRole('checkbox');
+      expect(boxes).toHaveLength(MAX_CLAIM_DOCUMENTS);
+      const first = boxes[0];
+      const last = boxes.at(-1);
+      if (!first || !last) throw new Error('Missing document choices');
+      for (const box of boxes.slice(0, -1)) fireEvent.click(box);
+      expect(last).toBeDisabled();
+      const choices = (): string[] =>
+        String(new FormData(form).get('claimDocument')).split(CLAIM_DOCUMENT_SEPARATOR);
+      const atLimit = choices();
+      expect(new Set(atLimit).size).toBe(MAX_CLAIM_DOCUMENTS);
+      fireEvent.click(first);
+      expect(last).toBeEnabled();
+      fireEvent.click(last);
+      expect(choices()).toHaveLength(MAX_CLAIM_DOCUMENTS);
+      expect(choices()).not.toContain(atLimit[1]);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('recovers only the failed second attachment and refreshes one claim with two confirmed references', async () => {
+      const claims: (typeof selected)[] = [];
+      const evidence: (typeof attachment)[] = [];
+      answer(200, claims, [policy], 200, { ...pair, evidence });
+      const view = render(await records());
+      const form = filing(withBothDocuments());
+      sent
+        .mockImplementationOnce(async () => {
+          claims.push(selected);
+          return filed;
+        })
+        .mockImplementationOnce(async () => {
+          evidence.push(attachment);
+          return attached;
+        })
+        .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      const partial = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+      expect(redirect).not.toHaveBeenCalled();
+      expect(JSON.stringify(partial)).not.toMatch(
+        /DOC-ONE|DOC-TWO|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+      expect(evidence).toEqual([attachment]);
+      const writes = sent.mock.calls.map(([request]) => request);
+      expect(writes.map(({ path, body }) => [path, body])).toEqual([
+        [claimsPath, filingBody],
+        [attachmentPath, { documentId: doc.documentId }],
+        [attachmentPath, { documentId: photo.documentId }],
+      ]);
+      for (const request of writes) {
+        expect(request).toMatchObject({
+          method: 'POST',
+          credential: { accessToken: manager.accessToken, organizationId },
+        });
+      }
+      const keys = writes.map(({ idempotencyKey }) => idempotencyKey);
+      expect(keys[0]).toBe(form.get('submission'));
+      expect(new Set(keys).size).toBe(3);
+      for (const key of keys.slice(1)) expect(key).toMatch(/^[\w-]{43}$/);
+
+      answer(200, claims, [policy], 200, { ...pair, dossier: [photo, doc], evidence });
+      sent.mockImplementationOnce(async () => {
+        evidence.push(photoReference);
+        return { ...attached, data: photoReference };
+      });
+      await expect(
+        submitClaimRecord(assetId, null, partial, attachmentRetry(form, partial.receipt)),
+      ).rejects.toThrow('test redirect');
+      expect(sent).toHaveBeenCalledTimes(4);
+      expect(sent.mock.calls[3]?.[0]).toEqual(writes[2]);
+      expect(redirect).toHaveBeenCalledTimes(1);
+      const query = refresh();
+      expect(JSON.stringify(query)).not.toContain('DOC-TWO');
+      view.rerender(await records(query));
+      expect(screen.getAllByRole('listitem', { name: /خسارت [۰-۹]/ })).toHaveLength(1);
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      expect(within(row).getByText(/پیوست‌های ثبت‌شده: ۲/)).toBeVisible();
+      expect(row.innerHTML).not.toMatch(
+        /DOC-ONE|DOC-TWO|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+    });
+
+    it('rejects duplicate choices, raw IDs and oversized sets before any read or write', async () => {
+      answer(200, [selected], [policy], 200, pair);
+      render(await records());
+      const form = filing(withBothDocuments());
+      const [first, second] = String(form.get('claimDocument')).split(CLAIM_DOCUMENT_SEPARATOR);
+      gateway.mockClear();
+      for (const invalid of [
+        [first, second, first],
+        [first, photo.documentId],
+        [first, ''],
+        Array.from({ length: MAX_CLAIM_DOCUMENTS + 1 }, (_, index) =>
+          String(index).padStart(43, '0'),
+        ),
+      ]) {
+        form.set('claimDocument', invalid.join(CLAIM_DOCUMENT_SEPARATOR));
+        expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).toMatchObject({
+          kind: 'INVALID',
+          fieldErrors: { claimDocument: expect.any(String) },
+          values: { claimDocument: '' },
+        });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['foreign asset', { ...photo, assetId: 'AST-OTHER' }],
+      ['foreign organization', { ...photo, organizationId: 'ORG_2' }],
+      ['relinked file', { ...photo, documentId: 'DOC-OTHER' }],
+      ['duplicate file', { ...photo, documentId: doc.documentId }],
+    ])(
+      'refuses the whole filing when only the second choice changes to a %s',
+      async (_label, foreign) => {
+        answer(200, [selected], [policy], 200, pair);
+        render(await records());
+        const form = filing(withBothDocuments());
+        answer(200, [selected], [policy], 200, { ...pair, dossier: [doc, foreign] });
+        const result = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+        expect(result.kind).not.toBe('ATTACHMENT_PENDING');
+        expect(sent).not.toHaveBeenCalled();
+        expect(redirect).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rechecks the whole selection before writing when the second document disappears after filing', async () => {
+      answer(200, [selected], [policy], 200, pair);
+      render(await records());
+      const form = filing(withBothDocuments());
+      sent.mockImplementationOnce(async () => {
+        answer(200, [selected], [policy], 200, linkedFiles);
+        return filed;
+      });
+      const partial = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+      expect(sent).toHaveBeenCalledTimes(1);
+      answer(200, [selected], [policy], 200, {
+        ...pair,
+        evidence: [{ ...removedReplay, documentId: photo.documentId }],
+      });
+      expect(
+        await submitClaimRecord(assetId, null, partial, attachmentRetry(form, partial.receipt)),
+      ).toMatchObject({ kind: 'ATTACHMENT_PENDING' });
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('holds a repeated reference ID for a different file until both distinct links are confirmed', async () => {
+      answer(200, [selected], [policy], 200, pair);
+      render(await records());
+      const form = filing(withBothDocuments());
+      sent
+        .mockResolvedValueOnce(filed)
+        .mockResolvedValueOnce(attached)
+        .mockResolvedValueOnce({
+          ...attached,
+          data: { ...photoReference, id: attachment.id },
+        });
+      const partial = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+      expect(redirect).not.toHaveBeenCalled();
+      answer(200, [selected], [policy], 200, { ...pair, evidence: [attachment, photoReference] });
+      await expect(
+        submitClaimRecord(assetId, null, partial, attachmentRetry(form, partial.receipt)),
+      ).rejects.toThrow('test redirect');
+      expect(sent).toHaveBeenCalledTimes(3);
+    });
 
     it('omits ambiguous document titles and preserves an explicit filing without evidence', async () => {
       const duplicate = { ...doc, id: 'ADR-DUPLICATE', documentId: 'DOC-DUPLICATE' };

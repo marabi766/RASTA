@@ -4,6 +4,7 @@ import { TZDate } from '@date-fns/tz';
 import {
   useActionState,
   useEffect,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -48,6 +49,7 @@ import type {
   RecordPolicyFormValues,
 } from '@/server/asset-records';
 
+import { CLAIM_DOCUMENT_SEPARATOR, MAX_CLAIM_DOCUMENTS } from './insurance-form-fields';
 import { IDLE_RECORD_FORM, type RecordFormState } from './record-form-state';
 import {
   preflightPolicy,
@@ -687,6 +689,123 @@ interface ClaimFormProps extends RecordIdentity {
 // Never a valid document token. Require an explicit replacement or opt-out.
 const UNAVAILABLE_DOCUMENT = 'unavailable';
 
+function ClaimDocuments({
+  options,
+  selected,
+  missing,
+  required,
+  pending,
+  error,
+  onChange,
+}: {
+  options: readonly ClaimOption[];
+  selected: readonly string[];
+  missing: readonly string[];
+  required: boolean;
+  pending: boolean;
+  error: string | undefined;
+  onChange: (selection: string[]) => void;
+}): ReactNode {
+  const groupId = useId();
+  const [first = '', ...extras] = selected;
+  if (!required && !options.length && !first) return null;
+  const missingFirst = missing.includes(first);
+  const firstOptions = options.filter(({ value }) => !extras.includes(value));
+  const moreOptions = [
+    ...missing.map((value) => ({ value, label: 'مدرک قبلی در دسترس نیست' })),
+    ...options,
+  ].filter(({ value }) => value !== first);
+  const atLimit = selected.length >= MAX_CLAIM_DOCUMENTS;
+  return (
+    <>
+      <Field
+        label="مدرک پیوست از پروندهٔ همین دارایی"
+        required={required}
+        hint={
+          !options.length
+            ? 'مدرک قابل انتخابی برای این دارایی در دسترس نیست.'
+            : (required ? '' : 'اختیاری. ') +
+              'هر مدرک پس از ثبت درخواست، جداگانه پیوست می‌شود.' +
+              (options.length > 1
+                ? ' پس از انتخاب مدرک اول، می‌توانید مدارک دیگری هم انتخاب کنید.'
+                : '')
+        }
+        error={
+          missingFirst
+            ? 'مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.'
+            : missing.length
+              ? 'در بخش مدارک دیگر، انتخاب مدرک خارج از دسترس را بردارید.'
+              : error
+        }
+      >
+        {(control) => (
+          <select
+            {...control}
+            name={extras.length ? undefined : 'claimDocument'}
+            required={required}
+            disabled={pending}
+            size={Math.min(4, firstOptions.length + (missingFirst ? 2 : 1))}
+            value={first}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              onChange(value ? [value, ...extras] : []);
+            }}
+            className={controlClassName}
+          >
+            <option value="">
+              {extras.length
+                ? 'حذف همهٔ انتخاب‌ها'
+                : required
+                  ? 'مدرک را انتخاب کنید'
+                  : 'بدون پیوست'}
+            </option>
+            {missingFirst && <option value={first}>مدرک قبلی در دسترس نیست</option>}
+            {firstOptions.map(({ value, label }) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      {/* Keep the native single selection and the signed retry on the same form field. */}
+      {extras.length > 0 && (
+        <input type="hidden" name="claimDocument" value={selected.join(CLAIM_DOCUMENT_SEPARATOR)} />
+      )}
+      {first && moreOptions.length > 0 && (
+        <fieldset className="flex flex-col gap-1" disabled={pending}>
+          <legend className="text-sm font-medium">مدارک دیگر از همین پرونده</legend>
+          <p className="text-sm" aria-live="polite">
+            تعداد مدارک انتخاب‌شده: {toPersianDigits(String(selected.length))} از{' '}
+            {toPersianDigits(String(MAX_CLAIM_DOCUMENTS))}
+          </p>
+          {moreOptions.map(({ value, label }, index) => {
+            const checked = extras.includes(value);
+            const id = `${groupId}-document-${index}`;
+            return (
+              <label key={value} htmlFor={id} className="flex min-h-11 items-center gap-2 text-sm">
+                <input
+                  id={id}
+                  aria-label={label}
+                  type="checkbox"
+                  checked={checked}
+                  disabled={!checked && atLimit}
+                  onChange={() =>
+                    onChange(
+                      checked ? selected.filter((token) => token !== value) : [...selected, value],
+                    )
+                  }
+                />
+                <IsolatedText>{label}</IsolatedText>
+              </label>
+            );
+          })}
+        </fieldset>
+      )}
+    </>
+  );
+}
+
 export function RecordClaimForm({
   refreshKey,
   submitKey,
@@ -759,13 +878,19 @@ function ClaimFields({
     draft: 0,
   });
   const [submission, setSubmission] = useState({ current: choice, previous: choice });
-  const [documentChoice, setDocumentChoice] = useState({ draft: choice.draft, value: '' });
+  const [documentChoice, setDocumentChoice] = useState<{ draft: number; values: string[] }>({
+    draft: choice.draft,
+    values: [],
+  });
   const [registering, setRegistering] = useState<ClaimFormProps['registration']>();
   const hasPolicy = filing && options.some(({ value }) => value === choice.value);
   const missingPolicy = returned && !hasPolicy;
-  const selectedDocument = documentChoice.draft === choice.draft ? documentChoice.value : '';
-  const missingDocument =
-    selectedDocument !== '' && !documentOptions.some(({ value }) => value === selectedDocument);
+  const selectedDocuments = documentChoice.draft === choice.draft ? documentChoice.values : [];
+  const missingDocuments = selectedDocuments.filter(
+    (token) => !documentOptions.some(({ value }) => value === token),
+  );
+  const missingDocument = missingDocuments.length > 0;
+  const atDocumentLimit = selectedDocuments.length >= MAX_CLAIM_DOCUMENTS;
   // Only consume the return for the upload opened here. Reloading a link or
   // opening a second upload must never overwrite a later manual selection.
   if (
@@ -775,12 +900,11 @@ function ClaimFields({
   ) {
     setRegistering(undefined);
     setReturned(true);
+    const registered =
+      filingReturn?.filingKey === registering.filingKey ? filingReturn.value : UNAVAILABLE_DOCUMENT;
     setDocumentChoice({
       draft: choice.draft,
-      value:
-        filingReturn?.filingKey === registering.filingKey
-          ? filingReturn.value
-          : UNAVAILABLE_DOCUMENT,
+      values: [registered, ...selectedDocuments.filter((value) => value !== registered)],
     });
     // The upload redirect drops the original policy link. Keep the actual
     // dropdown choice and the mounted incident fields, including any edits.
@@ -859,8 +983,8 @@ function ClaimFields({
           <input type="hidden" name="claimIntent" value="attach" />
           <Alert tone="warning">
             درخواست خسارت ثبت شد، اما پیوست مدرک هنوز تأیید نشده است. ثبت درخواست به معنی تأیید
-            خسارت یا پرداخت نیست. فقط پیوست همان مدرک را دوباره امتحان کنید. کد پیگیری:{' '}
-            {state.correlationId}
+            خسارت یا پرداخت نیست. با تلاش دوباره فقط مدارکی ارسال می‌شوند که هنوز پیوست نشده‌اند. کد
+            پیگیری: {state.correlationId}
           </Alert>
           <Button type="submit" disabled={pending}>
             تلاش دوباره فقط برای پیوست مدرک
@@ -874,7 +998,7 @@ function ClaimFields({
   const submissionBlocked =
     !!registering ||
     pending ||
-    (!retry && (missingDocument || missingPolicy || (correcting && !selectedDocument)));
+    (!retry && (missingDocument || missingPolicy || (correcting && !selectedDocuments.length)));
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const banner =
@@ -1051,58 +1175,20 @@ function ClaimFields({
                     />
                   )}
                 </Field>
-                {(correcting || documentOptions.length > 0 || selectedDocument) && (
-                  <Field
-                    label="مدرک پیوست از پروندهٔ همین دارایی"
-                    required={correcting}
-                    hint={
-                      !correcting
-                        ? 'اختیاری. مدرک انتخاب‌شده پس از ثبت درخواست، جداگانه پیوست می‌شود.'
-                        : documentOptions.length
-                          ? 'مدرک پس از ثبت درخواست، جداگانه پیوست می‌شود.'
-                          : 'مدرک قابل انتخابی برای این دارایی در دسترس نیست.'
-                    }
-                    error={
-                      missingDocument
-                        ? 'مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.'
-                        : errors.claimDocument
-                    }
-                  >
-                    {(control) => (
-                      <select
-                        {...control}
-                        name="claimDocument"
-                        required={correcting}
-                        size={Math.min(4, documentOptions.length + (missingDocument ? 2 : 1))}
-                        value={selectedDocument}
-                        onChange={(event) =>
-                          setDocumentChoice({
-                            draft: choice.draft,
-                            value: event.currentTarget.value,
-                          })
-                        }
-                        className={controlClassName}
-                      >
-                        <option value="">
-                          {correcting ? 'مدرک را انتخاب کنید' : 'بدون پیوست'}
-                        </option>
-                        {missingDocument && (
-                          <option value={selectedDocument}>مدرک قبلی در دسترس نیست</option>
-                        )}
-                        {documentOptions.map(({ value, label }) => (
-                          <option key={value} value={value}>
-                            {label}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </Field>
-                )}
+                <ClaimDocuments
+                  options={documentOptions}
+                  selected={selectedDocuments}
+                  missing={missingDocuments}
+                  required={correcting}
+                  pending={pending}
+                  error={errors.claimDocument}
+                  onChange={(values) => setDocumentChoice({ draft: choice.draft, values })}
+                />
                 {hydrated && registration && hasPolicy && (
                   <Button
                     type="button"
                     tone="secondary"
-                    disabled={pending || !!registering}
+                    disabled={pending || !!registering || missingDocument || atDocumentLimit}
                     onClick={() => setRegistering(registration)}
                   >
                     ثبت مدرک تازه برای این درخواست
