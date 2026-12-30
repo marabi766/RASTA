@@ -6,6 +6,7 @@ import {
   businessLineSchema,
   currencySchema,
   ID_PREFIXES,
+  INVENTORY_SHIPMENT_EVENTS,
   isoDateTime,
   keptTextWithin,
   orderReviewReceiptSchema,
@@ -30,6 +31,9 @@ import {
   RFQ_AGGREGATE,
   rfqCancelledPayloadSchema,
   rfqIssuedPayloadSchema,
+  SHIPMENT_AGGREGATE,
+  shipmentDispatchedPayloadSchema,
+  type ShipmentDispatchedPayload,
   type ReturnAuthorizedPayload,
   type ReturnCancelledPayload,
   type ReturnInspectedPayload,
@@ -43,7 +47,11 @@ import {
   userIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
-import { INVENTORY_EXCLUDED_ROLES, inventoryOperatorRoles } from '../config/inventory-roles';
+import {
+  INVENTORY_EXCLUDED_ROLES,
+  inventoryConsigneeReaderRoles,
+  inventoryOperatorRoles,
+} from '../config/inventory-roles';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import { MAX_CONTEXT_STRING_LENGTH, type ContextData } from './context-sanitiser';
 import { recordedDateSchema, type InAppTemplate } from './render';
@@ -1098,6 +1106,42 @@ export const QUOTATION_SUBMITTED_RULE: NotificationRule<
 // Keep only the routing and deduplication fields after checking the v1 facts.
 const inventoryId = z.string().min(1).max(128);
 const inventoryService = 'inventory-service';
+
+// Delivery and preference metadata only. The ordered shipment caller owns intake.
+export const SHIPMENT_DISPATCHED_RULE: NotificationRule<ShipmentDispatchedPayload> = {
+  ruleKey: 'shipment.dispatched',
+  eventName: INVENTORY_SHIPMENT_EVENTS.SHIPMENT_DISPATCHED,
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.inventory,
+  subjectProducer: inventoryService,
+  payloadSchema: shipmentDispatchedPayloadSchema,
+  organizationId: ({ organizationId }) => organizationId,
+  recipientOrganizationId: ({ consigneeOrganizationId }) => consigneeOrganizationId,
+  sourceIdentity: ({ shipmentId }) => ({
+    aggregateId: shipmentId,
+    streamKey: shipmentId,
+    requireSequence: true,
+  }),
+  subjectType: SHIPMENT_AGGREGATE,
+  subjectId: ({ shipmentId }) => shipmentId,
+  // Two owners can address the same consignee with the same shipment ID.
+  dedupeBucket: ({ organizationId }) => organizationId,
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'ORDERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: inventoryConsigneeReaderRoles(),
+  excludedRoles: INVENTORY_EXCLUDED_ROLES,
+  template: {
+    key: 'shipment.dispatched.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'محموله ارسال شد',
+    body: 'محموله‌ای به مقصد سازمان شما ارسال شد.',
+  },
+};
 const stockRelease = z.object({
   organizationId: organizationIdSchema,
   stockItemId: z.string().regex(/^SKI_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
@@ -3292,6 +3336,10 @@ export function subscribedTopics(rules: ActiveRules): SourceTopic[] {
   return [...new Set(Array.from(rules.values(), (rule) => rule.topic))];
 }
 
+export function shipmentIntakeEnabled(rules: ActiveRules): boolean {
+  return subscribedTopics(rules).includes(SOURCE_TOPICS.inventory);
+}
+
 /** Keep inbox, claims and preference keys scoped to the enabled source events. */
 export function rulesByKey(rules: ActiveRules): ReadonlyMap<string, NotificationRule> {
   const byKey = new Map<string, NotificationRule>();
@@ -3300,6 +3348,9 @@ export function rulesByKey(rules: ActiveRules): ReadonlyMap<string, Notification
     if (rule.additionalRecipient) {
       byKey.set(rule.additionalRecipient.ruleKey, rule.additionalRecipient);
     }
+  }
+  if (shipmentIntakeEnabled(rules)) {
+    byKey.set(SHIPMENT_DISPATCHED_RULE.ruleKey, SHIPMENT_DISPATCHED_RULE);
   }
   return byKey;
 }

@@ -13,9 +13,12 @@ import { InAppRepository } from '../src/api/in-app.repository';
 import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
+import { PreferencesRepository } from '../src/preferences/preferences.repository';
+import { PreferencesService } from '../src/preferences/preferences.service';
 import { fundsReleased, holdNotices } from './funds-released';
 import { claimNotices } from './insurance-claim-opened';
 import { insuranceRecorded } from './insurance-recorded';
+import { shipmentStream } from './shipment';
 import { policyWorker } from './policy-worker';
 import {
   participationRuleChanged,
@@ -45,6 +48,7 @@ import {
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
+  asConsumer,
   asUser,
   cleanup,
   deliver,
@@ -99,6 +103,7 @@ describeWithKafka('event flow over Kafka', () => {
   let w: Wiring;
   let inbox: NotificationApiService;
   let disabledInbox: NotificationApiService;
+  let preferences: PreferencesService;
   const parts = rulesForProfile(
     parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
   );
@@ -139,11 +144,15 @@ describeWithKafka('event flow over Kafka', () => {
 
   beforeAll(async () => {
     const rules = rulesForProfile(
-      parseProvinceProfile({ provinceId: 'example', modules: ['insurance', 'parts', 'rewards'] }),
+      parseProvinceProfile({
+        provinceId: 'example',
+        modules: ['insurance', 'parts', 'rewards', 'inventory'],
+      }),
     );
     w = wire(silentLogger, {}, rules);
     await w.prisma.onModuleInit();
     const events = new EventPublisher({ SERVICE_VERSION: '0.1.0' } as NotificationEnv);
+    preferences = new PreferencesService(new PreferencesRepository(w.prisma, events), rules);
     inbox = new NotificationApiService(
       new InAppRepository(w.prisma, events, rules),
       silentLogger,
@@ -326,6 +335,142 @@ describeWithKafka('event flow over Kafka', () => {
     await optOutOfCategory(buyer, muted, 'ORDERS');
     return { buyer, supplier, foreign, userId, muted, driver, seller };
   }
+
+  it(
+    'delivers one opted-in consignee notice through ordered inventory intake and the personal inbox',
+    async () => {
+      const owner = 'ORG_' + ulid();
+      const consignee = 'ORG_' + ulid();
+      organizations.push(owner, consignee);
+      const reader = newUserId();
+      const silent = newUserId();
+      const excluded = newUserId();
+      const ruleKey = 'shipment.dispatched';
+      const { created, dispatched, delivered } = shipmentStream(owner, consignee);
+      w.recipients.answers.set(consignee, [
+        { userId: reader, role: 'ORGANIZATION_ADMIN' },
+        { userId: silent, role: 'ORGANIZATION_ADMIN' },
+        { userId: excluded, role: 'ORGANIZATION_ADMIN' },
+        { userId: excluded, role: 'AUDITOR' },
+      ]);
+      await asUser(consignee, reader, async () => {
+        const optIn = {
+          scope: 'RULE',
+          scopeKey: ruleKey,
+          channel: 'IN_APP',
+          enabled: true,
+        } as const;
+        await expect(
+          preferences.replaceOwn([{ ...optIn, channel: 'EMAIL' }]),
+        ).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+        await expect(preferences.replaceOwn([optIn])).resolves.toEqual({ preferences: [optIn] });
+        await expect(preferences.effective({ ruleKey, channel: 'IN_APP' })).resolves.toMatchObject({
+          enabled: true,
+          decidedBy: 'RULE',
+        });
+      });
+      await optIntoRule(consignee, excluded, ruleKey);
+
+      const disabled = wire(silentLogger, {}, parts, w.prisma);
+      const topic = SOURCE_TOPICS.inventory;
+      const direct = (consumer: DispatcherConsumer, event: EventEnvelope) =>
+        asConsumer(owner, event.correlationId, event.producer, () =>
+          consumer.handle(event, { topic, partition: 0, key: event.aggregateId }),
+        );
+      await expect(direct(disabled.consumer, created)).resolves.toBe('SKIPPED');
+      await expect(direct(disabled.consumer, dispatched)).resolves.toBe('SKIPPED');
+      await expect(direct(dispatcher, dispatched)).rejects.toThrow('Shipment sequence gap');
+      expect((await rowsFor(w.prisma, owner)).intents).toHaveLength(0);
+      expect((await rowsFor(w.prisma, consignee)).intents).toHaveLength(0);
+
+      // All records share a partition key. The terminal owner receipt is the
+      // barrier after both an exact replay and a fresh ID for the same stage.
+      for (const event of [
+        created,
+        dispatched,
+        dispatched,
+        { ...dispatched, eventId: ulid() },
+        delivered,
+      ]) {
+        await publish(topic, event);
+      }
+      await waitFor(
+        'shipment delivery receipt',
+        intentFor(delivered.eventId, owner),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await disabled.worker.tick();
+      const queued = await rowsFor(w.prisma, consignee);
+      expect(queued.intents).toMatchObject([
+        { ruleKey, status: 'PENDING', sourceEventId: dispatched.eventId },
+      ]);
+      expect(queued.intents[0]?.contextData).toEqual({});
+      expect(queued.inApp).toHaveLength(0);
+
+      await w.worker.tick();
+      const history = await rowsFor(w.prisma, owner);
+      expect(history.intents).toHaveLength(3);
+      expect(
+        history.intents.every(
+          (row) => row.status === 'SUPPRESSED' && row.ruleKey === 'shipment.cursor',
+        ),
+      ).toBe(true);
+      expect(history.inApp).toHaveLength(0);
+      const rows = await rowsFor(w.prisma, consignee);
+      expect(rows.inApp).toMatchObject([{ userId: reader, organizationId: consignee }]);
+      expect(
+        rows.emailDeliveries.every((row) => row.status === 'SUPPRESSED' && row.attemptCount === 0),
+      ).toBe(true);
+      const id = rows.inApp[0]!.id;
+      await asUser(consignee, reader, async () => {
+        const page = await inbox.list({ limit: 2, ruleKey });
+        expect(page.items).toMatchObject([
+          {
+            id,
+            ruleKey,
+            title: 'محموله ارسال شد',
+            body: 'محموله‌ای به مقصد سازمان شما ارسال شد.',
+            actionPath: null,
+          },
+        ]);
+        expectNotDisclosed(
+          page,
+          [
+            owner,
+            consignee,
+            dispatched.payload.originWarehouseId,
+            dispatched.payload.dispatchedBy,
+            dispatched.payload.trackingEventId,
+            dispatched.payload.orderReference!,
+          ],
+          { input: dispatched.payload },
+        );
+        expect(await inbox.get(id)).toEqual(page.items[0]);
+        expect(await inbox.unreadCount()).toEqual({ count: 1, capped: false });
+      });
+      for (const [org, user, api] of [
+        [owner, reader, inbox],
+        [consignee, silent, inbox],
+        [consignee, excluded, inbox],
+        [consignee, reader, disabledInbox],
+      ] as const) {
+        await asUser(org, user, async () => {
+          expect((await api.list({ limit: 2 })).items).toHaveLength(0);
+          expect(await api.unreadCount()).toEqual({ count: 0, capped: false });
+          await expect(api.get(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+          await expect(api.markRead(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        });
+      }
+      await asUser(consignee, reader, async () => {
+        expect((await inbox.markRead(id)).state).toBe('READ');
+        expect(await inbox.unreadCount()).toEqual({ count: 0, capped: false });
+      });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
 
   async function expectPrivateRewards(
     organizationId: string,

@@ -93,6 +93,7 @@ import {
   SETTLEMENT_COMPLETED_PAYEE_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
+  SHIPMENT_DISPATCHED_RULE,
   STOCK_RESERVATION_EXPIRED_RULE,
   subscribedTopics,
   SUPPLIER_QUALIFIED_RULE,
@@ -204,6 +205,7 @@ const RULES = [
   RFQ_ISSUED_RULE,
   QUOTATION_SUBMITTED_RULE,
   PURCHASE_ORDER_ISSUED_RULE,
+  SHIPMENT_DISPATCHED_RULE,
   STOCK_RESERVATION_EXPIRED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
@@ -735,6 +737,11 @@ describe('rule catalogue', () => {
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
+    expect(rules.has(SHIPMENT_DISPATCHED_RULE.eventName)).toBe(false);
+    expect(rulesByKey(rules).has(SHIPMENT_DISPATCHED_RULE.ruleKey)).toBe(
+      modules.includes('inventory'),
+    );
+    expect(rulesByKey(rules).has('shipment.cursor')).toBe(false);
     expect(rulesByKey(rules).has(RETURN_REQUESTED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );

@@ -10,6 +10,8 @@ import {
 import { expectNotDisclosed } from '@rasta/testing';
 import type { ConsumerRunConfig } from 'kafkajs';
 import { ulid } from 'ulid';
+import { asConsumer, asUser, silentLogger } from '../../test/helpers';
+import { shipmentStream } from '../../test/shipment';
 import { fundsHeld, reservationNotices } from '../../test/funds-held';
 import { fundsReleased, holdNotices } from '../../test/funds-released';
 import { walletOpened, walletOpeningNotice } from '../../test/wallet-opened';
@@ -64,13 +66,21 @@ import {
   settlementPayeeNotice,
 } from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
+import { InAppRepository } from '../api/in-app.repository';
+import { NotificationApiService } from '../api/notification.service';
+import type { EventPublisher } from '../events/publisher';
 import { DispatcherConsumer, type ConsumerFactory } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
 import { renderInApp } from '../rules/render';
-import { INSPECTION_EXPIRING_RULE, rulesForProfile, subscribedTopics } from '../rules/rules';
+import {
+  INSPECTION_EXPIRING_RULE,
+  rulesForProfile,
+  subscribedTopics,
+  type ActiveRules,
+} from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
 
 describe('quietWindowFor', () => {
@@ -230,7 +240,8 @@ describe('notification dedupe window', () => {
       CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
       CREATE TABLE notification_intent (
         id TEXT PRIMARY KEY, organization_id, source_topic, source_partition_key,
-        subject_id, source_stream_seq, status, terminal_reason, next_resolution_at
+        subject_id, source_stream_seq, status, terminal_reason, next_resolution_at,
+        source_event_id UNIQUE, source_event_name, rule_key, subject_type, context_data
       );
       CREATE TABLE notification_dedupe (
         dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
@@ -239,9 +250,40 @@ describe('notification dedupe window', () => {
     `);
     const tx = {
       notificationIntent: {
+        findMany({ where, take }: { where: Record<string, string>; take: number }) {
+          expect(where.organizationId).toBe(getOrganizationId());
+          return db
+            .prepare(
+              `
+            SELECT source_event_id AS sourceEventId, source_event_name AS sourceEventName,
+                   source_stream_seq AS sourceStreamSeq, status, terminal_reason AS terminalReason,
+                   context_data AS contextData
+            FROM notification_intent
+            WHERE organization_id = ? AND source_topic = ? AND source_partition_key = ?
+              AND subject_type = ? AND subject_id = ? AND rule_key = ?
+            ORDER BY source_stream_seq ASC LIMIT ?
+          `,
+            )
+            .all(
+              where.organizationId!,
+              where.sourceTopic!,
+              where.sourcePartitionKey!,
+              where.subjectType!,
+              where.subjectId!,
+              where.ruleKey!,
+              take,
+            )
+            .map((row) => ({
+              ...row,
+              sourceStreamSeq: BigInt(String(row.sourceStreamSeq)),
+              contextData: JSON.parse(String(row.contextData)) as unknown,
+            }));
+        },
         create: jest.fn(({ data }: { data: Prisma.NotificationIntentCreateInput }) => {
           // Persist before returning so a bad result must roll back the insert too.
-          db.prepare('INSERT INTO notification_intent VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+          db.prepare(
+            'INSERT INTO notification_intent VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          ).run(
             data.id,
             data.organizationId,
             data.sourceTopic,
@@ -251,6 +293,11 @@ describe('notification dedupe window', () => {
             data.status ?? 'PENDING',
             data.terminalReason ?? null,
             data.nextResolutionAt?.toString() ?? null,
+            data.sourceEventId,
+            data.sourceEventName,
+            data.ruleKey,
+            data.subjectType,
+            JSON.stringify(data.contextData),
           );
           return result({ terminalReason: null, ...data });
         }),
@@ -259,6 +306,15 @@ describe('notification dedupe window', () => {
         strings: TemplateStringsArray,
         ...values: (string | number | Date)[]
       ): Record<string, SQLOutputValue>[] {
+        // SQLite transactions here run serially. PostgreSQL exercises actual lock contention.
+        if (strings[0]?.includes('pg_advisory_xact_lock')) {
+          expect(JSON.parse(String(values[0]))).toEqual([
+            'shipment.cursor',
+            getOrganizationId(),
+            expect.stringMatching(/^SHP_/),
+          ]);
+          return [];
+        }
         // Execute the repository SQL with SQLite timestamps in milliseconds.
         const sql = strings
           .join('?')
@@ -1190,6 +1246,271 @@ describe('notification dedupe window', () => {
     expect(h.writes).toEqual({});
   });
 
+  const inventoryRules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['inventory'] }),
+  );
+
+  it('orders shipment intake across restarts and rolls back a failed consignee insert', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const owner = 'ORG_' + ulid();
+      const consignee = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      const { created, dispatched, delivered } = shipmentStream(owner, consignee);
+      const other = shipmentStream(foreign, consignee, created.aggregateId);
+      let failOnce = true;
+      const { repository } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          expect(getOrganizationId()).toBe(row.organizationId);
+          if (row.organizationId === consignee && failOnce) {
+            failOnce = false;
+            throw new Error(dispatched.payload.originWarehouseId);
+          }
+          return row;
+        },
+      );
+      // Each attempt has to reconstruct its stream from the committed rows.
+      const handle = (event: EventEnvelope, source = event.tenantId!, rules = inventoryRules) =>
+        asConsumer(source, event.correlationId, event.producer, () =>
+          new DispatcherConsumer(
+            () => {
+              throw new Error('Unexpected broker access');
+            },
+            repository,
+            1,
+            silentLogger,
+            rules,
+          ).handle(event, {
+            ...inventoryDelivery,
+            key: event.aggregateId,
+          }),
+        );
+      const count = db.prepare(`
+        SELECT (SELECT count(*) FROM processed_event) AS markers,
+               (SELECT count(*) FROM notification_dedupe) AS windows,
+               (SELECT count(*) FROM notification_intent WHERE status = 'SUPPRESSED') AS receipts,
+               (SELECT count(*) FROM notification_intent WHERE status = 'PENDING') AS pending
+      `);
+      await expect(handle(created, owner, financeRules)).resolves.toBe('SKIPPED');
+      await expect(handle(dispatched, owner, financeRules)).resolves.toBe('SKIPPED');
+      await expect(handle(created, foreign)).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+      await expect(handle(dispatched)).rejects.toThrow('Shipment sequence gap');
+      expect(count.get()).toEqual({ markers: 0, windows: 0, receipts: 0, pending: 0 });
+
+      await expect(handle(created)).resolves.toBeUndefined();
+      await expect(handle(created)).resolves.toBe('SKIPPED');
+      await expect(handle(other.dispatched)).rejects.toThrow('Shipment sequence gap');
+      await expect(handle(delivered)).rejects.toThrow('Shipment sequence gap');
+      await expect(
+        handle({
+          ...dispatched,
+          payload: { ...dispatched.payload, consigneeOrganizationId: foreign },
+        }),
+      ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+      await expect(handle(dispatched)).rejects.toThrow(
+        /^INTERNAL_ERROR: Shipment cursor transaction failed$/,
+      );
+      expect(count.get()).toEqual({ markers: 1, windows: 0, receipts: 1, pending: 0 });
+      await expect(handle(dispatched)).resolves.toBeUndefined();
+      await expect(handle(delivered)).resolves.toBeUndefined();
+      for (const event of [created, dispatched, delivered]) {
+        await expect(handle({ ...event, eventId: ulid() })).resolves.toBe('SKIPPED');
+      }
+      expect(count.get()).toEqual({ markers: 3, windows: 1, receipts: 3, pending: 1 });
+      await expect(handle(other.created)).resolves.toBeUndefined();
+      await expect(handle(other.dispatched)).resolves.toBeUndefined();
+      expect(count.get()).toEqual({ markers: 5, windows: 2, receipts: 5, pending: 2 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('routes broker shipment records to just one opted-in personal inbox on replay', async () => {
+    const db = new DatabaseSync(':memory:');
+    const owner = 'ORG_' + ulid();
+    const consignee = 'ORG_' + ulid();
+    const { created, dispatched, delivered } = shipmentStream(owner, consignee);
+    const ruleKey = 'shipment.dispatched';
+    const pending: Prisma.NotificationIntentCreateInput[] = [];
+    const { repository, create } = dedupeRepository(
+      db,
+      () => start,
+      (row) => {
+        if (row.status === 'PENDING') pending.push(row);
+        return row;
+      },
+    );
+    const { transport, createConsumer } = testBroker(inventoryRules);
+    const dispatcher = new DispatcherConsumer(
+      createConsumer,
+      repository,
+      1,
+      silentLogger,
+      inventoryRules,
+    );
+    try {
+      await dispatcher.start();
+      const { topic, partition } = inventoryDelivery;
+      for (const source of [topic, topic + '.retry']) {
+        expect(transport.subscribe).toHaveBeenCalledWith({ topic: source, fromBeginning: false });
+      }
+      const deliver = transport.run.mock.calls[0]?.[0].eachMessage;
+      if (!deliver) throw new Error('Missing shipment message handler');
+      const records = [
+        created,
+        dispatched,
+        dispatched,
+        { ...dispatched, eventId: ulid() },
+        delivered,
+      ];
+      for (const [offset, record] of records.entries()) {
+        await deliver({
+          topic: offset === 0 ? topic : topic + '.retry',
+          partition,
+          message: {
+            key: Buffer.from(record.aggregateId),
+            value: Buffer.from(JSON.stringify(record)),
+            timestamp: String(start),
+            offset: String(offset),
+            attributes: 0,
+            headers: {},
+          },
+          heartbeat: async () => undefined,
+          pause: () => () => undefined,
+        });
+      }
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(pending).toMatchObject([
+        {
+          ruleKey,
+          organizationId: consignee,
+          sourceEventId: dispatched.eventId,
+          subjectId: created.aggregateId,
+          sourceTopic: topic,
+        },
+      ]);
+      expect(pending[0]?.contextData).toEqual({});
+
+      const h = dispatchFixtures().fixture({ module: 'inventory' });
+      Object.assign(h.intent, pending[0]);
+      for (const recipient of h.recipients) recipient.role = 'ORGANIZATION_ADMIN';
+      const optIn = { scope: 'RULE', scopeKey: ruleKey, enabled: true, channel: 'IN_APP' };
+      h.preferences.push(
+        { ...optIn, userId: 'one' },
+        { ...optIn, userId: 'one', channel: 'EMAIL' },
+        { ...optIn, userId: 'two', scope: 'GLOBAL', scopeKey: null },
+      );
+      await h.run();
+      expect(h.commit).toHaveBeenCalledWith(
+        expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+      );
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      const rows = h.inbox.mock.calls[0]?.[0].data as Prisma.InAppNotificationCreateManyInput[];
+      expect(rows).toMatchObject([{ organizationId: consignee, userId: 'one', ruleKey }]);
+      const row = rows[0]!;
+      // Return the same row even to unauthorized callers to test the second
+      // ownership and profile check after the scoped database query.
+      const findFirst = jest.fn().mockResolvedValue({
+        ...row,
+        createdAt: new Date(),
+        readAt: null,
+        dismissedAt: null,
+      });
+      const api = (rules: ActiveRules) =>
+        new NotificationApiService(
+          new InAppRepository(
+            { client: { inAppNotification: { findFirst } } } as unknown as PrismaService,
+            {} as EventPublisher,
+            rules,
+          ),
+          silentLogger,
+          rules,
+        );
+      const read = (org: string, user: string, rules = inventoryRules) =>
+        asUser(org, user, () => api(rules).get(row.id));
+      const view = await read(consignee, 'one');
+      expect(findFirst).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          id: row.id,
+          organizationId: consignee,
+          userId: 'one',
+          ruleKey: { in: expect.arrayContaining([ruleKey]) },
+        }),
+      });
+      expect(view).toMatchObject({
+        ruleKey,
+        title: 'محموله ارسال شد',
+        body: 'محموله‌ای به مقصد سازمان شما ارسال شد.',
+        actionPath: null,
+      });
+      expectNotDisclosed(
+        view,
+        [
+          owner,
+          consignee,
+          dispatched.payload.originWarehouseId,
+          dispatched.payload.trackingEventId,
+          dispatched.payload.orderReference!,
+          dispatched.payload.dispatchedBy,
+        ],
+        { input: dispatched.payload },
+      );
+      await expect(read(owner, 'one')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(read(consignee, 'two')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(read(consignee, 'one', financeRules)).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(findFirst).toHaveBeenLastCalledWith({
+        where: expect.objectContaining({
+          ruleKey: { in: expect.not.arrayContaining([ruleKey]) },
+        }),
+      });
+    } finally {
+      await dispatcher.stop();
+      db.close();
+    }
+  });
+
+  function testBroker(rules: ActiveRules) {
+    const transport = {
+      events: { CRASH: 'consumer.crash' },
+      on: jest.fn(),
+      connect: jest.fn(),
+      subscribe: jest.fn(),
+      run: jest.fn<Promise<void>, [ConsumerRunConfig]>().mockResolvedValue(undefined),
+      disconnect: jest.fn(),
+    };
+    const createConsumer: ConsumerFactory = (handler) => {
+      const platform = new EventConsumer(
+        {
+          brokers: ['broker.invalid:9092'],
+          clientId: 'notification-service',
+          groupId: 'notification-service.dispatcher',
+          topics: subscribedTopics(rules),
+          deadLetterTopic: 'rasta.notification.v1.dlq',
+          maxRetries: 1,
+          retryBackoffMs: 0,
+        },
+        handler,
+        { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      );
+      // Replace KafkaJS before start. The platform still decodes each record
+      // and establishes the tenant context used by the real dispatcher.
+      Object.assign(platform, {
+        kafka: {
+          consumer: () => transport,
+          producer: () => {
+            throw new Error('Unexpected dead letter');
+          },
+        },
+      });
+      return platform;
+    };
+    return { transport, createConsumer };
+  }
+
   function partsConsumer(
     repository: NotificationRepository,
     createConsumer: ConsumerFactory = () => {
@@ -1530,40 +1851,8 @@ describe('notification dedupe window', () => {
         return row;
       },
     );
-    const transport = {
-      events: { CRASH: 'consumer.crash' },
-      on: jest.fn(),
-      connect: jest.fn(),
-      subscribe: jest.fn(),
-      run: jest.fn<Promise<void>, [ConsumerRunConfig]>().mockResolvedValue(undefined),
-      disconnect: jest.fn(),
-    };
-    const consumer = partsConsumer(repository, (handler) => {
-      const platform = new EventConsumer(
-        {
-          brokers: ['broker.invalid:9092'],
-          clientId: 'notification-service',
-          groupId: 'notification-service.dispatcher',
-          topics: subscribedTopics(financeRules),
-          deadLetterTopic: 'rasta.notification.v1.dlq',
-          maxRetries: 1,
-          retryBackoffMs: 0,
-        },
-        handler,
-        { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
-      );
-      // Replace KafkaJS before start. The platform still decodes each record
-      // and establishes the tenant context used by the real dispatcher.
-      Object.assign(platform, {
-        kafka: {
-          consumer: () => transport,
-          producer: () => {
-            throw new Error('Unexpected dead letter');
-          },
-        },
-      });
-      return platform;
-    });
+    const { transport, createConsumer } = testBroker(financeRules);
+    const consumer = partsConsumer(repository, createConsumer);
     try {
       await consumer.start();
       const isReturn = isSupplierReturn(name);

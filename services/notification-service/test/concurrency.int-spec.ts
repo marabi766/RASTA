@@ -1,17 +1,22 @@
 import { ulid } from 'ulid';
+import { parseProvinceProfile } from '@rasta/config';
 import { runUnscoped } from '@rasta/nest-common';
 import { DISPATCHER_CONSUMER } from '../src/notification/notification.repository';
+import { rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import {
+  asConsumer,
   cleanup,
   deliver,
   insuranceExpiring,
   newOrganizationId,
   newUserId,
   rowsFor,
+  silentLogger,
   sleep,
   wire,
   type Wiring,
 } from './helpers';
+import { shipmentStream } from './shipment';
 
 /**
  * The properties a single-threaded test cannot prove (PROJECT_MEMORY § 30).
@@ -34,6 +39,41 @@ describe('concurrency', () => {
   afterAll(async () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
+  });
+
+  it('serializes competing first receipts and dispatches for one owner shipment', async () => {
+    const owner = 'ORG_' + ulid();
+    const consignee = 'ORG_' + ulid();
+    organizations.push(owner, consignee);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['inventory'] }),
+    );
+    const consumers = [
+      wire(silentLogger, {}, rules, w.prisma),
+      wire(silentLogger, {}, rules, w.prisma),
+    ];
+    const { created, dispatched } = shipmentStream(owner, consignee);
+    const delivery = { topic: SOURCE_TOPICS.inventory, partition: 0, key: created.aggregateId };
+    for (const stage of [created, dispatched]) {
+      // Different event IDs prevent the processed-event marker from serializing this race.
+      const outcomes = await Promise.all(
+        consumers.map(({ consumer }) =>
+          asConsumer(owner, stage.correlationId, stage.producer, () =>
+            consumer.handle({ ...stage, eventId: ulid() }, delivery),
+          ),
+        ),
+      );
+      expect(outcomes).toEqual(expect.arrayContaining([undefined, 'SKIPPED']));
+    }
+
+    const history = await rowsFor(w.prisma, owner);
+    expect(history.intents).toMatchObject([
+      { ruleKey: 'shipment.cursor', status: 'SUPPRESSED', sourceStreamSeq: 1n },
+      { ruleKey: 'shipment.cursor', status: 'SUPPRESSED', sourceStreamSeq: 2n },
+    ]);
+    const notices = await rowsFor(w.prisma, consignee);
+    expect(notices.intents).toMatchObject([{ ruleKey: 'shipment.dispatched', status: 'PENDING' }]);
+    expect(notices.dedupe).toMatchObject([{ intentId: notices.intents[0]!.id, seenCount: 1 }]);
   });
 
   it('50 concurrent distinct events about one fact produce exactly one intent', async () => {

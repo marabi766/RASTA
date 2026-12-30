@@ -6,12 +6,13 @@ import {
   decideShipmentIntake,
   type ShipmentCursor,
   type ShipmentIntakeDecision,
+  type ShipmentProvenance,
   type ShipmentScope,
 } from './shipment-intake';
 
 export interface ShipmentCursorTransaction {
   readonly current: ShipmentCursor | null;
-  advance(next: ShipmentCursor): Promise<void>;
+  advance(next: ShipmentCursor, provenance: ShipmentProvenance): Promise<void>;
   stageDispatch(notice: ShipmentDispatchNotice): Promise<void>;
 }
 
@@ -31,7 +32,7 @@ export interface ShipmentCursorStore {
 export type ShipmentIntakeOutcome =
   { readonly kind: 'ACCEPTED' } | Exclude<ShipmentIntakeDecision, { kind: 'ACCEPTED' }>;
 
-/** Isolated from the dispatcher. GAP must remain eligible for redelivery. */
+/** GAP must remain eligible for redelivery. */
 export class ShipmentIntakeCaller {
   constructor(private readonly cursors: ShipmentCursorStore) {}
 
@@ -40,12 +41,12 @@ export class ShipmentIntakeCaller {
     delivery: EventDelivery,
     source: RequestContext | undefined,
   ): Promise<ShipmentIntakeOutcome> {
-    const { scope, decide } = decideShipmentIntake(raw, delivery, source);
+    const { scope, decide, provenance } = decideShipmentIntake(raw, delivery, source);
     try {
       return await this.cursors.transaction<ShipmentIntakeOutcome>(scope, async (tx) => {
         const decision = decide(tx.current);
         if (decision.kind !== 'ACCEPTED') return decision;
-        await tx.advance(decision.cursor);
+        await tx.advance(decision.cursor, provenance);
         if (decision.dispatch) await tx.stageDispatch(decision.dispatch);
         return { kind: 'ACCEPTED' };
       });
