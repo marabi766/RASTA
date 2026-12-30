@@ -772,6 +772,177 @@ describe('province recovery evidence', () => {
         );
       }
 
+      const drillRecord = { name: 'دریافت سابقهٔ تمرین بازیابی مقصد' };
+      const recordPicker = 'انتخاب سابقهٔ قبلی تمرین بازیابی مقصد';
+      const recordMatch = /تمام محتوای سابقهٔ قبلی تمرین مقصد با بررسی محلی فعلی یکسان است/;
+      const recordMismatch = /سابقهٔ قبلی تمرین مقصد با بررسی فعلی یکسان نیست/;
+
+      function expectRecordPending(): void {
+        expect(screen.queryByRole('link', drillRecord)).toBeNull();
+        expect(screen.queryByLabelText(recordPicker)).toBeNull();
+        expect(screen.queryByText(recordMatch)).toBeNull();
+      }
+
+      function compareDrillBuilds(): void {
+        replace(drillPrevious, digestFile(recovery.pin));
+        replace(drillCandidate, digestFile(recovery.rejected.pin));
+        fireEvent.change(screen.getByLabelText(drillProfile), {
+          target: { value: recovery.rejected.profileDigest },
+        });
+      }
+
+      async function saveDrillRecord(): Promise<string> {
+        compareDrillBuilds();
+        return downloadText(await screen.findByRole('link', drillRecord));
+      }
+
+      it('reopens a private destination drill record only after fresh local checks of both build files', async () => {
+        const view = render(destination());
+        await matchDestinationRehearsal();
+        const saved = await saveDrillRecord();
+        const reference = hash(
+          JSON.stringify([
+            'rasta-province-destination-drill-v1',
+            setManifest,
+            inventory,
+            rehearsal,
+          ]),
+        );
+        expect(saved.match(/[a-f0-9]{64}/g)).toEqual([reference]);
+        expect(saved).toContain('بازیابی واقعی انجام نشده');
+        expect(saved).not.toMatch(
+          /never-render|private-example|rasta_|\.dump|tenant markers|\/v1\//,
+        );
+        expect(screen.getByRole('link', drillRecord)).toHaveAttribute(
+          'download',
+          'rasta-province-destination-drill.txt',
+        );
+        view.unmount();
+
+        const { container } = render(destination());
+        expectRecordPending();
+        replace(
+          listsPicker,
+          new File([setManifest], 'dumps.json'),
+          new File([inventory], 'targets.json'),
+        );
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...[...files].reverse());
+        await screen.findByLabelText(drillPicker);
+        replace(drillPicker, file(rehearsal));
+        await screen.findByText(drillMatched);
+        fireEvent.change(screen.getByLabelText(expectedPin + ' در تمرین مقصد'), {
+          target: { value: recovery.pin },
+        });
+        replace(drillCandidate, digestFile(recovery.rejected.pin));
+        replace(drillProfileFile, evidenceFile(recovery.rejected.profileDigest, ['parts']));
+        await screen.findByText(candidateMatched);
+        await screen.findByText(drillProfileMatched);
+        expectRecordPending();
+        replace(drillPrevious, digestFile(recovery.pin));
+        expect(downloadText(await screen.findByRole('link', drillRecord))).toBe(saved);
+        replace(recordPicker, reviewFile(saved));
+        await screen.findByText(recordMatch);
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        expect(await axe(container)).toHaveNoViolations();
+        replace(recordPicker, reviewFile(saved.replace('نسخهٔ ۱', 'نسخهٔ ۲')));
+        expect(screen.queryByText(recordMatch)).toBeNull();
+        await screen.findByText(recordMismatch);
+        expect(fetchRequest).not.toHaveBeenCalled();
+      });
+
+      it('rejects a saved record when the report swaps pins even after confirming the reversed build files', async () => {
+        render(destination());
+        await matchDestinationRehearsal();
+        const saved = await saveDrillRecord();
+        const swapped = {
+          ...reviewedRecovery,
+          pin: recovery.rejected.pin,
+          rejected: { ...recovery.rejected, pin: recovery.pin },
+        };
+        replace(drillPicker, file(reportText({ recovery: swapped })));
+        await screen.findByText(drillMatched);
+        compareDrillBuilds();
+        const confirm = await screen.findByRole('button', reassign);
+        expectRecordPending();
+        fireEvent.click(confirm);
+        await screen.findByLabelText(recordPicker);
+        replace(recordPicker, reviewFile(saved));
+        await screen.findByText(recordMismatch);
+        expect(screen.queryByText(recordMatch)).toBeNull();
+      });
+
+      it('rejects the old record after a changed dump with a matching new manifest and rehearsal', async () => {
+        render(destination());
+        await matchDestinationRehearsal();
+        const saved = await saveDrillRecord();
+        const changed = Uint8Array.from(contents[0]);
+        changed[0] ^= 1;
+        const digest = createHash('sha256').update(changed).digest('hex');
+        const manifest = setManifest.replace(setEntries[0].sha256, digest);
+        chooseLists(manifest);
+        expectRecordPending();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, new File([changed], files[0].name), ...files.slice(1));
+        await screen.findByLabelText(drillPicker);
+        const updated = { ...reviewedRecovery, dumpManifestSha256: hash(manifest) };
+        replace(drillPicker, file(reportText({ recovery: updated })));
+        await screen.findByText(drillMatched);
+        expect(await saveDrillRecord()).not.toBe(saved);
+        replace(recordPicker, reviewFile(saved));
+        await screen.findByText(recordMismatch);
+      });
+
+      it('binds the drill record to the exact restore list and reverse plan independently', async () => {
+        const digest = recovery.profileDigest;
+        const plan = JSON.stringify({
+          format: 'province-change-v1',
+          source: digest,
+          modules: ['parts'],
+        });
+        const view = render(destination(digest, plan));
+        await matchDestinationRehearsal();
+        const saved = reviewFile(await saveDrillRecord());
+        replace(recordPicker, reviewFile(downloadText(screen.getByRole('link', report))));
+        await screen.findByText(recordMismatch);
+        replace(recordPicker, saved);
+        await screen.findByText(recordMatch);
+
+        replace(
+          listsPicker,
+          new File([inventory + '\n'], 'targets.json'),
+          new File([setManifest], 'dumps.json'),
+        );
+        expectRecordPending();
+        await screen.findByLabelText(destinationPicker);
+        replace(destinationPicker, ...files);
+        fireEvent.click(await screen.findByRole('button', recheckDrill));
+        await screen.findByText(drillMatched);
+        await saveDrillRecord();
+        replace(recordPicker, saved);
+        await screen.findByText(recordMismatch);
+
+        view.rerender(destination(digest, plan + '\n'));
+        expectRecordPending();
+        await matchDestinationRehearsal();
+        await saveDrillRecord();
+        replace(recordPicker, saved);
+        await screen.findByText(recordMismatch);
+      });
+
+      it('withholds the record if the report text cannot account for every input byte', async () => {
+        render(destination());
+        await matchDestinationRehearsal({ ...file(rehearsal), size: rehearsal.length + 1 });
+        compareDrillBuilds();
+        await waitFor(() =>
+          expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched),
+        );
+        expect(screen.getByText(/شناسهٔ سابقهٔ تمرین مقصد محاسبه نشد/)).toBeVisible();
+        expectRecordPending();
+      });
+
       it('clears verification and rejects the saved report for a stale plan at the same destination', async () => {
         const source = recovery.profileDigest;
         const selection = (modules: string[]) =>
@@ -1078,17 +1249,14 @@ describe('province recovery evidence', () => {
         const read = jest.spyOn(input, 'text');
         await matchDestinationRehearsal(input);
         const before = downloadText(screen.getByRole('link', report));
-        replace(drillPrevious, digestFile(recovery.pin));
-        replace(drillCandidate, digestFile(recovery.rejected.pin));
-        fireEvent.change(screen.getByLabelText(drillProfile), {
-          target: { value: recovery.rejected.profileDigest },
-        });
-        await waitFor(() => {
-          expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched);
-          expect(screen.getByText(pinMatched)).toHaveTextContent(drillProfileMatched);
-        });
+        const saved = reviewFile(await saveDrillRecord());
+        replace(recordPicker, saved);
+        await screen.findByText(recordMatch);
+        expect(screen.getByText(pinMatched)).toHaveTextContent(candidateMatched);
+        expect(screen.getByText(pinMatched)).toHaveTextContent(drillProfileMatched);
 
         replace(destinationPicker, new File([contents[1]], files[0].name), ...files.slice(1));
+        expectRecordPending();
         expect(screen.queryByText(drillMatched)).toBeNull();
         expect(screen.queryByText(pinMatched)).toBeNull();
         expect(screen.queryByLabelText(drillProfile)).toBeNull();
@@ -1111,6 +1279,11 @@ describe('province recovery evidence', () => {
         expect(screen.getByText(/شناسهٔ ساخت ردشده هنوز بررسی نشده است/)).toBeVisible();
         expect(screen.getByLabelText(drillProfile)).toHaveValue('');
         expect(screen.getByText(/اثر انگشت نمایهٔ پیشنهادی هنوز بررسی نشده است/)).toBeVisible();
+        expectRecordPending();
+        await saveDrillRecord();
+        expect(screen.queryByText(recordMatch)).toBeNull();
+        replace(recordPicker, saved);
+        await screen.findByText(recordMatch);
         expect(screen.queryByRole('link', { name: /چک‌لیست/ })).toBeNull();
         expect(downloadText(screen.getByRole('link', report))).toBe(before);
         expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
