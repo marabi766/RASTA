@@ -11,11 +11,6 @@ import { parseProcurementProfile } from '@rasta/contracts/dist/common/procuremen
 
 import { provinceApiAvailable } from '@/lib/province-api';
 
-// RFQ discovery must reject invalid or absent opt-in without enabling defaults.
-export function procurementSelection() {
-  return parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
-}
-
 // Next may load separate server bundles for middleware, instrumentation and actions.
 // Each validates the same deployment setting before its first use.
 let profile: ProvinceProfile | undefined;
@@ -23,6 +18,23 @@ let services: ReadonlySet<ProvinceService> | undefined;
 
 export function provinceProfile(): ProvinceProfile {
   return (profile ??= loadProvinceProfile());
+}
+
+/** An explicit opt-in must still match the deployment this bundle validated. */
+export function procurementSelection(): ProvinceProfile | undefined {
+  const selected = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
+  if (!selected) return undefined;
+
+  const loaded = provinceProfile();
+  // Both validators reject duplicates, so membership and size compare sets without reordering.
+  if (
+    selected.provinceId !== loaded.provinceId ||
+    selected.modules.length !== loaded.modules.length ||
+    !selected.modules.every((id) => loaded.modules.includes(id))
+  ) {
+    return undefined;
+  }
+  return loaded;
 }
 
 export function moduleEnabled(required: ProvinceModule | undefined): boolean {
