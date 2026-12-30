@@ -1,11 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
-import type { Prisma } from '../generated/prisma';
+import type { Prisma, Supplier } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { transactionNow } from '../shared/clock';
 import type { SupplierCapability } from './capabilities';
 import type { QualificationStateName } from './qualification.state-machine';
 import type { SupplierStatusName } from './suspension.state-machine';
+import type { QualificationRow } from './views';
 
 /**
  * Every read and write of this service's own tables.
@@ -106,6 +107,12 @@ export interface CreateQualificationInput {
   submittedCorrelationId: string;
   evidence: { id: string; documentId: string; label: string | null }[];
 }
+
+export type QualificationScope = Pick<
+  CreateQualificationInput,
+  'supplierId' | 'organizationId' | 'capability'
+>;
+type SubmissionSupplier = Pick<Supplier, 'id' | 'organizationId' | 'status'>;
 
 /**
  * What a suspension write did. Anything but `WRITTEN` has written something the
@@ -236,8 +243,8 @@ export class SupplierRepository {
   async createQualification(
     tx: ExtendedPrismaClient,
     input: CreateQualificationInput,
-  ): Promise<void> {
-    await tx.qualification.create({
+  ): Promise<QualificationRow> {
+    const qualification = await tx.qualification.create({
       data: {
         id: input.id,
         supplierId: input.supplierId,
@@ -261,6 +268,12 @@ export class SupplierRepository {
         })),
       });
     }
+
+    // Both writes succeeded in this transaction. Avoid an unscoped read after commit.
+    return {
+      ...qualification,
+      evidence: input.evidence.map(({ documentId, label }) => ({ documentId, label })),
+    };
   }
 
   /**
@@ -498,16 +511,49 @@ export class SupplierRepository {
     );
   }
 
-  /** The qualifications already recorded for one capability of one supplier. */
-  async findQualificationsFor(supplierId: string, capability: SupplierCapability) {
-    return runUnscoped(
-      'reached only through a supplier row whose owner has already been checked',
-      () =>
-        this.prisma.client.qualification.findMany({
-          where: { supplierId, capability },
-          select: { id: true, state: true },
-        }),
-    );
+  /**
+   * Serialize submissions even when there is no qualification yet. Read the
+   * history in a separate statement after the lock wait (READ COMMITTED).
+   * Raw queries bypass the tenant guard, so bind the authenticated tenant here.
+   */
+  async lockSupplierForSubmission(
+    tx: ExtendedPrismaClient,
+    supplierId: string,
+    organizationId: string,
+  ): Promise<SubmissionSupplier | null> {
+    const [supplier] = await tx.$queryRaw<SubmissionSupplier[]>`
+      SELECT "id", "organization_id" AS "organizationId", "status"::text AS "status"
+      FROM "supplier"
+      WHERE "id" = ${supplierId} AND "organization_id" = ${organizationId}
+      FOR NO KEY UPDATE
+    `;
+    return supplier ?? null;
+  }
+
+  async findQualificationStates(
+    tx: ExtendedPrismaClient,
+    scope: QualificationScope,
+  ): Promise<{ state: QualificationStateName }[]> {
+    return tx.qualification.groupBy({ by: ['state'], where: scope });
+  }
+
+  /** Check every rejection without loading any previous documents or private notes. */
+  async hasRejectedEvidence(
+    tx: ExtendedPrismaClient,
+    scope: QualificationScope,
+    documentIds: string[],
+  ): Promise<boolean> {
+    const match = await tx.qualification.findFirst({
+      where: {
+        ...scope,
+        state: 'REJECTED',
+        evidence: {
+          some: { organizationId: scope.organizationId, documentId: { in: documentIds } },
+        },
+      },
+      select: { id: true },
+    });
+    return match !== null;
   }
 
   /**

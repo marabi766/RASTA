@@ -141,9 +141,8 @@ export function isCurrentlyQualified(input: {
  * A submission against an existing approval would be a renewal, and no accepted
  * document defines renewal.
  *
- * A previously **rejected** submission blocks nothing: refusal is not a
- * permanent bar, and re-applying after fixing whatever was wrong is the obvious
- * next step for a supplier. Each attempt stays in the record.
+ * A rejection allows a correction. The submission service checks the new
+ * evidence against every rejected attempt for this capability.
  */
 export function assertNoBlockingQualification(
   capability: string,

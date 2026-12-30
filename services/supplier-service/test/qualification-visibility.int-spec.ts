@@ -28,7 +28,9 @@ describe('a decided qualification, as each reader sees it', () => {
   const supplierOrg = apiTenant('VIS-SUPPLIER');
   const otherSupplierOrg = apiTenant('VIS-OTHER-SUPPLIER');
   const unionOrg = apiTenant('VIS-UNION');
-  const organizations = [supplierOrg, otherSupplierOrg];
+  const correctionOrg = apiTenant('VIS-CORRECTION');
+  const retryOrg = apiTenant('VIS-RETRY');
+  const organizations = [supplierOrg, otherSupplierOrg, correctionOrg, retryOrg];
 
   const REJECT_REASON = 'The submitted trade licence has expired';
   const REJECT_NOTE = 'Registry clerk confirmed the licence lapsed in spring';
@@ -105,6 +107,66 @@ describe('a decided qualification, as each reader sees it', () => {
     body.qualifications.find((row) => row.id === id)!;
 
   describe('the supplier’s own organization', () => {
+    it('checks all rejected documents on direct corrections and isolates concurrent retries', async () => {
+      const capability = 'WORKSHOP_SERVICE';
+      const owner = await registerAndSubmit(correctionOrg, [capability]);
+      const other = await registerAndSubmit(retryOrg, [capability]);
+      const reject = (id: string, attempt: string) =>
+        http()
+          .post(`/v1/suppliers/${id}/qualifications/${attempt}/reject`)
+          .set('authorization', reviewer())
+          .send({ reason: REJECT_REASON, note: REJECT_NOTE })
+          .expect(200);
+      const submit = (org: string, id: string, ...documents: string[]) =>
+        http()
+          .post(`/v1/suppliers/${id}/qualifications`)
+          .set('authorization', `Bearer ${supplierActor(org)}`)
+          .send({ capability, evidence: documents.map((documentId) => ({ documentId })) });
+
+      await reject(owner.id, owner.submitted[0]!);
+      await reject(other.id, other.submitted[0]!);
+      const second = await submit(correctionOrg, owner.id, 'DOC-SECOND', 'DOC-EXTRA').expect(201);
+      await reject(owner.id, second.body.id);
+
+      for (const documents of [
+        ['DOC-FRESH', ` DOC-VIS-${capability} `],
+        ['DOC-EXTRA', 'DOC-FRESH'],
+      ]) {
+        const refused = await submit(correctionOrg, owner.id, ...documents).expect(422);
+        expect(refused.body.code).toBe('BUSINESS_RULE_VIOLATION');
+        expect(refused.text).not.toContain('DOC-');
+        expect(refused.text).not.toContain(REJECT_NOTE);
+      }
+
+      const [first, retry] = await Promise.all([
+        submit(correctionOrg, owner.id, 'DOC-FRESH'),
+        submit(correctionOrg, owner.id, 'DOC-FRESH'),
+        submit(retryOrg, owner.id, 'DOC-SECOND').expect(404),
+        submit(retryOrg, other.id, 'DOC-SECOND').expect(201),
+      ]);
+      expect([first.status, retry.status].sort()).toEqual([201, 422]);
+      const created = first.status === 201 ? first : retry;
+      const duplicate = first.status === 422 ? first : retry;
+      expect(created.body).toMatchObject({ state: 'SUBMITTED', current: false });
+      expect(duplicate.body.code).toBe('BUSINESS_RULE_VIOLATION');
+
+      for (const [org, id, count, documentId] of [
+        [correctionOrg, owner.id, 3, 'DOC-FRESH'],
+        [retryOrg, other.id, 2, 'DOC-SECOND'],
+      ] as const) {
+        const response = await http()
+          .get(`/v1/suppliers/${id}`)
+          .set('authorization', `Bearer ${supplierActor(org)}`)
+          .expect(200);
+        const history = response.body.qualifications as Record<string, unknown>[];
+        expect(history).toHaveLength(count);
+        expect(history.filter((row) => row.state === 'SUBMITTED')).toMatchObject([
+          { current: false, evidence: [{ documentId }] },
+        ]);
+        expect(response.text).not.toContain(REJECT_NOTE);
+      }
+    });
+
     it.each([['SUPPLIER'], ['ORGANIZATION_ADMIN'], ['WORKSHOP']])(
       'as %s reads the rejection reason and no reviewer note',
       async (role) => {

@@ -57,6 +57,7 @@ const OPERATIONS = [
   'findUnique',
   'findFirst',
   'findMany',
+  'groupBy',
   'update',
   'updateMany',
   'count',
@@ -69,6 +70,7 @@ const DEFAULT_REPLY: Readonly<Record<string, unknown>> = {
   findUnique: null,
   findFirst: null,
   findMany: [],
+  groupBy: [],
   update: {},
   updateMany: { count: 1 },
   count: 0,
@@ -299,6 +301,42 @@ describe('closing a suspension episode', () => {
 });
 
 describe('the writes a supplier makes about itself', () => {
+  it('scopes the submission lock, decisions and rejected evidence to the owner', async () => {
+    const scope = {
+      supplierId: 'SUP_1',
+      organizationId: SUPPLIER_ORG,
+      capability: 'GOODS_SUPPLY',
+    } as const;
+    const { tx, calls } = guardedClient({ 'qualification.findFirst': { id: 'QLF_1' } });
+    const lock = jest
+      .fn()
+      .mockResolvedValue([
+        { id: scope.supplierId, organizationId: SUPPLIER_ORG, status: 'ACTIVE' },
+      ]);
+    Object.assign(tx, { $queryRaw: lock });
+    const ids = ['DOC_NEW', 'DOC_OLD'];
+
+    await asOwner(async () => {
+      await repository.lockSupplierForSubmission(tx, scope.supplierId, scope.organizationId);
+      await repository.findQualificationStates(tx, scope);
+      await expect(repository.hasRejectedEvidence(tx, scope, ids)).resolves.toBe(true);
+    });
+
+    const [sql, ...parameters] = lock.mock.calls[0]!;
+    expect(sql.join('?')).toMatch(/WHERE "id" = \? AND "organization_id" = \?\s+FOR NO KEY UPDATE/);
+    expect(parameters).toEqual([scope.supplierId, SUPPLIER_ORG]);
+    expect(signatures(calls)).toEqual(['Qualification.groupBy', 'Qualification.findFirst']);
+    expect(calls[0]?.args).toEqual({ by: ['state'], where: scope });
+    expect(calls[1]?.args).toEqual({
+      where: {
+        ...scope,
+        state: 'REJECTED',
+        evidence: { some: { organizationId: SUPPLIER_ORG, documentId: { in: ids } } },
+      },
+      select: { id: true },
+    });
+  });
+
   it('stays scoped: registration is stamped with the registering organization', async () => {
     const { tx, calls } = guardedClient();
 

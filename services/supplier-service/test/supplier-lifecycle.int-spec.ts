@@ -144,7 +144,7 @@ describe('supplier lifecycle', () => {
     ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
   });
 
-  it('refuses a second submission while one is open, and allows one after a rejection', async () => {
+  it('requires fresh evidence even when the rejected submission had none', async () => {
     const org = organization();
     const supplier = await asSupplier(org, () =>
       w.suppliers.register({ displayName: 'A supplier', capabilities: ['CONTRACTING'] }),
@@ -164,10 +164,17 @@ describe('supplier lifecycle', () => {
       w.qualifications.reject(supplier.id, first.id, { reason: 'Not enough detail supplied' }),
     );
 
-    // Refusal is not a permanent bar.
     await expect(
       asSupplier(org, () =>
         w.qualifications.submit(supplier.id, { capability: 'CONTRACTING', evidence: [] }),
+      ),
+    ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    await expect(
+      asSupplier(org, () =>
+        w.qualifications.submit(supplier.id, {
+          capability: 'CONTRACTING',
+          evidence: [{ documentId: 'DOC-CORRECTED' }],
+        }),
       ),
     ).resolves.toMatchObject({ state: 'SUBMITTED' });
   });
