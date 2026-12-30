@@ -24,7 +24,7 @@ import {
 } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
 import type { SupplierFormState } from './supplier-form-state';
-import { reviewRegistration } from './supplier-registration.fixture';
+import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
 import { pinnedOrganizationFor } from '@/server/session-organization';
 import { TEST_CONTEXT } from '@/test/page-context';
 
@@ -38,7 +38,7 @@ import { TEST_CONTEXT } from '@/test/page-context';
 // axe over whole forms is slow on a loaded runner; the tender specs ask for the same.
 jest.setTimeout(20_000);
 
-const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string, FormData]>();
+const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string, FormData, string?]>();
 jest.mock('./supplier-actions', () => {
   const named =
     (name: string) =>
@@ -46,7 +46,8 @@ jest.mock('./supplier-actions', () => {
       act_(name, args[args.length - 1] as FormData);
   return {
     submitRegisterSupplier: named('register'),
-    submitQualificationRequest: named('submit'),
+    submitQualificationRequest: (supplierId: string, _previous: unknown, sent: FormData) =>
+      act_('submit', sent, supplierId),
     submitApproveQualification: named('approve'),
     submitRejectQualification: named('reject'),
     submitSuspendSupplier: named('suspend'),
@@ -90,6 +91,7 @@ async function press(name: string): Promise<void> {
 
 async function send(container: HTMLElement): Promise<void> {
   if (container.querySelector('[name="displayName"]')) await reviewRegistration(container);
+  if (container.querySelector('[name="capability"]')) await reviewQualification(container);
   await act(async () => {
     fireEvent.submit(container.querySelector('form') as HTMLElement);
   });
@@ -362,6 +364,218 @@ describe('registration review', () => {
   });
 });
 
+describe('qualification review', () => {
+  const props = { ...BOUND, capabilities: ['GOODS_SUPPLY', 'CONTRACTING'] } as const;
+  const review = 'بازبینی درخواست صلاحیت';
+  const edit = 'ویرایش درخواست';
+  const confirm = 'ارسال درخواست صلاحیت';
+
+  it('restores sparse rows for correction and sends the corrected review exactly once', async () => {
+    act_.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'corr-denied' });
+    const { container } = render(<SubmitQualificationForm {...props} />);
+    function change(name: string, value: string): void {
+      fireEvent.change(field(container, name), { target: { value } });
+    }
+
+    await press('افزودن سند');
+    const raw = '  \u0643ارگاه   عل\u064A  ';
+    change('capability', 'GOODS_SUPPLY');
+    change('statement', '  سابقه تأمین  ');
+    change('evidenceDocumentId_0', ' DOC_1 ');
+    change('evidenceLabel_0', raw);
+    change('evidenceDocumentId_3', 'DOC_2');
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    await press(review);
+
+    expect(screen.getByRole('heading', { name: review })).toHaveFocus();
+    expect(screen.getByText('تأمین کالا')).toBeInTheDocument();
+    expect(screen.getByText('سابقه تأمین')).toHaveAttribute('dir', 'auto');
+    const items = screen.getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(within(items[0]!).getByText('DOC_1')).toHaveAttribute('dir', 'auto');
+    expect(within(items[0]!).getByText('کارگاه علی')).toHaveAttribute('dir', 'auto');
+    expect(items[1]).toHaveTextContent('DOC_2');
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByText(/سامانه سند را نمی‌گشاید/)).toBeInTheDocument();
+    expect(container.innerHTML).not.toMatch(PHYSICAL_DIRECTION);
+    expect(await axe(container)).toHaveNoViolations();
+
+    await press(edit);
+    expect(field(container, 'capability')).toHaveFocus();
+    expect(field(container, 'capability')).toHaveValue('GOODS_SUPPLY');
+    expect(field(container, 'statement')).toHaveValue('  سابقه تأمین  ');
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue(' DOC_1 ');
+    expect(field(container, 'evidenceLabel_0')).toHaveValue(raw);
+    expect(field(container, 'evidenceDocumentId_1')).toHaveValue('');
+    expect(field(container, 'evidenceDocumentId_3')).toHaveValue('DOC_2');
+    change('capability', 'CONTRACTING');
+    change('statement', '  سابقه اجرای طرح  ');
+    change('evidenceDocumentId_3', 'DOC_3');
+    await press(review);
+    expect(screen.getByText('پیمانکاری')).toBeInTheDocument();
+    expect(screen.getByText('سابقه اجرای طرح')).toBeInTheDocument();
+    expect(screen.queryByText('DOC_2')).toBeNull();
+    expect(screen.getByText('DOC_3')).toBeInTheDocument();
+    expect(act_).not.toHaveBeenCalled();
+
+    const form = container.querySelector('form')!;
+    for (const name of [
+      'organizationId',
+      'supplierId',
+      'qualificationId',
+      'capability',
+      'statement',
+      'evidenceDocumentId_0',
+    ]) {
+      form.append(Object.assign(document.createElement('input'), { name, value: 'unreviewed' }));
+    }
+    await act(async () => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(act_).toHaveBeenCalledTimes(1);
+    const [command, body, supplierId] = act_.mock.calls[0]!;
+    expect(command).toBe('submit');
+    expect(supplierId).toBe(SUPPLIER_ID);
+    expect(Array.from(body.entries())).toEqual([
+      [CSRF_FIELD, CSRF],
+      [SUBMISSION_FIELD, SUBMISSION],
+      [BASELINE_FIELD, BASELINE],
+      ['capability', 'CONTRACTING'],
+      ['statement', 'سابقه اجرای طرح'],
+      ['evidenceDocumentId_0', 'DOC_1'],
+      ['evidenceLabel_0', 'کارگاه علی'],
+      ['evidenceDocumentId_1', 'DOC_3'],
+    ]);
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-denied');
+    expect(screen.queryByText('DOC_3')).toBeNull();
+  });
+
+  it('retains the unresolved reference even when it differs from the page reference', async () => {
+    const original = 'sub_BBBBBBBBBBBBBBBBBBBB';
+    act_.mockResolvedValueOnce({
+      kind: 'UNCONFIRMED',
+      correlationId: 'corr-pending',
+      submissionId: original,
+    });
+    const { container } = render(<SubmitQualificationForm {...props} />);
+    await reviewQualification(container);
+    expect(screen.getByText('توضیحی وارد نشده است.')).toBeInTheDocument();
+    expect(screen.getByText('سندی پیوست نشده است.')).toBeInTheDocument();
+    await press(confirm);
+    expect(field(container, SUBMISSION_FIELD)).toHaveValue(original);
+    await send(container);
+    expect(act_).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the same command on a safe retry and fences further attempts if its outcome is unknown', async () => {
+    act_
+      .mockResolvedValueOnce({ kind: 'NOT_CHECKED' })
+      .mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'corr-unknown' });
+    const { container } = render(<SubmitQualificationForm {...props} />);
+    fireEvent.change(field(container, 'statement'), { target: { value: 'سابقه تأمین' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_1' } });
+    fireEvent.change(field(container, 'evidenceLabel_1'), { target: { value: 'پروانه' } });
+    await reviewQualification(container);
+    await press(confirm);
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: confirm })).toBeEnabled();
+    await press(confirm);
+    expect(act_).toHaveBeenCalledTimes(2);
+    for (const [, body, supplierId] of act_.mock.calls) {
+      expect(supplierId).toBe(SUPPLIER_ID);
+      expect(Array.from(body.entries())).toEqual([
+        [CSRF_FIELD, CSRF],
+        [SUBMISSION_FIELD, SUBMISSION],
+        [BASELINE_FIELD, BASELINE],
+        ['capability', 'GOODS_SUPPLY'],
+        ['statement', 'سابقه تأمین'],
+        ['evidenceDocumentId_0', 'DOC_1'],
+        ['evidenceLabel_0', 'پروانه'],
+      ]);
+    }
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-unknown');
+    expect(field(container, SUBMISSION_FIELD)).toHaveValue(SUBMISSION);
+    expect(screen.getByRole('button', { name: edit })).toBeDisabled();
+    expect(screen.getByRole('button', { name: confirm })).toBeDisabled();
+    await send(container);
+    expect(act_).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears the reviewed statement and references on session expiry', async () => {
+    act_.mockResolvedValueOnce({ kind: 'FAILED', status: 401, correlationId: 'corr-expired' });
+    const { container } = render(<SubmitQualificationForm {...props} />);
+    fireEvent.change(field(container, 'statement'), { target: { value: 'سابقه تأمین' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_1' } });
+    await reviewQualification(container);
+    await press(confirm);
+    expect(screen.getByRole('alert')).toHaveTextContent(/نشست شما پایان/);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(field(container, 'statement')).toHaveValue('');
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue('');
+  });
+
+  it('refuses a valid capability that the supplier was not offered', async () => {
+    render(<SubmitQualificationForm {...props} />);
+    const category = screen.getByRole('combobox');
+    category.append(new Option('خدمات تعمیرگاهی', 'WORKSHOP_SERVICE'));
+    fireEvent.change(category, { target: { value: 'WORKSHOP_SERVICE' } });
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/منقضی شده است/);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it('rejects duplicate references locally and never treats a second review click as consent', async () => {
+    const { container } = render(<SubmitQualificationForm {...props} />);
+    fireEvent.change(field(container, 'capability'), { target: { value: 'GOODS_SUPPLY' } });
+    for (const name of ['evidenceDocumentId_0', 'evidenceDocumentId_2']) {
+      fireEvent.change(field(container, name), { target: { value: 'DOC_1' } });
+    }
+    await press(review);
+    expect(screen.getByText('هر سند را فقط یک بار پیوست کنید')).toBeInTheDocument();
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue('DOC_1');
+    fireEvent.change(field(container, 'evidenceDocumentId_2'), { target: { value: 'DOC_2' } });
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(screen.getByRole('button', { name: confirm })).toBeEnabled();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it.each([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD])(
+    'refuses an ambiguous %s on confirmation',
+    async (name) => {
+      const { container } = render(<SubmitQualificationForm {...props} />);
+      await reviewQualification(container);
+      container.querySelector('form')!.append(field(container, name).cloneNode());
+      await press(confirm);
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      expect(act_).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { supplierId: 'SUP_01J00000000000000000000001' },
+    { baseline: 'new-baseline' },
+    { csrfToken: 'new-csrf' },
+    { submissionId: 'sub_BBBBBBBBBBBBBBBBBBBB' },
+    { held: true },
+    { capabilities: ['CONTRACTING'] as const },
+  ])('retires the review when its scope changes to %j', async (change) => {
+    const { container, rerender } = render(<SubmitQualificationForm {...props} />);
+    fireEvent.change(field(container, 'statement'), { target: { value: 'سابقه تأمین' } });
+    await reviewQualification(container);
+    rerender(<SubmitQualificationForm {...props} {...change} />);
+    expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+    expect(field(container, 'statement')).toHaveValue('');
+    expect(act_).not.toHaveBeenCalled();
+  });
+});
+
 describe('a refused form is drawn again as it was typed', () => {
   it('registration keeps the name and the ticked categories, and the corrected post carries them', async () => {
     act_.mockImplementationOnce(async (_name, sent) => ({
@@ -422,7 +636,7 @@ describe('a refused form is drawn again as it was typed', () => {
           },
         ],
       },
-      fieldErrors: { evidence: 'هر سند را فقط یک بار پیوست کنید' },
+      fieldErrors: { evidence: 'شناسه سند دوم را بررسی کنید' },
       message: null,
     }));
     act_.mockResolvedValueOnce({ kind: 'IDLE' });
@@ -433,23 +647,23 @@ describe('a refused form is drawn again as it was typed', () => {
     fireEvent.change(field(container, 'statement'), { target: { value: 'سابقه ده ساله' } });
     fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_1' } });
     fireEvent.change(field(container, 'evidenceLabel_0'), { target: { value: 'پروانه' } });
-    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_1' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_2' } });
     await send(container);
-    await screen.findByText('هر سند را فقط یک بار پیوست کنید');
+    await screen.findByText('شناسه سند دوم را بررسی کنید');
 
     expect(field(container, 'capability').value).toBe('CONTRACTING');
     expect(field(container, 'statement').value).toBe('سابقه ده ساله');
     expect(field(container, 'evidenceDocumentId_0').value).toBe('DOC_1');
     expect(field(container, 'evidenceLabel_0').value).toBe('پروانه');
-    expect(field(container, 'evidenceDocumentId_1').value).toBe('DOC_1');
+    expect(field(container, 'evidenceDocumentId_1').value).toBe('DOC_2');
 
-    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_2' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_1'), { target: { value: 'DOC_3' } });
     await send(container);
     const second = act_.mock.calls[1]![1];
     expect(second.get('capability')).toBe('CONTRACTING');
     expect(second.get('statement')).toBe('سابقه ده ساله');
     expect(second.get('evidenceDocumentId_0')).toBe('DOC_1');
-    expect(second.get('evidenceDocumentId_1')).toBe('DOC_2');
+    expect(second.get('evidenceDocumentId_1')).toBe('DOC_3');
   });
 
   it('a reason form keeps the typed reason', async () => {
@@ -603,7 +817,7 @@ describe('who is drawn which form on a supplier', () => {
         .getAllByRole('option')
         .map((o) => o.textContent),
     ).toEqual(['انتخاب کنید…', 'پیمانکاری']);
-    expect(buttons()).toContain('ارسال درخواست صلاحیت');
+    expect(buttons()).toContain('بازبینی درخواست صلاحیت');
     expect(buttons().join()).not.toMatch(/تأیید صلاحیت|رد صلاحیت|تعلیق/);
   });
 
@@ -840,7 +1054,7 @@ describe('the supplier page itself', () => {
     drawn(empty, SUPPLIER_ORG, ['ORGANIZATION_ADMIN']);
     expect(screen.getByText('هیچ درخواست صلاحیتی ثبت نشده')).toBeInTheDocument();
     expect(screen.getByText('هیچ تعلیقی ثبت نشده')).toBeInTheDocument();
-    expect(buttons()).toContain('ارسال درخواست صلاحیت');
+    expect(buttons()).toContain('بازبینی درخواست صلاحیت');
   });
 
   it.each([

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 
 import { SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SupplierFormState } from './supplier-form-state';
-import { reviewRegistration } from './supplier-registration.fixture';
+import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
 import { nonStandardSpelling } from '@/test/orthography';
 
 /**
@@ -84,17 +84,18 @@ describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
     act_.mockResolvedValue({ kind: 'UNCONFIRMED', correlationId: `corr-${name}` });
     const { container } = render(draw(false));
     if (name === 'register') await reviewRegistration(container);
+    if (name === 'submit') await reviewQualification(container);
     await act(async () => {
       fireEvent.submit(container.querySelector('form') as HTMLElement);
     });
     expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
     expect(container.querySelector('button[type="submit"]')).toBeDisabled();
-    if (name === 'register') {
+    if (name === 'register' || name === 'submit') {
       await act(async () => {
         fireEvent.submit(container.querySelector('form')!);
       });
       expect(act_).toHaveBeenCalledTimes(1);
-      expect(screen.getByText(/corr-register/)).toBeInTheDocument();
+      expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
       expect(container.querySelector('button[type="submit"]')).toBeDisabled();
     }
   });

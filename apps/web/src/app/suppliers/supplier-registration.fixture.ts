@@ -13,3 +13,15 @@ export async function reviewRegistration(container: HTMLElement): Promise<void> 
   });
   expect(ui.getByRole('button', { name: 'ثبت پرونده تأمین‌کننده' })).toBeEnabled();
 }
+
+export async function reviewQualification(container: HTMLElement): Promise<void> {
+  const ui = within(container);
+  const category = ui.getByRole<HTMLSelectElement>('combobox', { name: /دسته/ });
+  if (!category.value) {
+    fireEvent.change(category, { target: { value: 'GOODS_SUPPLY' } });
+  }
+  await act(async () => {
+    fireEvent.click(ui.getByRole('button', { name: 'بازبینی درخواست صلاحیت' }));
+  });
+  expect(ui.getByRole('button', { name: 'ارسال درخواست صلاحیت' })).toBeEnabled();
+}
