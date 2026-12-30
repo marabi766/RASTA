@@ -16,6 +16,9 @@ import { evaluateIssuancePoints, previewIssuancePoints } from './issuance-previe
 import {
   canReadIssuanceHistory,
   type ConfirmedRevocation,
+  issuanceHistoryDefaultLimit,
+  issuanceHistoryRequest,
+  type IssuanceReconciliationPage as ReconciliationResult,
   issuanceReversalScope,
   IssuanceReversalSimulation,
   parseIssuanceEvidence,
@@ -107,13 +110,11 @@ interface Award {
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
 const issuanceDelivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
 export const issuanceStatementRequest = issuanceReversalScope.pick({ issuanceId: true });
-export const issuanceHistoryDefaultLimit = 25;
-export const issuanceHistoryMaxLimit = 100;
-const pageSize = z.number().int().min(1).max(issuanceHistoryMaxLimit);
-export const issuanceHistoryRequest = z.strictObject({
-  limit: pageSize.optional(),
-  cursor: issuanceReversalScope.shape.issuanceId.optional(),
-});
+export {
+  issuanceHistoryDefaultLimit,
+  issuanceHistoryMaxLimit,
+  issuanceHistoryRequest,
+} from './issuance-reversal-simulation';
 export type IssuancePageRequest = z.input<typeof issuanceHistoryRequest>;
 // Reconciliation and persisted recovery cursors always advance in posting order.
 export const personalIssuanceHistoryRequest = issuanceHistoryRequest
@@ -128,20 +129,6 @@ export const personalIssuanceHistoryRequest = issuanceHistoryRequest
     message: 'compensatedOnly and retainedOnly cannot both be true',
   });
 export type PersonalIssuanceHistoryRequest = z.input<typeof personalIssuanceHistoryRequest>;
-const reconciliationPage = historyScope.extend({
-  ...issuanceHistoryRequest.shape,
-  limit: pageSize.prefault(issuanceHistoryDefaultLimit),
-});
-const tenantReconciliationPage = reconciliationPage.omit({ beneficiaryUserId: true });
-
-type ReconciliationItem = { issuanceId: string } & Awaited<
-  ReturnType<IssuanceReversalSimulation['reconcile']>
->;
-interface ReconciliationResult {
-  readonly items: readonly ReconciliationItem[];
-  readonly nextCursor?: string;
-  readonly retryPage?: Pick<z.infer<typeof reconciliationPage>, 'cursor' | 'limit'>;
-}
 
 function beneficiaryKey({
   organizationId,
@@ -469,65 +456,34 @@ export class IssuancePostingFixtureStore {
   /** One owner read per award. ACTIVE confirms the frozen award still stands.
    * After an outage, apply retryPage to the same scope before advancing. */
   async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
-    const page = reconciliationPage.safeParse(input).data;
-    return page ? this.#reconcilePage(page, asOf) : null;
+    return this.#reconcilePage('BENEFICIARY', input, asOf);
   }
 
   /** Explicit SYSTEM sweep. Missing beneficiary data on reconcile() must never
    * widen its scope. Only stored awards identify the owners for this page. */
   async reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
-    const page = tenantReconciliationPage.safeParse(input).data;
-    return page ? this.#reconcilePage(page, asOf) : null;
+    return this.#reconcilePage('TENANT', input, asOf);
   }
 
-  async #reconcilePage(
-    page: z.infer<typeof reconciliationPage> | z.infer<typeof tenantReconciliationPage>,
+  #reconcilePage(
+    selection: 'TENANT' | 'BENEFICIARY',
+    input: unknown,
     asOf: Date,
   ): Promise<ReconciliationResult | null> {
-    if (!this.canAccess(page.organizationId) || !(asOf instanceof Date)) return null;
-    const cutoff = new Date(asOf.getTime());
-    if (!Number.isFinite(cutoff.getTime())) return null;
-
-    const { organizationId, cursor, limit } = page;
-    const awards = this.awardsByOrganization.get(organizationId);
-    const beneficiary = 'beneficiaryUserId' in page ? page : undefined;
-    const ids = beneficiary
-      ? (this.issuanceIdsByBeneficiary.get(beneficiaryKey(beneficiary)) ?? [])
-      : (this.issuanceIdsByOrganization.get(organizationId) ?? []);
-    let start = 0;
-    if (cursor !== undefined) {
-      const previous = awards?.get(cursor);
-      if (
-        !previous ||
-        (beneficiary && previous.beneficiaryUserId !== beneficiary.beneficiaryUserId)
-      )
-        return null;
-      start = (beneficiary ? previous.beneficiaryPosition : previous.tenantPosition) + 1;
-    }
-
-    // Snapshot the bounded range before the first await. Concurrent postings
-    // cannot extend this pass, and concurrent retries share each stored reversal.
-    const batch = ids.slice(start, start + limit);
-    const hasMore = start + batch.length < ids.length;
-    const items: ReconciliationItem[] = [];
-    for (const issuanceId of batch) {
-      const award = awards?.get(issuanceId);
-      if (!award || (beneficiary && award.beneficiaryUserId !== beneficiary.beneficiaryUserId))
-        return null;
-      const scope = { organizationId, beneficiaryUserId: award.beneficiaryUserId, issuanceId };
-      const result = await award.reversal.reconcile(scope, cutoff);
-      if (!this.canAccess(organizationId)) return null;
-      items.push({ issuanceId, ...result });
-    }
-    const last = batch.at(-1);
-    const result = hasMore && last ? { items, nextCursor: last } : { items };
-    if (items.some((item) => item.status === 'REFUSED' && item.reason === 'UPSTREAM_UNAVAILABLE')) {
-      // Pin the original range even if new awards extend a short final page.
-      const retryPage =
-        cursor === undefined ? { limit: batch.length } : { cursor, limit: batch.length };
-      return { ...result, retryPage };
-    }
-    return result;
+    return IssuanceReversalSimulation.reconcilePostedPage(
+      this.owner,
+      selection,
+      input,
+      asOf,
+      (scope) => {
+        const awards = this.awardsByOrganization.get(scope.organizationId);
+        const ids =
+          'beneficiaryUserId' in scope
+            ? this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope))
+            : this.issuanceIdsByOrganization.get(scope.organizationId);
+        return { ids: ids ?? [], get: (id) => awards?.get(id) };
+      },
+    );
   }
 
   myStatement(issuanceId: string): PersonalIssuanceStatement | null {

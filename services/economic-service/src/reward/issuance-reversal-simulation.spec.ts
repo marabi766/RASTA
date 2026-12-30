@@ -1,5 +1,9 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { IssuanceReversalSimulation } from './issuance-reversal-simulation';
+import {
+  issuanceHistoryDefaultLimit,
+  issuanceHistoryMaxLimit,
+  IssuanceReversalSimulation,
+} from './issuance-reversal-simulation';
 
 const scope = {
   organizationId: 'ORG-TEST-BUYER',
@@ -43,6 +47,179 @@ function setup(rows = [award]) {
   if (!simulation) throw new Error('test seed rejected');
   return { simulation, readIssuance };
 }
+
+describe('tenant reconciliation of frozen issuance awards', () => {
+  const { organizationId, issuanceId } = scope;
+  const page = { organizationId, limit: 1 };
+  const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+
+  it('recovers interrupted delivery and reopens one compensation even after a lost response', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      const owner = { profile, readIssuance };
+      const posted = simulation.checkpoint(scope);
+      readIssuance.mockRejectedValueOnce(new Error('interrupted owner lookup'));
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(unavailable);
+      expect(simulation.checkpoint(scope)).toStrictEqual(posted);
+
+      const restarted = IssuanceReversalSimulation.restore(owner, scope, posted, asOf);
+      const recover = () => restarted?.reconcileTenant(page, asOf);
+      expect(await Promise.all([recover(), recover()])).toStrictEqual([
+        { items: [{ issuanceId, ...offset }] },
+        { items: [{ issuanceId, ...replay }] },
+      ]);
+      const committed = restarted?.checkpoint(scope);
+      expect(committed).toStrictEqual({
+        original: award,
+        offsets: [{ ...scope, ...closed.offsets[0] }],
+      });
+      const fresh = IssuanceReversalSimulation.restore(owner, scope, committed, asOf);
+      readIssuance.mockRejectedValueOnce(new Error('private owner error'));
+      expect(await fresh?.reconcileTenant(page, asOf)).toStrictEqual({
+        items: [{ issuanceId, ...unavailable }],
+        retryPage: { limit: 1 },
+      });
+      expect(await fresh?.reconcileTenant(page, asOf)).toStrictEqual({
+        items: [{ issuanceId, ...replay }],
+      });
+      expect(await fresh?.simulate(revoke, asOf)).toStrictEqual(replay);
+      expect(fresh?.balance(scope)).toStrictEqual(closed);
+      expect(fresh?.checkpoint(scope)).toStrictEqual(committed);
+      expect(readIssuance.mock.calls).toStrictEqual(Array(6).fill([organizationId, issuanceId]));
+    }));
+
+  it('uses only the bounded posting range and retries an outage at the same cursor', () =>
+    runWithContext(principal, async () => {
+      const sibling = { ...reassigned, issuanceId: 'earlier-alphabetically' };
+      const { simulation, readIssuance } = setup([award, { ...award, ...sibling }]);
+      readIssuance.mockResolvedValueOnce(issued).mockRejectedValueOnce(new Error('unavailable'));
+      const first = await simulation.reconcileTenant(page, asOf);
+      expect(first).toStrictEqual({
+        items: [{ issuanceId, status: 'ACTIVE', addedPoints: 0 }],
+        nextCursor: issuanceId,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
+      const last = await simulation.reconcileTenant(
+        { organizationId, cursor: first?.nextCursor },
+        asOf,
+      );
+      expect(last).toStrictEqual({
+        items: [{ issuanceId: sibling.issuanceId, ...unavailable }],
+        retryPage: { cursor: issuanceId, limit: 1 },
+      });
+      expect(simulation.balance(sibling)).toStrictEqual(opening);
+      readIssuance.mockResolvedValueOnce({ ...revoked, ...sibling });
+      expect(
+        await simulation.reconcileTenant({ organizationId, ...last?.retryPage }, asOf),
+      ).toStrictEqual({
+        items: [{ issuanceId: sibling.issuanceId, ...offset }],
+      });
+      expect(simulation.balance(scope)).toStrictEqual(opening);
+      expect(simulation.balance(sibling)?.netPoints).toBe(0);
+      expect(readIssuance.mock.calls).toStrictEqual([
+        [organizationId, issuanceId],
+        [organizationId, sibling.issuanceId],
+        [organizationId, sibling.issuanceId],
+      ]);
+    }));
+
+  it('caps owner reads by default and replays successful siblings on a partial retry', () =>
+    runWithContext(principal, async () => {
+      const rows = Array.from({ length: issuanceHistoryDefaultLimit + 1 }, (_, index) => ({
+        ...award,
+        issuanceId: `test-award-${index}`,
+      }));
+      const { simulation, readIssuance } = setup(rows);
+      readIssuance
+        .mockRejectedValueOnce(new Error('interrupted owner lookup'))
+        .mockImplementation(async (_, id) => ({ ...revoked, issuanceId: id }));
+      const batch = rows.slice(0, issuanceHistoryDefaultLimit);
+      const nextCursor = batch.at(-1)?.issuanceId;
+      const tail = { ...scope, issuanceId: rows[issuanceHistoryDefaultLimit].issuanceId };
+      const first = await simulation.reconcileTenant({ organizationId }, asOf);
+      expect(first).toStrictEqual({
+        items: batch.map(({ issuanceId }, index) => ({
+          issuanceId,
+          ...(index === 0 ? unavailable : offset),
+        })),
+        retryPage: { limit: issuanceHistoryDefaultLimit },
+        nextCursor,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual(
+        batch.map(({ issuanceId }) => [organizationId, issuanceId]),
+      );
+      expect(
+        await simulation.reconcileTenant({ organizationId, ...first?.retryPage }, asOf),
+      ).toStrictEqual({
+        items: batch.map(({ issuanceId }, index) => ({
+          issuanceId,
+          ...(index === 0 ? offset : replay),
+        })),
+        nextCursor,
+      });
+      expect(simulation.balance(tail)).toStrictEqual(opening);
+      expect(
+        await simulation.reconcileTenant({ organizationId, cursor: nextCursor }, asOf),
+      ).toStrictEqual({
+        items: [{ issuanceId: tail.issuanceId, ...offset }],
+      });
+    }));
+
+  it('refuses foreign, unsupported and late owner records without trusting a previous decision', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      const recover = () => simulation.reconcileTenant(page, asOf);
+      const denied = { items: [{ issuanceId, ...refused }] };
+      for (const invalid of [
+        null,
+        { ...revoked, ...foreign },
+        { ...revoked, ...reassigned },
+        { ...revoked, issuanceId: 'other' },
+        { ...revoked, kind: 'UNSUPPORTED' },
+        { ...revoked, simulated: true },
+        { ...revoked, verified: false },
+        { ...revoked, creditMinor: '9' },
+        { ...revoked, revokedAt: '2026-04-02T00:00:00.001Z' },
+      ]) {
+        readIssuance.mockResolvedValueOnce(invalid);
+        expect(await recover()).toStrictEqual(denied);
+        expect(simulation.balance(scope)).toStrictEqual(opening);
+      }
+      expect(await recover()).toStrictEqual({ items: [{ issuanceId, ...offset }] });
+      readIssuance.mockResolvedValueOnce(issued).mockResolvedValueOnce({ ...revoked, ...foreign });
+      expect(await recover()).toStrictEqual(denied);
+      expect(await recover()).toStrictEqual(denied);
+      expect(simulation.balance(scope)).toStrictEqual(closed);
+    }));
+
+  it('requires an explicit local SYSTEM page and a known cursor before owner access', async () => {
+    const { simulation, readIssuance } = runWithContext(principal, () => setup());
+    const recover = () => simulation.reconcileTenant(page, asOf);
+    expect(await recover()).toBeNull();
+    expect(await runWithContext({ ...principal, roles: [] }, recover)).toBeNull();
+    await runWithContext({ ...principal, organizationId: foreign.organizationId }, async () => {
+      expect(await recover()).toBeNull();
+      expect(
+        await simulation.reconcileTenant({ organizationId: foreign.organizationId }, asOf),
+      ).toBeNull();
+    });
+    await runWithContext(principal, async () => {
+      for (const request of [
+        {},
+        scope,
+        { ...page, evidence: revoked },
+        { ...page, cursor: 'unknown' },
+        { ...page, limit: 0 },
+        { ...page, limit: 1.5 },
+        { ...page, limit: issuanceHistoryMaxLimit + 1 },
+      ])
+        expect(await simulation.reconcileTenant(request, asOf)).toBeNull();
+      expect(await simulation.reconcileTenant(page, new Date(NaN))).toBeNull();
+      expect(simulation.balance(scope)).toStrictEqual(opening);
+    });
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+});
 
 describe('isolated issuance reversal', () => {
   it('recovers the frozen grant and keeps a committed offset terminal across restarts', () =>
@@ -312,6 +489,7 @@ describe('isolated issuance reversal', () => {
         [],
         [award, { ...award, ...reassigned }],
         [{ ...award, ...foreign }],
+        [award, { ...award, ...foreign, issuanceId: 'other-tenant-award' }],
         [{ ...award, frozenPoints: 0 }],
         [{ ...award, frozenPoints: 1.5 }],
         [{ ...award, creditMinor: '9' }],
