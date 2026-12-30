@@ -493,6 +493,7 @@ export const simulationRequestSchema = z.union([
   z.strictObject({
     operation: z.literal('NEW_SALE_RECOVERY'),
     choice: saleChoiceSchema.optional(),
+    includePriceChoices: z.literal(true).optional(),
     receipt: z.literal('BOUND_V1'),
   }),
   renewalBody,
@@ -608,6 +609,7 @@ export class InsuranceSimulations {
               assetId,
               body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review : undefined,
               body.choice,
+              body.operation === 'NEW_SALE_RECOVERY' ? body.includePriceChoices : undefined,
             )
           : await this.insurance.simulateNewSale(
               assetId,

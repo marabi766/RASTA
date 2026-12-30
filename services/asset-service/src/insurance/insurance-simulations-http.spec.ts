@@ -3303,8 +3303,7 @@ describe('POST insurance-simulations', () => {
         const quotes = { sampleA, sampleB: offline('offline-b') };
         sampleA.quote.mockResolvedValue({ window, offer: offers.sampleA });
         await restart(service(enabled, undefined, { quotes }));
-        const { bindings } = await compare();
-        const original = { ...selection, adapterBinding: bindings.sampleA };
+        const { selection: original } = reviewedBody(await compare(), 'sampleA');
         const first = await caller().send({ selection: original }).expect(200);
         expect(first.body.status).toBe('SIMULATED');
         const offer = { ...offers.sampleA, premiumMinor: '12000001' };
@@ -3325,6 +3324,70 @@ describe('POST insurance-simulations', () => {
           .set('Idempotency-Key', 'sale-recovery-key')
           .send({ operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' })
           .expect(200, { status: 'UNVERIFIED' });
+        const requestPrices = {
+          operation: 'NEW_SALE_RECOVERY',
+          receipt: 'BOUND_V1',
+          includePriceChoices: true,
+        };
+        const recover = () => caller().set('Idempotency-Key', randomUUID());
+        await recover()
+          .send({ ...requestPrices, includePriceChoices: false })
+          .expect(400);
+        await recover()
+          .send({ ...savedSale(original), includePriceChoices: true })
+          .expect(400);
+        sampleA.quote.mockClear();
+        const list = await recover()
+          .send(requestPrices)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        const result = simulationResponseSchema.parse(list.body);
+        if (completion === 'interrupted') {
+          expect(result).toEqual({ status: 'UNVERIFIED' });
+        } else {
+          if (result.status !== 'CHOICES') throw new Error('Missing sealed price choices');
+          expect(result.choices).toHaveLength(2);
+          expect(new Set(result.choices).size).toBe(2);
+          const privateValues = [
+            first.body.reference,
+            second.body.reference,
+            original.offer.premiumMinor,
+            offer.premiumMinor,
+            original.adapterBinding,
+            token,
+          ];
+          expectNotDisclosed(list.body, privateValues);
+          const selected = { ...requestPrices, choice: result.choices[0] };
+          await post().send(selected).expect(401);
+          await recover().set('test-role', 'DRIVER').send(selected).expect(403);
+          await recover().set('test-org', 'org-b').send(selected).expect(404);
+          await recover()
+            .set('test-user', 'another')
+            .send(selected)
+            .expect(200, { status: 'UNVERIFIED' });
+          const receipts = [];
+          for (const choice of result.choices) {
+            const response = await recover()
+              .send({ ...requestPrices, choice })
+              .expect(200);
+            const receipt = simulationResponseSchema.parse(response.body);
+            if (receipt.status !== 'RECOVERED') throw new Error('Missing sealed sale receipt');
+            receipts.push({ reference: receipt.reference, selection: receipt.selection });
+          }
+          expect(receipts).toEqual(
+            expect.arrayContaining([
+              { reference: first.body.reference, selection },
+              { reference: second.body.reference, selection: { ...selection, offer } },
+            ]),
+          );
+          expectNotDisclosed(audit.mock.calls, [
+            ...privateValues,
+            ...result.choices,
+            result.choicesProof,
+          ]);
+        }
+        expect(sampleA.quote).not.toHaveBeenCalled();
+        expect(writePolicy).not.toHaveBeenCalled();
         expect(sampleA.simulate).toHaveBeenCalledTimes(2);
         expect(sampleA.lookup).not.toHaveBeenCalled();
         expect(attempts.createMany).toHaveBeenCalledTimes(2);

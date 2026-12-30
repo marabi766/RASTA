@@ -432,15 +432,16 @@ export class InsuranceService {
     assetId: string,
     review?: NewSaleReview,
     choice?: string,
+    includePriceChoices?: true,
   ): Promise<NewSaleRecovery> {
     if (review === undefined)
       return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () =>
-        this.newSales.recover(assetId, undefined, choice),
+        this.newSales.recover(assetId, undefined, choice, includePriceChoices),
       );
 
     return this.auditNewSale<NewSaleRecovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
       const target = newSaleReviewSchema.safeParse(review);
-      if (!target.success || !target.data.selection.adapterBinding)
+      if (includePriceChoices || !target.success || !target.data.selection.adapterBinding)
         throw RastaError.validation([], 'Invalid new-sale review');
       const { selection, attemptReference } = target.data;
       // Discovery needs the live adapter. An exact receipt instead verifies

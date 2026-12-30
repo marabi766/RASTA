@@ -556,12 +556,18 @@ describe('new sale after losing the tab receipt', () => {
 
   it('asks the owner to pick one saved purchase and keeps both choices out of markup and storage', async () => {
     const choices = ['sealed-older-choice', 'sealed-newer-choice'];
-    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce(receipt);
+    const selected = { ...receipt, offer: { ...receipt.offer, deductibleMinor: '35001' } };
+    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce(selected);
     recovery.mockResolvedValueOnce({ kind: 'CHOICES', choices });
     const page = render(<InsuranceReview {...saleProps} review={sale} />);
     fireEvent.click(screen.getByRole('button', lookup));
     const group = await screen.findByRole('group', { name: 'انتخاب رسید خرید بیمه' });
     expect(group.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(group).toHaveTextContent('حق بیمه و فرانشیز هر خرید ممکن است متفاوت باشد');
+    expect(group).toHaveTextContent('از قدیمی‌ترین به جدیدترین');
+    expect(group).not.toHaveTextContent('مبالغ یکسان');
+    expect(group).not.toHaveTextContent(formatMoney(selected.offer.premiumMinor));
+    expect(group).not.toHaveTextContent(formatMoney(selected.offer.deductibleMinor));
     expect(screen.getByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۱' })).toBeVisible();
     expect(screen.queryByRole('heading', heading)).toBeNull();
     expect(choose).not.toHaveBeenCalled();
@@ -569,6 +575,12 @@ describe('new sale after losing the tab receipt', () => {
     fireEvent.click(screen.getByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۲' }));
     expect(await screen.findByRole('heading', heading)).toBeVisible();
     expect(screen.getByText('رسید خرید آزمایشی شمارهٔ ۲')).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(selected.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(selected.offer.deductibleMinor)),
+    ).toBeVisible();
     expect(
       screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
     ).toBeVisible();
