@@ -9,12 +9,14 @@ import {
   Settings2,
   Undo2,
 } from 'lucide-react';
+import { useRouter } from 'next/navigation';
 import {
   Fragment,
   useEffect,
   useId,
   useRef,
   useState,
+  useTransition,
   type ChangeEvent,
   type ReactElement,
   type ReactNode,
@@ -1595,26 +1597,194 @@ function CleanupChoices({
   );
 }
 
+interface PlannerProps {
+  options: readonly ModuleOption[];
+  companions?: readonly ProvinceService[];
+  navigation?: readonly NavigationFunction[];
+  checkDownloadAction?: () => Promise<boolean>;
+  source: string;
+  editorKey?: string;
+  children: ReactNode;
+}
+
+interface RetainedEdits {
+  readonly added: readonly ModuleOption[];
+  readonly removed: readonly ModuleOption[];
+  readonly automatic: ReadonlySet<ProvinceModule>;
+  readonly requiredOperations: ReadonlySet<OperationId>;
+}
+
+function RefreshButton({ onRefresh }: { onRefresh: (refresh: () => void) => void }): ReactElement {
+  const router = useRouter();
+  return (
+    <Button type="button" onClick={() => onRefresh(() => router.refresh())}>
+      بازبینی با تنظیمات تازه
+    </Button>
+  );
+}
+
+function FreshModuleReview({
+  edits,
+  source,
+  options,
+  companions,
+  checkDownloadAction,
+  onRetry,
+  onResolve,
+}: {
+  edits: RetainedEdits;
+  source: string;
+  options: readonly ModuleOption[];
+  companions: readonly ProvinceService[];
+  checkDownloadAction: PlannerProps['checkDownloadAction'];
+  onRetry: (refresh: () => void) => void;
+  onResolve: (draft: DraftSelection | null) => void;
+}): ReactElement {
+  const [result, setResult] = useState<{
+    action: PlannerProps['checkDownloadAction'];
+    confirmed: boolean;
+  } | null>(null);
+  useEffect(() => {
+    let active = true;
+    async function validate(): Promise<void> {
+      let confirmed = false;
+      try {
+        confirmed = (await checkDownloadAction?.()) === true;
+      } catch {
+        // A failed check cannot authorize a comparison or expose retained selections.
+      }
+      if (active) setResult({ action: checkDownloadAction, confirmed });
+    }
+    void validate();
+    return () => {
+      active = false;
+    };
+  }, [checkDownloadAction]);
+
+  if (!result || result.action !== checkDownloadAction)
+    return <p role="status">در حال بررسی دسترسی و تنظیمات استان…</p>;
+  if (!result.confirmed)
+    return (
+      <Alert tone="warning" title="تأیید دسترسی و تنظیمات تازه ممکن نشد.">
+        <RefreshButton onRefresh={onRetry} />
+      </Alert>
+    );
+
+  // Replay only the operator's changes. Untouched modules follow the fresh source.
+  const selected = new Set(options.filter((item) => item.selected).map((item) => item.id));
+  for (const { id } of edits.added) selected.add(id);
+  for (const { id } of edits.removed) selected.delete(id);
+  const unavailable = [...edits.added, ...edits.removed].filter(
+    ({ id }) => !options.some((item) => item.id === id),
+  );
+  const plan = compareDeployment(options, selected, companions);
+  const available = plan.canReview
+    ? effectiveApiAccess(source, options, companions, selected)
+    : null;
+  const automatic = new Set(
+    plan.added.filter(({ id }) => edits.automatic.has(id)).map(({ id }) => id),
+  );
+  return (
+    <Section headingId="province-configuration" title="بازبینی تغییرات با تنظیمات تازه">
+      <div dir="rtl" className="space-y-3">
+        <p>ماژول‌هایی که ویرایش نکرده‌اید از تنظیمات تازه پیروی می‌کنند.</p>
+        <dl>
+          {changes('افزودن در پیش‌نویس قبلی', edits.added)}
+          {changes('حذف در پیش‌نویس قبلی', edits.removed)}
+          {changes('ماژول‌های فعال در تنظیمات تازه', plan.current)}
+          {changes('افزودن به تنظیمات تازه', plan.added)}
+          {changes('حذف از تنظیمات تازه', plan.removed)}
+          {changes('ماژول‌های پیشنهادی پس از بازبینی', plan.proposed)}
+          {changes(
+            'عملیات ضروری انتخاب‌شده',
+            operations
+              .filter(({ id }) => edits.requiredOperations.has(id))
+              .map(({ id, label }) =>
+                available && !available.has(id) ? label + ' (در پیشنهاد در دسترس نیست)' : label,
+              ),
+          )}
+          {changes('ماژول‌های خارج از فهرست تازه', unavailable)}
+        </dl>
+        {unavailable.length ? (
+          <Alert tone="warning" title="انتقال این تغییرات به فهرست تازه ممکن نیست.">
+            برای شروع از تنظیمات تازه، تغییرات قبلی را کنار بگذارید.
+          </Alert>
+        ) : !plan.canReview ? (
+          <Alert tone="warning" title="پیش‌نویس با تنظیمات تازه به اصلاح نیاز دارد.">
+            <PrerequisiteList options={options} selected={selected} missing={plan.missing} />
+            {plan.missingForOperations.length > 0 && (
+              <p>برای حفظ عملیات نصب‌شده، {plan.missingForOperations.join(' و ')} را اضافه کنید.</p>
+            )}
+            {!selected.size && <p>حداقل یک ماژول انتخاب کنید.</p>}
+            {selected.size > 0 && !plan.valid && !plan.missing.length && (
+              <p>برخی پیش‌نیازها در فهرست تازه موجود نیستند.</p>
+            )}
+          </Alert>
+        ) : !available ? (
+          <Alert tone="warning" title="بررسی عملیات پیشنهادی ممکن نیست.">
+            تا زمان تطبیق فهرست سرویس‌ها، دریافت فایل طرح ممکن نیست.
+          </Alert>
+        ) : !plan.changed ? (
+          <p>تنظیمات تازه با انتخاب‌های پیشنهادی یکسان است.</p>
+        ) : null}
+        <div className="flex flex-wrap gap-2">
+          {!unavailable.length && (
+            <Button type="button" onClick={() => onResolve({ selected, automatic })}>
+              ادامهٔ ویرایش با این انتخاب‌ها
+            </Button>
+          )}
+          <Button type="button" tone="secondary" onClick={() => onResolve(null)}>
+            کنار گذاشتن تغییرات قبلی
+          </Button>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+/** Only this in-memory handoff survives an explicit refresh within the same operator scope. */
+export function ProvincePlanner({ editorKey, ...props }: PlannerProps): ReactElement {
+  const [attempt, setAttempt] = useState<{ id: number; edits: RetainedEdits | null }>({
+    id: 0,
+    edits: null,
+  });
+  const [refreshing, startRefresh] = useTransition();
+  function requestReview(edits: RetainedEdits, refresh: () => void): void {
+    setAttempt((previous) => ({ id: previous.id + 1, edits }));
+    startRefresh(refresh);
+  }
+  if (refreshing) return <p role="status">در حال دریافت تنظیمات تازهٔ استان…</p>;
+  return (
+    <PlannerEditor
+      key={`${editorKey ?? props.source}-${attempt.id}`}
+      {...props}
+      retained={attempt.edits}
+      requestReview={requestReview}
+      finishReview={() => setAttempt({ ...attempt, edits: null })}
+    />
+  );
+}
+
 /** A local draft; neither this view nor its export changes runtime configuration. */
-export function ProvincePlanner({
+function PlannerEditor({
   options,
   companions = [],
   navigation = [],
   checkDownloadAction,
   source,
   children,
-}: {
-  options: readonly ModuleOption[];
-  companions?: readonly ProvinceService[];
-  navigation?: readonly NavigationFunction[];
-  checkDownloadAction?: () => Promise<boolean>;
-  source: string;
-  children: ReactNode;
+  retained,
+  requestReview,
+  finishReview,
+}: PlannerProps & {
+  retained: RetainedEdits | null;
+  requestReview: (edits: RetainedEdits, refresh: () => void) => void;
+  finishReview: () => void;
 }): ReactElement {
   const [open, setOpen] = useState(false);
   const [reviewRequired, setReviewRequired] = useState(false);
+  const reviewNotice = useRef<HTMLDivElement>(null);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
-  // ProvinceConfiguration keys this draft by province and active modules.
   const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationId>>(
     () => new Set(),
   );
@@ -1765,8 +1935,9 @@ export function ProvincePlanner({
   }
   const access = validatedDraft && changed ? reviewTarget(validatedDraft) : null;
   const canRestoreModule = access && !confirmation && (!review || verified);
-  function restoresOperation(item: ModuleOption, { required, owner }: Operation): boolean {
-    if (!item.selected || selected.has(item.id)) return false;
+  function restoresOperation(item: ModuleOption, { id, required, owner }: Operation): boolean {
+    // Suggest inactive providers only for requirements lost from the refreshed source.
+    if (selected.has(item.id) || (!item.selected && activeAccess?.has(id))) return false;
     // A retained line (e.g. insurance) may still lose its last economic provider.
     return required && !selected.has(required)
       ? item.id === required
@@ -1828,6 +1999,31 @@ export function ProvincePlanner({
   useEffect(() => {
     if (mode) confirmationSummary.current?.focus();
   }, [mode]);
+
+  useEffect(() => {
+    if (reviewRequired) reviewNotice.current?.focus();
+  }, [reviewRequired]);
+
+  if (retained) {
+    return (
+      <FreshModuleReview
+        edits={retained}
+        source={source}
+        options={options}
+        companions={companions}
+        checkDownloadAction={checkDownloadAction}
+        onRetry={(refresh) => requestReview(retained, refresh)}
+        onResolve={(selection) => {
+          if (selection) {
+            setDraft(selection);
+            setRequiredOperations(retained.requiredOperations);
+            setOpen(true);
+          }
+          finishReview();
+        }}
+      />
+    );
+  }
 
   function clearReview(): void {
     readId.current++;
@@ -2147,7 +2343,29 @@ export function ProvincePlanner({
           <div className="space-y-5">{children}</div>
         ) : (
           <div className="grid min-w-0 items-start gap-5 lg:grid-cols-summary-detail" dir="rtl">
-            {activeAccess && activeAccess.size > 0 && (
+            {reviewRequired && (
+              <div ref={reviewNotice} tabIndex={-1} className="lg:col-span-2">
+                <Alert tone="warning" title="طرح به بازبینی دوباره نیاز دارد.">
+                  <p>
+                    تأیید تنظیمات استان و دسترسی شما ممکن نشد. برای بازبینی، فقط تغییرات ماژول‌ها و
+                    انتخاب عملیات ضروری در همین صفحه نگه داشته می‌شوند.
+                  </p>
+                  <RefreshButton
+                    onRefresh={(refresh) =>
+                      requestReview(
+                        {
+                          ...selectionChanges(options, active, selected),
+                          automatic,
+                          requiredOperations,
+                        },
+                        refresh,
+                      )
+                    }
+                  />
+                </Alert>
+              </div>
+            )}
+            {activeAccess && (activeAccess.size > 0 || requiredOperations.size > 0) && (
               <fieldset
                 className="min-w-0 rounded-lg border border-border p-4 lg:col-span-2"
                 aria-describedby={panelId + '-operations-help'}
@@ -2164,7 +2382,7 @@ export function ProvincePlanner({
                 </p>
                 <div className="mt-2 grid gap-x-4 sm:grid-cols-2 lg:grid-cols-3">
                   {operations.map(({ id, label }, index) =>
-                    activeAccess.has(id) ? (
+                    activeAccess.has(id) || requiredOperations.has(id) ? (
                       <label
                         key={id}
                         htmlFor={panelId + '-operation-' + index}
@@ -2824,15 +3042,7 @@ export function ProvincePlanner({
                         برای بررسی بسته، فایل طرح را به مسئول استقرار بدهید. این فایل مجوز اجرا
                         نیست.
                       </p>
-                      {reviewRequired ? (
-                        <Alert tone="warning" title="طرح به بازبینی دوباره نیاز دارد.">
-                          تأیید تنظیمات استان و دسترسی شما ممکن نشد. صفحه را دوباره بارگذاری کنید و
-                          تغییرات را از نو بررسی کنید.
-                          <Button type="button" onClick={() => window.location.reload()}>
-                            بارگذاری دوبارهٔ صفحه
-                          </Button>
-                        </Alert>
-                      ) : (
+                      {!reviewRequired && (
                         <Fragment key={proposal}>
                           <ReviewedPlanDownload
                             contents={proposal}

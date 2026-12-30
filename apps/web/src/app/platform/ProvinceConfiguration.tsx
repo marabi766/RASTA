@@ -55,12 +55,8 @@ export function ProvinceConfiguration({
   visibleNavigation?: readonly PortalItem[];
 } = {}): ReactElement {
   const profile = provinceProfile();
-  const { enabled, dependencies, source, companions, scoped, plannerKey } = plannerScope(
-    profile,
-    operatorScope,
-    navigation,
-    visibleNavigation,
-  );
+  const { enabled, dependencies, source, companions, scoped, plannerKey, editorKey, sessionKey } =
+    plannerScope(profile, operatorScope, navigation, visibleNavigation, csrfToken);
   const options: ModuleOption[] = dependencies.map(({ id, services }) => ({
     id,
     label: labels[id],
@@ -95,7 +91,8 @@ export function ProvinceConfiguration({
           : undefined
       }
       source={source}
-      key={plannerKey}
+      key={sessionKey}
+      editorKey={editorKey}
     >
       <p className="text-sm text-content-muted">
         این وضعیت‌ها از تنظیمات وب خوانده می‌شوند. دسترسی هر کاربر به نقش و مجوزهای او بستگی دارد.

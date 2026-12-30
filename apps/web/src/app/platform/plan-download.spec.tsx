@@ -1,15 +1,29 @@
 import { createHash } from 'node:crypto';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { prospectivePortalNavigation, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { currentReviewProfile, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { organizationProfile } from '@/test/tenant-identity';
 
 import { checkProvincePlan, openProvinceDestination } from './actions';
 import PlatformPage from './page';
+
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual('next/navigation'),
+  useRouter: () => ({ refresh: mockRefresh }),
+}));
+jest.mock('@/server/province', () => {
+  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return {
+    ...actual,
+    provinceProfile: jest.fn(actual.provinceProfile),
+    currentReviewProfile: jest.fn(actual.currentReviewProfile),
+  };
+});
 
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
@@ -39,7 +53,11 @@ const profile = {
 };
 const gateway = jest.mocked(callGateway);
 const current = jest.mocked(currentSession);
+const mockRefresh = jest.fn();
 const download = { name: 'دریافت فایل طرح', exact: true };
+const refresh = { name: 'بازبینی با تنظیمات تازه' };
+const resume = { name: 'ادامهٔ ویرایش با این انتخاب‌ها' };
+const rfq = { name: 'استعلام محرمانهٔ قیمت' };
 const insurance = { name: 'بیمه', exact: true };
 const supplier = { name: 'باز کردن تأمین‌کنندگان در زبانهٔ جدید', exact: true };
 
@@ -81,6 +99,10 @@ function directory(provinceId = profile.provinceId, id = 'test-reader', status =
 }
 
 beforeEach(() => {
+  mockRefresh.mockReset();
+  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  jest.mocked(provinceProfile).mockImplementation(actual.provinceProfile);
+  jest.mocked(currentReviewProfile).mockImplementation(actual.currentReviewProfile);
   jest.replaceProperty(process, 'env', {
     NODE_ENV: 'test',
     RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
@@ -98,21 +120,48 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-async function review(): Promise<HTMLAnchorElement[]> {
+async function openDraft(): Promise<{
+  files: HTMLAnchorElement[];
+  rerender: ReturnType<typeof render>['rerender'];
+}> {
   const files: HTMLAnchorElement[] = [];
   jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
     this: HTMLAnchorElement,
   ) {
     files.push(this);
   });
-  render(await PlatformPage());
+  const { rerender } = render(await PlatformPage());
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
   fireEvent.click(screen.getByRole('checkbox', insurance));
   expect(screen.queryByRole('link', download)).toBeNull();
   expect(screen.getByRole('button', download)).toBeEnabled();
   current.mockClear();
   gateway.mockClear();
-  return files;
+  return { files, rerender };
+}
+
+async function review(): Promise<HTMLAnchorElement[]> {
+  return (await openDraft()).files;
+}
+
+// Simulate the validated bundle served on refresh, including its real deployment checks.
+function loadBundle(modules: string[], provinceId = profile.provinceId): void {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId, modules });
+  jest.isolateModules(() => {
+    const bundle = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+    jest.mocked(provinceProfile).mockImplementation(bundle.provinceProfile);
+    jest.mocked(currentReviewProfile).mockImplementation(bundle.currentReviewProfile);
+  });
+}
+
+async function refreshPlanner(rerender: ReturnType<typeof render>['rerender']): Promise<void> {
+  const page = await PlatformPage();
+  gateway.mockClear();
+  mockRefresh.mockImplementationOnce(() => rerender(page));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', refresh));
+  });
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
 }
 
 function usePortalMenus(): void {
@@ -196,7 +245,7 @@ it.each([
     fireEvent.click(screen.getByRole('button', supplier));
   });
   expect(links).toHaveLength(0);
-  expect(screen.getByRole('button', { name: 'بارگذاری دوبارهٔ صفحه' })).toBeVisible();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
   expect(screen.queryByRole('button', supplier)).toBeNull();
   expect(screen.queryByRole('button', download)).toBeNull();
   expect(screen.getByRole('checkbox', insurance)).toBeChecked();
@@ -280,7 +329,7 @@ it('rechecks every click and preserves the exact canonical file across equivalen
 async function expectRefusedDownload(files: HTMLAnchorElement[]): Promise<void> {
   await requestDownload();
   expect(files).toHaveLength(0);
-  expect(screen.getByRole('button', { name: 'بارگذاری دوبارهٔ صفحه' })).toBeVisible();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
   expect(document.body.textContent).not.toMatch(/private-test|other-test|test-other|test-new/);
   fireEvent.click(screen.getByRole('checkbox', insurance));
   fireEvent.click(screen.getByRole('checkbox', insurance));
@@ -300,6 +349,178 @@ it('refuses the old review after an acting organization change with valid CSRF',
   current.mockResolvedValue(session('ORG-TEST-B'));
   await expectRefusedDownload(files);
   expectReviewReads();
+});
+
+it('reviews only edited modules against the fresh source and checks again on export', async () => {
+  const { files, rerender } = await openDraft();
+  fireEvent.click(screen.getByRole('checkbox', rfq));
+  const fresh = ['parts', 'procurement', 'rewards', 'rfq'];
+  loadBundle(fresh);
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  expect(document.activeElement).toContainElement(screen.getByRole('button', refresh));
+  await refreshPlanner(rerender);
+  expectReviewReads();
+  expect(screen.getByText('افزودن در پیش‌نویس قبلی').nextElementSibling).toHaveTextContent('بیمه');
+  expect(screen.getByText('حذف در پیش‌نویس قبلی').nextElementSibling).toHaveTextContent(rfq.name);
+  expect(screen.getByText('ماژول‌های فعال در تنظیمات تازه').nextElementSibling).toHaveTextContent(
+    'پاداش‌ها',
+  );
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.queryByRole('checkbox', insurance)).toBeNull();
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'پاداش‌ها' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'مدیریت موجودی انبار' })).not.toBeChecked();
+  gateway.mockClear();
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toBe(
+    'data:application/json;charset=utf-8,' +
+      JSON.stringify({
+        format: 'province-change-v1',
+        source: createHash('sha256')
+          .update(JSON.stringify([profile.provinceId, fresh]))
+          .digest('hex'),
+        modules: ['insurance', 'parts', 'procurement', 'rewards'],
+      }),
+  );
+  current.mockResolvedValue(session('ORG-TEST-B'));
+  await requestDownload();
+  expect(files).toHaveLength(1);
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+});
+
+it('does not export an edit that the fresh configuration already includes', async () => {
+  const { files, rerender } = await openDraft();
+  loadBundle([...profile.modules, 'insurance']);
+  await requestDownload();
+  await refreshPlanner(rerender);
+  expect(screen.getByText('تنظیمات تازه با انتخاب‌های پیشنهادی یکسان است.')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(files).toHaveLength(0);
+});
+
+it('keeps RFQ edits visible for repair when grouped demands are no longer active', async () => {
+  loadBundle(['parts', 'procurement']);
+  const { files, rerender } = await openDraft();
+  fireEvent.click(screen.getByRole('checkbox', rfq));
+  loadBundle(['parts']);
+  await requestDownload();
+  await refreshPlanner(rerender);
+  expect(screen.getByText('پیش‌نویس با تنظیمات تازه به اصلاح نیاز دارد.')).toBeVisible();
+  expect(screen.getByText('تجمیع تقاضاها برای استعلام محرمانهٔ قیمت')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.getByRole('checkbox', rfq)).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
+  const demands = screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' });
+  expect(demands).not.toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  fireEvent.click(demands);
+  await requestDownload();
+  expect(files).toHaveLength(1);
+});
+
+it('retains required operations even if the new source no longer provides them', async () => {
+  const { files, rerender } = await openDraft();
+  const operation = { name: 'ثبت سفارش مستقیم قطعات' };
+  fireEvent.click(screen.getByRole('checkbox', operation));
+  loadBundle(['procurement', 'rfq']);
+  await requestDownload();
+  await refreshPlanner(rerender);
+  expect(screen.getByText(operation.name + ' (در پیشنهاد در دسترس نیست)')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', resume));
+  expect(screen.getByRole('checkbox', operation)).toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  const parts = screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' });
+  fireEvent.click(within(screen.getByRole('alert')).getByRole('link'));
+  expect(parts).toHaveFocus();
+  fireEvent.click(parts);
+  await requestDownload();
+  expect(files).toHaveLength(1);
+});
+
+it.each<[string, () => void]>([
+  ['another organization', () => current.mockResolvedValue(session('ORG-TEST-B'))],
+  ['another login', () => current.mockResolvedValue(session(undefined, undefined, 'test-other'))],
+  ['another verified administrator', () => directory(undefined, 'test-other')],
+  [
+    'a replacement session',
+    () => current.mockResolvedValue({ ...session(), csrfToken: 'test-new' }),
+  ],
+  [
+    'another province',
+    () => {
+      loadBundle(profile.modules, 'other-test-deployment');
+      directory('other-test-deployment');
+    },
+  ],
+])('never transfers edits to %s on refresh', async (_, change) => {
+  const { files, rerender } = await openDraft();
+  change();
+  await requestDownload();
+  await refreshPlanner(rerender);
+  expect(screen.queryByRole('button', resume)).toBeNull();
+  expect(screen.queryByText('افزودن در پیش‌نویس قبلی')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(files).toHaveLength(0);
+});
+
+it('ignores a late review approval after switching organizations', async () => {
+  const { files, rerender } = await openDraft();
+  loadBundle(['parts']);
+  await requestDownload();
+  const refreshed = await PlatformPage();
+  mockRefresh.mockImplementationOnce(() => rerender(refreshed));
+  let resolve!: (session: WebSession) => void;
+  current.mockReturnValueOnce(
+    new Promise((done) => {
+      resolve = done;
+    }),
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', refresh));
+  });
+  expect(screen.getByText('در حال بررسی دسترسی و تنظیمات استان…')).toBeVisible();
+  expect(screen.queryByText('افزودن در پیش‌نویس قبلی')).toBeNull();
+  current.mockResolvedValue(session('ORG-TEST-B'));
+  rerender(await PlatformPage());
+  await act(async () => {
+    resolve(session());
+  });
+  expect(screen.queryByRole('button', resume)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(files).toHaveLength(0);
+});
+
+it('hides retained edits until a successful recheck and lets the operator discard them', async () => {
+  const { files, rerender } = await openDraft();
+  current.mockResolvedValue(null);
+  await requestDownload();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', refresh));
+  });
+  expect(screen.getByText('تأیید دسترسی و تنظیمات تازه ممکن نشد.')).toBeVisible();
+  expect(screen.queryByText('افزودن در پیش‌نویس قبلی')).toBeNull();
+  expect(screen.queryByRole('button', resume)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  current.mockResolvedValue(session());
+  mockRefresh.mockClear();
+  await refreshPlanner(rerender);
+  expectReviewReads();
+  fireEvent.click(screen.getByRole('button', { name: 'کنار گذاشتن تغییرات قبلی' }));
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(files).toHaveLength(0);
 });
 
 it.each<[string, () => void]>([
