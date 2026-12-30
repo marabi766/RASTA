@@ -3627,10 +3627,27 @@ function LostReceiptLookup({
 }: LostReceiptProps): ReactElement {
   const renewal = review.renewalPolicyId !== null;
   const [open, setOpen] = useState(false);
-  const [response, check, pending] = useActionState(async (): Promise<InsuranceRecoveryState> => {
+  const attemptInput = useRef<HTMLInputElement>(null);
+  const [validAttempt, setValidAttempt] = useState(false);
+  const [exact, setExact] = useState(false);
+  const [response, check, pending] = useActionState<
+    InsuranceRecoveryState | null,
+    string | undefined
+  >(async (_, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
+      if (reference !== undefined) {
+        if (renewal || !isReference(review.recoveryKey) || !isReference(reference))
+          return { kind: 'UNVERIFIED' };
+        return await submitReviewedNewSaleRecovery(
+          review.assetId,
+          review.recoveryKey,
+          reference,
+          form,
+          'ATTEMPT',
+        );
+      }
       if (reviewedOffer) {
         if (!isReference(reviewedOffer.reference)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId === null) {
@@ -3668,17 +3685,19 @@ function LostReceiptLookup({
     : renewal
       ? 'پیگیری تمدید بدون رسید'
       : 'پیگیری خرید بیمهٔ جدید بدون رسید';
-  const unverified = reviewedOffer
-    ? `درخواست یکتایی با این شرایط پیدا نشد. نتیجهٔ ${renewal ? 'تمدید' : 'خرید'} آزمایشی مشخص نیست. اگر رسید را دارید، وضعیت را با همان رسید بررسی کنید.`
-    : renewal
-      ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.' +
-        (onReturn
-          ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری تمدید با همین شرایط» را بزنید.'
-          : '')
-      : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.' +
-        (onReturn
-          ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری خرید بیمه با همین شرایط» را بزنید.'
-          : '');
+  const unverified = exact
+    ? 'نتیجهٔ خرید آزمایشی با این شناسه تأیید نشد.'
+    : reviewedOffer
+      ? `درخواست یکتایی با این شرایط پیدا نشد. نتیجهٔ ${renewal ? 'تمدید' : 'خرید'} آزمایشی مشخص نیست. اگر رسید را دارید، وضعیت را با همان رسید بررسی کنید.`
+      : renewal
+        ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.' +
+          (onReturn
+            ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری تمدید با همین شرایط» را بزنید.'
+            : '')
+        : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.' +
+          (onReturn
+            ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری خرید بیمه با همین شرایط» را بزنید.'
+            : '');
   const unavailable = renewal
     ? 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'
     : 'پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست.';
@@ -3704,7 +3723,9 @@ function LostReceiptLookup({
         aria-busy={pending}
         onClick={() => {
           onStart?.();
-          startTransition(() => check());
+          setExact(false);
+          setValidAttempt(false);
+          startTransition(() => check(undefined));
         }}
       >
         {pending ? 'در حال بررسی وضعیت…' : label}
@@ -3754,6 +3775,36 @@ function LostReceiptLookup({
               }[result.kind]}
         </Alert>
       ) : null}
+      {!renewal &&
+        isReference(review.recoveryKey) &&
+        (result?.kind === 'UNVERIFIED' ||
+          (exact && (pending || result?.kind === 'UNAVAILABLE'))) && (
+          <>
+            <p className="text-sm text-content-muted">
+              اگر چند خرید با شرایط یکسان دارید، شناسهٔ پیگیری خرید موردنظر را وارد کنید. فقط همان
+              درخواست با مبالغ و دورهٔ اصلی خودش بررسی می‌شود.
+            </p>
+            <ReceiptReferenceField
+              label="شناسهٔ پیگیری خرید موردنظر"
+              input={attemptInput}
+              onChange={() => setValidAttempt(isReference(attemptInput.current?.value))}
+              disabled={pending}
+            />
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={pending || !validAttempt}
+              onClick={() => {
+                const reference = attemptInput.current?.value;
+                if (!isReference(reference)) return;
+                setExact(true);
+                startTransition(() => check(reference));
+              }}
+            >
+              پیگیری فقط همین درخواست خرید
+            </Button>
+          </>
+        )}
       {onReturn && result && (
         <Button type="button" tone="secondary" onClick={onReturn}>
           بازگشت به بررسی بیمه

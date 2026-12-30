@@ -1940,6 +1940,51 @@ const receiptPolicySelection = z.object({
   source: opaqueBinding.optional(),
 });
 
+// A status check and the original dispatch must verify the same BOUND_V1
+// tuple. Neither the provider reference nor its proof may cross into the UI.
+function matchesSimulationProof(
+  session: WebSession,
+  organizationId: string,
+  assetId: string,
+  submissionId: string,
+  receipt: Extract<z.infer<typeof simulationReceipt>, { status: 'SIMULATED' }>,
+  {
+    sample,
+    window,
+    offer,
+    coverageOverlap,
+    adapterBinding,
+  }: ReviewedTerms & {
+    coverageOverlap: boolean | undefined;
+    adapterBinding: string | undefined;
+  },
+  renewal?: InsurancePolicySummary,
+  ownershipBinding?: string,
+): boolean {
+  const expected = createHmac('sha256', session.accessToken)
+    .update(
+      JSON.stringify([
+        'rasta:insurance-simulation:v1',
+        organizationId,
+        assetId,
+        submissionId,
+        receipt.reference,
+        sample,
+        window.coverage,
+        window.validFrom,
+        window.validTo,
+        offer.currency,
+        offer.premiumMinor,
+        offer.deductibleMinor,
+        ...(coverageOverlap ? [coverageOverlap] : []),
+        ...(adapterBinding ? [adapterBinding] : []),
+        ...(renewal ? [renewal.id, ownershipBinding] : []),
+      ]),
+    )
+    .digest('base64url');
+  return timingSafeEqual(Buffer.from(expected), Buffer.from(receipt.receiptProof));
+}
+
 // Only a proof-checked receipt can start this read. No payment, provider reference,
 // policy number or submission key belongs in the browser's lookup token.
 function verifiedReceipt(
@@ -2191,9 +2236,9 @@ export async function recoverReviewedInsuranceNewSale(
   assetId: string,
   recoveryKey: string,
   reference: unknown,
-  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
+  mode: 'REVIEW' | 'SAVED' | 'ATTEMPT' = 'REVIEW',
 ): Promise<InsuranceRecoveryResult> {
-  if (mode !== 'REVIEW' && mode !== 'SAVED') return { kind: 'UNVERIFIED' };
+  if (mode !== 'REVIEW' && mode !== 'SAVED' && mode !== 'ATTEMPT') return { kind: 'UNVERIFIED' };
   return (
     (await recoverInsuranceReceipt(session, assetId, {
       operation: 'NEW_SALE_REVIEW_RECOVERY',
@@ -2212,7 +2257,7 @@ const recoveryProofPurposes = {
 } as const;
 
 // The session slot pins an open sale form to its original scope. Only authenticated
-// review terms may narrow a lookup. A fresh request ID binds the reply.
+// review terms may narrow a lookup. Only explicit status uses the original key.
 async function recoverInsuranceReceipt(
   session: WebSession,
   assetId: string,
@@ -2229,7 +2274,7 @@ async function recoverInsuranceReceipt(
         operation: 'NEW_SALE_REVIEW_RECOVERY';
         recoveryKey: string;
         reference: unknown;
-        mode: 'REVIEW' | 'SAVED';
+        mode: 'REVIEW' | 'SAVED' | 'ATTEMPT';
       },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
@@ -2274,6 +2319,47 @@ async function recoverInsuranceReceipt(
   const terms = review?.renewalTerms ?? review?.newSaleTerms;
   if (review && terms && !matchesReview(session, review, terms, fresh.renewal))
     return { kind: 'TERMS_CHANGED' };
+  if (target.operation === 'NEW_SALE_REVIEW_RECOVERY' && target.mode === 'ATTEMPT') {
+    // Identical terms cannot identify a purchase. Use only the original
+    // authenticated key for status, with no quote, scan or dispatch fallback.
+    if (!review?.newSaleTerms?.adapterBinding) return { kind: 'UNVERIFIED' };
+    const {
+      sample,
+      submissionId,
+      newSaleTerms: { window, offer, adapterBinding, coverageOverlap },
+    } = review;
+    const reviewed = { sample, window, offer };
+    const result = await writeThroughGateway(session, {
+      path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
+      body: {
+        operation: 'NEW_SALE_STATUS',
+        receipt: 'BOUND_V1',
+        selection: {
+          kind: 'REVIEWED',
+          ...reviewed,
+          adapterBinding,
+          ...(coverageOverlap && { coverageOverlap }),
+        },
+      },
+      submissionId,
+      unresolvedOn422: true,
+      schema: simulationReceipt,
+      mapping: { paths: {} },
+    });
+    if (expired()) return { kind: 'EXPIRED' };
+    if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') return { kind: 'DENIED' };
+    if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+    if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+    if (
+      !matchesSimulationProof(session, organizationId, assetId, submissionId, result.data, {
+        ...reviewed,
+        coverageOverlap,
+        adapterBinding,
+      })
+    )
+      return { kind: 'UNAVAILABLE' };
+    return verifiedReceipt(session, assetId, undefined, reviewed);
+  }
   // Match the asset service's tenant-scoped key digest. The original submission
   // key stays inside the authenticated reference and is never replayed here.
   const attemptReference =
@@ -2576,29 +2662,18 @@ export async function confirmInsuranceSimulation(
       if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED', confirmation: token };
       // Match the asset API's BOUND_V1 tuple. Only the rechecked terms cross
       // the server action boundary, never the proof or provider reference.
-      const { window } = reviewed;
-      const expected = createHmac('sha256', session.accessToken)
-        .update(
-          JSON.stringify([
-            'rasta:insurance-simulation:v1',
-            organizationId,
-            assetId,
-            submissionId,
-            result.data.reference,
-            sample,
-            window.coverage,
-            window.validFrom,
-            window.validTo,
-            offer.currency,
-            offer.premiumMinor,
-            offer.deductibleMinor,
-            ...(coverageOverlap ? [coverageOverlap] : []),
-            ...(adapterBinding ? [adapterBinding] : []),
-            ...(renewal ? [renewal.id, ownershipBinding] : []),
-          ]),
+      if (
+        !matchesSimulationProof(
+          session,
+          organizationId,
+          assetId,
+          submissionId,
+          result.data,
+          { ...reviewed, coverageOverlap, adapterBinding },
+          renewal,
+          ownershipBinding,
         )
-        .digest('base64url');
-      if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
+      )
         return retry;
       return verifiedReceipt(session, assetId, renewal, reviewed);
     }

@@ -137,6 +137,7 @@ export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
         !row ||
         row.state !== where.state ||
         row.claimToken !== where.claimToken ||
+        (where.createdAt !== undefined && row.createdAt?.getTime() !== where.createdAt.getTime()) ||
         row.requestHash !== where.requestHash
       )
         return { count: 0 };

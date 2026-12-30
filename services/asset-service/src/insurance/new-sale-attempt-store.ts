@@ -47,10 +47,14 @@ export type RenewalTags = Readonly<{ recoveryTag: string; legacyRecoveryTag?: st
 export type AttemptKey = Readonly<
   { key: string; requestHash: string; recoveryTag?: string; offer?: OfferProtection } & (
     | { recheckRenewal: () => Promise<void>; legacyRecoveryTag?: string }
-    | { recheckNewSale: () => Promise<void>; unboundFixture?: true }
+    | {
+        recheckNewSale: () => Promise<void>;
+        unboundFixture?: true;
+        matchesSaleWindow?: (createdAt: Date) => boolean;
+      }
   )
 >;
-type Attempt = { token: string; outcome: Outcome | null };
+type Attempt = { token: string; outcome: Outcome | null; createdAt?: Date };
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
 type RecoverySearch<T> = {
   tag: (key: string) => string | RenewalTags;
@@ -244,15 +248,12 @@ export class NewSaleAttemptStore {
     }
   }
 
-  // An exact recovery can only disclose a previously sealed receipt. It must
+  // A saved-only read can only disclose a previously sealed receipt. It must
   // never turn an open claim or an uncertain dispatch into a provider lookup.
-  async savedReceipt(
-    request: AttemptKey,
-    matchesWindow?: (createdAt: Date) => boolean,
-  ): Promise<Receipt | null> {
+  async savedReceipt(request: AttemptKey): Promise<Receipt | null> {
     if (!request.recoveryTag) return null;
     try {
-      const saved = await this.readAttempt(request, 'RECEIPT', matchesWindow);
+      const saved = await this.readAttempt(request, 'RECEIPT');
       return saved?.outcome?.status === 'SIMULATED' ? saved.outcome : null;
     } catch (error) {
       if (error instanceof RastaError) throw error;
@@ -267,7 +268,6 @@ export class NewSaleAttemptStore {
   private async readAttempt(
     request: AttemptKey,
     purpose: 'STATUS' | 'RECEIPT',
-    matchesWindow?: (createdAt: Date) => boolean,
   ): Promise<Attempt | null> {
     const identity = scope(request);
     const row = await this.prisma.client.idempotencyKey.findFirst({
@@ -278,10 +278,9 @@ export class NewSaleAttemptStore {
     });
     if (!row) return null;
     if (
-      purpose === 'RECEIPT' &&
-      (row.organizationId !== identity.organizationId ||
-        row.endpoint !== identity.endpoint ||
-        row.key !== identity.key)
+      row.organizationId !== identity.organizationId ||
+      row.endpoint !== identity.endpoint ||
+      row.key !== identity.key
     )
       return null;
     if (row.requestHash !== request.requestHash) {
@@ -300,23 +299,24 @@ export class NewSaleAttemptStore {
       throw RastaError.internal('Invalid insurance simulation record');
     }
     if (purpose === 'RECEIPT' && !claim.tag) return null;
-    // A retired sale adapter cannot supply missing terms. Only a protected
-    // price and the original UTC claim day can corroborate that review.
-    if (
-      purpose === 'RECEIPT' &&
-      'recheckNewSale' in request &&
-      (!claim.offer ||
-        !Number.isFinite(row.createdAt?.getTime()) ||
-        !matchesWindow?.(row.createdAt))
-    )
-      return null;
+    // A nonce alone cannot authorize a bound lookup. Check the original UTC
+    // day and protected price before provider I/O and on every race re-read.
+    const sale = 'recheckNewSale' in request;
+    const protectedSale =
+      sale &&
+      claim.offer &&
+      Number.isFinite(row.createdAt?.getTime()) &&
+      request.matchesSaleWindow?.(row.createdAt);
+    if (sale && purpose === 'RECEIPT' && !protectedSale) return null;
+    const boundLookup = sale && purpose === 'STATUS' && request.matchesSaleWindow;
     if (
       row.state === 'IN_PROGRESS' &&
       row.responseBody === null &&
       row.responseStatus === null &&
       nonce.safeParse(claim.value).success
     ) {
-      return { token, outcome: null };
+      if (boundLookup && !protectedSale) return null;
+      return { token, outcome: null, ...(boundLookup && { createdAt: row.createdAt }) };
     }
     const { data } = outcomeSchema.safeParse(row.responseBody);
     if (
@@ -326,6 +326,10 @@ export class NewSaleAttemptStore {
       token !== seal(request, data, claim.tag, claim.offer)
     ) {
       throw RastaError.internal('Invalid insurance simulation record');
+    }
+    // Already sealed legacy receipts remain readable by exact request hash.
+    if (boundLookup && data.status === unresolvedDispatch.status) {
+      return protectedSale ? { token, outcome: data, createdAt: row.createdAt } : null;
     }
     // The adapter checks access for each caller after the shared read completes.
     return { token, outcome: Object.freeze(data) };
@@ -360,24 +364,28 @@ export class NewSaleAttemptStore {
     receipt: Receipt,
   ): Promise<Receipt | null> {
     if (pending.outcome && pending.outcome.status !== unresolvedDispatch.status) return null;
-    const confirm = async (token: string): Promise<boolean> => {
+    const confirm = async ({ token, createdAt }: Attempt): Promise<boolean> => {
       // Revalidate the reviewed adapter after lookup and again on a timeout
       // race. Legacy fixtures have no adapter binding. Renewals check in finish.
       if ('recheckNewSale' in request && !request.unboundFixture) await request.recheckNewSale();
-      return this.finish(request, token, receipt);
+      return this.finish(createdAt ? { ...request, createdAt } : request, token, receipt);
     };
-    if (await confirm(pending.token)) return receipt;
+    if (await confirm(pending)) return receipt;
     let winner = await this.read(request);
     // The dispatch may have timed out while lookup was in flight. Its sealed
     // timeout is the only successor that can accept the same evidence.
     if (!pending.outcome && winner?.outcome?.status === unresolvedDispatch.status) {
-      if (await confirm(winner.token)) return receipt;
+      if (await confirm(winner)) return receipt;
       winner = await this.read(request);
     }
     return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : null;
   }
 
-  async finish(request: AttemptKey, token: string, outcome: Outcome): Promise<boolean> {
+  async finish(
+    request: AttemptKey & { createdAt?: Date },
+    token: string,
+    outcome: Outcome,
+  ): Promise<boolean> {
     // Evidence may arrive after expiry or transfer. Leave an uncertain claim
     // intact on rejection so a retry can never dispatch a second simulation.
     if (outcome.status === 'SIMULATED' && 'recheckRenewal' in request) {
@@ -393,6 +401,7 @@ export class NewSaleAttemptStore {
         ...scope(request),
         requestHash: request.requestHash,
         claimToken: token,
+        ...(request.createdAt && { createdAt: request.createdAt }),
         state: resolving ? 'COMPLETED' : 'IN_PROGRESS',
       },
       data: {

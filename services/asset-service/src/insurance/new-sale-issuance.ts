@@ -354,6 +354,10 @@ function newSaleHash(
   return hashRequest({ scope, userId, assetId, selection, ownershipBinding });
 }
 
+function matchesSaleWindow(selection: NewSaleSelection, createdAt: Date): boolean {
+  return hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window);
+}
+
 // Only the two rial amounts vary outside the closed set of review candidates.
 // Keep them opaque in the claim and bind them to the live ownership context
 // and this exact request. Access checks and the full review hash still apply.
@@ -462,16 +466,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         if (current.ownershipBinding !== ownershipBinding)
           throw RastaError.notFound('Asset', assetId);
       };
-      const receipt = await this.attempts.savedReceipt(
-        {
-          key,
-          requestHash,
-          recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
-          offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
-          recheckNewSale,
-        },
-        (createdAt) => hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window),
-      );
+      const receipt = await this.attempts.savedReceipt({
+        key,
+        requestHash,
+        recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
+        offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
+        matchesSaleWindow: (createdAt) => matchesSaleWindow(selection, createdAt),
+        recheckNewSale,
+      });
       if (!receipt) return unverified;
       await recheckNewSale();
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
@@ -520,7 +522,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = await match();
     if (!candidate) return unverified;
     const { key, review: selection } = candidate;
-    const prepared = await this.prepareReview(key, userId, assetId, selection, ownershipBinding);
+    const prepared = await this.prepareReview(
+      key,
+      userId,
+      assetId,
+      selection,
+      'lookup',
+      ownershipBinding,
+    );
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
 
@@ -536,14 +545,20 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
-  protected async prepare(input: unknown): Promise<PreparedSimulation> {
+  protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = newSaleCommand.safeParse(input);
     if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
-    return this.prepareReview(hashRequest({ organizationId, key }), userId, assetId, selection);
+    return this.prepareReview(
+      hashRequest({ organizationId, key }),
+      userId,
+      assetId,
+      selection,
+      operation,
+    );
   }
 
   private async prepareReview(
@@ -551,6 +566,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     userId: string,
     assetId: string,
     selection: NewSaleSelection,
+    operation: Operation,
     expectedOwnership?: string,
   ): Promise<PreparedSimulation> {
     // Both issue and status can replay a durable receipt after the quote expires.
@@ -619,6 +635,10 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         }),
         recoveryTag: recoveryTag(scope, userId, assetId, ownershipBinding),
         recheckNewSale: recheckReceipt,
+        ...(provider &&
+          operation === 'lookup' && {
+            matchesSaleWindow: (createdAt: Date) => matchesSaleWindow(selection, createdAt),
+          }),
         ...(legacy && { unboundFixture: true }),
       },
       recheckReceipt,
